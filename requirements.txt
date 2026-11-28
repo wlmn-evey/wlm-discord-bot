@@ -1,8 +1,0 @@
-discord.py==2.5.2
-python-dotenv==1.0.1
-SQLAlchemy==2.0.30
-fastapi==0.111.0
-uvicorn==0.30.1
-alembic==1.13.1
-gspread==6.0.2
-google-auth-oauthlib==1.2.2

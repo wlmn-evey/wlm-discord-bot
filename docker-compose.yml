@@ -1,0 +1,16 @@
+services:
+  wlm-bot:
+    build: .
+    container_name: wlm-discord-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      API_BIND_ADDR: 0.0.0.0:8080
+      STATIC_FRONTEND_DIR: /app/dashboard/frontend/dist
+      DATABASE_URL: sqlite:///app/data/bot.db?mode=rwc
+      LOG_DIR: /app/data
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data

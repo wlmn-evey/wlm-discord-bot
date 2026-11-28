@@ -1,0 +1,137 @@
+use std::fs;
+
+use anyhow::Context;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use wlm_discord_bot::api;
+use wlm_discord_bot::bot;
+use wlm_discord_bot::config::AppConfig;
+use wlm_discord_bot::db;
+use wlm_discord_bot::state::AppState;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+
+    let config = AppConfig::from_env();
+    let _log_guard = init_tracing(&config.log_dir)?;
+
+    let missing_config = config.validate();
+    if !missing_config.is_empty() {
+        warn!(
+            missing = ?missing_config,
+            "Configuration is incomplete; Discord bot startup will be skipped while dashboard stays online."
+        );
+    }
+
+    if config.session_secret.is_none() {
+        warn!("SESSION_SECRET is not set; using an ephemeral random cookie signing key.");
+    }
+
+    let pool = db::init_pool(&config.database_url).await?;
+    info!(database_url = %config.database_url, "SQLite database initialized and migrated");
+
+    let shutdown = CancellationToken::new();
+    let state = AppState::new(
+        pool,
+        config.clone(),
+        missing_config.clone(),
+        shutdown.clone(),
+    );
+
+    spawn_signal_handler(shutdown.clone());
+
+    // Launch Discord bot concurrently; if config is incomplete or login fails, Axum stays online.
+    let bot_handle = if missing_config.is_empty() {
+        let bot_state = state.clone();
+        Some(tokio::spawn(async move {
+            bot::run_bot(bot_state).await;
+        }))
+    } else {
+        None
+    };
+
+    let router = api::build_router(state.clone());
+    let listener = TcpListener::bind(config.api_bind_addr)
+        .await
+        .with_context(|| format!("failed to bind API server on {}", config.api_bind_addr))?;
+
+    info!(addr = %config.api_bind_addr, "Dashboard API listening");
+
+    let server_shutdown = shutdown.clone();
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            server_shutdown.cancelled().await;
+            info!("Shutting down Dashboard API server...");
+        })
+        .await
+        .context("API server exited with error")?;
+
+    if let Some(handle) = bot_handle {
+        let _ = handle.await;
+    }
+
+    info!("Shutdown complete.");
+    Ok(())
+}
+
+fn init_tracing(log_dir: &str) -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard> {
+    fs::create_dir_all(log_dir)
+        .with_context(|| format!("failed to create log directory {log_dir}"))?;
+
+    let file_appender = tracing_appender::rolling::daily(log_dir, "bot.log");
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,wlm_discord_bot=debug"));
+
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer().with_target(true))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(non_blocking),
+        )
+        .init();
+
+    Ok(guard)
+}
+
+fn spawn_signal_handler(shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                error!(error = %err, "Failed to install Ctrl+C handler");
+            }
+        };
+
+        #[cfg(unix)]
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    sig.recv().await;
+                }
+                Err(err) => {
+                    error!(error = %err, "Failed to install SIGTERM handler");
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            _ = ctrl_c => info!("Received Ctrl+C, initiating graceful shutdown..."),
+            _ = terminate => info!("Received SIGTERM, initiating graceful shutdown..."),
+        }
+
+        shutdown.cancel();
+    });
+}

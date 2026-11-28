@@ -1,0 +1,45 @@
+[package]
+name = "wlm-discord-bot"
+version = "0.2.0"
+edition = "2024"
+description = "WLM Network Discord Bot & Staff Dashboard in Rust"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+axum-extra = { version = "0.12", features = ["cookie-signed"] }
+chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+poise = { version = "0.7", features = ["collector"] }
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", features = ["json", "form", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serenity = { version = "0.12", default-features = false, features = [
+    "builder",
+    "cache",
+    "chrono",
+    "client",
+    "collector",
+    "framework",
+    "gateway",
+    "http",
+    "model",
+    "rustls_backend",
+    "utils",
+] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "chrono"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tower-http = { version = "0.7", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

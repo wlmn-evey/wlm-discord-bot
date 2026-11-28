@@ -1,4 +1,8 @@
-# Python
+# Rust
+/target
+**/*.rs.bk
+
+# Python (legacy)
 __pycache__/
 *.pyc
 .venv/
@@ -9,6 +13,14 @@ dist/
 
 # Environment
 .env
+.env.local
 
-# Data
+# Data & SQLite runtime files
 data/
+*.db
+*.db-wal
+*.db-shm
+
+# macOS
+.DS_Store
+**/.DS_Store

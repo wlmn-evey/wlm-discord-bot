@@ -1,0 +1,51 @@
+use std::collections::HashMap;
+
+use sqlx::SqlitePool;
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ActivityRow {
+    pub user_id: i64,
+    pub message_count: i64,
+}
+
+/// Atomically increment a user's message count and return the new count.
+pub async fn increment_message_count(pool: &SqlitePool, user_id: u64) -> sqlx::Result<i64> {
+    let row: (i64,) = sqlx::query_as(
+        r#"
+        INSERT INTO activity (user_id, message_count, updated_at)
+        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        ON CONFLICT(user_id) DO UPDATE SET
+            message_count = activity.message_count + 1,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        RETURNING message_count
+        "#,
+    )
+    .bind(user_id as i64)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row.0)
+}
+
+/// Get a user's message count (0 if they have no recorded activity).
+pub async fn get_message_count(pool: &SqlitePool, user_id: u64) -> sqlx::Result<i64> {
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT message_count FROM activity WHERE user_id = ?")
+            .bind(user_id as i64)
+            .fetch_optional(pool)
+            .await?;
+
+    Ok(row.map(|(c,)| c).unwrap_or(0))
+}
+
+/// Fetch message counts for all tracked users as a map (avoids N+1 queries).
+pub async fn get_all_message_counts(pool: &SqlitePool) -> sqlx::Result<HashMap<u64, i64>> {
+    let rows: Vec<ActivityRow> = sqlx::query_as("SELECT user_id, message_count FROM activity")
+        .fetch_all(pool)
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.user_id as u64, r.message_count))
+        .collect())
+}

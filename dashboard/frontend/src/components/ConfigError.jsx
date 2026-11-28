@@ -9,13 +9,20 @@ function ConfigError({ missingKeys }) {
           <ExclamationTriangleIcon className="h-12 w-12 text-red-400 mr-4" />
           <h1 className="text-3xl font-bold text-red-400">Configuration Error</h1>
         </div>
-        <p className="text-lg mb-4">The bot failed to start due to missing or invalid configuration. Please resolve the following issues in your <code>config.py</code> or <code>.env</code> file:</p>
+        <p className="text-lg mb-4">
+          The bot could not connect to Discord because required environment variables are missing or still set to placeholder values. Please update your{' '}
+          <code className="text-yellow-200">.env</code> file (see <code className="text-yellow-200">.env.example</code>):
+        </p>
         <ul className="list-disc list-inside bg-gray-900 p-4 rounded-md space-y-2">
-          {missingKeys.map(key => (
-            <li key={key} className="font-mono text-yellow-300">{key}</li>
+          {missingKeys.map((key) => (
+            <li key={key} className="font-mono text-yellow-300">
+              {key}
+            </li>
           ))}
         </ul>
-        <p className="mt-6 text-gray-400">After correcting the configuration, please restart the bot.</p>
+        <p className="mt-6 text-gray-400">
+          After correcting the configuration, restart the bot server and refresh this page.
+        </p>
       </div>
     </div>
   );

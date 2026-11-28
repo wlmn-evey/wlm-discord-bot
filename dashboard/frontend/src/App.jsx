@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Routes, Route } from 'react-router-dom';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
@@ -7,55 +7,150 @@ import WelcomeWagon from './pages/WelcomeWagon';
 import SamReports from './pages/SamReports';
 import Configuration from './pages/Configuration';
 import ConfigError from './components/ConfigError';
+import { apiFetch, apiUrl } from './api';
 
 function App() {
-  const [status, setStatus] = useState({ loading: true, error: null, missingConfig: [] });
+  const [status, setStatus] = useState(null);
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
 
-  useEffect(() => {
-    const fetchStatus = async () => {
-      try {
-        const response = await fetch('http://localhost:8080/api/status');
-        if (!response.ok) {
-          throw new Error(`Network response was not ok: ${response.statusText}`);
+  const authErrorParam = new URLSearchParams(window.location.search).get('auth_error');
+
+  const loadBootstrap = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError(null);
+      const statusData = await apiFetch('/api/status');
+      setStatus(statusData);
+
+      if ((statusData.missing_config || []).length === 0) {
+        try {
+          const me = await apiFetch('/api/auth/me');
+          setUser(me);
+        } catch (authErr) {
+          if (authErr.status === 401) {
+            setUser(null);
+          } else {
+            throw authErr;
+          }
         }
-        const data = await response.json();
-        setStatus({ loading: false, error: null, missingConfig: data.missing_config || [] });
-      } catch (e) {
-        console.error("Failed to fetch bot status:", e);
-        setStatus({ loading: false, error: e.message, missingConfig: [] });
       }
-    };
-
-    fetchStatus();
+    } catch (e) {
+      console.error('Failed to bootstrap dashboard:', e);
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  if (status.loading) {
-    return <div className="bg-gray-900 text-white h-screen flex items-center justify-center">Loading...</div>;
+  useEffect(() => {
+    loadBootstrap();
+  }, [loadBootstrap]);
+
+  const handleLogout = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } finally {
+      setUser(null);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="bg-gray-900 text-white h-screen flex items-center justify-center">
+        Loading WLM Dashboard...
+      </div>
+    );
   }
 
-  if (status.error) {
-    return <div className="bg-gray-900 text-white h-screen flex items-center justify-center">Error: {status.error}</div>;
+  if (error) {
+    return (
+      <div className="bg-gray-900 text-white h-screen flex flex-col items-center justify-center p-6">
+        <div className="bg-gray-800 border border-red-500 rounded-lg p-6 max-w-lg w-full">
+          <h1 className="text-xl font-bold text-red-400 mb-2">Backend Unreachable</h1>
+          <p className="text-gray-300 mb-4">Could not reach the bot API: {error}</p>
+          <button
+            onClick={loadBootstrap}
+            className="bg-indigo-600 hover:bg-indigo-500 text-white font-semibold px-4 py-2 rounded"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
   }
 
-  if (status.missingConfig.length > 0) {
-    return <ConfigError missingKeys={status.missingConfig} />;
+  if (status && (status.missing_config || []).length > 0) {
+    return <ConfigError missingKeys={status.missing_config} />;
+  }
+
+  if (status && status.auth_required && !user) {
+    return (
+      <div className="min-h-screen bg-gray-900 text-white flex items-center justify-center p-4">
+        <div className="bg-gray-800 border border-gray-700 rounded-xl shadow-xl p-8 max-w-md w-full text-center">
+          <h1 className="text-2xl font-bold mb-2">WLM Staff Dashboard</h1>
+          <p className="text-gray-400 mb-6">
+            Sign in with your Discord staff account to manage Welcome Wagon, SAM Reports, and bot settings.
+          </p>
+
+          {authErrorParam === 'unauthorized' && (
+            <div className="mb-4 p-3 rounded bg-red-900/50 border border-red-500 text-red-200 text-sm">
+              Your Discord account does not have a configured staff role in this server.
+            </div>
+          )}
+          {authErrorParam === 'cancelled' && (
+            <div className="mb-4 p-3 rounded bg-yellow-900/50 border border-yellow-600 text-yellow-200 text-sm">
+              Discord sign-in was cancelled.
+            </div>
+          )}
+
+          {status.oauth_configured ? (
+            <a
+              href={apiUrl('/api/auth/login')}
+              className="inline-block w-full bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-3 px-4 rounded-lg transition"
+            >
+              Sign in with Discord
+            </a>
+          ) : (
+            <div className="text-left bg-gray-900 border border-yellow-600/60 rounded-lg p-4 text-sm text-gray-300 space-y-2">
+              <p className="font-semibold text-yellow-300">Discord OAuth2 not configured yet</p>
+              <p>
+                Set <code className="text-yellow-200">DISCORD_CLIENT_ID</code>,{' '}
+                <code className="text-yellow-200">DISCORD_CLIENT_SECRET</code>, and{' '}
+                <code className="text-yellow-200">DISCORD_REDIRECT_URI</code> in <code>.env</code>,
+                or set <code className="text-yellow-200">DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL=true</code>{' '}
+                for local <code>127.0.0.1</code> development.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    );
   }
 
   return (
-    <div className="flex h-screen bg-gray-900 text-white">
+    <div className="flex h-screen bg-gray-900 text-white overflow-hidden">
       <Sidebar />
-      <div className="flex flex-col flex-1">
-        <Header />
-        <Routes>
-          <Route path="/" element={<Dashboard />} />
-          <Route path="/welcome-wagon" element={<WelcomeWagon />} />
-          <Route path="/sam-reports" element={<SamReports />} />
-          <Route path="/configuration" element={<Configuration />} />
-        </Routes>
+      <div className="flex flex-col flex-1 min-w-0">
+        <Header status={status} user={user} onLogout={handleLogout} />
+        {status && !status.logged_in && (
+          <div className="bg-yellow-900/60 border-b border-yellow-700 px-6 py-2 text-sm text-yellow-200">
+            Bot is currently disconnected from Discord.
+            {status.last_error ? ` Last error: ${status.last_error}` : ''}
+          </div>
+        )}
+        <div className="flex-1 overflow-y-auto">
+          <Routes>
+            <Route path="/" element={<Dashboard />} />
+            <Route path="/welcome-wagon" element={<WelcomeWagon />} />
+            <Route path="/sam-reports" element={<SamReports />} />
+            <Route path="/configuration" element={<Configuration />} />
+          </Routes>
+        </div>
       </div>
     </div>
   );
 }
 
 export default App;
-

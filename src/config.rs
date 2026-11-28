@@ -1,0 +1,288 @@
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+
+use regex::Regex;
+
+pub const PLACEHOLDER_ID: u64 = 1_234_567_890;
+pub const DEFAULT_PRONOUN_REGEX: &str = r"\(.*\/.*\)";
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    // Discord Bot
+    pub discord_bot_token: Option<String>,
+    pub guild_id: Option<u64>,
+    pub bot_owner_ids: HashSet<u64>,
+
+    // Member Approval
+    pub approval_waiting_room_channel_id: Option<u64>,
+    pub approval_unapproved_role_id: Option<u64>,
+    pub approval_member_role_id: Option<u64>,
+    pub pronoun_regex: String,
+
+    // Welcome Wagon
+    pub welcome_wagon_role_id: Option<u64>,
+    pub welcome_new_in_town_role_id: Option<u64>,
+    pub welcome_wagon_report_channel_id: Option<u64>,
+    pub welcome_graduation_threshold: i64,
+
+    // Flag Moderation
+    pub flag_moderator_role_ids: HashSet<u64>,
+    pub flag_notify_user_ids: Vec<u64>,
+
+    // Database & Logging
+    pub database_url: String,
+    pub log_dir: String,
+
+    // Dashboard HTTP API
+    pub api_bind_addr: SocketAddr,
+    pub dashboard_origin: String,
+    pub static_frontend_dir: Option<String>,
+
+    // Dashboard Discord OAuth2 Auth
+    pub discord_client_id: Option<String>,
+    pub discord_client_secret: Option<String>,
+    pub discord_redirect_uri: Option<String>,
+    pub session_secret: Option<String>,
+    pub dashboard_staff_role_ids: HashSet<u64>,
+    pub dashboard_allow_unauthenticated_local: bool,
+
+    // Optional Google Sheets Sync (SAM)
+    pub gcp_service_account_path: Option<String>,
+    pub gsheet_spreadsheet_id: Option<String>,
+    pub gsheet_worksheet_name: String,
+}
+
+impl AppConfig {
+    /// Load configuration from process environment variables.
+    pub fn from_env() -> Self {
+        let env_map: HashMap<String, String> = std::env::vars().collect();
+        Self::from_map(&env_map)
+    }
+
+    /// Deterministic constructor for unit tests.
+    pub fn from_map(env: &HashMap<String, String>) -> Self {
+        let get = |key: &str| -> Option<String> {
+            env.get(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        let discord_bot_token = get("DISCORD_BOT_TOKEN").filter(|t| t != "your_bot_token_here");
+
+        let guild_id = parse_valid_id(get("GUILD_ID").as_deref());
+        let bot_owner_ids: HashSet<u64> = parse_id_list(get("BOT_OWNER_IDS").as_deref())
+            .into_iter()
+            .collect();
+
+        let approval_waiting_room_channel_id =
+            parse_valid_id(get("APPROVAL_WAITING_ROOM_CHANNEL_ID").as_deref());
+        let approval_unapproved_role_id =
+            parse_valid_id(get("APPROVAL_UNAPPROVED_ROLE_ID").as_deref());
+        let approval_member_role_id = parse_valid_id(get("APPROVAL_MEMBER_ROLE_ID").as_deref());
+        let pronoun_regex =
+            get("PRONOUN_REGEX").unwrap_or_else(|| DEFAULT_PRONOUN_REGEX.to_string());
+
+        let welcome_wagon_role_id = parse_valid_id(get("WELCOME_WAGON_ROLE_ID").as_deref());
+        let welcome_new_in_town_role_id =
+            parse_valid_id(get("WELCOME_NEW_IN_TOWN_ROLE_ID").as_deref());
+        let welcome_wagon_report_channel_id =
+            parse_valid_id(get("WELCOME_WAGON_REPORT_CHANNEL_ID").as_deref());
+        let welcome_graduation_threshold = get("WELCOME_GRADUATION_THRESHOLD")
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(50);
+
+        let flag_moderator_role_ids: HashSet<u64> =
+            parse_id_list(get("FLAG_MODERATOR_ROLE_IDS").as_deref())
+                .into_iter()
+                .collect();
+        let flag_notify_user_ids = parse_id_list(get("FLAG_NOTIFY_USER_IDS").as_deref());
+
+        let database_url =
+            get("DATABASE_URL").unwrap_or_else(|| "sqlite://data/bot.db?mode=rwc".to_string());
+        let log_dir = get("LOG_DIR").unwrap_or_else(|| "data".to_string());
+
+        let api_bind_addr = get("API_BIND_ADDR")
+            .and_then(|v| v.parse::<SocketAddr>().ok())
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8080)));
+        let dashboard_origin =
+            get("DASHBOARD_ORIGIN").unwrap_or_else(|| "http://localhost:5173".to_string());
+        let static_frontend_dir = get("STATIC_FRONTEND_DIR");
+
+        let discord_client_id = get("DISCORD_CLIENT_ID");
+        let discord_client_secret = get("DISCORD_CLIENT_SECRET");
+        let discord_redirect_uri = get("DISCORD_REDIRECT_URI");
+        let session_secret = get("SESSION_SECRET");
+
+        let mut dashboard_staff_role_ids: HashSet<u64> =
+            parse_id_list(get("DASHBOARD_STAFF_ROLE_IDS").as_deref())
+                .into_iter()
+                .collect();
+        if dashboard_staff_role_ids.is_empty() {
+            dashboard_staff_role_ids.extend(&flag_moderator_role_ids);
+            if let Some(ww_role) = welcome_wagon_role_id {
+                dashboard_staff_role_ids.insert(ww_role);
+            }
+        }
+
+        let dashboard_allow_unauthenticated_local = get("DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
+        let gcp_service_account_path = get("GCP_SERVICE_ACCOUNT_PATH");
+        let gsheet_spreadsheet_id = get("GSHEET_SPREADSHEET_ID");
+        let gsheet_worksheet_name =
+            get("GSHEET_WORKSHEET_NAME").unwrap_or_else(|| "Channel Scores".to_string());
+
+        Self {
+            discord_bot_token,
+            guild_id,
+            bot_owner_ids,
+            approval_waiting_room_channel_id,
+            approval_unapproved_role_id,
+            approval_member_role_id,
+            pronoun_regex,
+            welcome_wagon_role_id,
+            welcome_new_in_town_role_id,
+            welcome_wagon_report_channel_id,
+            welcome_graduation_threshold,
+            flag_moderator_role_ids,
+            flag_notify_user_ids,
+            database_url,
+            log_dir,
+            api_bind_addr,
+            dashboard_origin,
+            static_frontend_dir,
+            discord_client_id,
+            discord_client_secret,
+            discord_redirect_uri,
+            session_secret,
+            dashboard_staff_role_ids,
+            dashboard_allow_unauthenticated_local,
+            gcp_service_account_path,
+            gsheet_spreadsheet_id,
+            gsheet_worksheet_name,
+        }
+    }
+
+    /// Return a list of missing or placeholder configuration keys preventing full bot startup.
+    pub fn validate(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+
+        if self.discord_bot_token.is_none() {
+            missing.push("DISCORD_BOT_TOKEN".to_string());
+        }
+        if self.guild_id.is_none() {
+            missing.push("GUILD_ID".to_string());
+        }
+        if self.approval_waiting_room_channel_id.is_none() {
+            missing.push("APPROVAL_WAITING_ROOM_CHANNEL_ID".to_string());
+        }
+        if self.approval_unapproved_role_id.is_none() {
+            missing.push("APPROVAL_UNAPPROVED_ROLE_ID".to_string());
+        }
+        if self.approval_member_role_id.is_none() {
+            missing.push("APPROVAL_MEMBER_ROLE_ID".to_string());
+        }
+        if self.welcome_wagon_role_id.is_none() {
+            missing.push("WELCOME_WAGON_ROLE_ID".to_string());
+        }
+        if self.welcome_new_in_town_role_id.is_none() {
+            missing.push("WELCOME_NEW_IN_TOWN_ROLE_ID".to_string());
+        }
+        if self.flag_moderator_role_ids.is_empty() {
+            missing.push("FLAG_MODERATOR_ROLE_IDS".to_string());
+        }
+        if self.flag_notify_user_ids.is_empty() {
+            missing.push("FLAG_NOTIFY_USER_IDS".to_string());
+        }
+        if Regex::new(&self.pronoun_regex).is_err() {
+            missing.push("PRONOUN_REGEX (invalid regex)".to_string());
+        }
+
+        missing
+    }
+
+    pub fn oauth_configured(&self) -> bool {
+        self.discord_client_id.is_some()
+            && self.discord_client_secret.is_some()
+            && self.discord_redirect_uri.is_some()
+    }
+
+    pub fn is_loopback_bind(&self) -> bool {
+        self.api_bind_addr.ip().is_loopback()
+    }
+}
+
+fn parse_valid_id(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&id| id > 0 && id != PLACEHOLDER_ID)
+}
+
+fn parse_id_list(raw: Option<&str>) -> Vec<u64> {
+    raw.unwrap_or_default()
+        .split(',')
+        .filter_map(|part| parse_valid_id(Some(part)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_env_reports_all_required_keys() {
+        let cfg = AppConfig::from_map(&HashMap::new());
+        let missing = cfg.validate();
+        assert!(missing.contains(&"DISCORD_BOT_TOKEN".to_string()));
+        assert!(missing.contains(&"GUILD_ID".to_string()));
+        assert!(missing.contains(&"APPROVAL_WAITING_ROOM_CHANNEL_ID".to_string()));
+        assert!(missing.contains(&"FLAG_MODERATOR_ROLE_IDS".to_string()));
+        assert!(missing.contains(&"FLAG_NOTIFY_USER_IDS".to_string()));
+        assert_eq!(missing.len(), 9);
+    }
+
+    #[test]
+    fn placeholder_values_are_treated_as_missing() {
+        let mut map = HashMap::new();
+        map.insert("DISCORD_BOT_TOKEN".into(), "your_bot_token_here".into());
+        map.insert("GUILD_ID".into(), PLACEHOLDER_ID.to_string());
+        map.insert("FLAG_MODERATOR_ROLE_IDS".into(), PLACEHOLDER_ID.to_string());
+        let cfg = AppConfig::from_map(&map);
+        let missing = cfg.validate();
+        assert!(missing.contains(&"DISCORD_BOT_TOKEN".to_string()));
+        assert!(missing.contains(&"GUILD_ID".to_string()));
+        assert!(missing.contains(&"FLAG_MODERATOR_ROLE_IDS".to_string()));
+    }
+
+    #[test]
+    fn valid_config_passes_validation() {
+        let mut map = HashMap::new();
+        map.insert("DISCORD_BOT_TOKEN".into(), "real-token".into());
+        map.insert("GUILD_ID".into(), "111111111111111111".into());
+        map.insert("APPROVAL_WAITING_ROOM_CHANNEL_ID".into(), "222".into());
+        map.insert("APPROVAL_UNAPPROVED_ROLE_ID".into(), "333".into());
+        map.insert("APPROVAL_MEMBER_ROLE_ID".into(), "444".into());
+        map.insert("WELCOME_WAGON_ROLE_ID".into(), "555".into());
+        map.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "666".into());
+        map.insert("FLAG_MODERATOR_ROLE_IDS".into(), "777,888".into());
+        map.insert("FLAG_NOTIFY_USER_IDS".into(), "999".into());
+
+        let cfg = AppConfig::from_map(&map);
+        assert!(cfg.validate().is_empty());
+        assert_eq!(cfg.flag_moderator_role_ids.len(), 2);
+        assert!(cfg.dashboard_staff_role_ids.contains(&555));
+        assert!(cfg.dashboard_staff_role_ids.contains(&777));
+    }
+
+    #[test]
+    fn invalid_pronoun_regex_is_flagged() {
+        let mut map = HashMap::new();
+        map.insert("PRONOUN_REGEX".into(), "[unclosed".into());
+        let cfg = AppConfig::from_map(&map);
+        assert!(
+            cfg.validate()
+                .contains(&"PRONOUN_REGEX (invalid regex)".to_string())
+        );
+    }
+}
