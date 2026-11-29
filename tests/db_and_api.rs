@@ -1069,3 +1069,48 @@ async fn round2_hardening_worksheet_cap_https_origin_normalize_reason_and_bad_qu
         .unwrap();
     assert_eq!(http_downgrade.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn spa_fallback_receives_security_headers_and_csp() {
+    let tmp = std::env::temp_dir().join(format!("wlm-spa-test-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("index.html"),
+        "<!doctype html><html><body><div id=\"root\"></div></body></html>",
+    )
+    .unwrap();
+
+    let pool = test_pool().await;
+    let mut env = HashMap::new();
+    env.insert(
+        "STATIC_FRONTEND_DIR".into(),
+        tmp.to_string_lossy().into_owned(),
+    );
+    let state = AppState::new(
+        pool,
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let router = api::build_router(state);
+
+    let resp = router
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csp = resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .expect("SPA fallback must receive Content-Security-Policy header")
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("script-src 'self'"));
+    assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+    assert_eq!(
+        resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+}

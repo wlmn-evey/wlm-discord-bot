@@ -104,13 +104,10 @@ pub fn build_router(state: AppState) -> Router {
             csrf_protection_middleware,
         ));
 
-    let mut router = Router::new()
-        .nest("/api", api_router)
-        .layer(middleware::from_fn(security_headers_middleware))
-        .layer(cors)
-        .layer(TraceLayer::new_for_http())
-        .with_state(state.clone());
+    let mut router = Router::new().nest("/api", api_router);
 
+    // Attach the static SPA fallback BEFORE outer middleware layers so security headers
+    // (including Content-Security-Policy, X-Frame-Options, nosniff) apply to `/` and `/assets/*` too.
     if let Some(dir) = &state.config.static_frontend_dir {
         let dir_path = PathBuf::from(dir);
         let index_path = dir_path.join("index.html");
@@ -121,6 +118,10 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     router
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
 }
 
 /// CSRF guard on all mutating `/api/*` requests (`POST`, `PUT`, `PATCH`, `DELETE`):
