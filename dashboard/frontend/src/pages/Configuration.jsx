@@ -28,6 +28,7 @@ function formFromConfig(cfg) {
   return {
     welcome_graduation_threshold: String(cfg.welcome_graduation_threshold ?? 50),
     welcome_wagon_report_channel_id: cfg.welcome_wagon_report_channel_id || '',
+    welcome_celebration_channel_id: cfg.welcome_celebration_channel_id || '',
     pronoun_regex: cfg.pronoun_regex || '',
     pronoun_format_hint: cfg.pronoun_format_hint || '',
     mod_log_channel_id: cfg.mod_log_channel_id || '',
@@ -119,6 +120,7 @@ function Configuration({ user, onDirtyChange }) {
       const payload = {
         welcome_graduation_threshold: thresholdNum,
         welcome_wagon_report_channel_id: form.welcome_wagon_report_channel_id || null,
+        welcome_celebration_channel_id: form.welcome_celebration_channel_id || null,
         pronoun_regex: form.pronoun_regex,
         pronoun_format_hint: form.pronoun_format_hint.trim() || null,
         mod_log_channel_id: form.mod_log_channel_id || null,

@@ -11,8 +11,9 @@ use crate::bot::{BotContext, BotError};
 
 use super::events::build_custom_pronoun_modal;
 use super::pronouns::{
-    apply_pronouns_and_approve, build_pronoun_nickname, extract_existing_pronouns,
-    format_pronoun_reply, post_waiting_room_panel, pronoun_buttons_row, resolve_pronoun_config,
+    apply_pronouns_and_approve, autocomplete_pronoun_presets, build_pronoun_nickname,
+    extract_existing_pronouns, format_pronoun_reply, post_waiting_room_panel, pronoun_buttons_row,
+    resolve_pronoun_config,
 };
 use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked};
 
@@ -21,6 +22,7 @@ use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked};
 pub async fn pronouns(
     ctx: BotContext<'_>,
     #[description = "Pronouns to set right away (like she/her or they/them)"]
+    #[autocomplete = "autocomplete_pronoun_presets"]
     #[max_length = 20]
     pronouns: Option<String>,
     #[description = "Shorter preferred name to use in your nickname"]
@@ -123,6 +125,7 @@ pub async fn approve(
     ctx: BotContext<'_>,
     #[description = "Member to approve"] member: Member,
     #[description = "Pronouns to add to their nickname before approving"]
+    #[autocomplete = "autocomplete_pronoun_presets"]
     #[max_length = 20]
     pronouns: Option<String>,
     #[description = "Shorter preferred name if their nickname is too long"]
@@ -173,13 +176,32 @@ pub async fn approve(
         return Ok(());
     }
 
+    let (re, hint) = resolve_pronoun_config(&ctx.data(), guild_id).await;
+    let already_matches_pronouns = member
+        .nick
+        .as_deref()
+        .or(member.user.global_name.as_deref())
+        .is_some_and(|n| re.is_match(n));
+
     // Enforce role hierarchy before modifying another member's nickname.
+    // If they already have valid pronouns in their display name, skip the nickname edit and
+    // still allow role approval to go through cleanly.
+    let mut skip_nick_edit = false;
+    let mut nick_warning: Option<String> = None;
     if pronouns.is_some()
         && let Err(msg) = check_hierarchy(ctx, guild_id, &member).await
     {
-        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
-            .await?;
-        return Ok(());
+        if already_matches_pronouns {
+            skip_nick_edit = true;
+            nick_warning = Some(
+                "ℹ️ Kept their existing nickname (it already includes pronouns), and approved their roles.\n"
+                    .to_string(),
+            );
+        } else {
+            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                .await?;
+            return Ok(());
+        }
     }
 
     ctx.defer_ephemeral().await?;
@@ -194,10 +216,8 @@ pub async fn approve(
         return Ok(());
     };
 
-    let (re, hint) = resolve_pronoun_config(&ctx.data(), guild_id).await;
     let mut updated_nick: Option<String> = None;
-    let mut nick_warning: Option<String> = None;
-    if let Some(ref p) = pronouns {
+    if !skip_nick_edit && let Some(ref p) = pronouns {
         let fallback_name = member
             .user
             .global_name

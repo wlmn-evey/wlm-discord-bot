@@ -70,6 +70,11 @@ pub struct AppState {
     /// Tracks recent bot-initiated bans/unbans `(guild_id, user_id, is_ban)` so native audit-log
     /// listeners never duplicate `/ban` or `/unban` entries.
     pub recent_bot_ban_events: Arc<DashMap<(u64, u64, bool), Instant>>,
+    /// Tracks waiting-room join greeting `(channel_id, message_id, posted_at)` per user so
+    /// approval, leaves, or bans can tidy up their old waiting-room card automatically.
+    pub waiting_room_greetings: Arc<DashMap<u64, (u64, u64, Instant)>>,
+    /// Rate-limits proactive grace-window DMs when an approved member removes their pronouns.
+    pub pronoun_warning_cooldowns: Arc<DashMap<u64, Instant>>,
 }
 
 impl AppState {
@@ -104,6 +109,8 @@ impl AppState {
             tomato_target_cooldowns: Arc::new(DashMap::new()),
             tomato_active_duels: Arc::new(DashSet::new()),
             recent_bot_ban_events: Arc::new(DashMap::new()),
+            waiting_room_greetings: Arc::new(DashMap::new()),
+            pronoun_warning_cooldowns: Arc::new(DashMap::new()),
         }
     }
 

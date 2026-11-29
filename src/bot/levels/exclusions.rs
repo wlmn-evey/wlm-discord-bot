@@ -1,0 +1,461 @@
+use poise::serenity_prelude as serenity;
+use serenity::{
+    ChannelId, ChannelType, Color, CreateAllowedMentions, CreateModal, CreateRadioGroupOption,
+    CreateSelectMenu, CreateSelectMenuKind, GenericChannelId, GuildChannel, GuildId, Permissions,
+};
+
+use crate::bot::moderation::{
+    ModLogCard, invoker_display_name, resolve_live_member, send_mod_log_v2,
+};
+use crate::bot::ui::{
+    ModalValues, container, defer_modal_ephemeral, divider, modal_note, modal_radio,
+    modal_select_menu, open_command_modal, reply_modal_ephemeral, safe_v2_text, send_v2_deferred,
+    text,
+};
+use crate::bot::{BotContext, BotError};
+use crate::db;
+use crate::db::settings::{GuildSettingsRow, SamExclusionTarget};
+
+use super::admin::is_admin_or_owner;
+
+const FIELD_XP_EXCL_ACTION: &str = "xp_excl_action";
+const FIELD_XP_EXCL_TARGET: &str = "xp_excl_target";
+const EXCL_MODAL_WAIT_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum XpExcludeAction {
+    #[name = "Add channel/category to no-XP list"]
+    Add,
+    #[name = "Remove channel/category from no-XP list"]
+    Remove,
+    #[name = "List all no-XP channels & categories"]
+    List,
+}
+
+/// Check whether a channel (or its thread parent / category) is excluded from earning chat XP.
+pub(super) fn is_channel_xp_excluded(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    channel_id: GenericChannelId,
+    settings: Option<&GuildSettingsRow>,
+) -> bool {
+    let Some(settings) = settings else {
+        return false;
+    };
+    let excl_channels = settings.excluded_xp_channels();
+    let excl_categories = settings.excluded_xp_categories();
+    if excl_channels.is_empty() && excl_categories.is_empty() {
+        return false;
+    }
+
+    let raw_id = channel_id.get();
+    if excl_channels.contains(&raw_id) {
+        return true;
+    }
+    cache.guild(guild_id).is_some_and(|guild| {
+        if let Some(ch) = guild.viewable_channels.get(&ChannelId::new(raw_id)) {
+            return ch
+                .parent_id
+                .is_some_and(|cat| excl_categories.contains(&cat.get()));
+        }
+        if let Some(th) = guild.threads.iter().find(|t| t.id.get() == raw_id) {
+            if excl_channels.contains(&th.parent_id.get()) {
+                return true;
+            }
+            return guild
+                .viewable_channels
+                .get(&th.parent_id)
+                .and_then(|parent| parent.parent_id)
+                .is_some_and(|cat| excl_categories.contains(&cat.get()));
+        }
+        false
+    })
+}
+
+fn format_exclusion_list(channels: &[u64], categories: &[u64]) -> String {
+    let mut parts = Vec::new();
+    if !channels.is_empty() {
+        let list = channels
+            .iter()
+            .map(|id| format!("<#{id}>"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("**Excluded Channels:** {list}"));
+    }
+    if !categories.is_empty() {
+        let list = categories
+            .iter()
+            .map(|id| format!("<#{id}>"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("**Excluded Categories:** {list}"));
+    }
+    if parts.is_empty() {
+        "No channels or categories are excluded from earning XP right now (only the waiting room is skipped automatically).".to_string()
+    } else {
+        parts.join("\n")
+    }
+}
+
+/// Add, remove, or list channels & categories where chat messages won't award XP (Admin)
+#[poise::command(slash_command, guild_only, rename = "exclude")]
+pub async fn xp_exclude(
+    ctx: BotContext<'_>,
+    #[description = "Add, remove, or list no-XP channels (leave blank to open a form)"]
+    action: Option<XpExcludeAction>,
+    #[description = "Text channel or category to add or remove"] channel: Option<GuildChannel>,
+) -> Result<(), BotError> {
+    if !is_admin_or_owner(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only admins can change XP exclusion channels.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+
+    if matches!(action, Some(XpExcludeAction::List)) {
+        ctx.defer_ephemeral().await?;
+        let settings = db::settings::get_guild_settings(&ctx.data().pool, guild_id.get()).await?;
+        let mut chs: Vec<u64> = settings
+            .as_ref()
+            .map(|s| s.excluded_xp_channels().into_iter().collect())
+            .unwrap_or_default();
+        let mut cats: Vec<u64> = settings
+            .as_ref()
+            .map(|s| s.excluded_xp_categories().into_iter().collect())
+            .unwrap_or_default();
+        chs.sort();
+        cats.sort();
+        let card = vec![container(
+            Color::from_rgb(99, 102, 241),
+            vec![
+                text("## 🚫 No-XP Channels & Categories"),
+                divider(),
+                text(safe_v2_text(&format_exclusion_list(&chs, &cats), 3_400)),
+            ],
+        )];
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
+    if let (Some(act), Some(ch)) = (action, channel.as_ref()) {
+        if ch.base.guild_id != guild_id {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content("Please pick a channel or category in this server.")
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        let target = if ch.base.kind == ChannelType::Category {
+            SamExclusionTarget::Category
+        } else {
+            SamExclusionTarget::Channel
+        };
+        let add = matches!(act, XpExcludeAction::Add);
+        ctx.defer_ephemeral().await?;
+        let res = db::settings::mutate_xp_exclusion(
+            &ctx.data().pool,
+            guild_id.get(),
+            target,
+            ch.id.get(),
+            add,
+        )
+        .await?;
+        let verb = if add { "Added" } else { "Removed" };
+        let summary = if res.changed {
+            format!(
+                "✅ {verb} <#{}> {} the no-XP list.",
+                ch.id.get(),
+                if add { "to" } else { "from" }
+            )
+        } else {
+            format!(
+                "ℹ️ <#{}> was {} on the no-XP list.",
+                ch.id.get(),
+                if add { "already" } else { "not" }
+            )
+        };
+        ctx.send(
+            poise::CreateReply::default()
+                .content(safe_v2_text(
+                    &format!(
+                        "{summary}\n\n{}",
+                        format_exclusion_list(&res.channels, &res.categories)
+                    ),
+                    1_800,
+                ))
+                .ephemeral(true)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Open interactive Modals V2 dialog with ChannelSelect (Text + News + Category)
+    let modal_id = format!("xp_excl_modal_{}", ctx.id());
+    let default_add = !matches!(action, Some(XpExcludeAction::Remove));
+    let default_channels = channel
+        .as_ref()
+        .filter(|ch| {
+            ch.base.guild_id == guild_id
+                && matches!(
+                    ch.base.kind,
+                    ChannelType::Text | ChannelType::News | ChannelType::Category
+                )
+        })
+        .map(|ch| vec![ch.id.widen()].into());
+    let modal = CreateModal::new(&modal_id, "XP Excluded Channels").components(vec![
+        modal_note("Messages in excluded channels, their threads, and excluded categories won't award chat XP."),
+        modal_radio(
+            "Action",
+            "Choose whether to add or remove this channel/category from the no-XP list.",
+            FIELD_XP_EXCL_ACTION,
+            vec![
+                CreateRadioGroupOption::new("Add to no-XP list", "add")
+                    .default_selection(default_add),
+                CreateRadioGroupOption::new("Remove from no-XP list", "remove")
+                    .default_selection(!default_add),
+            ],
+            true,
+        ),
+        modal_select_menu(
+            "Channel or Category",
+            "Pick a channel or category to update.",
+            CreateSelectMenu::new(
+                FIELD_XP_EXCL_TARGET,
+                CreateSelectMenuKind::Channel {
+                    channel_types: Some(
+                        vec![ChannelType::Text, ChannelType::News, ChannelType::Category].into(),
+                    ),
+                    default_channels,
+                },
+            )
+            .placeholder("Choose a channel or category...")
+            .min_values(1)
+            .max_values(1)
+            .required(true),
+        ),
+    ]);
+
+    let Some(modal_sub) = open_command_modal(ctx, &modal_id, modal, EXCL_MODAL_WAIT_SECS).await?
+    else {
+        return Ok(());
+    };
+    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
+        return Ok(());
+    }
+
+    let state = ctx.data();
+    let still_admin = modal_sub.guild_id == Some(guild_id)
+        && (state.config.bot_owner_ids.contains(&ctx.author().id.get())
+            || resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
+                .await
+                .is_some_and(|m| {
+                    ctx.cache().guild(guild_id).is_some_and(|g| {
+                        g.owner_id == m.user.id || g.member_permissions(&m).administrator()
+                    })
+                }));
+    if !still_admin {
+        reply_modal_ephemeral(
+            ctx.http(),
+            &modal_sub,
+            "Your admin permissions changed, so nothing was updated.",
+        )
+        .await;
+        return Ok(());
+    }
+
+    let vals = ModalValues::extract(&modal_sub.data.components);
+    let add = vals.radio(FIELD_XP_EXCL_ACTION).unwrap_or("add") == "add";
+    let Some(target_id) = vals
+        .select_values(FIELD_XP_EXCL_TARGET)
+        .first()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&id| id > 0)
+    else {
+        reply_modal_ephemeral(
+            ctx.http(),
+            &modal_sub,
+            "Please pick a valid channel or category.",
+        )
+        .await;
+        return Ok(());
+    };
+
+    let target_kind = ctx.cache().guild(guild_id).and_then(|g| {
+        g.viewable_channels
+            .get(&ChannelId::new(target_id))
+            .map(|c| {
+                if c.base.kind == ChannelType::Category {
+                    SamExclusionTarget::Category
+                } else {
+                    SamExclusionTarget::Channel
+                }
+            })
+    });
+    let Some(target_kind) = target_kind else {
+        reply_modal_ephemeral(
+            ctx.http(),
+            &modal_sub,
+            "I couldn't find that channel or category in this server.",
+        )
+        .await;
+        return Ok(());
+    };
+
+    let res =
+        db::settings::mutate_xp_exclusion(&state.pool, guild_id.get(), target_kind, target_id, add)
+            .await?;
+    let verb = if add { "Added" } else { "Removed" };
+    let prep = if add { "to" } else { "from" };
+    let msg = if res.changed {
+        format!("✅ {verb} <#{target_id}> {prep} the no-XP list.")
+    } else {
+        format!(
+            "ℹ️ <#{target_id}> was {} on the no-XP list.",
+            if add { "already" } else { "not" }
+        )
+    };
+    reply_modal_ephemeral(
+        ctx.http(),
+        &modal_sub,
+        safe_v2_text(
+            &format!(
+                "{msg}\n\n{}",
+                format_exclusion_list(&res.channels, &res.categories)
+            ),
+            1_800,
+        ),
+    )
+    .await;
+    Ok(())
+}
+
+/// View or update level-up announcement settings right from Discord (Admin)
+#[poise::command(slash_command, guild_only, rename = "settings")]
+pub async fn xp_settings(
+    ctx: BotContext<'_>,
+    #[description = "Turn level-up announcements on or off"] announcements: Option<bool>,
+    #[description = "Dedicated channel for level-up cards (optional)"] channel: Option<
+        GuildChannel,
+    >,
+    #[description = "Reset to announcing in whichever channel the member leveled up in?"]
+    clear_channel: Option<bool>,
+) -> Result<(), BotError> {
+    if !is_admin_or_owner(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only admins can update leveling settings.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+
+    if let Some(ref ch) = channel {
+        if ch.base.guild_id != guild_id
+            || !matches!(ch.base.kind, ChannelType::Text | ChannelType::News)
+        {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content("Please pick a text or announcement channel in this server.")
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        let bot_ok = ctx.cache().guild(guild_id).is_some_and(|g| {
+            g.members.get(&ctx.framework().bot_id()).is_none_or(|bm| {
+                g.user_permissions_in(ch, bm)
+                    .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
+            })
+        });
+        if !bot_ok {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content("I need View Channel and Send Messages in that channel first.")
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    ctx.defer_ephemeral().await?;
+    let existing = db::settings::get_guild_settings(&ctx.data().pool, guild_id.get()).await?;
+    let current_ann = existing
+        .as_ref()
+        .map(|s| s.level_up_announcements)
+        .unwrap_or(true);
+    let current_ch = existing
+        .as_ref()
+        .and_then(|s| s.resolve_opt_u64(s.level_up_channel_id, "level_up_channel_id", None));
+
+    let has_change = announcements.is_some() || channel.is_some() || clear_channel.unwrap_or(false);
+    let (final_ann, final_ch) = if has_change {
+        let next_ann = announcements.unwrap_or(current_ann);
+        let next_ch = if clear_channel.unwrap_or(false) {
+            None
+        } else if let Some(ch) = channel {
+            Some(ch.id.get())
+        } else {
+            current_ch
+        };
+        db::settings::update_level_up_settings(&ctx.data().pool, guild_id.get(), next_ann, next_ch)
+            .await?;
+
+        let actor_name = invoker_display_name(ctx).await;
+        let ch_desc = next_ch
+            .map(|id| format!("<#{id}>"))
+            .unwrap_or_else(|| "Same channel as chat".to_string());
+        let log_card = ModLogCard::new(
+            "✨ Level-Up Settings Updated",
+            Color::from_rgb(99, 102, 241),
+        )
+        .field(
+            "Admin",
+            format!("{actor_name} (<@{}>)", ctx.author().id.get()),
+        )
+        .field("Announcements", if next_ann { "On" } else { "Off" })
+        .field("Channel", ch_desc);
+        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+        (next_ann, next_ch)
+    } else {
+        (current_ann, current_ch)
+    };
+
+    let ch_line = final_ch
+        .map(|id| format!("<#{id}>"))
+        .unwrap_or_else(|| "Same channel where the member chats".to_string());
+    let heading = if has_change {
+        "## ✅ Leveling Settings Updated"
+    } else {
+        "## ✨ Current Leveling Settings"
+    };
+    let card = vec![container(
+        Color::from_rgb(99, 102, 241),
+        vec![
+            text(heading),
+            divider(),
+            text(format!(
+                "• **Level-Up Announcements:** {}\n• **Announcement Channel:** {ch_line}",
+                if final_ann { "On" } else { "Off" }
+            )),
+            text(
+                "-# Use `/xp exclude` for no-XP channels · `/xp rewards` for level milestone roles.",
+            ),
+        ],
+    )];
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+    Ok(())
+}

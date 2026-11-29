@@ -201,10 +201,17 @@ pub(super) async fn execute_single_throw(
 
     let (card_text, footer, buttons) = match throw_back_id {
         Some(tb_id) => {
-            let label = if caught_kind.is_some() {
-                "Throw It Back!"
-            } else {
-                "Throw Back!"
+            let next_kind = match caught_kind {
+                Some(k) => Some(k),
+                None => {
+                    super::throw::pick_fallback_tomato(pool, defender.0.get(), false)
+                        .await
+                        .0
+                }
+            };
+            let (label, emoji_str) = match next_kind {
+                Some(k) => (format!("Throw Back ({})!", k.short_name()), k.emoji()),
+                None => ("Throw Back!".to_string(), "🍅"),
             };
             (
                 final_text.clone(),
@@ -212,7 +219,7 @@ pub(super) async fn execute_single_throw(
                 vec![
                     CreateButton::new(tb_id)
                         .label(label)
-                        .emoji(unicode_emoji("🍅"))
+                        .emoji(unicode_emoji(emoji_str))
                         .style(ButtonStyle::Danger),
                 ],
             )

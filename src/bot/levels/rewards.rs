@@ -1,0 +1,426 @@
+use poise::serenity_prelude as serenity;
+use serenity::{Color, CreateAllowedMentions, GuildId, Role, RoleId, UserId};
+use tracing::{info, warn};
+
+use crate::bot::moderation::{ModLogCard, invoker_display_name, send_mod_log_v2};
+use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
+use crate::bot::{BotContext, BotError};
+use crate::db;
+use crate::db::tomato::TomatoStatField;
+use crate::serde_snowflake::from_db_id;
+use crate::state::AppState;
+
+use super::admin::is_admin_or_owner;
+
+/// Format an integer with ASCII thousand separators (e.g., `12450` -> `"12,450"`).
+pub fn format_with_commas(n: i64) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Grant any milestone level role rewards (and optional Tomato Coin bonuses) crossed between
+/// `old_level` (exclusive) and `new_level` (inclusive). Never fails level-up on missing perms.
+pub(super) async fn grant_level_rewards(
+    ctx: &serenity::Context,
+    guild_id: GuildId,
+    user_id: UserId,
+    old_level: i64,
+    new_level: i64,
+    state: &AppState,
+) -> Vec<String> {
+    let rewards = match db::levels::get_level_rewards_in_range(
+        &state.pool,
+        guild_id.get(),
+        old_level,
+        new_level,
+    )
+    .await
+    {
+        Ok(r) if !r.is_empty() => r,
+        _ => return Vec::new(),
+    };
+
+    let bot_id = ctx.cache.current_user().id;
+    let mut unlocked = Vec::new();
+
+    for reward in rewards {
+        let mut parts = Vec::new();
+        if let Some(role_nz) = from_db_id(reward.role_id) {
+            let role_id = RoleId::new(role_nz.get());
+            let role_assignable = ctx.cache.guild(guild_id).is_some_and(|guild| {
+                let Some(role) = guild.roles.get(&role_id) else {
+                    return false;
+                };
+                if role.id.get() == guild_id.get() || role.managed() {
+                    return false;
+                }
+                let Some(bm) = guild.members.get(&bot_id) else {
+                    return false;
+                };
+                let bot_top = bm
+                    .roles
+                    .iter()
+                    .filter_map(|r| {
+                        guild
+                            .roles
+                            .get(r)
+                            .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
+                    })
+                    .max()
+                    .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
+                let target_rank = (role.position, std::cmp::Reverse(role.id.get()));
+                bot_top > target_rank
+            });
+
+            if role_assignable {
+                let audit = format!("Reached Level {} milestone reward", reward.level);
+                match ctx
+                    .http
+                    .add_member_role(guild_id, user_id, role_id, Some(&audit))
+                    .await
+                {
+                    Ok(()) => {
+                        parts.push(format!("<@&{}>", role_id.get()));
+                        info!(
+                            user_id = user_id.get(),
+                            level = reward.level,
+                            role_id = role_id.get(),
+                            "Granted level milestone role reward"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            user_id = user_id.get(),
+                            role_id = role_id.get(),
+                            error = %err,
+                            "Failed to grant level milestone role"
+                        );
+                    }
+                }
+            } else {
+                warn!(
+                    role_id = role_id.get(),
+                    level = reward.level,
+                    "Skipping unassignable level milestone role (missing, managed, or above bot)"
+                );
+            }
+        }
+
+        if reward.bonus_coins > 0 {
+            match db::tomato::increment_stat(
+                &state.pool,
+                user_id.get(),
+                TomatoStatField::Coins,
+                reward.bonus_coins,
+            )
+            .await
+            {
+                Ok(()) => {
+                    let word = if reward.bonus_coins == 1 {
+                        "Tomato Coin"
+                    } else {
+                        "Tomato Coins"
+                    };
+                    parts.push(format!(
+                        "**+{} {word}**",
+                        format_with_commas(reward.bonus_coins)
+                    ));
+                }
+                Err(err) => {
+                    warn!(
+                        user_id = user_id.get(),
+                        error = %err,
+                        "Failed to grant level milestone bonus coins"
+                    );
+                }
+            }
+        }
+
+        if !parts.is_empty() {
+            unlocked.push(format!(
+                "🎁 **Level {} Reward:** {}",
+                reward.level,
+                parts.join(" + ")
+            ));
+        }
+    }
+
+    unlocked
+}
+
+/// View all configured level role rewards (Admin)
+#[poise::command(slash_command, guild_only, rename = "rewards")]
+pub async fn xp_rewards(ctx: BotContext<'_>) -> Result<(), BotError> {
+    if !is_admin_or_owner(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only admins can manage level rewards.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    ctx.defer_ephemeral().await?;
+
+    let rows = db::levels::list_level_role_rewards(&ctx.data().pool, guild_id.get()).await?;
+    let body = if rows.is_empty() {
+        "No level rewards set up yet. Use `/xp reward-add` to award a role (and optional Tomato Coins!) when members hit a milestone level.".to_string()
+    } else {
+        let lines = rows
+            .iter()
+            .map(|r| {
+                let coins_str = if r.bonus_coins > 0 {
+                    let word = if r.bonus_coins == 1 {
+                        "Tomato Coin"
+                    } else {
+                        "Tomato Coins"
+                    };
+                    format!(" + **{} {word}**", format_with_commas(r.bonus_coins))
+                } else {
+                    String::new()
+                };
+                format!("• **Level {}** → <@&{}>{coins_str}", r.level, r.role_id)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        safe_v2_text(&lines, 3_200)
+    };
+
+    let card = vec![container(
+        Color::GOLD,
+        vec![
+            text("## 🎁 Level Milestone Rewards"),
+            divider(),
+            text(body),
+            text("-# Add or update with `/xp reward-add` · Remove with `/xp reward-remove`."),
+        ],
+    )];
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+    Ok(())
+}
+
+/// Add or update a role (and optional Tomato Coin bonus) granted at a milestone level (Admin)
+#[poise::command(slash_command, guild_only, rename = "reward-add")]
+pub async fn xp_reward_add(
+    ctx: BotContext<'_>,
+    #[description = "Level required to earn this reward (2–386)"]
+    #[min = 2]
+    #[max = 386]
+    level: i64,
+    #[description = "Role to grant when a member reaches this level"] role: Role,
+    #[description = "Optional bonus Tomato Coins to award (0–50,000)"]
+    #[min = 0]
+    #[max = 50_000]
+    bonus_coins: Option<i64>,
+) -> Result<(), BotError> {
+    if !is_admin_or_owner(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only admins can manage level rewards.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    if role.id.get() == guild_id.get() || role.managed() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Pick a regular server role (not `@everyone` or an integration role).")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let bot_id = ctx.framework().bot_id();
+    let actor = ctx.author_member().await;
+    let is_bot_owner = ctx
+        .data()
+        .config
+        .bot_owner_ids
+        .contains(&ctx.author().id.get());
+
+    let hierarchy_check: Result<(), &'static str> = ctx
+        .cache()
+        .guild(guild_id)
+        .map(|guild| {
+            let top_rank = |roles: &[RoleId]| {
+                roles
+                    .iter()
+                    .filter_map(|r| {
+                        guild
+                            .roles
+                            .get(r)
+                            .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
+                    })
+                    .max()
+                    .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
+            };
+            let target_rank = (role.position, std::cmp::Reverse(role.id.get()));
+            let bot_top = guild
+                .members
+                .get(&bot_id)
+                .map(|bm| top_rank(&bm.roles))
+                .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
+            if bot_top <= target_rank {
+                return Err("My highest role needs to sit above that role so I can assign it.");
+            }
+            if !is_bot_owner {
+                let Some(actor_member) = actor.as_ref() else {
+                    return Err(
+                        "Couldn't verify your server roles right now. Try again in a moment.",
+                    );
+                };
+                if actor_member.user.id != guild.owner_id {
+                    let actor_top = top_rank(&actor_member.roles);
+                    if actor_top <= target_rank {
+                        return Err(
+                            "You can't configure a reward role equal to or above your highest role.",
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(
+            "Couldn't verify server roles right now. Try again in a moment.",
+        ));
+
+    if let Err(msg) = hierarchy_check {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
+    ctx.defer_ephemeral().await?;
+    let coins = bonus_coins.unwrap_or(0).clamp(0, 50_000);
+    db::levels::upsert_level_role_reward(
+        &ctx.data().pool,
+        guild_id.get(),
+        level,
+        role.id.get(),
+        coins,
+    )
+    .await?;
+
+    let detail = if coins > 0 {
+        let coin_word = if coins == 1 { "coin" } else { "coins" };
+        format!(
+            "Level {level} reward -> role {} (+{coins} {coin_word})",
+            role.name
+        )
+    } else {
+        format!("Level {level} reward -> role {}", role.name)
+    };
+    let _ = db::moderation::record_action(
+        &ctx.data().pool,
+        guild_id.get(),
+        "config_updated",
+        None,
+        None,
+        ctx.author().id.get(),
+        &detail,
+    )
+    .await;
+
+    let actor_name = invoker_display_name(ctx).await;
+    let card = ModLogCard::new("🎁 Level Reward Saved", Color::GOLD)
+        .field(
+            "Admin",
+            format!("{actor_name} (<@{}>)", ctx.author().id.get()),
+        )
+        .field("Milestone", format!("Level {level}"))
+        .field("Role", format!("<@&{}>", role.id.get()))
+        .field("Bonus Coins", format_with_commas(coins));
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
+
+    let coins_note = if coins > 0 {
+        let coin_word = if coins == 1 {
+            "Tomato Coin"
+        } else {
+            "Tomato Coins"
+        };
+        format!(" and **+{} {coin_word}**", format_with_commas(coins))
+    } else {
+        String::new()
+    };
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!(
+                "✅ Saved! Reaching **Level {level}** now awards <@&{}>{coins_note}.",
+                role.id.get()
+            ))
+            .ephemeral(true)
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Remove a configured level milestone reward (Admin)
+#[poise::command(slash_command, guild_only, rename = "reward-remove")]
+pub async fn xp_reward_remove(
+    ctx: BotContext<'_>,
+    #[description = "Level milestone to remove (2–386)"]
+    #[min = 2]
+    #[max = 386]
+    level: i64,
+) -> Result<(), BotError> {
+    if !is_admin_or_owner(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only admins can manage level rewards.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    ctx.defer_ephemeral().await?;
+
+    let removed =
+        db::levels::delete_level_role_reward(&ctx.data().pool, guild_id.get(), level).await?;
+    if !removed {
+        ctx.say(format!(
+            "There's no reward configured for **Level {level}**."
+        ))
+        .await?;
+        return Ok(());
+    }
+
+    let _ = db::moderation::record_action(
+        &ctx.data().pool,
+        guild_id.get(),
+        "config_updated",
+        None,
+        None,
+        ctx.author().id.get(),
+        &format!("Removed Level {level} role reward"),
+    )
+    .await;
+
+    ctx.say(format!(
+        "🗑️ Removed the **Level {level}** milestone reward."
+    ))
+    .await?;
+    Ok(())
+}

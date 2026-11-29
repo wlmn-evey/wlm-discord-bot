@@ -4,12 +4,15 @@ use poise::serenity_prelude as serenity;
 use serenity::{ChannelId, Color, CreateAllowedMentions, GuildId, RoleId, UserId};
 use tracing::{error, info, warn};
 
-use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
+use crate::bot::ui::{
+    button_row, container, divider, safe_v2_text, text, unicode_emoji, v2_channel_message,
+};
 use crate::db;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 use super::chunk_lines;
+use super::newmembers_actions::BTN_WW_SUGGEST_QUICK_GRAD;
 
 const JOB_SUGGEST_GRADUATES: &str = "suggest_graduates";
 
@@ -164,16 +167,28 @@ pub async fn run_suggest_graduates_once(
         } else {
             format!("## 🎓 Ready to Graduate (part {})", idx + 1)
         };
-        let card = vec![container(
-            Color::GOLD,
-            vec![
-                text(format!(
-                    "{title}\nThese New In Town members have hit **{threshold}+ messages**! Run `/newmembers` (with Quick Graduate), `/graduate @member`, or use the dashboard when you're ready:"
-                )),
-                divider(),
-                text(safe_v2_text(&chunk, 3_500)),
-            ],
-        )];
+        let intro_subject = if total_suggested == 1 {
+            "This New In Town member has"
+        } else {
+            "These New In Town members have"
+        };
+        let mut children = vec![
+            text(format!(
+                "{title}\n{intro_subject} hit **{threshold}+ messages**! Tap **Quick Graduate** below, run `/newmembers`, or use the dashboard:"
+            )),
+            divider(),
+            text(safe_v2_text(&chunk, 3_400)),
+        ];
+        if idx == 0 {
+            children.push(divider());
+            children.push(button_row(vec![
+                serenity::CreateButton::new(BTN_WW_SUGGEST_QUICK_GRAD)
+                    .label("Quick Graduate")
+                    .emoji(unicode_emoji("🎓"))
+                    .style(serenity::ButtonStyle::Success),
+            ]));
+        }
+        let card = vec![container(Color::GOLD, children)];
 
         report_channel
             .widen()

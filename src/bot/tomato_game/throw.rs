@@ -53,7 +53,7 @@ async fn autocomplete_tomato_items<'a>(
     serenity::CreateAutocompleteResponse::new().set_choices(choices_vec)
 }
 
-async fn pick_fallback_tomato(
+pub(super) async fn pick_fallback_tomato(
     pool: &sqlx::SqlitePool,
     user_id: u64,
     allow_golden: bool,

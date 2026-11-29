@@ -122,7 +122,7 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
                 Format: {form.pronoun_format_hint?.trim() || 'Name (pronoun/pronoun)'}
               </p>
               <div className="flex flex-wrap gap-1.5 pt-1">
-                {['she/her', 'he/him', 'they/them', 'she/they', '✨ Custom'].map((btn) => (
+                {['she/her', 'he/him', 'they/them', 'she/they', '✨ Choose / Custom'].map((btn) => (
                   <span
                     key={btn}
                     className={`px-2 py-1 rounded text-[11px] font-medium ${
@@ -166,6 +166,9 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
                 {form.welcome_wagon_report_channel_id
                   ? `Posted daily in #${channelLabel(form.welcome_wagon_report_channel_id, 'welcome-wagon')}.`
                   : 'No report channel selected yet, so daily posts are paused.'}
+                {form.welcome_celebration_channel_id
+                  ? ` Graduation celebrations go to #${channelLabel(form.welcome_celebration_channel_id, 'celebrations')}.`
+                  : ''}
               </p>
             </DiscordFrame>
           )}

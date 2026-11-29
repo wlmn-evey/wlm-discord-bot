@@ -75,7 +75,7 @@ export function GraduateConfirmModal({
             label="Celebration Channel"
             value={channelId}
             onChange={setChannelId}
-            emptyLabel="Use default Welcome Wagon channel"
+            emptyLabel="Use default celebration channel"
           />
         )}
       </div>

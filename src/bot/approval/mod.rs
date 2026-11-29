@@ -65,6 +65,20 @@ pub enum ApprovalOutcome {
     Approved { granted_new_in_town: bool },
 }
 
+/// Delete any tracked waiting-room join greeting for `user_id` (on approval, leave, or ban).
+pub async fn cleanup_waiting_room_greeting(http: &serenity::Http, state: &AppState, user_id: u64) {
+    if let Some((_, (wr_ch, wr_msg, _))) = state.waiting_room_greetings.remove(&user_id) {
+        let _ = serenity::ChannelId::new(wr_ch)
+            .widen()
+            .delete_message(
+                http,
+                serenity::MessageId::new(wr_msg),
+                Some("Tidying waiting room greeting."),
+            )
+            .await;
+    }
+}
+
 /// Approve a member who is either Unapproved or roleless (missing Member role after bot downtime/screening).
 /// Returns an explicit error if Discord role assignment fails so users are never falsely told they succeeded.
 pub async fn approve_member(
@@ -270,6 +284,9 @@ async fn approve_member_inner(
         )
         .await?;
     }
+
+    // Tidy up their old waiting-room join greeting card if we posted one during this uptime.
+    cleanup_waiting_room_greeting(http, state, user_id.get()).await;
 
     let _ = db::levels::set_user_approved(&state.pool, user_id.get(), guild_id.get(), true).await;
     let (actor_id, reason) = match (approved_by, approved_by_label) {

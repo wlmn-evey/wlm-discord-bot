@@ -311,7 +311,8 @@ fn render_help_hub<'a>(
                 lines.push("• `/sam-update` · Run a SAM channel health check right now");
                 lines.push("• `/sam-digest` · Configure automated daily, weekly, or alert-only SAM digests");
                 lines.push("• `/sam-exclude add|remove|list` · Manage channels and categories excluded from SAM");
-                lines.push("• `/xp add|set|reset` · Add, set, or reset someone's server XP");
+                lines.push("• `/xp add|set|set-level|reset` · Adjust, jump, or safely reset someone's server XP");
+                lines.push("• `/xp exclude|settings|rewards` · Manage no-XP channels, level-up channel, and milestone role rewards");
             }
             if perms.is_owner {
                 lines.push("• `/sync` · Refresh slash commands in this server");

@@ -1,0 +1,314 @@
+use poise::serenity_prelude as serenity;
+use serenity::{
+    ButtonStyle, Color, CreateButton, CreateComponent, CreateModal, CreateSelectMenu,
+    CreateSelectMenuKind, CreateSelectMenuOption, InputTextStyle,
+};
+
+use crate::bot::ui::{
+    button_row, container, divider, modal_checkbox, modal_note, modal_select_menu,
+    modal_text_input, pagination_row, safe_v2_text, select_row, text, unicode_emoji,
+};
+use crate::serde_snowflake::truncate_chars;
+
+pub(super) const NEW_MEMBERS_PER_PAGE: usize = 12;
+pub(super) const FIELD_GRAD_USERS: &str = "ww_grad_users";
+pub(super) const FIELD_GRAD_ANNOUNCE: &str = "ww_grad_announce";
+pub(super) const FIELD_GRAD_DM: &str = "ww_grad_dm";
+pub(super) const FIELD_GRAD_NOTE: &str = "ww_grad_note";
+
+#[derive(Clone)]
+pub(super) struct NewMemberEntry {
+    pub uid: u64,
+    pub name: String,
+    pub msg_count: i64,
+    pub joined: Option<i64>,
+    pub last_active: Option<i64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NewMemberSort {
+    MostActive,
+    NewestJoins,
+    LongestWaiting,
+}
+
+impl NewMemberSort {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MostActive => "most_active",
+            Self::NewestJoins => "newest",
+            Self::LongestWaiting => "oldest",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "newest" => Self::NewestJoins,
+            "oldest" => Self::LongestWaiting,
+            _ => Self::MostActive,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MostActive => "Most Active",
+            Self::NewestJoins => "Newest Joins",
+            Self::LongestWaiting => "Longest Waiting",
+        }
+    }
+
+    pub fn sort_entries(self, entries: &mut [NewMemberEntry]) {
+        match self {
+            Self::MostActive => entries.sort_by(|a, b| {
+                b.msg_count
+                    .cmp(&a.msg_count)
+                    .then_with(|| b.last_active.cmp(&a.last_active))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
+            Self::NewestJoins => entries.sort_by(|a, b| {
+                b.joined
+                    .unwrap_or(0)
+                    .cmp(&a.joined.unwrap_or(0))
+                    .then_with(|| b.msg_count.cmp(&a.msg_count))
+            }),
+            Self::LongestWaiting => entries.sort_by(|a, b| {
+                a.joined
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.joined.unwrap_or(i64::MAX))
+                    .then_with(|| b.msg_count.cmp(&a.msg_count))
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NewMembersControls<'a> {
+    pub sort_id: &'a str,
+    pub toggle_id: &'a str,
+    pub grad_id: &'a str,
+    pub prev_id: &'a str,
+    pub ind_id: &'a str,
+    pub next_id: &'a str,
+}
+
+pub(super) fn parse_iso_unix(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp())
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
+                .ok()
+                .map(|dt| dt.and_utc().timestamp())
+        })
+}
+
+pub(super) fn render_newmembers_card<'a>(
+    all_members: &[NewMemberEntry],
+    threshold: i64,
+    ready_only: bool,
+    sort: NewMemberSort,
+    page: usize,
+    controls: Option<NewMembersControls<'_>>,
+) -> (Vec<CreateComponent<'a>>, usize, usize, Vec<NewMemberEntry>) {
+    let total_all = all_members.len();
+    let ready_count = all_members
+        .iter()
+        .filter(|m| m.msg_count >= threshold)
+        .count();
+    let filtered: Vec<&NewMemberEntry> = all_members
+        .iter()
+        .filter(|m| !ready_only || m.msg_count >= threshold)
+        .collect();
+
+    let total_pages = filtered.len().div_ceil(NEW_MEMBERS_PER_PAGE).max(1);
+    let current_page = page.clamp(1, total_pages);
+    let start = (current_page - 1) * NEW_MEMBERS_PER_PAGE;
+    let slice = &filtered[start.min(filtered.len())..];
+    let page_items: Vec<NewMemberEntry> = slice
+        .iter()
+        .take(NEW_MEMBERS_PER_PAGE)
+        .map(|m| (*m).clone())
+        .collect();
+
+    let body = if page_items.is_empty() {
+        if ready_only {
+            let msg_word = if threshold == 1 {
+                "message"
+            } else {
+                "messages"
+            };
+            if total_all == 1 {
+                format!("Your **1** New In Town member hasn't hit **{threshold} {msg_word}** yet.")
+            } else {
+                format!(
+                    "None of the **{total_all}** New In Town members have hit **{threshold} {msg_word}** yet."
+                )
+            }
+        } else {
+            "Nobody has the **New In Town** role right now.".to_string()
+        }
+    } else {
+        let joined = page_items
+            .iter()
+            .map(|m| {
+                let badge = if m.msg_count >= threshold { "✅ " } else { "" };
+                let joined_str = m
+                    .joined
+                    .map(|ts| format!(" · joined <t:{ts}:R>"))
+                    .unwrap_or_default();
+                let active_str = m
+                    .last_active
+                    .map(|ts| format!(" · last active <t:{ts}:R>"))
+                    .unwrap_or_default();
+                format!(
+                    "{badge}**{}** (<@{}>) · **{}/{threshold}** msgs{joined_str}{active_str}",
+                    m.name, m.uid, m.msg_count
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        safe_v2_text(&joined, 3_200)
+    };
+
+    let mode_tag = if ready_only {
+        "Ready for Graduation"
+    } else {
+        "All New Members"
+    };
+    let mut children = vec![
+        text(format!(
+            "## 🌱 New In Town: {mode_tag}\n**{ready_count} / {total_all}** ready · Goal: **{threshold} msgs** · Sort: **{}**",
+            sort.label()
+        )),
+        divider(),
+        text(body),
+    ];
+
+    if let Some(ctrl) = controls {
+        let cur_sort = sort.key();
+        children.push(divider());
+        children.push(select_row(
+            CreateSelectMenu::new(
+                ctrl.sort_id.to_string(),
+                CreateSelectMenuKind::String {
+                    options: vec![
+                        CreateSelectMenuOption::new("🔥 Most Active", "most_active")
+                            .default_selection(cur_sort == "most_active"),
+                        CreateSelectMenuOption::new("🆕 Newest Joins", "newest")
+                            .default_selection(cur_sort == "newest"),
+                        CreateSelectMenuOption::new("⏳ Longest Waiting", "oldest")
+                            .default_selection(cur_sort == "oldest"),
+                    ]
+                    .into(),
+                },
+            )
+            .placeholder("Sort members..."),
+        ));
+        let mut row = vec![
+            CreateButton::new(ctrl.toggle_id.to_string())
+                .label(if ready_only { "Show All" } else { "Ready Only" })
+                .style(if ready_only {
+                    ButtonStyle::Primary
+                } else {
+                    ButtonStyle::Secondary
+                }),
+        ];
+        if !page_items.is_empty() {
+            row.push(
+                CreateButton::new(ctrl.grad_id.to_string())
+                    .label("Quick Graduate")
+                    .emoji(unicode_emoji("🎓"))
+                    .style(ButtonStyle::Success),
+            );
+        }
+        children.push(button_row(row));
+        if total_pages > 1 {
+            children.push(pagination_row(
+                ctrl.prev_id,
+                ctrl.ind_id,
+                ctrl.next_id,
+                current_page as i64,
+                total_pages as i64,
+            ));
+        }
+        children.push(text(
+            "-# Tap Quick Graduate or run `/graduate @member` · Controls expire after 2m.",
+        ));
+    } else {
+        children.push(text(format!(
+            "-# Page {current_page} of {total_pages} · Run `/newmembers` again for Quick Graduate."
+        )));
+    }
+
+    (
+        vec![container(Color::DARK_GREEN, children)],
+        current_page,
+        total_pages,
+        page_items,
+    )
+}
+
+pub(super) fn build_quick_graduate_modal<'a>(
+    modal_id: &'a str,
+    candidates: &[NewMemberEntry],
+    threshold: i64,
+    default_celebration_channel: Option<u64>,
+) -> CreateModal<'a> {
+    let options: Vec<CreateSelectMenuOption<'a>> = candidates
+        .iter()
+        .take(25)
+        .map(|m| {
+            let desc = if m.msg_count >= threshold {
+                format!("Ready ({}/{} msgs)", m.msg_count, threshold)
+            } else {
+                format!("{}/{} msgs so far", m.msg_count, threshold)
+            };
+            CreateSelectMenuOption::new(truncate_chars(&m.name, 95), m.uid.to_string())
+                .description(desc)
+        })
+        .collect();
+    let max_pick = (options.len().min(10)) as u8;
+    let announce_desc = match default_celebration_channel {
+        Some(_) => "Post one grouped congrats card in your celebration channel.",
+        None => "Post one grouped congrats card in this channel.",
+    };
+    CreateModal::new(modal_id, "Quick Graduate").components(vec![
+        modal_note("Pick who you'd like to graduate from **New In Town**."),
+        modal_select_menu(
+            "Members to Graduate",
+            "Choose one or more members (up to 10 at once).",
+            CreateSelectMenu::new(
+                FIELD_GRAD_USERS,
+                CreateSelectMenuKind::String {
+                    options: options.into(),
+                },
+            )
+            .placeholder("Select members...")
+            .min_values(1)
+            .max_values(max_pick.max(1))
+            .required(true),
+        ),
+        modal_checkbox(
+            "Celebrate in Chat",
+            announce_desc,
+            FIELD_GRAD_ANNOUNCE,
+            true,
+        ),
+        modal_checkbox(
+            "Send Congrats DM",
+            "Send each graduate a warm congratulations DM.",
+            FIELD_GRAD_DM,
+            false,
+        ),
+        modal_text_input(
+            "Personal Welcome Note (optional)",
+            "Added to the celebration card and congrats DM if included.",
+            FIELD_GRAD_NOTE,
+            InputTextStyle::Short,
+            Some("e.g. Loved having you in craft chat this week!".into()),
+            None,
+            false,
+            250,
+        ),
+    ])
+}

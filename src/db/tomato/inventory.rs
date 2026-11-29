@@ -146,3 +146,64 @@ pub async fn remove_from_inventory(
     tx.commit().await?;
     Ok(removed)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemTransferResult {
+    Transferred {
+        sender_remaining: i64,
+        recipient_quantity: i64,
+    },
+    InsufficientItems {
+        sender_owned: i64,
+    },
+    RecipientCapReached {
+        recipient_owned: i64,
+        max_owned: i64,
+    },
+}
+
+/// Atomically transfer `quantity` of `item_name` from `sender_id` to `recipient_id`,
+/// optionally enforcing an inventory cap on the recipient (e.g., max 3 Tomato Umbrellas).
+pub async fn transfer_item(
+    pool: &SqlitePool,
+    sender_id: u64,
+    recipient_id: u64,
+    item_name: &str,
+    quantity: i64,
+    recipient_cap: Option<i64>,
+) -> sqlx::Result<ItemTransferResult> {
+    if quantity <= 0 || sender_id == recipient_id {
+        let sender_owned = get_item_quantity(pool, sender_id, item_name).await?;
+        return Ok(ItemTransferResult::InsufficientItems { sender_owned });
+    }
+    let mut tx = pool.begin().await?;
+    // Acquire SQLite write lock before reading so concurrent transfers/purchases serialize
+    // via busy_timeout instead of failing with SQLITE_BUSY on read->write upgrade.
+    super::ensure_stats_row(&mut *tx, sender_id).await?;
+    let recipient_owned = get_item_quantity_tx(&mut tx, recipient_id, item_name).await?;
+    if let Some(cap) = recipient_cap
+        && recipient_owned.saturating_add(quantity) > cap
+    {
+        tx.commit().await?;
+        return Ok(ItemTransferResult::RecipientCapReached {
+            recipient_owned,
+            max_owned: cap,
+        });
+    }
+
+    let removed = remove_from_inventory_tx(&mut tx, sender_id, item_name, quantity).await?;
+    if !removed {
+        let sender_owned = get_item_quantity_tx(&mut tx, sender_id, item_name).await?;
+        tx.commit().await?;
+        return Ok(ItemTransferResult::InsufficientItems { sender_owned });
+    }
+
+    add_to_inventory_tx(&mut tx, recipient_id, item_name, quantity).await?;
+    let sender_remaining = get_item_quantity_tx(&mut tx, sender_id, item_name).await?;
+    let recipient_quantity = get_item_quantity_tx(&mut tx, recipient_id, item_name).await?;
+    tx.commit().await?;
+    Ok(ItemTransferResult::Transferred {
+        sender_remaining,
+        recipient_quantity,
+    })
+}

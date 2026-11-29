@@ -497,16 +497,11 @@ async fn execute_red_flag(
     ))
 }
 
-/// Post a gentle reminder in chat to help cool down a tense conversation.
-#[poise::command(slash_command, guild_only)]
-pub async fn yellow(
+async fn run_flag_command(
     ctx: BotContext<'_>,
-    #[description = "Staff-only note for the log (leave blank to open a form)"]
-    #[max_length = 450]
+    is_red: bool,
     reason: Option<String>,
-    #[description = "Channel or thread to flag (defaults to here)"] channel: Option<
-        GenericChannelId,
-    >,
+    channel: Option<GenericChannelId>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
@@ -526,27 +521,45 @@ pub async fn yellow(
             .await?;
         return Ok(());
     }
-
     if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         ctx.defer_ephemeral().await?;
-        let reply = execute_yellow_flag(ctx, guild_id, target_channel, r).await?;
+        let reply = if is_red {
+            execute_red_flag(ctx, guild_id, target_channel, r, true).await?
+        } else {
+            execute_yellow_flag(ctx, guild_id, target_channel, r).await?
+        };
         ctx.say(reply).await?;
         return Ok(());
     }
-
-    if let Some((modal_sub, modal_reason, _)) =
-        prompt_flag_modal(ctx, guild_id, target_channel, false).await?
+    if let Some((modal_sub, modal_reason, ping_roles)) =
+        prompt_flag_modal(ctx, guild_id, target_channel, is_red).await?
     {
-        let reply = match execute_yellow_flag(ctx, guild_id, target_channel, &modal_reason).await {
-            Ok(msg) => msg,
-            Err(err) => {
-                error!(error = %err, "Failed to post yellow flag from modal");
-                "Couldn't post the yellow flag right now. Please try again in a moment.".into()
-            }
+        let res = if is_red {
+            execute_red_flag(ctx, guild_id, target_channel, &modal_reason, ping_roles).await
+        } else {
+            execute_yellow_flag(ctx, guild_id, target_channel, &modal_reason).await
         };
+        let reply = res.unwrap_or_else(|err| {
+            error!(error = %err, is_red, "Failed to post flag from modal");
+            "Couldn't post the flag right now. Please try again in a moment.".into()
+        });
         reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
     }
     Ok(())
+}
+
+/// Post a gentle reminder in chat to help cool down a tense conversation.
+#[poise::command(slash_command, guild_only)]
+pub async fn yellow(
+    ctx: BotContext<'_>,
+    #[description = "Staff-only note for the log (leave blank to open a form)"]
+    #[max_length = 450]
+    reason: Option<String>,
+    #[description = "Channel or thread to flag (defaults to here)"] channel: Option<
+        GenericChannelId,
+    >,
+) -> Result<(), BotError> {
+    run_flag_command(ctx, false, reason, channel).await
 }
 
 /// Post an urgent stop notice in chat and alert staff right away.
@@ -560,45 +573,5 @@ pub async fn red(
         GenericChannelId,
     >,
 ) -> Result<(), BotError> {
-    if !is_staff_moderator(ctx).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Only moderators can use this command.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
-    let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
-    if let Err(msg) = can_mod_flag_channel(ctx, guild_id, target_channel).await {
-        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
-            .await?;
-        return Ok(());
-    }
-
-    if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        ctx.defer_ephemeral().await?;
-        let reply = execute_red_flag(ctx, guild_id, target_channel, r, true).await?;
-        ctx.say(reply).await?;
-        return Ok(());
-    }
-
-    if let Some((modal_sub, modal_reason, ping_roles)) =
-        prompt_flag_modal(ctx, guild_id, target_channel, true).await?
-    {
-        let reply = match execute_red_flag(ctx, guild_id, target_channel, &modal_reason, ping_roles)
-            .await
-        {
-            Ok(msg) => msg,
-            Err(err) => {
-                error!(error = %err, "Failed to post red flag from modal");
-                "Couldn't post the red flag right now. Please try again in a moment.".into()
-            }
-        };
-        reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
-    }
-    Ok(())
+    run_flag_command(ctx, true, reason, channel).await
 }

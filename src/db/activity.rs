@@ -8,6 +8,19 @@ pub struct ActivityRow {
     pub message_count: i64,
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ActivitySnapshotRow {
+    pub user_id: i64,
+    pub message_count: i64,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivitySnapshot {
+    pub message_count: i64,
+    pub updated_at: Option<String>,
+}
+
 /// Atomically increment a user's message count and return the new count.
 pub async fn increment_message_count(pool: &SqlitePool, user_id: u64) -> sqlx::Result<i64> {
     let row: (i64,) = sqlx::query_as(
@@ -47,5 +60,28 @@ pub async fn get_all_message_counts(pool: &SqlitePool) -> sqlx::Result<HashMap<u
     Ok(rows
         .into_iter()
         .map(|r| (r.user_id as u64, r.message_count))
+        .collect())
+}
+
+/// Fetch message counts and last-active timestamps for all tracked users.
+pub async fn get_all_activity_snapshots(
+    pool: &SqlitePool,
+) -> sqlx::Result<HashMap<u64, ActivitySnapshot>> {
+    let rows: Vec<ActivitySnapshotRow> =
+        sqlx::query_as("SELECT user_id, message_count, updated_at FROM activity")
+            .fetch_all(pool)
+            .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.user_id as u64,
+                ActivitySnapshot {
+                    message_count: r.message_count,
+                    updated_at: r.updated_at,
+                },
+            )
+        })
         .collect())
 }

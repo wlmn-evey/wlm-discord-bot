@@ -1,37 +1,95 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, CreateComponent, Member, RoleId, UserId};
+use serenity::{
+    ChannelId, ChannelType, Color, CreateAllowedMentions, CreateComponent, GenericChannelId,
+    GuildChannel, GuildId, Member, Permissions, RoleId, UserId,
+};
 use tracing::{error, info};
 
-use crate::bot::ui::{container, safe_v2_text, section_thumb, text, v2_channel_message};
+use crate::bot::ui::{container, divider, safe_v2_text, section_thumb, text, v2_channel_message};
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::serde_snowflake::truncate_chars;
+use crate::state::AppState;
 
 use super::has_welcome_wagon_permission;
+
+/// Verify `actor` has View Channel + Send Messages (or Send Messages in Threads) in `channel_id`.
+/// Fails closed if the guild or channel is not in cache.
+pub(super) fn actor_can_send_in_channel(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    channel_id: GenericChannelId,
+    actor: &Member,
+) -> bool {
+    cache.guild(guild_id).is_some_and(|g| {
+        if g.owner_id == actor.user.id {
+            return true;
+        }
+        if let Some(ch) = g.viewable_channels.get(&ChannelId::new(channel_id.get())) {
+            let perms = g.user_permissions_in(ch, actor);
+            return perms.administrator()
+                || perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES);
+        }
+        if let Some(th) = g.threads.iter().find(|t| t.id.get() == channel_id.get())
+            && let Some(parent) = g.viewable_channels.get(&th.parent_id)
+        {
+            let perms = g.user_permissions_in(parent, actor);
+            return perms.administrator()
+                || perms
+                    .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES_IN_THREADS);
+        }
+        false
+    })
+}
+
+/// Resolve the default Welcome Wagon celebration channel from DB settings (if configured).
+pub async fn resolve_celebration_channel(state: &AppState, guild_id: GuildId) -> Option<ChannelId> {
+    db::settings::get_guild_settings(&state.pool, guild_id.get())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| {
+            s.resolve_opt_u64(
+                s.welcome_celebration_channel_id,
+                "welcome_celebration_channel_id",
+                None,
+            )
+        })
+        .and_then(std::num::NonZeroU64::new)
+        .map(|nz| ChannelId::new(nz.get()))
+}
 
 /// Build a celebratory Components V2 card for graduating a member from New In Town.
 pub fn build_graduation_celebration_v2<'a>(
     user_id: UserId,
     display_name: &str,
     avatar_url: String,
+    personal_note: Option<&str>,
 ) -> Vec<CreateComponent<'a>> {
-    vec![container(
-        Color::GOLD,
-        vec![section_thumb(
-            vec![
-                format!("### 🎓 Congrats, <@{}>!", user_id.get()),
-                format!(
-                    "**{display_name}** just graduated from **New In Town**! So glad you're part of the community!"
-                ),
-            ],
-            avatar_url,
-            Some("Member avatar".into()),
-        )],
-    )]
+    let mut children = vec![section_thumb(
+        vec![
+            format!("### 🎓 Congrats, <@{}>!", user_id.get()),
+            format!(
+                "**{display_name}** just graduated from **New In Town**! So glad you're part of the community!"
+            ),
+        ],
+        avatar_url,
+        Some("Member avatar".into()),
+    )];
+    if let Some(note) = personal_note.map(str::trim).filter(|s| !s.is_empty()) {
+        children.push(divider());
+        children.push(text(safe_v2_text(
+            &format!("> {}", truncate_chars(note, 300)),
+            400,
+        )));
+    }
+    vec![container(Color::GOLD, children)]
 }
 
 /// Build a single grouped celebratory Components V2 card for graduating multiple members.
 pub fn build_batch_graduation_celebration_v2<'a>(
     graduates: &[(UserId, String)],
+    personal_note: Option<&str>,
 ) -> Vec<CreateComponent<'a>> {
     let mentions = graduates
         .iter()
@@ -44,19 +102,57 @@ pub fn build_batch_graduation_celebration_v2<'a>(
     } else {
         "### 🎓 New In Town Graduates!"
     };
-    vec![container(
-        Color::GOLD,
-        vec![
-            text(heading),
-            text(safe_v2_text(
-                &format!(
-                    "Please join us in congratulating our newest graduates from **New In Town**!\n\n{mentions}"
-                ),
-                3_400,
-            )),
-            text("-# So glad you're all part of the community!"),
-        ],
-    )]
+    let mut children = vec![
+        text(heading),
+        text(safe_v2_text(
+            &format!(
+                "Please join us in congratulating our newest {} from **New In Town**!\n\n{mentions}",
+                if count == 1 { "graduate" } else { "graduates" }
+            ),
+            3_200,
+        )),
+    ];
+    if let Some(note) = personal_note.map(str::trim).filter(|s| !s.is_empty()) {
+        children.push(divider());
+        children.push(text(safe_v2_text(
+            &format!("> {}", truncate_chars(note, 300)),
+            400,
+        )));
+    }
+    children.push(text("-# So glad you're all part of the community!"));
+    vec![container(Color::GOLD, children)]
+}
+
+/// Send a warm congratulations DM to a newly graduated member.
+pub async fn send_graduation_dm_v2(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    personal_note: Option<&str>,
+) -> bool {
+    let Ok(dm) = user_id.create_dm_channel(http).await else {
+        return false;
+    };
+    let mut children = vec![text(format!(
+        "## 🎓 Congrats on Graduating in {guild_name}!\n\
+         You've officially graduated from **New In Town**! Thank you for jumping into the community and helping make {guild_name} feel like home."
+    ))];
+    if let Some(note) = personal_note.map(str::trim).filter(|s| !s.is_empty()) {
+        children.push(divider());
+        children.push(text(safe_v2_text(
+            &format!(
+                "**Note from the Welcome Wagon:**\n> {}",
+                truncate_chars(note, 300)
+            ),
+            450,
+        )));
+    }
+    let card = vec![container(Color::GOLD, children)];
+    dm.id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+        .is_ok()
 }
 
 /// Graduate a member from New In Town.
@@ -64,7 +160,14 @@ pub fn build_batch_graduation_celebration_v2<'a>(
 pub async fn graduate(
     ctx: BotContext<'_>,
     #[description = "Member to graduate from New In Town"] member: Member,
-    #[description = "Celebrate in this channel publicly? (off by default)"] announce: Option<bool>,
+    #[description = "Post a public congrats card? (on if you pick a channel or note)"]
+    announce: Option<bool>,
+    #[description = "Channel to post the congrats card in (defaults to celebration channel or here)"]
+    channel: Option<GuildChannel>,
+    #[description = "Optional personal welcome note to include on the celebration card"]
+    #[max_length = 300]
+    note: Option<String>,
+    #[description = "Send them a congrats DM too? (off by default)"] dm_member: Option<bool>,
 ) -> Result<(), BotError> {
     if !has_welcome_wagon_permission(ctx).await {
         ctx.send(
@@ -87,6 +190,32 @@ pub async fn graduate(
         .await?;
         return Ok(());
     };
+
+    if let Some(ref ch) = channel {
+        if ch.base.guild_id != member.guild_id
+            || !matches!(ch.base.kind, ChannelType::Text | ChannelType::News)
+        {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content("Please pick a text or announcement channel in this server.")
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        let can_post = ctx.author_member().await.is_some_and(|actor| {
+            actor_can_send_in_channel(ctx.cache(), member.guild_id, ch.id.widen(), &actor)
+        });
+        if !can_post {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content("You need View Channel and Send Messages permission in that channel.")
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
 
     let role_id = RoleId::new(new_in_town_id);
     if !member.roles.contains(&role_id) {
@@ -142,23 +271,86 @@ pub async fn graduate(
         "Member graduated via slash command"
     );
 
-    if announce.unwrap_or(false) {
-        let card =
-            build_graduation_celebration_v2(member.user.id, member.display_name(), member.face());
-        let _ = ctx
-            .channel_id()
-            .send_message(
-                ctx.http(),
-                v2_channel_message(
-                    card,
-                    CreateAllowedMentions::new().users(vec![member.user.id]),
-                ),
-            )
-            .await;
+    let clean_note = note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 300));
+    let should_announce = announce.unwrap_or(channel.is_some() || clean_note.is_some());
+    let mut extras = Vec::new();
+
+    if should_announce {
+        let (target_ch, needs_sender_perm): (GenericChannelId, bool) = if let Some(ch) = channel {
+            (ch.id.widen(), false)
+        } else if let Some(cfg_ch) = resolve_celebration_channel(&ctx.data(), member.guild_id).await
+        {
+            (cfg_ch.widen(), false)
+        } else {
+            (ctx.channel_id(), true)
+        };
+        let allowed_to_post = !needs_sender_perm
+            || ctx
+                .data()
+                .config
+                .bot_owner_ids
+                .contains(&ctx.author().id.get())
+            || ctx.author_member().await.is_some_and(|a| {
+                actor_can_send_in_channel(ctx.cache(), member.guild_id, target_ch, &a)
+            });
+        if !allowed_to_post {
+            extras.push("skipped celebration (you need Send Messages in this channel)".to_string());
+        } else {
+            let card = build_graduation_celebration_v2(
+                member.user.id,
+                member.display_name(),
+                member.face(),
+                clean_note.as_deref(),
+            );
+            if target_ch
+                .send_message(
+                    ctx.http(),
+                    v2_channel_message(
+                        card,
+                        CreateAllowedMentions::new().users(vec![member.user.id]),
+                    ),
+                )
+                .await
+                .is_ok()
+            {
+                extras.push(format!("celebrated in <#{}>", target_ch.get()));
+            } else {
+                extras.push("couldn't post celebration card".to_string());
+            }
+        }
     }
 
+    if dm_member.unwrap_or(false) {
+        let guild_name = ctx
+            .cache()
+            .guild(member.guild_id)
+            .map(|g| g.name.to_string())
+            .unwrap_or_else(|| "the server".to_string());
+        if send_graduation_dm_v2(
+            ctx.http(),
+            member.user.id,
+            &guild_name,
+            clean_note.as_deref(),
+        )
+        .await
+        {
+            extras.push("DM sent".to_string());
+        } else {
+            extras.push("couldn't DM (DMs off)".to_string());
+        }
+    }
+
+    let suffix = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", extras.join(" · "))
+    };
     ctx.say(format!(
-        "🎓 Graduated **{}** (<@{}>) from New In Town!",
+        "🎓 Graduated **{}** (<@{}>) from New In Town!{suffix}",
         member.display_name(),
         member.user.id.get()
     ))

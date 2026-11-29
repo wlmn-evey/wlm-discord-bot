@@ -1,0 +1,300 @@
+use poise::serenity_prelude as serenity;
+use serenity::{Color, CreateAllowedMentions, Member};
+
+use crate::bot::levels::format_with_commas;
+use crate::bot::moderation::invoker_display_name;
+use crate::bot::ui::{container, send_v2_deferred, text};
+use crate::bot::{BotContext, BotError};
+use crate::db;
+use crate::db::tomato::{CoinTransferResult, ITEM_TOMATO_UMBRELLA, ItemTransferResult};
+
+use super::shop::SHOP_UMBRELLA_MAX;
+use super::{TomatoKind, ensure_configured_guild, reject_with_cooldown_refund};
+
+async fn autocomplete_gift_items<'a>(
+    ctx: BotContext<'a>,
+    partial: &'a str,
+) -> serenity::CreateAutocompleteResponse<'a> {
+    let uid = ctx.author().id.get();
+    let pool = &ctx.data().pool;
+    let needle = partial.trim().to_lowercase();
+    let mut choices: Vec<serenity::AutocompleteChoice<'a>> = Vec::new();
+
+    let coins = db::tomato::get_stats(pool, uid)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.coins)
+        .unwrap_or(0);
+    if needle.is_empty() || "tomato coins".contains(&needle) || "coins".contains(&needle) {
+        choices.push(serenity::AutocompleteChoice::new(
+            format!("💰 Tomato Coins (you have {}c)", format_with_commas(coins)),
+            "Tomato Coins".to_string(),
+        ));
+    }
+
+    let inv = db::tomato::get_inventory(pool, uid)
+        .await
+        .unwrap_or_default();
+    for item in inv {
+        if item.quantity <= 0 {
+            continue;
+        }
+        if !needle.is_empty() && !item.item_name.to_lowercase().contains(&needle) {
+            continue;
+        }
+        let emoji = if item.item_name == ITEM_TOMATO_UMBRELLA {
+            "☂️"
+        } else {
+            TomatoKind::from_item_name(&item.item_name)
+                .map(|k| k.emoji())
+                .unwrap_or("🍅")
+        };
+        choices.push(serenity::AutocompleteChoice::new(
+            format!("{emoji} {} (×{})", item.item_name, item.quantity),
+            item.item_name,
+        ));
+    }
+    choices.truncate(25);
+    serenity::CreateAutocompleteResponse::new().set_choices(choices)
+}
+
+enum GiftAsset {
+    Coins,
+    Tomato(TomatoKind),
+    Umbrella,
+}
+
+fn parse_gift_asset(raw: Option<&str>) -> Option<GiftAsset> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(GiftAsset::Coins);
+    };
+    let lower = s.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "coin" | "coins" | "tomato coin" | "tomato coins"
+    ) {
+        return Some(GiftAsset::Coins);
+    }
+    if lower == "umbrella" || lower == "tomato umbrella" {
+        return Some(GiftAsset::Umbrella);
+    }
+    TomatoKind::from_item_name(s).map(GiftAsset::Tomato)
+}
+
+/// Gift Tomato Coins, tomatoes, or Tomato Umbrellas to another member.
+#[poise::command(slash_command, guild_only, user_cooldown = 5)]
+pub async fn give(
+    ctx: BotContext<'_>,
+    #[description = "Who to send your gift to"] recipient: Member,
+    #[description = "How many coins or items to send"]
+    #[min = 1]
+    #[max = 1_000_000]
+    amount: i64,
+    #[description = "What to gift (defaults to Tomato Coins, or pick a tomato/umbrella from your bag)"]
+    #[autocomplete = "autocomplete_gift_items"]
+    item: Option<String>,
+) -> Result<(), BotError> {
+    if !ensure_configured_guild(ctx).await? {
+        return Ok(());
+    }
+    let Some(asset) = parse_gift_asset(item.as_deref()) else {
+        return reject_with_cooldown_refund(
+            ctx,
+            "I don't recognize that gift! Leave `item` blank for Tomato Coins, or pick a tomato or Tomato Umbrella from your bag.",
+        )
+        .await;
+    };
+
+    if recipient.user.id == ctx.author().id {
+        return reject_with_cooldown_refund(ctx, "You can't send gifts to yourself!").await;
+    }
+    if recipient.user.bot() {
+        return reject_with_cooldown_refund(ctx, "Bots don't play the Tomato Game!").await;
+    }
+
+    let pool = &ctx.data().pool;
+    if db::tomato::get_stats(pool, ctx.author().id.get())
+        .await?
+        .is_some_and(|s| s.opted_out)
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            "You're opted out of the Tomato Game. Run `/tomato-optout` first to jump back in!",
+        )
+        .await;
+    }
+    if db::tomato::get_stats(pool, recipient.user.id.get())
+        .await?
+        .is_some_and(|s| s.opted_out)
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** has opted out of the Tomato Game.",
+                recipient.display_name()
+            ),
+        )
+        .await;
+    }
+
+    let sender_name = invoker_display_name(ctx).await;
+
+    match asset {
+        GiftAsset::Coins => {
+            match db::tomato::transfer_coins(
+                pool,
+                ctx.author().id.get(),
+                recipient.user.id.get(),
+                amount,
+            )
+            .await?
+            {
+                CoinTransferResult::Transferred { .. } => {
+                    ctx.defer().await?;
+                    let coin_word = if amount == 1 { "Coin" } else { "Coins" };
+                    let card = vec![container(
+                        Color::GOLD,
+                        vec![text(format!(
+                            "### 💸 Coin Gift!\n**{sender_name}** sent **{} Tomato {coin_word}** to <@{}>!",
+                            format_with_commas(amount),
+                            recipient.user.id.get()
+                        ))],
+                    )];
+                    send_v2_deferred(
+                        ctx,
+                        card,
+                        CreateAllowedMentions::new().users(vec![recipient.user.id]),
+                    )
+                    .await?;
+                }
+                CoinTransferResult::InsufficientFunds { sender_balance } => {
+                    let bal_word = if sender_balance == 1 {
+                        "Tomato Coin"
+                    } else {
+                        "Tomato Coins"
+                    };
+                    return reject_with_cooldown_refund(
+                        ctx,
+                        format!(
+                            "Not enough coins! You have **{} {bal_word}** right now.",
+                            format_with_commas(sender_balance)
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+        GiftAsset::Tomato(kind) => {
+            if amount > 100 {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    "You can gift up to **100** tomatoes at a time.",
+                )
+                .await;
+            }
+            match db::tomato::transfer_item(
+                pool,
+                ctx.author().id.get(),
+                recipient.user.id.get(),
+                kind.as_str(),
+                amount,
+                None,
+            )
+            .await?
+            {
+                ItemTransferResult::Transferred { .. } => {
+                    ctx.defer().await?;
+                    let card = vec![container(
+                        kind.embed_color(),
+                        vec![text(format!(
+                            "### 🎁 Tomato Gift!\n**{sender_name}** gifted {} **{amount}× {}** to <@{}>!",
+                            kind.emoji(),
+                            kind.as_str(),
+                            recipient.user.id.get()
+                        ))],
+                    )];
+                    send_v2_deferred(
+                        ctx,
+                        card,
+                        CreateAllowedMentions::new().users(vec![recipient.user.id]),
+                    )
+                    .await?;
+                }
+                ItemTransferResult::InsufficientItems { sender_owned } => {
+                    return reject_with_cooldown_refund(
+                        ctx,
+                        format!(
+                            "Not enough in your bag! You have **{sender_owned}× {}** right now.",
+                            kind.as_str()
+                        ),
+                    )
+                    .await;
+                }
+                ItemTransferResult::RecipientCapReached { .. } => {}
+            }
+        }
+        GiftAsset::Umbrella => {
+            if amount > SHOP_UMBRELLA_MAX {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    format!("Players can only hold up to **{SHOP_UMBRELLA_MAX}** Tomato Umbrellas at once."),
+                )
+                .await;
+            }
+            match db::tomato::transfer_item(
+                pool,
+                ctx.author().id.get(),
+                recipient.user.id.get(),
+                ITEM_TOMATO_UMBRELLA,
+                amount,
+                Some(SHOP_UMBRELLA_MAX),
+            )
+            .await?
+            {
+                ItemTransferResult::Transferred { .. } => {
+                    ctx.defer().await?;
+                    let word = if amount == 1 {
+                        "Tomato Umbrella"
+                    } else {
+                        "Tomato Umbrellas"
+                    };
+                    let card = vec![container(
+                        Color::TEAL,
+                        vec![text(format!(
+                            "### ☂️ Umbrella Gift!\n**{sender_name}** gifted **☂️ {amount}× {word}** to <@{}>!",
+                            recipient.user.id.get()
+                        ))],
+                    )];
+                    send_v2_deferred(
+                        ctx,
+                        card,
+                        CreateAllowedMentions::new().users(vec![recipient.user.id]),
+                    )
+                    .await?;
+                }
+                ItemTransferResult::InsufficientItems { sender_owned } => {
+                    return reject_with_cooldown_refund(
+                        ctx,
+                        format!("Not enough in your bag! You have **{sender_owned}× Tomato Umbrella** right now."),
+                    )
+                    .await;
+                }
+                ItemTransferResult::RecipientCapReached {
+                    recipient_owned,
+                    max_owned,
+                } => {
+                    return reject_with_cooldown_refund(
+                        ctx,
+                        format!(
+                            "☂️ **{}** already has **{recipient_owned}/{max_owned}** Tomato Umbrellas (max {max_owned}).",
+                            recipient.display_name()
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    Ok(())
+}

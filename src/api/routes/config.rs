@@ -4,11 +4,10 @@ use axum::http::StatusCode;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serenity::model::channel::ChannelType;
-use serenity::model::id::{ChannelId, GuildId, RoleId};
+use serenity::model::id::{ChannelId, GuildId};
 use tracing::info;
 
 use crate::api::auth::{AdminAuth, ApiError};
-use crate::bot::approval::build_pronoun_nickname;
 use crate::db;
 use crate::db::settings::UpdateGuildSettings;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
@@ -21,6 +20,7 @@ pub struct ConfigResponse {
     pub guild_id: Option<String>,
     pub welcome_graduation_threshold: i64,
     pub welcome_wagon_report_channel_id: Option<String>,
+    pub welcome_celebration_channel_id: Option<String>,
     pub pronoun_regex: String,
     pub pronoun_format_hint: Option<String>,
     pub mod_log_channel_id: Option<String>,
@@ -31,6 +31,8 @@ pub struct ConfigResponse {
     pub sam_excluded_category_ids: Vec<String>,
     pub sam_report_channel_id: Option<String>,
     pub sam_digest_cadence: String,
+    pub xp_excluded_channel_ids: Vec<String>,
+    pub xp_excluded_category_ids: Vec<String>,
     pub oauth_configured: bool,
     pub session_secret_ephemeral: bool,
     pub updated_at: Option<String>,
@@ -67,6 +69,8 @@ pub struct ConfigUpdateRequest {
     pub welcome_graduation_threshold: i64,
     #[serde(default)]
     pub welcome_wagon_report_channel_id: PatchField<String>,
+    #[serde(default)]
+    pub welcome_celebration_channel_id: PatchField<String>,
     pub pronoun_regex: String,
     #[serde(default)]
     pub pronoun_format_hint: PatchField<String>,
@@ -86,31 +90,16 @@ pub struct ConfigUpdateRequest {
     pub sam_report_channel_id: PatchField<String>,
     #[serde(default)]
     pub sam_digest_cadence: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct TestPronounRegexRequest {
-    pub pattern: String,
     #[serde(default)]
-    pub sample_nicknames: Vec<String>,
+    pub xp_excluded_channel_ids: Option<Vec<String>>,
     #[serde(default)]
-    pub dry_run_guild: bool,
+    pub xp_excluded_category_ids: Option<Vec<String>>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct SampleRegexCheck {
-    pub input: String,
-    pub matches: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct TestPronounRegexResponse {
-    pub valid: bool,
-    pub error: Option<String>,
-    pub sample_results: Vec<SampleRegexCheck>,
-    pub guild_checked: usize,
-    pub guild_would_fail_count: usize,
-    pub sample_failing_members: Vec<String>,
+fn sorted_id_strings(ids: impl IntoIterator<Item = u64>) -> Vec<String> {
+    let mut v: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+    v.sort();
+    v
 }
 
 pub async fn get_config(
@@ -139,6 +128,17 @@ pub async fn get_config(
         None => state.config.welcome_wagon_report_channel_id,
     }
     .map(|id| id.to_string());
+
+    let welcome_celebration_channel_id = db_settings
+        .as_ref()
+        .and_then(|s| {
+            s.resolve_opt_u64(
+                s.welcome_celebration_channel_id,
+                "welcome_celebration_channel_id",
+                None,
+            )
+        })
+        .map(|id| id.to_string());
 
     let pronoun_regex = db_settings
         .as_ref()
@@ -177,29 +177,21 @@ pub async fn get_config(
         .map(|s| s.level_up_announcements)
         .unwrap_or(true);
 
-    let sam_excluded_channel_ids: Vec<String> = db_settings
+    let sam_excluded_channel_ids = db_settings
         .as_ref()
-        .map(|s| {
-            let mut v: Vec<String> = s
-                .excluded_sam_channels()
-                .into_iter()
-                .map(|id| id.to_string())
-                .collect();
-            v.sort();
-            v
-        })
+        .map(|s| sorted_id_strings(s.excluded_sam_channels()))
         .unwrap_or_default();
-    let sam_excluded_category_ids: Vec<String> = db_settings
+    let sam_excluded_category_ids = db_settings
         .as_ref()
-        .map(|s| {
-            let mut v: Vec<String> = s
-                .excluded_sam_categories()
-                .into_iter()
-                .map(|id| id.to_string())
-                .collect();
-            v.sort();
-            v
-        })
+        .map(|s| sorted_id_strings(s.excluded_sam_categories()))
+        .unwrap_or_default();
+    let xp_excluded_channel_ids = db_settings
+        .as_ref()
+        .map(|s| sorted_id_strings(s.excluded_xp_channels()))
+        .unwrap_or_default();
+    let xp_excluded_category_ids = db_settings
+        .as_ref()
+        .map(|s| sorted_id_strings(s.excluded_xp_categories()))
         .unwrap_or_default();
 
     let sam_report_channel_id = db_settings
@@ -212,18 +204,13 @@ pub async fn get_config(
         .map(|s| s.sam_digest_cadence_str().to_string())
         .unwrap_or_else(|| "off".to_string());
 
-    let mut flag_mod_roles: Vec<String> = state
-        .config
-        .flag_moderator_role_ids
-        .iter()
-        .map(|id| id.to_string())
-        .collect();
-    flag_mod_roles.sort();
+    let flag_mod_roles = sorted_id_strings(state.config.flag_moderator_role_ids.iter().copied());
 
     Ok(Json(ConfigResponse {
         guild_id: state.config.guild_id.map(|id| id.to_string()),
         welcome_graduation_threshold,
         welcome_wagon_report_channel_id,
+        welcome_celebration_channel_id,
         pronoun_regex,
         pronoun_format_hint,
         mod_log_channel_id,
@@ -234,6 +221,8 @@ pub async fn get_config(
         sam_excluded_category_ids,
         sam_report_channel_id,
         sam_digest_cadence,
+        xp_excluded_channel_ids,
+        xp_excluded_category_ids,
         oauth_configured: state.config.oauth_configured(),
         session_secret_ephemeral: state
             .config
@@ -298,12 +287,10 @@ pub async fn update_config(
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "Pronoun regex is invalid or exceeds the 256-character / complexity limit.",
+            "Pronoun pattern is invalid or exceeds the 256-character complexity limit.",
         ));
     }
 
-    // Load existing DB row + cleared_fields so omitted keys (`PatchField::Missing`)
-    // preserve their prior DB values and `.env` fallback behavior.
     let existing = db::settings::get_guild_settings(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_guild_settings", err))?;
@@ -342,6 +329,14 @@ pub async fn update_config(
         existing
             .as_ref()
             .and_then(|s| s.welcome_wagon_report_channel_id),
+    )?;
+    let celebration_channel_id = resolve_snowflake_patch(
+        &payload.welcome_celebration_channel_id,
+        "welcome_celebration_channel_id",
+        "Welcome celebration channel ID",
+        existing
+            .as_ref()
+            .and_then(|s| s.welcome_celebration_channel_id),
     )?;
     let mod_log_channel_id = resolve_snowflake_patch(
         &payload.mod_log_channel_id,
@@ -395,6 +390,7 @@ pub async fn update_config(
     {
         for (label, opt_id) in [
             ("Welcome Wagon report channel", report_channel_id),
+            ("Welcome celebration channel", celebration_channel_id),
             ("Moderation log channel", mod_log_channel_id),
             ("Flag alert channel", flag_alert_channel_id),
             ("Level-up channel", level_up_channel_id),
@@ -426,11 +422,19 @@ pub async fn update_config(
     }
 
     let sam_excluded_channel_ids = match &payload.sam_excluded_channel_ids {
-        Some(list) => Some(validate_snowflake_vec(list, "sam_excluded_channel_ids")?),
+        Some(list) => Some(validate_snowflake_vec(list, "SAM excluded channels")?),
         None => None,
     };
     let sam_excluded_category_ids = match &payload.sam_excluded_category_ids {
-        Some(list) => Some(validate_snowflake_vec(list, "sam_excluded_category_ids")?),
+        Some(list) => Some(validate_snowflake_vec(list, "SAM excluded categories")?),
+        None => None,
+    };
+    let xp_excluded_channel_ids = match &payload.xp_excluded_channel_ids {
+        Some(list) => Some(validate_snowflake_vec(list, "XP excluded channels")?),
+        None => None,
+    };
+    let xp_excluded_category_ids = match &payload.xp_excluded_category_ids {
+        Some(list) => Some(validate_snowflake_vec(list, "XP excluded categories")?),
         None => None,
     };
 
@@ -458,6 +462,7 @@ pub async fn update_config(
         &UpdateGuildSettings {
             welcome_graduation_threshold: Some(payload.welcome_graduation_threshold),
             welcome_wagon_report_channel_id: report_channel_id,
+            welcome_celebration_channel_id: celebration_channel_id,
             pronoun_regex: Some(trimmed_regex.to_string()),
             pronoun_format_hint: format_hint,
             mod_log_channel_id,
@@ -468,6 +473,8 @@ pub async fn update_config(
             sam_excluded_category_ids,
             sam_report_channel_id,
             sam_digest_cadence,
+            xp_excluded_channel_ids,
+            xp_excluded_category_ids,
             cleared_fields,
         },
     )
@@ -491,98 +498,4 @@ pub async fn update_config(
 
     info!(by = %staff.username, guild_id = gid, "Updated guild configuration from dashboard");
     get_config(AdminAuth(staff), State(state)).await
-}
-
-/// Pre-save safety tester for `pronoun_regex`, including live guild dry-run check.
-pub async fn test_pronoun_regex(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-    Json(payload): Json<TestPronounRegexRequest>,
-) -> Json<TestPronounRegexResponse> {
-    let pattern = payload.pattern.trim();
-    if pattern.is_empty() || pattern.len() > 256 {
-        return Json(TestPronounRegexResponse {
-            valid: false,
-            error: Some("Pronoun regex pattern must be 1–256 characters.".into()),
-            sample_results: vec![],
-            guild_checked: 0,
-            guild_would_fail_count: 0,
-            sample_failing_members: vec![],
-        });
-    }
-    let re = match RegexBuilder::new(pattern)
-        .size_limit(1 << 20)
-        .dfa_size_limit(1 << 20)
-        .build()
-    {
-        Ok(r) => r,
-        Err(err) => {
-            return Json(TestPronounRegexResponse {
-                valid: false,
-                error: Some(format!("Invalid regex: {err}")),
-                sample_results: vec![],
-                guild_checked: 0,
-                guild_would_fail_count: 0,
-                sample_failing_members: vec![],
-            });
-        }
-    };
-
-    let samples = if payload.sample_nicknames.is_empty() {
-        vec![
-            "Alex (they/them)".to_string(),
-            "Evey (she/her)".to_string(),
-            "Sam (he/they)".to_string(),
-            "NoPronouns".to_string(),
-        ]
-    } else {
-        payload.sample_nicknames.into_iter().take(20).collect()
-    };
-
-    let sample_results: Vec<SampleRegexCheck> = samples
-        .into_iter()
-        .map(|s| {
-            let matches = re.is_match(&s)
-                || build_pronoun_nickname("Member", None, None, &s, &re, None).is_ok();
-            SampleRegexCheck { input: s, matches }
-        })
-        .collect();
-
-    let mut guild_checked = 0usize;
-    let mut guild_would_fail_count = 0usize;
-    let mut sample_failing_members = Vec::new();
-
-    if payload.dry_run_guild
-        && let (Some(gid), Some(member_role_id), Some(handle)) = (
-            state.config.guild_id,
-            state.config.approval_member_role_id,
-            state.discord_handle().await,
-        )
-    {
-        let member_role = RoleId::new(member_role_id);
-        if let Some(guild) = handle.cache.guild(GuildId::new(gid)) {
-            for m in guild.members.iter() {
-                if m.user.bot() || m.user.id == guild.owner_id || !m.roles.contains(&member_role) {
-                    continue;
-                }
-                guild_checked += 1;
-                let effective = m.nick.as_deref().or(m.user.global_name.as_deref());
-                if !effective.is_some_and(|n| re.is_match(n)) {
-                    guild_would_fail_count += 1;
-                    if sample_failing_members.len() < 10 {
-                        sample_failing_members.push(m.display_name().to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    Json(TestPronounRegexResponse {
-        valid: true,
-        error: None,
-        sample_results,
-        guild_checked,
-        guild_would_fail_count,
-        sample_failing_members,
-    })
 }

@@ -3,215 +3,29 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, Color, ComponentInteraction, ComponentInteractionCollector, CreateAllowedMentions,
-    CreateButton, CreateComponent, CreateModal, CreateSelectMenu, CreateSelectMenuKind,
-    CreateSelectMenuOption, ModalInteraction, RoleId, UserId,
+    ComponentInteraction, ComponentInteractionCollector, ComponentInteractionDataKind,
+    CreateAllowedMentions, ModalInteraction, RoleId,
 };
-use tracing::{error, info};
 
 use crate::bot::moderation::resolve_live_member;
 use crate::bot::ui::{
-    ModalValues, PendingModal, V2_COLLECTOR_MAX_SECS, button_row, container, defer_modal_ephemeral,
-    divider, edit_v2_deferred, modal_checkbox, modal_note, modal_select_menu, pagination_row,
-    reply_modal_ephemeral, revoked_access_card, safe_v2_text, send_v2_deferred,
-    spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component, v2_channel_message,
+    ModalValues, PendingModal, V2_COLLECTOR_MAX_SECS, defer_modal_ephemeral, edit_v2_deferred,
+    reply_modal_ephemeral, revoked_access_card, send_v2_deferred, spawn_ephemeral_click_notice,
+    update_v2_component,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::serde_snowflake::truncate_chars;
 
-use super::commands::build_graduation_celebration_v2;
+use super::commands::resolve_celebration_channel;
+use super::newmembers_actions::{execute_quick_graduate_batch, load_new_member_entries};
+use super::newmembers_render::{
+    FIELD_GRAD_ANNOUNCE, FIELD_GRAD_DM, FIELD_GRAD_NOTE, FIELD_GRAD_USERS, NewMemberSort,
+    NewMembersControls, build_quick_graduate_modal, render_newmembers_card,
+};
 use super::{has_welcome_wagon_permission, member_has_welcome_wagon_permission};
 
-const NEW_MEMBERS_PER_PAGE: usize = 12;
 const NEW_MEMBERS_IDLE_SECS: u64 = 120;
 const GRAD_MODAL_WAIT_SECS: u64 = 120;
-const FIELD_GRAD_USERS: &str = "ww_grad_users";
-const FIELD_GRAD_ANNOUNCE: &str = "ww_grad_announce";
-
-#[derive(Clone)]
-struct NewMemberEntry {
-    uid: u64,
-    name: String,
-    avatar_url: String,
-    msg_count: i64,
-    joined: Option<i64>,
-}
-
-#[derive(Clone, Copy)]
-struct NewMembersControls<'a> {
-    toggle_id: &'a str,
-    grad_id: &'a str,
-    prev_id: &'a str,
-    ind_id: &'a str,
-    next_id: &'a str,
-}
-
-fn render_newmembers_card<'a>(
-    all_members: &[NewMemberEntry],
-    threshold: i64,
-    ready_only: bool,
-    page: usize,
-    controls: Option<NewMembersControls<'_>>,
-) -> (Vec<CreateComponent<'a>>, usize, usize, Vec<NewMemberEntry>) {
-    let total_all = all_members.len();
-    let ready_count = all_members
-        .iter()
-        .filter(|m| m.msg_count >= threshold)
-        .count();
-    let filtered: Vec<&NewMemberEntry> = all_members
-        .iter()
-        .filter(|m| !ready_only || m.msg_count >= threshold)
-        .collect();
-
-    let total_pages = filtered.len().div_ceil(NEW_MEMBERS_PER_PAGE).max(1);
-    let current_page = page.clamp(1, total_pages);
-    let start = (current_page - 1) * NEW_MEMBERS_PER_PAGE;
-    let slice = &filtered[start.min(filtered.len())..];
-    let page_items: Vec<NewMemberEntry> = slice
-        .iter()
-        .take(NEW_MEMBERS_PER_PAGE)
-        .map(|m| (*m).clone())
-        .collect();
-
-    let body = if page_items.is_empty() {
-        if ready_only {
-            let msg_word = if threshold == 1 {
-                "message"
-            } else {
-                "messages"
-            };
-            if total_all == 1 {
-                format!("Your **1** New In Town member hasn't hit **{threshold} {msg_word}** yet.")
-            } else {
-                format!(
-                    "None of the **{total_all}** New In Town members have hit **{threshold} {msg_word}** yet."
-                )
-            }
-        } else {
-            "Nobody has the **New In Town** role right now.".to_string()
-        }
-    } else {
-        let joined = page_items
-            .iter()
-            .map(|m| {
-                let badge = if m.msg_count >= threshold { "✅ " } else { "" };
-                let joined_str = m
-                    .joined
-                    .map(|ts| format!(" · joined <t:{ts}:R>"))
-                    .unwrap_or_default();
-                format!(
-                    "{badge}**{}** (<@{}>) · **{}/{threshold}** msgs{joined_str}",
-                    m.name, m.uid, m.msg_count
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        safe_v2_text(&joined, 3_300)
-    };
-
-    let mode_tag = if ready_only {
-        "Ready for Graduation"
-    } else {
-        "All New Members"
-    };
-    let mut children = vec![
-        text(format!(
-            "## 🌱 New In Town: {mode_tag}\n**{ready_count} / {total_all}** ready · Goal: **{threshold} msgs**"
-        )),
-        divider(),
-        text(body),
-    ];
-
-    if let Some(ctrl) = controls {
-        let mut row = vec![
-            CreateButton::new(ctrl.toggle_id.to_string())
-                .label(if ready_only { "Show All" } else { "Ready Only" })
-                .style(if ready_only {
-                    ButtonStyle::Primary
-                } else {
-                    ButtonStyle::Secondary
-                }),
-        ];
-        if !page_items.is_empty() {
-            row.push(
-                CreateButton::new(ctrl.grad_id.to_string())
-                    .label("Quick Graduate")
-                    .emoji(unicode_emoji("🎓"))
-                    .style(ButtonStyle::Success),
-            );
-        }
-        children.push(divider());
-        children.push(button_row(row));
-        if total_pages > 1 {
-            children.push(pagination_row(
-                ctrl.prev_id,
-                ctrl.ind_id,
-                ctrl.next_id,
-                current_page as i64,
-                total_pages as i64,
-            ));
-        }
-        children.push(text(
-            "-# Tap Quick Graduate or run `/graduate @member` · Buttons expire after 2m.",
-        ));
-    } else {
-        children.push(text(format!(
-            "-# Page {current_page} of {total_pages} · Run `/newmembers` again for Quick Graduate."
-        )));
-    }
-
-    (
-        vec![container(Color::DARK_GREEN, children)],
-        current_page,
-        total_pages,
-        page_items,
-    )
-}
-
-fn build_quick_graduate_modal<'a>(
-    modal_id: &'a str,
-    candidates: &[NewMemberEntry],
-    threshold: i64,
-) -> CreateModal<'a> {
-    let options: Vec<CreateSelectMenuOption<'a>> = candidates
-        .iter()
-        .take(25)
-        .map(|m| {
-            let desc = if m.msg_count >= threshold {
-                format!("Ready ({}/{} msgs)", m.msg_count, threshold)
-            } else {
-                format!("{}/{} msgs so far", m.msg_count, threshold)
-            };
-            CreateSelectMenuOption::new(truncate_chars(&m.name, 95), m.uid.to_string())
-                .description(desc)
-        })
-        .collect();
-    let max_pick = (options.len().min(10)) as u8;
-    CreateModal::new(modal_id, "Quick Graduate").components(vec![
-        modal_note("Pick who you'd like to graduate from **New In Town**."),
-        modal_select_menu(
-            "Members to Graduate",
-            "Choose one or more members from this page.",
-            CreateSelectMenu::new(
-                FIELD_GRAD_USERS,
-                CreateSelectMenuKind::String {
-                    options: options.into(),
-                },
-            )
-            .placeholder("Select members...")
-            .min_values(1)
-            .max_values(max_pick.max(1))
-            .required(true),
-        ),
-        modal_checkbox(
-            "Celebrate in Chat",
-            "Post a public congrats message in this channel for each graduate.",
-            FIELD_GRAD_ANNOUNCE,
-            false,
-        ),
-    ])
-}
 
 enum NewMembersEvent {
     Component(ComponentInteraction),
@@ -220,7 +34,7 @@ enum NewMembersEvent {
     Stop,
 }
 
-/// See who has the New In Town role and their message counts.
+/// See who has the New In Town role, their message counts, and when they were last active.
 #[poise::command(slash_command, guild_only)]
 pub async fn newmembers(
     ctx: BotContext<'_>,
@@ -262,49 +76,31 @@ pub async fn newmembers(
         .as_ref()
         .and_then(|s| s.welcome_graduation_threshold)
         .unwrap_or(ctx.data().config.welcome_graduation_threshold);
+    let default_celeb_ch = resolve_celebration_channel(&ctx.data(), guild_id)
+        .await
+        .map(|c| c.get());
 
     let role_id = RoleId::new(new_in_town_id);
-    let counts = db::activity::get_all_message_counts(&ctx.data().pool).await?;
-    let mut enriched: Vec<NewMemberEntry> = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|guild| {
-            guild
-                .members
-                .iter()
-                .filter(|m| !m.user.bot() && m.roles.contains(&role_id))
-                .map(|m| {
-                    let uid = m.user.id.get();
-                    NewMemberEntry {
-                        uid,
-                        name: m.display_name().to_string(),
-                        avatar_url: m.face(),
-                        msg_count: counts.get(&uid).copied().unwrap_or(0),
-                        joined: m.joined_at.map(|ts| ts.unix_timestamp()),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let mut enriched =
+        load_new_member_entries(&ctx.data().pool, ctx.cache(), guild_id, role_id).await?;
     if enriched.is_empty() {
         ctx.say("Nobody has the **New In Town** role right now.")
             .await?;
         return Ok(());
     }
-    enriched.sort_by(|a, b| {
-        b.msg_count
-            .cmp(&a.msg_count)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+
+    let mut sort = NewMemberSort::MostActive;
+    sort.sort_entries(&mut enriched);
 
     let inv_id = ctx.id();
+    let sort_id = format!("newm_sort_{inv_id}");
     let toggle_id = format!("newm_toggle_{inv_id}");
     let grad_id = format!("newm_grad_{inv_id}");
     let prev_id = format!("newm_prev_{inv_id}");
     let ind_id = format!("newm_ind_{inv_id}");
     let next_id = format!("newm_next_{inv_id}");
     let ctrl = NewMembersControls {
+        sort_id: &sort_id,
         toggle_id: &toggle_id,
         grad_id: &grad_id,
         prev_id: &prev_id,
@@ -314,22 +110,20 @@ pub async fn newmembers(
 
     let mut only_ready = ready_only.unwrap_or(false);
     let (components, mut current_page, mut total_pages, mut page_items) =
-        render_newmembers_card(&enriched, threshold, only_ready, 1, Some(ctrl));
+        render_newmembers_card(&enriched, threshold, only_ready, sort, 1, Some(ctrl));
     send_v2_deferred(ctx, components, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
     let state = ctx.data();
-    let ids = (
+    let ids = [
+        sort_id.clone(),
         toggle_id.clone(),
         grad_id.clone(),
         prev_id.clone(),
         next_id.clone(),
-    );
+    ];
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .filter(move |i| {
-            let cid = i.data.custom_id.as_str();
-            cid == ids.0 || cid == ids.1 || cid == ids.2 || cid == ids.3
-        })
+        .filter(move |i| ids.iter().any(|id| id == i.data.custom_id.as_str()))
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
 
@@ -366,7 +160,7 @@ pub async fn newmembers(
                 if comp.user.id != caller_id {
                     notice(
                         comp,
-                        "Only the person who ran `/newmembers` can use these buttons. Run `/newmembers` to open your own!",
+                        "Only the person who ran `/newmembers` can use these controls. Run `/newmembers` to open your own!",
                     );
                     continue;
                 }
@@ -401,7 +195,12 @@ pub async fn newmembers(
                         ctx,
                         &comp,
                         &modal_id,
-                        build_quick_graduate_modal(&modal_id, &page_items, threshold),
+                        build_quick_graduate_modal(
+                            &modal_id,
+                            &page_items,
+                            threshold,
+                            default_celeb_ch,
+                        ),
                         (),
                         GRAD_MODAL_WAIT_SECS,
                     )
@@ -409,7 +208,15 @@ pub async fn newmembers(
                     continue;
                 }
 
-                if cid == toggle_id {
+                if cid == sort_id {
+                    if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
+                        && let Some(val) = values.first()
+                    {
+                        sort = NewMemberSort::from_key(val);
+                        sort.sort_entries(&mut enriched);
+                        current_page = 1;
+                    }
+                } else if cid == toggle_id {
                     only_ready = !only_ready;
                     current_page = 1;
                 } else if cid == prev_id {
@@ -422,6 +229,7 @@ pub async fn newmembers(
                     &enriched,
                     threshold,
                     only_ready,
+                    sort,
                     current_page,
                     Some(ctrl),
                 );
@@ -460,102 +268,37 @@ pub async fn newmembers(
 
                 let vals = ModalValues::extract(&modal_sub.data.components);
                 let announce = vals.checkbox(FIELD_GRAD_ANNOUNCE).unwrap_or(false);
+                let send_dm = vals.checkbox(FIELD_GRAD_DM).unwrap_or(false);
+                let note = vals.text(FIELD_GRAD_NOTE);
                 let selected_ids: Vec<u64> = vals
                     .select_values(FIELD_GRAD_USERS)
                     .iter()
                     .filter_map(|s| s.parse::<u64>().ok())
                     .collect();
 
-                let mut graduated_names = Vec::new();
-                let mut failed_count = 0usize;
-                for uid in selected_ids {
-                    let Some(entry) = enriched.iter().find(|e| e.uid == uid).cloned() else {
-                        continue;
-                    };
-                    let user_id = UserId::new(uid);
-                    let still_has_role = guild_id
-                        .member(ctx.http(), user_id)
-                        .await
-                        .is_ok_and(|m| m.roles.contains(&role_id));
-                    if !still_has_role {
-                        enriched.retain(|e| e.uid != uid);
-                        continue;
-                    }
-                    if let Err(err) = ctx
-                        .http()
-                        .remove_member_role(
-                            guild_id,
-                            user_id,
-                            role_id,
-                            Some("Graduated by Welcome Wagon."),
-                        )
-                        .await
-                    {
-                        error!(user_id = uid, error = %err, "Failed to graduate member via Quick Graduate");
-                        failed_count += 1;
-                        continue;
-                    }
-                    let _ = db::graduations::remove_from_queue(&state.pool, uid as i64).await;
-                    let _ = db::moderation::record_action(
-                        &state.pool,
-                        guild_id.get(),
-                        "graduate",
-                        Some(uid),
-                        Some(ctx.channel_id().get()),
-                        actor.user.id.get(),
-                        "Graduated via /newmembers Quick Graduate",
-                    )
-                    .await;
-                    info!(
-                        graduated = %entry.name,
-                        by = %actor.user.name,
-                        "Member graduated via Quick Graduate modal"
-                    );
-                    if announce {
-                        let card = build_graduation_celebration_v2(
-                            user_id,
-                            &entry.name,
-                            entry.avatar_url.clone(),
-                        );
-                        let _ = ctx
-                            .channel_id()
-                            .send_message(
-                                ctx.http(),
-                                v2_channel_message(
-                                    card,
-                                    CreateAllowedMentions::new().users(vec![user_id]),
-                                ),
-                            )
-                            .await;
-                    }
-                    enriched.retain(|e| e.uid != uid);
-                    graduated_names.push(format!("**{}**", entry.name));
-                }
-
-                let reply = if graduated_names.is_empty() && failed_count > 0 {
-                    "Couldn't remove the New In Town role. Check my Manage Roles permission and role position."
-                        .to_string()
-                } else if graduated_names.is_empty() {
-                    "Everyone you picked was already graduated, so I refreshed the list above."
-                        .to_string()
-                } else if failed_count > 0 {
-                    let other_word = if failed_count == 1 { "other" } else { "others" };
-                    format!(
-                        "🎓 Graduated {} (couldn't update {failed_count} {other_word}; check role permissions).",
-                        graduated_names.join(", ")
-                    )
-                } else {
-                    format!(
-                        "🎓 Graduated {} and refreshed the list above!",
-                        graduated_names.join(", ")
-                    )
-                };
+                let (removed_uids, reply) = execute_quick_graduate_batch(
+                    ctx.http(),
+                    ctx.cache(),
+                    &state,
+                    guild_id,
+                    role_id,
+                    ctx.channel_id(),
+                    &actor,
+                    &selected_ids,
+                    announce,
+                    send_dm,
+                    note,
+                    "Graduated via /newmembers Quick Graduate",
+                )
+                .await;
+                enriched.retain(|e| !removed_uids.contains(&e.uid));
                 reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
 
                 let (updated, p, tp, items) = render_newmembers_card(
                     &enriched,
                     threshold,
                     only_ready,
+                    sort,
                     current_page,
                     Some(ctrl),
                 );
@@ -586,7 +329,7 @@ pub async fn newmembers(
         .await;
     } else {
         let (final_card, _, _, _) =
-            render_newmembers_card(&enriched, threshold, only_ready, current_page, None);
+            render_newmembers_card(&enriched, threshold, only_ready, sort, current_page, None);
         edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     }
     Ok(())

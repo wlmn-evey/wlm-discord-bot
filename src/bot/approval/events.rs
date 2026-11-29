@@ -103,14 +103,38 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
         CreateAllowedMentions::new().users(vec![member.user.id]),
     );
 
-    if let Err(err) = ChannelId::new(waiting_room_id)
+    match ChannelId::new(waiting_room_id)
         .widen()
         .send_message(&ctx.http, msg)
         .await
     {
-        error!(channel_id = waiting_room_id, error = %err, "Failed to send waiting room greeting");
-    } else {
-        info!(user = %member.user.name, "Assigned unapproved role and greeted new member");
+        Ok(sent) => {
+            if let Some((_, (old_ch, old_msg, _))) =
+                state.waiting_room_greetings.remove(&member.user.id.get())
+            {
+                let _ = ChannelId::new(old_ch)
+                    .widen()
+                    .delete_message(
+                        &ctx.http,
+                        serenity::MessageId::new(old_msg),
+                        Some("Replacing older waiting room greeting."),
+                    )
+                    .await;
+            }
+            if state.waiting_room_greetings.len() > 1000 {
+                state.waiting_room_greetings.retain(|_, (_, _, ts)| {
+                    ts.elapsed() < std::time::Duration::from_secs(7 * 86_400)
+                });
+            }
+            state.waiting_room_greetings.insert(
+                member.user.id.get(),
+                (waiting_room_id, sent.id.get(), std::time::Instant::now()),
+            );
+            info!(user = %member.user.name, "Assigned unapproved role and greeted new member");
+        }
+        Err(err) => {
+            error!(channel_id = waiting_room_id, error = %err, "Failed to send waiting room greeting");
+        }
     }
 }
 
@@ -164,6 +188,75 @@ pub async fn on_member_update(
     let needs_approval = !after.roles.contains(&member_role)
         || unapproved_role.is_some_and(|u| after.roles.contains(&u));
     if !needs_approval {
+        // If an already-approved member removes their pronouns from their nickname, send one
+        // friendly grace-window DM reminder so they can fix it before the hourly check reverts them.
+        if let Some(prev) = before
+            && prev.nick != after.nick
+        {
+            let is_owner = ctx
+                .cache
+                .guild(after.guild_id)
+                .is_some_and(|g| g.owner_id == after.user.id);
+            if !is_owner {
+                let (re, format_hint) = resolve_pronoun_config(state, after.guild_id).await;
+                let before_name = prev.nick.as_deref().or(prev.user.global_name.as_deref());
+                let after_name = after.nick.as_deref().or(after.user.global_name.as_deref());
+                if before_name.is_some_and(|n| re.is_match(n))
+                    && !after_name.is_some_and(|n| re.is_match(n))
+                {
+                    let now_inst = std::time::Instant::now();
+                    let cooldown = std::time::Duration::from_secs(6 * 3600);
+                    let on_cooldown = state
+                        .pronoun_warning_cooldowns
+                        .get(&after.user.id.get())
+                        .is_some_and(|ts| now_inst.duration_since(*ts) < cooldown);
+                    if !on_cooldown {
+                        if state.pronoun_warning_cooldowns.len() > 1000 {
+                            state
+                                .pronoun_warning_cooldowns
+                                .retain(|_, ts| now_inst.duration_since(*ts) < cooldown);
+                        }
+                        state
+                            .pronoun_warning_cooldowns
+                            .insert(after.user.id.get(), now_inst);
+                        let guild_name = ctx
+                            .cache
+                            .guild(after.guild_id)
+                            .map(|g| g.name.to_string())
+                            .unwrap_or_else(|| "the server".to_string());
+                        let hint_str = format_hint
+                            .as_deref()
+                            .map(|h| format!("\n**Server format:** {h}"))
+                            .unwrap_or_else(|| {
+                                "\n**Format:** `Name (pronoun/pronoun)`".to_string()
+                            });
+                        if let Ok(dm) = after.user.id.create_dm_channel(&ctx.http).await {
+                            let card = vec![container(
+                                Color::from_rgb(250, 204, 21),
+                                vec![
+                                    text(format!(
+                                        "## 👋 Quick Heads-Up from {guild_name}\n\
+                                         It looks like your pronouns were removed from your server nickname.{hint_str}"
+                                    )),
+                                    divider(),
+                                    text(
+                                        "Run `/pronouns` in the server (or add them back to your nickname) whenever you get a moment so the hourly check doesn't move you back to the waiting room.",
+                                    ),
+                                ],
+                            )];
+                            let _ = dm
+                                .id
+                                .widen()
+                                .send_message(
+                                    &ctx.http,
+                                    v2_channel_message(card, CreateAllowedMentions::new()),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
         return;
     }
 

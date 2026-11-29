@@ -7,6 +7,8 @@ use crate::serde_snowflake;
 pub const XP_COOLDOWN_SECONDS: i64 = 60;
 /// Hard ceiling for stored user XP so `level_for_total_xp` stays fast and overflow-free.
 pub const MAX_USER_XP: i64 = 100_000_000;
+/// Highest level achievable within `MAX_USER_XP` (`cumulative_xp_for_level(387) > MAX_USER_XP`).
+pub const MAX_ACHIEVABLE_LEVEL: i64 = 386;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XpAdjustment {
@@ -411,6 +413,133 @@ pub async fn append_user_note(
 
     tx.commit().await?;
     Ok(updated)
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct LevelRoleRewardRow {
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub guild_id: i64,
+    pub level: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub role_id: i64,
+    pub bonus_coins: i64,
+    pub created_at: String,
+}
+
+/// Upsert a milestone level role reward (with optional Tomato Coin bonus).
+pub async fn upsert_level_role_reward(
+    pool: &SqlitePool,
+    guild_id: u64,
+    level: i64,
+    role_id: u64,
+    bonus_coins: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO level_role_rewards (guild_id, level, role_id, bonus_coins)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(guild_id, level) DO UPDATE SET
+            role_id = excluded.role_id,
+            bonus_coins = excluded.bonus_coins
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(level.clamp(2, MAX_ACHIEVABLE_LEVEL))
+    .bind(role_id as i64)
+    .bind(bonus_coins.clamp(0, 100_000))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Delete a configured milestone level reward. Returns `true` if one existed.
+pub async fn delete_level_role_reward(
+    pool: &SqlitePool,
+    guild_id: u64,
+    level: i64,
+) -> sqlx::Result<bool> {
+    let res = sqlx::query("DELETE FROM level_role_rewards WHERE guild_id = ? AND level = ?")
+        .bind(guild_id as i64)
+        .bind(level)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// List all milestone level role rewards for a guild ordered by level ascending.
+pub async fn list_level_role_rewards(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> sqlx::Result<Vec<LevelRoleRewardRow>> {
+    sqlx::query_as(
+        r#"
+        SELECT guild_id, level, role_id, bonus_coins, created_at
+        FROM level_role_rewards
+        WHERE guild_id = ?
+        ORDER BY level ASC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await
+}
+
+/// List milestone rewards crossed when leveling from `old_level` to `new_level` (exclusive..=inclusive).
+pub async fn get_level_rewards_in_range(
+    pool: &SqlitePool,
+    guild_id: u64,
+    old_level: i64,
+    new_level: i64,
+) -> sqlx::Result<Vec<LevelRoleRewardRow>> {
+    if new_level <= old_level {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        r#"
+        SELECT guild_id, level, role_id, bonus_coins, created_at
+        FROM level_role_rewards
+        WHERE guild_id = ? AND level > ? AND level <= ?
+        ORDER BY level ASC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(old_level)
+    .bind(new_level)
+    .fetch_all(pool)
+    .await
+}
+
+/// Return `(target_rank, xp_gap)` for the member ranked directly ahead of `user_id`, if any.
+pub async fn get_xp_gap_to_next_rank(
+    pool: &SqlitePool,
+    user_id: u64,
+    guild_id: u64,
+) -> sqlx::Result<Option<(i64, i64)>> {
+    let Some(rank) = get_user_rank(pool, user_id, guild_id).await? else {
+        return Ok(None);
+    };
+    if rank <= 1 {
+        return Ok(None);
+    }
+    let Some(profile) = get_user(pool, user_id, guild_id).await? else {
+        return Ok(None);
+    };
+    let ahead: Option<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT xp
+        FROM users
+        WHERE guild_id = ? AND xp > 0 AND (xp > ? OR (xp = ? AND user_id < ?))
+        ORDER BY xp ASC, user_id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(profile.xp)
+    .bind(profile.xp)
+    .bind(user_id as i64)
+    .fetch_optional(pool)
+    .await?;
+    Ok(ahead.map(|(ahead_xp,)| (rank - 1, (ahead_xp - profile.xp).max(1))))
 }
 
 #[cfg(test)]

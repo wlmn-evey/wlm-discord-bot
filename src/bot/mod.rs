@@ -384,6 +384,7 @@ async fn handle_event(
                 let _ =
                     crate::db::graduations::remove_from_queue(&state.pool, user.id.get() as i64)
                         .await;
+                approval::cleanup_waiting_room_greeting(&ctx.http, state, user.id.get()).await;
             }
         }
         FullEvent::GuildBanAddition {
@@ -402,6 +403,8 @@ async fn handle_event(
                     banned_user.id.get() as i64,
                 )
                 .await;
+                approval::cleanup_waiting_room_greeting(&ctx.http, state, banned_user.id.get())
+                    .await;
                 moderation::spawn_native_ban_audit_log(
                     ctx.http.clone(),
                     ctx.cache.clone(),
@@ -479,6 +482,7 @@ async fn handle_event(
             {
                 moderation::handle_resolve_flag_modal(ctx, modal, state).await;
             } else {
+                welcome_wagon::handle_suggest_quick_grad_interaction(ctx, interaction, state).await;
                 approval::on_interaction_create(ctx, interaction, state).await;
             }
         }

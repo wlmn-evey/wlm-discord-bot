@@ -312,6 +312,16 @@ export function WelcomeWagonStepPanel({ form, updateField, onFocusStep }) {
         emptyLabel="Paused (don't post daily suggestions)"
         helperText="Pick the private Welcome Wagon staff channel where daily graduation suggestions should be posted."
       />
+
+      <ChannelPicker
+        id="cfg-ww-celeb-channel"
+        label="Default Graduation Celebration Channel (Optional)"
+        value={form.welcome_celebration_channel_id}
+        onChange={(v) => updateField('welcome_celebration_channel_id', v)}
+        onFocusField={onFocusStep}
+        emptyLabel="Post in the channel where staff run /graduate"
+        helperText="Optional public channel where congrats cards post by default when staff celebrate a graduation."
+      />
     </div>
   );
 }
@@ -336,7 +346,7 @@ export function ModerationStepPanel({ form, updateField, onFocusStep }) {
         onChange={(v) => updateField('flag_alert_channel_id', v)}
         onFocusField={onFocusStep}
         emptyLabel="Not assigned (flag alerts disabled)"
-        helperText="Receives live Yellow and Red alerts when staff flag a heated channel with /flag."
+        helperText="Receives live Yellow and Red alerts when staff flag a heated channel with /yellow or /red."
       />
     </div>
   );

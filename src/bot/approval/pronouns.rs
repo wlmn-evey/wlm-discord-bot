@@ -256,19 +256,62 @@ pub async fn post_waiting_room_panel(
     Ok(())
 }
 
+pub(super) struct PronounApplyResult {
+    pub nick: String,
+    pub outcome: ApprovalOutcome,
+    pub nick_unchanged: bool,
+}
+
 pub(super) fn format_pronoun_reply(
-    result: Result<(String, ApprovalOutcome), String>,
+    result: Result<PronounApplyResult, String>,
     pronouns: &str,
 ) -> String {
     match result {
-        Ok((nick, ApprovalOutcome::Approved { .. })) => format!(
+        Ok(PronounApplyResult {
+            nick,
+            outcome: ApprovalOutcome::Approved { .. },
+            nick_unchanged: true,
+        }) => format!(
+            "✅ You're all set! Your existing nickname (`{nick}`) already includes pronouns, so the rest of the server is unlocked. Welcome in!"
+        ),
+        Ok(PronounApplyResult {
+            nick,
+            outcome: ApprovalOutcome::Approved { .. },
+            nick_unchanged: false,
+        }) => format!(
             "✅ All set! Your pronouns are now `{pronouns}` (`{nick}`), and the rest of the server is unlocked. Welcome in!"
         ),
-        Ok((nick, ApprovalOutcome::AlreadyApproved)) => {
-            format!("✅ Updated your pronouns to `{pronouns}` (`{nick}`)!")
-        }
+        Ok(PronounApplyResult {
+            nick,
+            outcome: ApprovalOutcome::AlreadyApproved,
+            ..
+        }) => format!("✅ Updated your pronouns to `{pronouns}` (`{nick}`)!"),
         Err(msg) => msg,
     }
+}
+
+const AUTOCOMPLETE_PRONOUNS: &[(&str, &str)] = &[
+    ("she/her", "she/her"),
+    ("he/him", "he/him"),
+    ("they/them", "they/them"),
+    ("she/they", "she/they"),
+    ("he/they", "he/they"),
+    ("any/all", "any/all"),
+    ("ze/zir", "ze/zir"),
+    ("it/its", "it/its"),
+];
+
+pub(super) async fn autocomplete_pronoun_presets<'a>(
+    _ctx: crate::bot::BotContext<'a>,
+    partial: &'a str,
+) -> serenity::CreateAutocompleteResponse<'a> {
+    let needle = partial.trim().to_lowercase();
+    let choices: Vec<serenity::AutocompleteChoice<'a>> = AUTOCOMPLETE_PRONOUNS
+        .iter()
+        .filter(|(label, _)| needle.is_empty() || label.contains(&needle))
+        .map(|(label, val)| serenity::AutocompleteChoice::new(*label, *val))
+        .collect();
+    serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
 
 pub(super) async fn apply_pronouns_and_approve(
@@ -278,7 +321,7 @@ pub(super) async fn apply_pronouns_and_approve(
     preferred_name: Option<&str>,
     pronouns: &str,
     state: &AppState,
-) -> Result<(String, ApprovalOutcome), String> {
+) -> Result<PronounApplyResult, String> {
     let member = guild_id.member(&ctx.http, user_id).await.map_err(|_| {
         "I couldn't load your server profile just now. Try again in a second!".to_string()
     })?;
@@ -308,16 +351,56 @@ pub(super) async fn apply_pronouns_and_approve(
                 .to_string()
         })?;
 
-    guild_id
+    let member_role = state
+        .config
+        .approval_member_role_id
+        .map(serenity::RoleId::new);
+    let unapproved_role = state
+        .config
+        .approval_unapproved_role_id
+        .map(serenity::RoleId::new);
+    let already_approved = match (member_role, unapproved_role) {
+        (Some(mr), Some(ur)) => member.roles.contains(&mr) && !member.roles.contains(&ur),
+        _ => false,
+    };
+
+    let (final_nick, nick_unchanged) = match guild_id
         .edit_member(&ctx.http, user_id, EditMember::new().nickname(&new_nick))
         .await
-        .map_err(|err| {
+    {
+        Ok(_) => (new_nick, false),
+        Err(err) => {
             warn!(user_id = user_id.get(), error = %err, "Failed to update member nickname");
-            "I don't have permission to change your nickname (usually because you're the server owner or have a higher role). You can add your pronouns to your server nickname manually instead!".to_string()
-        })?;
+            let current_display = member
+                .nick
+                .as_deref()
+                .or(member.user.global_name.as_deref());
+            if !already_approved
+                && let Some(existing) = current_display
+                && re.is_match(existing)
+            {
+                (existing.to_string(), true)
+            } else {
+                return Err(
+                    "I don't have permission to change your nickname (usually because you're the server owner or have a higher role). You can edit your server nickname manually instead!"
+                        .to_string(),
+                );
+            }
+        }
+    };
 
     let outcome = approve_member_locked(ctx, guild_id, user_id, &member.roles, None, state).await?;
-    Ok((new_nick, outcome))
+    if nick_unchanged && outcome == ApprovalOutcome::AlreadyApproved {
+        return Err(
+            "I don't have permission to change your nickname (usually because you're the server owner or have a higher role). You can edit your server nickname manually instead!"
+                .to_string(),
+        );
+    }
+    Ok(PronounApplyResult {
+        nick: final_nick,
+        outcome,
+        nick_unchanged,
+    })
 }
 
 #[cfg(test)]

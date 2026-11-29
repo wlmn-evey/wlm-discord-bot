@@ -1,5 +1,7 @@
 mod commands;
 mod newmembers;
+mod newmembers_actions;
+mod newmembers_render;
 mod tasks;
 
 use poise::serenity_prelude as serenity;
@@ -14,6 +16,7 @@ pub use commands::{
     build_batch_graduation_celebration_v2, build_graduation_celebration_v2, graduate, ungraduate,
 };
 pub use newmembers::newmembers;
+pub use newmembers_actions::handle_suggest_quick_grad_interaction;
 pub use tasks::{
     SuggestReportError, run_suggest_graduates_once, spawn_graduation_queue_task,
     spawn_suggest_graduates_task,

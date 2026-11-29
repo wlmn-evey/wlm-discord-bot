@@ -12,6 +12,8 @@ pub struct GuildSettingsRow {
     pub welcome_graduation_threshold: Option<i64>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub welcome_wagon_report_channel_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub welcome_celebration_channel_id: Option<i64>,
     pub pronoun_regex: Option<String>,
     pub pronoun_format_hint: Option<String>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
@@ -26,6 +28,8 @@ pub struct GuildSettingsRow {
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub sam_report_channel_id: Option<i64>,
     pub sam_digest_cadence: String,
+    pub xp_excluded_channel_ids: Option<String>,
+    pub xp_excluded_category_ids: Option<String>,
     pub cleared_fields: Option<String>,
     pub updated_at: Option<String>,
 }
@@ -51,6 +55,14 @@ impl GuildSettingsRow {
 
     pub fn excluded_sam_categories(&self) -> HashSet<u64> {
         parse_id_json_list(self.sam_excluded_category_ids.as_deref())
+    }
+
+    pub fn excluded_xp_channels(&self) -> HashSet<u64> {
+        parse_id_json_list(self.xp_excluded_channel_ids.as_deref())
+    }
+
+    pub fn excluded_xp_categories(&self) -> HashSet<u64> {
+        parse_id_json_list(self.xp_excluded_category_ids.as_deref())
     }
 
     pub fn sam_digest_cadence_str(&self) -> &'static str {
@@ -90,6 +102,7 @@ fn parse_id_json_list(raw: Option<&str>) -> HashSet<u64> {
 pub struct UpdateGuildSettings {
     pub welcome_graduation_threshold: Option<i64>,
     pub welcome_wagon_report_channel_id: Option<u64>,
+    pub welcome_celebration_channel_id: Option<u64>,
     pub pronoun_regex: Option<String>,
     pub pronoun_format_hint: Option<String>,
     pub mod_log_channel_id: Option<u64>,
@@ -100,6 +113,8 @@ pub struct UpdateGuildSettings {
     pub sam_excluded_category_ids: Option<Vec<String>>,
     pub sam_report_channel_id: Option<u64>,
     pub sam_digest_cadence: Option<String>,
+    pub xp_excluded_channel_ids: Option<Vec<String>>,
+    pub xp_excluded_category_ids: Option<Vec<String>>,
     pub cleared_fields: Vec<String>,
 }
 
@@ -122,6 +137,7 @@ pub async fn get_guild_settings(
             guild_id,
             welcome_graduation_threshold,
             welcome_wagon_report_channel_id,
+            welcome_celebration_channel_id,
             pronoun_regex,
             pronoun_format_hint,
             mod_log_channel_id,
@@ -132,6 +148,8 @@ pub async fn get_guild_settings(
             sam_excluded_category_ids,
             sam_report_channel_id,
             COALESCE(sam_digest_cadence, 'off') AS sam_digest_cadence,
+            xp_excluded_channel_ids,
+            xp_excluded_category_ids,
             cleared_fields,
             updated_at
         FROM guild_settings
@@ -156,6 +174,14 @@ pub async fn upsert_guild_settings(
         .sam_excluded_category_ids
         .as_ref()
         .and_then(|v| serde_json::to_string(v).ok());
+    let xp_excl_ch = update
+        .xp_excluded_channel_ids
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+    let xp_excl_cat = update
+        .xp_excluded_category_ids
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
     let sam_cadence = update
         .sam_digest_cadence
         .as_deref()
@@ -168,6 +194,7 @@ pub async fn upsert_guild_settings(
             guild_id,
             welcome_graduation_threshold,
             welcome_wagon_report_channel_id,
+            welcome_celebration_channel_id,
             pronoun_regex,
             pronoun_format_hint,
             mod_log_channel_id,
@@ -178,13 +205,16 @@ pub async fn upsert_guild_settings(
             sam_excluded_category_ids,
             sam_report_channel_id,
             sam_digest_cadence,
+            xp_excluded_channel_ids,
+            xp_excluded_category_ids,
             cleared_fields,
             updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'off'), ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'off'), ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         ON CONFLICT(guild_id) DO UPDATE SET
             welcome_graduation_threshold = excluded.welcome_graduation_threshold,
             welcome_wagon_report_channel_id = excluded.welcome_wagon_report_channel_id,
+            welcome_celebration_channel_id = excluded.welcome_celebration_channel_id,
             pronoun_regex = excluded.pronoun_regex,
             pronoun_format_hint = excluded.pronoun_format_hint,
             mod_log_channel_id = excluded.mod_log_channel_id,
@@ -195,6 +225,8 @@ pub async fn upsert_guild_settings(
             sam_excluded_category_ids = COALESCE(excluded.sam_excluded_category_ids, guild_settings.sam_excluded_category_ids),
             sam_report_channel_id = excluded.sam_report_channel_id,
             sam_digest_cadence = COALESCE(?, guild_settings.sam_digest_cadence),
+            xp_excluded_channel_ids = COALESCE(excluded.xp_excluded_channel_ids, guild_settings.xp_excluded_channel_ids),
+            xp_excluded_category_ids = COALESCE(excluded.xp_excluded_category_ids, guild_settings.xp_excluded_category_ids),
             cleared_fields = excluded.cleared_fields,
             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
         "#,
@@ -202,6 +234,7 @@ pub async fn upsert_guild_settings(
     .bind(guild_id as i64)
     .bind(update.welcome_graduation_threshold)
     .bind(update.welcome_wagon_report_channel_id.map(|id| id as i64))
+    .bind(update.welcome_celebration_channel_id.map(|id| id as i64))
     .bind(&update.pronoun_regex)
     .bind(&update.pronoun_format_hint)
     .bind(update.mod_log_channel_id.map(|id| id as i64))
@@ -212,10 +245,72 @@ pub async fn upsert_guild_settings(
     .bind(&sam_excl_cat)
     .bind(update.sam_report_channel_id.map(|id| id as i64))
     .bind(sam_cadence)
+    .bind(&xp_excl_ch)
+    .bind(&xp_excl_cat)
     .bind(&cleared_json)
     .bind(sam_cadence)
     .execute(pool)
     .await?;
+
+    get_guild_settings(pool, guild_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// Atomically update only the level-up announcement toggle and channel (preserving other settings).
+pub async fn update_level_up_settings(
+    pool: &SqlitePool,
+    guild_id: u64,
+    announcements: bool,
+    channel_id: Option<u64>,
+) -> sqlx::Result<GuildSettingsRow> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let (raw_cleared,): (Option<String>,) =
+        sqlx::query_as("SELECT cleared_fields FROM guild_settings WHERE guild_id = ?")
+            .bind(guild_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut cleared: BTreeSet<String> = raw_cleared
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if channel_id.is_none() {
+        cleared.insert("level_up_channel_id".to_string());
+    } else {
+        cleared.remove("level_up_channel_id");
+    }
+    let cleared_vec: Vec<String> = cleared.into_iter().collect();
+    let cleared_json = serde_json::to_string(&cleared_vec).ok();
+
+    sqlx::query(
+        r#"
+        UPDATE guild_settings
+        SET level_up_announcements = ?,
+            level_up_channel_id = ?,
+            cleared_fields = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE guild_id = ?
+        "#,
+    )
+    .bind(announcements)
+    .bind(channel_id.map(|id| id as i64))
+    .bind(&cleared_json)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
 
     get_guild_settings(pool, guild_id)
         .await?
@@ -332,6 +427,82 @@ pub async fn mutate_sam_exclusion(
             UPDATE guild_settings
             SET sam_excluded_channel_ids = ?,
                 sam_excluded_category_ids = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            WHERE guild_id = ?
+            "#,
+        )
+        .bind(&ch_json)
+        .bind(&cat_json)
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
+    Ok(SamExclusionMutation {
+        changed,
+        channels: channels.into_iter().collect(),
+        categories: categories.into_iter().collect(),
+    })
+}
+
+/// Atomically add or remove a single channel/category ID from XP exclusions without modifying
+/// any other guild settings columns or `cleared_fields`.
+pub async fn mutate_xp_exclusion(
+    pool: &SqlitePool,
+    guild_id: u64,
+    target: SamExclusionTarget,
+    target_id: u64,
+    add: bool,
+) -> sqlx::Result<SamExclusionMutation> {
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let (raw_channels, raw_categories): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT xp_excluded_channel_ids, xp_excluded_category_ids FROM guild_settings WHERE guild_id = ?",
+    )
+    .bind(guild_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let mut channels: BTreeSet<u64> = parse_id_json_list(raw_channels.as_deref())
+        .into_iter()
+        .collect();
+    let mut categories: BTreeSet<u64> = parse_id_json_list(raw_categories.as_deref())
+        .into_iter()
+        .collect();
+
+    let set = match target {
+        SamExclusionTarget::Channel => &mut channels,
+        SamExclusionTarget::Category => &mut categories,
+    };
+    let changed = if add {
+        set.insert(target_id)
+    } else {
+        set.remove(&target_id)
+    };
+
+    if changed {
+        let ch_vec: Vec<String> = channels.iter().map(|id| id.to_string()).collect();
+        let cat_vec: Vec<String> = categories.iter().map(|id| id.to_string()).collect();
+        let ch_json = serde_json::to_string(&ch_vec).unwrap_or_else(|_| "[]".to_string());
+        let cat_json = serde_json::to_string(&cat_vec).unwrap_or_else(|_| "[]".to_string());
+
+        sqlx::query(
+            r#"
+            UPDATE guild_settings
+            SET xp_excluded_channel_ids = ?,
+                xp_excluded_category_ids = ?,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
             WHERE guild_id = ?
             "#,

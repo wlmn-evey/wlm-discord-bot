@@ -261,7 +261,7 @@ async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
                 .body(Body::from(
                     serde_json::json!({
                         "pattern": r"\([^()]*\/[^()]*\)",
-                        "sample_nicknames": ["Alex (they/them)", "NoPronouns"]
+                        "sample_nicknames": ["Alex (they/them)", "NoPronouns", "she/her"]
                     })
                     .to_string(),
                 ))
@@ -276,6 +276,7 @@ async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
     assert_eq!(vt_json["valid"], true);
     assert_eq!(vt_json["sample_results"][0]["matches"], true);
     assert_eq!(vt_json["sample_results"][1]["matches"], false);
+    assert_eq!(vt_json["sample_results"][2]["matches"], false);
 
     let invalid_test = router
         .oneshot(
@@ -297,5 +298,5 @@ async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
         serde_json::from_slice(&invalid_test.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
     assert_eq!(it_json["valid"], false);
-    assert!(it_json["error"].as_str().unwrap().contains("Invalid regex"));
+    assert!(it_json["error"].as_str().unwrap().contains("isn't valid"));
 }

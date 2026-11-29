@@ -106,12 +106,16 @@ export function evaluateStepReadiness(stepId, form, config, guildMeta) {
   }
 
   if (stepId === 'welcome') {
+    const reportPerm = perm(form.welcome_wagon_report_channel_id);
+    const celebPerm = perm(form.welcome_celebration_channel_id);
+    if (
+      ['missing', 'missing_view', 'missing_send'].includes(reportPerm) ||
+      ['missing', 'missing_view', 'missing_send'].includes(celebPerm)
+    ) {
+      return { status: 'attention', label: 'Permission needed' };
+    }
     if (!form.welcome_wagon_report_channel_id) {
       return { status: 'optional', label: 'Optional channel' };
-    }
-    const p = perm(form.welcome_wagon_report_channel_id);
-    if (p === 'missing_view' || p === 'missing_send' || p === 'missing') {
-      return { status: 'attention', label: 'Permission needed' };
     }
     return { status: 'ready', label: 'Ready' };
   }

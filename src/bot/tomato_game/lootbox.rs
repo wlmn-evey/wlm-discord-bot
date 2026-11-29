@@ -89,8 +89,9 @@ fn render_tomato_info_card<'a>(
                  • **💨 Dodge:** Earn **+{DODGE_COINS} coins** and build your Dodge Streak.\n\
                  • **🔥 Hot-Hand Streak:** 3+ hits in a row earn **+5 to +25 bonus coins**!\n\
                  • **🍅 Throw Back!:** Tap the button after any throw to kick off a live food-fight rally.\n\
-                 • **☂️ `/tomato-shop`:** Grab **Tomato Umbrellas** (passive splat block), Regular 3-Packs, or Mystery Tomatoes.\n\
-                 • **🤠 `/tomato-duel`:** High-Noon quick-draw showdown with optional coin wagers!"
+                 • **☂️ `/tomato-shop`:** Grab **Tomato Umbrellas** (120c), **Regular 3-Packs** (120c), **Spicy Tomatoes** (85c), **Mystery Tomatoes** (150c), or **Gift Crates** (2× boxes for 150c).\n\
+                 • **🎁 `/give`:** Gift Tomato Coins, tomatoes, or umbrellas to friends.\n\
+                 • **🤠 `/tomato-duel`:** High-Noon quick-draw showdown with optional coin wagers and instant rematches!"
             ),
         ),
     };
@@ -243,7 +244,7 @@ pub(super) fn render_lootbox_reveal_card<'a>(
     items: &[(&'static str, i64)],
     new_balance: i64,
     new_pity: i64,
-    controls: Option<(&str, &str, Option<&str>)>,
+    controls: Option<(&str, &str, Option<&str>, Option<&str>)>,
 ) -> Vec<CreateComponent<'a>> {
     let best_kind = items
         .first()
@@ -275,11 +276,12 @@ pub(super) fn render_lootbox_reveal_card<'a>(
         text(pulls),
         divider(),
         text(format!(
-            "✨ **Golden Pity:** `{pity_bar}` **{new_pity}/{GOLDEN_PITY_THRESHOLD}**\n💰 **Balance:** **{new_balance} {coin_word}**"
+            "✨ **Golden Pity:** `{pity_bar}` **{new_pity}/{GOLDEN_PITY_THRESHOLD}**\n💰 **Balance:** **{} {coin_word}**",
+            crate::bot::levels::format_with_commas(new_balance)
         )),
     ];
 
-    if let Some((open1_id, open5_id, back_id)) = controls {
+    if let Some((open1_id, open5_id, back_id, bag_id)) = controls {
         let mut btns = vec![
             CreateButton::new(open1_id.to_string())
                 .label(format!("Open 1 More ({LOOTBOX_COST}c)"))
@@ -295,6 +297,14 @@ pub(super) fn render_lootbox_reveal_card<'a>(
         if new_balance < LOOTBOX_COST {
             btns.truncate(1);
         }
+        if let Some(bg_id) = bag_id {
+            btns.push(
+                CreateButton::new(bg_id.to_string())
+                    .label("View Bag")
+                    .emoji(unicode_emoji("🎒"))
+                    .style(ButtonStyle::Secondary),
+            );
+        }
         if let Some(bid) = back_id {
             btns.push(
                 CreateButton::new(bid.to_string())
@@ -304,7 +314,7 @@ pub(super) fn render_lootbox_reveal_card<'a>(
         }
         children.push(button_row(btns));
         children.push(text(
-            "-# Check `/inventory` to see your full bag · Buttons expire after 2m.",
+            "-# Check `/inventory` or `/tomato-shop` anytime · Buttons expire after 2m.",
         ));
     } else {
         children.push(text(
@@ -381,25 +391,33 @@ pub async fn lootbox(
     let inv_id = ctx.id();
     let open1_id = format!("lbox_open1_{inv_id}");
     let open5_id = format!("lbox_open5_{inv_id}");
+    let bag_id = format!("lbox_bag_{inv_id}");
+    let display_name = crate::bot::moderation::invoker_display_name(ctx).await;
+    let avatar_url = ctx
+        .author_member()
+        .await
+        .map(|m| m.face())
+        .unwrap_or_else(|| ctx.author().face());
     let card = render_lootbox_reveal_card(
         qty,
         &last_items,
         last_balance,
         last_pity,
-        Some((&open1_id, &open5_id, None)),
+        Some((&open1_id, &open5_id, None, Some(&bag_id))),
     );
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
-    let (o1_f, o5_f) = (open1_id.clone(), open5_id.clone());
+    let (o1_f, o5_f, bg_f) = (open1_id.clone(), open5_id.clone(), bag_id.clone());
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
         .filter(move |i| {
             let cid = i.data.custom_id.as_str();
-            cid == o1_f || cid == o5_f
+            cid == o1_f || cid == o5_f || cid == bg_f
         })
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
 
+    let mut showing_bag = false;
     loop {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(TOMATO_UI_IDLE_SECS);
         let click = tokio::select! {
@@ -420,11 +438,41 @@ pub async fn lootbox(
             );
             continue;
         }
-        let next_qty = if comp.data.custom_id.as_str() == open5_id {
-            5
-        } else {
-            1
-        };
+        let cid = comp.data.custom_id.as_str();
+        if cid == bag_id {
+            match super::bag::render_bag_card(
+                &state.pool,
+                uid,
+                &display_name,
+                &avatar_url,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(bag_card) => {
+                    showing_bag = true;
+                    let _ = update_v2_component(
+                        ctx.http(),
+                        &comp,
+                        bag_card,
+                        CreateAllowedMentions::new(),
+                    )
+                    .await;
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to render bag from lootbox reveal");
+                    spawn_ephemeral_click_notice(
+                        ctx.serenity_context().http.clone(),
+                        comp,
+                        "Couldn't load your bag right now. Try `/inventory` in a moment!",
+                    );
+                    continue;
+                }
+            }
+        }
+        let next_qty = if cid == open5_id { 5 } else { 1 };
         match roll_and_sort_lootboxes(&state.pool, uid, next_qty).await {
             Ok(LootboxRollResult::Purchased {
                 items,
@@ -440,7 +488,7 @@ pub async fn lootbox(
                     &last_items,
                     last_balance,
                     last_pity,
-                    Some((&open1_id, &open5_id, None)),
+                    Some((&open1_id, &open5_id, None, Some(&bag_id))),
                 );
                 let _ =
                     update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
@@ -461,7 +509,7 @@ pub async fn lootbox(
                     &last_items,
                     last_balance,
                     last_pity,
-                    Some((&open1_id, &open5_id, None)),
+                    Some((&open1_id, &open5_id, None, Some(&bag_id))),
                 );
                 edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
             }
@@ -475,7 +523,10 @@ pub async fn lootbox(
         }
     }
 
-    let final_card = render_lootbox_reveal_card(qty, &last_items, last_balance, last_pity, None);
-    edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
+    if !showing_bag {
+        let final_card =
+            render_lootbox_reveal_card(qty, &last_items, last_balance, last_pity, None);
+        edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
+    }
     Ok(())
 }

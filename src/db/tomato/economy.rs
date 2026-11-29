@@ -320,7 +320,7 @@ pub async fn get_user_rank(
     user_id: u64,
     field: TomatoStatField,
 ) -> sqlx::Result<Option<i64>> {
-    let Some((val,)) = sqlx::query_as::<_, (i64,)>(field.select_value_sql())
+    let Some((Some(val),)) = sqlx::query_as::<_, (Option<i64>,)>(field.select_value_sql())
         .bind(user_id as i64)
         .fetch_optional(pool)
         .await?

@@ -7,7 +7,9 @@ use serenity::{
     ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
     CreateComponent,
 };
+use tracing::warn;
 
+use crate::bot::levels::format_with_commas;
 use crate::bot::moderation::invoker_display_name;
 use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, section_thumb,
@@ -16,20 +18,21 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::{
-    GOLDEN_PITY_THRESHOLD, ITEM_TOMATO_UMBRELLA, LootboxRollResult, STARTER_COINS,
+    DAILY_COOLDOWN_HOURS, DailyClaimResult, GOLDEN_PITY_THRESHOLD, ITEM_TOMATO_UMBRELLA,
+    LootboxRollResult, STARTER_COINS,
 };
-use tracing::warn;
 
 use super::shop::{ShopButtonIds, execute_shop_action, render_shop_card};
-use super::{LOOTBOX_COST, TomatoKind, ensure_configured_guild, roll_unit};
+use super::{LOOTBOX_COST, TomatoKind, ensure_configured_guild, roll_range, roll_unit};
 
-struct BagButtons {
-    open_box: String,
-    open_shop: String,
-    claim_starter: String,
+pub(super) struct BagButtons {
+    pub open_box: String,
+    pub open_shop: String,
+    pub claim_daily: String,
+    pub claim_starter: String,
 }
 
-async fn render_bag_card<'a>(
+pub(super) async fn render_bag_card<'a>(
     pool: &sqlx::SqlitePool,
     uid: u64,
     display_name: &str,
@@ -37,15 +40,23 @@ async fn render_bag_card<'a>(
     banner: Option<&str>,
     buttons: Option<&BagButtons>,
 ) -> Result<Vec<CreateComponent<'a>>, BotError> {
+    let now = Utc::now();
     let inv = db::tomato::get_inventory(pool, uid).await?;
     let stats = db::tomato::get_stats(pool, uid).await?;
     let coins = stats.as_ref().map(|s| s.coins).unwrap_or(0);
     let pity = stats.as_ref().map(|s| s.lootbox_pity).unwrap_or(0);
     let streak = stats
         .as_ref()
-        .map(|s| s.effective_daily_streak(Utc::now()))
+        .map(|s| s.effective_daily_streak(now))
         .unwrap_or(0);
     let claimed_starter = stats.as_ref().is_some_and(|s| s.claimed_starter);
+    let daily_ready = stats
+        .as_ref()
+        .and_then(|s| s.last_daily_claim.as_deref())
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .is_none_or(|last| {
+            last.with_timezone(&Utc) + chrono::Duration::hours(DAILY_COOLDOWN_HOURS) <= now
+        });
 
     let mut throwables: Vec<(u8, String)> = Vec::new();
     let mut gear: Vec<String> = Vec::new();
@@ -100,7 +111,8 @@ async fn render_bag_card<'a>(
     let mut header_lines = vec![
         format!("## 🎒 {display_name}'s Tomato Bag"),
         format!(
-            "💰 **{coins} Coins** · ✨ Pity **{pity}/{GOLDEN_PITY_THRESHOLD}** · 🔥 Streak **Day {streak}**"
+            "💰 **{} Coins** · ✨ Pity **{pity}/{GOLDEN_PITY_THRESHOLD}** · 🔥 Streak **Day {streak}**",
+            format_with_commas(coins)
         ),
     ];
     if let Some(note) = banner {
@@ -117,7 +129,7 @@ async fn render_bag_card<'a>(
     if let Some(btns) = buttons {
         let mut row = vec![
             CreateButton::new(btns.open_box.clone())
-                .label(format!("Open Lootbox ({LOOTBOX_COST}c)"))
+                .label(format!("Open 1 ({LOOTBOX_COST}c)"))
                 .emoji(unicode_emoji("🎁"))
                 .style(if coins >= LOOTBOX_COST {
                     ButtonStyle::Primary
@@ -130,6 +142,14 @@ async fn render_bag_card<'a>(
                 .emoji(unicode_emoji("🛒"))
                 .style(ButtonStyle::Secondary),
         ];
+        if daily_ready {
+            row.push(
+                CreateButton::new(btns.claim_daily.clone())
+                    .label("Claim Daily")
+                    .emoji(unicode_emoji("☀️"))
+                    .style(ButtonStyle::Success),
+            );
+        }
         if !claimed_starter {
             row.push(
                 CreateButton::new(btns.claim_starter.clone())
@@ -141,7 +161,7 @@ async fn render_bag_card<'a>(
         children.push(divider());
         children.push(button_row(row));
         children.push(text(
-            "-# Use `/tomato @member` to throw · `/tomato-info` for rules & odds · Buttons expire after 2m.",
+            "-# Use `/tomato @member` to throw · `/give` to gift coins or items · Buttons expire after 2m.",
         ));
     } else {
         children.push(text(
@@ -152,14 +172,13 @@ async fn render_bag_card<'a>(
     Ok(vec![container(Color::DARK_GREEN, children)])
 }
 
-/// Check your tomato bag, open lootboxes, or browse the shop
-#[poise::command(slash_command, guild_only)]
-pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
-        return Ok(());
-    }
-    ctx.defer_ephemeral().await?;
-
+/// Shared connected Bag ↔ Shop interactive hub used by `/inventory`, `/tomato-shop`, `/claim`,
+/// and `/daily` (assumes `ctx.defer_ephemeral().await` has already been called).
+pub(super) async fn run_bag_or_shop_hub(
+    ctx: BotContext<'_>,
+    start_in_shop: bool,
+    initial_banner: Option<String>,
+) -> Result<(), BotError> {
     let uid = ctx.author().id.get();
     let display_name = invoker_display_name(ctx).await;
     let avatar_url = ctx
@@ -170,48 +189,58 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     let inv_id = ctx.id();
     let bag_btns = BagButtons {
-        open_box: format!("tbag_box_{inv_id}"),
-        open_shop: format!("tbag_shop_{inv_id}"),
-        claim_starter: format!("tbag_claim_{inv_id}"),
+        open_box: format!("thub_box_{inv_id}"),
+        open_shop: format!("thub_shop_{inv_id}"),
+        claim_daily: format!("thub_daily_{inv_id}"),
+        claim_starter: format!("thub_claim_{inv_id}"),
     };
     let shop_ids = ShopButtonIds {
-        buy_umbrella: format!("tbag_s_umb_{inv_id}"),
-        buy_pack: format!("tbag_s_pack_{inv_id}"),
-        buy_mystery: format!("tbag_s_mys_{inv_id}"),
-        buy_lootbox: format!("tbag_s_box_{inv_id}"),
-        back_to_bag: Some(format!("tbag_back_{inv_id}")),
+        buy_umbrella: format!("thub_s_umb_{inv_id}"),
+        buy_pack: format!("thub_s_pack_{inv_id}"),
+        buy_spicy: format!("thub_s_spi_{inv_id}"),
+        buy_mystery: format!("thub_s_mys_{inv_id}"),
+        buy_crate: format!("thub_s_crt_{inv_id}"),
+        buy_lootbox: format!("thub_s_box_{inv_id}"),
+        view_bag: Some(format!("thub_bag_{inv_id}")),
     };
 
     let state = ctx.data();
-    let initial = render_bag_card(
-        &state.pool,
-        uid,
-        &display_name,
-        &avatar_url,
-        None,
-        Some(&bag_btns),
-    )
-    .await?;
+    let mut in_shop = start_in_shop;
+    let mut banner = initial_banner;
+
+    let initial = if in_shop {
+        render_shop_card(&state.pool, uid, banner.as_deref(), Some(&shop_ids)).await?
+    } else {
+        render_bag_card(
+            &state.pool,
+            uid,
+            &display_name,
+            &avatar_url,
+            banner.as_deref(),
+            Some(&bag_btns),
+        )
+        .await?
+    };
     send_v2_deferred(ctx, initial, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
     let all_ids = [
         bag_btns.open_box.clone(),
         bag_btns.open_shop.clone(),
+        bag_btns.claim_daily.clone(),
         bag_btns.claim_starter.clone(),
         shop_ids.buy_umbrella.clone(),
         shop_ids.buy_pack.clone(),
+        shop_ids.buy_spicy.clone(),
         shop_ids.buy_mystery.clone(),
+        shop_ids.buy_crate.clone(),
         shop_ids.buy_lootbox.clone(),
-        shop_ids.back_to_bag.clone().unwrap_or_default(),
+        shop_ids.view_bag.clone().unwrap_or_default(),
     ];
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
         .filter(move |i| all_ids.iter().any(|id| id == i.data.custom_id.as_str()))
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
-
-    let mut in_shop = false;
-    let mut banner: Option<String> = None;
 
     loop {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -222,11 +251,14 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
         let Some(comp) = click else {
             break;
         };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
+        }
         if comp.user.id != caller_id {
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
-                "Run `/inventory` to open your own tomato bag!",
+                "Run `/inventory` or `/tomato-shop` to open your own menu!",
             );
             continue;
         }
@@ -235,9 +267,41 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
         if cid == bag_btns.open_shop {
             in_shop = true;
             banner = None;
-        } else if shop_ids.back_to_bag.as_deref() == Some(cid) {
+        } else if shop_ids.view_bag.as_deref() == Some(cid) {
             in_shop = false;
             banner = None;
+        } else if cid == bag_btns.claim_daily {
+            banner = Some(
+                match db::tomato::process_daily_claim_with_bonus(
+                    &state.pool,
+                    uid,
+                    roll_range(75, 125),
+                    Utc::now(),
+                    roll_unit(),
+                )
+                .await
+                {
+                    Ok(DailyClaimResult::Claimed {
+                        reward,
+                        streak,
+                        weekly_bonus_item,
+                        ..
+                    }) => match weekly_bonus_item {
+                        Some(item) => format!(
+                            "☀️ Claimed **+{reward}c** (Day {streak}) + **7-Day Bonus {item}**!"
+                        ),
+                        None => format!("☀️ Claimed **+{reward}c** (Day {streak} streak)!"),
+                    },
+                    Ok(DailyClaimResult::OnCooldown {
+                        next_available_unix,
+                        ..
+                    }) => format!("⏳ Daily reward is ready again <t:{next_available_unix}:R>."),
+                    Err(err) => {
+                        warn!(user_id = uid, error = %err, "Failed to claim daily from bag hub");
+                        "⚠️ Couldn't claim your daily just now. Try again!".to_string()
+                    }
+                },
+            );
         } else if cid == bag_btns.claim_starter {
             banner = Some(
                 match db::tomato::claim_starter_tomatoes(&state.pool, uid).await {
@@ -272,11 +336,13 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
                         let emoji = kind.map(|k| k.emoji()).unwrap_or("🍅");
                         let rarity = kind.map(|k| k.rarity_label()).unwrap_or("Item");
                         format!(
-                            "🎁 Pulled {emoji} **{name}** *({rarity})*! Balance: **{new_balance}c** · Pity: **{new_pity}/{GOLDEN_PITY_THRESHOLD}**"
+                            "🎁 Pulled {emoji} **{name}** *({rarity})*! Balance: **{}c** · Pity: **{new_pity}/{GOLDEN_PITY_THRESHOLD}**",
+                            format_with_commas(new_balance)
                         )
                     }
                     Ok(LootboxRollResult::InsufficientFunds { current_balance }) => format!(
-                        "💸 Need **{LOOTBOX_COST}c** for a lootbox (you have **{current_balance}c**)."
+                        "💸 Need **{LOOTBOX_COST}c** for a lootbox (you have **{}c**).",
+                        format_with_commas(current_balance)
                     ),
                     Err(err) => {
                         warn!(user_id = uid, error = %err, "Failed to open lootbox from bag");
@@ -289,7 +355,7 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
                 Ok(Some(shop_msg)) => banner = Some(shop_msg),
                 Ok(None) => {}
                 Err(err) => {
-                    warn!(user_id = uid, error = %err, "Failed to execute shop action from bag");
+                    warn!(user_id = uid, error = %err, "Failed to execute shop action from hub");
                     banner =
                         Some("⚠️ Something went wrong with that purchase. Try again!".to_string());
                 }
@@ -324,7 +390,7 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
                 spawn_ephemeral_click_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "Couldn't refresh your bag right now. Try again in a second!",
+                    "Couldn't refresh right now. Try again in a second!",
                 );
             }
         }
@@ -347,4 +413,14 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
         edit_v2_deferred(ctx, components, CreateAllowedMentions::new()).await;
     }
     Ok(())
+}
+
+/// Check your tomato bag, claim daily coins, open lootboxes, or browse the shop
+#[poise::command(slash_command, guild_only)]
+pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
+    if !ensure_configured_guild(ctx).await? {
+        return Ok(());
+    }
+    ctx.defer_ephemeral().await?;
+    run_bag_or_shop_hub(ctx, false, None).await
 }

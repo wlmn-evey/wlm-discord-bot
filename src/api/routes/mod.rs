@@ -1,6 +1,7 @@
 mod admin;
 mod community;
 mod config;
+mod config_regex;
 mod entities;
 mod flags;
 mod member_actions;
@@ -29,9 +30,9 @@ pub use community::{
     AdjustXpRequest, AdjustXpResponse, CommunityQuery, CommunityStatsResponse, LevelLeaderDto,
     TomatoLeaderDto, adjust_member_xp, get_community_stats,
 };
-pub use config::{
-    ConfigResponse, ConfigUpdateRequest, PatchField, SampleRegexCheck, TestPronounRegexRequest,
-    TestPronounRegexResponse, get_config, test_pronoun_regex, update_config,
+pub use config::{ConfigResponse, ConfigUpdateRequest, PatchField, get_config, update_config};
+pub use config_regex::{
+    SampleRegexCheck, TestPronounRegexRequest, TestPronounRegexResponse, test_pronoun_regex,
 };
 pub use entities::{ModerationLogDto, WarningDto};
 pub use flags::{

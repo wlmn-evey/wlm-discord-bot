@@ -1,9 +1,12 @@
 mod bag;
 mod cards;
 mod duel;
+mod duel_round;
 mod economy;
 pub mod flavor;
+mod gifting;
 mod lootbox;
+mod player_stats;
 mod rally;
 mod shop;
 mod stats;
@@ -25,11 +28,13 @@ use crate::state::AppState;
 
 pub use bag::inventory;
 pub use duel::tomato_duel;
-pub use economy::{balance, claim, daily, give};
+pub use economy::{balance, claim, daily};
+pub use gifting::give;
 pub use lootbox::{lootbox, tomato_info};
+pub use player_stats::tomatostats;
 pub use shop::{tomato_optout, tomato_shop};
 pub use stats::{
-    catches, coins, dodged, hit, landed, streaks, thrown, tomatoleaderboard, tomatostats,
+    catches, coins, dodged, duels, hit, landed, reflex, streaks, thrown, tomatoleaderboard,
 };
 pub(crate) use throw::execute_tomato_throw;
 pub use throw::tomato;
@@ -100,6 +105,16 @@ impl TomatoKind {
             TomatoKind::Spicy => "Spicy Tomato",
             TomatoKind::Mystery => "Mystery Tomato",
             TomatoKind::Golden => "Golden Tomato",
+        }
+    }
+
+    pub fn short_name(&self) -> &'static str {
+        match self {
+            TomatoKind::Regular => "Regular",
+            TomatoKind::Rotten => "Rotten",
+            TomatoKind::Spicy => "Spicy",
+            TomatoKind::Mystery => "Mystery",
+            TomatoKind::Golden => "Golden",
         }
     }
 

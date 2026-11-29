@@ -13,7 +13,10 @@ pub use economy::{
     get_or_create_stats, get_stats, get_user_rank, increment_stat, process_daily_claim,
     process_daily_claim_with_bonus, record_activity_message, transfer_coins,
 };
-pub use inventory::{add_to_inventory, get_inventory, get_item_quantity, remove_from_inventory};
+pub use inventory::{
+    ItemTransferResult, add_to_inventory, get_inventory, get_item_quantity, remove_from_inventory,
+    transfer_item,
+};
 pub use outcomes::{
     DodgeOutcome, DuelSettlement, PerfectCatchOutcome, ThrowHitOutcome, escrow_duel_wager,
     record_backfire, record_boomerang, record_confetti_dud, record_duel_result,
@@ -119,7 +122,7 @@ pub struct TomatoEconomySummary {
     pub total_duels: i64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TomatoStatField {
     TomatoesThrown,
     TomatoesLanded,
@@ -129,6 +132,7 @@ pub enum TomatoStatField {
     PerfectCatches,
     BestHitStreak,
     DuelsWon,
+    FastestReflex,
 }
 
 macro_rules! stats_select_cols {
@@ -190,6 +194,9 @@ impl TomatoStatField {
             TomatoStatField::DuelsWon => {
                 "UPDATE tomato_stats SET duels_won = duels_won + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
             }
+            TomatoStatField::FastestReflex => {
+                "UPDATE tomato_stats SET fastest_dodge_ms = MIN(COALESCE(fastest_dodge_ms, 9223372036854775807), ?), updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
+            }
         }
     }
 
@@ -203,6 +210,11 @@ impl TomatoStatField {
             TomatoStatField::PerfectCatches => leaderboard_query!("perfect_catches"),
             TomatoStatField::BestHitStreak => leaderboard_query!("best_hit_streak"),
             TomatoStatField::DuelsWon => leaderboard_query!("duels_won"),
+            TomatoStatField::FastestReflex => concat!(
+                "SELECT ",
+                stats_select_cols!(),
+                " FROM tomato_stats WHERE fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0 ORDER BY fastest_dodge_ms ASC, user_id ASC LIMIT ? OFFSET ?"
+            ),
         }
     }
 
@@ -226,6 +238,9 @@ impl TomatoStatField {
                 "SELECT COUNT(*) FROM tomato_stats WHERE best_hit_streak > 0"
             }
             TomatoStatField::DuelsWon => "SELECT COUNT(*) FROM tomato_stats WHERE duels_won > 0",
+            TomatoStatField::FastestReflex => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0"
+            }
         }
     }
 
@@ -249,6 +264,9 @@ impl TomatoStatField {
                 "SELECT best_hit_streak FROM tomato_stats WHERE user_id = ?"
             }
             TomatoStatField::DuelsWon => "SELECT duels_won FROM tomato_stats WHERE user_id = ?",
+            TomatoStatField::FastestReflex => {
+                "SELECT fastest_dodge_ms FROM tomato_stats WHERE user_id = ?"
+            }
         }
     }
 
@@ -278,6 +296,9 @@ impl TomatoStatField {
             TomatoStatField::DuelsWon => {
                 "SELECT COUNT(*) + 1 FROM tomato_stats WHERE duels_won > ? OR (duels_won = ? AND user_id < ?)"
             }
+            TomatoStatField::FastestReflex => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0 AND (fastest_dodge_ms < ? OR (fastest_dodge_ms = ? AND user_id < ?))"
+            }
         }
     }
 
@@ -291,6 +312,7 @@ impl TomatoStatField {
             TomatoStatField::PerfectCatches => stats.perfect_catches,
             TomatoStatField::BestHitStreak => stats.best_hit_streak,
             TomatoStatField::DuelsWon => stats.duels_won,
+            TomatoStatField::FastestReflex => stats.fastest_dodge_ms.unwrap_or(0),
         }
     }
 }

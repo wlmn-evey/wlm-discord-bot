@@ -74,11 +74,19 @@ async fn resolve_announcement_channel(
                 .ok()
                 .flatten();
             let fallback = match &settings {
-                Some(s) => s.resolve_opt_u64(
-                    s.welcome_wagon_report_channel_id,
-                    "welcome_wagon_report_channel_id",
-                    state.config.welcome_wagon_report_channel_id,
-                ),
+                Some(s) => s
+                    .resolve_opt_u64(
+                        s.welcome_celebration_channel_id,
+                        "welcome_celebration_channel_id",
+                        None,
+                    )
+                    .or_else(|| {
+                        s.resolve_opt_u64(
+                            s.welcome_wagon_report_channel_id,
+                            "welcome_wagon_report_channel_id",
+                            state.config.welcome_wagon_report_channel_id,
+                        )
+                    }),
                 None => state.config.welcome_wagon_report_channel_id,
             };
             fallback.ok_or_else(|| {
@@ -145,7 +153,7 @@ async fn resolve_announcement_channel(
         // Fail closed when guild cache is unavailable so arbitrary channel IDs can never be targeted.
         None => Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Server channel cache is temporarily unavailable. Please try again in a moment.",
+            "Server channel list is temporarily unavailable. Please try again in a moment.",
         )),
     }
 }
@@ -289,7 +297,7 @@ pub async fn graduate_member(
 
         let mut announced = false;
         if let Some(cid) = announce_channel {
-            let card = build_graduation_celebration_v2(target_uid, &display_name, avatar_url);
+            let card = build_graduation_celebration_v2(target_uid, &display_name, avatar_url, None);
             match cid
                 .widen()
                 .send_message(
@@ -419,7 +427,7 @@ pub async fn graduate_members_batch(
         }
         if !grad_entries.is_empty() {
             let user_mentions: Vec<UserId> = grad_entries.iter().map(|(u, _)| *u).collect();
-            let card = build_batch_graduation_celebration_v2(&grad_entries);
+            let card = build_batch_graduation_celebration_v2(&grad_entries, None);
             match cid
                 .widen()
                 .send_message(
