@@ -3,12 +3,15 @@ mod community;
 mod config;
 mod entities;
 mod flags;
+mod member_actions;
+mod member_approval;
 mod members;
 mod moderation;
 mod overview;
 mod sam;
 mod warnings;
 mod welcome_wagon;
+mod welcome_wagon_actions;
 
 use axum::http::StatusCode;
 use tracing::error;
@@ -23,7 +26,8 @@ pub use admin::{
     download_sqlite_backup,
 };
 pub use community::{
-    CommunityQuery, CommunityStatsResponse, LevelLeaderDto, TomatoLeaderDto, get_community_stats,
+    AdjustXpRequest, AdjustXpResponse, CommunityQuery, CommunityStatsResponse, LevelLeaderDto,
+    TomatoLeaderDto, adjust_member_xp, get_community_stats,
 };
 pub use config::{
     ConfigResponse, ConfigUpdateRequest, PatchField, SampleRegexCheck, TestPronounRegexRequest,
@@ -34,14 +38,23 @@ pub use flags::{
     FlagMutationResponse, FlagsQuery, FlagsResponse, ResolveFlagRequest, delete_flag, get_flags,
     reopen_flag, resolve_flag,
 };
+pub use member_actions::{
+    TimeoutMemberRequest, TimeoutMemberResponse, UntimeoutMemberRequest, UntimeoutMemberResponse,
+    timeout_member, untimeout_member,
+};
+pub use member_approval::{ApproveMemberRequest, ApproveMemberResponse, approve_member_api};
 pub use members::{
     CreateNoteRequest, MemberDossierResponse, MemberSearchQuery, MemberSearchResponse,
     MemberSummaryDto, add_member_note, delete_member_note, get_member_dossier, search_members,
 };
-pub use moderation::{ModLogsQuery, ModerationLogsResponse, get_moderation_logs};
+pub use moderation::{
+    ChannelLockDto, ChannelLocksResponse, ModLogsQuery, ModerationLogsResponse,
+    UnlockChannelRequest, UnlockChannelResponse, get_channel_locks, get_moderation_logs,
+    unlock_channel,
+};
 pub use overview::{
-    GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse, get_guild_metadata,
-    get_overview,
+    GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse,
+    ScheduledJobStatusDto, get_guild_metadata, get_overview,
 };
 pub use sam::{
     SamChannelHistoryResponse, SamChannelReportDto, SamHistoryQuery, SamHistoryResponse,
@@ -50,10 +63,13 @@ pub use sam::{
 };
 pub use warnings::{CreateWarningRequest, CreateWarningResponse, create_warning};
 pub use welcome_wagon::{
-    BatchGraduateRequest, BatchGraduateResponse, GraduateResponse, QueuedGraduationDto,
-    SendReportResponse, WaitingRoomMemberDto, WaitingRoomResponse, WelcomeWagonMemberDto,
-    WelcomeWagonResponse, cancel_queued_graduation, get_graduation_history, get_new_members,
-    get_waiting_room_members, graduate_member, graduate_members_batch, send_graduation_report,
+    QueuedGraduationDto, SendReportResponse, WaitingRoomMemberDto, WaitingRoomResponse,
+    WelcomeWagonMemberDto, WelcomeWagonResponse, cancel_queued_graduation, get_graduation_history,
+    get_new_members, get_waiting_room_members, send_graduation_report,
+};
+pub use welcome_wagon_actions::{
+    BatchGraduateRequest, BatchGraduateResponse, GraduateMemberRequest, GraduateResponse,
+    UngraduateResponse, graduate_member, graduate_members_batch, ungraduate_member,
 };
 
 pub(super) fn default_true() -> bool {

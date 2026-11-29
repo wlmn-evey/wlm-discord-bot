@@ -1,5 +1,19 @@
 use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 use sqlx::SqlitePool;
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ScheduledJobRunRow {
+    pub job_name: String,
+    pub last_run_at: String,
+}
+
+/// List all recorded scheduled job runs ordered by job name.
+pub async fn list_all_runs(pool: &SqlitePool) -> sqlx::Result<Vec<ScheduledJobRunRow>> {
+    sqlx::query_as("SELECT job_name, last_run_at FROM scheduled_job_runs ORDER BY job_name ASC")
+        .fetch_all(pool)
+        .await
+}
 
 /// Fetch the UTC timestamp when a scheduled background job last ran.
 pub async fn get_last_run(

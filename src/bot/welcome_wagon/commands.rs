@@ -2,14 +2,14 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, CreateComponent, Member, RoleId, UserId};
 use tracing::{error, info};
 
-use crate::bot::ui::{container, section_thumb, v2_channel_message};
+use crate::bot::ui::{container, safe_v2_text, section_thumb, text, v2_channel_message};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 
 use super::has_welcome_wagon_permission;
 
 /// Build a celebratory Components V2 card for graduating a member from New In Town.
-pub(super) fn build_graduation_celebration_v2<'a>(
+pub fn build_graduation_celebration_v2<'a>(
     user_id: UserId,
     display_name: &str,
     avatar_url: String,
@@ -26,6 +26,36 @@ pub(super) fn build_graduation_celebration_v2<'a>(
             avatar_url,
             Some("Member avatar".into()),
         )],
+    )]
+}
+
+/// Build a single grouped celebratory Components V2 card for graduating multiple members.
+pub fn build_batch_graduation_celebration_v2<'a>(
+    graduates: &[(UserId, String)],
+) -> Vec<CreateComponent<'a>> {
+    let mentions = graduates
+        .iter()
+        .map(|(uid, name)| format!("• **{}** (<@{}>)", name, uid.get()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let count = graduates.len();
+    let heading = if count == 1 {
+        "### 🎓 New In Town Graduate!"
+    } else {
+        "### 🎓 New In Town Graduates!"
+    };
+    vec![container(
+        Color::GOLD,
+        vec![
+            text(heading),
+            text(safe_v2_text(
+                &format!(
+                    "Please join us in congratulating our newest graduates from **New In Town**!\n\n{mentions}"
+                ),
+                3_400,
+            )),
+            text("-# So glad you're all part of the community!"),
+        ],
     )]
 }
 

@@ -14,6 +14,13 @@ use crate::db;
 use crate::state::AppState;
 
 #[derive(Debug, Serialize)]
+pub struct ScheduledJobStatusDto {
+    pub name: String,
+    pub label: String,
+    pub last_run_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct OverviewResponse {
     pub bot_logged_in: bool,
     pub bot_error: Option<String>,
@@ -24,9 +31,12 @@ pub struct OverviewResponse {
     pub online_members: usize,
     pub new_in_town_count: usize,
     pub ready_for_graduation_count: usize,
+    pub waiting_room_count: usize,
+    pub active_locks_count: i64,
     pub open_flags_count: i64,
     pub sam_channels_count: usize,
     pub avg_sam_health_score: Option<f64>,
+    pub scheduled_jobs: Vec<ScheduledJobStatusDto>,
     pub recent_flags: Vec<WarningDto>,
 }
 
@@ -82,46 +92,60 @@ pub async fn get_overview(
         None => state.config.welcome_graduation_threshold,
     };
 
-    let (guild_name, total_members, cached_members, online_members, new_member_ids) =
-        if let (Some(gid), Some(handle)) = (guild_id_raw, state.discord_handle().await) {
-            let new_role = state.config.welcome_new_in_town_role_id.map(RoleId::new);
-            handle
-                .cache
-                .guild(GuildId::new(gid))
-                .map(|g| {
-                    let online = g
-                        .presences
-                        .iter()
-                        .filter(|p| {
-                            matches!(
-                                p.status,
-                                OnlineStatus::Online
-                                    | OnlineStatus::Idle
-                                    | OnlineStatus::DoNotDisturb
-                            )
-                        })
-                        .count();
-                    let new_ids: Vec<u64> = new_role
-                        .map(|rid| {
-                            g.members
-                                .iter()
-                                .filter(|m| !m.user.bot() && m.roles.contains(&rid))
-                                .map(|m| m.user.id.get())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    (
-                        Some(g.name.to_string()),
-                        u64::from(g.member_count.get()),
-                        g.members.len(),
-                        online,
-                        new_ids,
-                    )
-                })
-                .unwrap_or((None, 0, 0, 0, vec![]))
-        } else {
-            (None, 0, 0, 0, vec![])
-        };
+    let (
+        guild_name,
+        total_members,
+        cached_members,
+        online_members,
+        new_member_ids,
+        waiting_room_count,
+    ) = if let (Some(gid), Some(handle)) = (guild_id_raw, state.discord_handle().await) {
+        let new_role = state.config.welcome_new_in_town_role_id.map(RoleId::new);
+        let unapproved_role = state.config.approval_unapproved_role_id.map(RoleId::new);
+        handle
+            .cache
+            .guild(GuildId::new(gid))
+            .map(|g| {
+                let online = g
+                    .presences
+                    .iter()
+                    .filter(|p| {
+                        matches!(
+                            p.status,
+                            OnlineStatus::Online | OnlineStatus::Idle | OnlineStatus::DoNotDisturb
+                        )
+                    })
+                    .count();
+                let new_ids: Vec<u64> = new_role
+                    .map(|rid| {
+                        g.members
+                            .iter()
+                            .filter(|m| !m.user.bot() && m.roles.contains(&rid))
+                            .map(|m| m.user.id.get())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let waiting = unapproved_role
+                    .map(|rid| {
+                        g.members
+                            .iter()
+                            .filter(|m| !m.user.bot() && m.roles.contains(&rid))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                (
+                    Some(g.name.to_string()),
+                    u64::from(g.member_count.get()),
+                    g.members.len(),
+                    online,
+                    new_ids,
+                    waiting,
+                )
+            })
+            .unwrap_or((None, 0, 0, 0, vec![], 0))
+    } else {
+        (None, 0, 0, 0, vec![], 0)
+    };
 
     let new_in_town_count = new_member_ids.len();
     let ready_for_graduation_count = if new_member_ids.is_empty() {
@@ -136,24 +160,49 @@ pub async fn get_overview(
             .count()
     };
 
-    let (open_flags_count, recent_rows, sam_reports) = if let Some(gid) = guild_id_raw {
-        let open = db::warnings::count_active_flags(&state.pool, gid)
-            .await
-            .map_err(|err| internal_db_error("count_active_flags", err))?;
-        let recent = if staff.capabilities.can_moderate() {
-            db::warnings::list_recent_warnings(&state.pool, gid, 10)
+    let (open_flags_count, active_locks_count, recent_rows, sam_reports) =
+        if let Some(gid) = guild_id_raw {
+            let open = db::warnings::count_active_flags(&state.pool, gid)
                 .await
-                .map_err(|err| internal_db_error("list_recent_warnings", err))?
+                .map_err(|err| internal_db_error("count_active_flags", err))?;
+            let locks = db::channel_locks::count_locked_channels(&state.pool, gid)
+                .await
+                .unwrap_or(0);
+            let recent = if staff.capabilities.can_moderate() {
+                db::warnings::list_recent_warnings(&state.pool, gid, 10)
+                    .await
+                    .map_err(|err| internal_db_error("list_recent_warnings", err))?
+            } else {
+                vec![]
+            };
+            let reports = db::sam::list_reports(&state.pool, gid)
+                .await
+                .map_err(|err| internal_db_error("list_reports", err))?;
+            (open, locks, recent, reports)
         } else {
-            vec![]
+            (0, 0, vec![], vec![])
         };
-        let reports = db::sam::list_reports(&state.pool, gid)
-            .await
-            .map_err(|err| internal_db_error("list_reports", err))?;
-        (open, recent, reports)
-    } else {
-        (0, vec![], vec![])
-    };
+
+    let job_rows = db::jobs::list_all_runs(&state.pool)
+        .await
+        .unwrap_or_default();
+    let job_map: std::collections::HashMap<String, String> = job_rows
+        .into_iter()
+        .map(|r| (r.job_name, r.last_run_at))
+        .collect();
+    let known_jobs = [
+        ("enforce_pronouns", "Hourly Pronoun Check"),
+        ("suggest_graduates", "Daily Graduation Suggestions"),
+        ("daily_sam_appraisal", "Daily Channel Health Check"),
+    ];
+    let scheduled_jobs: Vec<ScheduledJobStatusDto> = known_jobs
+        .into_iter()
+        .map(|(name, label)| ScheduledJobStatusDto {
+            name: name.to_string(),
+            label: label.to_string(),
+            last_run_at: job_map.get(name).cloned(),
+        })
+        .collect();
 
     let recent_flags = enrich_warning_rows(&state, recent_rows).await;
     let sam_channels_count = sam_reports.len();
@@ -174,9 +223,12 @@ pub async fn get_overview(
         online_members,
         new_in_town_count,
         ready_for_graduation_count,
+        waiting_room_count,
+        active_locks_count,
         open_flags_count,
         sam_channels_count,
         avg_sam_health_score,
+        scheduled_jobs,
         recent_flags,
     }))
 }

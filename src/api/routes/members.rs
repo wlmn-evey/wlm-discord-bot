@@ -188,7 +188,7 @@ pub async fn get_member_dossier(
     .map_err(|err| internal_db_error("list_user_mod_logs", err))?;
     let recent_mod_logs = enrich_mod_log_rows(&state, log_rows).await;
 
-    let (xp, level, is_approved, legacy_notes) = match profile {
+    let (xp, level, db_approved, legacy_notes) = match profile {
         Some(p) => (
             p.xp,
             p.level,
@@ -196,6 +196,20 @@ pub async fn get_member_dossier(
             (!p.notes.trim().is_empty()).then_some(p.notes),
         ),
         None => (0, 1, false, None),
+    };
+    // Prefer live Discord approval roles when the member is in the guild and roles are configured,
+    // so veterans without a DB flag aren't shown a spurious Approve button and reverted members are.
+    let is_approved = match (
+        &member,
+        state.config.approval_member_role_id,
+        state.config.approval_unapproved_role_id,
+    ) {
+        (Some(m), Some(mr_id), Some(ur_id)) => {
+            let mr_s = mr_id.to_string();
+            let ur_s = ur_id.to_string();
+            m.role_ids.contains(&mr_s) && !m.role_ids.contains(&ur_s)
+        }
+        _ => db_approved,
     };
 
     Ok(Json(MemberDossierResponse {

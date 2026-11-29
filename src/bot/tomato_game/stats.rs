@@ -32,6 +32,7 @@ fn board_meta(field: TomatoStatField) -> (&'static str, &'static str, &'static s
         TomatoStatField::Coins => ("coins", "💰 Richest Tomato Coin Holders", "coins"),
         TomatoStatField::PerfectCatches => ("catches", "🧤 Most Perfect Catches", "catches"),
         TomatoStatField::BestHitStreak => ("streaks", "🔥 Longest Hit Streaks", "best streak"),
+        TomatoStatField::DuelsWon => ("duels", "🤠 Most Duel Wins", "duel wins"),
     }
 }
 
@@ -44,6 +45,7 @@ fn board_from_key(key: &str) -> TomatoStatField {
         "coins" => TomatoStatField::Coins,
         "catches" => TomatoStatField::PerfectCatches,
         "streaks" => TomatoStatField::BestHitStreak,
+        "duels" => TomatoStatField::DuelsWon,
         _ => TomatoStatField::TomatoesLanded,
     }
 }

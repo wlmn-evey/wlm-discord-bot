@@ -71,7 +71,8 @@ pub fn build_router(state: AppState) -> Router {
             header::ACCEPT,
             header::AUTHORIZATION,
             HeaderName::from_static("x-requested-with"),
-        ]);
+        ])
+        .expose_headers([header::CONTENT_DISPOSITION]);
 
     let api_router = Router::new()
         // Public health, status & OAuth2 endpoints
@@ -101,6 +102,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::graduate_members_batch),
         )
         .route(
+            "/welcome-wagon/ungraduate/{user_id}",
+            post(routes::ungraduate_member),
+        )
+        .route(
             "/welcome-wagon/queue/{user_id}",
             delete(routes::cancel_queued_graduation),
         )
@@ -123,8 +128,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/flags/{id}/reopen", post(routes::reopen_flag))
         .route("/warnings", post(routes::create_warning))
         .route("/moderation/logs", get(routes::get_moderation_logs))
+        .route("/moderation/locks", get(routes::get_channel_locks))
+        .route(
+            "/moderation/locks/{channel_id}/unlock",
+            post(routes::unlock_channel),
+        )
         .route("/members", get(routes::search_members))
         .route("/members/{user_id}", get(routes::get_member_dossier))
+        .route(
+            "/members/{user_id}/timeout",
+            post(routes::timeout_member).delete(routes::untimeout_member),
+        )
+        .route(
+            "/members/{user_id}/approve",
+            post(routes::approve_member_api),
+        )
         .route("/members/{user_id}/notes", post(routes::add_member_note))
         .route(
             "/members/{user_id}/notes/{note_id}",
@@ -132,6 +150,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Community & SAM
         .route("/community/stats", get(routes::get_community_stats))
+        .route("/community/xp/{user_id}", post(routes::adjust_member_xp))
         .route("/sam/reports", get(routes::get_sam_reports))
         .route("/sam/reports.csv", get(routes::export_sam_reports_csv))
         .route("/sam/history", get(routes::get_sam_history))

@@ -412,7 +412,10 @@ pub async fn get_economy_summary(pool: &SqlitePool) -> sqlx::Result<TomatoEconom
             COALESCE(SUM(coins), 0) AS total_coins,
             COALESCE(SUM(tomatoes_thrown), 0) AS total_thrown,
             COALESCE(SUM(tomatoes_landed), 0) AS total_landed,
-            COALESCE(SUM(tomatoes_dodged), 0) AS total_dodged
+            COALESCE(SUM(tomatoes_dodged), 0) AS total_dodged,
+            COALESCE(SUM(CASE WHEN opted_out != 0 THEN 1 ELSE 0 END), 0) AS opted_out_count,
+            COALESCE(SUM(perfect_catches), 0) AS total_perfect_catches,
+            COALESCE(SUM(duels_won), 0) AS total_duels
         FROM tomato_stats
         "#,
     )

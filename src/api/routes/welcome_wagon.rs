@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
-use serde::{Deserialize, Serialize};
-use serenity::model::id::{GuildId, RoleId, UserId};
-use tracing::{error, info, warn};
+use serde::Serialize;
+use serenity::model::id::{GuildId, RoleId};
+use tracing::{error, warn};
 
 use super::entities::{enrich_mod_log_rows, resolve_guild_entities};
 use super::moderation::{ModLogsQuery, ModerationLogsResponse};
@@ -48,25 +48,6 @@ pub struct WelcomeWagonResponse {
     pub queued_count: usize,
     pub pending_queue: Vec<QueuedGraduationDto>,
     pub members: Vec<WelcomeWagonMemberDto>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct GraduateResponse {
-    pub status: String,
-    pub user_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct BatchGraduateRequest {
-    pub user_ids: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BatchGraduateResponse {
-    pub graduated: Vec<String>,
-    pub queued: Vec<String>,
-    pub skipped: Vec<String>,
-    pub failed: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -221,152 +202,6 @@ pub async fn get_new_members(
         queued_count: pending_queue.len(),
         pending_queue,
         members,
-    }))
-}
-
-pub async fn graduate_member(
-    WelcomeWagonAuth(staff): WelcomeWagonAuth,
-    State(state): State<AppState>,
-    AxumPath(user_id_str): AxumPath<String>,
-) -> Result<Json<GraduateResponse>, ApiError> {
-    let user_id_nz = parse_snowflake(&user_id_str)
-        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let user_id = user_id_nz.get();
-
-    let Some(guild_id_raw) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
-    let Some(role_id_raw) = state.config.welcome_new_in_town_role_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "WELCOME_NEW_IN_TOWN_ROLE_ID is not configured.",
-        ));
-    };
-
-    let staff_uid = staff.user_id.parse::<u64>().ok().filter(|&id| id > 0);
-    let role_id = RoleId::new(role_id_raw);
-
-    let handle = state.discord_handle().await;
-    if let Some(handle) = handle {
-        let guild_id = GuildId::new(guild_id_raw);
-        let cached_has_role = handle.cache.guild(guild_id).and_then(|g| {
-            g.members
-                .get(&UserId::new(user_id_nz.get()))
-                .map(|m| m.roles.contains(&role_id))
-        });
-        if cached_has_role == Some(false) {
-            let _ = db::graduations::remove_from_queue(&state.pool, user_id as i64).await;
-            return Err(ApiError::with_code(
-                StatusCode::CONFLICT,
-                "not_in_program",
-                "This member is no longer in the New In Town program.",
-            ));
-        }
-
-        let reason = format!("Graduated via Web Dashboard by {}", staff.display_name);
-        handle
-            .http
-            .remove_member_role(
-                guild_id,
-                UserId::new(user_id_nz.get()),
-                role_id,
-                Some(&reason),
-            )
-            .await
-            .map_err(|err| {
-                if let serenity::Error::Http(ref http_err) = err
-                    && http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND)
-                {
-                    return ApiError::new(
-                        StatusCode::NOT_FOUND,
-                        "Member was not found in the server.",
-                    );
-                }
-                error!(user_id, error = %err, "Failed to remove New In Town role via API");
-                ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "Discord rejected role removal—verify bot permissions and role hierarchy.",
-                )
-            })?;
-
-        let _ = db::graduations::remove_from_queue(&state.pool, user_id as i64).await;
-        let _ = db::moderation::record_action(
-            &state.pool,
-            guild_id_raw,
-            "graduate",
-            Some(user_id),
-            None,
-            staff_uid.unwrap_or(0),
-            &reason,
-        )
-        .await;
-
-        info!(user_id, by = %staff.username, "Graduated member immediately via dashboard API");
-        return Ok(Json(GraduateResponse {
-            status: "graduated".to_string(),
-            user_id: user_id.to_string(),
-        }));
-    }
-
-    let inserted = db::graduations::enqueue_graduation(&state.pool, user_id, staff_uid)
-        .await
-        .map_err(|err| internal_db_error("enqueue_graduation", err))?;
-
-    Ok(Json(GraduateResponse {
-        status: if inserted { "queued" } else { "already_queued" }.to_string(),
-        user_id: user_id.to_string(),
-    }))
-}
-
-pub async fn graduate_members_batch(
-    WelcomeWagonAuth(staff): WelcomeWagonAuth,
-    State(state): State<AppState>,
-    Json(payload): Json<BatchGraduateRequest>,
-) -> Result<Json<BatchGraduateResponse>, ApiError> {
-    if payload.user_ids.is_empty() || payload.user_ids.len() > 50 {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Provide between 1 and 50 user IDs to graduate.",
-        ));
-    }
-
-    let mut seen = HashSet::with_capacity(payload.user_ids.len());
-    let mut graduated = Vec::new();
-    let mut queued = Vec::new();
-    let mut skipped = Vec::new();
-    let mut failed = Vec::new();
-
-    for uid_str in payload.user_ids {
-        let trimmed = uid_str.trim().to_string();
-        if !seen.insert(trimmed.clone()) {
-            skipped.push(trimmed);
-            continue;
-        }
-        match graduate_member(
-            WelcomeWagonAuth(staff.clone()),
-            State(state.clone()),
-            AxumPath(trimmed.clone()),
-        )
-        .await
-        {
-            Ok(Json(res)) => match res.status.as_str() {
-                "graduated" => graduated.push(res.user_id),
-                "queued" | "already_queued" => queued.push(res.user_id),
-                _ => skipped.push(res.user_id),
-            },
-            Err(err) if err.status == StatusCode::CONFLICT => skipped.push(trimmed),
-            Err(_) => failed.push(trimmed),
-        }
-    }
-
-    Ok(Json(BatchGraduateResponse {
-        graduated,
-        queued,
-        skipped,
-        failed,
     }))
 }
 

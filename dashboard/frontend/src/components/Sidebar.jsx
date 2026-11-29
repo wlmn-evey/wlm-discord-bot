@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { NavLink } from 'react-router-dom';
 import {
-  CogIcon,
+  Cog6ToothIcon,
   UsersIcon,
   ChartBarIcon,
   ShieldCheckIcon,
@@ -11,7 +11,7 @@ import {
 } from '@heroicons/react/24/outline';
 
 const navigation = [
-  { name: 'Dashboard', href: '/', icon: ChartBarIcon, allowed: () => true },
+  { name: 'Overview', href: '/', icon: ChartBarIcon, allowed: () => true },
   {
     name: 'Welcome Wagon',
     href: '/welcome-wagon',
@@ -24,12 +24,12 @@ const navigation = [
     icon: FlagIcon,
     allowed: (c) => !c || c.is_admin || c.is_moderator,
   },
-  { name: 'SAM Reports', href: '/sam-reports', icon: ShieldCheckIcon, allowed: () => true },
+  { name: 'Channel Health', href: '/sam-reports', icon: ShieldCheckIcon, allowed: () => true },
   { name: 'Community & Games', href: '/community', icon: TrophyIcon, allowed: () => true },
   {
-    name: 'Configuration',
+    name: 'Setup & Settings',
     href: '/configuration',
-    icon: CogIcon,
+    icon: Cog6ToothIcon,
     allowed: (c) => !c || c.is_admin,
   },
 ];
@@ -38,40 +38,47 @@ function classNames(...classes) {
   return classes.filter(Boolean).join(' ');
 }
 
-function SidebarContent({ user, onNavigate }) {
+function SidebarContent({ user, guildName, onNavigate, onBeforeNavigate }) {
   const caps = user?.capabilities;
   const visibleNav = navigation.filter((item) => item.allowed(caps));
   return (
     <div className="flex flex-col h-full bg-gray-900 border-r border-gray-800 text-gray-300 w-64 p-4">
-      <div className="flex items-center justify-between mb-8 px-2">
-        <div>
-          <h1 className="text-xl font-bold text-white tracking-tight">WLM Network</h1>
-          <p className="text-xs text-gray-500">Staff Control Panel</p>
+      <div className="flex items-center justify-between mb-7 px-2">
+        <div className="min-w-0">
+          <p className="text-lg font-bold text-white tracking-tight truncate">WLM Staff</p>
+          <p className="text-xs text-gray-400 truncate">{guildName || 'Community Control Panel'}</p>
         </div>
         {onNavigate && (
           <button
+            type="button"
             onClick={onNavigate}
-            className="md:hidden text-gray-400 hover:text-white p-1"
-            aria-label="Close navigation"
+            className="md:hidden text-gray-400 hover:text-white p-1 rounded"
+            aria-label="Close navigation menu"
           >
             <XMarkIcon className="h-6 w-6" />
           </button>
         )}
       </div>
-      <nav className="flex-1">
+      <nav aria-label="Main navigation" className="flex-1">
         <ul role="list" className="space-y-1.5">
           {visibleNav.map((item) => (
             <li key={item.name}>
               <NavLink
                 to={item.href}
                 end={item.href === '/'}
-                onClick={onNavigate}
+                onClick={(e) => {
+                  if (onBeforeNavigate && !onBeforeNavigate(item.href)) {
+                    e.preventDefault();
+                    return;
+                  }
+                  onNavigate?.();
+                }}
                 className={({ isActive }) =>
                   classNames(
                     isActive
-                      ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/40'
+                      ? 'bg-indigo-600/20 text-indigo-200 border border-indigo-500/40'
                       : 'text-gray-400 hover:text-white hover:bg-gray-800 border border-transparent',
-                    'group flex items-center gap-x-3 rounded-lg px-3 py-2 text-sm font-medium transition'
+                    'group flex items-center gap-x-3 rounded-lg px-3 py-2.5 text-sm font-medium transition'
                   )
                 }
               >
@@ -82,28 +89,43 @@ function SidebarContent({ user, onNavigate }) {
           ))}
         </ul>
       </nav>
-      <div className="pt-4 border-t border-gray-800 px-2 text-xs text-gray-500">
-        Powered by Rust · Poise + Axum
+      <div className="pt-4 border-t border-gray-800 px-2 text-xs text-gray-400">
+        Need help? Open the <span className="text-indigo-300 font-medium">Guide</span> on any page.
       </div>
     </div>
   );
 }
 
-function Sidebar({ user, mobileOpen, onClose }) {
+function Sidebar({ user, guildName, mobileOpen, onClose, onBeforeNavigate }) {
+  useEffect(() => {
+    if (!mobileOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileOpen, onClose]);
+
   return (
     <>
       <div className="hidden md:flex md:shrink-0">
-        <SidebarContent user={user} />
+        <SidebarContent user={user} guildName={guildName} onBeforeNavigate={onBeforeNavigate} />
       </div>
       {mobileOpen && (
-        <div className="fixed inset-0 z-40 flex md:hidden">
-          <div
-            className="fixed inset-0 bg-black/60"
-            onClick={onClose}
-            aria-hidden="true"
-          />
+        <div
+          className="fixed inset-0 z-40 flex md:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+        >
+          <div className="fixed inset-0 bg-black/60" onClick={onClose} aria-hidden="true" />
           <div className="relative z-50 flex">
-            <SidebarContent user={user} onNavigate={onClose} />
+            <SidebarContent
+              user={user}
+              guildName={guildName}
+              onNavigate={onClose}
+              onBeforeNavigate={onBeforeNavigate}
+            />
           </div>
         </div>
       )}

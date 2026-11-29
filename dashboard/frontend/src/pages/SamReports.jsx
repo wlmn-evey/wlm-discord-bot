@@ -1,214 +1,351 @@
-import React, { useEffect, useState, useCallback } from 'react';
-import { apiFetch, apiUrl } from '../api';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  ArrowDownTrayIcon,
+  ArrowPathIcon,
+  Cog6ToothIcon,
+  MagnifyingGlassIcon,
+  PlayIcon,
+} from '@heroicons/react/24/outline';
+import { apiDownload, apiFetch } from '../api';
+import { useToast } from '../context/ToastContext';
+import { formatNumber, pluralize } from '../utils/format';
+import PageGuideLayout from '../components/PageGuideLayout';
+import TimeDisplay from '../components/TimeDisplay';
+import SamTrendChart from '../components/sam/SamTrendChart';
+import SamChannelDrawer from '../components/sam/SamChannelDrawer';
+
+function scoreBadgeClasses(score) {
+  if (score >= 80) return 'bg-emerald-900/60 text-emerald-200 border border-emerald-700';
+  if (score >= 50) return 'bg-amber-900/60 text-amber-200 border border-amber-700';
+  return 'bg-red-900/60 text-red-200 border border-red-700';
+}
 
 function SamReports({ user }) {
-  const [data, setData] = useState({
-    reports: [],
-    avg_score: null,
-    underutilized_count: 0,
-    appraisal_in_progress: false,
-    history_run_count: 0,
-  });
+  const toast = useToast();
+  const isAdmin = !user?.capabilities || user.capabilities.is_admin;
+
+  const [data, setData] = useState(null);
+  const [runs, setRuns] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
-  const [notice, setNotice] = useState(null);
-  const [warning, setWarning] = useState(null);
-  const [filter, setFilter] = useState('');
-  const [sortBy, setSortBy] = useState('score_asc');
-  const isAdmin = !user?.capabilities || user.capabilities.is_admin;
+  const [runningCheck, setRunningCheck] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
-  const loadReports = useCallback(async () => {
-    try {
-      setLoading(true);
-      setError(null);
-      const res = await apiFetch('/api/sam/reports');
-      setData(res);
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const [search, setSearch] = useState('');
+  const [filterChip, setFilterChip] = useState('all');
+  const [selectedReport, setSelectedReport] = useState(null);
+
+  const loadReports = useCallback(
+    async (isRefresh = false) => {
+      try {
+        if (isRefresh) setRefreshing(true);
+        else setLoading(true);
+        setError(null);
+        const [repRes, histRes] = await Promise.all([
+          apiFetch('/api/sam/reports'),
+          apiFetch('/api/sam/history?limit=25'),
+        ]);
+        setData(repRes);
+        setRuns(histRes.runs || []);
+      } catch (err) {
+        if (isRefresh) toast.error(err.message);
+        else setError(err.message);
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [toast]
+  );
 
   useEffect(() => {
-    loadReports();
+    loadReports(false);
   }, [loadReports]);
 
-  const handleRefresh = async () => {
+  const handleRunHealthCheck = async () => {
     try {
-      setRefreshing(true);
-      setError(null);
-      setNotice(null);
-      setWarning(null);
+      setRunningCheck(true);
       const res = await apiFetch('/api/sam/refresh', { method: 'POST' });
-      await loadReports();
-      setNotice(`Appraised ${res.reports.length} channels and recorded snapshot #${res.run_id ?? '—'} in SQLite.`);
-    } catch (e) {
-      if (e.status === 409) {
-        setWarning('A SAM appraisal is already in progress—please refresh in a moment.');
-      } else {
-        setError(e.message);
-      }
+      toast.success(
+        `Finished checking ${pluralize(res.reports?.length || 0, 'channel')} (Check #${res.run_id}).`
+      );
+      await loadReports(true);
+    } catch (err) {
+      toast.error(err.message);
     } finally {
-      setRefreshing(false);
+      setRunningCheck(false);
     }
   };
 
-  const handleExportCsv = () => {
-    window.location.assign(apiUrl('/api/sam/reports.csv'));
+  const handleExportCsv = async () => {
+    try {
+      setExporting(true);
+      const filename = await apiDownload('/api/sam/reports.csv', {
+        filenameFallback: 'channel-health-report.csv',
+      });
+      toast.success(`Exported ${filename}.`);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setExporting(false);
+    }
   };
 
-  const scoreBadge = (score) => {
-    if (score >= 80) return 'bg-green-900/70 text-green-300';
-    if (score >= 50) return 'bg-amber-900/70 text-amber-300';
-    return 'bg-red-900/70 text-red-300';
-  };
-
-  const filtered = [...(data.reports || [])]
-    .filter(
-      (r) =>
-        r.channel_name.toLowerCase().includes(filter.toLowerCase()) ||
-        r.category_name.toLowerCase().includes(filter.toLowerCase())
-    )
-    .sort((a, b) => {
-      if (sortBy === 'score_desc') return b.health_score - a.health_score;
-      if (sortBy === 'msgs_desc') return b.message_count_14d - a.message_count_14d;
-      if (sortBy === 'name_asc') return a.channel_name.localeCompare(b.channel_name);
-      return a.health_score - b.health_score;
+  const reports = useMemo(() => data?.reports || [], [data]);
+  const filtered = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return reports.filter((r) => {
+      if (filterChip === 'attention' && r.health_score >= 70) return false;
+      if (filterChip === 'quiet' && !r.is_underutilized) return false;
+      if (filterChip === 'perms' && r.permissions_ok) return false;
+      if (!needle) return true;
+      return (
+        r.channel_name.toLowerCase().includes(needle) ||
+        (r.category_name || '').toLowerCase().includes(needle)
+      );
     });
+  }, [reports, search, filterChip]);
+
+  const issueTagsFor = (r) => {
+    const tags = [];
+    if (!r.permissions_ok) tags.push('Unlocked announcement');
+    if (!r.has_topic) tags.push('No topic');
+    if (!r.has_pinned_messages) tags.push('No pins');
+    if (!r.naming_convention_ok) tags.push('Naming');
+    if (r.is_underutilized) tags.push('Quiet');
+    if (r.moderation_actions_14d > 0) tags.push(`${r.moderation_actions_14d} mod`);
+    return tags;
+  };
 
   return (
-    <main className="flex-1 p-6 md:p-8 space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold text-white">SAM Channel Health Reports</h1>
-          <p className="text-sm text-gray-400 mt-1">
-            Stored natively in SQLite ({data.history_run_count ?? 0} historical snapshot
-            {data.history_run_count === 1 ? '' : 's'} retained)
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <input
-            type="text"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            placeholder="Filter channels..."
-            className="bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm text-white placeholder-gray-400"
-          />
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
-            className="bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm text-white"
-          >
-            <option value="score_asc">Lowest Score First</option>
-            <option value="score_desc">Highest Score First</option>
-            <option value="msgs_desc">Most Active First</option>
-            <option value="name_asc">Channel Name (A–Z)</option>
-          </select>
+    <PageGuideLayout
+      pageKey="sam-reports"
+      title="Channel Health (SAM)"
+      subtitle="See how every text channel scores on topics, pins, naming, permissions, and recent activity."
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && (
+            <>
+              <Link
+                to="/configuration?step=sam"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
+              >
+                <Cog6ToothIcon className="h-4 w-4" />
+                Manage Skip List
+              </Link>
+              <button
+                type="button"
+                disabled={runningCheck || data?.appraisal_in_progress}
+                onClick={handleRunHealthCheck}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-teal-600 hover:bg-teal-500 text-white disabled:opacity-50"
+              >
+                <PlayIcon className="h-4 w-4" />
+                {runningCheck || data?.appraisal_in_progress ? 'Checking Channels...' : 'Run Health Check'}
+              </button>
+            </>
+          )}
           <button
+            type="button"
+            disabled={exporting || reports.length === 0}
             onClick={handleExportCsv}
-            disabled={!data.reports?.length}
-            className="bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-white text-sm font-medium px-4 py-2 rounded"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-40"
           >
+            <ArrowDownTrayIcon className="h-4 w-4" />
             Export CSV
           </button>
-          {isAdmin && (
-            <button
-              onClick={handleRefresh}
-              disabled={refreshing || data.appraisal_in_progress}
-              className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-semibold px-4 py-2 rounded"
-            >
-              {refreshing || data.appraisal_in_progress ? 'Running Appraisal...' : 'Run Appraisal Now'}
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => loadReports(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
+          >
+            <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
         </div>
-      </div>
-
-      {notice && (
-        <div className="bg-green-900/50 border border-green-600 text-green-200 px-4 py-3 rounded text-sm">
-          {notice}
+      }
+    >
+      {loading && !data ? (
+        <div className="text-sm text-gray-400 py-8">Loading channel health scores...</div>
+      ) : error && !data ? (
+        <div className="rounded-xl bg-red-950/60 border border-red-700 p-5 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3">
+          <span>Couldn&apos;t load channel health reports: {error}</span>
+          <button
+            type="button"
+            onClick={() => loadReports(false)}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+          >
+            Try Again
+          </button>
         </div>
-      )}
-      {warning && (
-        <div className="bg-yellow-900/50 border border-yellow-600 text-yellow-200 px-4 py-3 rounded text-sm">
-          {warning}
-        </div>
-      )}
-      {error && (
-        <div className="bg-red-900/50 border border-red-600 text-red-200 px-4 py-3 rounded text-sm">
-          Error: {error}
-        </div>
-      )}
-
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="bg-gray-800 border border-gray-700 p-4 rounded-lg">
-          <div className="text-xs text-gray-400">Appraised Channels</div>
-          <div className="text-2xl font-bold mt-1">{data.reports?.length ?? 0}</div>
-        </div>
-        <div className="bg-gray-800 border border-gray-700 p-4 rounded-lg">
-          <div className="text-xs text-gray-400">Average Health Score</div>
-          <div className="text-2xl font-bold text-amber-300 mt-1">
-            {data.avg_score !== null && data.avg_score !== undefined ? data.avg_score : '—'}
+      ) : (
+        <div className="space-y-5">
+          {/* KPI Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-xl bg-gray-800 border border-gray-700 p-4">
+              <p className="text-xs text-gray-400">Average Health</p>
+              <p className="text-2xl font-bold text-white mt-1">
+                {data?.avg_score !== null && data?.avg_score !== undefined ? `${data.avg_score}/100` : 'N/A'}
+              </p>
+            </div>
+            <div className="rounded-xl bg-gray-800 border border-gray-700 p-4">
+              <p className="text-xs text-gray-400">Channels Tracked</p>
+              <p className="text-2xl font-bold text-white mt-1">{formatNumber(reports.length)}</p>
+            </div>
+            <div className="rounded-xl bg-gray-800 border border-gray-700 p-4">
+              <p className="text-xs text-gray-400">Quiet Channels (&lt;10 msgs)</p>
+              <p className="text-2xl font-bold text-amber-300 mt-1">
+                {formatNumber(data?.underutilized_count || 0)}
+              </p>
+            </div>
+            <div className="rounded-xl bg-gray-800 border border-gray-700 p-4">
+              <p className="text-xs text-gray-400">Last Check</p>
+              <p className="text-sm font-semibold text-white mt-2">
+                <TimeDisplay value={data?.last_appraised_at} fallback="Not run yet" />
+              </p>
+              <p className="text-[11px] text-gray-400 mt-0.5">
+                {pluralize(data?.history_run_count || 0, 'saved check')}
+              </p>
+            </div>
           </div>
-        </div>
-        <div className="bg-gray-800 border border-gray-700 p-4 rounded-lg">
-          <div className="text-xs text-gray-400">Under-utilized (&lt;10 msgs / 14d)</div>
-          <div className="text-2xl font-bold text-red-400 mt-1">{data.underutilized_count ?? 0}</div>
-        </div>
-      </div>
 
-      <div className="bg-gray-800 border border-gray-700 p-6 rounded-lg shadow-lg">
-        {loading ? (
-          <p className="text-gray-300">Loading SAM reports...</p>
-        ) : filtered.length === 0 ? (
-          <p className="text-gray-400 text-sm">
-            No channel health reports stored yet. Click &ldquo;Run Appraisal Now&rdquo; or run{' '}
-            <code>/sam-update</code> in Discord.
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-left text-sm text-gray-200">
-              <thead className="border-b border-gray-700 text-gray-400">
-                <tr>
-                  <th className="py-3 pr-4">Channel</th>
-                  <th className="py-3 pr-4">Category</th>
-                  <th className="py-3 pr-4">Score</th>
-                  <th className="py-3 pr-4">Msgs (14d)</th>
-                  <th className="py-3 pr-4">Flags (14d)</th>
-                  <th className="py-3 pr-4">Topic</th>
-                  <th className="py-3 pr-4">Pins</th>
-                  <th className="py-3 pr-4">Naming</th>
-                  <th className="py-3">Perms</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((r) => (
-                  <tr key={r.channel_id} className="border-b border-gray-700/60 hover:bg-gray-700/30">
-                    <td className="py-3 pr-4 font-medium">#{r.channel_name}</td>
-                    <td className="py-3 pr-4 text-gray-400">{r.category_name}</td>
-                    <td className="py-3 pr-4">
-                      <span className={`px-2 py-0.5 rounded font-semibold text-xs ${scoreBadge(r.health_score)}`}>
-                        {r.health_score}
-                      </span>
-                    </td>
-                    <td className="py-3 pr-4">
-                      {r.message_count_14d >= 100 ? '100+' : r.message_count_14d}
-                    </td>
-                    <td className="py-3 pr-4">{r.moderation_actions_14d}</td>
-                    <td className="py-3 pr-4">{r.has_topic ? '✅' : '❌'}</td>
-                    <td className="py-3 pr-4">{r.has_pinned_messages ? '✅' : '❌'}</td>
-                    <td className="py-3 pr-4">{r.naming_convention_ok ? '✅' : '❌'}</td>
-                    <td className="py-3">{r.permissions_ok ? '✅' : '❌'}</td>
+          <SamTrendChart runs={runs} />
+
+          {/* Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative flex-1 min-w-[220px] max-w-sm">
+              <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                aria-label="Filter channels by name or category"
+                placeholder="Filter by channel or category..."
+                className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-800 border border-gray-700 text-sm text-white placeholder-gray-500"
+              />
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { id: 'all', label: `All (${reports.length})` },
+                { id: 'attention', label: `Needs Attention (${reports.filter((r) => r.health_score < 70).length})` },
+                { id: 'quiet', label: `Quiet (${reports.filter((r) => r.is_underutilized).length})` },
+                { id: 'perms', label: `Permission Issues (${reports.filter((r) => !r.permissions_ok).length})` },
+              ].map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  aria-pressed={filterChip === chip.id}
+                  onClick={() => setFilterChip(chip.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                    filterChip === chip.id
+                      ? 'bg-teal-600/25 border-teal-500 text-teal-200'
+                      : 'bg-gray-800 border-gray-700 text-gray-300 hover:bg-gray-700'
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Channel Table */}
+          <div className="rounded-xl bg-gray-800 border border-gray-700 overflow-x-auto">
+            {reports.length === 0 ? (
+              <div className="p-8 text-center text-sm text-gray-400 space-y-2">
+                <p>No channel health checks have been saved yet.</p>
+                <p className="text-xs text-gray-500">
+                  {isAdmin
+                    ? 'Click "Run Health Check" above to score all visible text channels.'
+                    : 'Ask an admin to run a health check with /sam-update or from this page.'}
+                </p>
+              </div>
+            ) : filtered.length === 0 ? (
+              <div className="p-8 text-center text-sm text-gray-400">
+                No channels match your current search or filter.
+              </div>
+            ) : (
+              <table className="w-full text-left text-sm">
+                <thead className="bg-gray-900/70 text-xs uppercase tracking-wider text-gray-400 border-b border-gray-700">
+                  <tr>
+                    <th className="py-3 px-4">Channel</th>
+                    <th className="py-3 px-4">Score</th>
+                    <th className="py-3 px-4">14d Messages</th>
+                    <th className="py-3 px-4">Items to Tune Up</th>
+                    <th className="py-3 px-4 text-right">Details</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-gray-700/70">
+                  {filtered.map((r) => {
+                    const tags = issueTagsFor(r);
+                    return (
+                      <tr
+                        key={r.channel_id}
+                        onClick={() => setSelectedReport(r)}
+                        className="hover:bg-gray-700/40 cursor-pointer transition"
+                      >
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-white">#{r.channel_name}</p>
+                          <p className="text-xs text-gray-400">{r.category_name || 'Uncategorized'}</p>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${scoreBadgeClasses(r.health_score)}`}>
+                            {r.health_score}/100
+                          </span>
+                          {r.score_delta !== null && r.score_delta !== undefined && r.score_delta !== 0 && (
+                            <span
+                              className={`ml-2 text-xs font-semibold ${
+                                r.score_delta > 0 ? 'text-emerald-400' : 'text-red-400'
+                              }`}
+                            >
+                              {r.score_delta > 0 ? `+${r.score_delta}` : r.score_delta}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-gray-300 whitespace-nowrap">
+                          {r.message_count_14d >= 100 ? '100+' : formatNumber(r.message_count_14d)}
+                        </td>
+                        <td className="py-3 px-4">
+                          {tags.length === 0 ? (
+                            <span className="text-xs text-emerald-300 font-medium">All checks passed</span>
+                          ) : (
+                            <div className="flex flex-wrap gap-1">
+                              {tags.map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-[11px] text-amber-200"
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedReport(r);
+                            }}
+                            className="text-xs font-semibold text-teal-300 hover:text-teal-200"
+                          >
+                            Inspect →
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
           </div>
-        )}
-      </div>
-    </main>
+        </div>
+      )}
+
+      <SamChannelDrawer report={selectedReport} onClose={() => setSelectedReport(null)} />
+    </PageGuideLayout>
   );
 }
 

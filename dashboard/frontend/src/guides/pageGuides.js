@@ -1,0 +1,120 @@
+/**
+ * Plain-English side-by-side page walkthroughs for WLM Staff Dashboard.
+ * Kept warm, jargon-free, and focused on what actually happens in Discord.
+ */
+export const PAGE_GUIDES = {
+  dashboard: {
+    title: 'How the Overview Works',
+    tagline: 'A quick pulse check on your community, waiting room, moderation queue, and background tasks.',
+    whatYouCanDo: [
+      'Spot members waiting to be approved or ready to graduate from New In Town at a glance.',
+      'Check whether automated checks (hourly pronoun checks, daily suggestions, and channel health checks) ran recently.',
+      'Click any member name in Recent Flags to open their full Staff Dossier without leaving this page.',
+    ],
+    safetyNotes: [
+      'Viewing this page never changes roles or sends messages in Discord.',
+      'Your navigation menu automatically adapts to your Discord staff roles.',
+    ],
+    discordCommands: [
+      { cmd: '/help', desc: 'See every command your role can use in Discord' },
+      { cmd: '/newmembers', desc: 'Browse New In Town members and message counts' },
+      { cmd: '/flags', desc: 'Review open channel flags and member warnings' },
+    ],
+  },
+  'welcome-wagon': {
+    title: 'How Welcome Wagon Works',
+    tagline: 'Help new folks settle in, track their early chats, and graduate them when they feel at home.',
+    whatYouCanDo: [
+      'Use "Ready Only" to filter straight to members who have reached the graduation message goal.',
+      'Graduate one member or check multiple boxes to graduate a whole group together.',
+      'Switch to Waiting Room to see newcomers still picking pronouns, or History to review or undo past graduations.',
+    ],
+    safetyNotes: [
+      'Graduating removes the New In Town role right away. It does not ping anyone unless you turn on "Post celebration card".',
+      'If the bot is offline, clicking Graduate queues the graduation safely until the bot reconnects. You can cancel queued items anytime.',
+      'Made a mistake? Open the History tab and click "Return to New In Town" to undo a graduation.',
+    ],
+    discordCommands: [
+      { cmd: '/newmembers', desc: 'Interactive New In Town list with Quick Graduate' },
+      { cmd: '/graduate @member', desc: 'Graduate a member from Discord' },
+      { cmd: '/ungraduate @member', desc: 'Return a member to New In Town' },
+      { cmd: '/approve @member', desc: 'Manually approve someone from the waiting room' },
+    ],
+  },
+  moderation: {
+    title: 'How Flags & Moderation Work',
+    tagline: 'Review channel flags, manage member warnings, search anyone in the server, and unlock locked channels.',
+    whatYouCanDo: [
+      'Filter flags and warnings by status, severity (Yellow or Red), target type, channel, or keyword.',
+      'Click any member name (or use Member Lookup) to open their slide-over Staff Dossier with notes, warnings, and timeout controls.',
+      'Use Channel Locks to see any channels currently locked by staff and restore their original permissions safely.',
+    ],
+    safetyNotes: [
+      'Issuing a Warning or Timeout can optionally send the member a polite private DM and always posts an audit card in your mod-log channel.',
+      'Staff Notes are 100% private to moderators and admins. Members never see notes or receive a DM when you add or delete one.',
+      'Deleting a flag removes it from active records, while Resolving keeps it in the member history with your resolution note.',
+    ],
+    discordCommands: [
+      { cmd: '/dossier @member', desc: 'Open a member profile with quick actions' },
+      { cmd: '/warn @member', desc: 'Issue a Yellow or Red warning' },
+      { cmd: '/flag', desc: 'Flag a channel for staff attention' },
+      { cmd: '/lock & /unlock', desc: 'Temporarily pause chat in a channel' },
+    ],
+  },
+  'sam-reports': {
+    title: 'How Channel Health (SAM) Works',
+    tagline: 'Every text channel starts at 100 points and highlights simple fixes that keep the server tidy and welcoming.',
+    whatYouCanDo: [
+      'Click any channel row to open its full checklist breakdown and see how its score changed over time.',
+      'Use filter chips like "Needs Attention" or "Permission Issues" to focus on the few channels that actually need a tune-up.',
+      'Export the full table as a CSV spreadsheet for staff meetings, or exclude archival channels in Setup.',
+    ],
+    safetyNotes: [
+      'Running a fresh health check only reads channel settings and recent message counts. It never edits channels or messages.',
+      'Score breakdown: missing topic (-10), no pinned messages (-5), naming style (-5), unlocked announcement channel (-20), fewer than 10 human messages in 14 days (-15), and recent mod actions (-10 each).',
+    ],
+    discordCommands: [
+      { cmd: '/sam-report', desc: 'Browse all channel scores right inside Discord' },
+      { cmd: '/sam-channel #channel', desc: 'See one channel checklist and history' },
+      { cmd: '/sam-exclude', desc: 'Add or remove channels on the skip list' },
+      { cmd: '/sam-update', desc: 'Run a fresh health check now (Admins)' },
+    ],
+  },
+  community: {
+    title: 'How Community & Games Work',
+    tagline: 'See your most active chatters, explore Tomato Game stats across every leaderboard, and adjust XP when needed.',
+    whatYouCanDo: [
+      'Browse paginated XP rankings with each member level progress bar.',
+      'Switch between all 8 Tomato Game leaderboards, including Coins, Perfect Catches, Hit Streaks, and Duel Wins.',
+      'Admins can add, set, or reset a member XP total for events or fixes, with every change recorded in the mod log.',
+    ],
+    safetyNotes: [
+      'Viewing leaderboards never pings or notifies anyone.',
+      'Members who opted out of the Tomato Game are counted in the summary card so staff can track participation respectfully.',
+    ],
+    discordCommands: [
+      { cmd: '/rank & /leaderboard', desc: 'Check XP rank and top community chatters' },
+      { cmd: '/xp add | set | reset', desc: 'Adjust server XP from Discord (Admins)' },
+      { cmd: '/tomato & /tomato-duel', desc: 'Play the Tomato Game in chat' },
+      { cmd: '/tomatoleaderboard', desc: 'View Tomato Game rankings in Discord' },
+    ],
+  },
+  configuration: {
+    title: 'Guided Setup Configurator',
+    tagline: 'Configure every part of the bot step by step with live Discord previews and permission checks.',
+    whatYouCanDo: [
+      'Walk through all 6 steps in order, or switch to "Show All Settings" anytime if you already know what you want.',
+      'Watch the live Discord preview on the right update as you change channels, messages, or pronoun patterns.',
+      'Test a new pronoun pattern against real server members before saving so nobody gets accidentally reverted.',
+    ],
+    safetyNotes: [
+      'Nothing changes in Discord until you click Save Changes at the bottom.',
+      'Green "Ready" badges mean the bot can both see and post in that channel. Amber badges tell you which Discord permission to grant first.',
+    ],
+    discordCommands: [
+      { cmd: '/setup-waiting-room', desc: 'Post the pronoun selection card in Discord' },
+      { cmd: '/sam-exclude', desc: 'Manage skipped SAM channels and categories' },
+      { cmd: '/sync', desc: 'Refresh slash commands in Discord' },
+    ],
+  },
+};

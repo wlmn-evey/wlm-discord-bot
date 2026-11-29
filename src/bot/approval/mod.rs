@@ -33,13 +33,13 @@ pub const RADIO_PRONOUNS_CUSTOM: &str = "custom";
 pub const INPUT_PRONOUNS: &str = "pronouns_input";
 pub const INPUT_PREFERRED_NAME: &str = "preferred_name_input";
 
-pub(super) struct ApprovalInFlightGuard {
+pub struct ApprovalInFlightGuard {
     set: Arc<DashSet<u64>>,
     user_id: u64,
 }
 
 impl ApprovalInFlightGuard {
-    pub(super) fn try_acquire(set: &Arc<DashSet<u64>>, user_id: u64) -> Option<Self> {
+    pub fn try_acquire(set: &Arc<DashSet<u64>>, user_id: u64) -> Option<Self> {
         if set.insert(user_id) {
             Some(Self {
                 set: set.clone(),
@@ -73,12 +73,47 @@ pub async fn approve_member(
     approved_by: Option<u64>,
     state: &AppState,
 ) -> Result<ApprovalOutcome, String> {
+    approve_member_with_handle(
+        &ctx.http,
+        &ctx.cache,
+        guild_id,
+        user_id,
+        roles,
+        approved_by,
+        None,
+        state,
+    )
+    .await
+}
+
+/// Shared approval entry point callable from both Discord commands and the Staff Web Dashboard.
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_member_with_handle(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    user_id: UserId,
+    roles: &[RoleId],
+    approved_by: Option<u64>,
+    approved_by_label: Option<&str>,
+    state: &AppState,
+) -> Result<ApprovalOutcome, String> {
     let Some(_guard) =
         ApprovalInFlightGuard::try_acquire(&state.approvals_in_flight, user_id.get())
     else {
         return Ok(ApprovalOutcome::AlreadyApproved);
     };
-    approve_member_locked(ctx, guild_id, user_id, roles, approved_by, state).await
+    approve_member_locked_handle(
+        http,
+        cache,
+        guild_id,
+        user_id,
+        roles,
+        approved_by,
+        approved_by_label,
+        state,
+    )
+    .await
 }
 
 pub(super) async fn approve_member_locked(
@@ -87,6 +122,32 @@ pub(super) async fn approve_member_locked(
     user_id: UserId,
     roles: &[RoleId],
     approved_by: Option<u64>,
+    state: &AppState,
+) -> Result<ApprovalOutcome, String> {
+    approve_member_locked_handle(
+        &ctx.http,
+        &ctx.cache,
+        guild_id,
+        user_id,
+        roles,
+        approved_by,
+        None,
+        state,
+    )
+    .await
+}
+
+/// Inner approval routine for callers that already hold `ApprovalInFlightGuard` (e.g., before
+/// updating a member's nickname so `GUILD_MEMBER_UPDATE` cannot race ahead of approval).
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_member_locked_handle(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    user_id: UserId,
+    roles: &[RoleId],
+    approved_by: Option<u64>,
+    approved_by_label: Option<&str>,
     state: &AppState,
 ) -> Result<ApprovalOutcome, String> {
     let (Some(unapproved_id), Some(member_id), Some(new_in_town_id)) = (
@@ -111,13 +172,15 @@ pub(super) async fn approve_member_locked(
     }
 
     let result = approve_member_inner(
-        ctx,
+        http,
+        cache,
         guild_id,
         user_id,
         unapproved_role,
         member_role,
         new_in_town_role,
         approved_by,
+        approved_by_label,
         state,
     )
     .await;
@@ -136,17 +199,19 @@ pub(super) async fn approve_member_locked(
 
 #[allow(clippy::too_many_arguments)]
 async fn approve_member_inner(
-    ctx: &serenity::Context,
+    http: &serenity::Http,
+    cache: &serenity::Cache,
     guild_id: GuildId,
     user_id: UserId,
     unapproved_role: RoleId,
     member_role: RoleId,
     new_in_town_role: RoleId,
     approved_by: Option<u64>,
+    approved_by_label: Option<&str>,
     state: &AppState,
 ) -> anyhow::Result<ApprovalOutcome> {
     // Re-fetch live member state to avoid racing stale snapshots.
-    let member = guild_id.member(&ctx.http, user_id).await?;
+    let member = guild_id.member(http, user_id).await?;
     if member.roles.contains(&member_role) && !member.roles.contains(&unapproved_role) {
         return Ok(ApprovalOutcome::AlreadyApproved);
     }
@@ -171,14 +236,12 @@ async fn approve_member_inner(
 
     // Add Member role BEFORE removing Unapproved role so failures never strand a user roleless.
     if !member.roles.contains(&member_role) {
-        ctx.http
-            .add_member_role(guild_id, user_id, member_role, Some("Pronouns approved."))
+        http.add_member_role(guild_id, user_id, member_role, Some("Pronouns approved."))
             .await?;
     }
 
     let granted_new_in_town = if !is_returning_veteran && !already_has_nit {
-        if let Err(err) = ctx
-            .http
+        if let Err(err) = http
             .add_member_role(
                 guild_id,
                 user_id,
@@ -197,22 +260,27 @@ async fn approve_member_inner(
     };
 
     if member.roles.contains(&unapproved_role) {
-        ctx.http
-            .remove_member_role(
-                guild_id,
-                user_id,
-                unapproved_role,
-                Some("Pronouns approved."),
-            )
-            .await?;
+        http.remove_member_role(
+            guild_id,
+            user_id,
+            unapproved_role,
+            Some("Pronouns approved."),
+        )
+        .await?;
     }
 
     let _ = db::levels::set_user_approved(&state.pool, user_id.get(), guild_id.get(), true).await;
-    let (actor_id, reason) = match approved_by {
-        Some(staff_id) => (staff_id, "Approved manually by staff (/approve)"),
-        None => (
-            ctx.cache.current_user().id.get(),
-            "Pronouns verified; member approved",
+    let (actor_id, reason) = match (approved_by, approved_by_label) {
+        (Some(staff_id), Some(label)) => {
+            (staff_id, format!("Approved via Web Dashboard by {label}"))
+        }
+        (Some(staff_id), None) => (
+            staff_id,
+            "Approved manually by staff (/approve)".to_string(),
+        ),
+        (None, _) => (
+            cache.current_user().id.get(),
+            "Pronouns verified; member approved".to_string(),
         ),
     };
     let _ = db::moderation::record_action(
@@ -222,7 +290,7 @@ async fn approve_member_inner(
         Some(user_id.get()),
         None,
         actor_id,
-        reason,
+        &reason,
     )
     .await;
 
@@ -236,20 +304,30 @@ async fn approve_member_inner(
         } else {
             "Could not add New In Town"
         };
-        let log_card = ModLogCard::new("✅ Member Approved", Color::DARK_GREEN)
+        let approved_by_field = match (staff_id > 0, approved_by_label) {
+            (true, Some(label)) => format!("{label} (<@{staff_id}>)"),
+            (true, None) => format!("<@{staff_id}>"),
+            (false, Some(label)) => label.to_string(),
+            (false, None) => "Staff".to_string(),
+        };
+        let heading = if approved_by_label.is_some() {
+            "✅ Member Approved (Dashboard)"
+        } else {
+            "✅ Member Approved"
+        };
+        let log_card = ModLogCard::new(heading, Color::DARK_GREEN)
             .field("Member", format!("<@{}>", user_id.get()))
-            .field("Approved By", format!("<@{staff_id}>"))
+            .field("Approved By", approved_by_field)
             .field("Welcome Wagon", nit_status);
-        send_mod_log_v2(&ctx.http, state, guild_id, log_card).await;
+        send_mod_log_v2(http, state, guild_id, log_card).await;
     }
 
-    let guild_name = ctx
-        .cache
+    let guild_name = cache
         .guild(guild_id)
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
-    if let Ok(dm) = user_id.create_dm_channel(&ctx.http).await {
+    if let Ok(dm) = user_id.create_dm_channel(http).await {
         let heading_body = if is_returning_veteran {
             format!(
                 "## 👋 Welcome Back to {guild_name}!\nYour pronouns are updated and your full access to **{guild_name}** is restored."
@@ -272,10 +350,7 @@ async fn approve_member_inner(
         let _ = dm
             .id
             .widen()
-            .send_message(
-                &ctx.http,
-                v2_channel_message(card, CreateAllowedMentions::new()),
-            )
+            .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
             .await;
     }
 

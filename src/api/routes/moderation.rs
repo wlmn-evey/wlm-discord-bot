@@ -1,14 +1,23 @@
+use std::collections::HashSet;
+
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
+use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
+use serenity::{ChannelId, ChannelType, GuildId, Permissions, UserId};
+use tracing::info;
 
-use super::entities::{ModerationLogDto, enrich_mod_log_rows};
-use super::{internal_db_error, parse_optional_snowflake};
+use super::entities::{ModerationLogDto, enrich_mod_log_rows, resolve_guild_entities};
+use super::flags::format_staff_actor;
+use super::{default_true, internal_db_error, parse_optional_snowflake};
 use crate::api::auth::{ApiError, ModeratorAuth};
+use crate::bot::moderation::{UnlockChannelError, unlock_channel_with_handle};
 use crate::db;
 use crate::db::moderation::ModerationLogFilter;
+use crate::serde_snowflake::{from_db_id, normalize_reason, parse_snowflake};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize, Default)]
@@ -139,5 +148,232 @@ pub async fn get_moderation_logs(
         total_count,
         available_actions,
         logs,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChannelLockDto {
+    pub channel_id: String,
+    pub channel_name: String,
+    pub locked_by: String,
+    pub locked_by_name: String,
+    pub locked_at: String,
+    pub role_count: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChannelLocksResponse {
+    pub bot_connected: bool,
+    pub locks: Vec<ChannelLockDto>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UnlockChannelRequest {
+    pub reason: Option<String>,
+    #[serde(default = "default_true")]
+    pub announce: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnlockChannelResponse {
+    pub unlocked: bool,
+    pub channel_id: String,
+    pub channel_name: String,
+}
+
+/// List all channels currently locked via `/lock` in this server.
+pub async fn get_channel_locks(
+    _auth: ModeratorAuth,
+    State(state): State<AppState>,
+) -> Result<Json<ChannelLocksResponse>, ApiError> {
+    let Some(gid) = state.config.guild_id else {
+        return Ok(Json(ChannelLocksResponse {
+            bot_connected: false,
+            locks: vec![],
+        }));
+    };
+    let bot_connected = state.discord_handle().await.is_some();
+    let rows = db::channel_locks::list_locked_channels(&state.pool, gid)
+        .await
+        .map_err(|err| internal_db_error("list_locked_channels", err))?;
+
+    let mut user_ids = HashSet::new();
+    let mut channel_ids = HashSet::new();
+    for r in &rows {
+        if let Some(uid) = from_db_id(r.locked_by) {
+            user_ids.insert(uid.get());
+        }
+        if let Some(cid) = from_db_id(r.channel_id) {
+            channel_ids.insert(cid.get());
+        }
+    }
+    let entities = resolve_guild_entities(&state, &user_ids, &channel_ids).await;
+
+    let locks = rows
+        .into_iter()
+        .map(|r| ChannelLockDto {
+            channel_id: r.channel_id.to_string(),
+            channel_name: entities.channel_name(r.channel_id),
+            locked_by: r.locked_by.to_string(),
+            locked_by_name: entities.user_name(r.locked_by),
+            locked_at: r.locked_at,
+            role_count: r.role_count,
+        })
+        .collect();
+
+    Ok(Json(ChannelLocksResponse {
+        bot_connected,
+        locks,
+    }))
+}
+
+/// Unlock a channel that was locked via `/lock` and restore its pre-lock role overwrites.
+pub async fn unlock_channel(
+    ModeratorAuth(staff): ModeratorAuth,
+    State(state): State<AppState>,
+    AxumPath(channel_id_str): AxumPath<String>,
+    body: Bytes,
+) -> Result<Json<UnlockChannelResponse>, ApiError> {
+    let payload: UnlockChannelRequest = if body.is_empty() {
+        UnlockChannelRequest {
+            reason: None,
+            announce: true,
+        }
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid JSON body."))?
+    };
+
+    let cid_nz = parse_snowflake(&channel_id_str).map_err(|msg| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid channel ID: {msg}"),
+        )
+    })?;
+    let Some(gid) = state.config.guild_id else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "GUILD_ID is not configured.",
+        ));
+    };
+    let Some(handle) = state.discord_handle().await else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Bot is not connected to Discord right now.",
+        ));
+    };
+
+    let guild_id = GuildId::new(gid);
+    let target_id = ChannelId::new(cid_nz.get());
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let bot_id = handle.cache.current_user().id;
+
+    let perm_check = handle.cache.guild(guild_id).map(|guild| {
+        let Some(ch) = guild.viewable_channels.get(&target_id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "That channel was not found or cannot be viewed by the bot.",
+            ));
+        };
+        if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Only text or announcement channels can be unlocked here.",
+            ));
+        }
+        if let Some(bot_member) = guild.members.get(&bot_id) {
+            let bot_perms = guild.user_permissions_in(ch, bot_member);
+            if !bot_perms.contains(
+                Permissions::VIEW_CHANNEL
+                    | Permissions::MANAGE_CHANNELS
+                    | Permissions::MANAGE_ROLES,
+            ) {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "The bot needs View Channel, Manage Channels, and Manage Permissions in that channel.",
+                ));
+            }
+        }
+        if staff_uid > 0 && !state.config.bot_owner_ids.contains(&staff_uid) {
+            let Some(actor_member) = guild.members.get(&UserId::new(staff_uid)) else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Could not verify your channel permissions right now.",
+                ));
+            };
+            let user_perms = guild.user_permissions_in(ch, actor_member);
+            let is_mod_role = actor_member
+                .roles
+                .iter()
+                .any(|r| state.config.flag_moderator_role_ids.contains(&r.get()))
+                || guild
+                    .member_permissions(actor_member)
+                    .contains(Permissions::MODERATE_MEMBERS);
+            let can_manage = guild.owner_id == actor_member.user.id
+                || user_perms.administrator()
+                || (user_perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_CHANNELS)
+                    && (user_perms.contains(Permissions::MANAGE_ROLES) || is_mod_role));
+            if !can_manage {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "You need Manage Channels and Manage Permissions (or a Moderator role) in that channel to unlock it.",
+                ));
+            }
+        }
+        Ok(format!("#{}", ch.base.name))
+    });
+
+    let channel_name = match perm_check {
+        Some(Ok(name)) => name,
+        Some(Err((status, msg))) => return Err(ApiError::new(status, msg)),
+        None => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Server channel cache is temporarily unavailable.",
+            ));
+        }
+    };
+
+    let custom_reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| normalize_reason(r, 400));
+
+    unlock_channel_with_handle(
+        &handle.http,
+        &handle.cache,
+        &state,
+        guild_id,
+        target_id,
+        staff_uid,
+        format_staff_actor(&staff.display_name, staff_uid),
+        custom_reason,
+        payload.announce,
+    )
+    .await
+    .map_err(|err| match err {
+        UnlockChannelError::NotLocked => ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "not_locked",
+            "That channel does not have an active lock saved by the bot.",
+        ),
+        UnlockChannelError::GuildCacheUnavailable => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server role cache is temporarily unavailable. Please try again in a moment.",
+        ),
+        UnlockChannelError::DiscordRestoreFailed => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Discord rejected restoring that channel's permissions. Verify bot permissions.",
+        ),
+        UnlockChannelError::Database(e) => internal_db_error("unlock_channel", e),
+    })?;
+
+    info!(channel_id = target_id.get(), by = %staff.username, "Unlocked channel via dashboard");
+    Ok(Json(UnlockChannelResponse {
+        unlocked: true,
+        channel_id: target_id.get().to_string(),
+        channel_name,
     }))
 }

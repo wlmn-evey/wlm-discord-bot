@@ -1,200 +1,458 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  ArrowPathIcon,
+  SparklesIcon,
+  TrophyIcon,
+} from '@heroicons/react/24/outline';
 import { apiFetch } from '../api';
+import { useDossier } from '../context/DossierContext';
+import { useToast } from '../context/ToastContext';
+import { formatNumber } from '../utils/format';
+import PageGuideLayout from '../components/PageGuideLayout';
+import ConfirmDialog from '../components/ConfirmDialog';
 
-function Community() {
-  const [stats, setStats] = useState(null);
+const XP_PAGE_SIZE = 20;
+
+const TOMATO_CATEGORIES = [
+  { id: 'thrown', label: 'Most Thrown', metric: (r) => `${formatNumber(r.thrown)} thrown` },
+  { id: 'landed', label: 'Most Landed', metric: (r) => `${formatNumber(r.landed)} landed` },
+  { id: 'dodged', label: 'Most Dodged', metric: (r) => `${formatNumber(r.dodged)} dodged` },
+  { id: 'coins', label: 'Richest Coins', metric: (r) => `${formatNumber(r.coins)} coins` },
+  { id: 'perfect_catches', label: 'Perfect Catches', metric: (r) => `${formatNumber(r.perfect_catches)} catches` },
+  { id: 'best_hit_streak', label: 'Best Hit Streak', metric: (r) => `${formatNumber(r.best_hit_streak)} streak` },
+  { id: 'duels_won', label: 'Duel Wins', metric: (r) => `${formatNumber(r.duels_won)}W / ${formatNumber(r.duels_lost)}L` },
+  { id: 'times_hit', label: 'Most Splat Hits', metric: (r) => `${formatNumber(r.times_hit)} hits` },
+];
+
+function Community({ user }) {
+  const toast = useToast();
+  const { openDossier, refreshTick } = useDossier();
+  const canModerate = !user?.capabilities || user.capabilities.is_admin || user.capabilities.is_moderator;
+  const isAdmin = !user?.capabilities || user.capabilities.is_admin;
+
+  const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
+  const [xpOffset, setXpOffset] = useState(0);
+  const [tomatoCategory, setTomatoCategory] = useState('thrown');
 
-  const loadStats = useCallback(async () => {
-    try {
-      setLoading(true);
-      setError(null);
-      const data = await apiFetch('/api/community/stats');
-      setStats(data);
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  // Admin XP adjust modal
+  const [xpTarget, setXpTarget] = useState(null);
+  const [xpAction, setXpAction] = useState('add');
+  const [xpAmount, setXpAmount] = useState('100');
+  const [xpReason, setXpReason] = useState('');
+  const [xpBusy, setXpBusy] = useState(false);
+
+  const loadStats = useCallback(
+    async (isRefresh = false) => {
+      try {
+        if (isRefresh) setRefreshing(true);
+        else setLoading(true);
+        setError(null);
+        const params = new URLSearchParams({
+          xp_limit: String(XP_PAGE_SIZE),
+          xp_offset: String(xpOffset),
+          tomato_limit: '15',
+          tomato_category: tomatoCategory,
+        });
+        const res = await apiFetch(`/api/community/stats?${params.toString()}`);
+        setData(res);
+      } catch (err) {
+        if (isRefresh) toast.error(err.message);
+        else setError(err.message);
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [xpOffset, tomatoCategory, toast]
+  );
 
   useEffect(() => {
-    loadStats();
-  }, [loadStats]);
+    loadStats(Boolean(data));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [xpOffset, tomatoCategory, refreshTick]);
 
-  if (loading) {
-    return (
-      <main className="flex-1 p-8">
-        <p className="text-gray-300">Loading community stats...</p>
-      </main>
-    );
-  }
-
-  if (error) {
-    return (
-      <main className="flex-1 p-8">
-        <p className="text-red-400">Error: {error}</p>
-      </main>
-    );
-  }
-
-  const eco = stats?.tomato_economy || {
-    total_players: 0,
-    total_coins: 0,
-    total_thrown: 0,
-    total_landed: 0,
-    total_dodged: 0,
+  const handleSaveXp = async () => {
+    if (!xpTarget) return;
+    try {
+      setXpBusy(true);
+      const body = {
+        action: xpAction,
+        reason: xpReason.trim() || undefined,
+      };
+      if (xpAction !== 'reset') body.amount = Number(xpAmount);
+      const res = await apiFetch(`/api/community/xp/${encodeURIComponent(xpTarget.user_id)}`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      toast.success(
+        `Updated ${xpTarget.display_name}: ${formatNumber(res.old_xp)} XP (Lv ${res.old_level}) to ${formatNumber(
+          res.new_xp
+        )} XP (Lv ${res.new_level}).`
+      );
+      setXpTarget(null);
+      setXpReason('');
+      await loadStats(true);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setXpBusy(false);
+    }
   };
-  const accuracy =
-    eco.total_thrown > 0 ? `${((eco.total_landed / eco.total_thrown) * 100).toFixed(1)}%` : '—';
 
-  const medal = (rank) => {
-    if (rank === 1) return '🥇';
-    if (rank === 2) return '🥈';
-    if (rank === 3) return '🥉';
-    return `#${rank}`;
-  };
+  const activeCategoryMeta =
+    TOMATO_CATEGORIES.find((c) => c.id === tomatoCategory) || TOMATO_CATEGORIES[0];
+  const economy = data?.tomato_economy;
+  const tomatoBoard = data?.selected_tomato_board || data?.top_throwers || [];
 
   return (
-    <main className="flex-1 p-6 md:p-8 space-y-8">
-      <div className="flex items-center justify-between">
-        <h1 className="text-3xl font-bold text-white">Community, Levels & Tomato Game</h1>
+    <PageGuideLayout
+      pageKey="community"
+      title="Community & Games"
+      subtitle="Explore server XP rankings and live Tomato Game leaderboards across every category."
+      actions={
         <button
-          onClick={loadStats}
-          className="bg-gray-700 hover:bg-gray-600 text-white text-sm font-medium px-4 py-2 rounded"
+          type="button"
+          disabled={refreshing}
+          onClick={() => loadStats(true)}
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
         >
+          <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
           Refresh
         </button>
-      </div>
+      }
+    >
+      {loading && !data ? (
+        <div className="text-sm text-gray-400 py-8">Loading community leaderboards...</div>
+      ) : error && !data ? (
+        <div className="rounded-xl bg-red-950/60 border border-red-700 p-5 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3">
+          <span>Couldn&apos;t load community stats: {error}</span>
+          <button
+            type="button"
+            onClick={() => loadStats(false)}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+          >
+            Try Again
+          </button>
+        </div>
+      ) : data ? (
+        <div className="space-y-6">
+          {/* Tomato Economy KPI Strip */}
+          {economy && (
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                <p className="text-[11px] text-gray-400">Tomato Players</p>
+                <p className="text-xl font-bold text-white mt-1">{formatNumber(economy.total_players)}</p>
+              </div>
+              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                <p className="text-[11px] text-gray-400">Coins in Circulation</p>
+                <p className="text-xl font-bold text-amber-300 mt-1">{formatNumber(economy.total_coins)}</p>
+              </div>
+              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                <p className="text-[11px] text-gray-400">Tomatoes Thrown</p>
+                <p className="text-xl font-bold text-red-300 mt-1">{formatNumber(economy.total_thrown)}</p>
+              </div>
+              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                <p className="text-[11px] text-gray-400">Perfect Catches</p>
+                <p className="text-xl font-bold text-emerald-300 mt-1">
+                  {formatNumber(economy.total_perfect_catches)}
+                </p>
+              </div>
+              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                <p className="text-[11px] text-gray-400">Ranked Duels</p>
+                <p className="text-xl font-bold text-indigo-300 mt-1">{formatNumber(economy.total_duels)}</p>
+              </div>
+              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                <p className="text-[11px] text-gray-400">Opted Out</p>
+                <p className="text-xl font-bold text-gray-300 mt-1">{formatNumber(economy.opted_out_count)}</p>
+              </div>
+            </div>
+          )}
 
-      <section className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-        <div className="bg-gray-800 border border-gray-700 p-4 rounded-lg">
-          <div className="text-xs text-gray-400">Tomato Players</div>
-          <div className="text-2xl font-bold text-white mt-1">{eco.total_players}</div>
-        </div>
-        <div className="bg-gray-800 border border-gray-700 p-4 rounded-lg">
-          <div className="text-xs text-gray-400">Coins in Circulation</div>
-          <div className="text-2xl font-bold text-amber-300 mt-1">{eco.total_coins}</div>
-        </div>
-        <div className="bg-gray-800 border border-gray-700 p-4 rounded-lg">
-          <div className="text-xs text-gray-400">Tomatoes Thrown</div>
-          <div className="text-2xl font-bold text-red-400 mt-1">{eco.total_thrown}</div>
-        </div>
-        <div className="bg-gray-800 border border-gray-700 p-4 rounded-lg">
-          <div className="text-xs text-gray-400">Overall Accuracy</div>
-          <div className="text-2xl font-bold text-green-400 mt-1">{accuracy}</div>
-        </div>
-        <div className="bg-gray-800 border border-gray-700 p-4 rounded-lg">
-          <div className="text-xs text-gray-400">Total Dodged</div>
-          <div className="text-2xl font-bold text-blue-400 mt-1">{eco.total_dodged}</div>
-        </div>
-      </section>
+          {/* Server XP Leaderboard */}
+          <section className="rounded-xl bg-gray-800 border border-gray-700 overflow-hidden">
+            <div className="px-5 py-4 border-b border-gray-700 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <SparklesIcon className="h-5 w-5 text-indigo-400" />
+                <div>
+                  <h3 className="text-base font-semibold text-white">Server XP Leaderboard</h3>
+                  <p className="text-xs text-gray-400">
+                    {formatNumber(data.total_ranked_users)} ranked community members
+                  </p>
+                </div>
+              </div>
+              {(xpOffset > 0 || data.total_ranked_users > XP_PAGE_SIZE) && (
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    disabled={xpOffset === 0}
+                    onClick={() => setXpOffset((o) => Math.max(0, o - XP_PAGE_SIZE))}
+                    className="px-2.5 py-1.5 rounded bg-gray-900 border border-gray-700 text-white disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <span className="text-gray-400">
+                    {data.total_ranked_users === 0
+                      ? '0 ranked'
+                      : `${Math.min(xpOffset + 1, data.total_ranked_users)}–${Math.min(
+                          xpOffset + XP_PAGE_SIZE,
+                          data.total_ranked_users
+                        )} of ${formatNumber(data.total_ranked_users)}`}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={xpOffset + XP_PAGE_SIZE >= data.total_ranked_users}
+                    onClick={() => setXpOffset((o) => o + XP_PAGE_SIZE)}
+                    className="px-2.5 py-1.5 rounded bg-gray-900 border border-gray-700 text-white disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
+            </div>
 
-      <section className="bg-gray-800 border border-gray-700 rounded-lg shadow-lg p-6">
-        <h2 className="text-xl font-semibold text-white mb-4">🏆 Server XP Leaderboard</h2>
-        {stats?.xp_leaderboard?.length ? (
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-left text-sm text-gray-200">
-              <thead className="border-b border-gray-700 text-gray-400">
-                <tr>
-                  <th className="py-3 pr-4">Rank</th>
-                  <th className="py-3 pr-4">Member</th>
-                  <th className="py-3 pr-4">Level</th>
-                  <th className="py-3">Total XP</th>
-                </tr>
-              </thead>
-              <tbody>
-                {stats.xp_leaderboard.map((row) => (
-                  <tr key={row.user_id} className="border-b border-gray-700/60">
-                    <td className="py-3 pr-4 font-semibold">{medal(row.rank)}</td>
-                    <td className="py-3 pr-4 flex items-center gap-3">
-                      {row.avatar_url && (
-                        <img
-                          src={row.avatar_url}
-                          alt={row.display_name}
-                          className="h-8 w-8 rounded-full"
-                        />
-                      )}
-                      <div>
-                        <div className="font-medium">{row.display_name}</div>
-                        <div className="text-xs text-gray-500 font-mono">{row.user_id}</div>
-                      </div>
-                    </td>
-                    <td className="py-3 pr-4">
-                      <span className="px-2.5 py-0.5 rounded-full bg-indigo-900/60 text-indigo-300 font-semibold text-xs">
-                        Lvl {row.level}
-                      </span>
-                    </td>
-                    <td className="py-3 font-mono">{row.xp.toLocaleString()} XP</td>
-                  </tr>
+            <div className="overflow-x-auto">
+              {data.xp_leaderboard.length === 0 ? (
+                <p className="p-8 text-center text-sm text-gray-400">
+                  No members have earned XP yet.
+                </p>
+              ) : (
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-gray-900/70 text-xs uppercase tracking-wider text-gray-400 border-b border-gray-700">
+                    <tr>
+                      <th className="py-3 px-4 w-14">Rank</th>
+                      <th className="py-3 px-4">Member</th>
+                      <th className="py-3 px-4">Level Progress</th>
+                      <th className="py-3 px-4 text-right">Total XP</th>
+                      {isAdmin && <th className="py-3 px-4 text-right">Admin</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-700/70">
+                    {data.xp_leaderboard.map((row) => {
+                      const pct =
+                        row.xp_for_next_level > 0
+                          ? Math.min(100, Math.round((row.xp_into_level / row.xp_for_next_level) * 100))
+                          : 0;
+                      return (
+                        <tr key={row.user_id} className="hover:bg-gray-700/40">
+                          <td className="py-3 px-4 font-bold text-gray-300">#{row.rank}</td>
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-2.5">
+                              {row.avatar_url && (
+                                <img
+                                  src={row.avatar_url}
+                                  alt={row.display_name}
+                                  className="h-8 w-8 rounded-full border border-gray-600 shrink-0"
+                                />
+                              )}
+                              {canModerate ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openDossier(row.user_id, row.display_name)}
+                                  className="font-medium text-indigo-300 hover:underline truncate max-w-[200px]"
+                                >
+                                  {row.display_name}
+                                </button>
+                              ) : (
+                                <span className="font-medium text-white truncate max-w-[200px]">
+                                  {row.display_name}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 min-w-[180px]">
+                            <div className="flex items-center justify-between text-xs mb-1">
+                              <span className="font-semibold text-white">Level {row.level}</span>
+                              <span className="text-gray-400">
+                                {formatNumber(row.xp_into_level)} / {formatNumber(row.xp_for_next_level)}
+                              </span>
+                            </div>
+                            <div className="h-2 rounded-full bg-gray-900 overflow-hidden">
+                              <div className="h-full rounded-full bg-indigo-500" style={{ width: `${pct}%` }} />
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right font-semibold text-indigo-200 whitespace-nowrap">
+                            {formatNumber(row.xp)} XP
+                          </td>
+                          {isAdmin && (
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setXpTarget(row);
+                                  setXpAction('add');
+                                  setXpAmount('100');
+                                  setXpReason('');
+                                }}
+                                className="px-2.5 py-1 rounded-md text-xs font-medium bg-gray-700 hover:bg-indigo-600 text-gray-200 hover:text-white transition"
+                              >
+                                Adjust XP
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </section>
+
+          {/* Tomato Game All-Categories Leaderboard */}
+          <section className="rounded-xl bg-gray-800 border border-gray-700 overflow-hidden">
+            <div className="px-5 py-4 border-b border-gray-700 space-y-3">
+              <div className="flex items-center gap-2">
+                <TrophyIcon className="h-5 w-5 text-amber-400" />
+                <div>
+                  <h3 className="text-base font-semibold text-white">Tomato Game Leaderboards</h3>
+                  <p className="text-xs text-gray-400">
+                    Pick any category below to see who leads the food fight.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {TOMATO_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    aria-pressed={tomatoCategory === cat.id}
+                    onClick={() => setTomatoCategory(cat.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                      tomatoCategory === cat.id
+                        ? 'bg-red-600/25 border-red-500 text-red-200'
+                        : 'bg-gray-900 border-gray-700 text-gray-300 hover:bg-gray-700'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
                 ))}
-              </tbody>
-            </table>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              {tomatoBoard.length === 0 ? (
+                <p className="p-8 text-center text-sm text-gray-400">
+                  No players on the {activeCategoryMeta.label} board yet!
+                </p>
+              ) : (
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-gray-900/70 text-xs uppercase tracking-wider text-gray-400 border-b border-gray-700">
+                    <tr>
+                      <th className="py-3 px-4 w-14">Rank</th>
+                      <th className="py-3 px-4">Player</th>
+                      <th className="py-3 px-4">{activeCategoryMeta.label}</th>
+                      <th className="py-3 px-4 text-right hidden sm:table-cell">Coins</th>
+                      <th className="py-3 px-4 text-right hidden md:table-cell">Best Reflex</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-700/70">
+                    {tomatoBoard.map((row) => (
+                      <tr key={row.user_id} className="hover:bg-gray-700/40">
+                        <td className="py-3 px-4 font-bold text-gray-300">#{row.rank}</td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-2.5">
+                            {row.avatar_url && (
+                              <img
+                                src={row.avatar_url}
+                                alt={row.display_name}
+                                className="h-7 w-7 rounded-full border border-gray-600 shrink-0"
+                              />
+                            )}
+                            {canModerate ? (
+                              <button
+                                type="button"
+                                onClick={() => openDossier(row.user_id, row.display_name)}
+                                className="font-medium text-indigo-300 hover:underline truncate max-w-[180px]"
+                              >
+                                {row.display_name}
+                              </button>
+                            ) : (
+                              <span className="font-medium text-white truncate max-w-[180px]">
+                                {row.display_name}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 font-semibold text-white whitespace-nowrap">
+                          {activeCategoryMeta.metric(row)}
+                        </td>
+                        <td className="py-3 px-4 text-right text-amber-300 text-xs whitespace-nowrap hidden sm:table-cell">
+                          {formatNumber(row.coins)}
+                        </td>
+                        <td className="py-3 px-4 text-right text-gray-400 text-xs whitespace-nowrap hidden md:table-cell">
+                          {row.fastest_dodge_ms ? `${row.fastest_dodge_ms} ms` : 'Not recorded'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      <ConfirmDialog
+        open={Boolean(xpTarget)}
+        variant="primary"
+        title={`Adjust XP for ${xpTarget?.display_name}`}
+        description={`Current total: ${formatNumber(xpTarget?.xp || 0)} XP (Level ${xpTarget?.level || 1}). All XP changes are recorded in your moderation log.`}
+        confirmLabel="Save XP Change"
+        busy={xpBusy}
+        confirmDisabled={
+          xpAction !== 'reset' &&
+          (xpAmount === '' || Number.isNaN(Number(xpAmount)) || (xpAction === 'add' && Number(xpAmount) === 0))
+        }
+        onConfirm={handleSaveXp}
+        onCancel={() => setXpTarget(null)}
+      >
+        <div className="space-y-3">
+          <div className="flex gap-2">
+            {[
+              { id: 'add', label: 'Add / Remove' },
+              { id: 'set', label: 'Set Exact XP' },
+              { id: 'reset', label: 'Reset to 0' },
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={xpAction === opt.id}
+                onClick={() => setXpAction(opt.id)}
+                className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
+                  xpAction === opt.id
+                    ? 'bg-indigo-600/30 border-indigo-500 text-indigo-200'
+                    : 'bg-gray-900 border-gray-700 text-gray-400'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
-        ) : (
-          <p className="text-gray-400 text-sm">No XP earned yet.</p>
-        )}
-      </section>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="bg-gray-800 border border-gray-700 rounded-lg shadow-lg p-6">
-          <h2 className="text-lg font-semibold text-white mb-4">🍅 Top Tomato Throwers</h2>
-          {stats?.top_throwers?.length ? (
-            <table className="min-w-full text-left text-sm text-gray-200">
-              <thead className="border-b border-gray-700 text-gray-400">
-                <tr>
-                  <th className="py-2 pr-3">Rank</th>
-                  <th className="py-2 pr-3">Player</th>
-                  <th className="py-2 pr-3">Thrown</th>
-                  <th className="py-2">Landed</th>
-                </tr>
-              </thead>
-              <tbody>
-                {stats.top_throwers.map((p) => (
-                  <tr key={p.user_id} className="border-b border-gray-700/50">
-                    <td className="py-2 pr-3 font-semibold">{medal(p.rank)}</td>
-                    <td className="py-2 pr-3">{p.display_name}</td>
-                    <td className="py-2 pr-3">{p.thrown}</td>
-                    <td className="py-2 text-green-400">{p.landed}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <p className="text-gray-400 text-sm">No tomatoes thrown yet!</p>
+          {xpAction !== 'reset' && (
+            <input
+              type="number"
+              aria-label="XP amount"
+              value={xpAmount}
+              onChange={(e) => setXpAmount(e.target.value)}
+              placeholder={xpAction === 'add' ? 'Amount (e.g. 250 or -100)' : 'Exact total XP'}
+              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+            />
           )}
-        </section>
-
-        <section className="bg-gray-800 border border-gray-700 rounded-lg shadow-lg p-6">
-          <h2 className="text-lg font-semibold text-white mb-4">🏃 Top Tomato Dodgers</h2>
-          {stats?.top_dodgers?.length ? (
-            <table className="min-w-full text-left text-sm text-gray-200">
-              <thead className="border-b border-gray-700 text-gray-400">
-                <tr>
-                  <th className="py-2 pr-3">Rank</th>
-                  <th className="py-2 pr-3">Player</th>
-                  <th className="py-2 pr-3">Dodged</th>
-                  <th className="py-2">Times Hit</th>
-                </tr>
-              </thead>
-              <tbody>
-                {stats.top_dodgers.map((p) => (
-                  <tr key={p.user_id} className="border-b border-gray-700/50">
-                    <td className="py-2 pr-3 font-semibold">{medal(p.rank)}</td>
-                    <td className="py-2 pr-3">{p.display_name}</td>
-                    <td className="py-2 pr-3 text-blue-400">{p.dodged}</td>
-                    <td className="py-2 text-red-400">{p.times_hit}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : (
-            <p className="text-gray-400 text-sm">No dodges recorded yet!</p>
-          )}
-        </section>
-      </div>
-    </main>
+          <input
+            type="text"
+            maxLength={200}
+            aria-label="XP adjustment reason"
+            value={xpReason}
+            onChange={(e) => setXpReason(e.target.value)}
+            placeholder="Reason for the audit log (optional)"
+            className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+          />
+        </div>
+      </ConfirmDialog>
+    </PageGuideLayout>
   );
 }
 

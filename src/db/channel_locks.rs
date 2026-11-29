@@ -12,6 +12,14 @@ pub struct ChannelLockSnapshot {
     pub locked_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct LockedChannelRow {
+    pub channel_id: i64,
+    pub locked_by: i64,
+    pub locked_at: String,
+    pub role_count: i64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct NewChannelLockEntry {
     pub role_id: u64,
@@ -106,4 +114,37 @@ pub async fn delete_lock_snapshots(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// List all channels currently locked via `/lock` in a guild, ordered newest first.
+pub async fn list_locked_channels(
+    pool: &SqlitePool,
+    guild_id: u64,
+) -> sqlx::Result<Vec<LockedChannelRow>> {
+    sqlx::query_as(
+        r#"
+        SELECT
+            channel_id,
+            MIN(locked_by) AS locked_by,
+            MIN(locked_at) AS locked_at,
+            COUNT(*) AS role_count
+        FROM channel_locks
+        WHERE guild_id = ?
+        GROUP BY channel_id
+        ORDER BY MIN(locked_at) DESC, channel_id ASC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await
+}
+
+/// Count distinct channels currently locked via `/lock` in a guild.
+pub async fn count_locked_channels(pool: &SqlitePool, guild_id: u64) -> sqlx::Result<i64> {
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(DISTINCT channel_id) FROM channel_locks WHERE guild_id = ?")
+            .bind(guild_id as i64)
+            .fetch_one(pool)
+            .await?;
+    Ok(count)
 }

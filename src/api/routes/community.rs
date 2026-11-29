@@ -1,15 +1,23 @@
 use std::collections::HashSet;
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
+use serenity::{Color, GuildId};
+use tracing::info;
 
-use crate::api::auth::{ApiError, StaffAuth};
+use crate::api::auth::{AdminAuth, ApiError, StaffAuth};
+use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::db;
+use crate::db::levels::MAX_USER_XP;
 use crate::db::tomato::{TomatoEconomySummary, TomatoStatField};
+use crate::serde_snowflake::{normalize_reason, parse_snowflake};
 use crate::state::AppState;
 
 use super::entities::resolve_guild_entities;
+use super::flags::format_staff_actor;
 use super::internal_db_error;
 
 #[derive(Debug, Deserialize, Default)]
@@ -18,6 +26,7 @@ pub struct CommunityQuery {
     pub xp_offset: Option<i64>,
     pub tomato_limit: Option<i64>,
     pub tomato_offset: Option<i64>,
+    pub tomato_category: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,6 +52,11 @@ pub struct TomatoLeaderDto {
     pub dodged: i64,
     pub times_hit: i64,
     pub coins: i64,
+    pub perfect_catches: i64,
+    pub best_hit_streak: i64,
+    pub duels_won: i64,
+    pub duels_lost: i64,
+    pub fastest_dodge_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,9 +64,46 @@ pub struct CommunityStatsResponse {
     pub total_ranked_users: i64,
     pub xp_leaderboard: Vec<LevelLeaderDto>,
     pub tomato_economy: TomatoEconomySummary,
+    pub selected_tomato_category: String,
+    pub selected_tomato_total: i64,
+    pub selected_tomato_board: Vec<TomatoLeaderDto>,
     pub top_throwers: Vec<TomatoLeaderDto>,
     pub top_dodgers: Vec<TomatoLeaderDto>,
     pub top_coins: Vec<TomatoLeaderDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdjustXpRequest {
+    pub action: String,
+    pub amount: Option<i64>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdjustXpResponse {
+    pub user_id: String,
+    pub old_xp: i64,
+    pub new_xp: i64,
+    pub old_level: i64,
+    pub new_level: i64,
+}
+
+fn parse_tomato_category(raw: Option<&str>) -> (&'static str, TomatoStatField) {
+    match raw
+        .map(str::trim)
+        .unwrap_or("thrown")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "landed" => ("landed", TomatoStatField::TomatoesLanded),
+        "dodged" => ("dodged", TomatoStatField::TomatoesDodged),
+        "times_hit" | "hit" => ("times_hit", TomatoStatField::TimesHit),
+        "coins" => ("coins", TomatoStatField::Coins),
+        "perfect_catches" | "catches" => ("perfect_catches", TomatoStatField::PerfectCatches),
+        "best_hit_streak" | "streak" => ("best_hit_streak", TomatoStatField::BestHitStreak),
+        "duels_won" | "duels" => ("duels_won", TomatoStatField::DuelsWon),
+        _ => ("thrown", TomatoStatField::TomatoesThrown),
+    }
 }
 
 pub async fn get_community_stats(
@@ -64,6 +115,7 @@ pub async fn get_community_stats(
     let xp_offset = query.xp_offset.unwrap_or(0).clamp(0, 100_000);
     let tomato_limit = query.tomato_limit.unwrap_or(10).clamp(1, 100);
     let tomato_offset = query.tomato_offset.unwrap_or(0).clamp(0, 100_000);
+    let (selected_key, selected_field) = parse_tomato_category(query.tomato_category.as_deref());
 
     let (xp_rows, total_ranked_users) = if let Some(gid) = state.config.guild_id {
         let rows = db::levels::get_xp_leaderboard(&state.pool, gid, xp_limit, xp_offset)
@@ -80,6 +132,14 @@ pub async fn get_community_stats(
     let tomato_economy = db::tomato::get_economy_summary(&state.pool)
         .await
         .map_err(|err| internal_db_error("get_economy_summary", err))?;
+
+    let selected_rows =
+        db::tomato::get_leaderboard_page(&state.pool, selected_field, tomato_limit, tomato_offset)
+            .await
+            .map_err(|err| internal_db_error("get_leaderboard_selected", err))?;
+    let selected_total = db::tomato::count_leaderboard_players(&state.pool, selected_field)
+        .await
+        .unwrap_or(selected_rows.len() as i64);
 
     let throwers = db::tomato::get_leaderboard_page(
         &state.pool,
@@ -109,6 +169,7 @@ pub async fn get_community_stats(
     let needed_ids: HashSet<u64> = xp_rows
         .iter()
         .map(|r| r.user_id as u64)
+        .chain(selected_rows.iter().map(|r| r.user_id as u64))
         .chain(throwers.iter().map(|r| r.user_id as u64))
         .chain(dodgers.iter().map(|r| r.user_id as u64))
         .chain(coins_board.iter().map(|r| r.user_id as u64))
@@ -148,6 +209,11 @@ pub async fn get_community_stats(
                 dodged: row.tomatoes_dodged,
                 times_hit: row.times_hit,
                 coins: row.coins,
+                perfect_catches: row.perfect_catches,
+                best_hit_streak: row.best_hit_streak,
+                duels_won: row.duels_won,
+                duels_lost: row.duels_lost,
+                fastest_dodge_ms: row.fastest_dodge_ms,
             })
             .collect()
     };
@@ -156,8 +222,149 @@ pub async fn get_community_stats(
         total_ranked_users,
         xp_leaderboard,
         tomato_economy,
+        selected_tomato_category: selected_key.to_string(),
+        selected_tomato_total: selected_total,
+        selected_tomato_board: map_tomato(selected_rows),
         top_throwers: map_tomato(throwers),
         top_dodgers: map_tomato(dodgers),
         top_coins: map_tomato(coins_board),
+    }))
+}
+
+/// Admin endpoint to add, set, or reset a member's server XP with full audit logging.
+pub async fn adjust_member_xp(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    AxumPath(user_id_str): AxumPath<String>,
+    Json(payload): Json<AdjustXpRequest>,
+) -> Result<Json<AdjustXpResponse>, ApiError> {
+    let uid_nz = parse_snowflake(&user_id_str)
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
+    let Some(gid) = state.config.guild_id else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "GUILD_ID is not configured.",
+        ));
+    };
+
+    if let Some(handle) = state.discord_handle().await {
+        let is_bot = handle
+            .cache
+            .guild(GuildId::new(gid))
+            .and_then(|g| {
+                g.members
+                    .get(&serenity::UserId::new(uid_nz.get()))
+                    .map(|m| m.user.bot())
+            })
+            .unwrap_or(false);
+        if is_bot {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Bots do not earn XP or levels.",
+            ));
+        }
+    }
+
+    let action = payload.action.trim().to_ascii_lowercase();
+    let (adj, action_label) = match action.as_str() {
+        "add" => {
+            let amt = payload.amount.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Provide an XP amount to add or subtract.",
+                )
+            })?;
+            if amt == 0 || !(-1_000_000..=1_000_000).contains(&amt) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "XP adjustment must be non-zero and between -1,000,000 and 1,000,000.",
+                ));
+            }
+            let adj = db::levels::adjust_user_xp(&state.pool, uid_nz.get(), gid, amt)
+                .await
+                .map_err(|err| internal_db_error("adjust_user_xp", err))?;
+            let label = if amt > 0 {
+                format!("add +{amt}")
+            } else {
+                format!("remove {}", amt.abs())
+            };
+            (adj, label)
+        }
+        "set" => {
+            let amt = payload.amount.ok_or_else(|| {
+                ApiError::new(StatusCode::BAD_REQUEST, "Provide an exact total XP amount.")
+            })?;
+            if !(0..=MAX_USER_XP).contains(&amt) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("Total XP must be between 0 and {MAX_USER_XP}."),
+                ));
+            }
+            let adj = db::levels::set_user_xp(&state.pool, uid_nz.get(), gid, amt)
+                .await
+                .map_err(|err| internal_db_error("set_user_xp", err))?;
+            (adj, format!("set to {amt}"))
+        }
+        "reset" => {
+            let adj = db::levels::set_user_xp(&state.pool, uid_nz.get(), gid, 0)
+                .await
+                .map_err(|err| internal_db_error("reset_user_xp", err))?;
+            (adj, "reset to 0".to_string())
+        }
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "action must be 'add', 'set', or 'reset'.",
+            ));
+        }
+    };
+
+    let safe_reason = normalize_reason(payload.reason.as_deref().unwrap_or(""), 200);
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let detail = format!(
+        "{action_label} (Dashboard): {} XP (Lv {}) -> {} XP (Lv {}) | {safe_reason}",
+        adj.old_xp, adj.old_level, adj.new_xp, adj.new_level
+    );
+    let _ = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "xp_adjust",
+        Some(uid_nz.get()),
+        None,
+        staff_uid,
+        &detail,
+    )
+    .await;
+
+    if let Some(handle) = state.discord_handle().await {
+        let card = ModLogCard::new("✨ XP Adjusted (Dashboard)", Color::from_rgb(99, 102, 241))
+            .field("Member", format!("<@{}>", uid_nz.get()))
+            .field("Admin", format_staff_actor(&staff.display_name, staff_uid))
+            .field("Action", action_label)
+            .field(
+                "XP / Level",
+                format!(
+                    "`{} XP` (Lv {}) → **`{} XP`** (Lv {})",
+                    adj.old_xp, adj.old_level, adj.new_xp, adj.new_level
+                ),
+            )
+            .block("Reason", &safe_reason);
+        send_mod_log_v2(&handle.http, &state, GuildId::new(gid), card).await;
+    }
+
+    info!(
+        user_id = uid_nz.get(),
+        old_xp = adj.old_xp,
+        new_xp = adj.new_xp,
+        by = %staff.username,
+        "Adjusted member XP via dashboard"
+    );
+
+    Ok(Json(AdjustXpResponse {
+        user_id: uid_nz.get().to_string(),
+        old_xp: adj.old_xp,
+        new_xp: adj.new_xp,
+        old_level: adj.old_level,
+        new_level: adj.new_level,
     }))
 }

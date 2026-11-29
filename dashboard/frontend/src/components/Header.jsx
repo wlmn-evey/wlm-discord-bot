@@ -1,58 +1,104 @@
-import React from 'react';
-import { Bars3Icon } from '@heroicons/react/24/outline';
+import React, { useState } from 'react';
+import { Bars3Icon, ComputerDesktopIcon } from '@heroicons/react/24/outline';
+import MySessionsModal from './MySessionsModal';
 
-function Header({ status, user, onLogout, onOpenMenu }) {
+function roleBadges(capabilities) {
+  if (!capabilities) return [];
+  const badges = [];
+  if (capabilities.is_admin) {
+    badges.push({ label: 'Admin', cls: 'bg-indigo-900/70 text-indigo-200 border-indigo-600/70' });
+  }
+  if (capabilities.is_moderator && !capabilities.is_admin) {
+    badges.push({ label: 'Moderator', cls: 'bg-amber-900/70 text-amber-200 border-amber-600/70' });
+  }
+  if (capabilities.is_welcome_wagon && !capabilities.is_admin) {
+    badges.push({ label: 'Welcome Wagon', cls: 'bg-emerald-900/70 text-emerald-200 border-emerald-600/70' });
+  }
+  return badges;
+}
+
+function Header({ status, user, onLogout, onSignedOutEverywhere, onOpenMenu }) {
+  const [sessionsOpen, setSessionsOpen] = useState(false);
   const isOnline = Boolean(status?.logged_in);
+  const badges = roleBadges(user?.capabilities);
 
   return (
-    <header className="bg-gray-800 border-b border-gray-700 text-white px-4 md:px-6 py-3 shadow-md flex items-center justify-between gap-4">
-      <div className="flex items-center gap-3 min-w-0">
-        <button
-          type="button"
-          onClick={onOpenMenu}
-          className="md:hidden text-gray-300 hover:text-white p-1.5 rounded hover:bg-gray-700"
-          aria-label="Open navigation menu"
-        >
-          <Bars3Icon className="h-6 w-6" />
-        </button>
-        <h1 className="text-lg md:text-xl font-semibold truncate">WLM Bot Dashboard</h1>
-        <span
-          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium shrink-0 ${
-            isOnline
-              ? 'bg-green-900/60 text-green-300 border border-green-700'
-              : 'bg-red-900/60 text-red-300 border border-red-700'
-          }`}
-        >
+    <>
+      <header className="bg-gray-800 border-b border-gray-700 text-white px-4 md:px-6 py-3 shadow-md flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={onOpenMenu}
+            className="md:hidden text-gray-300 hover:text-white p-1.5 rounded hover:bg-gray-700"
+            aria-label="Open navigation menu"
+          >
+            <Bars3Icon className="h-6 w-6" />
+          </button>
+          <h1 className="text-lg md:text-xl font-semibold truncate">WLM Staff Dashboard</h1>
           <span
-            className={`h-2 w-2 rounded-full ${isOnline ? 'bg-green-400' : 'bg-red-400'}`}
-          />
-          {isOnline ? status?.bot_tag || 'Online' : 'Offline'}
-        </span>
-      </div>
-
-      {user && (
-        <div className="flex items-center gap-3 shrink-0">
-          {user.avatar_url && (
-            <img
-              src={user.avatar_url}
-              alt={user.display_name}
-              className="h-8 w-8 rounded-full border border-gray-600"
-            />
-          )}
-          <span className="hidden sm:inline text-sm text-gray-200 font-medium">
-            {user.display_name}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium shrink-0 ${
+              isOnline
+                ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-700'
+                : 'bg-red-900/60 text-red-300 border border-red-700'
+            }`}
+          >
+            <span className={`h-2 w-2 rounded-full ${isOnline ? 'bg-emerald-400' : 'bg-red-400'}`} />
+            {isOnline ? status?.bot_tag || 'Online' : 'Offline'}
           </span>
-          {status?.auth_required && (
-            <button
-              onClick={onLogout}
-              className="text-xs bg-gray-700 hover:bg-gray-600 text-gray-200 px-3 py-1.5 rounded transition"
-            >
-              Sign Out
-            </button>
-          )}
         </div>
-      )}
-    </header>
+
+        {user && (
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+            <div className="hidden lg:flex items-center gap-1.5">
+              {badges.map((b) => (
+                <span
+                  key={b.label}
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${b.cls}`}
+                >
+                  {b.label}
+                </span>
+              ))}
+            </div>
+            {user.avatar_url && (
+              <img
+                src={user.avatar_url}
+                alt={user.display_name}
+                className="h-8 w-8 rounded-full border border-gray-600"
+              />
+            )}
+            <span className="hidden sm:inline text-sm text-gray-200 font-medium max-w-[140px] truncate">
+              {user.display_name}
+            </span>
+            {status?.auth_required && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setSessionsOpen(true)}
+                  className="inline-flex items-center gap-1 text-xs bg-gray-700/80 hover:bg-gray-700 text-gray-200 px-2.5 py-1.5 rounded-md transition"
+                  title="Manage your signed-in browsers"
+                >
+                  <ComputerDesktopIcon className="h-4 w-4" aria-hidden="true" />
+                  <span className="hidden md:inline">Sessions</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="text-xs bg-gray-700 hover:bg-gray-600 text-gray-200 px-3 py-1.5 rounded-md transition"
+                >
+                  Sign Out
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </header>
+
+      <MySessionsModal
+        open={sessionsOpen}
+        onClose={() => setSessionsOpen(false)}
+        onSignedOutEverywhere={onSignedOutEverywhere}
+      />
+    </>
   );
 }
 

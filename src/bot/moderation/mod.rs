@@ -22,7 +22,7 @@ pub use auth::{
     resolve_mod_log_channel,
 };
 pub(crate) use auth::{check_hierarchy, check_member_hierarchy_in_guild};
-pub use channels::{lock, unlock};
+pub use channels::{UnlockChannelError, lock, unlock, unlock_channel_with_handle};
 pub use dossier::dossier;
 pub use flag_manage::{reopen_flag, resolve_flag};
 pub use flag_resolve_modal::{

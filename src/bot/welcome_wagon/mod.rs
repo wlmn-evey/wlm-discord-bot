@@ -10,7 +10,9 @@ use crate::bot::BotContext;
 use crate::db;
 use crate::state::AppState;
 
-pub use commands::{graduate, ungraduate};
+pub use commands::{
+    build_batch_graduation_celebration_v2, build_graduation_celebration_v2, graduate, ungraduate,
+};
 pub use newmembers::newmembers;
 pub use tasks::{
     SuggestReportError, run_suggest_graduates_once, spawn_graduation_queue_task,

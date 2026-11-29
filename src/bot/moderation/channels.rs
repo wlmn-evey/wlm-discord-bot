@@ -10,9 +10,128 @@ use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::channel_locks::NewChannelLockEntry;
 use crate::serde_snowflake::{from_db_id, normalize_reason};
+use crate::state::AppState;
 
 use super::auth::is_staff_moderator;
 use super::mod_log::{ModLogCard, send_mod_log_v2};
+
+#[derive(Debug)]
+pub enum UnlockChannelError {
+    NotLocked,
+    GuildCacheUnavailable,
+    Database(sqlx::Error),
+    DiscordRestoreFailed,
+}
+
+/// Restore saved pre-lock role overwrites for a channel, delete its lock record, log to DB and
+/// `#mod-log`, and optionally announce in the unlocked channel. Shared by `/unlock` and Dashboard.
+#[allow(clippy::too_many_arguments)]
+pub async fn unlock_channel_with_handle(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    target_id: ChannelId,
+    actor_id: u64,
+    actor_label: String,
+    custom_reason: Option<String>,
+    announce: bool,
+) -> Result<(), UnlockChannelError> {
+    let snapshots =
+        db::channel_locks::get_lock_snapshots(&state.pool, guild_id.get(), target_id.get())
+            .await
+            .map_err(UnlockChannelError::Database)?;
+    if snapshots.is_empty() {
+        return Err(UnlockChannelError::NotLocked);
+    }
+
+    let Some(existing_roles): Option<std::collections::HashSet<RoleId>> = cache
+        .guild(guild_id)
+        .map(|g| g.roles.iter().map(|r| r.id).collect())
+    else {
+        return Err(UnlockChannelError::GuildCacheUnavailable);
+    };
+
+    let safe_reason = custom_reason
+        .clone()
+        .unwrap_or_else(|| "Channel unlocked by staff".to_string());
+
+    for snap in &snapshots {
+        let Some(role_nz) = from_db_id(snap.role_id) else {
+            continue;
+        };
+        let role_id = RoleId::new(role_nz.get());
+        if !existing_roles.contains(&role_id) {
+            warn!(
+                channel_id = target_id.get(),
+                role_id = role_id.get(),
+                "Skipping deleted role during channel unlock"
+            );
+            continue;
+        }
+        if let Err(err) = apply_role_overwrite(
+            http,
+            target_id,
+            role_id,
+            snap.had_overwrite,
+            Permissions::from_bits_truncate(snap.prev_allow as u64),
+            Permissions::from_bits_truncate(snap.prev_deny as u64),
+            &safe_reason,
+        )
+        .await
+        {
+            error!(
+                channel_id = target_id.get(),
+                role_id = role_id.get(),
+                error = %err,
+                "Failed to restore pre-lock permissions during unlock"
+            );
+            return Err(UnlockChannelError::DiscordRestoreFailed);
+        }
+    }
+
+    db::channel_locks::delete_lock_snapshots(&state.pool, guild_id.get(), target_id.get())
+        .await
+        .map_err(UnlockChannelError::Database)?;
+
+    db::moderation::record_action(
+        &state.pool,
+        guild_id.get(),
+        "unlock",
+        None,
+        Some(target_id.get()),
+        actor_id,
+        &safe_reason,
+    )
+    .await
+    .map_err(UnlockChannelError::Database)?;
+
+    if announce {
+        let mut children = vec![text("### 🔓 This channel is open again.")];
+        if let Some(r) = &custom_reason {
+            children.push(divider());
+            children.push(text(safe_v2_text(&format!("**Note:** {r}"), 600)));
+        }
+        let _ = target_id
+            .widen()
+            .send_message(
+                http,
+                v2_channel_message(
+                    vec![container(Color::DARK_GREEN, children)],
+                    CreateAllowedMentions::new(),
+                ),
+            )
+            .await;
+    }
+
+    let log_card = ModLogCard::new("🔓 Channel Unlocked", Color::DARK_GREEN)
+        .field("Channel", format!("<#{}>", target_id.get()))
+        .field("Moderator", actor_label)
+        .block("Reason", &safe_reason);
+    send_mod_log_v2(http, state, guild_id, log_card).await;
+
+    Ok(())
+}
 
 pub(super) enum ChannelPermTarget<'a> {
     Channel(&'a GuildChannel),
@@ -400,110 +519,49 @@ pub async fn unlock(
         return Ok(());
     }
 
-    let snapshots =
-        db::channel_locks::get_lock_snapshots(&ctx.data().pool, guild_id.get(), target_id.get())
-            .await?;
-    if snapshots.is_empty() {
-        ctx.say(format!(
-            "⚠️ <#{}> wasn't locked with `/lock`, so I won't touch its permissions (to keep read-only channels like `#rules` safe).",
-            target_id.get()
-        ))
-        .await?;
-        return Ok(());
-    }
-
     let custom_reason = reason
         .as_deref()
         .map(str::trim)
         .filter(|r| !r.is_empty())
         .map(|r| normalize_reason(r, 400));
-    let safe_reason = custom_reason
-        .clone()
-        .unwrap_or_else(|| "Channel unlocked by staff".to_string());
 
-    for snap in &snapshots {
-        let Some(role_nz) = from_db_id(snap.role_id) else {
-            continue;
-        };
-        let role_id = RoleId::new(role_nz.get());
-        let role_exists = ctx
-            .cache()
-            .guild(guild_id)
-            .is_some_and(|g| g.roles.contains_key(&role_id));
-        if !role_exists {
-            warn!(
-                channel_id = target_id.get(),
-                role_id = role_id.get(),
-                "Skipping deleted role during /unlock"
-            );
-            continue;
+    match unlock_channel_with_handle(
+        ctx.http(),
+        ctx.cache(),
+        &ctx.data(),
+        guild_id,
+        target_id,
+        ctx.author().id.get(),
+        format!("<@{}>", ctx.author().id.get()),
+        custom_reason,
+        announce.unwrap_or(true),
+    )
+    .await
+    {
+        Ok(()) => {
+            info!(channel_id = target_id.get(), by = %ctx.author().name, "Unlocked channel");
+            ctx.say(format!(
+                "🔓 Unlocked <#{}> and restored its previous permissions.",
+                target_id.get()
+            ))
+            .await?;
         }
-        if let Err(err) = apply_role_overwrite(
-            ctx.http(),
-            target_id,
-            role_id,
-            snap.had_overwrite,
-            Permissions::from_bits_truncate(snap.prev_allow as u64),
-            Permissions::from_bits_truncate(snap.prev_deny as u64),
-            &safe_reason,
-        )
-        .await
-        {
-            error!(
-                channel_id = target_id.get(),
-                role_id = role_id.get(),
-                error = %err,
-                "Failed to restore pre-lock permissions during /unlock"
-            );
+        Err(UnlockChannelError::NotLocked) => {
+            ctx.say(format!(
+                "⚠️ <#{}> wasn't locked with `/lock`, so I won't touch its permissions (to keep read-only channels like `#rules` safe).",
+                target_id.get()
+            ))
+            .await?;
+        }
+        Err(UnlockChannelError::GuildCacheUnavailable) => {
+            ctx.say("Couldn't check server roles right now. Try again in a moment.")
+                .await?;
+        }
+        Err(UnlockChannelError::DiscordRestoreFailed) => {
             ctx.say("Couldn't restore the permissions there. Make sure I have Manage Channels and Manage Permissions in that channel.")
                 .await?;
-            return Ok(());
         }
+        Err(UnlockChannelError::Database(err)) => return Err(err.into()),
     }
-
-    db::channel_locks::delete_lock_snapshots(&ctx.data().pool, guild_id.get(), target_id.get())
-        .await?;
-
-    db::moderation::record_action(
-        &ctx.data().pool,
-        guild_id.get(),
-        "unlock",
-        None,
-        Some(target_id.get()),
-        ctx.author().id.get(),
-        &safe_reason,
-    )
-    .await?;
-
-    if announce.unwrap_or(true) {
-        let mut children = vec![text("### 🔓 This channel is open again.")];
-        if let Some(r) = &custom_reason {
-            children.push(divider());
-            children.push(text(safe_v2_text(&format!("**Note:** {r}"), 600)));
-        }
-        let _ = target_id
-            .widen()
-            .send_message(
-                ctx.http(),
-                v2_channel_message(
-                    vec![container(Color::DARK_GREEN, children)],
-                    CreateAllowedMentions::new(),
-                ),
-            )
-            .await;
-    }
-
-    let log_card = ModLogCard::new("🔓 Channel Unlocked", Color::DARK_GREEN)
-        .field("Channel", format!("<#{}>", target_id.get()))
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()))
-        .block("Reason", &safe_reason);
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
-
-    info!(channel_id = target_id.get(), by = %ctx.author().name, "Unlocked channel");
-    ctx.say(format!(
-        "🔓 Unlocked <#{}> and restored its previous permissions.",
-        target_id.get()
-    ))
-    .await?;
     Ok(())
 }

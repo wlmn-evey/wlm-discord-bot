@@ -59,16 +59,15 @@ pub async fn action_setup_waiting_room(
             )
         })?;
 
-    let guild_name = if let Some(gid) = state.config.guild_id {
+    let (guild_name, channel_label) = if let Some(gid) = state.config.guild_id {
         if let Some(guild) = handle.cache.guild(GuildId::new(gid)) {
             let cid = ChannelId::new(target_cid);
             let Some(ch) = guild.viewable_channels.get(&cid) else {
                 let msg = if guild.obfuscated_channels.contains_key(&cid) {
-                    format!(
-                        "The bot cannot view channel `{target_cid}` — grant View Channel permission to the bot first."
-                    )
+                    "The bot cannot view that channel yet. Grant View Channel permission first."
+                        .to_string()
                 } else {
-                    format!("Channel `{target_cid}` was not found in this Discord server.")
+                    "That channel was not found in this Discord server.".to_string()
                 };
                 return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
             };
@@ -76,17 +75,17 @@ pub async fn action_setup_waiting_room(
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "Channel `#{}` must be a Text or Announcement channel.",
+                        "Channel #{} must be a text or announcement channel.",
                         ch.base.name
                     ),
                 ));
             }
-            guild.name.to_string()
+            (guild.name.to_string(), format!("#{}", ch.base.name))
         } else {
-            "the server".to_string()
+            ("the server".to_string(), "the waiting room".to_string())
         }
     } else {
-        "the server".to_string()
+        ("the server".to_string(), "the waiting room".to_string())
     };
 
     let format_hint = if let Some(gid) = state.config.guild_id {
@@ -103,19 +102,19 @@ pub async fn action_setup_waiting_room(
         &guild_name,
         format_hint.as_deref(),
     )
-        .await
-        .map_err(|err| {
-            warn!(channel_id = target_cid, error = %err, "Failed to post waiting room panel via API");
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "Discord rejected posting to that channel—check bot Send Messages & Embed Links permissions.",
-            )
-        })?;
+    .await
+    .map_err(|err| {
+        warn!(channel_id = target_cid, error = %err, "Failed to post waiting room panel via API");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Discord rejected posting to that channel. Check that the bot has Send Messages and Embed Links permissions.",
+        )
+    })?;
 
     info!(by = %staff.username, channel_id = target_cid, "Posted waiting room pronoun panel via dashboard");
     Ok(Json(ActionResultResponse {
         ok: true,
-        message: format!("Posted pronoun selection panel in channel {target_cid}."),
+        message: format!("Posted the pronoun selection panel in {channel_label}."),
     }))
 }
 
@@ -142,10 +141,15 @@ pub async fn action_sync_commands(
                     "Discord rejected slash command registration.",
                 )
             })?;
+        let guild_label = handle
+            .cache
+            .guild(GuildId::new(gid))
+            .map(|g| g.name.to_string())
+            .unwrap_or_else(|| "your server".to_string());
         info!(by = %staff.username, guild_id = gid, count, "Synced guild slash commands via dashboard");
         Ok(Json(ActionResultResponse {
             ok: true,
-            message: format!("Synced {count} slash commands to guild {gid}."),
+            message: format!("Synced {count} slash commands to {guild_label}."),
         }))
     } else {
         poise::builtins::register_globally(&handle.http, &commands)

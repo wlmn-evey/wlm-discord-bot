@@ -114,6 +114,9 @@ pub struct TomatoEconomySummary {
     pub total_thrown: i64,
     pub total_landed: i64,
     pub total_dodged: i64,
+    pub opted_out_count: i64,
+    pub total_perfect_catches: i64,
+    pub total_duels: i64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -125,6 +128,7 @@ pub enum TomatoStatField {
     Coins,
     PerfectCatches,
     BestHitStreak,
+    DuelsWon,
 }
 
 macro_rules! stats_select_cols {
@@ -183,6 +187,9 @@ impl TomatoStatField {
             TomatoStatField::BestHitStreak => {
                 "UPDATE tomato_stats SET best_hit_streak = MAX(best_hit_streak, ?), updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
             }
+            TomatoStatField::DuelsWon => {
+                "UPDATE tomato_stats SET duels_won = duels_won + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
+            }
         }
     }
 
@@ -195,6 +202,7 @@ impl TomatoStatField {
             TomatoStatField::Coins => leaderboard_query!("coins"),
             TomatoStatField::PerfectCatches => leaderboard_query!("perfect_catches"),
             TomatoStatField::BestHitStreak => leaderboard_query!("best_hit_streak"),
+            TomatoStatField::DuelsWon => leaderboard_query!("duels_won"),
         }
     }
 
@@ -217,6 +225,7 @@ impl TomatoStatField {
             TomatoStatField::BestHitStreak => {
                 "SELECT COUNT(*) FROM tomato_stats WHERE best_hit_streak > 0"
             }
+            TomatoStatField::DuelsWon => "SELECT COUNT(*) FROM tomato_stats WHERE duels_won > 0",
         }
     }
 
@@ -239,6 +248,7 @@ impl TomatoStatField {
             TomatoStatField::BestHitStreak => {
                 "SELECT best_hit_streak FROM tomato_stats WHERE user_id = ?"
             }
+            TomatoStatField::DuelsWon => "SELECT duels_won FROM tomato_stats WHERE user_id = ?",
         }
     }
 
@@ -265,6 +275,9 @@ impl TomatoStatField {
             TomatoStatField::BestHitStreak => {
                 "SELECT COUNT(*) + 1 FROM tomato_stats WHERE best_hit_streak > ? OR (best_hit_streak = ? AND user_id < ?)"
             }
+            TomatoStatField::DuelsWon => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE duels_won > ? OR (duels_won = ? AND user_id < ?)"
+            }
         }
     }
 
@@ -277,6 +290,7 @@ impl TomatoStatField {
             TomatoStatField::Coins => stats.coins,
             TomatoStatField::PerfectCatches => stats.perfect_catches,
             TomatoStatField::BestHitStreak => stats.best_hit_streak,
+            TomatoStatField::DuelsWon => stats.duels_won,
         }
     }
 }
