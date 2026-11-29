@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -189,4 +189,93 @@ pub async fn upsert_guild_settings(
     get_guild_settings(pool, guild_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamExclusionTarget {
+    Channel,
+    Category,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamExclusionMutation {
+    pub changed: bool,
+    pub channels: Vec<u64>,
+    pub categories: Vec<u64>,
+}
+
+/// Atomically add or remove a single channel/category ID from SAM exclusions without modifying
+/// any other guild settings columns or `cleared_fields`.
+pub async fn mutate_sam_exclusion(
+    pool: &SqlitePool,
+    guild_id: u64,
+    target: SamExclusionTarget,
+    target_id: u64,
+    add: bool,
+) -> sqlx::Result<SamExclusionMutation> {
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let (raw_channels, raw_categories): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT sam_excluded_channel_ids, sam_excluded_category_ids FROM guild_settings WHERE guild_id = ?",
+    )
+    .bind(guild_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let mut channels: BTreeSet<u64> = parse_id_json_list(raw_channels.as_deref())
+        .into_iter()
+        .collect();
+    let mut categories: BTreeSet<u64> = parse_id_json_list(raw_categories.as_deref())
+        .into_iter()
+        .collect();
+
+    let set = match target {
+        SamExclusionTarget::Channel => &mut channels,
+        SamExclusionTarget::Category => &mut categories,
+    };
+    let changed = if add {
+        set.insert(target_id)
+    } else {
+        set.remove(&target_id)
+    };
+
+    if changed {
+        let ch_vec: Vec<String> = channels.iter().map(|id| id.to_string()).collect();
+        let cat_vec: Vec<String> = categories.iter().map(|id| id.to_string()).collect();
+        let ch_json = serde_json::to_string(&ch_vec).unwrap_or_else(|_| "[]".to_string());
+        let cat_json = serde_json::to_string(&cat_vec).unwrap_or_else(|_| "[]".to_string());
+
+        sqlx::query(
+            r#"
+            UPDATE guild_settings
+            SET sam_excluded_channel_ids = ?,
+                sam_excluded_category_ids = ?,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            WHERE guild_id = ?
+            "#,
+        )
+        .bind(&ch_json)
+        .bind(&cat_json)
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
+    Ok(SamExclusionMutation {
+        changed,
+        channels: channels.into_iter().collect(),
+        categories: categories.into_iter().collect(),
+    })
 }

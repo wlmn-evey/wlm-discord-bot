@@ -229,9 +229,10 @@ pub async fn handle_resolve_flag_button(
         .await;
 }
 
-async fn autocomplete_active_flags<'a>(
+async fn autocomplete_flags_by_state<'a>(
     ctx: BotContext<'a>,
     partial: &'a str,
+    active_only: Option<bool>,
 ) -> serenity::CreateAutocompleteResponse {
     let Some(guild_id) = ctx.guild_id() else {
         return serenity::CreateAutocompleteResponse::new();
@@ -239,10 +240,22 @@ async fn autocomplete_active_flags<'a>(
     if !is_staff_moderator(ctx).await {
         return serenity::CreateAutocompleteResponse::new();
     }
-    let rows = db::warnings::list_warnings(&ctx.data().pool, guild_id.get(), true, 25)
-        .await
-        .unwrap_or_default();
-    let needle = partial.trim().to_lowercase();
+    let trimmed = partial.trim();
+    let search = (!trimmed.is_empty() && trimmed.parse::<i64>().is_err()).then_some(trimmed);
+    let (rows, _) = db::warnings::list_warnings_filtered(
+        &ctx.data().pool,
+        guild_id.get(),
+        &WarningFilter {
+            active_only,
+            search,
+            limit: 50,
+            offset: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_or_default();
+    let needle = trimmed.to_lowercase();
     let choices: Vec<serenity::AutocompleteChoice> = rows
         .into_iter()
         .filter(|w| {
@@ -260,6 +273,27 @@ async fn autocomplete_active_flags<'a>(
         })
         .collect();
     serenity::CreateAutocompleteResponse::new().set_choices(choices)
+}
+
+async fn autocomplete_active_flags<'a>(
+    ctx: BotContext<'a>,
+    partial: &'a str,
+) -> serenity::CreateAutocompleteResponse {
+    autocomplete_flags_by_state(ctx, partial, Some(true)).await
+}
+
+async fn autocomplete_resolved_flags<'a>(
+    ctx: BotContext<'a>,
+    partial: &'a str,
+) -> serenity::CreateAutocompleteResponse {
+    autocomplete_flags_by_state(ctx, partial, Some(false)).await
+}
+
+pub(super) async fn autocomplete_all_flags<'a>(
+    ctx: BotContext<'a>,
+    partial: &'a str,
+) -> serenity::CreateAutocompleteResponse {
+    autocomplete_flags_by_state(ctx, partial, None).await
 }
 
 /// List channel flags and user warnings with optional filters and pagination.
@@ -441,7 +475,7 @@ pub async fn resolve_flag(
         .field("Resolved By", format!("<@{}>", ctx.author().id.get()), true)
         .field(
             "Original Reason",
-            truncate_chars(&existing.reason, 400),
+            normalize_reason(&existing.reason, 400),
             false,
         );
     if let Some(uid) = target_uid {
@@ -464,7 +498,9 @@ pub async fn resolve_flag(
 #[poise::command(slash_command, guild_only, rename = "reopen-flag")]
 pub async fn reopen_flag(
     ctx: BotContext<'_>,
-    #[description = "ID of the resolved flag or warning to reopen"] id: i64,
+    #[description = "ID of the resolved flag or warning to reopen"]
+    #[autocomplete = "autocomplete_resolved_flags"]
+    id: i64,
     #[description = "Optional reason for reopening"]
     #[max_length = 300]
     reason: Option<String>,

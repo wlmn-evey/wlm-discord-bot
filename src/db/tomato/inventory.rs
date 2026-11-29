@@ -19,12 +19,45 @@ pub async fn get_inventory(
     .await
 }
 
+pub async fn get_item_quantity(
+    pool: &SqlitePool,
+    user_id: u64,
+    item_name: &str,
+) -> sqlx::Result<i64> {
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT quantity FROM tomato_inventory WHERE user_id = ? AND item_name = ?")
+            .bind(user_id as i64)
+            .bind(item_name)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(q,)| q.max(0)).unwrap_or(0))
+}
+
+pub(super) async fn get_item_quantity_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: u64,
+    item_name: &str,
+) -> sqlx::Result<i64> {
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT quantity FROM tomato_inventory WHERE user_id = ? AND item_name = ?")
+            .bind(user_id as i64)
+            .bind(item_name)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(row.map(|(q,)| q.max(0)).unwrap_or(0))
+}
+
 pub async fn add_to_inventory(
     pool: &SqlitePool,
     user_id: u64,
     item_name: &str,
     quantity: i64,
 ) -> sqlx::Result<()> {
+    if quantity <= 0 {
+        return Err(sqlx::Error::Protocol(
+            "inventory quantity to add must be positive".into(),
+        ));
+    }
     let mut tx = pool.begin().await?;
     add_to_inventory_tx(&mut tx, user_id, item_name, quantity).await?;
     tx.commit().await?;
@@ -37,6 +70,11 @@ pub(super) async fn add_to_inventory_tx(
     item_name: &str,
     quantity: i64,
 ) -> sqlx::Result<()> {
+    if quantity <= 0 {
+        return Err(sqlx::Error::Protocol(
+            "inventory quantity to add must be positive".into(),
+        ));
+    }
     sqlx::query(
         r#"
         INSERT INTO tomato_inventory (user_id, item_name, quantity)
@@ -53,10 +91,8 @@ pub(super) async fn add_to_inventory_tx(
     Ok(())
 }
 
-/// Atomically remove `quantity` of `item_name` from a user's inventory.
-/// Returns `false` if the user does not have enough of that item.
-pub async fn remove_from_inventory(
-    pool: &SqlitePool,
+pub(super) async fn remove_from_inventory_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     user_id: u64,
     item_name: &str,
     quantity: i64,
@@ -64,7 +100,6 @@ pub async fn remove_from_inventory(
     if quantity <= 0 {
         return Ok(false);
     }
-    let mut tx = pool.begin().await?;
 
     let updated = sqlx::query(
         r#"
@@ -77,11 +112,10 @@ pub async fn remove_from_inventory(
     .bind(user_id as i64)
     .bind(item_name)
     .bind(quantity)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     if updated.rows_affected() == 0 {
-        tx.commit().await?;
         return Ok(false);
     }
 
@@ -90,9 +124,25 @@ pub async fn remove_from_inventory(
     )
     .bind(user_id as i64)
     .bind(item_name)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
-    tx.commit().await?;
     Ok(true)
+}
+
+/// Atomically remove `quantity` of `item_name` from a user's inventory.
+/// Returns `false` if the user does not have enough of that item.
+pub async fn remove_from_inventory(
+    pool: &SqlitePool,
+    user_id: u64,
+    item_name: &str,
+    quantity: i64,
+) -> sqlx::Result<bool> {
+    if quantity <= 0 {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await?;
+    let removed = remove_from_inventory_tx(&mut tx, user_id, item_name, quantity).await?;
+    tx.commit().await?;
+    Ok(removed)
 }

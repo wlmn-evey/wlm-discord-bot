@@ -2,7 +2,10 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
 
 use super::inventory::add_to_inventory_tx;
-use super::{TomatoEconomySummary, TomatoStatField, TomatoStats, ensure_stats_row};
+use super::{
+    DAILY_COOLDOWN_HOURS, DAILY_STREAK_GRACE_HOURS, SELECT_STATS_BY_USER_SQL, STARTER_COINS,
+    TomatoEconomySummary, TomatoStatField, TomatoStats, ensure_stats_row, roll_lootbox_with_pity,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoinTransferResult {
@@ -19,19 +22,17 @@ pub enum CoinTransferResult {
 pub enum DailyClaimResult {
     Claimed {
         reward: i64,
+        streak_bonus: i64,
         new_balance: i64,
+        streak: i64,
+        best_streak: i64,
+        weekly_bonus_item: Option<&'static str>,
     },
     OnCooldown {
         hours: i64,
         minutes: i64,
         next_available_unix: i64,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LootboxPurchaseResult {
-    Purchased { new_balance: i64 },
-    InsufficientFunds { current_balance: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,19 +43,10 @@ pub struct ActivityMilestoneProgress {
 
 /// Read-only lookup of a user's `tomato_stats` row (returns `None` if user hasn't played yet).
 pub async fn get_stats(pool: &SqlitePool, user_id: u64) -> sqlx::Result<Option<TomatoStats>> {
-    sqlx::query_as(
-        r#"
-        SELECT
-            user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit,
-            CAST(claimed_starter AS BOOLEAN) AS claimed_starter,
-            coins, last_daily_claim, message_count, next_milestone
-        FROM tomato_stats
-        WHERE user_id = ?
-        "#,
-    )
-    .bind(user_id as i64)
-    .fetch_optional(pool)
-    .await
+    sqlx::query_as(SELECT_STATS_BY_USER_SQL)
+        .bind(user_id as i64)
+        .fetch_optional(pool)
+        .await
 }
 
 /// Fetch or create a user's `tomato_stats` row.
@@ -65,7 +57,7 @@ pub async fn get_or_create_stats(pool: &SqlitePool, user_id: u64) -> sqlx::Resul
         .ok_or(sqlx::Error::RowNotFound)
 }
 
-/// Atomically claim the 5 starter Regular Tomatoes (once per user).
+/// Atomically claim the starter pack (5 Regular Tomatoes + 50 Tomato Coins, once per user).
 pub async fn claim_starter_tomatoes(pool: &SqlitePool, user_id: u64) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
@@ -74,10 +66,12 @@ pub async fn claim_starter_tomatoes(pool: &SqlitePool, user_id: u64) -> sqlx::Re
         r#"
         UPDATE tomato_stats
         SET claimed_starter = 1,
+            coins = coins + ?,
             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
         WHERE user_id = ? AND claimed_starter = 0
         "#,
     )
+    .bind(STARTER_COINS)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -92,33 +86,57 @@ pub async fn claim_starter_tomatoes(pool: &SqlitePool, user_id: u64) -> sqlx::Re
     Ok(true)
 }
 
-/// Atomically check the 22-hour cooldown and grant `reward_coins` if eligible.
+/// Atomically check the 22-hour cooldown and grant base coins + daily streak bonus.
 pub async fn process_daily_claim(
     pool: &SqlitePool,
     user_id: u64,
-    reward_coins: i64,
+    base_reward_coins: i64,
     now: DateTime<Utc>,
+) -> sqlx::Result<DailyClaimResult> {
+    process_daily_claim_with_bonus(pool, user_id, base_reward_coins, now, 0.25).await
+}
+
+/// Atomically check the 22-hour cooldown, advance/reset `daily_streak` (48h grace window),
+/// apply streak bonus (`+10 * min(streak - 1, 10)`), and award a free pity-aware bonus
+/// lootbox item on every 7th consecutive day.
+pub async fn process_daily_claim_with_bonus(
+    pool: &SqlitePool,
+    user_id: u64,
+    base_reward_coins: i64,
+    now: DateTime<Utc>,
+    weekly_bonus_roll: f64,
 ) -> sqlx::Result<DailyClaimResult> {
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
 
-    let (last_claim, current_coins): (Option<String>, i64) =
-        sqlx::query_as("SELECT last_daily_claim, coins FROM tomato_stats WHERE user_id = ?")
-            .bind(user_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (last_claim, current_coins, prev_streak, prev_best, prev_pity): (
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT last_daily_claim, coins, daily_streak, best_daily_streak, lootbox_pity FROM tomato_stats WHERE user_id = ?",
+    )
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
-    let cooldown = Duration::hours(22);
+    let cooldown = Duration::hours(DAILY_COOLDOWN_HOURS);
+    let grace = Duration::hours(DAILY_STREAK_GRACE_HOURS);
+    let mut next_streak = 1i64;
+
     if let Some(last_str) = last_claim
         && let Ok(last_dt) = DateTime::parse_from_rfc3339(&last_str)
     {
-        let elapsed = now.signed_duration_since(last_dt.with_timezone(&Utc));
+        let last_utc = last_dt.with_timezone(&Utc);
+        let elapsed = now.signed_duration_since(last_utc);
         if elapsed < cooldown {
             let remaining = cooldown - elapsed;
             let total_minutes = remaining.num_minutes().max(0);
             let hours = total_minutes / 60;
             let minutes = total_minutes % 60;
-            let next_available_unix = (last_dt.with_timezone(&Utc) + cooldown).timestamp();
+            let next_available_unix = (last_utc + cooldown).timestamp();
             tx.commit().await?;
             return Ok(DailyClaimResult::OnCooldown {
                 hours,
@@ -126,92 +144,54 @@ pub async fn process_daily_claim(
                 next_available_unix,
             });
         }
+        if elapsed <= grace {
+            next_streak = prev_streak.saturating_add(1).max(1);
+        }
     }
 
+    let best_streak = prev_best.max(next_streak);
+    let streak_bonus = 10 * (next_streak - 1).clamp(0, 10);
+    let total_reward = base_reward_coins.max(0).saturating_add(streak_bonus);
+    let new_balance = current_coins.saturating_add(total_reward);
     let now_str = now.to_rfc3339();
-    let new_balance = current_coins + reward_coins;
+
+    let (weekly_bonus_item, new_pity) = if next_streak % 7 == 0 {
+        let (item, updated_pity) = roll_lootbox_with_pity(prev_pity, weekly_bonus_roll);
+        add_to_inventory_tx(&mut tx, user_id, item, 1).await?;
+        (Some(item), updated_pity)
+    } else {
+        (None, prev_pity)
+    };
+
     sqlx::query(
         r#"
         UPDATE tomato_stats
         SET coins = ?,
             last_daily_claim = ?,
+            daily_streak = ?,
+            best_daily_streak = ?,
+            lootbox_pity = ?,
             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
         WHERE user_id = ?
         "#,
     )
     .bind(new_balance)
     .bind(now_str)
+    .bind(next_streak)
+    .bind(best_streak)
+    .bind(new_pity)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
     Ok(DailyClaimResult::Claimed {
-        reward: reward_coins,
+        reward: total_reward,
+        streak_bonus,
         new_balance,
-    })
-}
-
-/// Atomically deduct `cost` coins and add `chosen_item` to inventory in a single transaction.
-/// Prevents TOCTOU race conditions where concurrent `/lootbox` calls drive coins negative.
-pub async fn purchase_lootbox(
-    pool: &SqlitePool,
-    user_id: u64,
-    cost: i64,
-    chosen_item: &str,
-) -> sqlx::Result<LootboxPurchaseResult> {
-    purchase_lootboxes_bulk(pool, user_id, cost, &[(chosen_item, 1)]).await
-}
-
-/// Atomically deduct `total_cost` coins and add multiple rolled items in one transaction.
-pub async fn purchase_lootboxes_bulk(
-    pool: &SqlitePool,
-    user_id: u64,
-    total_cost: i64,
-    items: &[(&str, i64)],
-) -> sqlx::Result<LootboxPurchaseResult> {
-    if total_cost <= 0 {
-        return Err(sqlx::Error::Protocol(
-            "lootbox cost must be positive".into(),
-        ));
-    }
-    let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
-
-    let updated = sqlx::query(
-        r#"
-        UPDATE tomato_stats
-        SET coins = coins - ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND coins >= ?
-        "#,
-    )
-    .bind(total_cost)
-    .bind(user_id as i64)
-    .bind(total_cost)
-    .execute(&mut *tx)
-    .await?;
-
-    let (balance,): (i64,) = sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = ?")
-        .bind(user_id as i64)
-        .fetch_one(&mut *tx)
-        .await?;
-
-    if updated.rows_affected() == 0 {
-        tx.commit().await?;
-        return Ok(LootboxPurchaseResult::InsufficientFunds {
-            current_balance: balance,
-        });
-    }
-
-    for (item_name, qty) in items {
-        if *qty > 0 {
-            add_to_inventory_tx(&mut tx, user_id, item_name, *qty).await?;
-        }
-    }
-    tx.commit().await?;
-    Ok(LootboxPurchaseResult::Purchased {
-        new_balance: balance,
+        streak: next_streak,
+        best_streak,
+        weekly_bonus_item,
     })
 }
 
@@ -222,6 +202,11 @@ pub async fn increment_stat(
     field: TomatoStatField,
     delta: i64,
 ) -> sqlx::Result<()> {
+    if delta < 0 {
+        return Err(sqlx::Error::Protocol(
+            "stat increment delta must be non-negative".into(),
+        ));
+    }
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
 
@@ -236,6 +221,7 @@ pub async fn increment_stat(
 }
 
 /// Increment `message_count` and evaluate/update the persisted `next_milestone`.
+/// Short-circuits without incrementing or triggering drops if the user is opted out.
 pub async fn record_activity_message(
     pool: &SqlitePool,
     user_id: u64,
@@ -243,6 +229,21 @@ pub async fn record_activity_message(
 ) -> sqlx::Result<ActivityMilestoneProgress> {
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
+
+    let (opted_out, prev_count): (bool, i64) = sqlx::query_as(
+        "SELECT CAST(opted_out AS BOOLEAN), message_count FROM tomato_stats WHERE user_id = ?",
+    )
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if opted_out {
+        tx.commit().await?;
+        return Ok(ActivityMilestoneProgress {
+            message_count: prev_count,
+            reached_milestone: false,
+        });
+    }
 
     let (count, milestone): (i64, Option<i64>) = sqlx::query_as(
         r#"
@@ -309,10 +310,33 @@ pub async fn count_leaderboard_players(
     pool: &SqlitePool,
     field: TomatoStatField,
 ) -> sqlx::Result<i64> {
-    let (count,): (i64,) = sqlx::query_as(field.leaderboard_count_sql())
+    let (count,): (i64,) = sqlx::query_as(field.count_sql()).fetch_one(pool).await?;
+    Ok(count)
+}
+
+/// 1-based leaderboard rank for a user on a given `TomatoStatField` (`None` if value is 0 or unranked).
+pub async fn get_user_rank(
+    pool: &SqlitePool,
+    user_id: u64,
+    field: TomatoStatField,
+) -> sqlx::Result<Option<i64>> {
+    let Some((val,)) = sqlx::query_as::<_, (i64,)>(field.select_value_sql())
+        .bind(user_id as i64)
+        .fetch_optional(pool)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if val <= 0 {
+        return Ok(None);
+    }
+    let (rank,): (i64,) = sqlx::query_as(field.rank_sql())
+        .bind(val)
+        .bind(val)
+        .bind(user_id as i64)
         .fetch_one(pool)
         .await?;
-    Ok(count)
+    Ok(Some(rank))
 }
 
 /// Atomically transfer Tomato Coins from `sender_id` to `recipient_id`.

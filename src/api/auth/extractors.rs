@@ -73,6 +73,12 @@ impl FromRequestParts<AppState> for StaffAuth {
             ));
         };
 
+        let secure = state
+            .config
+            .discord_redirect_uri
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://"));
+
         let session_id = cookie.value().to_string();
         let row = db::sessions::get_active_session(&state.pool, &session_id)
             .await
@@ -86,6 +92,7 @@ impl FromRequestParts<AppState> for StaffAuth {
                     "session_expired",
                     "Session expired or revoked. Please sign in again.",
                 )
+                .clearing_session(secure)
             })?;
 
         let uid = crate::serde_snowflake::from_db_id(row.user_id)
@@ -95,6 +102,7 @@ impl FromRequestParts<AppState> for StaffAuth {
                     "session_expired",
                     "Invalid session user identity. Please sign in again.",
                 )
+                .clearing_session(secure)
             })?
             .get();
         let db_caps = StaffCapabilities {
@@ -113,7 +121,8 @@ impl FromRequestParts<AppState> for StaffAuth {
                     StatusCode::UNAUTHORIZED,
                     "staff_access_revoked",
                     "Your staff access has been revoked. Please sign in again if your roles were restored.",
-                ));
+                )
+                .clearing_session(secure));
             }
             if live_caps != db_caps {
                 let _ = db::sessions::update_user_session_capabilities(
@@ -134,7 +143,8 @@ impl FromRequestParts<AppState> for StaffAuth {
                 StatusCode::UNAUTHORIZED,
                 "staff_access_revoked",
                 "Your staff access has been revoked. Please sign in again if your roles were restored.",
-            ));
+            )
+            .clearing_session(secure));
         }
 
         let _ = db::sessions::touch_session_last_seen(

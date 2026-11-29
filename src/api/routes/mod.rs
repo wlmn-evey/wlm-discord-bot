@@ -2,10 +2,12 @@ mod admin;
 mod community;
 mod config;
 mod entities;
+mod flags;
 mod members;
 mod moderation;
 mod overview;
 mod sam;
+mod warnings;
 mod welcome_wagon;
 
 use axum::http::StatusCode;
@@ -28,15 +30,15 @@ pub use config::{
     TestPronounRegexResponse, get_config, test_pronoun_regex, update_config,
 };
 pub use entities::{ModerationLogDto, WarningDto};
+pub use flags::{
+    FlagMutationResponse, FlagsQuery, FlagsResponse, ResolveFlagRequest, delete_flag, get_flags,
+    reopen_flag, resolve_flag,
+};
 pub use members::{
     CreateNoteRequest, MemberDossierResponse, MemberSearchQuery, MemberSearchResponse,
     MemberSummaryDto, add_member_note, delete_member_note, get_member_dossier, search_members,
 };
-pub use moderation::{
-    CreateWarningRequest, CreateWarningResponse, FlagMutationResponse, FlagsQuery, FlagsResponse,
-    ModLogsQuery, ModerationLogsResponse, ResolveFlagRequest, create_warning, delete_flag,
-    get_flags, get_moderation_logs, reopen_flag, resolve_flag,
-};
+pub use moderation::{ModLogsQuery, ModerationLogsResponse, get_moderation_logs};
 pub use overview::{
     GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse, get_guild_metadata,
     get_overview,
@@ -46,6 +48,7 @@ pub use sam::{
     SamRefreshResponse, SamReportsResponse, export_sam_reports_csv, get_sam_channel_history,
     get_sam_history, get_sam_reports, refresh_sam_reports,
 };
+pub use warnings::{CreateWarningRequest, CreateWarningResponse, create_warning};
 pub use welcome_wagon::{
     BatchGraduateRequest, BatchGraduateResponse, GraduateResponse, QueuedGraduationDto,
     SendReportResponse, WaitingRoomMemberDto, WaitingRoomResponse, WelcomeWagonMemberDto,

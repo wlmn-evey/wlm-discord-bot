@@ -26,6 +26,9 @@ pub struct ModerationLogFilter<'a> {
     pub moderator_id: Option<u64>,
     pub channel_id: Option<u64>,
     pub search: Option<&'a str>,
+    pub from: Option<&'a str>,
+    pub to: Option<&'a str>,
+    pub disciplinary_only: bool,
     pub limit: i64,
     pub offset: i64,
 }
@@ -65,6 +68,9 @@ pub async fn list_actions_filtered(
 ) -> sqlx::Result<(Vec<ModerationLogRow>, i64)> {
     let action_clean = filter.action.map(str::trim).filter(|s| !s.is_empty());
     let search_clean = filter.search.map(str::trim).filter(|s| !s.is_empty());
+    let from_clean = filter.from.map(str::trim).filter(|s| !s.is_empty());
+    let to_clean = filter.to.map(str::trim).filter(|s| !s.is_empty());
+    let disciplinary_flag: i64 = if filter.disciplinary_only { 1 } else { 0 };
     let limit = filter.limit.clamp(1, 200);
     let offset = filter.offset.max(0);
 
@@ -78,6 +84,9 @@ pub async fn list_actions_filtered(
           AND (? IS NULL OR moderator_id = ?)
           AND (? IS NULL OR channel_id = ?)
           AND (? IS NULL OR LOWER(reason) LIKE '%' || LOWER(?) || '%' OR LOWER(action) LIKE '%' || LOWER(?) || '%')
+          AND (? IS NULL OR created_at >= ?)
+          AND (? IS NULL OR created_at <= ?)
+          AND (? = 0 OR action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked'))
         "#,
     )
     .bind(guild_id as i64)
@@ -92,6 +101,11 @@ pub async fn list_actions_filtered(
     .bind(search_clean)
     .bind(search_clean)
     .bind(search_clean)
+    .bind(from_clean)
+    .bind(from_clean)
+    .bind(to_clean)
+    .bind(to_clean)
+    .bind(disciplinary_flag)
     .fetch_one(pool)
     .await?;
 
@@ -105,6 +119,9 @@ pub async fn list_actions_filtered(
           AND (? IS NULL OR moderator_id = ?)
           AND (? IS NULL OR channel_id = ?)
           AND (? IS NULL OR LOWER(reason) LIKE '%' || LOWER(?) || '%' OR LOWER(action) LIKE '%' || LOWER(?) || '%')
+          AND (? IS NULL OR created_at >= ?)
+          AND (? IS NULL OR created_at <= ?)
+          AND (? = 0 OR action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked'))
         ORDER BY created_at DESC, id DESC
         LIMIT ? OFFSET ?
         "#,
@@ -121,6 +138,11 @@ pub async fn list_actions_filtered(
     .bind(search_clean)
     .bind(search_clean)
     .bind(search_clean)
+    .bind(from_clean)
+    .bind(from_clean)
+    .bind(to_clean)
+    .bind(to_clean)
+    .bind(disciplinary_flag)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)

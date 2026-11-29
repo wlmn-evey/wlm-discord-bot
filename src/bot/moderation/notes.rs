@@ -228,12 +228,36 @@ pub async fn delnote(
     Ok(())
 }
 
+async fn autocomplete_modlog_actions<'a>(
+    ctx: BotContext<'a>,
+    partial: &'a str,
+) -> serenity::CreateAutocompleteResponse {
+    let Some(guild_id) = ctx.guild_id() else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    if !is_staff_moderator(ctx).await {
+        return serenity::CreateAutocompleteResponse::new();
+    }
+    let actions = db::moderation::list_distinct_actions(&ctx.data().pool, guild_id.get())
+        .await
+        .unwrap_or_default();
+    let needle = partial.trim().to_lowercase();
+    let choices: Vec<serenity::AutocompleteChoice> = actions
+        .into_iter()
+        .filter(|a| needle.is_empty() || a.to_lowercase().contains(&needle))
+        .take(25)
+        .map(|a| serenity::AutocompleteChoice::new(a.clone(), a))
+        .collect();
+    serenity::CreateAutocompleteResponse::new().set_choices(choices)
+}
+
 /// View combined moderation history (warnings, timeouts, kicks, bans, flags) in Discord.
 #[poise::command(slash_command, guild_only)]
 pub async fn modlogs(
     ctx: BotContext<'_>,
     #[description = "Optional user to filter history by"] user: Option<User>,
     #[description = "Optional action filter (e.g., warn_red, timeout, kick, ban, flag_red)"]
+    #[autocomplete = "autocomplete_modlog_actions"]
     #[max_length = 40]
     action: Option<String>,
     #[description = "Page number (15 entries per page)"]
@@ -299,7 +323,14 @@ pub async fn modlogs(
     };
 
     let title = match &user {
-        Some(u) => format!("📋 Mod History: {} ({total} total)", u.display_name()),
+        Some(u) => {
+            let name = ctx
+                .cache()
+                .guild(guild_id)
+                .and_then(|g| g.members.get(&u.id).map(|m| m.display_name().to_string()))
+                .unwrap_or_else(|| u.display_name().to_string());
+            format!("📋 Mod History: {name} ({total} total)")
+        }
         None => format!("📋 Server Moderation Logs ({total} total)"),
     };
 

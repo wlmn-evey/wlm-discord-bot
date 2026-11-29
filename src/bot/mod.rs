@@ -152,11 +152,23 @@ pub async fn run_bot(state: AppState) {
         {
             Ok(client) => client,
             Err(err) => {
-                error!(error = %err, "Failed to initialize Serenity client");
+                error!(
+                    error = %err,
+                    retry_in_secs = backoff_secs,
+                    "Failed to initialize Serenity client; retrying after backoff"
+                );
                 state
                     .mark_bot_error(format!("Discord client initialization failed: {err}"))
                     .await;
-                break;
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => {
+                        state.mark_bot_offline().await;
+                        break;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
+                }
+                backoff_secs = (backoff_secs * 2).min(60);
+                continue;
             }
         };
 
@@ -237,19 +249,31 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         moderation::notes(),
         moderation::delnote(),
         moderation::modlogs(),
+        moderation::dossier(),
+        moderation::slowmode(),
+        moderation::lock(),
+        moderation::unlock(),
+        moderation::purge(),
         // Levels & XP
         levels::rank(),
         levels::leaderboard(),
+        levels::xp(),
         // SAM Appraisal
         sam::sam_update(),
         sam::sam_report(),
+        sam::sam_channel(),
+        sam::sam_history(),
+        sam::sam_exclude(),
         // Tomato Game
         tomato_game::claim(),
         tomato_game::daily(),
         tomato_game::balance(),
         tomato_game::lootbox(),
+        tomato_game::tomato_shop(),
         tomato_game::inventory(),
         tomato_game::tomato(),
+        tomato_game::tomato_duel(),
+        tomato_game::tomato_optout(),
         tomato_game::tomato_info(),
         tomato_game::tomatostats(),
         tomato_game::give(),

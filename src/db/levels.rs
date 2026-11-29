@@ -5,6 +5,16 @@ use sqlx::SqlitePool;
 use crate::serde_snowflake;
 
 pub const XP_COOLDOWN_SECONDS: i64 = 60;
+/// Hard ceiling for stored user XP so `level_for_total_xp` stays fast and overflow-free.
+pub const MAX_USER_XP: i64 = 100_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XpAdjustment {
+    pub old_xp: i64,
+    pub new_xp: i64,
+    pub old_level: i64,
+    pub new_level: i64,
+}
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct UserProfileRow {
@@ -51,10 +61,10 @@ pub fn cumulative_xp_for_level(level: i64) -> i64 {
     total
 }
 
-/// Derive level (1-based) from cumulative total XP.
+/// Derive level (1-based) from cumulative total XP (defensively clamped to `0..=MAX_USER_XP`).
 pub fn level_for_total_xp(total_xp: i64) -> i64 {
     let mut level = 1;
-    let mut remaining = total_xp.max(0);
+    let mut remaining = total_xp.clamp(0, MAX_USER_XP);
     loop {
         let needed = xp_needed_for_next_level(level);
         if remaining < needed {
@@ -120,7 +130,9 @@ pub async fn award_message_xp(
         });
     }
 
-    let new_xp = current_xp + xp_gain.max(0);
+    let new_xp = current_xp
+        .saturating_add(xp_gain.max(0))
+        .clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
     let now_str = now.to_rfc3339();
 
@@ -148,6 +160,96 @@ pub async fn award_message_xp(
         xp_gained: xp_gain,
         total_xp: new_xp,
         old_level: current_level,
+        new_level,
+    })
+}
+
+/// Atomically set a user's exact XP (clamped to `0..=MAX_USER_XP`) and recalculate their level.
+pub async fn set_user_xp(
+    pool: &SqlitePool,
+    user_id: u64,
+    guild_id: u64,
+    target_xp: i64,
+) -> sqlx::Result<XpAdjustment> {
+    let mut tx = pool.begin().await?;
+    ensure_user_row(&mut *tx, user_id, guild_id).await?;
+
+    let (old_xp, old_level): (i64, i64) =
+        sqlx::query_as("SELECT xp, level FROM users WHERE user_id = ? AND guild_id = ?")
+            .bind(user_id as i64)
+            .bind(guild_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let new_xp = target_xp.clamp(0, MAX_USER_XP);
+    let new_level = level_for_total_xp(new_xp);
+
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET xp = ?,
+            level = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE user_id = ? AND guild_id = ?
+        "#,
+    )
+    .bind(new_xp)
+    .bind(new_level)
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(XpAdjustment {
+        old_xp,
+        new_xp,
+        old_level,
+        new_level,
+    })
+}
+
+/// Atomically add or subtract XP (clamped to `0..=MAX_USER_XP`) and recalculate the user's level.
+pub async fn adjust_user_xp(
+    pool: &SqlitePool,
+    user_id: u64,
+    guild_id: u64,
+    delta: i64,
+) -> sqlx::Result<XpAdjustment> {
+    let mut tx = pool.begin().await?;
+    ensure_user_row(&mut *tx, user_id, guild_id).await?;
+
+    let (old_xp, old_level): (i64, i64) =
+        sqlx::query_as("SELECT xp, level FROM users WHERE user_id = ? AND guild_id = ?")
+            .bind(user_id as i64)
+            .bind(guild_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let new_xp = old_xp.saturating_add(delta).clamp(0, MAX_USER_XP);
+    let new_level = level_for_total_xp(new_xp);
+
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET xp = ?,
+            level = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE user_id = ? AND guild_id = ?
+        "#,
+    )
+    .bind(new_xp)
+    .bind(new_level)
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(XpAdjustment {
+        old_xp,
+        new_xp,
+        old_level,
         new_level,
     })
 }

@@ -88,6 +88,7 @@ async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() 
 
     let stats = db::tomato::get_or_create_stats(&pool, uid).await.unwrap();
     assert!(stats.claimed_starter);
+    assert_eq!(stats.coins, db::tomato::STARTER_COINS);
 
     let inv = db::tomato::get_inventory(&pool, uid).await.unwrap();
     assert_eq!(inv.len(), 1);
@@ -101,7 +102,11 @@ async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() 
             .unwrap(),
         DailyClaimResult::Claimed {
             reward: 120,
-            new_balance: 120
+            streak_bonus: 0,
+            new_balance: 170,
+            streak: 1,
+            best_streak: 1,
+            weekly_bonus_item: None,
         }
     );
 
@@ -114,7 +119,7 @@ async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() 
     ));
 
     assert_eq!(
-        db::tomato::purchase_lootbox(&pool, uid, 100, "Golden Tomato")
+        db::tomato::purchase_lootbox(&pool, uid, 150, "Golden Tomato")
             .await
             .unwrap(),
         LootboxPurchaseResult::Purchased { new_balance: 20 }

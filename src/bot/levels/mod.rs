@@ -1,3 +1,7 @@
+mod admin;
+
+pub use admin::xp;
+
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -156,7 +160,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     }
 }
 
-/// Check your (or another member's) XP, level, and server rank.
+/// Check your (or another member's) XP, level, server rank, and message count.
 #[poise::command(slash_command, guild_only)]
 pub async fn rank(
     ctx: BotContext<'_>,
@@ -198,11 +202,19 @@ pub async fn rank(
         .unwrap_or(0);
     let server_rank =
         db::levels::get_user_rank(&ctx.data().pool, target_id, guild_id.get()).await?;
-    let rank_str = server_rank
-        .map(|r| format!("#{r}"))
-        .unwrap_or_else(|| "Unranked".to_string());
+    let total_ranked = db::levels::count_ranked_users(&ctx.data().pool, guild_id.get()).await?;
+    let msg_count = db::activity::get_message_count(&ctx.data().pool, target_id)
+        .await
+        .unwrap_or(0);
+
+    let rank_str = match server_rank {
+        Some(r) if total_ranked > 0 => format!("#{r} of {total_ranked}"),
+        Some(r) => format!("#{r}"),
+        None => "Unranked".to_string(),
+    };
 
     let (level, into_level, needed) = db::levels::level_progress(xp);
+    let remaining = (needed - into_level).max(0);
     let bar = render_progress_bar(into_level, needed, 14);
 
     let embed = CreateEmbed::new()
@@ -214,9 +226,15 @@ pub async fn rank(
         .field("Total XP", format!("{xp} XP"), true)
         .field(
             "Progress to Next Level",
-            format!("{bar}\n`{into_level} / {needed} XP`"),
+            format!(
+                "{bar}\n`{into_level} / {needed} XP` ({remaining} XP to Level {})",
+                level + 1
+            ),
             false,
-        );
+        )
+        .footer(CreateEmbedFooter::new(format!(
+            "Tracked messages: {msg_count} · Earn 15–25 XP per minute while chatting"
+        )));
 
     ctx.send(
         poise::CreateReply::default()

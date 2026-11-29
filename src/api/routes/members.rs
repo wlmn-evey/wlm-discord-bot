@@ -28,6 +28,7 @@ pub struct MemberSummaryDto {
     pub display_name: String,
     pub avatar_url: String,
     pub joined_at: Option<String>,
+    pub communication_disabled_until: Option<String>,
     pub role_ids: Vec<String>,
 }
 
@@ -75,6 +76,7 @@ pub async fn search_members(
         parse_optional_snowflake(query.role_id.as_deref(), "role_id")?.map(RoleId::new);
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
 
+    let now_unix = chrono::Utc::now().timestamp();
     let members: Vec<MemberSummaryDto> = handle
         .cache
         .guild(GuildId::new(gid))
@@ -98,6 +100,10 @@ pub async fn search_members(
                     display_name: m.display_name().to_string(),
                     avatar_url: m.face(),
                     joined_at: m.joined_at.and_then(|ts| ts.to_rfc3339()),
+                    communication_disabled_until: m
+                        .communication_disabled_until
+                        .filter(|ts| ts.unix_timestamp() > now_unix)
+                        .and_then(|ts| ts.to_rfc3339()),
                     role_ids: m.roles.iter().map(|r| r.get().to_string()).collect(),
                 })
                 .collect();
@@ -129,6 +135,7 @@ pub async fn get_member_dossier(
         ));
     };
 
+    let now_unix = chrono::Utc::now().timestamp();
     let member: Option<MemberSummaryDto> = if let Some(handle) = state.discord_handle().await {
         handle.cache.guild(GuildId::new(gid)).and_then(|g| {
             let m = g.members.get(&UserId::from(uid_nz))?;
@@ -138,6 +145,10 @@ pub async fn get_member_dossier(
                 display_name: m.display_name().to_string(),
                 avatar_url: m.face(),
                 joined_at: m.joined_at.and_then(|ts| ts.to_rfc3339()),
+                communication_disabled_until: m
+                    .communication_disabled_until
+                    .filter(|ts| ts.unix_timestamp() > now_unix)
+                    .and_then(|ts| ts.to_rfc3339()),
                 role_ids: m.roles.iter().map(|r| r.get().to_string()).collect(),
             })
         })

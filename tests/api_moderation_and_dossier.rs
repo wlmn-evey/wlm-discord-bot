@@ -276,6 +276,7 @@ async fn flags_warnings_crud_filtering_dossier_and_notes_api() {
 
     // Filtered moderation logs expose available_actions & total_count
     let mod_logs = router
+        .clone()
         .oneshot(
             Request::builder()
                 .uri(format!(
@@ -298,4 +299,203 @@ async fn flags_warnings_crud_filtering_dossier_and_notes_api() {
             .iter()
             .any(|a| a == "warn_red")
     );
+
+    // Record operational/non-disciplinary entries and confirm disciplinary_only=true excludes them
+    for op_action in ["approve", "config_updated", "xp_adjust", "sessions_revoked"] {
+        wlm_discord_bot::db::moderation::record_action(
+            &pool,
+            guild_id,
+            op_action,
+            Some(target_uid),
+            None,
+            4001,
+            "routine operational event",
+        )
+        .await
+        .unwrap();
+    }
+
+    let disc_logs = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/moderation/logs?target_user_id={target_uid}&disciplinary_only=true"
+                ))
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disc_logs.status(), StatusCode::OK);
+    let dl_json: serde_json::Value =
+        serde_json::from_slice(&disc_logs.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dl_json["total_count"], 5);
+    assert!(
+        dl_json["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| !matches!(
+                l["action"].as_str(),
+                Some("approve" | "config_updated" | "xp_adjust" | "sessions_revoked")
+            ))
+    );
+
+    // Date-only `from=YYYY-MM-DD&to=YYYY-MM-DD` matches today's logs cleanly
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let today_logs = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/moderation/logs?target_user_id={target_uid}&from={today}&to={today}"
+                ))
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(today_logs.status(), StatusCode::OK);
+    let today_json: serde_json::Value =
+        serde_json::from_slice(&today_logs.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(today_json["total_count"], 9);
+
+    // Invalid date or reversed range returns 400 Bad Request
+    let bad_date = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/moderation/logs?from=not-a-date")
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_date.status(), StatusCode::BAD_REQUEST);
+
+    let inverted_range = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/moderation/logs?from=2099-01-02&to=2099-01-01")
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inverted_range.status(), StatusCode::BAD_REQUEST);
+
+    // Valid same-second fractional RFC 3339 range returns 200 (not 400!)
+    let frac_range = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/moderation/logs?from=2026-05-01T12:00:00.200Z&to=2026-05-01T12:00:00.800Z")
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(frac_range.status(), StatusCode::OK);
+
+    // Date-range filtering (`from` in the future excludes current logs)
+    let future_logs = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/moderation/logs?from=2099-01-01T00:00:00Z")
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(future_logs.status(), StatusCode::OK);
+    let fl_range_json: serde_json::Value =
+        serde_json::from_slice(&future_logs.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(fl_range_json["total_count"], 0);
+}
+
+#[tokio::test]
+async fn revoked_staff_access_clears_session_cookie_automatically() {
+    let pool = test_pool().await;
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), "1382491029384756289".into());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    // 1. Session with all staff capabilities revoked triggers `staff_access_revoked` + Set-Cookie clear
+    let stripped_cookie =
+        create_signed_session_cookie(&state, "sess-stripped", 5001, false, false, false).await;
+    // 2. Session revoked server-side in SQLite triggers `session_expired` + Set-Cookie clear
+    let revoked_cookie =
+        create_signed_session_cookie(&state, "sess-db-revoked", 5002, false, true, false).await;
+    wlm_discord_bot::db::sessions::revoke_all_user_sessions(&pool, 5002)
+        .await
+        .unwrap();
+
+    let router = api::build_router(state);
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/overview")
+                .header(header::COOKIE, &stripped_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let set_cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("staff_access_revoked must emit Set-Cookie clearing wlm_session")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("wlm_session="));
+    assert!(set_cookie.contains("Max-Age=0"));
+    let body: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["code"], "staff_access_revoked");
+
+    let exp_resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/overview")
+                .header(header::COOKIE, &revoked_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_resp.status(), StatusCode::UNAUTHORIZED);
+    let exp_cookie = exp_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("session_expired must also emit Set-Cookie clearing wlm_session")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(exp_cookie.contains("wlm_session="));
+    assert!(exp_cookie.contains("Max-Age=0"));
+    let exp_body: serde_json::Value =
+        serde_json::from_slice(&exp_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(exp_body["code"], "session_expired");
 }

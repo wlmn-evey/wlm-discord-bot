@@ -1,31 +1,115 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ComponentInteractionCollector, CreateActionRow, CreateAllowedMentions,
-    CreateButton, CreateInteractionResponse, CreateInteractionResponseMessage, Member, Permissions,
-    ReactionType,
+    ButtonStyle, ComponentInteraction, ComponentInteractionCollector, CreateActionRow,
+    CreateAllowedMentions, CreateButton, CreateInteractionResponse,
+    CreateInteractionResponseMessage, CreateMessage, EditMessage, Member, Permissions,
+    ReactionType, UserId,
 };
 use tracing::warn;
 
 use crate::bot::moderation::invoker_display_name;
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::tomato::TomatoStatField;
 
-use super::{GOLDEN_BONUS_COINS, ROTTEN_BONUS_COINS, TomatoChoice, roll_chance};
+use super::flavor::backfire_line;
+use super::rally::execute_single_throw;
+use super::{
+    MAX_RALLY_VOLLEYS, THROW_BACK_WINDOW_SECS, TomatoKind, UserSetGuard, ensure_configured_guild,
+    roll_chance,
+};
 
-/// Pelt another member with a tomato from your inventory!
+async fn autocomplete_tomato_items<'a>(
+    ctx: BotContext<'a>,
+    partial: &'a str,
+) -> serenity::CreateAutocompleteResponse {
+    let inv = db::tomato::get_inventory(&ctx.data().pool, ctx.author().id.get())
+        .await
+        .unwrap_or_default();
+    let needle = partial.trim().to_lowercase();
+    let mut choices: Vec<(u8, serenity::AutocompleteChoice)> = inv
+        .into_iter()
+        .filter_map(|item| {
+            let kind = TomatoKind::from_item_name(&item.item_name)?;
+            if !needle.is_empty() && !item.item_name.to_lowercase().contains(&needle) {
+                return None;
+            }
+            let label = format!(
+                "{} {} (×{} · {}s dodge)",
+                kind.emoji(),
+                kind.as_str(),
+                item.quantity,
+                kind.dodge_window_secs()
+            );
+            Some((
+                kind.rarity_rank(),
+                serenity::AutocompleteChoice::new(label, kind.as_str().to_string()),
+            ))
+        })
+        .collect();
+    choices.sort_by_key(|a| std::cmp::Reverse(a.0));
+    serenity::CreateAutocompleteResponse::new()
+        .set_choices(choices.into_iter().map(|(_, c)| c).collect())
+}
+
+async fn pick_fallback_tomato(
+    pool: &sqlx::SqlitePool,
+    user_id: u64,
+    allow_golden: bool,
+) -> (Option<TomatoKind>, bool) {
+    let Ok(inv) = db::tomato::get_inventory(pool, user_id).await else {
+        return (None, false);
+    };
+    let has_golden = inv
+        .iter()
+        .any(|i| i.item_name == TomatoKind::Golden.as_str() && i.quantity > 0);
+    for kind in TomatoKind::FALLBACK_ORDER {
+        if !allow_golden && matches!(kind, TomatoKind::Golden) {
+            continue;
+        }
+        if inv
+            .iter()
+            .any(|i| i.item_name == kind.as_str() && i.quantity > 0)
+        {
+            return (Some(kind), has_golden);
+        }
+    }
+    (None, has_golden)
+}
+
+pub(super) fn spawn_ephemeral_notice(
+    http: std::sync::Arc<serenity::Http>,
+    comp: ComponentInteraction,
+    msg: String,
+) {
+    tokio::spawn(async move {
+        let _ = comp
+            .create_response(
+                &http,
+                CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(msg)
+                        .ephemeral(true),
+                ),
+            )
+            .await;
+    });
+}
+
+/// Pelt another member with a tomato from your inventory (with Perfect Catches & Throw Back rallies!).
 #[poise::command(slash_command, guild_only, user_cooldown = 5)]
 pub async fn tomato(
     ctx: BotContext<'_>,
     #[description = "Who do you want to throw a tomato at?"] target: Member,
-    #[description = "Which tomato to throw? (Defaults to Regular Tomato)"] item: Option<
-        TomatoChoice,
-    >,
+    #[description = "Which tomato to throw? (Auto-picks from your bag if omitted)"]
+    #[autocomplete = "autocomplete_tomato_items"]
+    item: Option<String>,
 ) -> Result<(), BotError> {
+    if !ensure_configured_guild(ctx).await? {
+        return Ok(());
+    }
     let thrower = ctx.author();
     if target.user.id == thrower.id {
         ctx.send(
@@ -75,23 +159,118 @@ pub async fn tomato(
         }
     }
 
-    let item_choice = item.unwrap_or(TomatoChoice::Regular);
-    let item_name = item_choice.as_str();
-    let thrower_name = invoker_display_name(ctx).await;
+    let pool = &ctx.data().pool;
+    if db::tomato::get_stats(pool, thrower.id.get())
+        .await?
+        .is_some_and(|s| s.opted_out)
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("You are currently opted out of the Tomato Game. Run `/tomato-optout` to jump back in!")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if db::tomato::get_stats(pool, target.user.id.get())
+        .await?
+        .is_some_and(|s| s.opted_out)
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "🛡️ **{}** has opted out of the Tomato Game.",
+                    target.display_name()
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
 
-    let removed =
-        db::tomato::remove_from_inventory(&ctx.data().pool, thrower.id.get(), item_name, 1).await?;
+    // Drop the DashMap shard guard BEFORE awaiting Discord HTTP!
+    let now_inst = Instant::now();
+    let remaining_cooldown_secs = ctx
+        .data()
+        .tomato_target_cooldowns
+        .get(&target.user.id.get())
+        .and_then(|until| {
+            (*until > now_inst).then(|| until.duration_since(now_inst).as_secs().max(1))
+        });
+    if let Some(rem) = remaining_cooldown_secs {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "🛡️ **{}** is still wiping off tomato sauce! Give them **{rem}s** to recover.",
+                    target.display_name()
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let chosen_kind = match item.as_deref() {
+        Some(raw) => match TomatoKind::from_item_name(raw) {
+            Some(k) => k,
+            None => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content("Unknown tomato type! Pick one from autocomplete (Regular, Rotten, Spicy, Mystery, or Golden).")
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        },
+        None => match pick_fallback_tomato(pool, thrower.id.get(), true).await.0 {
+            Some(k) => k,
+            None => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content("Your tomato bag is empty! Run `/claim`, `/daily`, or `/lootbox` to restock.")
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        },
+    };
+
+    let thrower_name = invoker_display_name(ctx).await;
+    let target_name = target.display_name().to_string();
+
+    let Some(first_lock) =
+        UserSetGuard::try_acquire_one(&ctx.data().tomato_targets_in_flight, target.user.id.get())
+    else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "⏳ **{target_name}** already has a tomato flying right at them—wait a second!"
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let item_name = chosen_kind.as_str();
+    let removed = db::tomato::remove_from_inventory(pool, thrower.id.get(), item_name, 1).await?;
     if !removed {
-        let inv = db::tomato::get_inventory(&ctx.data().pool, thrower.id.get()).await?;
-        let hint = if inv.is_empty() {
-            "Your bag is empty—use `/claim` or `/lootbox` to get tomatoes!".to_string()
+        drop(first_lock);
+        let inv = db::tomato::get_inventory(pool, thrower.id.get()).await?;
+        let owned: Vec<String> = inv
+            .iter()
+            .filter_map(|i| {
+                TomatoKind::from_item_name(&i.item_name)
+                    .map(|k| format!("{} {} (×{})", k.emoji(), i.item_name, i.quantity))
+            })
+            .collect();
+        let hint = if owned.is_empty() {
+            "Your throwable bag is empty—use `/claim`, `/lootbox`, or `/tomato-shop` to restock!"
+                .to_string()
         } else {
-            let owned = inv
-                .iter()
-                .map(|i| format!("{} (×{})", i.item_name, i.quantity))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("You currently own: {owned}.")
+            format!("You currently own: {}.", owned.join(", "))
         };
         ctx.send(
             poise::CreateReply::default()
@@ -102,180 +281,254 @@ pub async fn tomato(
         return Ok(());
     }
 
-    // Rotten Tomato 10% backfire
-    if matches!(item_choice, TomatoChoice::Rotten) && roll_chance(0.10) {
-        db::tomato::increment_stat(
-            &ctx.data().pool,
-            thrower.id.get(),
-            TomatoStatField::TomatoesThrown,
-            1,
-        )
-        .await?;
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "🤢 Oh no! **{thrower_name}**'s {item_name} was so rotten it fell apart in their hand!"
-                ))
-                .allowed_mentions(CreateAllowedMentions::new()),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let dodge_secs = item_choice.dodge_window_secs();
-    let deadline_unix = (Utc::now() + chrono::Duration::seconds(dodge_secs as i64)).timestamp();
-    let dodge_id = format!("tomato_dodge_{}", ctx.id());
-    let button = CreateButton::new(&dodge_id)
-        .label("Dodge!")
-        .emoji(ReactionType::Unicode("🏃".into()))
-        .style(ButtonStyle::Primary);
-
-    // Ping ONLY the target so they actually get notified in time to click Dodge!
-    let announcement = format!(
-        "🍅 **{thrower_name}** is throwing a **{item_name}** at <@{}>! Dodge <t:{deadline_unix}:R>!",
-        target.user.id.get(),
-    );
-
-    let mut collector_stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .custom_ids(vec![dodge_id])
-        .timeout(Duration::from_secs(dodge_secs + 7))
-        .stream();
-
-    let reply_handle = match ctx
-        .send(
-            poise::CreateReply::default()
-                .content(announcement)
-                .components(vec![CreateActionRow::Buttons(vec![button])])
-                .allowed_mentions(CreateAllowedMentions::new().users([target.user.id])),
-        )
-        .await
-    {
-        Ok(h) => h,
-        Err(err) => {
-            let _ = db::tomato::add_to_inventory(&ctx.data().pool, thrower.id.get(), item_name, 1)
-                .await;
-            return Err(err.into());
-        }
-    };
-
-    let _ = db::tomato::increment_stat(
-        &ctx.data().pool,
-        thrower.id.get(),
-        TomatoStatField::TomatoesThrown,
-        1,
+    run_throw_rally(
+        ctx,
+        (thrower.id, thrower_name),
+        (target.user.id, target_name),
+        chosen_kind,
+        first_lock,
     )
-    .await;
+    .await
+}
 
-    let mut dodged = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(dodge_secs);
-    while let Ok(Some(comp)) = tokio::time::timeout_at(deadline, collector_stream.next()).await {
-        if comp.user.id != target.user.id {
-            let _ = comp
-                .create_response(
-                    ctx.http(),
-                    CreateInteractionResponse::Message(
-                        CreateInteractionResponseMessage::new()
-                            .content("This isn't for you to dodge!")
-                            .ephemeral(true),
-                    ),
+async fn run_throw_rally(
+    ctx: BotContext<'_>,
+    mut attacker: (UserId, String),
+    mut defender: (UserId, String),
+    mut kind: TomatoKind,
+    mut target_lock: UserSetGuard,
+) -> Result<(), BotError> {
+    let state = ctx.data();
+    let pool = &state.pool;
+
+    for round in 1..=MAX_RALLY_VOLLEYS {
+        // Rotten Tomato 10% backfire
+        if matches!(kind, TomatoKind::Rotten) && roll_chance(0.10) {
+            drop(target_lock);
+            db::tomato::record_backfire(pool, attacker.0.get()).await?;
+            let text = backfire_line(&attacker.1);
+            if round == 1 {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(text)
+                        .allowed_mentions(CreateAllowedMentions::new()),
                 )
-                .await;
-            continue;
+                .await?;
+            } else {
+                let _ = ctx
+                    .channel_id()
+                    .send_message(
+                        ctx.http(),
+                        CreateMessage::new()
+                            .content(text)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await;
+            }
+            return Ok(());
         }
 
-        match comp
-            .create_response(
-                ctx.http(),
-                CreateInteractionResponse::UpdateMessage(
-                    CreateInteractionResponseMessage::new()
+        let Some(outcome) =
+            execute_single_throw(ctx, state, round, &attacker, &defender, kind, target_lock)
+                .await?
+        else {
+            return Ok(());
+        };
+
+        if round >= MAX_RALLY_VOLLEYS {
+            let mut msg = outcome.final_message;
+            let _ = msg
+                .edit(
+                    ctx.http(),
+                    EditMessage::new()
                         .content(format!(
-                            "💨 Whoosh! **{}** dodged the **{item_name}** from **{thrower_name}**!",
-                            target.display_name(),
+                            "{}\n🏁 *What a {MAX_RALLY_VOLLEYS}-volley food fight! Pausing to catch our breath!*",
+                            outcome.final_text
                         ))
                         .components(vec![])
                         .allowed_mentions(CreateAllowedMentions::new()),
-                ),
-            )
-            .await
-        {
-            Ok(()) => {
-                dodged = true;
-                break;
-            }
-            Err(err) => {
-                warn!(error = %err, "Failed to update message on dodge click");
-            }
-        }
-    }
-
-    if dodged {
-        db::tomato::increment_stat(
-            &ctx.data().pool,
-            target.user.id.get(),
-            TomatoStatField::TomatoesDodged,
-            1,
-        )
-        .await?;
-    } else {
-        db::tomato::increment_stat(
-            &ctx.data().pool,
-            thrower.id.get(),
-            TomatoStatField::TomatoesLanded,
-            1,
-        )
-        .await?;
-        db::tomato::increment_stat(
-            &ctx.data().pool,
-            target.user.id.get(),
-            TomatoStatField::TimesHit,
-            1,
-        )
-        .await?;
-
-        let mut hit_message = format!(
-            "Splat! 🍅 **{}** wasn't fast enough and got hit by **{thrower_name}**'s **{item_name}**!",
-            target.display_name(),
-        );
-
-        match item_choice {
-            TomatoChoice::Rotten => {
-                db::tomato::increment_stat(
-                    &ctx.data().pool,
-                    thrower.id.get(),
-                    TomatoStatField::Coins,
-                    ROTTEN_BONUS_COINS,
                 )
-                .await?;
-                hit_message.push_str(&format!(
-                    "\n🤢 Direct rotten hit! **{thrower_name}** earned **+{ROTTEN_BONUS_COINS} Tomato Coins** for the fast splat!"
-                ));
-            }
-            TomatoChoice::Golden => {
-                db::tomato::increment_stat(
-                    &ctx.data().pool,
-                    thrower.id.get(),
-                    TomatoStatField::Coins,
-                    GOLDEN_BONUS_COINS,
-                )
-                .await?;
-                hit_message.push_str(&format!(
-                    "\n✨ Shiny! **{thrower_name}** earned **+{GOLDEN_BONUS_COINS} Tomato Coins** for the Golden hit!"
-                ));
-            }
-            TomatoChoice::Regular => {}
+                .await;
+            return Ok(());
         }
 
-        if let Err(err) = reply_handle
+        // Attach a 20-second `[🍅 Throw Back!]` button for the defender to start/continue a rally!
+        let tb_id = format!("tomato_tb_{}_{round}", ctx.id());
+        let tb_label = if outcome.caught_kind.is_some() {
+            "Throw It Back!"
+        } else {
+            "Throw Back!"
+        };
+        let tb_row = CreateActionRow::Buttons(vec![
+            CreateButton::new(&tb_id)
+                .label(tb_label)
+                .emoji(ReactionType::Unicode("🍅".into()))
+                .style(ButtonStyle::Danger),
+        ]);
+
+        let mut tb_stream = ComponentInteractionCollector::new(ctx.serenity_context())
+            .custom_ids(vec![tb_id])
+            .timeout(Duration::from_secs(THROW_BACK_WINDOW_SECS + 2))
+            .stream();
+
+        let mut msg = outcome.final_message;
+        if msg
             .edit(
-                ctx,
-                poise::CreateReply::default()
-                    .content(hit_message)
-                    .components(vec![])
+                ctx.http(),
+                EditMessage::new()
+                    .content(&outcome.final_text)
+                    .components(vec![tb_row])
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
             .await
+            .is_err()
         {
-            warn!(error = %err, "Could not edit tomato throw result message (may have been deleted)");
+            return Ok(());
+        }
+
+        let tb_deadline = tokio::time::Instant::now() + Duration::from_secs(THROW_BACK_WINDOW_SECS);
+        let mut next_volley: Option<(TomatoKind, UserSetGuard)> = None;
+
+        loop {
+            let next_click = tokio::select! {
+                _ = state.shutdown.cancelled() => None,
+                res = tokio::time::timeout_at(tb_deadline, tb_stream.next()) => res.ok().flatten(),
+            };
+            let Some(comp) = next_click else {
+                break;
+            };
+            if comp.user.id != defender.0 {
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "Only the target can throw back! Start your own with `/tomato`.".to_string(),
+                );
+                continue;
+            }
+            if db::tomato::get_stats(pool, defender.0.get())
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.opted_out)
+            {
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "You're opted out of the Tomato Game—run `/tomato-optout` to play!".to_string(),
+                );
+                continue;
+            }
+            if db::tomato::get_stats(pool, attacker.0.get())
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.opted_out)
+            {
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    format!("🛡️ **{}** has opted out of the Tomato Game.", attacker.1),
+                );
+                break;
+            }
+
+            let Some(next_lock) =
+                UserSetGuard::try_acquire_one(&state.tomato_targets_in_flight, attacker.0.get())
+            else {
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "They already have a tomato flying at them—hang tight!".to_string(),
+                );
+                continue;
+            };
+
+            let (chosen, only_golden_left) = match outcome.caught_kind {
+                Some(caught)
+                    if db::tomato::get_item_quantity(pool, defender.0.get(), caught.as_str())
+                        .await
+                        .unwrap_or(0)
+                        > 0 =>
+                {
+                    (Some(caught), false)
+                }
+                _ => pick_fallback_tomato(pool, defender.0.get(), false).await,
+            };
+
+            let Some(retaliation_kind) = chosen else {
+                drop(next_lock);
+                let hint = if only_golden_left {
+                    "You only have **✨ Golden Tomatoes** left! Use `/tomato item:Golden Tomato` if you want to throw one.".to_string()
+                } else {
+                    "Your tomato bag is empty! Run `/claim`, `/daily`, or `/lootbox` to restock."
+                        .to_string()
+                };
+                spawn_ephemeral_notice(ctx.serenity_context().http.clone(), comp, hint);
+                continue;
+            };
+
+            let removed = db::tomato::remove_from_inventory(
+                pool,
+                defender.0.get(),
+                retaliation_kind.as_str(),
+                1,
+            )
+            .await
+            .unwrap_or(false);
+            if !removed {
+                drop(next_lock);
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "Looks like that tomato was just used—try clicking again or restocking!"
+                        .to_string(),
+                );
+                continue;
+            }
+
+            if let Err(err) = comp
+                .create_response(
+                    ctx.http(),
+                    CreateInteractionResponse::UpdateMessage(
+                        CreateInteractionResponseMessage::new()
+                            .content(&outcome.final_text)
+                            .components(vec![])
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    ),
+                )
+                .await
+            {
+                warn!(error = %err, "Failed to update message on Throw Back click; falling back to edit");
+                let _ = msg
+                    .edit(
+                        ctx.http(),
+                        EditMessage::new()
+                            .content(&outcome.final_text)
+                            .components(vec![])
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await;
+            }
+
+            next_volley = Some((retaliation_kind, next_lock));
+            break;
+        }
+
+        if let Some((retal_kind, next_lock)) = next_volley {
+            std::mem::swap(&mut attacker, &mut defender);
+            kind = retal_kind;
+            target_lock = next_lock;
+        } else {
+            let _ = msg
+                .edit(
+                    ctx.http(),
+                    EditMessage::new()
+                        .content(&outcome.final_text)
+                        .components(vec![])
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await;
+            return Ok(());
         }
     }
 

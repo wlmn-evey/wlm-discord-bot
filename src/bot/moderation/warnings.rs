@@ -14,6 +14,7 @@ use super::auth::{
     check_hierarchy, is_staff_moderator, resolve_flag_button_row, send_mod_log,
     send_mod_log_with_components,
 };
+use super::flags::autocomplete_all_flags;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum WarningSeverity {
@@ -55,6 +56,15 @@ pub async fn warn(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
+    if member.user.bot {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("You cannot issue moderation warnings against a bot.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
 
     if let Err(msg) = check_hierarchy(ctx, guild_id, &member).await {
         ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
@@ -292,7 +302,9 @@ pub async fn warnings(
 #[poise::command(slash_command, guild_only)]
 pub async fn delwarn(
     ctx: BotContext<'_>,
-    #[description = "ID of the warning or flag to delete"] id: i64,
+    #[description = "ID of the warning or flag to delete"]
+    #[autocomplete = "autocomplete_all_flags"]
+    id: i64,
     #[description = "Reason for removing this record"]
     #[max_length = 300]
     reason: Option<String>,
@@ -360,6 +372,9 @@ pub async fn delwarn(
         normalize_reason(&deleted.reason, 400),
         false,
     );
+    if let Some(rm_reason) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        log_embed = log_embed.field("Removal Reason", truncate_chars(rm_reason, 300), false);
+    }
     send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
 
     ctx.say(format!(

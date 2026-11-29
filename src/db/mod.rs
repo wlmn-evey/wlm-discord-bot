@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod channel_locks;
 pub mod graduations;
 pub mod jobs;
 pub mod levels;

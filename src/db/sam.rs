@@ -165,6 +165,39 @@ pub async fn list_reports(pool: &SqlitePool, guild_id: u64) -> sqlx::Result<Vec<
     list_reports_exec(pool, guild_id).await
 }
 
+/// Fetch the latest SAM health report for a single channel in a guild.
+pub async fn get_report_by_channel(
+    pool: &SqlitePool,
+    guild_id: u64,
+    channel_id: u64,
+) -> sqlx::Result<Option<SamChannelReport>> {
+    sqlx::query_as(
+        r#"
+        SELECT
+            channel_id,
+            guild_id,
+            channel_name,
+            category_name,
+            CAST(has_topic AS BOOLEAN) AS has_topic,
+            CAST(has_pinned_messages AS BOOLEAN) AS has_pinned_messages,
+            CAST(naming_convention_ok AS BOOLEAN) AS naming_convention_ok,
+            CAST(permissions_ok AS BOOLEAN) AS permissions_ok,
+            last_message_at,
+            message_count_14d,
+            CAST(is_underutilized AS BOOLEAN) AS is_underutilized,
+            moderation_actions_14d,
+            health_score,
+            updated_at
+        FROM sam_reports
+        WHERE guild_id = ? AND channel_id = ?
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(channel_id as i64)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn delete_stale_channels(
     pool: &SqlitePool,
     guild_id: u64,

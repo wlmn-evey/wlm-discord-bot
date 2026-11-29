@@ -61,6 +61,12 @@ pub struct AppState {
     /// Fast-path in-memory cooldowns to avoid unnecessary SQLite write locks on message spam.
     pub xp_cooldowns: Arc<DashMap<u64, Instant>>,
     pub tomato_msg_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Prevents overlapping incoming tomatoes aimed at the same target simultaneously.
+    pub tomato_targets_in_flight: Arc<DashSet<u64>>,
+    /// Brief splat immunity per target after getting hit (waived on voluntary Throw Back volleys).
+    pub tomato_target_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Prevents a player from participating in multiple simultaneous `/tomato-duel` matches.
+    pub tomato_active_duels: Arc<DashSet<u64>>,
 }
 
 impl AppState {
@@ -91,6 +97,9 @@ impl AppState {
             approvals_in_flight: Arc::new(DashSet::new()),
             xp_cooldowns: Arc::new(DashMap::new()),
             tomato_msg_cooldowns: Arc::new(DashMap::new()),
+            tomato_targets_in_flight: Arc::new(DashSet::new()),
+            tomato_target_cooldowns: Arc::new(DashMap::new()),
+            tomato_active_duels: Arc::new(DashSet::new()),
         }
     }
 

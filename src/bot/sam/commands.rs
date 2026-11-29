@@ -5,19 +5,17 @@ use tracing::error;
 use crate::bot::moderation::is_staff_moderator;
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::serde_snowflake::from_db_id;
+use crate::serde_snowflake::{from_db_id, truncate_chars};
 
 use super::appraisal::{SamError, run_sam_appraisal};
 
-/// Manually trigger a SAM channel health appraisal (Server Administrator or Bot Owner).
-#[poise::command(slash_command, guild_only, rename = "sam-update")]
-pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
+pub(super) async fn is_admin_or_owner(ctx: BotContext<'_>) -> bool {
     let is_owner = ctx
         .data()
         .config
         .bot_owner_ids
         .contains(&ctx.author().id.get());
-    let is_admin = is_owner
+    is_owner
         || ctx
             .guild_id()
             .zip(ctx.author_member().await)
@@ -26,8 +24,18 @@ pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
                     .guild(gid)
                     .map(|g| g.owner_id == m.user.id || g.member_permissions(&m).administrator())
             })
-            .unwrap_or(false);
-    if !is_admin {
+            .unwrap_or(false)
+}
+
+/// Manually trigger a SAM channel health appraisal (Server Administrator or Bot Owner).
+#[poise::command(
+    slash_command,
+    guild_only,
+    rename = "sam-update",
+    default_member_permissions = "ADMINISTRATOR"
+)]
+pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
+    if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
                 .content(
@@ -175,7 +183,11 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
         .field("Average Score", format!("{avg:.1} / 100"), true)
         .field("Underutilized (<10 msgs)", underutilized.to_string(), true)
         .field("Missing Topics", missing_topics.to_string(), true)
-        .field("Lowest-Scoring Channels", lowest, false)
+        .field(
+            "Lowest-Scoring Channels",
+            truncate_chars(&lowest, 1024),
+            false,
+        )
         .footer(CreateEmbedFooter::new(format!(
             "{snapshot_label} retained · Run /sam-update or open the Staff Dashboard for CSV export"
         )));

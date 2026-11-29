@@ -4,7 +4,7 @@ mod oauth;
 mod sessions;
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use rand::Rng;
@@ -30,6 +30,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: Option<&'static str>,
     pub message: String,
+    pub clear_session_cookie: Option<bool>,
 }
 
 impl ApiError {
@@ -38,6 +39,7 @@ impl ApiError {
             status,
             code: None,
             message: message.into(),
+            clear_session_cookie: None,
         }
     }
 
@@ -46,7 +48,13 @@ impl ApiError {
             status,
             code: Some(code),
             message: message.into(),
+            clear_session_cookie: None,
         }
+    }
+
+    pub fn clearing_session(mut self, secure: bool) -> Self {
+        self.clear_session_cookie = Some(secure);
+        self
     }
 }
 
@@ -56,7 +64,14 @@ impl IntoResponse for ApiError {
             Some(code) => serde_json::json!({ "error": self.message, "code": code }),
             None => serde_json::json!({ "error": self.message }),
         };
-        (self.status, Json(body)).into_response()
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secure) = self.clear_session_cookie {
+            let cookie = removal_cookie(SESSION_COOKIE_NAME, secure);
+            if let Ok(val) = HeaderValue::from_str(&cookie.to_string()) {
+                resp.headers_mut().append(header::SET_COOKIE, val);
+            }
+        }
+        resp
     }
 }
 

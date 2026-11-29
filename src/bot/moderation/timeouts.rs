@@ -216,6 +216,22 @@ pub async fn untimeout(
         return Ok(());
     }
 
+    let is_timed_out = member
+        .communication_disabled_until
+        .is_some_and(|ts| ts.unix_timestamp() > Utc::now().timestamp());
+    if !is_timed_out {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "ℹ️ **{}** is not currently timed out.",
+                    member.display_name()
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
     ctx.defer_ephemeral().await?;
     let safe_reason = reason
         .as_deref()

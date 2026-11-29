@@ -1,68 +1,202 @@
+mod duel;
 mod economy;
+pub mod flavor;
+mod rally;
+mod shop;
 mod stats;
 mod throw;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dashmap::DashSet;
 use poise::serenity_prelude as serenity;
 use rand::Rng;
-use serenity::{CreateAllowedMentions, CreateMessage, Message, MessageType};
+use serenity::{Color, CreateAllowedMentions, CreateMessage, Message, MessageType};
 use tracing::{info, warn};
 
+use crate::bot::BotContext;
 use crate::db;
-use crate::db::tomato::TomatoStatField;
+use crate::db::tomato::{TomatoStatField, roll_lootbox_with_pity};
 use crate::state::AppState;
 
+pub use duel::tomato_duel;
 pub use economy::{balance, claim, daily, give, inventory, lootbox, tomato_info};
-pub use stats::{coins, dodged, hit, landed, thrown, tomatoleaderboard, tomatostats};
+pub use shop::{tomato_optout, tomato_shop};
+pub use stats::{
+    catches, coins, dodged, hit, landed, streaks, thrown, tomatoleaderboard, tomatostats,
+};
 pub use throw::tomato;
 
 pub(super) const LOOTBOX_COST: i64 = 100;
-pub(super) const GOLDEN_BONUS_COINS: i64 = 50;
-pub(super) const ROTTEN_BONUS_COINS: i64 = 15;
+pub(super) const DODGE_COINS: i64 = 10;
+pub(super) const PERFECT_CATCH_WINDOW_MS: u128 = 1_750;
+pub(super) const CLUTCH_DODGE_REMAINING_MS: u128 = 1_000;
+pub(super) const TARGET_HIT_COOLDOWN_SECS: u64 = 30;
+pub(super) const THROW_BACK_WINDOW_SECS: u64 = 20;
+pub(super) const MAX_RALLY_VOLLEYS: usize = 10;
 const TOMATO_MSG_COOLDOWN_SECS: u64 = 45;
 
-#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
-pub enum TomatoChoice {
-    #[name = "Regular Tomato (8s dodge)"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TomatoKind {
     Regular,
-    #[name = "Rotten Tomato (5s dodge, 10% backfire, +15 coins on hit)"]
     Rotten,
-    #[name = "Golden Tomato (8s dodge, +50 coins on hit)"]
+    Spicy,
+    Mystery,
     Golden,
 }
 
-impl TomatoChoice {
+impl TomatoKind {
+    /// Smart fallback order when the user omits `item` (or clicks Throw Back!).
+    pub const FALLBACK_ORDER: [TomatoKind; 5] = [
+        TomatoKind::Regular,
+        TomatoKind::Rotten,
+        TomatoKind::Spicy,
+        TomatoKind::Mystery,
+        TomatoKind::Golden,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
-            TomatoChoice::Regular => "Regular Tomato",
-            TomatoChoice::Rotten => "Rotten Tomato",
-            TomatoChoice::Golden => "Golden Tomato",
+            TomatoKind::Regular => "Regular Tomato",
+            TomatoKind::Rotten => "Rotten Tomato",
+            TomatoKind::Spicy => "Spicy Tomato",
+            TomatoKind::Mystery => "Mystery Tomato",
+            TomatoKind::Golden => "Golden Tomato",
+        }
+    }
+
+    pub fn from_item_name(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_lowercase();
+        match lower.as_str() {
+            "regular" | "regular tomato" => Some(TomatoKind::Regular),
+            "rotten" | "rotten tomato" => Some(TomatoKind::Rotten),
+            "spicy" | "spicy tomato" => Some(TomatoKind::Spicy),
+            "mystery" | "mystery tomato" => Some(TomatoKind::Mystery),
+            "golden" | "golden tomato" => Some(TomatoKind::Golden),
+            _ => None,
+        }
+    }
+
+    pub fn emoji(&self) -> &'static str {
+        match self {
+            TomatoKind::Regular => "🍅",
+            TomatoKind::Rotten => "🤢",
+            TomatoKind::Spicy => "🌶️",
+            TomatoKind::Mystery => "🎲",
+            TomatoKind::Golden => "✨",
+        }
+    }
+
+    pub fn rarity_rank(&self) -> u8 {
+        match self {
+            TomatoKind::Golden => 5,
+            TomatoKind::Mystery => 4,
+            TomatoKind::Spicy => 3,
+            TomatoKind::Rotten => 2,
+            TomatoKind::Regular => 1,
+        }
+    }
+
+    pub fn rarity_label(&self) -> &'static str {
+        match self {
+            TomatoKind::Regular => "Common",
+            TomatoKind::Rotten => "Uncommon",
+            TomatoKind::Spicy => "Rare",
+            TomatoKind::Mystery => "Rare",
+            TomatoKind::Golden => "Legendary",
+        }
+    }
+
+    pub fn embed_color(&self) -> Color {
+        match self {
+            TomatoKind::Golden => Color::GOLD,
+            TomatoKind::Mystery => Color::PURPLE,
+            TomatoKind::Spicy => Color::ORANGE,
+            TomatoKind::Rotten => Color::DARK_GREEN,
+            TomatoKind::Regular => Color::RED,
         }
     }
 
     pub fn dodge_window_secs(&self) -> u64 {
         match self {
-            TomatoChoice::Rotten => 5,
-            TomatoChoice::Regular | TomatoChoice::Golden => 8,
+            TomatoKind::Spicy => 4,
+            TomatoKind::Rotten => 5,
+            TomatoKind::Mystery => 7,
+            TomatoKind::Regular | TomatoKind::Golden => 8,
+        }
+    }
+
+    pub fn hit_coins(&self) -> i64 {
+        match self {
+            TomatoKind::Regular => 15,
+            TomatoKind::Rotten => 25,
+            TomatoKind::Spicy => 35,
+            TomatoKind::Mystery => 0, // Determined by wildcard outcome
+            TomatoKind::Golden => 75,
         }
     }
 }
 
-/// Deterministic weighted roll mapper: 70% Regular, 25% Rotten, 5% Golden.
-pub fn roll_lootbox_from_unit(roll: f64) -> &'static str {
-    if roll < 0.70 {
-        "Regular Tomato"
-    } else if roll < 0.95 {
-        "Rotten Tomato"
-    } else {
-        "Golden Tomato"
+/// RAII lock guard for per-user in-flight sets (`tomato_targets_in_flight`, `tomato_active_duels`).
+pub(super) struct UserSetGuard {
+    set: Arc<DashSet<u64>>,
+    ids: Vec<u64>,
+}
+
+impl UserSetGuard {
+    pub(super) fn try_acquire_one(set: &Arc<DashSet<u64>>, id: u64) -> Option<Self> {
+        if set.insert(id) {
+            Some(Self {
+                set: set.clone(),
+                ids: vec![id],
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn try_acquire_pair(set: &Arc<DashSet<u64>>, a: u64, b: u64) -> Option<Self> {
+        let (first, second) = if a <= b { (a, b) } else { (b, a) };
+        if !set.insert(first) {
+            return None;
+        }
+        if first != second && !set.insert(second) {
+            set.remove(&first);
+            return None;
+        }
+        Some(Self {
+            set: set.clone(),
+            ids: if first == second {
+                vec![first]
+            } else {
+                vec![first, second]
+            },
+        })
     }
 }
 
-pub(super) fn roll_lootbox_item() -> &'static str {
+impl Drop for UserSetGuard {
+    fn drop(&mut self) {
+        for id in &self.ids {
+            self.set.remove(id);
+        }
+    }
+}
+
+/// Deterministic weighted roll mapper (pity = 0):
+/// 55% Regular, 22% Rotten, 11% Spicy, 7% Mystery, 5% Golden.
+pub fn roll_lootbox_from_unit(roll: f64) -> &'static str {
+    roll_lootbox_with_pity(0, roll).0
+}
+
+pub(super) fn roll_unit() -> f64 {
     let mut rng = rand::rng();
-    roll_lootbox_from_unit(rng.random::<f64>())
+    rng.random::<f64>()
+}
+
+pub(super) fn roll_lootbox_item() -> &'static str {
+    roll_lootbox_from_unit(roll_unit())
 }
 
 pub(super) fn roll_range(min: i64, max: i64) -> i64 {
@@ -71,8 +205,27 @@ pub(super) fn roll_range(min: i64, max: i64) -> i64 {
 }
 
 pub(super) fn roll_chance(probability: f64) -> bool {
-    let mut rng = rand::rng();
-    rng.random::<f64>() < probability
+    roll_unit() < probability
+}
+
+/// Check that a slash command is running in the configured guild, replying ephemerally if not.
+pub(super) async fn ensure_configured_guild(
+    ctx: BotContext<'_>,
+) -> Result<bool, crate::bot::BotError> {
+    let ok = match (ctx.data().config.guild_id, ctx.guild_id()) {
+        (Some(expected), Some(actual)) => expected == actual.get(),
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if !ok {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("The Tomato Game isn't enabled in this server.")
+                .ephemeral(true),
+        )
+        .await?;
+    }
+    Ok(ok)
 }
 
 /// Grant occasional coin or free lootbox rewards for active chatting outside `#waiting-room` (5+ words, 45s cooldown).
@@ -138,8 +291,8 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         })
         .unwrap_or_else(|| message.author.display_name().to_string());
 
-    let notification = if roll_chance(0.80) {
-        let reward_amount = roll_range(5, 25);
+    let (notification, delete_after_secs) = if roll_chance(0.80) {
+        let reward_amount = roll_range(15, 35);
         if let Err(err) =
             db::tomato::increment_stat(&state.pool, user_id, TomatoStatField::Coins, reward_amount)
                 .await
@@ -151,9 +304,17 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             user_id,
             reward_amount, "Granted tomato activity coin milestone"
         );
-        format!("🎉 **{display_name}**, your activity earned you **{reward_amount} Tomato Coins**!")
+        (
+            format!(
+                "🎉 **{display_name}**, your activity earned you **{reward_amount} Tomato Coins**!"
+            ),
+            25u64,
+        )
     } else {
         let chosen_item = roll_lootbox_item();
+        let emoji = TomatoKind::from_item_name(chosen_item)
+            .map(|k| k.emoji())
+            .unwrap_or("🍅");
         if let Err(err) = db::tomato::add_to_inventory(&state.pool, user_id, chosen_item, 1).await {
             warn!(user_id, error = %err, "Failed to award milestone lootbox");
             return;
@@ -162,8 +323,16 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             user_id,
             chosen_item, "Granted tomato activity lootbox milestone"
         );
-        format!(
-            "🎁 **{display_name}**, your activity earned you a free lootbox containing a **{chosen_item}**!"
+        let ttl = if chosen_item == "Golden Tomato" {
+            60
+        } else {
+            25
+        };
+        (
+            format!(
+                "🎁 **{display_name}**, your activity earned you a free lootbox containing {emoji} **{chosen_item}**!"
+            ),
+            ttl,
         )
     };
 
@@ -182,7 +351,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             let shutdown = state.shutdown.clone();
             tokio::spawn(async move {
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(delete_after_secs)) => {}
                     _ = shutdown.cancelled() => {}
                 }
                 let _ = sent.delete(&http).await;
@@ -199,12 +368,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lootbox_thresholds_match_configured_odds() {
+    fn lootbox_thresholds_and_pity_match_configured_odds() {
         assert_eq!(roll_lootbox_from_unit(0.0), "Regular Tomato");
-        assert_eq!(roll_lootbox_from_unit(0.699), "Regular Tomato");
-        assert_eq!(roll_lootbox_from_unit(0.70), "Rotten Tomato");
-        assert_eq!(roll_lootbox_from_unit(0.949), "Rotten Tomato");
+        assert_eq!(roll_lootbox_from_unit(0.549), "Regular Tomato");
+        assert_eq!(roll_lootbox_from_unit(0.55), "Rotten Tomato");
+        assert_eq!(roll_lootbox_from_unit(0.769), "Rotten Tomato");
+        assert_eq!(roll_lootbox_from_unit(0.77), "Spicy Tomato");
+        assert_eq!(roll_lootbox_from_unit(0.879), "Spicy Tomato");
+        assert_eq!(roll_lootbox_from_unit(0.88), "Mystery Tomato");
+        assert_eq!(roll_lootbox_from_unit(0.949), "Mystery Tomato");
         assert_eq!(roll_lootbox_from_unit(0.95), "Golden Tomato");
         assert_eq!(roll_lootbox_from_unit(0.999), "Golden Tomato");
+
+        // Box 15 (pity == 14) guarantees Golden and resets pity to 0
+        assert_eq!(roll_lootbox_with_pity(14, 0.01), ("Golden Tomato", 0));
+        assert_eq!(roll_lootbox_with_pity(5, 0.96), ("Golden Tomato", 0));
+        assert_eq!(roll_lootbox_with_pity(5, 0.10), ("Regular Tomato", 6));
     }
 }

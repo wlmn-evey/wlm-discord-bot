@@ -8,7 +8,7 @@ use crate::bot::{BotContext, BotError};
 use crate::serde_snowflake::truncate_chars;
 
 const WELCOME_WAGON_COMMANDS: &[&str] = &["newmembers", "graduate", "ungraduate"];
-const MODERATOR_COMMANDS: &[&str] = &[
+const STAFF_MOD_COMMANDS: &[&str] = &[
     "yellow",
     "red",
     "flags",
@@ -16,25 +16,28 @@ const MODERATOR_COMMANDS: &[&str] = &[
     "reopen-flag",
     "delwarn",
     "warn",
-    "timeout",
-    "untimeout",
-    "kick",
-    "ban",
-    "unban",
     "note",
     "notes",
     "delnote",
     "modlogs",
+    "dossier",
     "approve",
     "sam-report",
+    "sam-channel",
+    "sam-history",
 ];
-const ADMIN_COMMANDS: &[&str] = &["sam-update"];
+const ADMIN_COMMANDS: &[&str] = &["sam-update", "sam-exclude", "xp"];
 const OWNER_ONLY_COMMANDS: &[&str] = &["sync", "shutdown"];
 
 struct CallerPerms {
     is_ww: bool,
     is_mod: bool,
     can_manage_roles: bool,
+    can_manage_channels: bool,
+    can_manage_messages: bool,
+    can_moderate_members: bool,
+    can_kick: bool,
+    can_ban: bool,
     is_admin: bool,
     is_owner: bool,
 }
@@ -45,24 +48,45 @@ async fn caller_roles(ctx: BotContext<'_>) -> CallerPerms {
         .config
         .bot_owner_ids
         .contains(&ctx.author().id.get());
-    let (guild_admin, can_manage_roles) = ctx
+    let (
+        guild_admin,
+        can_manage_roles,
+        can_manage_channels,
+        can_manage_messages,
+        can_moderate_members,
+        can_kick,
+        can_ban,
+    ) = ctx
         .guild_id()
         .zip(ctx.author_member().await)
         .and_then(|(gid, m)| {
             ctx.cache().guild(gid).map(|g| {
                 let perms = g.member_permissions(&m);
                 let admin = g.owner_id == m.user.id || perms.administrator();
-                (admin, admin || perms.manage_roles())
+                (
+                    admin,
+                    admin || perms.manage_roles(),
+                    admin || perms.manage_channels(),
+                    admin || perms.manage_messages(),
+                    admin || perms.moderate_members(),
+                    admin || perms.kick_members(),
+                    admin || perms.ban_members(),
+                )
             })
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, false, false, false, false, false));
     let is_admin = is_owner || guild_admin;
     let is_mod = is_admin || is_staff_moderator(ctx).await;
     let is_ww = is_admin || has_welcome_wagon_permission(ctx).await;
     CallerPerms {
         is_ww,
         is_mod,
-        can_manage_roles,
+        can_manage_roles: is_owner || can_manage_roles,
+        can_manage_channels: is_owner || can_manage_channels,
+        can_manage_messages: is_owner || can_manage_messages,
+        can_moderate_members: is_owner || can_moderate_members,
+        can_kick: is_owner || can_kick,
+        can_ban: is_owner || can_ban,
         is_admin,
         is_owner,
     }
@@ -78,7 +102,16 @@ fn can_view_command(name: &str, p: &CallerPerms) -> bool {
     if ADMIN_COMMANDS.contains(&name) {
         return p.is_admin;
     }
-    if MODERATOR_COMMANDS.contains(&name) {
+    match name {
+        "slowmode" => return p.can_manage_channels,
+        "lock" | "unlock" => return p.can_manage_channels && (p.can_manage_roles || p.is_mod),
+        "purge" => return p.can_manage_messages,
+        "timeout" | "untimeout" => return p.can_moderate_members,
+        "kick" => return p.can_kick,
+        "ban" | "unban" => return p.can_ban,
+        _ => {}
+    }
+    if STAFF_MOD_COMMANDS.contains(&name) {
         return p.is_mod;
     }
     if WELCOME_WAGON_COMMANDS.contains(&name) {
@@ -138,18 +171,37 @@ pub async fn help(
             return Ok(());
         };
 
-        let mut embed = CreateEmbed::new()
-            .title(format!("/{}", cmd.name))
-            .description(
+        let matched_sub = cmd
+            .subcommands
+            .iter()
+            .find(|s| format!("{} {}", cmd.name, s.name).to_lowercase() == needle);
+
+        let (title, desc, params_list, subs_list) = match matched_sub {
+            Some(sub) => (
+                format!("/{} {}", cmd.name, sub.name),
+                sub.description
+                    .as_deref()
+                    .unwrap_or("No description available."),
+                &sub.parameters,
+                &sub.subcommands,
+            ),
+            None => (
+                format!("/{}", cmd.name),
                 cmd.description
                     .as_deref()
                     .unwrap_or("No description available."),
-            )
+                &cmd.parameters,
+                &cmd.subcommands,
+            ),
+        };
+
+        let mut embed = CreateEmbed::new()
+            .title(title)
+            .description(desc)
             .color(Color::BLUE);
 
-        if !cmd.parameters.is_empty() {
-            let params = cmd
-                .parameters
+        if !params_list.is_empty() {
+            let params = params_list
                 .iter()
                 .map(|p| {
                     let req = if p.required { "required" } else { "optional" };
@@ -161,9 +213,8 @@ pub async fn help(
             embed = embed.field("Parameters", params, false);
         }
 
-        if !cmd.subcommands.is_empty() {
-            let subs = cmd
-                .subcommands
+        if !subs_list.is_empty() {
+            let subs = subs_list
                 .iter()
                 .map(|s| {
                     format!(
@@ -195,7 +246,7 @@ pub async fn help(
         .field("✨ Levels & XP", "`/rank` · `/leaderboard`", false)
         .field(
             "🍅 Tomato Game",
-            "`/claim` · `/daily` · `/balance` · `/lootbox` · `/inventory` · `/tomato` · `/tomato-info` · `/tomatostats` · `/give` · `/tomatoleaderboard`",
+            "`/claim` · `/daily` · `/balance` · `/lootbox` · `/tomato-shop` · `/inventory` · `/tomato` · `/tomato-duel` · `/tomato-optout` · `/tomato-info` · `/tomatostats` · `/give` · `/tomatoleaderboard`",
             false,
         );
 
@@ -207,10 +258,49 @@ pub async fn help(
         );
     }
 
+    let mut mod_cmds: Vec<&str> = Vec::new();
     if perms.is_mod {
+        mod_cmds.extend([
+            "`/dossier`",
+            "`/yellow`",
+            "`/red`",
+            "`/flags`",
+            "`/resolve-flag`",
+            "`/reopen-flag`",
+            "`/delwarn`",
+            "`/warn`",
+            "`/note`",
+            "`/notes`",
+            "`/delnote`",
+            "`/modlogs`",
+            "`/approve`",
+            "`/sam-report`",
+            "`/sam-channel`",
+            "`/sam-history`",
+        ]);
+    }
+    if perms.can_moderate_members {
+        mod_cmds.extend(["`/timeout`", "`/untimeout`"]);
+    }
+    if perms.can_kick {
+        mod_cmds.push("`/kick`");
+    }
+    if perms.can_ban {
+        mod_cmds.extend(["`/ban`", "`/unban`"]);
+    }
+    if perms.can_manage_channels {
+        mod_cmds.push("`/slowmode`");
+        if perms.can_manage_roles || perms.is_mod {
+            mod_cmds.extend(["`/lock`", "`/unlock`"]);
+        }
+    }
+    if perms.can_manage_messages {
+        mod_cmds.push("`/purge`");
+    }
+    if !mod_cmds.is_empty() {
         embed = embed.field(
-            "🛡️ Moderation & Flags (Staff)",
-            "`/yellow` · `/red` · `/flags` · `/resolve-flag` · `/reopen-flag` · `/delwarn` · `/warn` · `/warnings` · `/timeout` · `/untimeout` · `/kick` · `/ban` · `/unban` · `/note` · `/notes` · `/delnote` · `/modlogs` · `/approve` · `/sam-report`",
+            "🛡️ Moderation, Channels & SAM (Staff)",
+            mod_cmds.join(" · "),
             false,
         );
     }
@@ -221,6 +311,8 @@ pub async fn help(
     }
     if perms.is_admin {
         admin_cmds.push("`/sam-update`");
+        admin_cmds.push("`/sam-exclude`");
+        admin_cmds.push("`/xp`");
     }
     if perms.is_owner {
         admin_cmds.push("`/sync`");
@@ -238,7 +330,11 @@ pub async fn help(
 }
 
 /// Re-register guild slash commands on demand (Bot owner only).
-#[poise::command(slash_command, owners_only)]
+#[poise::command(
+    slash_command,
+    owners_only,
+    default_member_permissions = "ADMINISTRATOR"
+)]
 pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let commands = &ctx.framework().options().commands;
@@ -466,7 +562,11 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 /// Gracefully shut down the bot and dashboard server (Bot owner only).
-#[poise::command(slash_command, owners_only)]
+#[poise::command(
+    slash_command,
+    owners_only,
+    default_member_permissions = "ADMINISTRATOR"
+)]
 pub async fn shutdown(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.send(
         poise::CreateReply::default()

@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use poise::serenity_prelude as serenity;
-use serenity::{Cache, ChannelId, ChannelType, GetMessages, GuildId, Http, Permissions, RoleId};
+use serenity::{
+    Cache, ChannelId, ChannelType, GetMessages, GuildId, Http, MessageType, Permissions, RoleId,
+};
 use thiserror::Error;
 use tracing::{error, info, warn};
 
@@ -191,7 +193,11 @@ pub async fn run_sam_appraisal(
                 let last_message_at = messages.first().and_then(|m| m.timestamp.to_rfc3339());
                 let message_count_14d = messages
                     .iter()
-                    .filter(|m| !m.author.bot && *m.timestamp > fourteen_days_ago)
+                    .filter(|m| {
+                        !m.author.bot
+                            && matches!(m.kind, MessageType::Regular | MessageType::InlineReply)
+                            && *m.timestamp > fourteen_days_ago
+                    })
                     .count() as i64;
 
                 let naming_convention_ok = is_valid_channel_name(&snap.name);

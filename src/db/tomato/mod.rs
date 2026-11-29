@@ -1,17 +1,54 @@
 mod economy;
 mod inventory;
+mod outcomes;
+mod shop;
 
 use serde::Serialize;
 
 use crate::serde_snowflake;
 
 pub use economy::{
-    ActivityMilestoneProgress, CoinTransferResult, DailyClaimResult, LootboxPurchaseResult,
-    claim_starter_tomatoes, count_leaderboard_players, get_economy_summary, get_leaderboard,
-    get_leaderboard_page, get_or_create_stats, get_stats, increment_stat, process_daily_claim,
-    purchase_lootbox, purchase_lootboxes_bulk, record_activity_message, transfer_coins,
+    ActivityMilestoneProgress, CoinTransferResult, DailyClaimResult, claim_starter_tomatoes,
+    count_leaderboard_players, get_economy_summary, get_leaderboard, get_leaderboard_page,
+    get_or_create_stats, get_stats, get_user_rank, increment_stat, process_daily_claim,
+    process_daily_claim_with_bonus, record_activity_message, transfer_coins,
 };
-pub use inventory::{add_to_inventory, get_inventory, remove_from_inventory};
+pub use inventory::{add_to_inventory, get_inventory, get_item_quantity, remove_from_inventory};
+pub use outcomes::{
+    DodgeOutcome, DuelSettlement, PerfectCatchOutcome, ThrowHitOutcome, escrow_duel_wager,
+    record_backfire, record_boomerang, record_confetti_dud, record_duel_result,
+    record_mystery_pinata, record_perfect_catch, record_throw_dodge, record_throw_hit,
+    record_umbrella_block, refund_duel_wager, settle_escrowed_duel, toggle_opt_out,
+};
+pub use shop::{
+    LootboxPurchaseResult, LootboxRollResult, ShopPurchaseResult, purchase_lootbox,
+    purchase_lootboxes_bulk, purchase_lootboxes_with_pity, purchase_shop_item,
+};
+
+pub const DAILY_COOLDOWN_HOURS: i64 = 22;
+pub const DAILY_STREAK_GRACE_HOURS: i64 = 48;
+pub const GOLDEN_PITY_THRESHOLD: i64 = 15;
+pub const STARTER_COINS: i64 = 50;
+pub const ITEM_TOMATO_UMBRELLA: &str = "Tomato Umbrella";
+
+/// Deterministic lootbox roller with 15-box Golden pity guarantee:
+/// 55% Regular, 22% Rotten, 11% Spicy, 7% Mystery, 5% Golden (guaranteed on box 15).
+pub fn roll_lootbox_with_pity(current_pity: i64, unit_roll: f64) -> (&'static str, i64) {
+    if current_pity >= GOLDEN_PITY_THRESHOLD - 1 {
+        return ("Golden Tomato", 0);
+    }
+    if unit_roll < 0.55 {
+        ("Regular Tomato", current_pity + 1)
+    } else if unit_roll < 0.77 {
+        ("Rotten Tomato", current_pity + 1)
+    } else if unit_roll < 0.88 {
+        ("Spicy Tomato", current_pity + 1)
+    } else if unit_roll < 0.95 {
+        ("Mystery Tomato", current_pity + 1)
+    } else {
+        ("Golden Tomato", 0)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct TomatoStats {
@@ -26,6 +63,40 @@ pub struct TomatoStats {
     pub last_daily_claim: Option<String>,
     pub message_count: i64,
     pub next_milestone: Option<i64>,
+    pub daily_streak: i64,
+    pub best_daily_streak: i64,
+    pub lootbox_pity: i64,
+    pub current_hit_streak: i64,
+    pub best_hit_streak: i64,
+    pub current_dodge_streak: i64,
+    pub best_dodge_streak: i64,
+    pub perfect_catches: i64,
+    pub fastest_dodge_ms: Option<i64>,
+    pub duels_won: i64,
+    pub duels_lost: i64,
+    pub opted_out: bool,
+}
+
+impl TomatoStats {
+    /// Returns the active daily streak if `last_daily_claim` is still within the 48-hour grace
+    /// window, or `0` once the streak has expired.
+    pub fn effective_daily_streak(&self, now: chrono::DateTime<chrono::Utc>) -> i64 {
+        if self.daily_streak <= 0 {
+            return 0;
+        }
+        let Some(last_str) = self.last_daily_claim.as_deref() else {
+            return 0;
+        };
+        let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(last_str) else {
+            return 0;
+        };
+        let elapsed = now.signed_duration_since(last_dt.with_timezone(&chrono::Utc));
+        if elapsed <= chrono::Duration::hours(DAILY_STREAK_GRACE_HOURS) {
+            self.daily_streak
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -52,7 +123,41 @@ pub enum TomatoStatField {
     TomatoesDodged,
     TimesHit,
     Coins,
+    PerfectCatches,
+    BestHitStreak,
 }
+
+macro_rules! stats_select_cols {
+    () => {
+        "user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, \
+         CAST(claimed_starter AS BOOLEAN) AS claimed_starter, \
+         coins, last_daily_claim, message_count, next_milestone, \
+         daily_streak, best_daily_streak, lootbox_pity, \
+         current_hit_streak, best_hit_streak, current_dodge_streak, best_dodge_streak, \
+         perfect_catches, fastest_dodge_ms, duels_won, duels_lost, \
+         CAST(opted_out AS BOOLEAN) AS opted_out"
+    };
+}
+
+macro_rules! leaderboard_query {
+    ($col:literal) => {
+        concat!(
+            "SELECT ",
+            stats_select_cols!(),
+            " FROM tomato_stats WHERE ",
+            $col,
+            " > 0 ORDER BY ",
+            $col,
+            " DESC, user_id ASC LIMIT ? OFFSET ?"
+        )
+    };
+}
+
+pub(super) const SELECT_STATS_BY_USER_SQL: &str = concat!(
+    "SELECT ",
+    stats_select_cols!(),
+    " FROM tomato_stats WHERE user_id = ?"
+);
 
 impl TomatoStatField {
     pub(super) fn increment_sql(&self) -> &'static str {
@@ -72,30 +177,28 @@ impl TomatoStatField {
             TomatoStatField::Coins => {
                 "UPDATE tomato_stats SET coins = coins + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
             }
+            TomatoStatField::PerfectCatches => {
+                "UPDATE tomato_stats SET perfect_catches = perfect_catches + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
+            }
+            TomatoStatField::BestHitStreak => {
+                "UPDATE tomato_stats SET best_hit_streak = MAX(best_hit_streak, ?), updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
+            }
         }
     }
 
     pub(super) fn leaderboard_sql(&self) -> &'static str {
         match self {
-            TomatoStatField::TomatoesThrown => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE tomatoes_thrown > 0 ORDER BY tomatoes_thrown DESC, user_id ASC LIMIT ? OFFSET ?"
-            }
-            TomatoStatField::TomatoesLanded => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE tomatoes_landed > 0 ORDER BY tomatoes_landed DESC, user_id ASC LIMIT ? OFFSET ?"
-            }
-            TomatoStatField::TomatoesDodged => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE tomatoes_dodged > 0 ORDER BY tomatoes_dodged DESC, user_id ASC LIMIT ? OFFSET ?"
-            }
-            TomatoStatField::TimesHit => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE times_hit > 0 ORDER BY times_hit DESC, user_id ASC LIMIT ? OFFSET ?"
-            }
-            TomatoStatField::Coins => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE coins > 0 ORDER BY coins DESC, user_id ASC LIMIT ? OFFSET ?"
-            }
+            TomatoStatField::TomatoesThrown => leaderboard_query!("tomatoes_thrown"),
+            TomatoStatField::TomatoesLanded => leaderboard_query!("tomatoes_landed"),
+            TomatoStatField::TomatoesDodged => leaderboard_query!("tomatoes_dodged"),
+            TomatoStatField::TimesHit => leaderboard_query!("times_hit"),
+            TomatoStatField::Coins => leaderboard_query!("coins"),
+            TomatoStatField::PerfectCatches => leaderboard_query!("perfect_catches"),
+            TomatoStatField::BestHitStreak => leaderboard_query!("best_hit_streak"),
         }
     }
 
-    pub(super) fn leaderboard_count_sql(&self) -> &'static str {
+    pub(super) fn count_sql(&self) -> &'static str {
         match self {
             TomatoStatField::TomatoesThrown => {
                 "SELECT COUNT(*) FROM tomato_stats WHERE tomatoes_thrown > 0"
@@ -108,6 +211,72 @@ impl TomatoStatField {
             }
             TomatoStatField::TimesHit => "SELECT COUNT(*) FROM tomato_stats WHERE times_hit > 0",
             TomatoStatField::Coins => "SELECT COUNT(*) FROM tomato_stats WHERE coins > 0",
+            TomatoStatField::PerfectCatches => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE perfect_catches > 0"
+            }
+            TomatoStatField::BestHitStreak => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE best_hit_streak > 0"
+            }
+        }
+    }
+
+    pub(super) fn select_value_sql(&self) -> &'static str {
+        match self {
+            TomatoStatField::TomatoesThrown => {
+                "SELECT tomatoes_thrown FROM tomato_stats WHERE user_id = ?"
+            }
+            TomatoStatField::TomatoesLanded => {
+                "SELECT tomatoes_landed FROM tomato_stats WHERE user_id = ?"
+            }
+            TomatoStatField::TomatoesDodged => {
+                "SELECT tomatoes_dodged FROM tomato_stats WHERE user_id = ?"
+            }
+            TomatoStatField::TimesHit => "SELECT times_hit FROM tomato_stats WHERE user_id = ?",
+            TomatoStatField::Coins => "SELECT coins FROM tomato_stats WHERE user_id = ?",
+            TomatoStatField::PerfectCatches => {
+                "SELECT perfect_catches FROM tomato_stats WHERE user_id = ?"
+            }
+            TomatoStatField::BestHitStreak => {
+                "SELECT best_hit_streak FROM tomato_stats WHERE user_id = ?"
+            }
+        }
+    }
+
+    pub(super) fn rank_sql(&self) -> &'static str {
+        match self {
+            TomatoStatField::TomatoesThrown => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE tomatoes_thrown > ? OR (tomatoes_thrown = ? AND user_id < ?)"
+            }
+            TomatoStatField::TomatoesLanded => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE tomatoes_landed > ? OR (tomatoes_landed = ? AND user_id < ?)"
+            }
+            TomatoStatField::TomatoesDodged => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE tomatoes_dodged > ? OR (tomatoes_dodged = ? AND user_id < ?)"
+            }
+            TomatoStatField::TimesHit => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE times_hit > ? OR (times_hit = ? AND user_id < ?)"
+            }
+            TomatoStatField::Coins => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE coins > ? OR (coins = ? AND user_id < ?)"
+            }
+            TomatoStatField::PerfectCatches => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE perfect_catches > ? OR (perfect_catches = ? AND user_id < ?)"
+            }
+            TomatoStatField::BestHitStreak => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE best_hit_streak > ? OR (best_hit_streak = ? AND user_id < ?)"
+            }
+        }
+    }
+
+    pub fn value_of(&self, stats: &TomatoStats) -> i64 {
+        match self {
+            TomatoStatField::TomatoesThrown => stats.tomatoes_thrown,
+            TomatoStatField::TomatoesLanded => stats.tomatoes_landed,
+            TomatoStatField::TomatoesDodged => stats.tomatoes_dodged,
+            TomatoStatField::TimesHit => stats.times_hit,
+            TomatoStatField::Coins => stats.coins,
+            TomatoStatField::PerfectCatches => stats.perfect_catches,
+            TomatoStatField::BestHitStreak => stats.best_hit_streak,
         }
     }
 }

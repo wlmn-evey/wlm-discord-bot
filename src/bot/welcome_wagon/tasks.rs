@@ -241,6 +241,42 @@ async fn process_graduation_queue_once(http: &serenity::Http, state: &AppState) 
         };
         let uid = uid_nz.get();
 
+        // Check live guild member roles first so members graduated manually while offline
+        // don't produce duplicate "graduate" audit logs.
+        match guild_id.member(http, UserId::from(uid_nz)).await {
+            Ok(member) if !member.roles.contains(&role_id) => {
+                info!(
+                    user_id = uid,
+                    "Queued user no longer holds New In Town role; clearing queue without duplicate log"
+                );
+                let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+                continue;
+            }
+            Err(serenity::Error::Http(http_err))
+                if matches!(
+                    http_err.status_code(),
+                    Some(
+                        serenity::http::StatusCode::NOT_FOUND
+                            | serenity::http::StatusCode::FORBIDDEN
+                            | serenity::http::StatusCode::BAD_REQUEST
+                    )
+                ) =>
+            {
+                warn!(
+                    user_id = uid,
+                    status = ?http_err.status_code(),
+                    "Queued user no longer in guild or inaccessible; removing from queue"
+                );
+                let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+                continue;
+            }
+            Err(err) => {
+                warn!(user_id = uid, error = %err, "Transient error checking queued user; will retry next tick");
+                continue;
+            }
+            Ok(_) => {}
+        }
+
         match http
             .remove_member_role(
                 guild_id,
