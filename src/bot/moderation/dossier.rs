@@ -172,10 +172,10 @@ pub(super) async fn build_dossier_card<'a>(
             user.display_name().to_string(),
             user.face(),
             format!(
-                "🚪 **Not currently in server** · Account created <t:{}:R>",
+                "🚪 **Not in the server** · Account created <t:{}:R>",
                 user.id.created_at().unix_timestamp()
             ),
-            "N/A (departed)".to_string(),
+            "None (left server)".to_string(),
         ),
     };
 
@@ -232,13 +232,13 @@ pub(super) async fn build_dossier_card<'a>(
     };
 
     let logs_text = if recent_logs.is_empty() {
-        "No recorded moderation actions.".to_string()
+        "No mod actions recorded.".to_string()
     } else {
         recent_logs
             .iter()
             .map(|r| {
                 format!(
-                    "• `{}` ({}) — {}",
+                    "• `{}` ({}): {}",
                     r.action,
                     format_discord_timestamp(&r.created_at),
                     truncate_chars(&r.reason, 90)
@@ -257,7 +257,7 @@ pub(super) async fn build_dossier_card<'a>(
     let mut children = vec![
         section_thumb(
             vec![
-                format!("## 🗂️ Staff Dossier — {display_name}"),
+                format!("## 🗂️ Staff Dossier: {display_name}"),
                 format!("User: `{}` (`{uid}`)\n{status_line}", user.name),
                 format!(
                     "**Lv. {level}** (`{xp} XP` · {rank_str}) · **{message_count}** msgs · **{active_warns}** active / **{total_warns}** total warnings"
@@ -295,7 +295,7 @@ pub(super) async fn build_dossier_card<'a>(
         if in_guild && !user.bot() && user.id != ctx.author().id {
             row_btns.push(
                 CreateButton::new(btns.warn_id.clone())
-                    .label("Quick Warn")
+                    .label("Warn")
                     .emoji(unicode_emoji("⚠️"))
                     .style(ButtonStyle::Secondary),
             );
@@ -311,27 +311,27 @@ pub(super) async fn build_dossier_card<'a>(
         children.push(divider());
         children.push(button_row(row_btns));
         children.push(text(
-            "-# Quick actions refresh this dossier live · Use `/warnings`, `/notes`, or `/modlogs` for full history.",
+            "-# Actions update this card live · Use `/warnings`, `/notes`, or `/modlogs` for the full history.",
         ));
     } else {
         children.push(text(
-            "-# Quick-action bar closed after inactivity · Run `/dossier` again for quick actions.",
+            "-# Buttons timed out · Run `/dossier` again if you need them.",
         ));
     }
 
     Ok(vec![container(accent, children)])
 }
 
-/// View a unified V2 staff dossier with live quick-action modals (Note, Warn, Timeout).
+/// View a member's staff summary, with buttons to add a note, warn, or time them out.
 #[poise::command(slash_command, guild_only)]
 pub async fn dossier(
     ctx: BotContext<'_>,
-    #[description = "User to inspect (works for departed members via ID too)"] user: User,
+    #[description = "Who to look up (also works by user ID if they left)"] user: User,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You need a Moderator role or Administrator permissions to view staff dossiers.")
+                .content("Only moderators or admins can view staff dossiers.")
                 .ephemeral(true),
         )
         .await?;

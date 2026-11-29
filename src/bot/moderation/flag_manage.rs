@@ -7,7 +7,7 @@ use crate::db::warnings::WarningFilter;
 use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
 
 use super::auth::{
-    is_staff_moderator, resolve_flag_button_row, send_mod_log, send_mod_log_with_components,
+    is_staff_moderator, resolve_item_button_row, send_mod_log, send_mod_log_with_components,
 };
 
 async fn autocomplete_flags_by_state<'a>(
@@ -77,21 +77,21 @@ pub(super) async fn autocomplete_all_flags<'a>(
     autocomplete_flags_by_state(ctx, partial, None).await
 }
 
-/// Resolve (close) an active channel flag or user warning by its ID.
+/// Mark an active channel flag or warning as resolved.
 #[poise::command(slash_command, guild_only, rename = "resolve-flag")]
 pub async fn resolve_flag(
     ctx: BotContext<'_>,
-    #[description = "ID of the active flag or warning to resolve"]
+    #[description = "ID of the active flag or warning"]
     #[autocomplete = "autocomplete_active_flags"]
     id: i64,
-    #[description = "Optional resolution note explaining what action was taken"]
+    #[description = "Optional note on how it was handled"]
     #[max_length = 300]
     note: Option<String>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to resolve flags.")
+                .content("Only moderators can resolve flags or warnings.")
                 .ephemeral(true),
         )
         .await?;
@@ -106,12 +106,17 @@ pub async fn resolve_flag(
     let Some(existing) =
         db::warnings::get_warning_by_id(&ctx.data().pool, guild_id.get(), id).await?
     else {
-        ctx.say(format!("No flag or warning exists with ID `#{id}`."))
+        ctx.say(format!("Couldn't find a flag or warning with ID `#{id}`."))
             .await?;
         return Ok(());
     };
+    let (kind, kind_lower) = if existing.user_id.is_some() {
+        ("Warning", "warning")
+    } else {
+        ("Flag", "flag")
+    };
     if !existing.is_active {
-        ctx.say(format!("Flag/warning **#{id}** is already resolved."))
+        ctx.say(format!("{kind} **#{id}** is already resolved."))
             .await?;
         return Ok(());
     }
@@ -132,7 +137,7 @@ pub async fn resolve_flag(
     .await?;
 
     if !resolved {
-        ctx.say(format!("Flag/warning **#{id}** was already resolved."))
+        ctx.say(format!("{kind} **#{id}** was already resolved."))
             .await?;
         return Ok(());
     }
@@ -140,8 +145,8 @@ pub async fn resolve_flag(
     let target_uid = existing.user_id.and_then(from_db_id).map(|n| n.get());
     let target_cid = existing.channel_id.and_then(from_db_id).map(|n| n.get());
     let audit_reason = match &cleaned_note {
-        Some(n) => format!("Resolved flag/warning #{id}: {n}"),
-        None => format!("Resolved flag/warning #{id}"),
+        Some(n) => format!("Resolved {kind_lower} #{id}: {n}"),
+        None => format!("Resolved {kind_lower} #{id}"),
     };
 
     db::moderation::record_action(
@@ -156,7 +161,7 @@ pub async fn resolve_flag(
     .await?;
 
     let mut log_embed = CreateEmbed::new()
-        .title(format!("✅ Flag/Warning #{id} Resolved"))
+        .title(format!("✅ {kind} #{id} Resolved"))
         .color(Color::DARK_GREEN)
         .field("Resolved By", format!("<@{}>", ctx.author().id.get()), true)
         .field(
@@ -175,26 +180,26 @@ pub async fn resolve_flag(
     }
     send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
-    ctx.say(format!("✅ Marked flag/warning **#{id}** as resolved."))
+    ctx.say(format!("✅ Marked {kind_lower} **#{id}** as resolved."))
         .await?;
     Ok(())
 }
 
-/// Reopen a previously resolved channel flag or user warning by its ID.
+/// Reopen a resolved channel flag or warning.
 #[poise::command(slash_command, guild_only, rename = "reopen-flag")]
 pub async fn reopen_flag(
     ctx: BotContext<'_>,
-    #[description = "ID of the resolved flag or warning to reopen"]
+    #[description = "ID of the resolved flag or warning"]
     #[autocomplete = "autocomplete_resolved_flags"]
     id: i64,
-    #[description = "Optional reason for reopening"]
+    #[description = "Why you're reopening it (optional)"]
     #[max_length = 300]
     reason: Option<String>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to reopen flags.")
+                .content("Only moderators can reopen flags or warnings.")
                 .ephemeral(true),
         )
         .await?;
@@ -209,19 +214,24 @@ pub async fn reopen_flag(
     let Some(existing) =
         db::warnings::get_warning_by_id(&ctx.data().pool, guild_id.get(), id).await?
     else {
-        ctx.say(format!("No flag or warning exists with ID `#{id}`."))
+        ctx.say(format!("Couldn't find a flag or warning with ID `#{id}`."))
             .await?;
         return Ok(());
     };
+    let (kind, kind_lower) = if existing.user_id.is_some() {
+        ("Warning", "warning")
+    } else {
+        ("Flag", "flag")
+    };
     if existing.is_active {
-        ctx.say(format!("Flag/warning **#{id}** is already active."))
+        ctx.say(format!("{kind} **#{id}** is already open."))
             .await?;
         return Ok(());
     }
 
     let reopened = db::warnings::reopen_warning(&ctx.data().pool, guild_id.get(), id).await?;
     if !reopened {
-        ctx.say(format!("Could not reopen flag/warning **#{id}**."))
+        ctx.say(format!("Couldn't reopen {kind_lower} **#{id}**."))
             .await?;
         return Ok(());
     }
@@ -232,8 +242,8 @@ pub async fn reopen_flag(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("Reopened flag/warning #{id}: {}", truncate_chars(s, 300)))
-        .unwrap_or_else(|| format!("Reopened flag/warning #{id}"));
+        .map(|s| format!("Reopened {kind_lower} #{id}: {}", truncate_chars(s, 300)))
+        .unwrap_or_else(|| format!("Reopened {kind_lower} #{id}"));
 
     db::moderation::record_action(
         &ctx.data().pool,
@@ -247,7 +257,7 @@ pub async fn reopen_flag(
     .await?;
 
     let mut log_embed = CreateEmbed::new()
-        .title(format!("🔁 Flag/Warning #{id} Reopened"))
+        .title(format!("🔁 {kind} #{id} Reopened"))
         .color(Color::ORANGE)
         .field("Reopened By", format!("<@{}>", ctx.author().id.get()), true);
     if let Some(uid) = target_uid {
@@ -268,11 +278,11 @@ pub async fn reopen_flag(
         &ctx.data(),
         guild_id,
         log_embed,
-        vec![resolve_flag_button_row(id)],
+        vec![resolve_item_button_row(id, existing.user_id.is_some())],
     )
     .await;
 
-    ctx.say(format!("🔁 Reopened flag/warning **#{id}**."))
+    ctx.say(format!("🔁 Reopened {kind_lower} **#{id}**."))
         .await?;
     Ok(())
 }

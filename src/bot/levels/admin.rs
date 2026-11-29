@@ -91,7 +91,7 @@ async fn audit_xp_change(
     send_mod_log(ctx.http(), &ctx.data(), guild_id, embed).await;
 }
 
-/// Admin tools to adjust, set, or reset a member's server XP (Administrator or Bot Owner).
+/// Add, set, or reset a member's server XP (Admin)
 #[poise::command(
     slash_command,
     guild_only,
@@ -103,23 +103,23 @@ pub async fn xp(_ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Add or subtract XP from a member (use a negative amount to deduct XP).
+/// Add or remove XP from a member (use a negative number to subtract)
 #[poise::command(slash_command, guild_only, rename = "add")]
 pub async fn xp_add(
     ctx: BotContext<'_>,
-    #[description = "Member whose XP to adjust"] user: User,
-    #[description = "XP to add (or negative value to subtract)"]
+    #[description = "Member to update"] user: User,
+    #[description = "XP to add (negative to subtract)"]
     #[min = -1_000_000]
     #[max = 1_000_000]
     amount: i64,
-    #[description = "Optional reason for the audit log"]
+    #[description = "Reason for the mod log (optional)"]
     #[max_length = 200]
     reason: Option<String>,
 ) -> Result<(), BotError> {
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("Administrator or Bot Owner permissions are required to adjust XP.")
+                .content("Only admins can change server XP.")
                 .ephemeral(true),
         )
         .await?;
@@ -140,7 +140,7 @@ pub async fn xp_add(
     if amount == 0 {
         ctx.send(
             poise::CreateReply::default()
-                .content("Please enter a non-zero XP amount.")
+                .content("Pick an amount other than 0!")
                 .ephemeral(true),
         )
         .await?;
@@ -172,23 +172,23 @@ pub async fn xp_add(
     Ok(())
 }
 
-/// Set a member's exact total XP and recalculate their level.
+/// Set a member's exact total XP
 #[poise::command(slash_command, guild_only, rename = "set")]
 pub async fn xp_set(
     ctx: BotContext<'_>,
-    #[description = "Member whose XP to set"] user: User,
-    #[description = "Exact total XP value (0 to 100,000,000)"]
+    #[description = "Member to update"] user: User,
+    #[description = "Exact total XP (0 to 100,000,000)"]
     #[min = 0]
     #[max = 100_000_000]
     amount: i64,
-    #[description = "Optional reason for the audit log"]
+    #[description = "Reason for the mod log (optional)"]
     #[max_length = 200]
     reason: Option<String>,
 ) -> Result<(), BotError> {
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("Administrator or Bot Owner permissions are required to set XP.")
+                .content("Only admins can change server XP.")
                 .ephemeral(true),
         )
         .await?;
@@ -236,19 +236,19 @@ pub async fn xp_set(
     Ok(())
 }
 
-/// Reset a member's XP back to 0 (Level 1).
+/// Reset a member's XP back to 0 (Level 1)
 #[poise::command(slash_command, guild_only, rename = "reset")]
 pub async fn xp_reset(
     ctx: BotContext<'_>,
-    #[description = "Member whose XP to reset to 0"] user: User,
-    #[description = "Optional reason for the audit log"]
+    #[description = "Member to reset"] user: User,
+    #[description = "Reason for the mod log (optional)"]
     #[max_length = 200]
     reason: Option<String>,
 ) -> Result<(), BotError> {
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("Administrator or Bot Owner permissions are required to reset XP.")
+                .content("Only admins can change server XP.")
                 .ephemeral(true),
         )
         .await?;
@@ -276,7 +276,7 @@ pub async fn xp_reset(
     ctx.send(
         poise::CreateReply::default()
             .content(format!(
-                "✅ Reset **{target_name}**'s XP to **`0 XP`** (Level 1; was `{} XP` / Lv {}).",
+                "✅ Reset **{target_name}** back to **`0 XP`** (Lv 1, was `{} XP` / Lv {}).",
                 adj.old_xp, adj.old_level
             ))
             .ephemeral(true)

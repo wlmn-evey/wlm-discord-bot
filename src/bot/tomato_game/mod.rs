@@ -308,7 +308,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         );
         (
             format!(
-                "🎉 **{display_name}**, your activity earned you **{reward_amount} Tomato Coins**!"
+                "🎉 **{display_name}** picked up **{reward_amount} Tomato Coins** for chatting!"
             ),
             25u64,
         )
@@ -332,7 +332,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         };
         (
             format!(
-                "🎁 **{display_name}**, your activity earned you a free lootbox containing {emoji} **{chosen_item}**!"
+                "🎁 **{display_name}** found a bonus lootbox while chatting and pulled {emoji} **{chosen_item}**!"
             ),
             ttl,
         )

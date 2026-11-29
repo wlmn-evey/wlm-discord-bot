@@ -99,12 +99,12 @@ pub(super) fn spawn_ephemeral_notice(
     });
 }
 
-/// Pelt another member with a tomato from your inventory (with Perfect Catches & Throw Back rallies!).
+/// Toss a tomato at someone (watch for Perfect Catches and Throw Back rallies!)
 #[poise::command(slash_command, guild_only, user_cooldown = 5)]
 pub async fn tomato(
     ctx: BotContext<'_>,
     #[description = "Who do you want to throw a tomato at?"] target: Member,
-    #[description = "Which tomato to throw? (Auto-picks from your bag if omitted)"]
+    #[description = "Which tomato to throw (picks one from your bag if left blank)"]
     #[autocomplete = "autocomplete_tomato_items"]
     item: Option<String>,
 ) -> Result<(), BotError> {
@@ -124,7 +124,7 @@ pub async fn tomato(
     if target.user.bot() {
         ctx.send(
             poise::CreateReply::default()
-                .content("You can't throw tomatoes at bots—they can't dodge!")
+                .content("You can't throw tomatoes at bots. They can't dodge!")
                 .ephemeral(true),
         )
         .await?;
@@ -157,7 +157,7 @@ pub async fn tomato(
         if !target_can_view {
             ctx.send(
                 poise::CreateReply::default()
-                    .content("You can't throw a tomato at someone who can't view this channel!")
+                    .content("They can't see this channel, so that wouldn't be fair!")
                     .ephemeral(true),
             )
             .await?;
@@ -172,7 +172,9 @@ pub async fn tomato(
     {
         ctx.send(
             poise::CreateReply::default()
-                .content("You are currently opted out of the Tomato Game. Run `/tomato-optout` to jump back in!")
+                .content(
+                    "You're opted out of the Tomato Game. Run `/tomato-optout` to jump back in!",
+                )
                 .ephemeral(true),
         )
         .await?;
@@ -222,7 +224,7 @@ pub async fn tomato(
             None => {
                 ctx.send(
                     poise::CreateReply::default()
-                        .content("Unknown tomato type! Pick one from autocomplete (Regular, Rotten, Spicy, Mystery, or Golden).")
+                        .content("I don't recognize that tomato! Pick one from the list (Regular, Rotten, Spicy, Mystery, or Golden).")
                         .ephemeral(true),
                 )
                 .await?;
@@ -252,7 +254,7 @@ pub async fn tomato(
         ctx.send(
             poise::CreateReply::default()
                 .content(format!(
-                    "⏳ **{target_name}** already has a tomato flying right at them—wait a second!"
+                    "⏳ **{target_name}** already has a tomato headed their way. Give them a second!"
                 ))
                 .ephemeral(true),
         )
@@ -273,10 +275,9 @@ pub async fn tomato(
             })
             .collect();
         let hint = if owned.is_empty() {
-            "Your throwable bag is empty—use `/claim`, `/lootbox`, or `/tomato-shop` to restock!"
-                .to_string()
+            "Your bag is empty! Grab more with `/claim`, `/lootbox`, or `/tomato-shop`.".to_string()
         } else {
-            format!("You currently own: {}.", owned.join(", "))
+            format!("In your bag right now: {}.", owned.join(", "))
         };
         ctx.send(
             poise::CreateReply::default()
@@ -424,7 +425,8 @@ async fn run_throw_rally(
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "You're opted out of the Tomato Game—run `/tomato-optout` to play!".to_string(),
+                    "You're opted out of the Tomato Game. Run `/tomato-optout` to jump back in!"
+                        .to_string(),
                 );
                 continue;
             }
@@ -448,7 +450,7 @@ async fn run_throw_rally(
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "They already have a tomato flying at them—hang tight!".to_string(),
+                    "They already have a tomato flying at them. Hang tight!".to_string(),
                 );
                 continue;
             };
@@ -490,7 +492,7 @@ async fn run_throw_rally(
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "Looks like that tomato was just used—try clicking again or restocking!"
+                    "Looks like you just used that tomato. Try clicking again or grab more!"
                         .to_string(),
                 );
                 continue;

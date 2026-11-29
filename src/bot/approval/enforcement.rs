@@ -166,7 +166,7 @@ async fn run_pronoun_enforcement_once(
                     Color::from_rgb(88, 101, 242),
                     vec![
                         text(format!(
-                            "### 👋 Welcome, <@{}>!\nPlease choose your pronouns below (or use `/pronouns`) to unlock full server access.",
+                            "### 👋 Welcome, <@{}>!\nPick your pronouns below (or run `/pronouns`) to unlock the rest of the server.",
                             user_id.get()
                         )),
                         divider(),
@@ -253,8 +253,8 @@ async fn run_pronoun_enforcement_once(
         .await;
 
         let dm_text = format!(
-            "Hi there! We noticed your nickname on **{}** no longer includes pronouns.\n\n\
-             To regain access right away, please visit {} and click a pronoun button (or run `/pronouns`). Thank you!",
+            "Hey there! Looks like your nickname on **{}** doesn't have pronouns anymore, so your access is paused for now.\n\n\
+             Head to {} and click a pronoun button (or run `/pronouns`) to jump right back in!",
             sweep.guild_name, waiting_room_mention
         );
         let dm_sent = match user_id.create_dm_channel(http).await {
@@ -268,7 +268,7 @@ async fn run_pronoun_enforcement_once(
                 Color::ORANGE,
                 vec![
                     text(format!(
-                        "### 🔄 Action Needed, <@{}>\nYour nickname no longer includes pronouns, so your server access was temporarily paused. Tap a button below (or run `/pronouns`) to restore access right away!",
+                        "### 👋 Quick Pronoun Check, <@{}>\nLooks like your nickname is missing pronouns, so your server access is paused for now. Pick a button below (or run `/pronouns`) to hop right back in!",
                         user_id.get()
                     )),
                     divider(),
@@ -288,7 +288,7 @@ async fn run_pronoun_enforcement_once(
         }
 
         let mod_embed = CreateEmbed::new()
-            .title("🔄 Pronoun Policy Revert")
+            .title("🔄 Missing Pronouns (Reverted)")
             .field(
                 "Member",
                 format!("{display_name} (<@{}>)", user_id.get()),
@@ -303,9 +303,7 @@ async fn run_pronoun_enforcement_once(
                 },
                 true,
             )
-            .description(
-                "Nickname no longer matched server pronoun format; reverted to Unapproved.",
-            )
+            .description("Nickname was missing pronouns, so they were moved back to Unapproved.")
             .color(Color::ORANGE);
         send_mod_log(http, state, guild_id, mod_embed).await;
     }

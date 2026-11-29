@@ -14,14 +14,14 @@ use super::pronouns::{
 };
 use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked};
 
-/// Set or update your server pronouns using interactive buttons or directly via parameter.
+/// Set or update your server pronouns
 #[poise::command(slash_command, guild_only)]
 pub async fn pronouns(
     ctx: BotContext<'_>,
-    #[description = "Optional pronouns to set immediately (e.g., she/her, they/them)"]
+    #[description = "Pronouns to set right away (like she/her or they/them)"]
     #[max_length = 20]
     pronouns: Option<String>,
-    #[description = "Optional preferred name if your nickname would exceed 32 characters"]
+    #[description = "Shorter preferred name to use in your nickname"]
     #[max_length = 24]
     preferred_name: Option<String>,
 ) -> Result<(), BotError> {
@@ -62,13 +62,13 @@ pub async fn pronouns(
         Color::from_rgb(88, 101, 242),
         vec![
             text(format!(
-                "## 🏷️ Set Your Pronouns\n\
-                 Current server display name: **{current_name}**\n\
+                "## 🏷️ Your Pronouns\n\
+                 Current nickname: **{current_name}**\n\
                  {hint_line}"
             )),
             divider(),
             text(
-                "Pick a quick preset below or open **✨ Choose / Custom** for additional pronouns and a preferred name:",
+                "Pick a quick preset below, or hit **✨ Choose / Custom** for more pronouns or a preferred name:",
             ),
             CreateContainerComponent::ActionRow(pronoun_buttons_row()),
         ],
@@ -78,22 +78,22 @@ pub async fn pronouns(
     Ok(())
 }
 
-/// Manually approve a member (optionally updating their pronouns/nickname) — Staff only.
+/// Manually approve a member and optionally set their pronouns (Staff)
 #[poise::command(slash_command, guild_only)]
 pub async fn approve(
     ctx: BotContext<'_>,
     #[description = "Member to approve"] member: Member,
-    #[description = "Optional pronouns to apply to their nickname before approving"]
+    #[description = "Pronouns to add to their nickname before approving"]
     #[max_length = 20]
     pronouns: Option<String>,
-    #[description = "Optional shorter preferred name if nickname exceeds 32 chars"]
+    #[description = "Shorter preferred name if their nickname is too long"]
     #[max_length = 24]
     preferred_name: Option<String>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You need a configured Moderator role or Administrator permissions to approve members.")
+                .content("Only moderators and admins can approve members.")
                 .ephemeral(true),
         )
         .await?;
@@ -102,7 +102,7 @@ pub async fn approve(
     if member.user.bot() {
         ctx.send(
             poise::CreateReply::default()
-                .content("Bots do not need member approval.")
+                .content("Bots don't need approval!")
                 .ephemeral(true),
         )
         .await?;
@@ -150,7 +150,7 @@ pub async fn approve(
     let Some(_guard) =
         ApprovalInFlightGuard::try_acquire(&ctx.data().approvals_in_flight, member.user.id.get())
     else {
-        ctx.say("⏳ An approval for this member is already in progress—please wait a moment.")
+        ctx.say("⏳ I'm already approving this member. Give it a second!")
             .await?;
         return Ok(());
     };
@@ -184,7 +184,7 @@ pub async fn approve(
                 {
                     warn!(user_id = member.user.id.get(), error = %err, "Failed to update nickname during /approve");
                     nick_warning = Some(
-                        "⚠️ Could not update nickname (check bot Manage Nicknames / role hierarchy), proceeding with role approval.\n"
+                        "⚠️ Couldn't update their nickname (check my Manage Nicknames permission and role order), so I'm going ahead with role approval.\n"
                             .to_string(),
                     );
                 } else {
@@ -222,7 +222,7 @@ pub async fn approve(
                 .map(|n| format!(" (nickname set to `{n}`)"))
                 .unwrap_or_default();
             let nit_note = if granted_new_in_town {
-                " and enrolled in **New In Town**"
+                " and added to **New In Town**"
             } else {
                 ""
             };
@@ -245,7 +245,7 @@ pub async fn approve(
     Ok(())
 }
 
-/// Post a permanent pronoun-selection panel in the waiting room (Staff only).
+/// Post the waiting room pronoun panel (Staff)
 #[poise::command(
     slash_command,
     guild_only,
@@ -256,8 +256,9 @@ pub async fn approve(
 )]
 pub async fn setup_waiting_room(
     ctx: BotContext<'_>,
-    #[description = "Optional channel override (defaults to configured waiting room)"]
-    channel: Option<serenity::GuildChannel>,
+    #[description = "Channel to post in (defaults to the waiting room)"] channel: Option<
+        serenity::GuildChannel,
+    >,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
@@ -287,12 +288,12 @@ pub async fn setup_waiting_room(
     .await?;
 
     let note = if fell_back {
-        " *(waiting room channel was not configured, so posted in this channel)*"
+        " *(no waiting room channel is set, so I posted it here)*"
     } else {
         ""
     };
     ctx.say(format!(
-        "✅ Posted permanent pronoun selection panel in <#{}>.{note}",
+        "✅ Posted the pronoun panel in <#{}>.{note}",
         target_channel.get()
     ))
     .await?;

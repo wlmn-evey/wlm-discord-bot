@@ -18,7 +18,7 @@ fn classify_exclusion_target(channel: &GuildChannel) -> Option<(SamExclusionTarg
     }
 }
 
-/// Manage channels and categories excluded from SAM appraisals (Administrator or Bot Owner).
+/// Choose channels and categories for SAM to skip (Admin or Owner).
 #[poise::command(
     slash_command,
     guild_only,
@@ -31,19 +31,16 @@ pub async fn sam_exclude(_ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Exclude a text/announcement channel or category from SAM appraisals.
+/// Skip a text channel, announcement channel, or category in SAM checks.
 #[poise::command(slash_command, guild_only, rename = "add")]
 pub async fn sam_exclude_add(
     ctx: BotContext<'_>,
-    #[description = "Text channel, announcement channel, or category to exclude"]
-    channel: GuildChannel,
+    #[description = "Channel or category for SAM to skip"] channel: GuildChannel,
 ) -> Result<(), BotError> {
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content(
-                    "Administrator or Bot Owner permissions are required to manage SAM exclusions.",
-                )
+                .content("Only server admins or the bot owner can change SAM exclusions.")
                 .ephemeral(true),
         )
         .await?;
@@ -55,7 +52,7 @@ pub async fn sam_exclude_add(
     if channel.base.guild_id != guild_id {
         ctx.send(
             poise::CreateReply::default()
-                .content("Please select a channel or category from this server.")
+                .content("Pick a channel or category in this server.")
                 .ephemeral(true),
         )
         .await?;
@@ -65,7 +62,7 @@ pub async fn sam_exclude_add(
     let Some((target, kind_label)) = classify_exclusion_target(&channel) else {
         ctx.send(
             poise::CreateReply::default()
-                .content("SAM only appraises text/announcement channels and categories—voice, stage, and forum channels are already skipped automatically.")
+                .content("SAM only checks text and announcement channels (voice, stage, and forum channels are already skipped automatically).")
                 .ephemeral(true),
         )
         .await?;
@@ -85,7 +82,7 @@ pub async fn sam_exclude_add(
 
     if !result.changed {
         ctx.say(format!(
-            "ℹ️ {kind_label} **{}** (<#{}>) is already excluded from SAM appraisals.",
+            "ℹ️ The {kind_label} **{}** (<#{}>) is already skipped in SAM checks.",
             channel.base.name,
             channel.id.get()
         ))
@@ -101,7 +98,7 @@ pub async fn sam_exclude_add(
         Some(channel.id.get()),
         ctx.author().id.get(),
         &format!(
-            "Excluded {kind_label} #{} ({}) from SAM appraisals",
+            "Excluded {kind_label} #{} ({}) from SAM checks",
             channel.base.name,
             channel.id.get()
         ),
@@ -109,7 +106,7 @@ pub async fn sam_exclude_add(
     .await;
 
     ctx.say(format!(
-        "✅ Excluded {kind_label} **{}** (<#{}>) from future SAM appraisals. Run `/sam-update` to prune it from the current report.",
+        "✅ SAM will now skip the {kind_label} **{}** (<#{}>). Run `/sam-update` to remove it from the current report.",
         channel.base.name,
         channel.id.get()
     ))
@@ -117,19 +114,16 @@ pub async fn sam_exclude_add(
     Ok(())
 }
 
-/// Re-include a previously excluded channel or category in SAM appraisals.
+/// Include a previously skipped channel or category in SAM again.
 #[poise::command(slash_command, guild_only, rename = "remove")]
 pub async fn sam_exclude_remove(
     ctx: BotContext<'_>,
-    #[description = "Channel or category to remove from the SAM exclusion list"]
-    channel: GuildChannel,
+    #[description = "Channel or category to include again"] channel: GuildChannel,
 ) -> Result<(), BotError> {
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content(
-                    "Administrator or Bot Owner permissions are required to manage SAM exclusions.",
-                )
+                .content("Only server admins or the bot owner can change SAM exclusions.")
                 .ephemeral(true),
         )
         .await?;
@@ -141,7 +135,7 @@ pub async fn sam_exclude_remove(
     if channel.base.guild_id != guild_id {
         ctx.send(
             poise::CreateReply::default()
-                .content("Please select a channel or category from this server.")
+                .content("Pick a channel or category in this server.")
                 .ephemeral(true),
         )
         .await?;
@@ -164,7 +158,7 @@ pub async fn sam_exclude_remove(
 
     if !result.changed {
         ctx.say(format!(
-            "ℹ️ {kind_label} **{}** (<#{}>) is not currently on the SAM exclusion list.",
+            "ℹ️ The {kind_label} **{}** (<#{}>) isn't on the skip list.",
             channel.base.name,
             channel.id.get()
         ))
@@ -180,7 +174,7 @@ pub async fn sam_exclude_remove(
         Some(channel.id.get()),
         ctx.author().id.get(),
         &format!(
-            "Re-included {kind_label} #{} ({}) in SAM appraisals",
+            "Re-included {kind_label} #{} ({}) in SAM checks",
             channel.base.name,
             channel.id.get()
         ),
@@ -188,7 +182,7 @@ pub async fn sam_exclude_remove(
     .await;
 
     ctx.say(format!(
-        "✅ Removed {kind_label} **{}** (<#{}>) from the SAM exclusion list. Run `/sam-update` to appraise it.",
+        "✅ Removed the {kind_label} **{}** (<#{}>) from the skip list. Run `/sam-update` to include it in the report.",
         channel.base.name,
         channel.id.get()
     ))
@@ -196,15 +190,13 @@ pub async fn sam_exclude_remove(
     Ok(())
 }
 
-/// List all channels and categories currently excluded from SAM appraisals.
+/// List channels and categories SAM is currently skipping.
 #[poise::command(slash_command, guild_only, rename = "list")]
 pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content(
-                    "Administrator or Bot Owner permissions are required to manage SAM exclusions.",
-                )
+                .content("Only server admins or the bot owner can view SAM exclusions.")
                 .ephemeral(true),
         )
         .await?;
@@ -266,7 +258,7 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
 
     let embed = CreateEmbed::new()
-        .title("🚫 SAM Appraisal Exclusions")
+        .title("🚫 SAM Skip List")
         .color(Color::DARK_GREY)
         .field(
             format!("Excluded Channels ({})", channels.len()),

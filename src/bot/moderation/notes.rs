@@ -22,19 +22,19 @@ use super::auth::{
     invoker_display_name, is_staff_moderator, member_is_staff_moderator, resolve_live_member,
 };
 
-/// Add a private staff note to any user's profile (including departed members).
+/// Add a private staff note to someone's profile (even if they left).
 #[poise::command(slash_command, guild_only)]
 pub async fn note(
     ctx: BotContext<'_>,
-    #[description = "User to annotate"] user: User,
-    #[description = "Staff note content"]
+    #[description = "Who to leave a note on"] user: User,
+    #[description = "What you want to note"]
     #[max_length = 450]
     text: String,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to add staff notes.")
+                .content("Only moderators can add staff notes.")
                 .ephemeral(true),
         )
         .await?;
@@ -48,7 +48,7 @@ pub async fn note(
     if trimmed.is_empty() {
         ctx.send(
             poise::CreateReply::default()
-                .content("Staff note text cannot be blank.")
+                .content("Please enter a note first.")
                 .ephemeral(true),
         )
         .await?;
@@ -98,12 +98,12 @@ pub async fn note(
     Ok(())
 }
 
-/// View private staff notes for any user (including departed members).
+/// Read private staff notes for someone (even if they left).
 #[poise::command(slash_command, guild_only)]
 pub async fn notes(
     ctx: BotContext<'_>,
-    #[description = "User whose staff notes to inspect"] user: User,
-    #[description = "Page number (10 notes per page)"]
+    #[description = "Who to check notes for"] user: User,
+    #[description = "Page number (10 per page)"]
     #[min = 1]
     #[max = 100]
     page: Option<i64>,
@@ -111,7 +111,7 @@ pub async fn notes(
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to view staff notes.")
+                .content("Only moderators can view staff notes.")
                 .ephemeral(true),
         )
         .await?;
@@ -200,16 +200,16 @@ pub async fn notes(
     Ok(())
 }
 
-/// Delete a staff note by its numeric ID.
+/// Delete a staff note by its ID.
 #[poise::command(slash_command, guild_only)]
 pub async fn delnote(
     ctx: BotContext<'_>,
-    #[description = "ID of the staff note to delete"] id: i64,
+    #[description = "ID of the note to delete"] id: i64,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to delete staff notes.")
+                .content("Only moderators can delete staff notes.")
                 .ephemeral(true),
         )
         .await?;
@@ -222,7 +222,7 @@ pub async fn delnote(
     ctx.defer_ephemeral().await?;
 
     let Some(deleted) = db::notes::delete_note(&ctx.data().pool, guild_id.get(), id).await? else {
-        ctx.say(format!("No staff note found with ID `#{id}`."))
+        ctx.say(format!("Couldn't find a staff note with ID `#{id}`."))
             .await?;
         return Ok(());
     };
@@ -317,7 +317,7 @@ async fn render_modlogs_card<'a>(
                     _ => String::new(),
                 };
                 format!(
-                    "**`{}`**{target} · by <@{}> ({ts}) — {}",
+                    "**`{}`**{target} · by <@{}> ({ts}): {}",
                     r.action,
                     r.moderator_id,
                     truncate_chars(&r.reason, 130)
@@ -356,16 +356,16 @@ async fn render_modlogs_card<'a>(
     ))
 }
 
-/// View combined moderation history (warnings, timeouts, kicks, bans, flags) with live V2 pagination.
+/// Browse mod history (warnings, timeouts, kicks, bans, and flags).
 #[poise::command(slash_command, guild_only)]
 pub async fn modlogs(
     ctx: BotContext<'_>,
-    #[description = "Optional user to filter history by"] user: Option<User>,
-    #[description = "Optional action filter (e.g., warn_red, timeout, kick, ban, flag_red)"]
+    #[description = "Only show logs for this person (optional)"] user: Option<User>,
+    #[description = "Filter by action type (optional)"]
     #[autocomplete = "autocomplete_modlog_actions"]
     #[max_length = 40]
     action: Option<String>,
-    #[description = "Page number (12 entries per page)"]
+    #[description = "Page number (12 per page)"]
     #[min = 1]
     #[max = 100]
     page: Option<i64>,
@@ -373,7 +373,7 @@ pub async fn modlogs(
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to view moderation logs.")
+                .content("Only moderators can view mod logs.")
                 .ephemeral(true),
         )
         .await?;
@@ -457,7 +457,7 @@ pub async fn modlogs(
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
-                "Your moderator permissions changed; please run `/modlogs` again.",
+                "Your moderator permissions changed, so please run `/modlogs` again.",
             );
             revoked = true;
             break;
@@ -490,7 +490,7 @@ pub async fn modlogs(
                 spawn_ephemeral_click_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "Database error refreshing moderation logs; please try again.",
+                    "Couldn't refresh the logs right now. Try again in a moment.",
                 );
             }
         }
@@ -506,7 +506,7 @@ pub async fn modlogs(
     if !still_mod_on_exit {
         edit_v2_deferred(
             ctx,
-            revoked_access_card("Your moderator permissions changed; this view has been closed."),
+            revoked_access_card("Your moderator permissions changed, so this view was closed."),
             CreateAllowedMentions::new(),
         )
         .await;

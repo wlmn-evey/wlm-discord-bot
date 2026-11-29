@@ -84,7 +84,7 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
                         member.user.id.get()
                     ),
                     format!(
-                        "To ensure an inclusive community, we ask all members to display their pronouns in their server nickname.\n{hint_line}"
+                        "Everyone here puts their pronouns in their server nickname so folks know how to refer to you.\n{hint_line}"
                     ),
                 ],
                 member.face(),
@@ -92,7 +92,7 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
             ),
             divider(),
             text(
-                "Tap a preset below or click **✨ Choose / Custom** to set custom pronouns & a preferred name — your full server access unlocks automatically!",
+                "Pick a quick button below, or hit **✨ Choose / Custom** to enter your own pronouns or preferred name. Once you're set, the rest of the server unlocks right away!",
             ),
             CreateContainerComponent::ActionRow(pronoun_buttons_row()),
         ],
@@ -250,18 +250,18 @@ pub async fn on_interaction_create(
 
                     let guide_text = format_hint
                         .as_deref()
-                        .map(|h| format!("**Server pronoun format:** {h}\nChoose a preset below or select **Custom** and type your own."))
+                        .map(|h| format!("**Format:** {h}\nPick a preset below, or choose **Custom** and type your own."))
                         .unwrap_or_else(|| {
-                            "**Example nickname:** `Alex (they/them)`\nChoose a preset below or select **Custom** and enter your own pronouns."
+                            "**Example:** `Alex (they/them)`\nPick a preset below, or choose **Custom** and type your own."
                                 .to_string()
                         });
 
-                    let modal = CreateModal::new(MODAL_CUSTOM, "Set Pronouns & Preferred Name")
+                    let modal = CreateModal::new(MODAL_CUSTOM, "Pronouns & Preferred Name")
                         .components(vec![
                             modal_note(guide_text),
                             modal_radio(
                                 "Pronouns",
-                                "Select a common set, or choose 'Custom' to enter your own below.",
+                                "Pick a preset, or choose Custom to type your own below.",
                                 RADIO_PRONOUNS,
                                 vec![
                                     CreateRadioGroupOption::new("she/her", "she/her"),
@@ -270,27 +270,27 @@ pub async fn on_interaction_create(
                                     CreateRadioGroupOption::new("she/they", "she/they"),
                                     CreateRadioGroupOption::new("he/they", "he/they"),
                                     CreateRadioGroupOption::new("any/all", "any/all"),
-                                    CreateRadioGroupOption::new("Custom — enter below", RADIO_PRONOUNS_CUSTOM)
-                                        .description("Type your own pronouns in the field below"),
+                                    CreateRadioGroupOption::new("Custom (type below)", RADIO_PRONOUNS_CUSTOM)
+                                        .description("Enter your own pronouns in the box below"),
                                 ],
                                 true,
                             ),
                             modal_text_input(
-                                "Custom Pronouns (if Custom selected)",
-                                "Examples: ze/zir, fae/faer, it/its, she/he/they",
+                                "Custom Pronouns",
+                                "Only needed if you picked Custom (e.g. ze/zir, fae/faer, it/its)",
                                 INPUT_PRONOUNS,
                                 InputTextStyle::Short,
-                                Some("e.g., ze/zir, fae/faer".into()),
+                                Some("e.g. ze/zir, fae/faer".into()),
                                 None,
                                 false,
                                 20,
                             ),
                             modal_text_input(
                                 "Preferred Name (optional)",
-                                "Pre-filled with your name — shorten if your nickname exceeds 32 chars",
+                                "Pre-filled with your name. Shorten it here if you'd like a shorter nickname.",
                                 INPUT_PREFERRED_NAME,
                                 InputTextStyle::Short,
-                                Some("Leave as-is or enter a shorter preferred name".into()),
+                                Some("Leave as is, or type a shorter name".into()),
                                 prefill_name,
                                 false,
                                 24,
@@ -339,7 +339,8 @@ async fn handle_pronoun_button(
         let _ = component
             .edit_response(
                 &ctx.http,
-                EditInteractionResponse::new().content("This button can only be used in a server."),
+                EditInteractionResponse::new()
+                    .content("You can only use this button inside a server."),
             )
             .await;
         return;
@@ -380,7 +381,7 @@ async fn handle_pronoun_modal(ctx: &serenity::Context, modal: &ModalInteraction,
             .edit_response(
                 &ctx.http,
                 EditInteractionResponse::new()
-                    .content("This form can only be submitted in a server.")
+                    .content("You can only submit this inside a server.")
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
             .await;
@@ -404,7 +405,7 @@ async fn handle_pronoun_modal(ctx: &serenity::Context, modal: &ModalInteraction,
                         &ctx.http,
                         EditInteractionResponse::new()
                             .content(
-                                "You selected **Custom** pronouns—please enter your pronouns in the Custom Pronouns field (for example: `ze/zir`).",
+                                "You picked **Custom**, so type your pronouns into the Custom Pronouns box (like `ze/zir`).",
                             )
                             .allowed_mentions(CreateAllowedMentions::new()),
                     )
@@ -416,7 +417,7 @@ async fn handle_pronoun_modal(ctx: &serenity::Context, modal: &ModalInteraction,
                     .edit_response(
                         &ctx.http,
                         EditInteractionResponse::new()
-                            .content("Invalid pronoun preset selection—please try again.")
+                            .content("Something went wrong with that selection. Please try again!")
                             .allowed_mentions(CreateAllowedMentions::new()),
                     )
                     .await;

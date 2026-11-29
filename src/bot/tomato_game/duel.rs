@@ -68,8 +68,8 @@ async fn edit_clear(http: &serenity::Http, msg: &mut serenity::Message, text: im
 #[poise::command(slash_command, guild_only, rename = "tomato-duel", user_cooldown = 10)]
 pub async fn tomato_duel(
     ctx: BotContext<'_>,
-    #[description = "Opponent to challenge"] opponent: Member,
-    #[description = "Optional Tomato Coin wager (0–500, defaults to 50)"]
+    #[description = "Who to challenge"] opponent: Member,
+    #[description = "Coin wager (0–500, defaults to 50)"]
     #[min = 0]
     #[max = 500]
     wager: Option<i64>,
@@ -83,7 +83,7 @@ pub async fn tomato_duel(
     if opponent.user.id == challenger.id {
         ctx.send(
             poise::CreateReply::default()
-                .content("You can't duel yourself—find a worthy rival!")
+                .content("You can't duel yourself! Find a worthy rival.")
                 .ephemeral(true),
         )
         .await?;
@@ -92,7 +92,7 @@ pub async fn tomato_duel(
     if opponent.user.bot() {
         ctx.send(
             poise::CreateReply::default()
-                .content("Bots have unfair silicon reflexes—challenge a human instead!")
+                .content("Bots have unfair reflexes! Challenge a human instead.")
                 .ephemeral(true),
         )
         .await?;
@@ -124,7 +124,7 @@ pub async fn tomato_duel(
         if !can_view {
             ctx.send(
                 poise::CreateReply::default()
-                    .content("Your opponent can't view this channel!")
+                    .content("Your opponent can't see this channel!")
                     .ephemeral(true),
             )
             .await?;
@@ -142,7 +142,7 @@ pub async fn tomato_duel(
     if c_stats.as_ref().is_some_and(|s| s.opted_out) {
         ctx.send(
             poise::CreateReply::default()
-                .content("You are opted out of the Tomato Game. Run `/tomato-optout` first!")
+                .content("You're opted out of the Tomato Game. Run `/tomato-optout` first!")
                 .ephemeral(true),
         )
         .await?;
@@ -191,7 +191,7 @@ pub async fn tomato_duel(
     else {
         ctx.send(
             poise::CreateReply::default()
-                .content("One of you is already in an active duel—wait for it to wrap up!")
+                .content("One of you is already in a duel. Wait for it to wrap up!")
                 .ephemeral(true),
         )
         .await?;
@@ -203,7 +203,7 @@ pub async fn tomato_duel(
     let wager_label = if wager > 0 {
         format!(" for **{wager} Tomato Coins**")
     } else {
-        " *(friendly showdown — unranked)*".to_string()
+        " *(friendly match, no coins on the line)*".to_string()
     };
 
     let accept_id = format!("duel_accept_{}", ctx.id());
@@ -251,7 +251,7 @@ pub async fn tomato_duel(
     loop {
         let click = tokio::select! {
             _ = state.shutdown.cancelled() => {
-                edit_clear(ctx.http(), &mut msg, "⚙️ Bot restarting—duel challenge cancelled.").await;
+                edit_clear(ctx.http(), &mut msg, "⚙️ Bot's restarting, so this duel was cancelled.").await;
                 return Ok(());
             }
             res = tokio::time::timeout_at(c_deadline, challenge_stream.next()) => res.ok().flatten(),
@@ -301,7 +301,7 @@ pub async fn tomato_duel(
         edit_clear(
             ctx.http(),
             &mut msg,
-            "🛡️ Duel cancelled—one of the duelists opted out of the Tomato Game.",
+            "🛡️ Duel cancelled because one of the duelists opted out of the Tomato Game.",
         )
         .await;
         return Ok(());
@@ -313,7 +313,7 @@ pub async fn tomato_duel(
             ctx.http(),
             &mut msg,
             format!(
-                "💸 Duel cancelled—one of the duelists no longer has **{wager} Tomato Coins** to cover the wager."
+                "💸 Duel cancelled because one of the duelists doesn't have **{wager} Tomato Coins** anymore."
             ),
         )
         .await;
@@ -363,7 +363,7 @@ pub async fn tomato_duel(
             _ = state.shutdown.cancelled() => {
                 let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
                 let note = if wager > 0 { " Wagers refunded." } else { "" };
-                edit_clear(ctx.http(), &mut msg, format!("⚙️ Bot restarting—duel cancelled.{note}")).await;
+                edit_clear(ctx.http(), &mut msg, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}")).await;
                 return Ok(());
             }
             res = tokio::time::timeout_at(suspense_end, hold_stream.next()) => res.ok().flatten(),
@@ -396,7 +396,7 @@ pub async fn tomato_duel(
                         ctx.http(),
                         comp,
                         &mut msg,
-                        "⚠️ Duel settlement failed—wagers refunded.",
+                        "⚠️ Something went wrong finishing the duel, so all wagers were refunded.",
                     )
                     .await;
                     return Err(err.into());
@@ -435,7 +435,7 @@ pub async fn tomato_duel(
             ctx.http(),
             EditMessage::new()
                 .content(format!(
-                    "🍅🔥 **DRAW!!** **{c_name}** vs **{o_name}** — FIRST CLICK WINS!"
+                    "🍅🔥 **DRAW!!** **{c_name}** vs **{o_name}**! FIRST CLICK WINS!"
                 ))
                 .components(vec![draw_row])
                 .allowed_mentions(CreateAllowedMentions::new()),
@@ -453,7 +453,7 @@ pub async fn tomato_duel(
             _ = state.shutdown.cancelled() => {
                 let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
                 let note = if wager > 0 { " Wagers refunded." } else { "" };
-                edit_clear(ctx.http(), &mut msg, format!("⚙️ Bot restarting—duel cancelled.{note}")).await;
+                edit_clear(ctx.http(), &mut msg, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}")).await;
                 return Ok(());
             }
             res = tokio::time::timeout_at(draw_end, draw_stream.next()) => res.ok().flatten(),
@@ -487,7 +487,7 @@ pub async fn tomato_duel(
                         ctx.http(),
                         comp,
                         &mut msg,
-                        "⚠️ Duel settlement failed—wagers refunded.",
+                        "⚠️ Something went wrong finishing the duel, so all wagers were refunded.",
                     )
                     .await;
                     return Err(err.into());
@@ -510,7 +510,7 @@ pub async fn tomato_duel(
             spawn_ephemeral_notice(
                 ctx.serenity_context().http.clone(),
                 late,
-                "Too slow—the duel just finished!".to_string(),
+                "Too slow, the duel just finished!".to_string(),
             );
         }
         return Ok(());
@@ -518,14 +518,14 @@ pub async fn tomato_duel(
 
     let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
     let refund_note = if wager > 0 {
-        "—wagers refunded."
+        " Wagers refunded."
     } else {
-        "—nobody loses coins."
+        " Nobody loses any coins."
     };
     edit_clear(
         ctx.http(),
         &mut msg,
-        format!("🤷 **DRAW!** Neither **{c_name}** nor **{o_name}** threw in time{refund_note}"),
+        format!("🤷 **DRAW!** Neither **{c_name}** nor **{o_name}** threw in time.{refund_note}"),
     )
     .await;
     Ok(())

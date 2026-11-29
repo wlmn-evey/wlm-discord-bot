@@ -17,7 +17,7 @@ const JOB_DAILY_SAM: &str = "daily_sam_appraisal";
 
 #[derive(Debug, Error)]
 pub enum SamError {
-    #[error("A SAM channel appraisal is already in progress.")]
+    #[error("A SAM appraisal is already running.")]
     AlreadyRunning,
     #[error("{0}")]
     Other(#[from] anyhow::Error),
@@ -142,7 +142,7 @@ pub async fn run_sam_appraisal(
                                 .get(&pid)
                                 .map(|cat| cat.base.name.to_string())
                         })
-                        .unwrap_or_else(|| "N/A".to_string());
+                        .unwrap_or_else(|| "Uncategorized".to_string());
 
                     let has_topic = c
                         .topic

@@ -8,7 +8,7 @@ use crate::serde_snowflake::{normalize_reason, parse_snowflake};
 
 use super::auth::{check_hierarchy, send_mod_log};
 
-/// Kick a member from the server (DMs member before kicking so the notice can actually be delivered).
+/// Kick a member from the server (and optionally DM them first).
 #[poise::command(
     slash_command,
     guild_only,
@@ -19,10 +19,10 @@ use super::auth::{check_hierarchy, send_mod_log};
 pub async fn kick(
     ctx: BotContext<'_>,
     #[description = "Member to kick"] member: Member,
-    #[description = "Reason for kicking the member"]
+    #[description = "Why they're being kicked"]
     #[max_length = 450]
     reason: String,
-    #[description = "Send a DM before kicking (default: true)"] notify: Option<bool>,
+    #[description = "DM them before kicking (default: true)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
@@ -44,7 +44,7 @@ pub async fn kick(
 
     // DM BEFORE kicking so the bot still shares a mutual guild with the member.
     let dm_status = if !notify.unwrap_or(true) {
-        "Skipped (notify=false)"
+        "Skipped"
     } else {
         let sent = match member.user.id.create_dm_channel(ctx.http()).await {
             Ok(dm) => dm
@@ -52,9 +52,7 @@ pub async fn kick(
                 .widen()
                 .say(
                     ctx.http(),
-                    format!(
-                        "You have been kicked from **{guild_name}**.\n**Reason:** {safe_reason}"
-                    ),
+                    format!("You've been kicked from **{guild_name}**.\n**Reason:** {safe_reason}"),
                 )
                 .await
                 .is_ok(),
@@ -63,7 +61,7 @@ pub async fn kick(
         if sent {
             "DM sent"
         } else {
-            "Could not DM (DMs disabled)"
+            "Couldn't DM (DMs off)"
         }
     };
 
@@ -72,7 +70,7 @@ pub async fn kick(
         .await
     {
         error!(user_id = member.user.id.get(), error = %err, "Failed to kick member");
-        ctx.say("Could not kick member—verify the bot has Kick Members permission.")
+        ctx.say("Couldn't kick them. Make sure I have Kick Members permission and a higher role.")
             .await?;
         return Ok(());
     }
@@ -102,14 +100,14 @@ pub async fn kick(
     send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     ctx.say(format!(
-        "👢 Kicked **{}**. {dm_status}.",
+        "👢 Kicked **{}** · {dm_status}.",
         member.display_name()
     ))
     .await?;
     Ok(())
 }
 
-/// Ban a user from the server (works even if the user has already left the server).
+/// Ban someone from the server (also works by user ID if they left).
 #[poise::command(
     slash_command,
     guild_only,
@@ -119,16 +117,15 @@ pub async fn kick(
 )]
 pub async fn ban(
     ctx: BotContext<'_>,
-    #[description = "User to ban (supports users who already left via ID)"] user: User,
-    #[description = "Reason for banning the user"]
+    #[description = "Who to ban (works by user ID if they left)"] user: User,
+    #[description = "Why they're being banned"]
     #[max_length = 450]
     reason: String,
-    #[description = "Days of recent messages to delete (0–7)"]
+    #[description = "Days of recent messages to delete (0-7)"]
     #[min = 0]
     #[max = 7]
     delete_days: Option<u8>,
-    #[description = "Attempt to DM before banning if still in server (default: true)"]
-    notify: Option<bool>,
+    #[description = "DM them first if they're still here (default: true)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
@@ -136,7 +133,7 @@ pub async fn ban(
     if user.id == ctx.author().id {
         ctx.send(
             poise::CreateReply::default()
-                .content("You cannot ban yourself.")
+                .content("You can't ban yourself.")
                 .ephemeral(true),
         )
         .await?;
@@ -145,7 +142,7 @@ pub async fn ban(
     if user.id == ctx.framework().bot_id() {
         ctx.send(
             poise::CreateReply::default()
-                .content("You cannot ban the bot.")
+                .content("You can't ban this bot.")
                 .ephemeral(true),
         )
         .await?;
@@ -165,7 +162,7 @@ pub async fn ban(
         }
         Err(err) => {
             warn!(user_id = user.id.get(), error = %err, "Failed to verify target membership before /ban");
-            ctx.say("Could not verify that user's current server membership and role hierarchy due to a Discord API error. Please try again.")
+            ctx.say("Couldn't check their server roles right now because of a Discord hiccup. Try again in a moment.")
                 .await?;
             return Ok(());
         }
@@ -191,9 +188,9 @@ pub async fn ban(
 
     let dm_status = if !notify.unwrap_or(true) || current_member.is_none() {
         if current_member.is_none() {
-            "User not in server (hackban)"
+            "Not in server (banned by ID)"
         } else {
-            "Skipped (notify=false)"
+            "Skipped"
         }
     } else {
         let sent = match user.id.create_dm_channel(ctx.http()).await {
@@ -202,9 +199,7 @@ pub async fn ban(
                 .widen()
                 .say(
                     ctx.http(),
-                    format!(
-                        "You have been banned from **{guild_name}**.\n**Reason:** {safe_reason}"
-                    ),
+                    format!("You've been banned from **{guild_name}**.\n**Reason:** {safe_reason}"),
                 )
                 .await
                 .is_ok(),
@@ -213,7 +208,7 @@ pub async fn ban(
         if sent {
             "DM sent"
         } else {
-            "Could not DM (DMs disabled)"
+            "Couldn't DM (DMs off)"
         }
     };
 
@@ -227,7 +222,7 @@ pub async fn ban(
         .await
     {
         error!(user_id = user.id.get(), error = %err, "Failed to ban user");
-        ctx.say("Could not ban user—verify the bot has Ban Members permission.")
+        ctx.say("Couldn't ban them. Make sure I have Ban Members permission and a higher role.")
             .await?;
         return Ok(());
     }
@@ -260,24 +255,25 @@ pub async fn ban(
         .field("DM Notice", dm_status, true)
         .field("Reason", &safe_reason, false);
     if dmd > 0 {
-        log_embed = log_embed.field("Message Purge", format!("{dmd} day(s)"), true);
+        let day_word = if dmd == 1 { "day" } else { "days" };
+        log_embed = log_embed.field("Message Purge", format!("{dmd} {day_word}"), true);
     }
     send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     let purge_note = if dmd > 0 {
-        format!(" (purged {dmd}d of messages)")
+        format!(", deleted {dmd}d of messages")
     } else {
         String::new()
     };
     ctx.say(format!(
-        "🔨 Banned **{display_name}** (`{}`){purge_note}. {dm_status}.",
+        "🔨 Banned **{display_name}** (`{}`){purge_note} · {dm_status}.",
         user.id.get()
     ))
     .await?;
     Ok(())
 }
 
-/// Unban a user by their Discord user ID.
+/// Unban someone by their Discord user ID.
 #[poise::command(
     slash_command,
     guild_only,
@@ -287,8 +283,8 @@ pub async fn ban(
 )]
 pub async fn unban(
     ctx: BotContext<'_>,
-    #[description = "Discord User ID to unban"] user_id: String,
-    #[description = "Reason for unbanning"]
+    #[description = "Discord user ID to unban"] user_id: String,
+    #[description = "Why you're unbanning them (optional)"]
     #[max_length = 450]
     reason: Option<String>,
 ) -> Result<(), BotError> {
@@ -300,7 +296,7 @@ pub async fn unban(
         Err(msg) => {
             ctx.send(
                 poise::CreateReply::default()
-                    .content(format!("Invalid user ID: {msg}"))
+                    .content(format!("That doesn't look like a valid user ID: {msg}"))
                     .ephemeral(true),
             )
             .await?;
@@ -322,7 +318,7 @@ pub async fn unban(
     {
         error!(user_id = uid.get(), error = %err, "Failed to unban user");
         ctx.say(format!(
-            "Could not unban `{}` — verify the user is currently banned and the bot has Ban Members permission.",
+            "Couldn't unban `{}`. Double-check that they're currently banned and I have Ban Members permission.",
             uid.get()
         ))
         .await?;

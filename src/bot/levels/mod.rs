@@ -134,7 +134,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         .title("✨ Level Up!")
         .thumbnail(avatar_url, None)
         .description(format!(
-            "Congratulations **{display_name}**! You reached **Level {}** (`{} total XP`).",
+            "Way to go, **{display_name}**! You just hit **Level {}** (`{} XP` total).",
             outcome.new_level, outcome.total_xp
         ))
         .color(Color::GOLD);
@@ -166,13 +166,11 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     }
 }
 
-/// Check your (or another member's) XP, level, server rank, and message count.
+/// Check your (or someone else's) level, rank, and XP
 #[poise::command(slash_command, guild_only)]
 pub async fn rank(
     ctx: BotContext<'_>,
-    #[description = "Member whose rank you want to inspect (defaults to yourself)"] member: Option<
-        Member,
-    >,
+    #[description = "Member to check (leave blank for yourself)"] member: Option<Member>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
@@ -243,7 +241,12 @@ pub async fn rank(
             )),
             divider(),
             text(format!(
-                "-# 💬 {msg_count} tracked messages · Earn 15–25 XP per minute while chatting"
+                "-# 💬 {msg_count} {} · Earn 15–25 XP a minute just by chatting",
+                if msg_count == 1 {
+                    "message"
+                } else {
+                    "messages"
+                }
             )),
         ],
     );
@@ -271,9 +274,9 @@ async fn render_xp_leaderboard<'a>(
 
     let body = if entries.is_empty() {
         if current_page == 1 {
-            "No XP has been earned yet—start chatting to climb the leaderboard!".to_string()
+            "Nobody's on the board yet. Start chatting to grab the #1 spot!".to_string()
         } else {
-            format!("No entries found on page {current_page} (total pages: {total_pages}).")
+            format!("Nothing on page {current_page} (there are {total_pages} pages total).")
         }
     } else {
         let joined = entries
@@ -291,16 +294,21 @@ async fn render_xp_leaderboard<'a>(
                     .get(&row.user_id)
                     .map(|name| format!("**{name}**"))
                     .unwrap_or_else(|| format!("<@{}>", row.user_id));
-                format!("{medal}{label} — Level **{}** (`{} XP`)", row.level, row.xp)
+                format!("{medal}{label} · Level **{}** (`{} XP`)", row.level, row.xp)
             })
             .collect::<Vec<_>>()
             .join("\n");
         safe_v2_text(&joined, 3_300)
     };
 
+    let member_word = if total_ranked == 1 {
+        "member"
+    } else {
+        "members"
+    };
     let subtitle = match caller_rank {
         Some(r) => format!("Your Rank: **#{r}** of {total_ranked}"),
-        None => format!("{total_ranked} ranked member(s)"),
+        None => format!("{total_ranked} ranked {member_word}"),
     };
 
     let mut children = vec![
@@ -331,11 +339,11 @@ async fn render_xp_leaderboard<'a>(
     ))
 }
 
-/// View the interactive V2 server XP leaderboard.
+/// See the server XP leaderboard
 #[poise::command(slash_command, guild_only)]
 pub async fn leaderboard(
     ctx: BotContext<'_>,
-    #[description = "Leaderboard page number (10 members per page)"]
+    #[description = "Page to start on (10 members per page)"]
     #[min = 1]
     #[max = 10000]
     page: Option<i64>,
@@ -401,7 +409,7 @@ pub async fn leaderboard(
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
-                "Run `/leaderboard` to page through your own view!",
+                "Run `/leaderboard` to browse your own copy!",
             );
             continue;
         }
@@ -432,7 +440,7 @@ pub async fn leaderboard(
                 spawn_ephemeral_click_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "Database error loading leaderboard; please try again.",
+                    "Couldn't load that page right now. Try again in a moment!",
                 );
             }
         }

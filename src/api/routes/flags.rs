@@ -9,7 +9,7 @@ use serenity::model::id::GuildId;
 use super::entities::{WarningDto, enrich_warning_rows};
 use super::{internal_db_error, parse_optional_snowflake};
 use crate::api::auth::{ApiError, ModeratorAuth};
-use crate::bot::moderation::{resolve_flag_button_row, send_mod_log_with_components};
+use crate::bot::moderation::{resolve_item_button_row, send_mod_log_with_components};
 use crate::db;
 use crate::db::warnings::WarningFilter;
 use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
@@ -201,11 +201,16 @@ pub async fn resolve_flag(
         ));
     }
 
+    let (kind, kind_lower) = if existing.user_id.is_some() {
+        ("Warning", "warning")
+    } else {
+        ("Flag", "flag")
+    };
     let target_uid = existing.user_id.and_then(from_db_id).map(|n| n.get());
     let target_cid = existing.channel_id.and_then(from_db_id).map(|n| n.get());
     let audit_msg = match &cleaned_note {
-        Some(n) => format!("Resolved flag/warning #{flag_id} via dashboard: {n}"),
-        None => format!("Resolved flag/warning #{flag_id} via dashboard"),
+        Some(n) => format!("Resolved {kind_lower} #{flag_id} via dashboard: {n}"),
+        None => format!("Resolved {kind_lower} #{flag_id} via dashboard"),
     };
     let _ = db::moderation::record_action(
         &state.pool,
@@ -221,7 +226,7 @@ pub async fn resolve_flag(
     post_dashboard_flag_log(
         &state,
         gid,
-        format!("✅ Flag/Warning #{flag_id} Resolved (Dashboard)"),
+        format!("✅ {kind} #{flag_id} Resolved (Dashboard)"),
         Color::DARK_GREEN,
         "Resolved By",
         &format_staff_actor(&staff.display_name, staff_uid),
@@ -281,6 +286,11 @@ pub async fn reopen_flag(
         ));
     }
 
+    let (kind, kind_lower) = if existing.user_id.is_some() {
+        ("Warning", "warning")
+    } else {
+        ("Flag", "flag")
+    };
     let target_uid = existing.user_id.and_then(from_db_id).map(|n| n.get());
     let target_cid = existing.channel_id.and_then(from_db_id).map(|n| n.get());
     let _ = db::moderation::record_action(
@@ -290,14 +300,14 @@ pub async fn reopen_flag(
         target_uid,
         target_cid,
         staff_uid,
-        &format!("Reopened flag/warning #{flag_id} via dashboard"),
+        &format!("Reopened {kind_lower} #{flag_id} via dashboard"),
     )
     .await;
 
     post_dashboard_flag_log(
         &state,
         gid,
-        format!("🔁 Flag/Warning #{flag_id} Reopened (Dashboard)"),
+        format!("🔁 {kind} #{flag_id} Reopened (Dashboard)"),
         Color::ORANGE,
         "Reopened By",
         &format_staff_actor(&staff.display_name, staff_uid),
@@ -336,6 +346,11 @@ pub async fn delete_flag(
         .map_err(|err| internal_db_error("soft_delete_warning", err))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Flag or warning not found."))?;
 
+    let (kind, kind_lower) = if deleted.user_id.is_some() {
+        ("Warning", "warning")
+    } else {
+        ("Flag", "flag")
+    };
     let target_uid = deleted.user_id.and_then(from_db_id).map(|n| n.get());
     let target_cid = deleted.channel_id.and_then(from_db_id).map(|n| n.get());
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
@@ -346,16 +361,16 @@ pub async fn delete_flag(
         target_uid,
         target_cid,
         staff_uid,
-        &format!("Deleted flag/warning #{flag_id} via dashboard"),
+        &format!("Deleted {kind_lower} #{flag_id} via dashboard"),
     )
     .await;
 
     post_dashboard_flag_log(
         &state,
         gid,
-        format!("🗑️ Warning/Flag #{flag_id} Removed (Dashboard)"),
+        format!("🗑️ {kind} #{flag_id} Deleted (Dashboard)"),
         Color::DARK_GREY,
-        "Removed By",
+        "Deleted By",
         &format_staff_actor(&staff.display_name, staff_uid),
         target_uid,
         target_cid,
@@ -420,7 +435,7 @@ async fn post_dashboard_flag_log(
         embed = embed.field("Resolution Note", n, false);
     }
     let components = resolve_button_flag_id
-        .map(|fid| vec![resolve_flag_button_row(fid)])
+        .map(|fid| vec![resolve_item_button_row(fid, target_uid.is_some())])
         .unwrap_or_default();
     send_mod_log_with_components(&handle.http, state, GuildId::new(gid), embed, components).await;
 }

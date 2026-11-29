@@ -48,7 +48,7 @@ fn board_from_key(key: &str) -> TomatoStatField {
     }
 }
 
-/// View the tomato game leaderboards.
+/// See the Tomato Game leaderboards
 #[poise::command(
     slash_command,
     guild_only,
@@ -59,7 +59,7 @@ pub async fn tomatoleaderboard(_ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Top tomato throwers.
+/// Most tomatoes thrown
 #[poise::command(slash_command, guild_only)]
 pub async fn thrown(
     ctx: BotContext<'_>,
@@ -71,7 +71,7 @@ pub async fn thrown(
     send_leaderboard(ctx, TomatoStatField::TomatoesThrown, page.unwrap_or(1)).await
 }
 
-/// Top most accurate throwers.
+/// Most tomatoes landed
 #[poise::command(slash_command, guild_only)]
 pub async fn landed(
     ctx: BotContext<'_>,
@@ -83,7 +83,7 @@ pub async fn landed(
     send_leaderboard(ctx, TomatoStatField::TomatoesLanded, page.unwrap_or(1)).await
 }
 
-/// Top most pelted members.
+/// Most times hit by tomatoes
 #[poise::command(slash_command, guild_only)]
 pub async fn hit(
     ctx: BotContext<'_>,
@@ -95,7 +95,7 @@ pub async fn hit(
     send_leaderboard(ctx, TomatoStatField::TimesHit, page.unwrap_or(1)).await
 }
 
-/// Top best dodgers.
+/// Most tomatoes dodged
 #[poise::command(slash_command, guild_only)]
 pub async fn dodged(
     ctx: BotContext<'_>,
@@ -107,7 +107,7 @@ pub async fn dodged(
     send_leaderboard(ctx, TomatoStatField::TomatoesDodged, page.unwrap_or(1)).await
 }
 
-/// Richest Tomato Coin holders.
+/// Richest Tomato Coin holders
 #[poise::command(slash_command, guild_only)]
 pub async fn coins(
     ctx: BotContext<'_>,
@@ -119,7 +119,7 @@ pub async fn coins(
     send_leaderboard(ctx, TomatoStatField::Coins, page.unwrap_or(1)).await
 }
 
-/// Fastest reflex catchers (Perfect Catches).
+/// Most Perfect Catches
 #[poise::command(slash_command, guild_only)]
 pub async fn catches(
     ctx: BotContext<'_>,
@@ -131,7 +131,7 @@ pub async fn catches(
     send_leaderboard(ctx, TomatoStatField::PerfectCatches, page.unwrap_or(1)).await
 }
 
-/// Longest consecutive hit streaks.
+/// Longest hit streaks
 #[poise::command(slash_command, guild_only)]
 pub async fn streaks(
     ctx: BotContext<'_>,
@@ -168,7 +168,7 @@ async fn render_tomato_board<'a>(
         if current_page == 1 {
             "The leaderboard is empty! Start throwing tomatoes!".to_string()
         } else {
-            format!("No entries on page {current_page} (total pages: {total_pages}).")
+            format!("Nothing on page {current_page} (there are {total_pages} pages total).")
         }
     } else {
         let lines = board
@@ -187,16 +187,17 @@ async fn render_tomato_board<'a>(
                     .get(&stats.user_id)
                     .map(|name| format!("**{name}**"))
                     .unwrap_or_else(|| format!("<@{}>", stats.user_id));
-                format!("{badge} {label} — **{value}** {unit_label}")
+                format!("{badge} {label} · **{value}** {unit_label}")
             })
             .collect::<Vec<_>>()
             .join("\n");
         safe_v2_text(&lines, 3_200)
     };
 
+    let player_word = if total == 1 { "player" } else { "players" };
     let rank_note = match caller_rank {
         Some(r) => format!("Your Rank: **#{r}** of {total}"),
-        None => format!("{total} ranked player(s)"),
+        None => format!("{total} ranked {player_word}"),
     };
 
     let mut children = vec![
@@ -241,7 +242,7 @@ async fn render_tomato_board<'a>(
                 total_pages,
             ));
         }
-        children.push(text("-# Controls close after 2m idle."));
+        children.push(text("-# Menu expires after 2m."));
     } else {
         children.push(text(format!(
             "-# Page {current_page} of {total_pages} · Run `/tomatoleaderboard` to browse again."
@@ -322,7 +323,7 @@ async fn send_leaderboard(
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
-                "Run `/tomatoleaderboard` to browse your own view!",
+                "Run `/tomatoleaderboard` to browse your own copy!",
             );
             continue;
         }
@@ -362,7 +363,7 @@ async fn send_leaderboard(
                 spawn_ephemeral_click_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "Database error loading leaderboard; please try again.",
+                    "Couldn't load the leaderboard right now. Try again in a moment!",
                 );
             }
         }
@@ -383,13 +384,11 @@ async fn send_leaderboard(
     Ok(())
 }
 
-/// View your (or another member's) detailed Tomato Game stats, title, streaks, and fastest catch.
+/// Check your (or someone else's) Tomato Game stats, title, and streaks
 #[poise::command(slash_command, guild_only)]
 pub async fn tomatostats(
     ctx: BotContext<'_>,
-    #[description = "Member whose tomato stats to inspect (defaults to yourself)"] member: Option<
-        Member,
-    >,
+    #[description = "Member to check (leave blank for yourself)"] member: Option<Member>,
 ) -> Result<(), BotError> {
     if !ensure_configured_guild(ctx).await? {
         return Ok(());
@@ -502,9 +501,11 @@ pub async fn tomatostats(
 
     let milestone_str = match next_ms {
         Some(target) if target > msg_count => {
-            format!("{} chat msgs until next bonus reward", target - msg_count)
+            let left = target - msg_count;
+            let msg_word = if left == 1 { "message" } else { "messages" };
+            format!("{left} chat {msg_word} until your next bonus drop")
         }
-        _ => "Chat with 5+ words to earn random coin/lootbox drops!".to_string(),
+        _ => "Chat with 5+ words to earn random coin and lootbox drops!".to_string(),
     };
 
     let card = container(

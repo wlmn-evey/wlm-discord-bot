@@ -13,7 +13,7 @@ use super::{
     DODGE_COINS, LOOTBOX_COST, TomatoKind, ensure_configured_guild, roll_range, roll_unit,
 };
 
-/// Learn how the Tomato Game works: rules, item effects, streaks, shop, duels & odds.
+/// See Tomato Game rules, items, streaks, duels, and lootbox odds
 #[poise::command(slash_command, guild_only, rename = "tomato-info")]
 pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !ensure_configured_guild(ctx).await? {
@@ -28,15 +28,15 @@ pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
         .field(
             "Getting Started & Earning Coins",
             format!(
-                "• `/claim` — Free starter pack: **5 Regular Tomatoes + {STARTER_COINS} coins**\n\
-                 • `/daily` — **75–125 coins** every {DAILY_COOLDOWN_HOURS}h + **+10/day streak bonus** (up to +100, 48h grace) & a **free bonus lootbox every 7 days!**\n\
-                 • Active chatting (5+ words, 45s cooldown) drops **15–35 coins** or a free lootbox every 15–30 messages!"
+                "• `/claim` · Free starter pack: **5 Regular Tomatoes + {STARTER_COINS} coins**\n\
+                 • `/daily` · **75–125 coins** every {DAILY_COOLDOWN_HOURS}h + **+10/day streak bonus** (up to +100, 48h grace) & a **free bonus lootbox every 7 days!**\n\
+                 • Chatting (5+ words, 45s cooldown) drops **15–35 coins** or a free lootbox every 15–30 messages!"
             ),
             false,
         )
         .field(
             format!(
-                "Lootboxes (`/lootbox` — {LOOTBOX_COST} coins, guaranteed Golden every {GOLDEN_PITY_THRESHOLD})"
+                "Lootboxes (`/lootbox` · {LOOTBOX_COST} coins, Golden guaranteed every {GOLDEN_PITY_THRESHOLD})"
             ),
             "• **55%** 🍅 Regular Tomato (8s dodge, +15 coins on hit)\n\
              • **22%** 🤢 Rotten Tomato (5s dodge, 10% backfire, +25 coins)\n\
@@ -77,10 +77,10 @@ pub async fn claim(ctx: BotContext<'_>) -> Result<(), BotError> {
         db::tomato::claim_starter_tomatoes(&ctx.data().pool, ctx.author().id.get()).await?;
     let msg = if claimed {
         format!(
-            "🍅 You received **5 Regular Tomatoes** and **{STARTER_COINS} Tomato Coins**! Use `/inventory` to check your bag or `/tomato` to throw one."
+            "🍅 You got **5 Regular Tomatoes** and **{STARTER_COINS} Tomato Coins**! Check `/inventory` to see your bag or `/tomato` to toss one."
         )
     } else {
-        "You have already claimed your starter pack. Use `/daily` to build your streak and `/lootbox` or `/tomato-shop` to stock up!".to_string()
+        "You already claimed your starter pack! Grab coins with `/daily`, or stock up with `/lootbox` and `/tomato-shop`.".to_string()
     };
     ctx.say(msg).await?;
     Ok(())
@@ -133,7 +133,7 @@ pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
                 }
             };
             format!(
-                "🎉 You received **{reward} Tomato Coins**{bonus_note}!\n\
+                "🎉 You got **{reward} Tomato Coins**{bonus_note}!\n\
                  🔥 Daily Streak: **Day {streak}** (Best: {best_streak}){weekly_note}\n\
                  💰 New balance: **{new_balance} coins**."
             )
@@ -168,13 +168,10 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
     let pity = stats.as_ref().map(|s| s.lootbox_pity).unwrap_or(0);
     let can_buy = coins / LOOTBOX_COST;
     let lootbox_hint = if can_buy > 0 {
-        format!(
-            "You can buy up to **{can_buy}** lootbox(es) with `/lootbox` or browse `/tomato-shop`."
-        )
+        let box_word = if can_buy == 1 { "lootbox" } else { "lootboxes" };
+        format!("Enough for **{can_buy}** {box_word} with `/lootbox`, or check out `/tomato-shop`.")
     } else {
-        format!(
-            "Lootboxes cost {LOOTBOX_COST} coins — run `/daily` or dodge tomatoes to earn more!"
-        )
+        format!("Lootboxes cost {LOOTBOX_COST} coins. Run `/daily` or dodge tomatoes to earn more!")
     };
     let daily_status = match stats
         .as_ref()
@@ -203,7 +200,7 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Buy one or more tomato lootboxes (100 Tomato Coins each; guaranteed Golden every 15 boxes!).
+/// Open tomato lootboxes (100 coins each, Golden guaranteed every 15!)
 #[poise::command(slash_command, guild_only, user_cooldown = 3)]
 pub async fn lootbox(
     ctx: BotContext<'_>,
@@ -250,7 +247,7 @@ pub async fn lootbox(
                 .unwrap_or(TomatoKind::Regular);
 
             let title = if qty == 1 {
-                format!("🎁 Lootbox Opened — {}!", best_kind.rarity_label())
+                format!("🎁 Lootbox Opened ({}!)", best_kind.rarity_label())
             } else {
                 format!("🎁 Opened {qty} Lootboxes!")
             };
@@ -278,10 +275,11 @@ pub async fn lootbox(
                 .await?;
         }
         LootboxRollResult::InsufficientFunds { current_balance } => {
+            let box_word = if qty == 1 { "lootbox" } else { "lootboxes" };
             ctx.send(
                 poise::CreateReply::default()
                     .content(format!(
-                        "You don't have enough coins! Opening {qty} lootbox(es) costs **{total_cost} coins** (you have **{current_balance}**)."
+                        "Not enough coins! Opening {qty} {box_word} costs **{total_cost} coins**, and you have **{current_balance}**."
                     ))
                     .ephemeral(true),
             )
@@ -295,8 +293,8 @@ pub async fn lootbox(
 #[poise::command(slash_command, guild_only, user_cooldown = 5)]
 pub async fn give(
     ctx: BotContext<'_>,
-    #[description = "Member to receive Tomato Coins"] recipient: Member,
-    #[description = "Amount of Tomato Coins to send"]
+    #[description = "Who to send coins to"] recipient: Member,
+    #[description = "How many Tomato Coins to send"]
     #[min = 1]
     #[max = 1_000_000]
     amount: i64,
@@ -330,7 +328,7 @@ pub async fn give(
     {
         ctx.send(
             poise::CreateReply::default()
-                .content("You are opted out of the Tomato Game—run `/tomato-optout` first!")
+                .content("You're opted out of the Tomato Game. Run `/tomato-optout` first to jump back in!")
                 .ephemeral(true),
         )
         .await?;
@@ -381,7 +379,7 @@ pub async fn give(
             ctx.send(
                 poise::CreateReply::default()
                     .content(format!(
-                        "You don't have enough coins! You currently have **{sender_balance} Tomato Coins**."
+                        "Not enough coins! You have **{sender_balance} Tomato Coins** right now."
                     ))
                     .ephemeral(true),
             )

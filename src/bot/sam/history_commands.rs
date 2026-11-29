@@ -36,18 +36,16 @@ fn score_color(score: i64) -> Color {
     }
 }
 
-/// Inspect one channel's full SAM health rubric checklist and recent score trend (Staff only).
+/// See one channel's full SAM checklist and recent score trend.
 #[poise::command(slash_command, guild_only, rename = "sam-channel")]
 pub async fn sam_channel(
     ctx: BotContext<'_>,
-    #[description = "Channel to inspect (defaults to the current channel)"] channel: Option<
-        GuildChannel,
-    >,
+    #[description = "Channel to check (defaults to here)"] channel: Option<GuildChannel>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You need a Moderator role or Administrator permissions to inspect SAM channel reports.")
+                .content("Only moderators or admins can view SAM channel reports.")
                 .ephemeral(true),
         )
         .await?;
@@ -61,7 +59,7 @@ pub async fn sam_channel(
     {
         ctx.send(
             poise::CreateReply::default()
-                .content("Please select a channel from this server.")
+                .content("Pick a channel in this server.")
                 .ephemeral(true),
         )
         .await?;
@@ -96,12 +94,12 @@ pub async fn sam_channel(
         });
         let msg = if is_excluded {
             format!(
-                "<#{}> is currently excluded from SAM appraisals. Use `/sam-exclude remove` to re-include it.",
+                "<#{}> is on the SAM skip list right now. Run `/sam-exclude remove` to include it again.",
                 target_id.get()
             )
         } else {
             format!(
-                "No SAM report is stored yet for <#{}>. Make sure it is a bot-readable text/announcement channel and run `/sam-update`.",
+                "No SAM report for <#{}> yet. Make sure it's a text or announcement channel I can read, then run `/sam-update`.",
                 target_id.get()
             )
         };
@@ -153,9 +151,9 @@ pub async fn sam_channel(
             "❌ Announcement Channel Unlocked `(-20)`"
         },
         if !report.is_underutilized {
-            "✅ Activity (`>= 10` human msgs / 14d)"
+            "✅ Active (`>= 10` human msgs in 14d)"
         } else {
-            "⚠️ Underutilized (`< 10` human msgs / 14d, `-15`)"
+            "⚠️ Quiet (`< 10` human msgs in 14d, `-15`)"
         },
         if report.moderation_actions_14d == 0 {
             "✅ Clean 14d Mod History"
@@ -166,7 +164,7 @@ pub async fn sam_channel(
     .join("\n");
 
     let recent_trend = if history.is_empty() {
-        "No historical snapshots recorded yet.".to_string()
+        "No past snapshots yet.".to_string()
     } else {
         history
             .iter()
@@ -184,7 +182,7 @@ pub async fn sam_channel(
                     pt.message_count_14d.to_string()
                 };
                 format!(
-                    "• {ts} — **{}/100**{step_delta} ({msgs} msgs · {} mod)",
+                    "• {ts}: **{}/100**{step_delta} ({msgs} msgs · {} mod)",
                     pt.health_score, pt.moderation_actions_14d
                 )
             })
@@ -200,7 +198,7 @@ pub async fn sam_channel(
     let delta_str = delta.map(format_delta).unwrap_or_default();
 
     let embed = CreateEmbed::new()
-        .title(format!("📊 SAM Breakdown — #{}", report.channel_name))
+        .title(format!("📊 SAM Breakdown: #{}", report.channel_name))
         .description(format!(
             "Channel: <#{}> · Last message: {last_msg}",
             report.channel_id
@@ -217,10 +215,10 @@ pub async fn sam_channel(
             format!("{msg_label} msgs · {} mod", report.moderation_actions_14d),
             true,
         )
-        .field("Rubric Checklist", rubric, false)
+        .field("Checklist", rubric, false)
         .field("Recent Snapshots", recent_trend, false)
         .footer(CreateEmbedFooter::new(
-            "Use /sam-history channel:#name for a longer trajectory",
+            "Run /sam-history channel:#name to see a longer trend",
         ));
 
     ctx.send(
@@ -233,14 +231,12 @@ pub async fn sam_channel(
     Ok(())
 }
 
-/// View historical SAM appraisal trends server-wide or for one specific channel (Staff only).
+/// See past SAM scores server-wide or for one specific channel.
 #[poise::command(slash_command, guild_only, rename = "sam-history")]
 pub async fn sam_history(
     ctx: BotContext<'_>,
-    #[description = "Optional channel to inspect instead of server-wide runs"] channel: Option<
-        GuildChannel,
-    >,
-    #[description = "Number of recent snapshots to display (default 10, max 20)"]
+    #[description = "Pick a channel to focus on (optional)"] channel: Option<GuildChannel>,
+    #[description = "How many snapshots to show (default 10, max 20)"]
     #[min = 1]
     #[max = 20]
     limit: Option<i64>,
@@ -248,9 +244,7 @@ pub async fn sam_history(
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content(
-                    "You need a Moderator role or Administrator permissions to view SAM history.",
-                )
+                .content("Only moderators or admins can view SAM history.")
                 .ephemeral(true),
         )
         .await?;
@@ -264,7 +258,7 @@ pub async fn sam_history(
     {
         ctx.send(
             poise::CreateReply::default()
-                .content("Please select a channel from this server.")
+                .content("Pick a channel in this server.")
                 .ephemeral(true),
         )
         .await?;
@@ -283,11 +277,8 @@ pub async fn sam_history(
         )
         .await?;
         if points.is_empty() {
-            ctx.say(format!(
-                "No SAM history snapshots recorded yet for <#{}>.",
-                ch.id.get()
-            ))
-            .await?;
+            ctx.say(format!("No SAM history saved for <#{}> yet.", ch.id.get()))
+                .await?;
             return Ok(());
         }
 
@@ -312,7 +303,7 @@ pub async fn sam_history(
                 };
                 let quiet = if pt.is_underutilized { " · quiet" } else { "" };
                 format!(
-                    "• Run #{} ({ts}) — **{}/100**{delta_str} · {msgs} msgs · {} mod{quiet}",
+                    "• Run #{} ({ts}): **{}/100**{delta_str} · {msgs} msgs · {} mod{quiet}",
                     pt.run_id, pt.health_score, pt.moderation_actions_14d
                 )
             })
@@ -320,14 +311,14 @@ pub async fn sam_history(
             .join("\n");
 
         let embed = CreateEmbed::new()
-            .title(format!("📈 SAM History — #{}", ch.base.name))
+            .title(format!("📈 SAM History: #{}", ch.base.name))
             .color(score_color(latest))
             .field("Latest Score", format!("**{latest}/100**"), true)
             .field("Net Change", format!("{:+}", net_delta), true)
             .field("Snapshots Shown", visible.len().to_string(), true)
             .description(truncate_chars(&lines, 3900))
             .footer(CreateEmbedFooter::new(
-                "Retention: 180 days · Run /sam-channel for full rubric checklist",
+                "Kept for 180 days · Run /sam-channel for the full checklist",
             ));
 
         ctx.send(
@@ -343,7 +334,7 @@ pub async fn sam_history(
     let runs =
         db::sam::list_appraisal_runs(&ctx.data().pool, guild_id.get(), shown_limit + 1).await?;
     if runs.is_empty() {
-        ctx.say("No SAM appraisal runs recorded yet. Run `/sam-update` to capture a snapshot.")
+        ctx.say("No SAM checks saved yet. Run `/sam-update` to record the first one.")
             .await?;
         return Ok(());
     }
@@ -359,7 +350,7 @@ pub async fn sam_history(
                 .unwrap_or_default();
             let ts = format_discord_timestamp(&run.created_at);
             format!(
-                "• **Run #{}** ({ts}) — avg **{:.1}/100**{delta_str} · {} ch · {} quiet · `{}`",
+                "• **Run #{}** ({ts}): avg **{:.1}/100**{delta_str} · {} ch · {} quiet · `{}`",
                 run.id,
                 run.avg_score,
                 run.channel_count,
@@ -371,11 +362,11 @@ pub async fn sam_history(
         .join("\n");
 
     let embed = CreateEmbed::new()
-        .title("📈 SAM Server-Wide Appraisal History")
+        .title("📈 SAM Server History")
         .description(truncate_chars(&lines, 3900))
         .color(Color::TEAL)
         .footer(CreateEmbedFooter::new(
-            "Retention: 180 days · Pass channel:#name to view a single channel's trend",
+            "Kept for 180 days · Add channel:#name to look at one channel",
         ));
 
     ctx.send(

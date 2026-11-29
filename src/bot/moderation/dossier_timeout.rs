@@ -21,13 +21,13 @@ const FIELD_TIMEOUT_REASON: &str = "dossier_timeout_reason";
 pub(super) fn build_dossier_timeout_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
     CreateModal::new(modal_id, "Timeout Member").components(vec![
         modal_note(format!(
-            "Temporarily timing out **{}** (`{}`).",
+            "Timing out **{}** (`{}`).",
             user.display_name(),
             user.id.get()
         )),
         modal_radio(
-            "Timeout Duration",
-            "Choose how long the member will be unable to send messages or join voice.",
+            "Duration",
+            "How long they'll be muted from chat and voice.",
             FIELD_TIMEOUT_DUR,
             vec![
                 CreateRadioGroupOption::new("5 Minutes", "300"),
@@ -40,17 +40,17 @@ pub(super) fn build_dossier_timeout_modal<'a>(modal_id: &'a str, user: &User) ->
             true,
         ),
         modal_checkbox(
-            "Send DM Notice",
-            "Privately notify the member of this timeout.",
+            "DM Member",
+            "Let them know privately about the timeout.",
             FIELD_TIMEOUT_DM,
             true,
         ),
         modal_text_input(
             "Reason",
-            "Recorded in Discord's audit log and the server moderation log.",
+            "Saved to Discord's audit log and #mod-log.",
             FIELD_TIMEOUT_REASON,
             InputTextStyle::Paragraph,
-            Some("Reason for applying this timeout...".into()),
+            Some("Why are you timing them out?".into()),
             None,
             true,
             450,
@@ -69,7 +69,7 @@ pub(super) async fn process_dossier_timeout_modal(
         reply_modal(
             ctx.http(),
             modal_sub,
-            "You no longer have `MODERATE_MEMBERS` permission.",
+            "You no longer have Moderate Members permission.",
         )
         .await;
         return ModalActionOutcome::NoRefresh;
@@ -78,7 +78,7 @@ pub(super) async fn process_dossier_timeout_modal(
         reply_modal(
             ctx.http(),
             modal_sub,
-            "You cannot timeout yourself or a bot account.",
+            "You can't time out yourself or a bot.",
         )
         .await;
         return ModalActionOutcome::NoRefresh;
@@ -88,13 +88,13 @@ pub(super) async fn process_dossier_timeout_modal(
         reply_modal(
             ctx.http(),
             modal_sub,
-            "That user is no longer in the server.",
+            "That person isn't in the server anymore.",
         )
         .await;
         return ModalActionOutcome::NoRefresh;
     };
     if member.user.bot() {
-        reply_modal(ctx.http(), modal_sub, "You cannot timeout bot accounts.").await;
+        reply_modal(ctx.http(), modal_sub, "You can't time out a bot.").await;
         return ModalActionOutcome::NoRefresh;
     }
     if let Err(msg) = check_hierarchy_for_actor(
@@ -119,7 +119,12 @@ pub(super) async fn process_dossier_timeout_modal(
     };
     let should_dm = vals.checkbox(FIELD_TIMEOUT_DM).unwrap_or(true);
     let Some(raw_reason) = vals.text(FIELD_TIMEOUT_REASON) else {
-        reply_modal(ctx.http(), modal_sub, "Timeout reason cannot be blank.").await;
+        reply_modal(
+            ctx.http(),
+            modal_sub,
+            "Please enter a reason for the timeout.",
+        )
+        .await;
         return ModalActionOutcome::NoRefresh;
     };
     let safe_reason = normalize_reason(raw_reason, 450);
@@ -129,7 +134,7 @@ pub(super) async fn process_dossier_timeout_modal(
         reply_modal(
             ctx.http(),
             modal_sub,
-            "Could not calculate timeout expiration timestamp.",
+            "Something went wrong calculating that timeout length. Try a different duration.",
         )
         .await;
         return ModalActionOutcome::NoRefresh;
@@ -151,7 +156,7 @@ pub(super) async fn process_dossier_timeout_modal(
             reply_modal(
                 ctx.http(),
                 modal_sub,
-                "Could not apply timeout—verify the bot has Moderate Members permission.",
+                "Couldn't time them out. Make sure I have Moderate Members permission and a higher role.",
             )
             .await;
             return ModalActionOutcome::NoRefresh;
@@ -173,7 +178,7 @@ pub(super) async fn process_dossier_timeout_modal(
                 .say(
                     ctx.http(),
                     format!(
-                        "You have been timed out in **{guild_name}** for **{human_dur}** (expires <t:{until_unix}:R>).\n**Reason:** {safe_reason}"
+                        "You've been timed out in **{guild_name}** for **{human_dur}** (ends <t:{until_unix}:R>).\n**Reason:** {safe_reason}"
                     ),
                 )
                 .await
@@ -183,7 +188,7 @@ pub(super) async fn process_dossier_timeout_modal(
         if sent {
             "DM sent"
         } else {
-            "Could not DM (DMs disabled)"
+            "Couldn't DM (DMs off)"
         }
     };
 
@@ -194,7 +199,7 @@ pub(super) async fn process_dossier_timeout_modal(
         Some(member.user.id.get()),
         Some(ctx.channel_id().get()),
         live_actor.user.id.get(),
-        &format!("{human_dur} — {safe_reason}"),
+        &format!("{human_dur}: {safe_reason}"),
     )
     .await;
 
@@ -220,7 +225,7 @@ pub(super) async fn process_dossier_timeout_modal(
         ctx.http(),
         modal_sub,
         format!(
-            "🔇 Timed out **{}** for **{human_dur}** (expires <t:{until_unix}:R>, {dm_status}) and refreshed the dossier.",
+            "🔇 Timed out **{}** for **{human_dur}** (ends <t:{until_unix}:R>) · {dm_status}. Dossier refreshed.",
             member.display_name()
         ),
     )

@@ -155,20 +155,20 @@ pub async fn run_suggest_graduates_once(
             let joined_str = joined
                 .map(|ts| format!(" · joined <t:{ts}:R>"))
                 .unwrap_or_default();
-            format!("• **{name}** (<@{uid}>) — **{count} msgs**{joined_str}")
+            format!("• **{name}** (<@{uid}>) · **{count} msgs**{joined_str}")
         })
         .collect();
 
     for (idx, chunk) in chunk_lines(&lines, 3600).into_iter().enumerate() {
         let title = if idx == 0 {
-            format!("🎓 Graduation Suggestions ({total_suggested} ready)")
+            format!("🎓 Ready to Graduate ({total_suggested})")
         } else {
-            format!("🎓 Graduation Suggestions (cont. {})", idx + 1)
+            format!("🎓 Ready to Graduate (part {})", idx + 1)
         };
         let embed = CreateEmbed::new()
             .title(title)
             .description(format!(
-                "These members have reached at least **{threshold} messages**. Use `/graduate @member` or the Staff Dashboard to graduate them:\n\n{chunk}"
+                "These New In Town members have hit **{threshold}+ messages**! Run `/graduate @member` or use the dashboard when you're ready to graduate them:\n\n{chunk}"
             ))
             .color(Color::GOLD);
 

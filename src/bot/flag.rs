@@ -13,20 +13,21 @@ use crate::db;
 use crate::db::warnings::FlagType;
 use crate::serde_snowflake::normalize_reason;
 
-/// Issue a gentle warning to de-escalate a tense conversation.
+/// Post a gentle reminder in chat to help cool down a tense conversation.
 #[poise::command(slash_command, guild_only)]
 pub async fn yellow(
     ctx: BotContext<'_>,
-    #[description = "Internal moderation reason for logging this yellow flag (not shown publicly)"]
+    #[description = "Staff-only note for the log (not shown in chat)"]
     #[max_length = 450]
     reason: String,
-    #[description = "Optional channel or thread to flag (defaults to the current channel)"]
-    channel: Option<serenity::GenericChannelId>,
+    #[description = "Channel or thread to flag (defaults to here)"] channel: Option<
+        serenity::GenericChannelId,
+    >,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to use this command.")
+                .content("Only moderators can use this command.")
                 .ephemeral(true),
         )
         .await?;
@@ -41,10 +42,10 @@ pub async fn yellow(
 
     let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
     let embed = CreateEmbed::new()
-        .title("A Gentle Reminder")
+        .title("Gentle Reminder")
         .description(
-            "Hey everyone, just a gentle reminder to keep our conversations constructive and welcoming. \
-             Let's steer this discussion back to a more positive track. Thanks!",
+            "Hey everyone, quick reminder to keep things kind and respectful in here. \
+             Let's take a breath and get the conversation back to a good place. Thanks!",
         )
         .color(Color::from_rgb(250, 204, 21));
 
@@ -55,10 +56,8 @@ pub async fn yellow(
         Ok(m) => m,
         Err(err) => {
             error!(channel_id = target_channel.get(), error = %err, "Failed to post yellow flag embed");
-            ctx.say(
-                "Could not send the reminder to that channel (missing Send Messages permission).",
-            )
-            .await?;
+            ctx.say("I couldn't post the reminder there. Make sure I have permission to send messages in that channel.")
+                .await?;
             return Ok(());
         }
     };
@@ -87,14 +86,14 @@ pub async fn yellow(
     .await?;
 
     let log_embed = CreateEmbed::new()
-        .title(format!("🟨 Yellow Flag Raised (#{flag_id})"))
+        .title(format!("🟨 Yellow Flag #{flag_id}"))
         .color(Color::from_rgb(250, 204, 21))
         .field("Channel", format!("<#{}>", target_channel.get()), true)
         .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
         .field("Reason", &safe_reason, false)
         .field(
-            "Jump to Message",
-            format!("[Open in Discord]({})", sent_msg.link()),
+            "Message",
+            format!("[Jump to message]({})", sent_msg.link()),
             false,
         );
     send_mod_log_with_components(
@@ -107,27 +106,28 @@ pub async fn yellow(
     .await;
 
     ctx.say(format!(
-        "🟨 Yellow flag **#{flag_id}** has been raised in <#{}> and logged.",
+        "🟨 Posted yellow flag **#{flag_id}** in <#{}> and logged it.",
         target_channel.get()
     ))
     .await?;
     Ok(())
 }
 
-/// Issue an urgent channel warning and immediately alert staff (with channel role-ping fallback).
+/// Post an urgent stop notice in chat and alert staff right away.
 #[poise::command(slash_command, guild_only)]
 pub async fn red(
     ctx: BotContext<'_>,
-    #[description = "Internal moderation reason for staff alert (NOT posted publicly in the channel)"]
+    #[description = "Staff-only reason for the alert (not shown in chat)"]
     #[max_length = 450]
     reason: String,
-    #[description = "Optional channel or thread to flag (defaults to the current channel)"]
-    channel: Option<serenity::GenericChannelId>,
+    #[description = "Channel or thread to flag (defaults to here)"] channel: Option<
+        serenity::GenericChannelId,
+    >,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to use this command.")
+                .content("Only moderators can use this command.")
                 .ephemeral(true),
         )
         .await?;
@@ -142,10 +142,9 @@ pub async fn red(
 
     let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
     let channel_embed = CreateEmbed::new()
-        .title("Attention Required")
+        .title("Please Stop This Conversation")
         .description(
-            "This conversation has become inappropriate. Please cease the current discussion immediately. \
-             Moderators have been notified and will be here shortly.",
+            "This conversation needs to stop right now. Staff have been alerted and a moderator will be here shortly.",
         )
         .color(Color::RED);
 
@@ -156,7 +155,7 @@ pub async fn red(
         Ok(m) => m,
         Err(err) => {
             error!(channel_id = target_channel.get(), error = %err, "Failed to post red flag embed");
-            ctx.say("Could not send the alert to that channel (missing Send Messages permission).")
+            ctx.say("I couldn't post the notice there. Make sure I have permission to send messages in that channel.")
                 .await?;
             return Ok(());
         }
@@ -204,16 +203,16 @@ pub async fn red(
     let invoker_name = invoker_display_name(ctx).await;
 
     let alert_embed = CreateEmbed::new()
-        .title(format!("🚨 Red Flag Alert (#{flag_id}) 🚨"))
+        .title(format!("🚨 Red Flag #{flag_id}"))
         .description(format!(
-            "A red flag was raised in <#{}> (`#{channel_name}`) by **{invoker_name}**.",
+            "**{invoker_name}** flagged <#{}> (`#{channel_name}`).",
             target_channel.get()
         ))
         .color(Color::DARK_RED)
-        .field("Internal Reason", &safe_reason, false)
+        .field("Reason", &safe_reason, false)
         .field(
-            "Jump to Incident",
-            format!("[Open Message]({})", sent_msg.link()),
+            "Message",
+            format!("[Jump to message]({})", sent_msg.link()),
             false,
         );
 
@@ -331,15 +330,20 @@ pub async fn red(
     }
 
     let fallback_note = if channel_pinged && notified < notify_ids.len() {
-        " Staff channel pinged as fallback."
+        " Pinged the staff channel too so it doesn't get missed."
     } else if !channel_pinged && notified == 0 {
-        " ⚠️ Warning: no staff DMs could be delivered and no alert/mod-log channel could be reached!"
+        " ⚠️ Heads up: none of the staff DMs went through, and I couldn't reach a staff alert or mod-log channel."
     } else {
         ""
     };
 
+    let staff_word = if notify_ids.len() == 1 {
+        "staff member"
+    } else {
+        "staff members"
+    };
     ctx.say(format!(
-        "🚨 Red flag **#{flag_id}** raised in <#{}>, logged, and DM'd to {notified}/{} staff member(s).{fallback_note}",
+        "🚨 Red flag **#{flag_id}** posted in <#{}>, logged, and sent to {notified}/{} {staff_word}.{fallback_note}",
         target_channel.get(),
         notify_ids.len()
     ))

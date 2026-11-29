@@ -11,7 +11,7 @@ use crate::serde_snowflake::{
 };
 
 use super::auth::{
-    check_hierarchy, is_staff_moderator, resolve_flag_button_row, send_mod_log,
+    check_hierarchy, is_staff_moderator, resolve_warning_button_row, send_mod_log,
     send_mod_log_with_components,
 };
 use super::flag_manage::autocomplete_all_flags;
@@ -33,21 +33,21 @@ impl From<WarningSeverity> for FlagType {
     }
 }
 
-/// Issue a yellow or red warning to a member, record it, show prior warning counts, and DM them.
+/// Give a member a yellow or red warning, log it, and optionally DM them.
 #[poise::command(slash_command, guild_only)]
 pub async fn warn(
     ctx: BotContext<'_>,
     #[description = "Member to warn"] member: Member,
-    #[description = "Warning severity"] severity: WarningSeverity,
-    #[description = "Reason for the warning"]
+    #[description = "How serious the warning is"] severity: WarningSeverity,
+    #[description = "Why you're warning them"]
     #[max_length = 450]
     reason: String,
-    #[description = "Send a DM notification to the member (default: true)"] notify: Option<bool>,
+    #[description = "Send them a DM notice (default: true)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to issue warnings.")
+                .content("Only moderators can give warnings.")
                 .ephemeral(true),
         )
         .await?;
@@ -59,7 +59,7 @@ pub async fn warn(
     if member.user.bot() {
         ctx.send(
             poise::CreateReply::default()
-                .content("You cannot issue moderation warnings against a bot.")
+                .content("You can't warn a bot.")
                 .ephemeral(true),
         )
         .await?;
@@ -109,21 +109,26 @@ pub async fn warn(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
-    let dm_color = match flag_type {
-        FlagType::Yellow => Color::from_rgb(250, 204, 21),
-        FlagType::Red => Color::RED,
+    let (dm_color, dm_title, dm_intro) = match flag_type {
+        FlagType::Yellow => (
+            Color::from_rgb(250, 204, 21),
+            format!("Yellow Warning from {guild_name}"),
+            format!("The staff team in **{guild_name}** sent you a gentle warning."),
+        ),
+        FlagType::Red => (
+            Color::RED,
+            format!("Red Warning from {guild_name}"),
+            format!("The staff team in **{guild_name}** sent you a serious warning."),
+        ),
     };
 
     let should_notify = notify.unwrap_or(true);
     let dm_status = if !should_notify {
-        "Skipped (notify=false)"
+        "Skipped"
     } else {
         let dm_embed = CreateEmbed::new()
-            .title(format!(
-                "Notice from {guild_name} ({} Warning)",
-                flag_type.as_str().to_uppercase()
-            ))
-            .description(format!("**Reason:** {safe_reason}"))
+            .title(dm_title)
+            .description(format!("{dm_intro}\n\n**Reason:** {safe_reason}"))
             .color(dm_color);
         let sent = match member.user.id.create_dm_channel(ctx.http()).await {
             Ok(dm) => dm
@@ -137,7 +142,7 @@ pub async fn warn(
         if sent {
             "DM sent"
         } else {
-            "Could not DM (DMs disabled)"
+            "Couldn't DM (DMs off)"
         }
     };
 
@@ -159,33 +164,34 @@ pub async fn warn(
         &ctx.data(),
         guild_id,
         log_embed,
-        vec![resolve_flag_button_row(warn_id)],
+        vec![resolve_warning_button_row(warn_id)],
     )
     .await;
 
-    let escalation_hint = if active_warns >= 3 {
+    let reply = if active_warns >= 3 {
         format!(
-            " ⚠️ **Escalation notice:** member now has **{active_warns} active** ({total_warns} total) warnings."
+            "Logged **{}** warning **#{warn_id}** for **{}** · {dm_status}. ⚠️ Heads up: they now have **{active_warns} active** ({total_warns} total) warnings.",
+            flag_type.as_str(),
+            member.display_name()
         )
     } else {
-        format!(" (History: {active_warns} active / {total_warns} total.)")
+        format!(
+            "Logged **{}** warning **#{warn_id}** for **{}** · {dm_status} · {active_warns} active / {total_warns} total.",
+            flag_type.as_str(),
+            member.display_name()
+        )
     };
 
-    ctx.say(format!(
-        "Logged **{}** warning **#{warn_id}** for **{}**. {dm_status}.{escalation_hint}",
-        flag_type.as_str(),
-        member.display_name()
-    ))
-    .await?;
+    ctx.say(reply).await?;
     Ok(())
 }
 
-/// View warnings for yourself, or (for moderators) for any specified user (including departed members).
+/// Check your own warnings, or look up anyone's if you're a moderator.
 #[poise::command(slash_command, guild_only)]
 pub async fn warnings(
     ctx: BotContext<'_>,
-    #[description = "User to inspect (moderators only; defaults to yourself)"] user: Option<User>,
-    #[description = "Page number (10 warnings per page)"]
+    #[description = "Who to check (mods only; defaults to you)"] user: Option<User>,
+    #[description = "Page number (10 per page)"]
     #[min = 1]
     #[max = 100]
     page: Option<i64>,
@@ -247,9 +253,9 @@ pub async fn warnings(
 
     let description = if rows.is_empty() {
         if page_num == 1 {
-            format!("**{display_name}** has no recorded warnings.")
+            format!("**{display_name}** doesn't have any warnings.")
         } else {
-            format!("No warnings on page {page_num} (total pages: {total_pages}).")
+            format!("No warnings on page {page_num} (out of {total_pages}).")
         }
     } else {
         let joined = rows
@@ -270,7 +276,7 @@ pub async fn warnings(
                     _ => String::new(),
                 };
                 format!(
-                    "**#{}** [{} · {}] {ts}{mod_info} — {}{res_info}",
+                    "**#{}** [{} · {}] {ts}{mod_info}: {}{res_info}",
                     w.id,
                     w.warning_type.to_uppercase(),
                     status,
@@ -300,21 +306,21 @@ pub async fn warnings(
     Ok(())
 }
 
-/// Remove (expunge) a mistaken warning or flag by its ID.
+/// Delete a mistaken warning or flag by its ID.
 #[poise::command(slash_command, guild_only)]
 pub async fn delwarn(
     ctx: BotContext<'_>,
     #[description = "ID of the warning or flag to delete"]
     #[autocomplete = "autocomplete_all_flags"]
     id: i64,
-    #[description = "Reason for removing this record"]
+    #[description = "Why you're deleting it (optional)"]
     #[max_length = 300]
     reason: Option<String>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to delete warnings.")
+                .content("Only moderators can delete warnings or flags.")
                 .ephemeral(true),
         )
         .await?;
@@ -329,21 +335,26 @@ pub async fn delwarn(
     let Some(deleted) =
         db::warnings::soft_delete_warning(&ctx.data().pool, guild_id.get(), id).await?
     else {
-        ctx.say(format!("No warning or flag found with ID `#{id}`."))
+        ctx.say(format!("Couldn't find a warning or flag with ID `#{id}`."))
             .await?;
         return Ok(());
     };
 
+    let (kind, kind_lower) = if deleted.user_id.is_some() {
+        ("Warning", "warning")
+    } else {
+        ("Flag", "flag")
+    };
     let target_uid = deleted.user_id.and_then(from_db_id).map(|n| n.get());
     let target_cid = deleted.channel_id.and_then(from_db_id).map(|n| n.get());
     let why = reason
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!("Removed warning #{id}: {}", truncate_chars(s, 300)))
+        .map(|s| format!("Deleted {kind_lower} #{id}: {}", truncate_chars(s, 300)))
         .unwrap_or_else(|| {
             format!(
-                "Removed warning #{id} ({})",
+                "Deleted {kind_lower} #{id} ({})",
                 truncate_chars(&deleted.reason, 200)
             )
         });
@@ -360,9 +371,9 @@ pub async fn delwarn(
     .await?;
 
     let mut log_embed = CreateEmbed::new()
-        .title(format!("🗑️ Warning/Flag #{id} Removed"))
+        .title(format!("🗑️ {kind} #{id} Deleted"))
         .color(Color::DARK_GREY)
-        .field("Removed By", format!("<@{}>", ctx.author().id.get()), true);
+        .field("Deleted By", format!("<@{}>", ctx.author().id.get()), true);
     if let Some(uid) = target_uid {
         log_embed = log_embed.field("Member", format!("<@{uid}>"), true);
     }
@@ -379,9 +390,7 @@ pub async fn delwarn(
     }
     send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
-    ctx.say(format!(
-        "🗑️ Removed warning/flag **#{id}** from active records."
-    ))
-    .await?;
+    ctx.say(format!("🗑️ Deleted {kind_lower} **#{id}**."))
+        .await?;
     Ok(())
 }

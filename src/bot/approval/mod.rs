@@ -94,7 +94,7 @@ pub(super) async fn approve_member_locked(
     ) else {
         error!("Approval or Welcome Wagon role IDs are missing from config.");
         return Err(
-            "Your nickname was updated, but server approval roles are not configured yet—please let staff know."
+            "Your nickname is updated, but the server's approval roles aren't set up yet. Please let staff know!"
                 .into(),
         );
     };
@@ -125,7 +125,7 @@ pub(super) async fn approve_member_locked(
         Err(err) => {
             error!(user_id = user_id.get(), error = %err, "Member approval encountered an error");
             Err(
-                "Your nickname was updated, but I couldn't assign your Member role (check bot role hierarchy or permissions). Please ping a staff member."
+                "Your nickname is updated, but I couldn't give you the Member role. Please ping a staff member so they can let you in!"
                     .into(),
             )
         }
@@ -233,7 +233,7 @@ async fn approve_member_inner(
             .say(
                 &ctx.http,
                 format!(
-                    "Thank you! Your nickname has been updated and you now have full access to **{guild_name}**."
+                    "You're all set! Your nickname is updated and you now have full access to **{guild_name}**. Welcome in!"
                 ),
             )
             .await;

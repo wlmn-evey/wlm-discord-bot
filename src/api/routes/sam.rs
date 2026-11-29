@@ -235,7 +235,7 @@ pub async fn refresh_sam_reports(
                 error!(error = %inner, "SAM appraisal failed");
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "SAM appraisal failed—check server logs for details.",
+                    "SAM appraisal failed. Check server logs for details.",
                 )
             }
         })?;

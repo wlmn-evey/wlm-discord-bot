@@ -101,7 +101,7 @@ pub fn splat_line(thrower: &str, target: &str, kind: TomatoKind) -> String {
         },
         TomatoKind::Rotten => match pick_idx(4) {
             0 => format!(
-                "SPLAT!! 🤢 **{target}** got drenched by **{thrower}**'s **{item}** — somebody open a window!"
+                "SPLAT!! 🤢 **{target}** got drenched by **{thrower}**'s **{item}**! Somebody open a window!"
             ),
             1 => {
                 format!("Ew! 🤢 **{thrower}**'s **{item}** nailed **{target}** with maximum funk!")
@@ -160,7 +160,7 @@ pub fn dodge_line(thrower: &str, target: &str, kind: TomatoKind, clutch: bool) -
         match pick_idx(5) {
             0 => format!("💨 Whoosh! **{target}** gracefully dodged **{thrower}**'s **{item}**!"),
             1 => format!(
-                "💨 Smooth moves! **{target}** sidestepped **{thrower}**'s **{item}** — it splatted the wall instead!"
+                "💨 Smooth moves! **{target}** sidestepped **{thrower}**'s **{item}** and let it splat the wall instead!"
             ),
             2 => format!(
                 "💨 Too slow, **{thrower}**! **{target}** ducked right under the **{item}**!"
@@ -188,7 +188,7 @@ pub fn perfect_catch_line(
             "🧤 **PERFECT CATCH!** **{target}** snatched **{thrower}**'s **{item}** clean out of mid-air in **`{secs:.2}s`** and pocketed it!{pb}"
         ),
         1 => format!(
-            "🧤 **SNAGGED!** In just **`{secs:.2}s`**, **{target}** caught **{thrower}**'s **{item}** one-handed — finders keepers!{pb}"
+            "🧤 **SNAGGED!** In just **`{secs:.2}s`**, **{target}** caught **{thrower}**'s **{item}** one-handed. Finders keepers!{pb}"
         ),
         _ => format!(
             "🧤 **INSANE REFLEXES!** **{target}** plucked **{thrower}**'s **{item}** out of the sky in **`{secs:.2}s`** and kept it!{pb}"
@@ -205,7 +205,7 @@ pub fn backfire_line(thrower: &str) -> String {
             "🤢 Backfire! **{thrower}** tried to wind up a **Rotten Tomato** and it melted through their fingers!"
         ),
         2 => format!(
-            "🤢 Oops! **{thrower}**'s **Rotten Tomato** disintegrated before liftoff — what a mess!"
+            "🤢 Oops! **{thrower}**'s **Rotten Tomato** fell apart before liftoff. What a mess!"
         ),
         _ => {
             format!("🤢 Splat... on yourself! **{thrower}**'s **Rotten Tomato** popped mid-windup!")

@@ -97,16 +97,27 @@ pub async fn invoker_display_name(ctx: BotContext<'_>) -> String {
         .unwrap_or_else(|| ctx.author().display_name().to_string())
 }
 
-/// Persistent one-click `"Resolve Flag"` action row for mod-log and alert embeds.
-pub fn resolve_flag_button_row<'a>(flag_id: i64) -> CreateComponent<'a> {
+/// Persistent one-click `"Resolve Flag"` / `"Resolve Warning"` action row for mod-log embeds.
+pub fn resolve_item_button_row<'a>(id: i64, is_warning: bool) -> CreateComponent<'a> {
+    let kind = if is_warning { "Warning" } else { "Flag" };
     CreateComponent::ActionRow(CreateActionRow::Buttons(
         vec![
-            CreateButton::new(format!("{BTN_RESOLVE_FLAG_PREFIX}{flag_id}"))
-                .label(format!("Resolve Flag #{flag_id}"))
+            CreateButton::new(format!("{BTN_RESOLVE_FLAG_PREFIX}{id}"))
+                .label(format!("Resolve {kind} #{id}"))
                 .style(ButtonStyle::Success),
         ]
         .into(),
     ))
+}
+
+/// Persistent one-click `"Resolve Flag"` action row for channel flag mod-log and alert embeds.
+pub fn resolve_flag_button_row<'a>(flag_id: i64) -> CreateComponent<'a> {
+    resolve_item_button_row(flag_id, false)
+}
+
+/// Persistent one-click `"Resolve Warning"` action row for member warning mod-log embeds.
+pub fn resolve_warning_button_row<'a>(warn_id: i64) -> CreateComponent<'a> {
+    resolve_item_button_row(warn_id, true)
 }
 
 /// Pure cached role-hierarchy check shared by Discord slash commands and Dashboard API endpoints.
@@ -117,13 +128,13 @@ pub(crate) fn check_member_hierarchy_in_guild(
     bot_owner_ids: &std::collections::HashSet<u64>,
 ) -> Result<(), &'static str> {
     if target.user.id == actor_id {
-        return Err("You cannot run moderation actions on yourself.");
+        return Err("You can't moderate yourself.");
     }
     if target.user.bot() {
-        return Err("You cannot issue moderation warnings against a bot.");
+        return Err("You can't moderate a bot.");
     }
     if target.user.id == guild.owner_id {
-        return Err("You cannot moderate the server owner.");
+        return Err("You can't moderate the server owner.");
     }
 
     // Match Discord's exact role-hierarchy tie-breaker: higher `position` wins; on equal
@@ -145,10 +156,10 @@ pub(crate) fn check_member_hierarchy_in_guild(
     let actor_is_owner = actor_id == guild.owner_id || bot_owner_ids.contains(&actor_id.get());
     if !actor_is_owner {
         let Some(actor_member) = guild.members.get(&actor_id) else {
-            return Err("Could not verify your server roles.");
+            return Err("Couldn't check your server roles right now.");
         };
         if top_rank(&actor_member.roles) <= target_rank {
-            return Err("You cannot moderate a member with an equal or higher role.");
+            return Err("You can't moderate someone with an equal or higher role.");
         }
     }
 
@@ -165,18 +176,18 @@ pub(crate) fn check_hierarchy_for_actor(
     target: &Member,
 ) -> Result<(), &'static str> {
     if target.user.id == actor.user.id {
-        return Err("You cannot run moderation actions on yourself.");
+        return Err("You can't moderate yourself.");
     }
     if target.user.id == bot_id {
-        return Err("You cannot run moderation actions on the bot.");
+        return Err("You can't moderate this bot.");
     }
     if target.user.bot() {
-        return Err("You cannot run moderation actions on a bot.");
+        return Err("You can't moderate a bot.");
     }
 
     let check = cache.guild(guild_id).map(|guild| {
         if target.user.id == guild.owner_id {
-            return Err("You cannot moderate the server owner.");
+            return Err("You can't moderate the server owner.");
         }
 
         // Match Discord's exact role-hierarchy tie-breaker: higher `position` wins; on equal
@@ -199,7 +210,7 @@ pub(crate) fn check_hierarchy_for_actor(
         if actor.user.id != guild.owner_id {
             let actor_rank = top_rank(&actor.roles);
             if actor_rank <= target_rank {
-                return Err("You cannot moderate a member with an equal or higher role.");
+                return Err("You can't moderate someone with an equal or higher role.");
             }
         }
 
@@ -209,7 +220,7 @@ pub(crate) fn check_hierarchy_for_actor(
             .map(|bm| top_rank(&bm.roles))
             .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
         if bot_rank <= target_rank {
-            return Err("My highest role is not above that member's highest role.");
+            return Err("My highest role needs to be above theirs to do that.");
         }
 
         Ok(())
@@ -217,7 +228,7 @@ pub(crate) fn check_hierarchy_for_actor(
 
     // Fail CLOSED if the guild is not cached.
     check.unwrap_or(Err(
-        "Server role hierarchy is temporarily unavailable; please try again shortly.",
+        "Couldn't check server roles right now. Try again in a moment.",
     ))
 }
 
@@ -229,7 +240,7 @@ pub(crate) async fn check_hierarchy(
     target: &Member,
 ) -> Result<(), &'static str> {
     let Some(invoker) = ctx.author_member().await else {
-        return Err("Could not verify your server roles.");
+        return Err("Couldn't check your server roles right now.");
     };
     check_hierarchy_for_actor(
         ctx.cache(),

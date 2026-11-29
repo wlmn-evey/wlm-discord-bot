@@ -15,8 +15,9 @@ mod warnings;
 
 pub use auth::{
     BTN_RESOLVE_FLAG_PREFIX, invoker_display_name, is_staff_moderator, member_can_timeout,
-    member_is_staff_moderator, resolve_flag_button_row, resolve_live_member,
-    resolve_mod_log_channel, send_mod_log, send_mod_log_with_components,
+    member_is_staff_moderator, resolve_flag_button_row, resolve_item_button_row,
+    resolve_live_member, resolve_mod_log_channel, resolve_warning_button_row, send_mod_log,
+    send_mod_log_with_components,
 };
 pub(crate) use auth::{check_hierarchy, check_member_hierarchy_in_guild};
 pub use channels::{lock, unlock};

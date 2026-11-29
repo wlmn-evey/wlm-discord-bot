@@ -109,14 +109,14 @@ pub async fn handle_resolve_flag_button(
         return;
     };
     let Some(flag_id) = id_str.parse::<i64>().ok().filter(|&id| id > 0) else {
-        reply_comp_ephemeral(&ctx.http, component, "Invalid flag identifier.").await;
+        reply_comp_ephemeral(&ctx.http, component, "That button isn't valid anymore.").await;
         return;
     };
     let Some(guild_id_raw) = state.config.guild_id else {
         reply_comp_ephemeral(
             &ctx.http,
             component,
-            "Server configuration is incomplete; cannot resolve flags right now.",
+            "This server isn't fully set up to resolve flags yet.",
         )
         .await;
         return;
@@ -142,7 +142,7 @@ pub async fn handle_resolve_flag_button(
         reply_comp_ephemeral(
             &ctx.http,
             component,
-            "You must be a staff moderator in the server to resolve flags.",
+            "Only moderators can resolve flags or warnings.",
         )
         .await;
         return;
@@ -154,16 +154,27 @@ pub async fn handle_resolve_flag_button(
             reply_comp_ephemeral(
                 &ctx.http,
                 component,
-                format!("Flag/warning `#{flag_id}` was not found."),
+                format!("Couldn't find flag or warning `#{flag_id}`."),
             )
             .await;
             return;
         }
         Err(err) => {
             error!(error = %err, "Failed to load flag during button resolve");
-            reply_comp_ephemeral(&ctx.http, component, "Database error loading flag.").await;
+            reply_comp_ephemeral(
+                &ctx.http,
+                component,
+                "Couldn't load that right now. Try again in a moment.",
+            )
+            .await;
             return;
         }
+    };
+
+    let (kind, kind_lower) = if existing.user_id.is_some() {
+        ("Warning", "warning")
+    } else {
+        ("Flag", "flag")
     };
 
     if !existing.is_active {
@@ -171,7 +182,7 @@ pub async fn handle_resolve_flag_button(
         reply_comp_ephemeral(
             &ctx.http,
             component,
-            format!("ℹ️ Flag/warning **#{flag_id}** is already resolved."),
+            format!("ℹ️ {kind} **#{flag_id}** is already resolved."),
         )
         .await;
         let _ = component
@@ -186,37 +197,37 @@ pub async fn handle_resolve_flag_button(
     }
 
     let summary = format!(
-        "**Flag #{flag_id}** · Severity: **{}**\n**Original reason:** {}",
+        "**{kind} #{flag_id}** · Severity: **{}**\n**Original reason:** {}",
         existing.warning_type.to_uppercase(),
         truncate_chars(&existing.reason, 240)
     );
     let modal = CreateModal::new(
         format!("{MODAL_RESOLVE_FLAG_PREFIX}{flag_id}"),
-        format!("Resolve Flag #{flag_id}"),
+        format!("Resolve {kind} #{flag_id}"),
     )
     .components(vec![
         modal_note(summary),
         modal_radio(
-            "Resolution Outcome",
-            "Categorize how staff resolved this flag.",
+            "Outcome",
+            format!("How was this {kind_lower} handled?"),
             FIELD_OUTCOME,
             vec![
                 CreateRadioGroupOption::new("Addressed", "addressed")
-                    .description("Issue was handled or conversation de-escalated")
+                    .description("Sorted out or cooled down")
                     .default_selection(true),
                 CreateRadioGroupOption::new("False Alarm", "false_alarm")
-                    .description("No policy violation or misunderstanding"),
+                    .description("Nothing to worry about or a misunderstanding"),
                 CreateRadioGroupOption::new("Escalated", "escalated")
-                    .description("Escalated to warning, timeout, kick, or ban"),
+                    .description("Led to a warning, timeout, kick, or ban"),
             ],
             true,
         ),
         modal_text_input(
-            "Resolution Note (optional)",
-            "Recorded in the database and posted to #mod-log.",
+            "Note (optional)",
+            "Saved to mod history and posted in #mod-log.",
             FIELD_NOTE,
             InputTextStyle::Paragraph,
-            Some("e.g., Spoke with member in DMs; conversation moved back on topic...".into()),
+            Some("e.g. Chatted in DMs and got things back on track...".into()),
             None,
             false,
             300,
@@ -261,7 +272,10 @@ pub async fn handle_resolve_flag_modal(
 
     let Some(flag_id) = id_str.parse::<i64>().ok().filter(|&id| id > 0) else {
         let _ = modal
-            .edit_response(&ctx.http, edit_reply("Invalid flag identifier.".into()))
+            .edit_response(
+                &ctx.http,
+                edit_reply("That form isn't valid anymore.".into()),
+            )
             .await;
         return;
     };
@@ -269,7 +283,7 @@ pub async fn handle_resolve_flag_modal(
         let _ = modal
             .edit_response(
                 &ctx.http,
-                edit_reply("Server configuration is incomplete; cannot resolve flags.".into()),
+                edit_reply("This server isn't fully set up to resolve flags yet.".into()),
             )
             .await;
         return;
@@ -293,7 +307,7 @@ pub async fn handle_resolve_flag_modal(
         let _ = modal
             .edit_response(
                 &ctx.http,
-                edit_reply("You do not have permission to resolve flags.".into()),
+                edit_reply("Only moderators can resolve flags or warnings.".into()),
             )
             .await;
         return;
@@ -305,7 +319,7 @@ pub async fn handle_resolve_flag_modal(
             let _ = modal
                 .edit_response(
                     &ctx.http,
-                    edit_reply(format!("Flag/warning `#{flag_id}` was not found.")),
+                    edit_reply(format!("Couldn't find flag or warning `#{flag_id}`.")),
                 )
                 .await;
             return;
@@ -315,11 +329,16 @@ pub async fn handle_resolve_flag_modal(
             let _ = modal
                 .edit_response(
                     &ctx.http,
-                    edit_reply("Database error resolving flag; please try again.".into()),
+                    edit_reply("Couldn't resolve that right now. Please try again.".into()),
                 )
                 .await;
             return;
         }
+    };
+    let (kind, kind_lower) = if existing.user_id.is_some() {
+        ("Warning", "warning")
+    } else {
+        ("Flag", "flag")
     };
 
     let vals = ModalValues::extract(&modal.data.components);
@@ -362,9 +381,7 @@ pub async fn handle_resolve_flag_modal(
             let _ = modal
                 .edit_response(
                     &ctx.http,
-                    edit_reply(format!(
-                        "ℹ️ Flag/warning **#{flag_id}** was already resolved."
-                    )),
+                    edit_reply(format!("ℹ️ {kind} **#{flag_id}** was already resolved.")),
                 )
                 .await;
             return;
@@ -374,7 +391,7 @@ pub async fn handle_resolve_flag_modal(
             let _ = modal
                 .edit_response(
                     &ctx.http,
-                    edit_reply("Database error resolving flag; please try again.".into()),
+                    edit_reply("Couldn't save that right now. Please try again.".into()),
                 )
                 .await;
             return;
@@ -390,7 +407,7 @@ pub async fn handle_resolve_flag_modal(
         target_uid,
         target_cid,
         modal.user.id.get(),
-        &format!("Resolved flag/warning #{flag_id}: {formatted_note}"),
+        &format!("Resolved {kind_lower} #{flag_id}: {formatted_note}"),
     )
     .await;
 
@@ -406,7 +423,7 @@ pub async fn handle_resolve_flag_modal(
     }
 
     let mut log_embed = CreateEmbed::new()
-        .title(format!("✅ Flag/Warning #{flag_id} Resolved"))
+        .title(format!("✅ {kind} #{flag_id} Resolved"))
         .color(Color::DARK_GREEN)
         .field("Resolved By", format!("<@{}>", modal.user.id.get()), true)
         .field("Outcome", outcome_label, true);
@@ -429,7 +446,7 @@ pub async fn handle_resolve_flag_modal(
         .edit_response(
             &ctx.http,
             edit_reply(format!(
-                "✅ Marked flag/warning **#{flag_id}** as resolved (**{outcome_label}**)."
+                "✅ Marked {kind_lower} **#{flag_id}** as resolved (**{outcome_label}**)."
             )),
         )
         .await;

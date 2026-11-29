@@ -34,7 +34,9 @@ pub fn build_pronoun_nickname(
 
     if stripped_outer.is_empty() || !stripped_outer.chars().any(char::is_alphabetic) {
         let hint = format_hint.unwrap_or("`pronoun/pronoun` (e.g., `she/her`, `ze/zir`)");
-        return Err(format!("Please enter valid pronouns in the format {hint}."));
+        return Err(format!(
+            "Those don't look like pronouns yet. Try something like {hint}."
+        ));
     }
 
     let is_default_regex = pronoun_re.as_str() == DEFAULT_PRONOUN_REGEX;
@@ -46,12 +48,12 @@ pub fn build_pronoun_nickname(
             .collect();
         if segments.len() < 2 {
             let hint = format_hint.unwrap_or("`pronoun/pronoun` (e.g., `she/her`, `ze/zir`)");
-            return Err(format!("Please use the format {hint}."));
+            return Err(format!("Please format your pronouns like {hint}."));
         }
         segments.join("/")
     } else if is_default_regex {
         let hint = format_hint.unwrap_or("`pronoun/pronoun` (e.g., `she/her`, `ze/zir`)");
-        return Err(format!("Please use the format {hint}."));
+        return Err(format!("Please format your pronouns like {hint}."));
     } else {
         stripped_outer.to_string()
     };
@@ -110,17 +112,17 @@ pub fn build_pronoun_nickname(
 
     if candidate.chars().count() > 32 {
         return Err(
-            "Your resulting nickname exceeds Discord's 32-character limit. Click **Choose / Custom** and enter a shorter **Preferred Name** along with your pronouns."
+            "That nickname is a little too long for Discord's 32-character limit. Hit **Choose / Custom** and add a shorter **Preferred Name** with your pronouns."
                 .into(),
         );
     }
 
     if !pronoun_re.is_match(&candidate) {
         let hint_suffix = format_hint
-            .map(|h| format!(" Expected format: {h}."))
+            .map(|h| format!(" Try: {h}."))
             .unwrap_or_default();
         return Err(format!(
-            "Those pronouns do not match this server's required pronoun format.{hint_suffix}"
+            "Those pronouns don't match this server's format.{hint_suffix}"
         ));
     }
 
@@ -168,22 +170,24 @@ pub fn build_waiting_room_card<'a>(
 ) -> CreateComponent<'a> {
     let format_line = format_hint
         .map(|h| format!("**Server format:** {h}"))
-        .unwrap_or_else(|| "**Format:** `Name (pronoun/pronoun)` — e.g. `Alex (they/them)`".into());
+        .unwrap_or_else(|| {
+            "**Format:** `Name (pronoun/pronoun)` (for example, `Alex (they/them)`)".into()
+        });
     container(
         Color::from_rgb(88, 101, 242),
         vec![
             text(format!(
-                "## 👋 Welcome to {guild_name} — Set Your Pronouns\n\
-                 To keep our community welcoming and inclusive, all members display their pronouns in their server nickname.\n\n\
+                "## 👋 Welcome to {guild_name}!\n\
+                 Everyone here adds their pronouns to their server nickname so folks know how to refer to you.\n\n\
                  {format_line}"
             )),
             divider(),
             text(
-                "Tap a quick preset below, or click **✨ Choose / Custom** for more options & a preferred name:",
+                "Pick a quick preset below, or hit **✨ Choose / Custom** for more options and a preferred name:",
             ),
             CreateContainerComponent::ActionRow(pronoun_buttons_row()),
             text(
-                "-# Selecting pronouns automatically updates your server nickname and unlocks full access.",
+                "-# Picking your pronouns updates your nickname and unlocks the rest of the server right away.",
             ),
         ],
     )
@@ -246,10 +250,10 @@ pub(super) fn format_pronoun_reply(
 ) -> String {
     match result {
         Ok((nick, ApprovalOutcome::Approved { .. })) => format!(
-            "✅ Your pronouns have been set to `{pronouns}` (`{nick}`) and you now have full server access! Welcome aboard!"
+            "✅ All set! Your pronouns are now `{pronouns}` (`{nick}`), and the rest of the server is unlocked. Welcome in!"
         ),
         Ok((nick, ApprovalOutcome::AlreadyApproved)) => {
-            format!("✅ Your pronouns have been updated to `{pronouns}` (`{nick}`)!")
+            format!("✅ Updated your pronouns to `{pronouns}` (`{nick}`)!")
         }
         Err(msg) => msg,
     }
@@ -263,10 +267,9 @@ pub(super) async fn apply_pronouns_and_approve(
     pronouns: &str,
     state: &AppState,
 ) -> Result<(String, ApprovalOutcome), String> {
-    let member = guild_id
-        .member(&ctx.http, user_id)
-        .await
-        .map_err(|_| "Could not load your server profile. Please try again.".to_string())?;
+    let member = guild_id.member(&ctx.http, user_id).await.map_err(|_| {
+        "I couldn't load your server profile just now. Try again in a second!".to_string()
+    })?;
 
     let fallback_name = member
         .user
@@ -289,7 +292,7 @@ pub(super) async fn apply_pronouns_and_approve(
     // gateway event does not race this handler or steal approval/error reporting.
     let _guard = ApprovalInFlightGuard::try_acquire(&state.approvals_in_flight, user_id.get())
         .ok_or_else(|| {
-            "Your approval is already being processed—please wait a second and try again."
+            "Hang tight, I'm already updating your roles! Give it a second and try again if needed."
                 .to_string()
         })?;
 
@@ -298,7 +301,7 @@ pub(super) async fn apply_pronouns_and_approve(
         .await
         .map_err(|err| {
             warn!(user_id = user_id.get(), error = %err, "Failed to update member nickname");
-            "I don't have permission to update your nickname (for example, if you are the server owner or have a higher role). Please update your server nickname manually with your pronouns included.".to_string()
+            "I don't have permission to change your nickname (usually because you're the server owner or have a higher role). You can add your pronouns to your server nickname manually instead!".to_string()
         })?;
 
     let outcome = approve_member_locked(ctx, guild_id, user_id, &member.roles, None, state).await?;

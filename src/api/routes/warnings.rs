@@ -9,7 +9,7 @@ use super::flags::format_staff_actor;
 use super::{default_true, internal_db_error};
 use crate::api::auth::{ApiError, ModeratorAuth};
 use crate::bot::moderation::{
-    check_member_hierarchy_in_guild, resolve_flag_button_row, send_mod_log_with_components,
+    check_member_hierarchy_in_guild, resolve_warning_button_row, send_mod_log_with_components,
 };
 use crate::db;
 use crate::db::warnings::FlagType;
@@ -170,9 +170,17 @@ pub async fn create_warning(
             .guild(GuildId::new(gid))
             .map(|g| g.name.to_string())
             .unwrap_or_else(|| "the server".to_string());
-        let color = match flag_type {
-            FlagType::Yellow => Color::from_rgb(250, 204, 21),
-            FlagType::Red => Color::RED,
+        let (color, dm_title, dm_intro) = match flag_type {
+            FlagType::Yellow => (
+                Color::from_rgb(250, 204, 21),
+                format!("Yellow Warning from {guild_name}"),
+                format!("The staff team in **{guild_name}** sent you a gentle warning."),
+            ),
+            FlagType::Red => (
+                Color::RED,
+                format!("Red Warning from {guild_name}"),
+                format!("The staff team in **{guild_name}** sent you a serious warning."),
+            ),
         };
         if payload.dm_user
             && let Ok(dm) = UserId::new(uid_nz.get())
@@ -180,11 +188,8 @@ pub async fn create_warning(
                 .await
         {
             let dm_embed = CreateEmbed::new()
-                .title(format!(
-                    "Notice from {guild_name} ({} Warning)",
-                    flag_type.as_str().to_uppercase()
-                ))
-                .description(format!("**Reason:** {safe_reason}"))
+                .title(dm_title)
+                .description(format!("{dm_intro}\n\n**Reason:** {safe_reason}"))
                 .color(color);
             dm_sent = dm
                 .id
@@ -194,11 +199,11 @@ pub async fn create_warning(
                 .is_ok();
         }
         let dm_status = if !payload.dm_user {
-            "Skipped (dm_user=false)"
+            "Skipped"
         } else if dm_sent {
             "DM sent"
         } else {
-            "Could not DM (DMs disabled)"
+            "Couldn't DM (DMs off)"
         };
         let log_embed = CreateEmbed::new()
             .title(format!("⚠️ Member Warned (#{warn_id} · Dashboard)"))
@@ -222,7 +227,7 @@ pub async fn create_warning(
             &state,
             GuildId::new(gid),
             log_embed,
-            vec![resolve_flag_button_row(warn_id)],
+            vec![resolve_warning_button_row(warn_id)],
         )
         .await;
     }

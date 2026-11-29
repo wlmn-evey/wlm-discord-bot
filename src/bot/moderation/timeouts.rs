@@ -64,7 +64,7 @@ impl TimeoutUnit {
     }
 }
 
-/// Temporarily time out a member (e.g., 10 Minutes, 2 Hours, or 7 Days; max 28 days).
+/// Time out a member for a set duration (up to 28 days).
 #[poise::command(
     slash_command,
     guild_only,
@@ -75,15 +75,15 @@ impl TimeoutUnit {
 pub async fn timeout(
     ctx: BotContext<'_>,
     #[description = "Member to time out"] member: Member,
-    #[description = "Duration amount (e.g. 10, 2, 7)"]
+    #[description = "How long (e.g. 10, 2, 7)"]
     #[min = 1]
     #[max = 40320]
     duration: i64,
     #[description = "Time unit (defaults to Minutes)"] unit: Option<TimeoutUnit>,
-    #[description = "Reason for the timeout"]
+    #[description = "Why you're timing them out"]
     #[max_length = 450]
     reason: String,
-    #[description = "Send a DM notification to the member (default: true)"] notify: Option<bool>,
+    #[description = "Send them a DM notice (default: true)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
@@ -98,7 +98,7 @@ pub async fn timeout(
     let Some(total_seconds) = unit.to_seconds(duration) else {
         ctx.send(
             poise::CreateReply::default()
-                .content("Timeout duration must be between 1 minute and 28 days.")
+                .content("Timeouts have to be between 1 minute and 28 days.")
                 .ephemeral(true),
         )
         .await?;
@@ -125,7 +125,7 @@ pub async fn timeout(
         .await
     {
         error!(user_id = member.user.id.get(), error = %err, "Failed to timeout member");
-        ctx.say("Could not apply timeout—verify the bot has Moderate Members permission.")
+        ctx.say("Couldn't time them out. Make sure I have Moderate Members permission and a higher role.")
             .await?;
         return Ok(());
     }
@@ -137,7 +137,7 @@ pub async fn timeout(
         .unwrap_or_else(|| "the server".to_string());
 
     let dm_status = if !notify.unwrap_or(true) {
-        "Skipped (notify=false)"
+        "Skipped"
     } else {
         let sent = match member.user.id.create_dm_channel(ctx.http()).await {
             Ok(dm) => dm
@@ -146,7 +146,7 @@ pub async fn timeout(
                 .say(
                     ctx.http(),
                     format!(
-                        "You have been timed out in **{guild_name}** for **{human_dur}** (expires <t:{until_unix}:R>).\n**Reason:** {safe_reason}"
+                        "You've been timed out in **{guild_name}** for **{human_dur}** (ends <t:{until_unix}:R>).\n**Reason:** {safe_reason}"
                     ),
                 )
                 .await
@@ -156,7 +156,7 @@ pub async fn timeout(
         if sent {
             "DM sent"
         } else {
-            "Could not DM (DMs disabled)"
+            "Couldn't DM (DMs off)"
         }
     };
 
@@ -167,7 +167,7 @@ pub async fn timeout(
         Some(member.user.id.get()),
         Some(ctx.channel_id().get()),
         ctx.author().id.get(),
-        &format!("{human_dur} — {safe_reason}"),
+        &format!("{human_dur}: {safe_reason}"),
     )
     .await?;
 
@@ -187,14 +187,14 @@ pub async fn timeout(
 
     info!(target = %member.display_name(), total_seconds, by = %ctx.author().name, "Timed out member");
     ctx.say(format!(
-        "🔇 Timed out **{}** for **{human_dur}** (expires <t:{until_unix}:R>). {dm_status}.",
+        "🔇 Timed out **{}** for **{human_dur}** (ends <t:{until_unix}:R>) · {dm_status}.",
         member.display_name()
     ))
     .await?;
     Ok(())
 }
 
-/// Remove an active timeout from a member early.
+/// End a member's timeout early.
 #[poise::command(
     slash_command,
     guild_only,
@@ -204,8 +204,8 @@ pub async fn timeout(
 )]
 pub async fn untimeout(
     ctx: BotContext<'_>,
-    #[description = "Member whose timeout should be lifted"] member: Member,
-    #[description = "Optional reason for lifting the timeout"]
+    #[description = "Member to unmute"] member: Member,
+    #[description = "Why you're lifting the timeout (optional)"]
     #[max_length = 450]
     reason: Option<String>,
 ) -> Result<(), BotError> {
@@ -225,7 +225,7 @@ pub async fn untimeout(
         ctx.send(
             poise::CreateReply::default()
                 .content(format!(
-                    "ℹ️ **{}** is not currently timed out.",
+                    "ℹ️ **{}** isn't timed out right now.",
                     member.display_name()
                 ))
                 .ephemeral(true),
@@ -251,7 +251,7 @@ pub async fn untimeout(
         .await
     {
         error!(user_id = member.user.id.get(), error = %err, "Failed to lift timeout");
-        ctx.say("Could not remove timeout—verify the bot has Moderate Members permission.")
+        ctx.say("Couldn't remove their timeout. Make sure I have Moderate Members permission and a higher role.")
             .await?;
         return Ok(());
     }

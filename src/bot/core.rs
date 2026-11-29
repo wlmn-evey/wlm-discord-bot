@@ -7,7 +7,7 @@ use crate::serde_snowflake::truncate_chars;
 
 pub use crate::bot::help::help;
 
-/// Re-register guild slash commands on demand (Bot owner only).
+/// Refresh slash commands right now (Owner only)
 #[poise::command(
     slash_command,
     owners_only,
@@ -19,7 +19,7 @@ pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
     if let Some(guild_id) = ctx.data().config.guild_id {
         poise::builtins::register_in_guild(ctx.http(), commands, GuildId::new(guild_id)).await?;
         ctx.say(format!(
-            "✅ Synced **{}** slash commands to guild `{guild_id}`.",
+            "✅ Synced **{}** slash commands to this server.",
             commands.len()
         ))
         .await?;
@@ -34,11 +34,11 @@ pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Check the bot's gateway responsiveness.
+/// Check if the bot is awake and see its ping
 #[poise::command(slash_command)]
 pub async fn ping(ctx: BotContext<'_>) -> Result<(), BotError> {
     let msg = match ctx.ping() {
-        None => "🏓 Pong! Latency: measuring… (first Discord heartbeat pending)".to_string(),
+        None => "🏓 Pong! Still warming up, try again in a few seconds for ping.".to_string(),
         Some(latency) if latency.is_zero() => "🏓 Pong! Latency: <1ms".to_string(),
         Some(latency) => format!("🏓 Pong! Latency: {}ms", latency.as_millis()),
     };
@@ -46,7 +46,7 @@ pub async fn ping(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Show information and runtime status for the WLM Network bot.
+/// See bot version, uptime, and what's running
 #[poise::command(slash_command)]
 pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
@@ -65,16 +65,13 @@ pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     let embed = CreateEmbed::new()
         .title("WLM Network Bot")
-        .description(
-            "A feature-rich Discord bot for the Wanna Learn More Network (powered by Rust).",
-        )
+        .description("Community bot for the Wanna Learn More Network.")
         .color(Color::BLUE)
         .field("Uptime", uptime_str, true)
         .field("Version", env!("CARGO_PKG_VERSION"), true)
-        .field("Runtime", "Rust / Poise + Serenity", true)
         .field(
-            "Loaded Modules",
-            "`Core`, `MemberApproval`, `WelcomeWagon`, `Moderation & Flag`, `Levels`, `SAM`, `TomatoGame`",
+            "Features",
+            "Core · Pronouns & Approval · Welcome Wagon · Moderation & Flags · Levels · SAM · Tomato Game",
             false,
         )
         .footer(CreateEmbedFooter::new("Use /help to browse commands"));
@@ -83,13 +80,13 @@ pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Display information about the current Discord server.
+/// See stats and details for this server
 #[poise::command(slash_command, guild_only)]
 pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         ctx.send(
             poise::CreateReply::default()
-                .content("This command can only be used in a server.")
+                .content("You can only use this command inside a server.")
                 .ephemeral(true),
         )
         .await?;
@@ -196,7 +193,7 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
     else {
         ctx.send(
             poise::CreateReply::default()
-                .content("Server details are not cached yet; please try again shortly.")
+                .content("I'm still loading this server's info. Try again in a moment!")
                 .ephemeral(true),
         )
         .await?;
@@ -238,9 +235,10 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
         _ => 0,
     };
     if tier_num > 0 {
+        let boost_word = if boost_count == 1 { "boost" } else { "boosts" };
         embed = embed.field(
             "Server Boost",
-            format!("Level {tier_num} with {boost_count} boosts"),
+            format!("Level {tier_num} with {boost_count} {boost_word}"),
             false,
         );
     }
@@ -249,7 +247,7 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Gracefully shut down the bot and dashboard server (Bot owner only).
+/// Shut down the bot and dashboard cleanly (Owner only)
 #[poise::command(
     slash_command,
     owners_only,

@@ -128,7 +128,7 @@ pub(super) async fn execute_single_throw(
                         ctx.http(),
                         EditMessage::new()
                             .content(format!(
-                                "⚙️ Bot restarting—**{}**'s **{item_name}** was returned to their bag.",
+                                "⚙️ Bot's restarting, so **{}**'s **{item_name}** went right back in their bag.",
                                 attacker.1
                             ))
                             .components(vec![])
@@ -165,7 +165,7 @@ pub(super) async fn execute_single_throw(
     let (final_text, caught_kind) = match resolved {
         Ok(res) => res,
         Err(err) => {
-            let err_text = "⚠️ Something went wrong resolving that tomato throw.";
+            let err_text = "⚠️ Something went wrong with that throw. Sorry about that!";
             if let Some(comp) = dodge_comp {
                 if comp
                     .create_response(

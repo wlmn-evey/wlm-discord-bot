@@ -106,7 +106,7 @@ fn clamp_modal_label(label: impl Into<String>) -> String {
     let raw = label.into();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        "Field".to_string()
+        "Details".to_string()
     } else {
         truncate_chars(trimmed, MODAL_LABEL_MAX)
     }
@@ -119,7 +119,7 @@ fn clamp_modal_desc(description: impl Into<String>) -> String {
     let raw = description.into();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        "Provide details below.".to_string()
+        "Fill this in below.".to_string()
     } else {
         truncate_chars(trimmed, MODAL_DESC_MAX)
     }

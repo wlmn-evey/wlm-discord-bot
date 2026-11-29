@@ -118,7 +118,7 @@ pub(super) async fn run_dossier_action_loop(
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
                         comp,
-                        "Only the staff member who opened this dossier can use its action bar.",
+                        "Only the moderator who opened this dossier can use its buttons.",
                     );
                     continue;
                 }
@@ -126,7 +126,7 @@ pub(super) async fn run_dossier_action_loop(
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
                         comp,
-                        "This dossier action is only valid inside the originating server.",
+                        "This button only works in the server where you opened the dossier.",
                     );
                     continue;
                 }
@@ -138,7 +138,7 @@ pub(super) async fn run_dossier_action_loop(
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
                         comp,
-                        "Your staff permissions changed; please run `/dossier` again.",
+                        "Your staff permissions changed, so please run `/dossier` again.",
                     );
                     revoked = true;
                     break;
@@ -169,7 +169,7 @@ pub(super) async fn run_dossier_action_loop(
                         spawn_ephemeral_click_notice(
                             ctx.serenity_context().http.clone(),
                             comp,
-                            "You cannot issue a warning to this account.",
+                            "You can't warn this account.",
                         );
                         continue;
                     }
@@ -188,7 +188,7 @@ pub(super) async fn run_dossier_action_loop(
                         spawn_ephemeral_click_notice(
                             ctx.serenity_context().http.clone(),
                             comp,
-                            "You need Discord's `MODERATE_MEMBERS` permission to timeout members.",
+                            "You need Moderate Members permission to time people out.",
                         );
                         continue;
                     }
@@ -196,7 +196,7 @@ pub(super) async fn run_dossier_action_loop(
                         spawn_ephemeral_click_notice(
                             ctx.serenity_context().http.clone(),
                             comp,
-                            "You cannot timeout yourself or a bot account.",
+                            "You can't time out yourself or a bot.",
                         );
                         continue;
                     }
@@ -223,7 +223,7 @@ pub(super) async fn run_dossier_action_loop(
                     reply_modal(
                         ctx.http(),
                         &modal_sub,
-                        "This modal submission is only valid inside the originating server.",
+                        "This form only works in the server where you opened the dossier.",
                     )
                     .await;
                     continue;
@@ -237,7 +237,7 @@ pub(super) async fn run_dossier_action_loop(
                     reply_modal(
                         ctx.http(),
                         &modal_sub,
-                        "Your staff permissions changed; this action was not applied.",
+                        "Your staff permissions changed, so nothing was applied.",
                     )
                     .await;
                     revoked = true;
@@ -286,7 +286,7 @@ pub(super) async fn run_dossier_action_loop(
     if !still_mod_on_exit {
         edit_v2_deferred(
             ctx,
-            revoked_access_card("Your staff permissions changed; this dossier has been closed."),
+            revoked_access_card("Your staff permissions changed, so this dossier has been closed."),
             CreateAllowedMentions::new(),
         )
         .await;
@@ -354,16 +354,16 @@ pub(super) async fn reply_modal(
 fn build_note_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
     CreateModal::new(modal_id, "Add Staff Note").components(vec![
         modal_note(format!(
-            "Recording a private staff note for **{}** (`{}`).",
+            "Private note for **{}** (`{}`).",
             user.display_name(),
             user.id.get()
         )),
         modal_text_input(
             "Staff Note",
-            "Visible only to staff in /dossier, /notes, and the Staff Dashboard.",
+            "Only staff can see this (in /dossier, /notes, and the dashboard).",
             FIELD_NOTE_BODY,
             InputTextStyle::Paragraph,
-            Some("Enter concise context for other moderators...".into()),
+            Some("Add context for other mods...".into()),
             None,
             true,
             450,
@@ -380,7 +380,7 @@ async fn process_note_modal(
 ) -> ModalActionOutcome {
     let vals = ModalValues::extract(&modal_sub.data.components);
     let Some(raw) = vals.text(FIELD_NOTE_BODY) else {
-        reply_modal(ctx.http(), modal_sub, "Staff note content cannot be blank.").await;
+        reply_modal(ctx.http(), modal_sub, "Please enter a note first.").await;
         return ModalActionOutcome::NoRefresh;
     };
     let safe_text = truncate_chars(raw, 450);
@@ -402,7 +402,7 @@ async fn process_note_modal(
             reply_modal(
                 ctx.http(),
                 modal_sub,
-                "Database error saving staff note; please try again.",
+                "Couldn't save that note right now. Please try again.",
             )
             .await;
             return ModalActionOutcome::NoRefresh;
@@ -424,7 +424,7 @@ async fn process_note_modal(
         ctx.http(),
         modal_sub,
         format!(
-            "📝 Added staff note **#{}** and refreshed the dossier above.",
+            "📝 Added note **#{}** and refreshed the dossier above.",
             inserted.id
         ),
     )

@@ -28,11 +28,11 @@ pub(super) async fn check_channel_permissions(
         ChannelPermTarget::Thread(th) => th.base.guild_id,
     };
     if target_guild_id != guild_id {
-        return Err("Please select a channel belonging to this server.");
+        return Err("Pick a channel in this server.");
     }
 
     let Some(invoker) = ctx.author_member().await else {
-        return Err("Could not verify your permissions in that channel.");
+        return Err("Couldn't check your permissions in that channel right now.");
     };
     let bot_id = ctx.framework().bot_id();
     let is_mod = if require_manage_roles_or_mod {
@@ -46,7 +46,7 @@ pub(super) async fn check_channel_permissions(
         let perm_channel: &GuildChannel = match target {
             ChannelPermTarget::Thread(th) => {
                 let Some(parent) = guild.viewable_channels.get(&th.parent_id) else {
-                    return Err("Could not verify parent channel permissions for that thread.");
+                    return Err("Couldn't check permissions on that thread's channel right now.");
                 };
                 parent
             }
@@ -72,7 +72,7 @@ pub(super) async fn check_channel_permissions(
             && !is_mod
         {
             return Err(
-                "You need Manage Permissions (or a staff Moderator role) in that channel to lock or unlock it.",
+                "You need Manage Permissions (or a Moderator role) there to lock or unlock it.",
             );
         }
 
@@ -97,7 +97,7 @@ pub(super) async fn check_channel_permissions(
     });
 
     check.unwrap_or(Err(
-        "Server channel permissions are temporarily unavailable; please try again shortly.",
+        "Couldn't check channel permissions right now. Try again in a moment.",
     ))
 }
 
@@ -138,7 +138,7 @@ async fn apply_role_overwrite(
     }
 }
 
-/// Lock a channel (denies Send Messages) while saving exact pre-lock permissions for /unlock.
+/// Temporarily lock a channel and remember its permissions for /unlock.
 #[poise::command(
     slash_command,
     guild_only,
@@ -148,14 +148,13 @@ async fn apply_role_overwrite(
 )]
 pub async fn lock(
     ctx: BotContext<'_>,
-    #[description = "Text/Announcement channel to lock (defaults to current channel)"]
-    channel: Option<GuildChannel>,
-    #[description = "Reason for locking the channel"]
+    #[description = "Text or announcement channel to lock (defaults to here)"] channel: Option<
+        GuildChannel,
+    >,
+    #[description = "Why you're locking this channel"]
     #[max_length = 400]
     reason: Option<String>,
-    #[description = "Post a public lock notice in the channel (default: true)"] announce: Option<
-        bool,
-    >,
+    #[description = "Post a notice in the channel (default: true)"] announce: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
@@ -170,7 +169,7 @@ pub async fn lock(
     let target_channel = match target_generic.to_channel(ctx.http(), Some(guild_id)).await {
         Ok(serenity::Channel::GuildViewable(gc)) => gc,
         _ => {
-            ctx.say("This command can only lock standard server text channels.")
+            ctx.say("You can only lock regular server text channels.")
                 .await?;
             return Ok(());
         }
@@ -180,7 +179,7 @@ pub async fn lock(
         target_channel.base.kind,
         ChannelType::Text | ChannelType::News
     ) {
-        ctx.say("Only standard Text or Announcement channels can be locked.")
+        ctx.say("You can only lock text or announcement channels.")
             .await?;
         return Ok(());
     }
@@ -196,9 +195,13 @@ pub async fn lock(
         return Ok(());
     }
 
-    let safe_reason = reason
+    let custom_reason = reason
         .as_deref()
-        .map(|r| normalize_reason(r, 400))
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| normalize_reason(r, 400));
+    let safe_reason = custom_reason
+        .clone()
         .unwrap_or_else(|| "Channel locked by staff".to_string());
 
     let mut roles_to_lock = vec![RoleId::new(guild_id.get())];
@@ -290,7 +293,7 @@ pub async fn lock(
                 target_id.get(),
             )
             .await;
-            ctx.say("Could not lock channel—verify the bot has Manage Channels and Manage Permissions here (changes rolled back).")
+            ctx.say("Couldn't lock that channel. Make sure I have Manage Channels and Manage Permissions there (anything changed was undone).")
                 .await?;
             return Ok(());
         }
@@ -309,14 +312,16 @@ pub async fn lock(
     .await?;
 
     if announce.unwrap_or(true) {
+        let notice = match &custom_reason {
+            Some(r) => format!("🔒 **This channel is locked for now.**\n*Reason: {r}*"),
+            None => "🔒 **This channel is locked for now.**".to_string(),
+        };
         let _ = target_id
             .widen()
             .send_message(
                 ctx.http(),
                 CreateMessage::new()
-                    .content(format!(
-                        "🔒 **This channel has been temporarily locked by staff.**\n*Reason: {safe_reason}*"
-                    ))
+                    .content(notice)
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
             .await;
@@ -336,7 +341,7 @@ pub async fn lock(
     Ok(())
 }
 
-/// Unlock a channel previously locked with `/lock`, restoring its exact pre-lock permissions.
+/// Unlock a channel you locked with /lock and restore its permissions.
 #[poise::command(
     slash_command,
     guild_only,
@@ -346,14 +351,13 @@ pub async fn lock(
 )]
 pub async fn unlock(
     ctx: BotContext<'_>,
-    #[description = "Text/Announcement channel to unlock (defaults to current channel)"]
-    channel: Option<GuildChannel>,
-    #[description = "Reason for unlocking the channel"]
+    #[description = "Text or announcement channel to unlock (defaults to here)"] channel: Option<
+        GuildChannel,
+    >,
+    #[description = "Why you're unlocking this channel"]
     #[max_length = 400]
     reason: Option<String>,
-    #[description = "Post a public unlock notice in the channel (default: true)"] announce: Option<
-        bool,
-    >,
+    #[description = "Post a notice in the channel (default: true)"] announce: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
@@ -368,7 +372,7 @@ pub async fn unlock(
     let target_channel = match target_generic.to_channel(ctx.http(), Some(guild_id)).await {
         Ok(serenity::Channel::GuildViewable(gc)) => gc,
         _ => {
-            ctx.say("This command can only unlock standard server text channels.")
+            ctx.say("You can only unlock regular server text channels.")
                 .await?;
             return Ok(());
         }
@@ -378,7 +382,7 @@ pub async fn unlock(
         target_channel.base.kind,
         ChannelType::Text | ChannelType::News
     ) {
-        ctx.say("Only standard Text or Announcement channels can be unlocked.")
+        ctx.say("You can only unlock text or announcement channels.")
             .await?;
         return Ok(());
     }
@@ -399,16 +403,20 @@ pub async fn unlock(
             .await?;
     if snapshots.is_empty() {
         ctx.say(format!(
-            "⚠️ <#{}> was not locked via `/lock` (refusing to strip read-only permissions from channels like `#rules` or `#announcements` automatically).",
+            "⚠️ <#{}> wasn't locked with `/lock`, so I won't touch its permissions (to keep read-only channels like `#rules` safe).",
             target_id.get()
         ))
         .await?;
         return Ok(());
     }
 
-    let safe_reason = reason
+    let custom_reason = reason
         .as_deref()
-        .map(|r| normalize_reason(r, 400))
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| normalize_reason(r, 400));
+    let safe_reason = custom_reason
+        .clone()
         .unwrap_or_else(|| "Channel unlocked by staff".to_string());
 
     for snap in &snapshots {
@@ -445,7 +453,7 @@ pub async fn unlock(
                 error = %err,
                 "Failed to restore pre-lock permissions during /unlock"
             );
-            ctx.say("Could not restore channel permissions—verify the bot has Manage Channels and Manage Permissions here.")
+            ctx.say("Couldn't restore the permissions there. Make sure I have Manage Channels and Manage Permissions in that channel.")
                 .await?;
             return Ok(());
         }
@@ -466,14 +474,16 @@ pub async fn unlock(
     .await?;
 
     if announce.unwrap_or(true) {
+        let notice = match &custom_reason {
+            Some(r) => format!("🔓 **This channel is open again.**\n*Note: {r}*"),
+            None => "🔓 **This channel is open again.**".to_string(),
+        };
         let _ = target_id
             .widen()
             .send_message(
                 ctx.http(),
                 CreateMessage::new()
-                    .content(format!(
-                        "🔓 **This channel has been unlocked.**\n*Note: {safe_reason}*"
-                    ))
+                    .content(notice)
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
             .await;
@@ -489,7 +499,7 @@ pub async fn unlock(
 
     info!(channel_id = target_id.get(), by = %ctx.author().name, "Unlocked channel");
     ctx.say(format!(
-        "🔓 Unlocked <#{}> and restored its pre-lock permissions.",
+        "🔓 Unlocked <#{}> and restored its previous permissions.",
         target_id.get()
     ))
     .await?;

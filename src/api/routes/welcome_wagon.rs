@@ -488,7 +488,7 @@ pub async fn send_graduation_report(
                 warn!(error = %detail, "Discord rejected graduation report post");
                 ApiError::new(
                     StatusCode::BAD_GATEWAY,
-                    "Discord rejected posting the graduation report—check report channel permissions.",
+                    "Discord rejected posting the graduation report. Check report channel permissions.",
                 )
             }
             SuggestReportError::DatabaseFailed(detail) => {

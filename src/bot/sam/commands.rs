@@ -27,7 +27,7 @@ pub(super) async fn is_admin_or_owner(ctx: BotContext<'_>) -> bool {
             .unwrap_or(false)
 }
 
-/// Manually trigger a SAM channel health appraisal (Server Administrator or Bot Owner).
+/// Run a SAM channel health check right now (Admin or Owner).
 #[poise::command(
     slash_command,
     guild_only,
@@ -38,9 +38,7 @@ pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content(
-                    "Administrator or Bot Owner permissions are required to run SAM appraisals.",
-                )
+                .content("Only server admins or the bot owner can run SAM checks.")
                 .ephemeral(true),
         )
         .await?;
@@ -63,35 +61,34 @@ pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
                 .iter()
                 .filter(|r| r.is_underutilized)
                 .count();
+            let ch_word = if count == 1 { "channel" } else { "channels" };
 
             ctx.say(format!(
-                "✅ Appraised **{count}** channels (avg **{avg:.1}/100**, {under} underutilized) and recorded snapshot **#{}** in SQLite.",
+                "✅ Checked **{count}** {ch_word} (avg **{avg:.1}/100**, {under} quiet) and saved snapshot **#{}**.",
                 outcome.run_id
             ))
             .await?;
         }
         Err(SamError::AlreadyRunning) => {
-            ctx.say("⏳ A SAM appraisal is already running—please wait a moment.")
+            ctx.say("⏳ A SAM check is already running. Give it a moment.")
                 .await?;
         }
         Err(err) => {
             error!(error = %err, "Manual SAM update failed");
-            ctx.say("❌ SAM update failed—check server logs for details.")
+            ctx.say("❌ Couldn't finish the SAM check. Check the server logs for details.")
                 .await?;
         }
     }
     Ok(())
 }
 
-/// View the latest SAM channel health summary and lowest-scoring channels in Discord (Staff only).
+/// See the latest SAM channel health summary and lowest scores.
 #[poise::command(slash_command, guild_only, rename = "sam-report")]
 pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content(
-                    "You need a Moderator role or Administrator permissions to view SAM reports.",
-                )
+                .content("Only moderators or admins can view SAM reports.")
                 .ephemeral(true),
         )
         .await?;
@@ -104,10 +101,8 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     let mut reports = db::sam::list_reports(&ctx.data().pool, guild_id.get()).await?;
     if reports.is_empty() {
-        ctx.say(
-            "No SAM reports stored yet. Run `/sam-update` or refresh from the Staff Dashboard.",
-        )
-        .await?;
+        ctx.say("No SAM reports yet. Run `/sam-update` or refresh from the Staff Dashboard.")
+            .await?;
         return Ok(());
     }
 
@@ -164,7 +159,7 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
                 })
                 .unwrap_or_default();
             format!(
-                "• <#{}> — **{}/100**{delta_str} ({msg_label} msgs/14d · {issues})",
+                "• <#{}>: **{}/100**{delta_str} ({msg_label} msgs/14d · {issues})",
                 r.channel_id, r.health_score
             )
         })
@@ -172,16 +167,16 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
         .join("\n");
 
     let snapshot_label = if history_runs == 1 {
-        "1 SQLite snapshot".to_string()
+        "1 saved snapshot".to_string()
     } else {
-        format!("{history_runs} SQLite snapshots")
+        format!("{history_runs} saved snapshots")
     };
     let embed = CreateEmbed::new()
         .title("📊 SAM Channel Health Summary")
         .color(Color::TEAL)
-        .field("Channels Appraised", total.to_string(), true)
+        .field("Channels Checked", total.to_string(), true)
         .field("Average Score", format!("{avg:.1} / 100"), true)
-        .field("Underutilized (<10 msgs)", underutilized.to_string(), true)
+        .field("Quiet (<10 msgs)", underutilized.to_string(), true)
         .field("Missing Topics", missing_topics.to_string(), true)
         .field(
             "Lowest-Scoring Channels",
@@ -189,7 +184,7 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
             false,
         )
         .footer(CreateEmbedFooter::new(format!(
-            "{snapshot_label} retained · Run /sam-update or open the Staff Dashboard for CSV export"
+            "{snapshot_label} · Run /sam-update to refresh, or export CSV on the Staff Dashboard"
         )));
 
     ctx.send(

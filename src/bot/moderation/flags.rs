@@ -215,7 +215,7 @@ async fn render_flags_card<'a>(
             ));
         }
         children.push(text(
-            "-# Use `/resolve-flag` or `/reopen-flag` by ID · Controls close after 2m idle.",
+            "-# Use `/resolve-flag` or `/reopen-flag` by ID · Controls expire after 2m.",
         ));
     } else {
         children.push(text(format!(
@@ -230,7 +230,7 @@ async fn render_flags_card<'a>(
     ))
 }
 
-/// List channel flags and user warnings with live V2 filter dropdown and pagination.
+/// Browse channel flags and member warnings with live filters and pages.
 #[poise::command(slash_command, guild_only)]
 pub async fn flags(
     ctx: BotContext<'_>,
@@ -244,7 +244,7 @@ pub async fn flags(
     if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You do not have permission to view flags.")
+                .content("Only moderators can view flags and warnings.")
                 .ephemeral(true),
         )
         .await?;
@@ -323,7 +323,7 @@ pub async fn flags(
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
-                "Your moderator permissions changed; please run `/flags` again.",
+                "Your moderator permissions changed, so please run `/flags` again.",
             );
             revoked = true;
             break;
@@ -364,7 +364,7 @@ pub async fn flags(
                 spawn_ephemeral_click_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "Database error refreshing flags; please try again.",
+                    "Couldn't refresh the list right now. Try again in a moment.",
                 );
             }
         }
@@ -380,7 +380,7 @@ pub async fn flags(
     if !still_mod_on_exit {
         edit_v2_deferred(
             ctx,
-            revoked_access_card("Your moderator permissions changed; this view has been closed."),
+            revoked_access_card("Your moderator permissions changed, so this view was closed."),
             CreateAllowedMentions::new(),
         )
         .await;

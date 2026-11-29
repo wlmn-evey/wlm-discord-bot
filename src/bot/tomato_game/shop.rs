@@ -27,11 +27,11 @@ pub(super) const SHOP_MYSTERY_COST: i64 = 150;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum ShopItemChoice {
-    #[name = "☂️ Tomato Umbrella — 120 coins (auto-blocks 1 missed dodge, max 3)"]
+    #[name = "☂️ Tomato Umbrella (120c) · blocks 1 missed dodge, max 3"]
     Umbrella,
-    #[name = "🍅 Regular 3-Pack — 240 coins (3 Regular Tomatoes, no RNG)"]
+    #[name = "🍅 Regular 3-Pack (240c) · 3 Regular Tomatoes"]
     RegularPack,
-    #[name = "🎲 Mystery Tomato — 150 coins (1 chaotic wildcard tomato)"]
+    #[name = "🎲 Mystery Tomato (150c) · 1 wildcard tomato"]
     Mystery,
 }
 
@@ -66,7 +66,7 @@ pub(super) async fn render_shop_card<'a>(
     let mysteries = count_of("Mystery Tomato");
 
     let mut header = format!(
-        "## 🛒 Mini Tomato Shop\nDirect-buy guaranteed items with zero RNG · 💰 Balance: **{coins} Tomato Coins**"
+        "## 🛒 Tomato Shop\nSkip the random drops and pick what you want · 💰 **{coins} Tomato Coins**"
     );
     if let Some(msg) = banner {
         header.push_str(&format!("\n> {msg}"));
@@ -76,16 +76,16 @@ pub(super) async fn render_shop_card<'a>(
 
     let umbrella_lines = vec![
         format!("### ☂️ Tomato Umbrella *(owned: {umbrellas}/{SHOP_UMBRELLA_MAX})*"),
-        "Passive auto-defense! Pops open if you miss a dodge — blocks the splat & saves your Dodge Streak."
+        "Pops open automatically if you miss a dodge, blocking the splat and saving your streak."
             .to_string(),
     ];
     let pack_lines = vec![
         format!("### 🍅 Regular 3-Pack *(owned: {regulars})*"),
-        "3 guaranteed Regular Tomatoes (80c each) for instant food-fight ammo.".to_string(),
+        "Three Regular Tomatoes (80c each), ready to throw.".to_string(),
     ];
     let mystery_lines = vec![
         format!("### 🎲 Mystery Tomato *(owned: {mysteries})*"),
-        "1 chaotic wildcard tomato — Double Splat, Coin Piñata, Boomerang, Golden Jackpot, or Dud!"
+        "A wildcard tomato: Double Splat, Coin Piñata, Boomerang, Golden Jackpot, or Confetti Dud!"
             .to_string(),
     ];
     let box_lines = vec![
@@ -156,7 +156,7 @@ pub(super) async fn render_shop_card<'a>(
             ]));
         }
         children.push(text(
-            "-# Tap any button to purchase instantly — updates live · Closes after 2m idle.",
+            "-# Click any button to buy right away · Shop closes after 2m.",
         ));
     } else {
         children.push(text(format!(
@@ -171,7 +171,7 @@ pub(super) async fn render_shop_card<'a>(
             box_lines[1]
         )));
         children.push(text(
-            "-# Shop buttons closed after inactivity · Run `/tomato-shop` again to buy.",
+            "-# Shop closed · Run `/tomato-shop` anytime to open it again.",
         ));
     }
 
@@ -205,7 +205,7 @@ pub(super) async fn execute_shop_action(
             }
             LootboxRollResult::InsufficientFunds { current_balance } => {
                 format!(
-                    "💸 Need **{LOOTBOX_COST} coins** to open a lootbox (you have **{current_balance}c**)."
+                    "💸 You need **{LOOTBOX_COST} coins** for a lootbox (you have **{current_balance}c**)."
                 )
             }
         };
@@ -233,7 +233,7 @@ pub(super) async fn execute_shop_action(
             new_balance,
             new_quantity,
         } => format!(
-            "✅ Purchased {emoji} **{qty}× {item_name}** for **{cost}c**! Now owned: **{new_quantity}** · Balance: **{new_balance}c**"
+            "✅ Bought {emoji} **{qty}× {item_name}** for **{cost}c**! You now have **{new_quantity}** · Balance: **{new_balance}c**"
         ),
         ShopPurchaseResult::InsufficientFunds { current_balance } => format!(
             "💸 Not enough coins! **{item_name}** costs **{cost}c** (you have **{current_balance}c**)."
@@ -241,17 +241,18 @@ pub(super) async fn execute_shop_action(
         ShopPurchaseResult::InventoryCapReached {
             current_quantity,
             max_quantity,
-        } => format!("☂️ You already hold **{current_quantity}/{max_quantity}** {item_name}s."),
+        } => format!("☂️ You already have **{current_quantity}/{max_quantity}** {item_name}s."),
     };
     Ok(Some(msg))
 }
 
-/// Browse or buy guaranteed items from the interactive V2 Mini Tomato Shop.
+/// Browse the Tomato Shop and buy umbrellas or tomatoes
 #[poise::command(slash_command, guild_only, rename = "tomato-shop", user_cooldown = 2)]
 pub async fn tomato_shop(
     ctx: BotContext<'_>,
-    #[description = "Optional item to buy directly (omit to open the interactive V2 shop)"]
-    item: Option<ShopItemChoice>,
+    #[description = "Item to buy right away (leave blank to browse the shop)"] item: Option<
+        ShopItemChoice,
+    >,
 ) -> Result<(), BotError> {
     if !ensure_configured_guild(ctx).await? {
         return Ok(());
@@ -281,7 +282,7 @@ pub async fn tomato_shop(
                 new_quantity,
             } => {
                 ctx.say(format!(
-                    "🛒 Purchased {emoji} **{qty}× {item_name}** for **{cost} coins**! (You now have **{new_quantity}**, remaining balance: **{new_balance} coins**.)"
+                    "🛒 Bought {emoji} **{qty}× {item_name}** for **{cost} coins**! You now have **{new_quantity}** and **{new_balance} coins** left."
                 ))
                 .await?;
             }
@@ -296,7 +297,7 @@ pub async fn tomato_shop(
                 max_quantity,
             } => {
                 ctx.say(format!(
-                    "☂️ You already hold **{current_quantity}/{max_quantity}** {item_name}s (max {max_quantity} at a time)."
+                    "☂️ You already have **{current_quantity}/{max_quantity}** {item_name}s (that's the max!)."
                 ))
                 .await?;
             }
@@ -353,7 +354,7 @@ pub async fn tomato_shop(
             Err(err) => {
                 warn!(user_id = uid, error = %err, "Failed to execute tomato shop action");
                 last_banner = Some(
-                    "⚠️ Something went wrong with that purchase—please try again.".to_string(),
+                    "⚠️ Something went wrong with that purchase. Please try again!".to_string(),
                 );
             }
         }
@@ -368,7 +369,7 @@ pub async fn tomato_shop(
                 spawn_ephemeral_click_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "Database error refreshing the shop; please try again.",
+                    "Couldn't refresh the shop right now. Try again in a second!",
                 );
             }
         }
@@ -380,7 +381,7 @@ pub async fn tomato_shop(
     Ok(())
 }
 
-/// Opt out of (or back into) incoming tomato throws, passive drops, and quick-draw duels.
+/// Opt out of (or back into) the Tomato Game
 #[poise::command(slash_command, guild_only, rename = "tomato-optout")]
 pub async fn tomato_optout(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !ensure_configured_guild(ctx).await? {
@@ -389,9 +390,9 @@ pub async fn tomato_optout(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let opted_out = db::tomato::toggle_opt_out(&ctx.data().pool, ctx.author().id.get()).await?;
     let msg = if opted_out {
-        "🛡️ You have **opted out** of the Tomato Game. Nobody can throw tomatoes at you, gift you coins, or challenge you to duels, and passive chat drops are paused (run `/tomato-optout` again anytime to rejoin)."
+        "🛡️ You're **opted out** of the Tomato Game. Nobody can toss tomatoes at you, send you coins, or duel you, and chat drops are off. Run `/tomato-optout` again whenever you want back in."
     } else {
-        "🍅 Welcome back to the food fight! You have **opted back into** the Tomato Game."
+        "🍅 Welcome back to the food fight! You're **opted back into** the Tomato Game."
     };
     ctx.say(msg).await?;
     Ok(())

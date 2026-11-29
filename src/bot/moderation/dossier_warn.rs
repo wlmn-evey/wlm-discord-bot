@@ -12,7 +12,7 @@ use crate::db::warnings::FlagType;
 use crate::serde_snowflake::normalize_reason;
 
 use super::auth::{
-    check_hierarchy_for_actor, resolve_flag_button_row, send_mod_log_with_components,
+    check_hierarchy_for_actor, resolve_warning_button_row, send_mod_log_with_components,
 };
 use super::dossier_actions::{ModalActionOutcome, reply_modal};
 
@@ -21,35 +21,35 @@ const FIELD_WARN_DM: &str = "dossier_warn_dm";
 const FIELD_WARN_REASON: &str = "dossier_warn_reason";
 
 pub(super) fn build_warn_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
-    CreateModal::new(modal_id, "Issue Member Warning").components(vec![
+    CreateModal::new(modal_id, "Warn Member").components(vec![
         modal_note(format!(
-            "Issuing a recorded warning for **{}** (`{}`).",
+            "Logging a warning for **{}** (`{}`).",
             user.display_name(),
             user.id.get()
         )),
         modal_radio(
-            "Warning Severity",
-            "Choose Yellow for a gentle reminder or Red for a serious policy violation.",
+            "Severity",
+            "Yellow for a gentle nudge, or Red for a serious rule break.",
             FIELD_WARN_SEVERITY,
             vec![
-                CreateRadioGroupOption::new("Yellow — Gentle Warning", "yellow")
+                CreateRadioGroupOption::new("Yellow (Gentle Warning)", "yellow")
                     .default_selection(true),
-                CreateRadioGroupOption::new("Red — Serious Warning", "red"),
+                CreateRadioGroupOption::new("Red (Serious Warning)", "red"),
             ],
             true,
         ),
         modal_checkbox(
-            "Send DM Notice",
-            "Attempt to DM the member with the warning reason.",
+            "DM Member",
+            "Send them a private message with the warning.",
             FIELD_WARN_DM,
             true,
         ),
         modal_text_input(
             "Reason",
-            "Recorded in the warning log and included in the DM if enabled.",
+            "Saved to their record, and shown in the DM if checked above.",
             FIELD_WARN_REASON,
             InputTextStyle::Paragraph,
-            Some("Explain why this warning is being issued...".into()),
+            Some("What happened? Keep it clear and specific...".into()),
             None,
             true,
             450,
@@ -68,18 +68,13 @@ pub(super) async fn process_warn_modal(
         reply_modal(
             ctx.http(),
             modal_sub,
-            "That user is no longer in the server.",
+            "That person isn't in the server anymore.",
         )
         .await;
         return ModalActionOutcome::NoRefresh;
     };
     if member.user.bot() {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "You cannot issue warnings against bots.",
-        )
-        .await;
+        reply_modal(ctx.http(), modal_sub, "You can't warn a bot.").await;
         return ModalActionOutcome::NoRefresh;
     }
     if let Err(msg) = check_hierarchy_for_actor(
@@ -100,7 +95,12 @@ pub(super) async fn process_warn_modal(
     };
     let should_dm = vals.checkbox(FIELD_WARN_DM).unwrap_or(true);
     let Some(raw_reason) = vals.text(FIELD_WARN_REASON) else {
-        reply_modal(ctx.http(), modal_sub, "Warning reason cannot be blank.").await;
+        reply_modal(
+            ctx.http(),
+            modal_sub,
+            "Please enter a reason for the warning.",
+        )
+        .await;
         return ModalActionOutcome::NoRefresh;
     };
     let safe_reason = normalize_reason(raw_reason, 450);
@@ -122,7 +122,7 @@ pub(super) async fn process_warn_modal(
             reply_modal(
                 ctx.http(),
                 modal_sub,
-                "Database error logging warning; please try again.",
+                "Couldn't save that warning right now. Please try again.",
             )
             .await;
             return ModalActionOutcome::NoRefresh;
@@ -150,19 +150,24 @@ pub(super) async fn process_warn_modal(
         .guild(guild_id)
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
-    let dm_color = match flag_type {
-        FlagType::Yellow => Color::from_rgb(250, 204, 21),
-        FlagType::Red => Color::RED,
+    let (dm_color, dm_title, dm_intro) = match flag_type {
+        FlagType::Yellow => (
+            Color::from_rgb(250, 204, 21),
+            format!("Yellow Warning from {guild_name}"),
+            format!("The staff team in **{guild_name}** sent you a gentle warning."),
+        ),
+        FlagType::Red => (
+            Color::RED,
+            format!("Red Warning from {guild_name}"),
+            format!("The staff team in **{guild_name}** sent you a serious warning."),
+        ),
     };
     let dm_status = if !should_dm {
         "Skipped"
     } else {
         let dm_embed = CreateEmbed::new()
-            .title(format!(
-                "Notice from {guild_name} ({} Warning)",
-                flag_type.as_str().to_uppercase()
-            ))
-            .description(format!("**Reason:** {safe_reason}"))
+            .title(dm_title)
+            .description(format!("{dm_intro}\n\n**Reason:** {safe_reason}"))
             .color(dm_color);
         let sent = match member.user.id.create_dm_channel(ctx.http()).await {
             Ok(dm) => dm
@@ -176,7 +181,7 @@ pub(super) async fn process_warn_modal(
         if sent {
             "DM sent"
         } else {
-            "Could not DM (DMs disabled)"
+            "Couldn't DM (DMs off)"
         }
     };
 
@@ -202,7 +207,7 @@ pub(super) async fn process_warn_modal(
         &ctx.data(),
         guild_id,
         log_embed,
-        vec![resolve_flag_button_row(warn_id)],
+        vec![resolve_warning_button_row(warn_id)],
     )
     .await;
 
@@ -210,7 +215,7 @@ pub(super) async fn process_warn_modal(
         ctx.http(),
         modal_sub,
         format!(
-            "⚠️ Logged **{}** warning **#{warn_id}** for **{}** ({dm_status}) and refreshed the dossier.",
+            "⚠️ Logged **{}** warning **#{warn_id}** for **{}** · {dm_status}. Dossier refreshed.",
             flag_type.as_str(),
             member.display_name()
         ),

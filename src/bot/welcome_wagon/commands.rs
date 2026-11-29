@@ -43,10 +43,10 @@ fn render_newmembers_card<'a>(
     let body = if page_items.is_empty() {
         if ready_only {
             format!(
-                "None of the **{total_all}** New In Town members have reached the **{threshold}-message** threshold yet."
+                "None of the **{total_all}** New In Town members have hit **{threshold} messages** yet."
             )
         } else {
-            "No members are currently \"New In Town\".".to_string()
+            "Nobody has the **New In Town** role right now.".to_string()
         }
     } else {
         let joined = page_items
@@ -57,7 +57,7 @@ fn render_newmembers_card<'a>(
                     .map(|ts| format!(" · joined <t:{ts}:R>"))
                     .unwrap_or_default();
                 format!(
-                    "{badge}**{name}** (<@{uid}>) — **{msg_count}/{threshold}** msgs{joined_str}"
+                    "{badge}**{name}** (<@{uid}>) · **{msg_count}/{threshold}** msgs{joined_str}"
                 )
             })
             .collect::<Vec<_>>()
@@ -72,7 +72,7 @@ fn render_newmembers_card<'a>(
     };
     let mut children = vec![
         text(format!(
-            "## 🌱 New Members Activity — {mode_tag}\n**{ready_count} / {total_all}** ready · Graduation threshold: **{threshold} msgs**"
+            "## 🌱 New In Town: {mode_tag}\n**{ready_count} / {total_all}** ready · Goal: **{threshold} msgs**"
         )),
         divider(),
         text(body),
@@ -111,11 +111,11 @@ fn render_newmembers_card<'a>(
         children.push(divider());
         children.push(button_row(row));
         children.push(text(
-            "-# Use `/graduate @member` to graduate ready members · Controls close after 2m idle.",
+            "-# Run `/graduate @member` when someone is ready · Buttons expire after 2m.",
         ));
     } else {
         children.push(text(format!(
-            "-# Page {current_page} of {total_pages} · Use `/graduate @member` to graduate ready members."
+            "-# Page {current_page} of {total_pages} · Run `/graduate @member` to graduate someone."
         )));
     }
 
@@ -126,17 +126,17 @@ fn render_newmembers_card<'a>(
     )
 }
 
-/// List "New In Town" members with interactive V2 pagination and Ready filter.
+/// See who has the New In Town role and their message counts
 #[poise::command(slash_command, guild_only)]
 pub async fn newmembers(
     ctx: BotContext<'_>,
-    #[description = "Show only members who have reached the graduation threshold"]
+    #[description = "Only show members who have hit the graduation message count"]
     ready_only: Option<bool>,
 ) -> Result<(), BotError> {
     if !has_welcome_wagon_permission(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You need the Welcome Wagon role (or Administrator) to use this command.")
+                .content("Only Welcome Wagon staff and admins can use this command.")
                 .ephemeral(true),
         )
         .await?;
@@ -149,7 +149,9 @@ pub async fn newmembers(
     let Some(new_in_town_id) = ctx.data().config.welcome_new_in_town_role_id else {
         ctx.send(
             poise::CreateReply::default()
-                .content("The New In Town role is not configured yet—please ask an administrator to configure it.")
+                .content(
+                    "The New In Town role isn't set up yet. Ask an admin to configure it first.",
+                )
                 .ephemeral(true),
         )
         .await?;
@@ -188,7 +190,8 @@ pub async fn newmembers(
         .unwrap_or_default();
 
     if members.is_empty() {
-        ctx.say("No members are currently \"New In Town\".").await?;
+        ctx.say("Nobody has the **New In Town** role right now.")
+            .await?;
         return Ok(());
     }
 
@@ -248,7 +251,7 @@ pub async fn newmembers(
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
-                "Only the staff member who ran `/newmembers` can use these controls.",
+                "Only the person who ran `/newmembers` can use these buttons. Run `/newmembers` to open your own!",
             );
             continue;
         }
@@ -262,7 +265,7 @@ pub async fn newmembers(
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
-                "Your Welcome Wagon permissions changed; please run `/newmembers` again.",
+                "Your Welcome Wagon permissions changed, so please run `/newmembers` again.",
             );
             revoked = true;
             break;
@@ -301,9 +304,7 @@ pub async fn newmembers(
     if !still_allowed_on_exit {
         edit_v2_deferred(
             ctx,
-            revoked_access_card(
-                "Your Welcome Wagon permissions changed; this view has been closed.",
-            ),
+            revoked_access_card("Your Welcome Wagon permissions changed, so this list was closed."),
             CreateAllowedMentions::new(),
         )
         .await;
@@ -315,19 +316,17 @@ pub async fn newmembers(
     Ok(())
 }
 
-/// Graduate a member by removing their "New In Town" role.
+/// Graduate a member from New In Town
 #[poise::command(slash_command, guild_only)]
 pub async fn graduate(
     ctx: BotContext<'_>,
     #[description = "Member to graduate from New In Town"] member: Member,
-    #[description = "Post a public celebration in this channel (default: false)"] announce: Option<
-        bool,
-    >,
+    #[description = "Celebrate in this channel publicly? (off by default)"] announce: Option<bool>,
 ) -> Result<(), BotError> {
     if !has_welcome_wagon_permission(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You need the Welcome Wagon role (or Administrator) to use this command.")
+                .content("Only Welcome Wagon staff and admins can use this command.")
                 .ephemeral(true),
         )
         .await?;
@@ -337,7 +336,9 @@ pub async fn graduate(
     let Some(new_in_town_id) = ctx.data().config.welcome_new_in_town_role_id else {
         ctx.send(
             poise::CreateReply::default()
-                .content("The New In Town role is not configured yet—please ask an administrator to configure it.")
+                .content(
+                    "The New In Town role isn't set up yet. Ask an admin to configure it first.",
+                )
                 .ephemeral(true),
         )
         .await?;
@@ -349,7 +350,7 @@ pub async fn graduate(
         ctx.send(
             poise::CreateReply::default()
                 .content(format!(
-                    "{} is not currently in the \"New In Town\" program.",
+                    "**{}** doesn't have the **New In Town** role right now.",
                     member.display_name()
                 ))
                 .ephemeral(true)
@@ -374,7 +375,7 @@ pub async fn graduate(
     {
         error!(user_id = member.user.id.get(), error = %err, "Failed to graduate member");
         ctx.say(
-            "Could not remove the New In Town role—please verify the bot's Manage Roles permission and role hierarchy.",
+            "I couldn't remove the New In Town role. Make sure I have Manage Roles and sit above it in the role list.",
         )
         .await?;
         return Ok(());
@@ -405,7 +406,7 @@ pub async fn graduate(
                 ctx.http(),
                 CreateMessage::new()
                     .content(format!(
-                        "🎓 Congratulations <@{}> (**{}**) on graduating from New In Town!",
+                        "🎓 Congrats <@{}> (**{}**) on graduating from **New In Town**! Glad you're here!",
                         member.user.id.get(),
                         member.display_name()
                     ))
@@ -415,7 +416,7 @@ pub async fn graduate(
     }
 
     ctx.say(format!(
-        "🎓 **{}** (<@{}>) has been successfully graduated!",
+        "🎓 Graduated **{}** (<@{}>) from New In Town!",
         member.display_name(),
         member.user.id.get()
     ))
@@ -423,16 +424,16 @@ pub async fn graduate(
     Ok(())
 }
 
-/// Restore the "New In Town" role to a member (undo an accidental graduation).
+/// Give the New In Town role back to someone (undo a graduation)
 #[poise::command(slash_command, guild_only)]
 pub async fn ungraduate(
     ctx: BotContext<'_>,
-    #[description = "Member to restore to the New In Town program"] member: Member,
+    #[description = "Member to put back in New In Town"] member: Member,
 ) -> Result<(), BotError> {
     if !has_welcome_wagon_permission(ctx).await {
         ctx.send(
             poise::CreateReply::default()
-                .content("You need the Welcome Wagon role (or Administrator) to use this command.")
+                .content("Only Welcome Wagon staff and admins can use this command.")
                 .ephemeral(true),
         )
         .await?;
@@ -441,7 +442,7 @@ pub async fn ungraduate(
     let Some(new_in_town_id) = ctx.data().config.welcome_new_in_town_role_id else {
         ctx.send(
             poise::CreateReply::default()
-                .content("The New In Town role is not configured yet.")
+                .content("The New In Town role isn't set up yet.")
                 .ephemeral(true),
         )
         .await?;
@@ -451,7 +452,7 @@ pub async fn ungraduate(
     if member.user.bot() {
         ctx.send(
             poise::CreateReply::default()
-                .content("Bot accounts cannot be enrolled in the New In Town program.")
+                .content("Bots can't be added to New In Town.")
                 .ephemeral(true),
         )
         .await?;
@@ -465,7 +466,7 @@ pub async fn ungraduate(
     {
         ctx.send(
             poise::CreateReply::default()
-                .content("Cannot assign New In Town to an unapproved member—approve them first.")
+                .content("Approve them first before giving them the New In Town role.")
                 .ephemeral(true),
         )
         .await?;
@@ -477,7 +478,7 @@ pub async fn ungraduate(
         ctx.send(
             poise::CreateReply::default()
                 .content(format!(
-                    "**{}** already has the \"New In Town\" role.",
+                    "**{}** already has the **New In Town** role.",
                     member.display_name()
                 ))
                 .ephemeral(true),
@@ -498,7 +499,7 @@ pub async fn ungraduate(
         .await
     {
         error!(user_id = member.user.id.get(), error = %err, "Failed to ungraduate member");
-        ctx.say("Could not restore the New In Town role—please verify bot permissions.")
+        ctx.say("I couldn't add the New In Town role back. Please check my role permissions.")
             .await?;
         return Ok(());
     }

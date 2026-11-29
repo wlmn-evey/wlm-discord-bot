@@ -189,71 +189,71 @@ fn render_help_hub<'a>(
     let (accent, header, body) = match active_cat {
         "core" => (
             Color::from_rgb(88, 101, 242),
-            "## 🧭 Core & Profile Commands",
-            "• `/pronouns` — Set or update your server pronouns (V2 quick-pick & custom dialog)\n\
-             • `/warnings` — View your recorded server warnings\n\
-             • `/serverinfo` — View member counts, channel breakdown, boosts & server age\n\
-             • `/ping` — Check Discord gateway latency\n\
-             • `/about` — View bot version, uptime, and loaded modules\n\
-             • `/help [command]` — Inspect any command's full parameters"
+            "## 🧭 Core & Profile",
+            "• `/pronouns` · Set or update your server pronouns\n\
+             • `/warnings` · Check your server warnings\n\
+             • `/serverinfo` · See server stats, channels, boosts, and age\n\
+             • `/ping` · Check how fast the bot is responding\n\
+             • `/about` · See bot version, uptime, and features\n\
+             • `/help [command]` · See details and options for any command"
                 .to_string(),
         ),
         "levels" => (
             Color::from_rgb(99, 102, 241),
-            "## ✨ Levels & XP Commands",
-            "• `/rank [member]` — Check your (or a friend's) level, server rank & XP progress bar\n\
-             • `/leaderboard [page]` — Interactive paginated server XP leaderboard\n\n\
-             *Earn 15–25 XP every minute while chatting outside `#waiting-room`!*"
+            "## ✨ Levels & XP",
+            "• `/rank [member]` · Check your (or someone else's) level, rank, and XP progress\n\
+             • `/leaderboard [page]` · Browse the server XP leaderboard\n\n\
+             *You earn 15–25 XP per minute just by chatting outside `#waiting-room`.*"
                 .to_string(),
         ),
         "tomato" => (
             Color::RED,
-            "## 🍅 Tomato Game Commands",
-            "• `/claim` — Free starter pack (5 Regular Tomatoes + 50 coins)\n\
-             • `/daily` — Daily coin streak (22h cooldown) + free bonus box every 7 days\n\
-             • `/inventory` — Interactive V2 Tomato Bag with quick lootbox & shop switcher\n\
-             • `/tomato-shop` — Direct-buy Tomato Umbrellas, Regular 3-Packs & Mystery Tomatoes\n\
-             • `/lootbox [count]` — Open 1–25 lootboxes (guaranteed Golden every 15!)\n\
-             • `/tomato @member` — Throw a tomato (Perfect Catches & Throw Back rallies!)\n\
-             • `/tomato-duel @member [wager]` — High-Noon Quick-Draw showdown\n\
-             • `/tomatostats` · `/tomatoleaderboard` · `/balance` · `/give` · `/tomato-info` · `/tomato-optout`"
+            "## 🍅 Tomato Game",
+            "• `/claim` · Grab your free starter pack (5 Regular Tomatoes + 50 coins)\n\
+             • `/daily` · Claim daily coins (every 22h) + a free bonus box every 7 days\n\
+             • `/inventory` · Check your tomato bag, open lootboxes, or jump to the shop\n\
+             • `/tomato-shop` · Buy Tomato Umbrellas, Regular 3-Packs, and Mystery Tomatoes\n\
+             • `/lootbox [count]` · Open 1–25 lootboxes (guaranteed Golden every 15!)\n\
+             • `/tomato @member` · Toss a tomato at someone (watch for Perfect Catches & Throw Backs!)\n\
+             • `/tomato-duel @member [wager]` · Challenge someone to a High-Noon Quick-Draw\n\
+             • Also: `/tomatostats` · `/tomatoleaderboard` · `/balance` · `/give` · `/tomato-info` · `/tomato-optout`"
                 .to_string(),
         ),
         "welcome" => (
             Color::DARK_GREEN,
             "## 👋 Welcome Wagon (Staff)",
-            "• `/newmembers [ready_only]` — Interactive V2 roster of New In Town members\n\
-             • `/graduate @member [announce]` — Remove New In Town role & celebrate\n\
-             • `/ungraduate @member` — Restore New In Town role if graduated accidentally"
+            "• `/newmembers [ready_only]` · Browse New In Town members and message counts\n\
+             • `/graduate @member [announce]` · Graduate a member from New In Town\n\
+             • `/ungraduate @member` · Give New In Town back if someone graduated by mistake"
                 .to_string(),
         ),
         "mod" => {
             let mut lines = Vec::new();
             if perms.is_mod {
-                lines.push("• `/dossier @user` — Unified V2 dossier with live Add Note, Quick Warn & Timeout modals");
-                lines.push("• `/yellow` · `/red` — Raise channel de-escalation or urgent staff alerts");
-                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` — Interactive flag queue & V2 resolution");
+                lines.push("• `/dossier @user` · Full member profile with quick notes, warnings, and timeouts");
+                lines.push("• `/yellow` · `/red` · Post a yellow heads-up or urgent red staff alert");
+                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · View and manage open channel flags");
                 lines.push("• `/warn` · `/delwarn` · `/note` · `/notes` · `/delnote` · `/modlogs`");
-                lines.push("• `/approve @member` — Manually approve a waiting-room member");
-                lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` — Channel health scores & trends");
+                lines.push("• `/approve @member` · Manually approve someone from the waiting room");
+                lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Channel health scores and trends");
             }
             if perms.can_moderate_members {
-                lines.push("• `/timeout` · `/untimeout` — Apply or lift Discord timeouts");
+                lines.push("• `/timeout` · `/untimeout` · Put a member in timeout or lift it early");
             }
             if perms.can_kick {
-                lines.push("• `/kick` — Kick a member (DMs notice beforehand)");
+                lines.push("• `/kick` · Kick a member (sends them a DM first)");
             }
             if perms.can_ban {
-                lines.push("• `/ban` · `/unban` — Ban (supports departed IDs) or unban users");
+                lines.push("• `/ban` · `/unban` · Ban a user (works with user IDs too) or unban them");
             }
             if perms.can_manage_channels {
-                lines.push("• `/slowmode` — Configure channel or thread slowmode");
+                lines.push("• `/slowmode` · Set channel or thread slowmode");
                 if perms.can_manage_roles || perms.is_mod {
-                    lines.push("• `/lock` · `/unlock` — Non-destructive channel lock with exact permission restore");
+                    lines.push("• `/lock` · `/unlock` · Lock a channel and restore its exact permissions afterward");
                 }
             }
             if perms.can_manage_messages {
-                lines.push("• `/purge` — Safe bulk message cleanup (skips pins, system messages, >14d)");
+                lines.push("• `/purge` · Bulk-delete recent messages (skips pins, system messages, and >14d old)");
             }
             (
                 Color::ORANGE,
@@ -264,16 +264,16 @@ fn render_help_hub<'a>(
         "admin" => {
             let mut lines = Vec::new();
             if perms.can_manage_roles {
-                lines.push("• `/setup-waiting-room [channel]` — Post the permanent V2 pronoun panel");
+                lines.push("• `/setup-waiting-room [channel]` · Post the waiting room pronoun panel");
             }
             if perms.is_admin {
-                lines.push("• `/sam-update` — Run an immediate SAM channel health appraisal");
-                lines.push("• `/sam-exclude add|remove|list` — Manage excluded channels & categories");
-                lines.push("• `/xp add|set|reset` — Adjust, set, or reset a member's server XP");
+                lines.push("• `/sam-update` · Run a SAM channel health check right now");
+                lines.push("• `/sam-exclude add|remove|list` · Manage channels and categories excluded from SAM");
+                lines.push("• `/xp add|set|reset` · Add, set, or reset someone's server XP");
             }
             if perms.is_owner {
-                lines.push("• `/sync` — Re-register guild slash commands on demand");
-                lines.push("• `/shutdown` — Gracefully shut down the bot and dashboard");
+                lines.push("• `/sync` · Refresh slash commands in this server");
+                lines.push("• `/shutdown` · Shut down the bot and dashboard cleanly");
             }
             (
                 Color::from_rgb(168, 85, 247),
@@ -302,9 +302,9 @@ fn render_help_hub<'a>(
             }
             (
                 Color::from_rgb(88, 101, 242),
-                "## 📚 WLM Network Bot — Command Hub",
+                "## 📚 WLM Bot Commands",
                 format!(
-                    "Use the menu below to explore detailed guides, or run `/help command:<name>` for exact parameters.\n\n{}",
+                    "Pick a category below to see what's available, or run `/help command:<name>` for details on one command.\n\n{}",
                     sections.join("\n")
                 ),
             )
@@ -353,22 +353,20 @@ fn render_help_hub<'a>(
             .placeholder("Choose a command category..."),
         ));
         children.push(text(
-            "-# WLM Network Bot (Rust) · Tailored to your permissions · Menu closes after 2m idle.",
+            "-# Only showing commands you can use · Menu expires after 2m.",
         ));
     } else {
-        children.push(text(
-            "-# WLM Network Bot (Rust) · Run `/help` again to browse categories.",
-        ));
+        children.push(text("-# Run `/help` anytime to open the menu again."));
     }
 
     vec![container(accent, children)]
 }
 
-/// Browse available bot commands in an interactive V2 hub tailored to your server role.
+/// Browse bot commands or look up details for a specific one
 #[poise::command(slash_command)]
 pub async fn help(
     ctx: BotContext<'_>,
-    #[description = "Optional command name to inspect in detail"]
+    #[description = "Specific command to look up"]
     #[autocomplete = "autocomplete_help_commands"]
     #[max_length = 64]
     command: Option<String>,
@@ -387,7 +385,7 @@ pub async fn help(
 
         let Some(cmd) = found.filter(|c| can_view_command(&c.name, &perms)) else {
             ctx.say(format!(
-                "No available command found matching `/{needle}`. Use `/help` to list commands you can use."
+                "Couldn't find a command matching `/{needle}`. Run `/help` to see what's available."
             ))
             .await?;
             return Ok(());
@@ -401,17 +399,13 @@ pub async fn help(
         let (title, desc, params_list, subs_list) = match matched_sub {
             Some(sub) => (
                 format!("/{} {}", cmd.name, sub.name),
-                sub.description
-                    .as_deref()
-                    .unwrap_or("No description available."),
+                sub.description.as_deref().unwrap_or("No description yet."),
                 &sub.parameters,
                 &sub.subcommands,
             ),
             None => (
                 format!("/{}", cmd.name),
-                cmd.description
-                    .as_deref()
-                    .unwrap_or("No description available."),
+                cmd.description.as_deref().unwrap_or("No description yet."),
                 &cmd.parameters,
                 &cmd.subcommands,
             ),
@@ -424,8 +418,12 @@ pub async fn help(
                 .iter()
                 .map(|p| {
                     let req = if p.required { "required" } else { "optional" };
-                    let desc = p.description.as_deref().unwrap_or("");
-                    format!("• `{}` *({req})* — {desc}", p.name)
+                    let desc = p.description.as_deref().unwrap_or("").trim();
+                    if desc.is_empty() {
+                        format!("• `{}` *({req})*", p.name)
+                    } else {
+                        format!("• `{}` *({req})* · {desc}", p.name)
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -437,12 +435,12 @@ pub async fn help(
             let subs = subs_list
                 .iter()
                 .map(|s| {
-                    format!(
-                        "• `/{} {}` — {}",
-                        cmd.name,
-                        s.name,
-                        s.description.as_deref().unwrap_or("")
-                    )
+                    let d = s.description.as_deref().unwrap_or("").trim();
+                    if d.is_empty() {
+                        format!("• `/{} {}`", cmd.name, s.name)
+                    } else {
+                        format!("• `/{} {}` · {d}", cmd.name, s.name)
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n");

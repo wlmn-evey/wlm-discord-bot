@@ -13,7 +13,7 @@ use crate::serde_snowflake::normalize_reason;
 use super::auth::send_mod_log;
 use super::channels::{ChannelPermTarget, check_channel_permissions};
 
-/// Set or clear slowmode in the current (or specified) text/forum/thread channel.
+/// Set or turn off slowmode in a text channel, forum, or thread.
 #[poise::command(
     slash_command,
     guild_only,
@@ -23,14 +23,14 @@ use super::channels::{ChannelPermTarget, check_channel_permissions};
 )]
 pub async fn slowmode(
     ctx: BotContext<'_>,
-    #[description = "Slowmode delay in seconds (0 = off, max 21600 = 6 hours)"]
+    #[description = "Delay in seconds (0 = off, up to 21600 = 6 hours)"]
     #[min = 0]
     #[max = 21600]
     seconds: u16,
-    #[description = "Target channel or thread (defaults to current channel)"] channel: Option<
+    #[description = "Channel or thread to update (defaults to here)"] channel: Option<
         GenericChannelId,
     >,
-    #[description = "Optional reason for audit log"]
+    #[description = "Reason for the mod log (optional)"]
     #[max_length = 400]
     reason: Option<String>,
 ) -> Result<(), BotError> {
@@ -51,7 +51,7 @@ pub async fn slowmode(
     match target_id.to_channel(ctx.http(), Some(guild_id)).await {
         Ok(serenity::Channel::GuildViewable(gc)) => {
             if !matches!(gc.base.kind, ChannelType::Text | ChannelType::Forum) {
-                ctx.say("Discord only supports slowmode on Text channels, Forums, and Threads (not Categories, Announcements, or Voice channels).")
+                ctx.say("Slowmode only works on text channels, forums, and threads.")
                     .await?;
                 return Ok(());
             }
@@ -73,7 +73,7 @@ pub async fn slowmode(
                 .await
             {
                 error!(channel_id = target_id.get(), error = %err, "Failed to update channel slowmode");
-                ctx.say("Could not update slowmode—verify the bot has Manage Channels permission in that channel.")
+                ctx.say("Couldn't update slowmode there. Make sure I have Manage Channels permission in that channel.")
                     .await?;
                 return Ok(());
             }
@@ -97,13 +97,13 @@ pub async fn slowmode(
                 .await
             {
                 error!(channel_id = target_id.get(), error = %err, "Failed to update thread slowmode");
-                ctx.say("Could not update slowmode—verify the bot has Manage Threads permission in that thread.")
+                ctx.say("Couldn't update slowmode there. Make sure I have Manage Threads permission in that thread.")
                     .await?;
                 return Ok(());
             }
         }
         _ => {
-            ctx.say("Slowmode can only be changed on server text channels, forums, or threads.")
+            ctx.say("Slowmode only works on text channels, forums, or threads.")
                 .await?;
             return Ok(());
         }
@@ -135,11 +135,12 @@ pub async fn slowmode(
     send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     info!(channel_id = target_id.get(), seconds, by = %ctx.author().name, "Updated slowmode");
-    ctx.say(format!(
-        "🐢 Slowmode in <#{}> set to **{label}**.",
-        target_id.get()
-    ))
-    .await?;
+    let reply = if seconds == 0 {
+        format!("🐢 Turned slowmode off in <#{}>.", target_id.get())
+    } else {
+        format!("🐢 Slowmode in <#{}> is now **{label}**.", target_id.get())
+    };
+    ctx.say(reply).await?;
     Ok(())
 }
 
@@ -181,7 +182,7 @@ fn is_bulk_deletable_message_type(kind: MessageType) -> bool {
     )
 }
 
-/// Bulk-delete recent messages in the current channel (skips pins, system messages, and >14d safely).
+/// Delete recent messages in this channel (keeps pins and >14d messages safe).
 #[poise::command(
     slash_command,
     guild_only,
@@ -191,13 +192,13 @@ fn is_bulk_deletable_message_type(kind: MessageType) -> bool {
 )]
 pub async fn purge(
     ctx: BotContext<'_>,
-    #[description = "Number of recent messages to scan & delete (1–100)"]
+    #[description = "How many recent messages to check (1-100)"]
     #[min = 1]
     #[max = 100]
     count: u8,
-    #[description = "Optional: only delete messages from this specific user"] user: Option<User>,
+    #[description = "Only delete messages from this person (optional)"] user: Option<User>,
     #[description = "Also delete pinned messages (default: false)"] include_pinned: Option<bool>,
-    #[description = "Optional reason for the audit log"]
+    #[description = "Reason for the mod log (optional)"]
     #[max_length = 400]
     reason: Option<String>,
 ) -> Result<(), BotError> {
@@ -214,8 +215,10 @@ pub async fn purge(
         Ok(msgs) => msgs,
         Err(err) => {
             error!(channel_id = channel_id.get(), error = %err, "Failed to fetch messages for /purge");
-            ctx.say("Could not read channel history—verify the bot has Read Message History permission.")
-                .await?;
+            ctx.say(
+                "Couldn't read messages here. Make sure I have Read Message History permission.",
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -249,10 +252,25 @@ pub async fn purge(
     }
 
     if to_delete.is_empty() {
-        ctx.say(format!(
-            "No eligible messages found to delete (skipped {skipped_pinned} pinned, {skipped_old} older than 14 days, {skipped_system} system)."
-        ))
-        .await?;
+        let mut skipped = Vec::new();
+        if skipped_pinned > 0 {
+            skipped.push(format!("{skipped_pinned} pinned"));
+        }
+        if skipped_old > 0 {
+            skipped.push(format!("{skipped_old} older than 14 days"));
+        }
+        if skipped_system > 0 {
+            skipped.push(format!("{skipped_system} system"));
+        }
+        let msg = if skipped.is_empty() {
+            "Didn't find any messages to delete.".to_string()
+        } else {
+            format!(
+                "No messages could be deleted (skipped {}).",
+                skipped.join(", ")
+            )
+        };
+        ctx.say(msg).await?;
         return Ok(());
     }
 
@@ -274,19 +292,26 @@ pub async fn purge(
     };
     if let Err(err) = delete_res {
         error!(channel_id = channel_id.get(), error = %err, "Bulk message delete failed");
-        ctx.say("Discord rejected deleting those messages—verify Manage Messages permission.")
-            .await?;
+        ctx.say(
+            "Couldn't delete those messages. Make sure I have Manage Messages permission here.",
+        )
+        .await?;
         return Ok(());
     }
 
+    let msg_word = if deleted_count == 1 {
+        "message"
+    } else {
+        "messages"
+    };
     let target_uid = user.as_ref().map(|u| u.id.get());
     let audit_detail = match &user {
         Some(u) => format!(
-            "Purged {deleted_count} message(s) by {} ({}): {safe_reason}",
+            "Purged {deleted_count} {msg_word} by {} ({}): {safe_reason}",
             u.name,
             u.id.get()
         ),
-        None => format!("Purged {deleted_count} message(s): {safe_reason}"),
+        None => format!("Purged {deleted_count} {msg_word}: {safe_reason}"),
     };
 
     db::moderation::record_action(
@@ -328,7 +353,7 @@ pub async fn purge(
         format!(" *({})*", extras.join(", "))
     };
     ctx.say(format!(
-        "🧹 Deleted **{deleted_count}** message(s) in <#{}>.{suffix}",
+        "🧹 Deleted **{deleted_count}** {msg_word} in <#{}>.{suffix}",
         channel_id.get()
     ))
     .await?;

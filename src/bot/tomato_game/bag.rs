@@ -80,7 +80,7 @@ async fn render_bag_card<'a>(
             "Empty! Open a lootbox or browse the shop below to restock.".to_string()
         } else {
             format!(
-                "Empty! Tap **Claim Starter** below for **5 free Regular Tomatoes + {STARTER_COINS} coins**!"
+                "Empty! Hit **Claim Free Starter** below for **5 Regular Tomatoes + {STARTER_COINS} coins**."
             )
         }
     } else {
@@ -92,7 +92,7 @@ async fn render_bag_card<'a>(
     };
 
     let gear_text = if gear.is_empty() {
-        "None — grab a **☂️ Tomato Umbrella** in the Shop!".to_string()
+        "None yet. Grab a **☂️ Tomato Umbrella** in the shop!".to_string()
     } else {
         gear.join("\n")
     };
@@ -111,7 +111,7 @@ async fn render_bag_card<'a>(
         section_thumb(header_lines, avatar_url, Some("Player avatar".into())),
         divider(),
         text(format!("**🍅 Throwables**\n{throwable_text}")),
-        text(format!("**🛡️ Passive Gear**\n{gear_text}")),
+        text(format!("**🛡️ Gear**\n{gear_text}")),
     ];
 
     if let Some(btns) = buttons {
@@ -141,7 +141,7 @@ async fn render_bag_card<'a>(
         children.push(divider());
         children.push(button_row(row));
         children.push(text(
-            "-# Use `/tomato @member` to throw · `/tomato-info` for full odds · Controls close after 2m idle.",
+            "-# Use `/tomato @member` to throw · `/tomato-info` for rules & odds · Buttons expire after 2m.",
         ));
     } else {
         children.push(text(
@@ -152,7 +152,7 @@ async fn render_bag_card<'a>(
     Ok(vec![container(Color::DARK_GREEN, children)])
 }
 
-/// Check your interactive V2 tomato bag with quick lootbox opening and instant shop browsing.
+/// Check your tomato bag, open lootboxes, or browse the shop
 #[poise::command(slash_command, guild_only)]
 pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !ensure_configured_guild(ctx).await? {
@@ -247,7 +247,7 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
                     Ok(false) => "You already claimed your starter pack.".to_string(),
                     Err(err) => {
                         warn!(user_id = uid, error = %err, "Failed to claim starter pack from bag");
-                        "⚠️ Could not claim starter pack—please try again.".to_string()
+                        "⚠️ Couldn't claim your starter pack just now. Try again!".to_string()
                     }
                 },
             );
@@ -280,7 +280,7 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
                     ),
                     Err(err) => {
                         warn!(user_id = uid, error = %err, "Failed to open lootbox from bag");
-                        "⚠️ Could not open lootbox—please try again.".to_string()
+                        "⚠️ Couldn't open that lootbox just now. Try again!".to_string()
                     }
                 },
             );
@@ -290,9 +290,8 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
                 Ok(None) => {}
                 Err(err) => {
                     warn!(user_id = uid, error = %err, "Failed to execute shop action from bag");
-                    banner = Some(
-                        "⚠️ Something went wrong with that purchase—please try again.".to_string(),
-                    );
+                    banner =
+                        Some("⚠️ Something went wrong with that purchase. Try again!".to_string());
                 }
             }
         }
@@ -325,7 +324,7 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
                 spawn_ephemeral_click_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "Database error refreshing your bag; please try again.",
+                    "Couldn't refresh your bag right now. Try again in a second!",
                 );
             }
         }

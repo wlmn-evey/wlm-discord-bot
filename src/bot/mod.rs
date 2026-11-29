@@ -455,7 +455,9 @@ async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotEr
             let _ = ctx
                 .send(
                     poise::CreateReply::default()
-                        .content("An unexpected error occurred while running that command.")
+                        .content(
+                            "Something went wrong running that command. Try again in a moment!",
+                        )
                         .ephemeral(true),
                 )
                 .await;
@@ -466,8 +468,8 @@ async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotEr
             ..
         } => {
             let msg = match missing_permissions {
-                Some(perms) => format!("You are missing required permissions: `{perms}`."),
-                None => "You do not have permission to run this command.".to_string(),
+                Some(perms) => format!("You'll need `{perms}` to use this command."),
+                None => "You don't have permission to use this command.".to_string(),
             };
             let _ = ctx
                 .send(poise::CreateReply::default().content(msg).ephemeral(true))
@@ -482,7 +484,7 @@ async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotEr
                 .send(
                     poise::CreateReply::default()
                         .content(format!(
-                            "I'm missing required Discord permissions to run that command: `{missing_permissions}`."
+                            "I'm missing the `{missing_permissions}` permission I need for that."
                         ))
                         .ephemeral(true),
                 )
@@ -512,7 +514,7 @@ async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotEr
             let _ = ctx
                 .send(
                     poise::CreateReply::default()
-                        .content(format!("Invalid argument{bad}: {error}"))
+                        .content(format!("Couldn't read that option{bad}: {error}"))
                         .ephemeral(true),
                 )
                 .await;
@@ -521,7 +523,7 @@ async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotEr
             let _ = ctx
                 .send(
                     poise::CreateReply::default()
-                        .content("This command can only be used by the bot owner.")
+                        .content("Only the bot owner can run that command.")
                         .ephemeral(true),
                 )
                 .await;
@@ -530,7 +532,7 @@ async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotEr
             let _ = ctx
                 .send(
                     poise::CreateReply::default()
-                        .content("This command can only be used inside a Discord server.")
+                        .content("You can only use that command inside a server.")
                         .ephemeral(true),
                 )
                 .await;
