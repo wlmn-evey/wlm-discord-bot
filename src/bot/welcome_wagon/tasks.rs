@@ -1,0 +1,294 @@
+use std::time::Duration;
+
+use poise::serenity_prelude as serenity;
+use serenity::{
+    ChannelId, Color, CreateAllowedMentions, CreateEmbed, CreateMessage, GuildId, RoleId, UserId,
+};
+use tracing::{error, info, warn};
+
+use crate::db;
+use crate::serde_snowflake::from_db_id;
+use crate::state::AppState;
+
+use super::chunk_lines;
+
+const JOB_SUGGEST_GRADUATES: &str = "suggest_graduates";
+
+#[derive(Debug)]
+pub enum SuggestReportError {
+    Misconfigured(String),
+    DatabaseFailed(String),
+    DiscordFailed(String),
+}
+
+/// Daily task suggesting active New In Town members ready for graduation.
+/// Uses `scheduled_job_runs` persistence so daily suggestions are never starved by restarts,
+/// and reads the live `DiscordHandle` on each tick so reconnects never use a stale cache.
+pub fn spawn_suggest_graduates_task(state: AppState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1800));
+        tokio::select! {
+            _ = state.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+
+        loop {
+            if db::jobs::is_due(
+                &state.pool,
+                JOB_SUGGEST_GRADUATES,
+                chrono::Duration::hours(24),
+            )
+            .await
+            .unwrap_or(false)
+                && let Some(handle) = state.discord_handle().await
+            {
+                match run_suggest_graduates_once(&handle.http, &handle.cache, &state).await {
+                    Ok(_) => {
+                        let _ = db::jobs::record_run(&state.pool, JOB_SUGGEST_GRADUATES).await;
+                    }
+                    Err(SuggestReportError::Misconfigured(msg)) => {
+                        info!(reason = %msg, "Skipping scheduled graduation suggestions");
+                    }
+                    Err(err) => {
+                        warn!(error = ?err, "Scheduled graduation suggestion report failed; will retry on next tick");
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = state.shutdown.cancelled() => {
+                    info!("Stopping daily graduation suggestions task");
+                    break;
+                }
+                _ = interval.tick() => {}
+            }
+        }
+    });
+}
+
+/// Post graduation suggestions to the configured Welcome Wagon report channel.
+/// Returns `Ok(count_suggested)` or a typed error if unconfigured/delivery failed.
+pub async fn run_suggest_graduates_once(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+) -> Result<usize, SuggestReportError> {
+    let (Some(guild_id_raw), Some(new_in_town_raw)) = (
+        state.config.guild_id,
+        state.config.welcome_new_in_town_role_id,
+    ) else {
+        return Err(SuggestReportError::Misconfigured(
+            "Guild ID or New In Town role is not configured.".into(),
+        ));
+    };
+
+    let settings = db::settings::get_guild_settings(&state.pool, guild_id_raw)
+        .await
+        .ok()
+        .flatten();
+
+    let threshold = settings
+        .as_ref()
+        .and_then(|s| s.welcome_graduation_threshold)
+        .unwrap_or(state.config.welcome_graduation_threshold);
+
+    let report_channel = match &settings {
+        Some(s) => s.resolve_opt_u64(
+            s.welcome_wagon_report_channel_id,
+            "welcome_wagon_report_channel_id",
+            state.config.welcome_wagon_report_channel_id,
+        ),
+        None => state.config.welcome_wagon_report_channel_id,
+    }
+    .and_then(std::num::NonZeroU64::new)
+    .map(ChannelId::from);
+
+    let Some(report_channel) = report_channel else {
+        info!("Skipping daily graduation suggestions: report channel is not configured.");
+        return Err(SuggestReportError::Misconfigured(
+            "Welcome Wagon report channel is not configured.".into(),
+        ));
+    };
+
+    let role_id = RoleId::new(new_in_town_raw);
+    let Some(new_members): Option<Vec<(u64, String, Option<i64>)>> =
+        cache.guild(GuildId::new(guild_id_raw)).map(|g| {
+            g.members
+                .values()
+                .filter(|m| !m.user.bot && m.roles.contains(&role_id))
+                .map(|m| {
+                    (
+                        m.user.id.get(),
+                        m.display_name().to_string(),
+                        m.joined_at.map(|ts| ts.unix_timestamp()),
+                    )
+                })
+                .collect()
+        })
+    else {
+        return Err(SuggestReportError::DiscordFailed(
+            "Guild is not cached yet.".into(),
+        ));
+    };
+
+    let counts = db::activity::get_all_message_counts(&state.pool)
+        .await
+        .map_err(|err| SuggestReportError::DatabaseFailed(err.to_string()))?;
+
+    let mut suggestions: Vec<(u64, String, i64, Option<i64>)> = new_members
+        .into_iter()
+        .filter_map(|(uid, name, joined)| {
+            let count = counts.get(&uid).copied().unwrap_or(0);
+            (count >= threshold).then_some((uid, name, count, joined))
+        })
+        .collect();
+    suggestions.sort_by_key(|a| std::cmp::Reverse(a.2));
+
+    let total_suggested = suggestions.len();
+    if suggestions.is_empty() {
+        return Ok(0);
+    }
+
+    let lines: Vec<String> = suggestions
+        .into_iter()
+        .map(|(uid, name, count, joined)| {
+            let joined_str = joined
+                .map(|ts| format!(" · joined <t:{ts}:R>"))
+                .unwrap_or_default();
+            format!("• **{name}** (<@{uid}>) — **{count} msgs**{joined_str}")
+        })
+        .collect();
+
+    for (idx, chunk) in chunk_lines(&lines, 3600).into_iter().enumerate() {
+        let title = if idx == 0 {
+            format!("🎓 Graduation Suggestions ({total_suggested} ready)")
+        } else {
+            format!("🎓 Graduation Suggestions (cont. {})", idx + 1)
+        };
+        let embed = CreateEmbed::new()
+            .title(title)
+            .description(format!(
+                "These members have reached at least **{threshold} messages**. Use `/graduate @member` or the Staff Dashboard to graduate them:\n\n{chunk}"
+            ))
+            .color(Color::GOLD);
+
+        report_channel
+            .send_message(
+                http,
+                CreateMessage::new()
+                    .embed(embed)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await
+            .map_err(|err| {
+                error!(channel_id = report_channel.get(), error = %err, "Failed to post graduation suggestions");
+                SuggestReportError::DiscordFailed(err.to_string())
+            })?;
+    }
+
+    Ok(total_suggested)
+}
+
+/// Fallback queue poller (handles graduations queued while the bot was temporarily offline).
+/// Rows are deleted after Discord confirms removal or returns permanent 400/403/404.
+pub fn spawn_graduation_queue_task(state: AppState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => {
+                    info!("Stopping graduation queue poller");
+                    break;
+                }
+                _ = interval.tick() => {
+                    if let Some(handle) = state.discord_handle().await {
+                        process_graduation_queue_once(&handle.http, &state).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn process_graduation_queue_once(http: &serenity::Http, state: &AppState) {
+    let (Some(guild_id_raw), Some(new_in_town_raw)) = (
+        state.config.guild_id,
+        state.config.welcome_new_in_town_role_id,
+    ) else {
+        return;
+    };
+
+    let pending = match db::graduations::list_pending_graduations(&state.pool).await {
+        Ok(rows) if !rows.is_empty() => rows,
+        Ok(_) => return,
+        Err(err) => {
+            error!(error = %err, "Failed to read graduation queue");
+            return;
+        }
+    };
+
+    let guild_id = GuildId::new(guild_id_raw);
+    let role_id = RoleId::new(new_in_town_raw);
+
+    for item in pending {
+        let Some(uid_nz) = from_db_id(item.user_id) else {
+            warn!(
+                raw_user_id = item.user_id,
+                "Removing invalid user_id from graduation queue"
+            );
+            let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+            continue;
+        };
+        let uid = uid_nz.get();
+
+        match http
+            .remove_member_role(
+                guild_id,
+                UserId::from(uid_nz),
+                role_id,
+                Some("Graduated via Web Dashboard queue."),
+            )
+            .await
+        {
+            Ok(()) => {
+                let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+                let mod_id = item
+                    .requested_by
+                    .and_then(from_db_id)
+                    .map(|n| n.get())
+                    .unwrap_or(0);
+                let _ = db::moderation::record_action(
+                    &state.pool,
+                    guild_id_raw,
+                    "graduate",
+                    Some(uid),
+                    None,
+                    mod_id,
+                    "Graduated via Web Dashboard queue",
+                )
+                .await;
+                info!(user_id = uid, "Graduated queued user via dashboard");
+            }
+            Err(serenity::Error::Http(http_err))
+                if matches!(
+                    http_err.status_code(),
+                    Some(
+                        serenity::http::StatusCode::NOT_FOUND
+                            | serenity::http::StatusCode::FORBIDDEN
+                            | serenity::http::StatusCode::BAD_REQUEST
+                    )
+                ) =>
+            {
+                warn!(
+                    user_id = uid,
+                    status = ?http_err.status_code(),
+                    "Permanent Discord error graduating queued user; removing from queue to avoid infinite retries"
+                );
+                let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+            }
+            Err(err) => {
+                warn!(user_id = uid, error = %err, "Transient error graduating queued user; will retry next tick");
+            }
+        }
+    }
+}

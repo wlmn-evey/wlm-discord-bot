@@ -14,8 +14,6 @@ pub struct GuildSettingsRow {
     pub welcome_wagon_report_channel_id: Option<i64>,
     pub pronoun_regex: Option<String>,
     pub pronoun_format_hint: Option<String>,
-    pub gsheet_spreadsheet_id: Option<String>,
-    pub gsheet_worksheet_name: Option<String>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub mod_log_channel_id: Option<i64>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
@@ -67,25 +65,6 @@ impl GuildSettingsRow {
         }
         env_val
     }
-
-    /// Resolve an optional string respecting explicit admin clearing before falling back to `.env`.
-    pub fn resolve_opt_string<'a>(
-        &'a self,
-        db_val: Option<&'a str>,
-        field_name: &str,
-        env_val: Option<&'a str>,
-    ) -> Option<String> {
-        if let Some(s) = db_val.map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(s.to_string());
-        }
-        if self.is_field_cleared(field_name) {
-            return None;
-        }
-        env_val
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    }
 }
 
 fn parse_id_json_list(raw: Option<&str>) -> HashSet<u64> {
@@ -106,8 +85,6 @@ pub struct UpdateGuildSettings {
     pub welcome_wagon_report_channel_id: Option<u64>,
     pub pronoun_regex: Option<String>,
     pub pronoun_format_hint: Option<String>,
-    pub gsheet_spreadsheet_id: Option<String>,
-    pub gsheet_worksheet_name: Option<String>,
     pub mod_log_channel_id: Option<u64>,
     pub flag_alert_channel_id: Option<u64>,
     pub level_up_channel_id: Option<u64>,
@@ -129,8 +106,6 @@ pub async fn get_guild_settings(
             welcome_wagon_report_channel_id,
             pronoun_regex,
             pronoun_format_hint,
-            gsheet_spreadsheet_id,
-            gsheet_worksheet_name,
             mod_log_channel_id,
             flag_alert_channel_id,
             level_up_channel_id,
@@ -171,8 +146,6 @@ pub async fn upsert_guild_settings(
             welcome_wagon_report_channel_id,
             pronoun_regex,
             pronoun_format_hint,
-            gsheet_spreadsheet_id,
-            gsheet_worksheet_name,
             mod_log_channel_id,
             flag_alert_channel_id,
             level_up_channel_id,
@@ -182,14 +155,12 @@ pub async fn upsert_guild_settings(
             cleared_fields,
             updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         ON CONFLICT(guild_id) DO UPDATE SET
             welcome_graduation_threshold = excluded.welcome_graduation_threshold,
             welcome_wagon_report_channel_id = excluded.welcome_wagon_report_channel_id,
             pronoun_regex = excluded.pronoun_regex,
             pronoun_format_hint = excluded.pronoun_format_hint,
-            gsheet_spreadsheet_id = excluded.gsheet_spreadsheet_id,
-            gsheet_worksheet_name = excluded.gsheet_worksheet_name,
             mod_log_channel_id = excluded.mod_log_channel_id,
             flag_alert_channel_id = excluded.flag_alert_channel_id,
             level_up_channel_id = excluded.level_up_channel_id,
@@ -205,8 +176,6 @@ pub async fn upsert_guild_settings(
     .bind(update.welcome_wagon_report_channel_id.map(|id| id as i64))
     .bind(&update.pronoun_regex)
     .bind(&update.pronoun_format_hint)
-    .bind(&update.gsheet_spreadsheet_id)
-    .bind(&update.gsheet_worksheet_name)
     .bind(update.mod_log_channel_id.map(|id| id as i64))
     .bind(update.flag_alert_channel_id.map(|id| id as i64))
     .bind(update.level_up_channel_id.map(|id| id as i64))

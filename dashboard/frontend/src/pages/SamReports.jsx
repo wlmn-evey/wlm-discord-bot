@@ -6,8 +6,8 @@ function SamReports({ user }) {
     reports: [],
     avg_score: null,
     underutilized_count: 0,
-    sheets_configured: false,
     appraisal_in_progress: false,
+    history_run_count: 0,
   });
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -43,15 +43,7 @@ function SamReports({ user }) {
       setWarning(null);
       const res = await apiFetch('/api/sam/refresh', { method: 'POST' });
       await loadReports();
-      if (res.sheets_error) {
-        setWarning(
-          `Appraised ${res.reports.length} channels, but Google Sheets sync had a warning: ${res.sheets_error}`
-        );
-      } else if (res.sheets_synced) {
-        setNotice(`Appraised ${res.reports.length} channels and synced to Google Sheets.`);
-      } else {
-        setNotice(`Appraised ${res.reports.length} channels and saved to dashboard.`);
-      }
+      setNotice(`Appraised ${res.reports.length} channels and recorded snapshot #${res.run_id ?? '—'} in SQLite.`);
     } catch (e) {
       if (e.status === 409) {
         setWarning('A SAM appraisal is already in progress—please refresh in a moment.');
@@ -92,10 +84,8 @@ function SamReports({ user }) {
         <div>
           <h1 className="text-3xl font-bold text-white">SAM Channel Health Reports</h1>
           <p className="text-sm text-gray-400 mt-1">
-            Google Sheets sync:{' '}
-            <span className={data.sheets_configured ? 'text-green-400' : 'text-gray-300'}>
-              {data.sheets_configured ? 'Enabled' : 'Not configured (SQLite only)'}
-            </span>
+            Stored natively in SQLite ({data.history_run_count ?? 0} historical snapshot
+            {data.history_run_count === 1 ? '' : 's'} retained)
           </p>
         </div>
 

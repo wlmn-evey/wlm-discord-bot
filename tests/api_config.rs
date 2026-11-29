@@ -1,0 +1,301 @@
+mod common;
+
+use std::collections::HashMap;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+use wlm_discord_bot::api;
+use wlm_discord_bot::config::AppConfig;
+use wlm_discord_bot::db;
+use wlm_discord_bot::state::AppState;
+
+use common::{create_signed_session_cookie, test_pool};
+
+#[tokio::test]
+async fn hardening_https_origin_normalize_reason_and_bad_queue_row() {
+    use wlm_discord_bot::serde_snowflake::normalize_reason;
+
+    // 1. normalize_reason trims, falls back on whitespace-only, and safely truncates multibyte UTF-8
+    assert_eq!(normalize_reason("   \t\n  ", 450), "No reason provided");
+    assert_eq!(
+        normalize_reason("  spamming links  ", 450),
+        "spamming links"
+    );
+    let long_emoji = "🍅".repeat(500);
+    let truncated = normalize_reason(&long_emoji, 450);
+    assert_eq!(truncated.chars().count(), 450);
+    assert!(truncated.ends_with("..."));
+
+    // 2. Graduation queue removes corrupted negative user_id rows directly
+    let pool = test_pool().await;
+    sqlx::query("INSERT INTO graduation_queue (user_id) VALUES (-42)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::graduations::list_pending_graduations(&pool)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    db::graduations::remove_from_queue(&pool, -42)
+        .await
+        .unwrap();
+    assert!(
+        db::graduations::list_pending_graduations(&pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Config rejects >256-char pronoun regex & HTTPS redirect rejects plain-HTTP same-host Origin
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), "1382491029384756289".into());
+    env.insert("API_BIND_ADDR".into(), "127.0.0.1:8080".into());
+    env.insert(
+        "DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL".into(),
+        "true".into(),
+    );
+    env.insert("DASHBOARD_ORIGIN".into(), "https://dash.example.com".into());
+    env.insert(
+        "DISCORD_REDIRECT_URI".into(),
+        "https://bot.example.com/api/auth/callback".into(),
+    );
+    let state = AppState::new(
+        pool,
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let router = api::build_router(state);
+
+    let overlong_regex = serde_json::json!({
+        "welcome_graduation_threshold": 50,
+        "pronoun_regex": "a".repeat(257)
+    });
+    let re_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(overlong_regex.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(re_resp.status(), StatusCode::BAD_REQUEST);
+
+    let http_downgrade = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header("x-requested-with", "fetch")
+                .header(header::HOST, "bot.example.com")
+                .header(header::ORIGIN, "http://bot.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_downgrade.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
+    let pool = test_pool().await;
+    let guild_id: u64 = 1_382_491_029_384_756_289;
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert(
+        "WELCOME_WAGON_REPORT_CHANNEL_ID".into(),
+        "111222333444".into(),
+    );
+    env.insert("MOD_LOG_CHANNEL_ID".into(), "222333444555".into());
+    env.insert("FLAG_ALERT_CHANNEL_ID".into(), "333444555666".into());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-cfg-admin", 3001, true, true, true).await;
+    let router = api::build_router(state);
+
+    // Initial GET reflects .env defaults and omits removed Google Sheets fields
+    let initial = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial_json: serde_json::Value =
+        serde_json::from_slice(&initial.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(initial_json["mod_log_channel_id"], "222333444555");
+    assert!(initial_json.get("gsheet_spreadsheet_id").is_none());
+    assert!(initial_json.get("sheets_key_present").is_none());
+
+    // Legacy Google Sheets tester endpoint is completely removed (404)
+    let removed_sheets = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/test-sheets")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed_sheets.status(), StatusCode::NOT_FOUND);
+
+    // Partial PUT omitting `flag_alert_channel_id` MUST preserve `.env` fallbacks
+    let partial_body = serde_json::json!({
+        "welcome_graduation_threshold": 55,
+        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+        "level_up_announcements": true
+    });
+    let partial_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(partial_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial_resp.status(), StatusCode::OK);
+    let partial_json: serde_json::Value =
+        serde_json::from_slice(&partial_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(partial_json["welcome_graduation_threshold"], 55);
+    assert_eq!(partial_json["flag_alert_channel_id"], "333444555666");
+    assert_eq!(partial_json["mod_log_channel_id"], "222333444555");
+
+    // Explicit PUT clearing optional .env-backed fields -> MUST stay null (no snap-back!)
+    let update_body = serde_json::json!({
+        "welcome_graduation_threshold": 60,
+        "welcome_wagon_report_channel_id": "",
+        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+        "pronoun_format_hint": "Name (they/them)",
+        "mod_log_channel_id": null,
+        "flag_alert_channel_id": "",
+        "level_up_channel_id": null,
+        "level_up_announcements": false,
+        "sam_excluded_channel_ids": ["999888777666"],
+        "sam_excluded_category_ids": ["888777666555"]
+    });
+    let put_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(update_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_json: serde_json::Value =
+        serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(put_json["mod_log_channel_id"].is_null());
+    assert!(put_json["welcome_wagon_report_channel_id"].is_null());
+    assert!(put_json["flag_alert_channel_id"].is_null());
+    assert_eq!(put_json["pronoun_format_hint"], "Name (they/them)");
+    assert_eq!(put_json["sam_excluded_channel_ids"][0], "999888777666");
+
+    let (logs, total) = db::moderation::list_actions_filtered(
+        &pool,
+        guild_id,
+        &db::moderation::ModerationLogFilter {
+            action: Some("config_updated"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(logs[0].moderator_id, 3001);
+
+    // Pre-save pronoun regex tester: valid + invalid patterns
+    let valid_test = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/test-pronoun-regex")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "pattern": r"\([^()]*\/[^()]*\)",
+                        "sample_nicknames": ["Alex (they/them)", "NoPronouns"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_test.status(), StatusCode::OK);
+    let vt_json: serde_json::Value =
+        serde_json::from_slice(&valid_test.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(vt_json["valid"], true);
+    assert_eq!(vt_json["sample_results"][0]["matches"], true);
+    assert_eq!(vt_json["sample_results"][1]["matches"], false);
+
+    let invalid_test = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/test-pronoun-regex")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "pattern": "[unclosed(" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_test.status(), StatusCode::OK);
+    let it_json: serde_json::Value =
+        serde_json::from_slice(&invalid_test.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(it_json["valid"], false);
+    assert!(it_json["error"].as_str().unwrap().contains("Invalid regex"));
+}

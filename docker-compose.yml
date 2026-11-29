@@ -16,8 +16,6 @@ services:
     volumes:
       # Named volume inherits UID 10001 ownership from the image's /app/data automatically.
       - wlm-data:/app/data
-      # Optional: mount a GCP service account key read-only if using Google Sheets sync:
-      # - ./gcp_service_account.json:/app/data/gcp_service_account.json:ro
     read_only: true
     tmpfs:
       - /tmp

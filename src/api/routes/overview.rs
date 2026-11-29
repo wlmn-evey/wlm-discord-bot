@@ -1,0 +1,293 @@
+use axum::Json;
+use axum::extract::State;
+use chrono::Utc;
+use serde::Serialize;
+use serenity::model::channel::ChannelType;
+use serenity::model::id::{GuildId, RoleId};
+use serenity::model::permissions::Permissions;
+use serenity::model::user::OnlineStatus;
+
+use super::entities::{WarningDto, enrich_warning_rows};
+use super::{internal_db_error, resolve_graduation_threshold};
+use crate::api::auth::{ApiError, StaffAuth};
+use crate::db;
+use crate::state::AppState;
+
+#[derive(Debug, Serialize)]
+pub struct OverviewResponse {
+    pub bot_logged_in: bool,
+    pub bot_error: Option<String>,
+    pub uptime_seconds: i64,
+    pub guild_name: Option<String>,
+    pub total_members: u64,
+    pub cached_members: usize,
+    pub online_members: usize,
+    pub new_in_town_count: usize,
+    pub ready_for_graduation_count: usize,
+    pub open_flags_count: i64,
+    pub sam_channels_count: usize,
+    pub avg_sam_health_score: Option<f64>,
+    pub recent_flags: Vec<WarningDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GuildChannelMeta {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub parent_id: Option<String>,
+    pub parent_name: Option<String>,
+    pub bot_can_view: bool,
+    pub bot_can_send: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GuildRoleMeta {
+    pub id: String,
+    pub name: String,
+    pub color: u32,
+    pub position: u16,
+    pub managed: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GuildMetadataResponse {
+    pub guild_id: Option<String>,
+    pub guild_name: Option<String>,
+    pub bot_connected: bool,
+    pub cached_members: usize,
+    pub total_members: u64,
+    pub channels: Vec<GuildChannelMeta>,
+    pub roles: Vec<GuildRoleMeta>,
+}
+
+pub async fn get_overview(
+    StaffAuth(staff): StaffAuth,
+    State(state): State<AppState>,
+) -> Result<Json<OverviewResponse>, ApiError> {
+    let (bot_logged_in, bot_error, uptime_seconds) = {
+        let rt = state.runtime.read().await;
+        (
+            rt.logged_in,
+            rt.last_error.clone(),
+            Utc::now()
+                .signed_duration_since(rt.started_at)
+                .num_seconds()
+                .max(0),
+        )
+    };
+    let guild_id_raw = state.config.guild_id;
+    let threshold = match guild_id_raw {
+        Some(gid) => resolve_graduation_threshold(&state, gid).await,
+        None => state.config.welcome_graduation_threshold,
+    };
+
+    let (guild_name, total_members, cached_members, online_members, new_member_ids) =
+        if let (Some(gid), Some(handle)) = (guild_id_raw, state.discord_handle().await) {
+            let new_role = state.config.welcome_new_in_town_role_id.map(RoleId::new);
+            handle
+                .cache
+                .guild(GuildId::new(gid))
+                .map(|g| {
+                    let online = g
+                        .presences
+                        .values()
+                        .filter(|p| {
+                            matches!(
+                                p.status,
+                                OnlineStatus::Online
+                                    | OnlineStatus::Idle
+                                    | OnlineStatus::DoNotDisturb
+                            )
+                        })
+                        .count();
+                    let new_ids: Vec<u64> = new_role
+                        .map(|rid| {
+                            g.members
+                                .values()
+                                .filter(|m| !m.user.bot && m.roles.contains(&rid))
+                                .map(|m| m.user.id.get())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        Some(g.name.clone()),
+                        g.member_count,
+                        g.members.len(),
+                        online,
+                        new_ids,
+                    )
+                })
+                .unwrap_or((None, 0, 0, 0, vec![]))
+        } else {
+            (None, 0, 0, 0, vec![])
+        };
+
+    let new_in_town_count = new_member_ids.len();
+    let ready_for_graduation_count = if new_member_ids.is_empty() {
+        0
+    } else {
+        let counts = db::activity::get_all_message_counts(&state.pool)
+            .await
+            .unwrap_or_default();
+        new_member_ids
+            .iter()
+            .filter(|uid| counts.get(uid).copied().unwrap_or(0) >= threshold)
+            .count()
+    };
+
+    let (open_flags_count, recent_rows, sam_reports) = if let Some(gid) = guild_id_raw {
+        let open = db::warnings::count_active_flags(&state.pool, gid)
+            .await
+            .map_err(|err| internal_db_error("count_active_flags", err))?;
+        let recent = if staff.capabilities.can_moderate() {
+            db::warnings::list_recent_warnings(&state.pool, gid, 10)
+                .await
+                .map_err(|err| internal_db_error("list_recent_warnings", err))?
+        } else {
+            vec![]
+        };
+        let reports = db::sam::list_reports(&state.pool, gid)
+            .await
+            .map_err(|err| internal_db_error("list_reports", err))?;
+        (open, recent, reports)
+    } else {
+        (0, vec![], vec![])
+    };
+
+    let recent_flags = enrich_warning_rows(&state, recent_rows).await;
+    let sam_channels_count = sam_reports.len();
+    let avg_sam_health_score = if sam_reports.is_empty() {
+        None
+    } else {
+        let sum: i64 = sam_reports.iter().map(|r| r.health_score).sum();
+        Some((sum as f64 / sam_reports.len() as f64 * 10.0).round() / 10.0)
+    };
+
+    Ok(Json(OverviewResponse {
+        bot_logged_in,
+        bot_error,
+        uptime_seconds,
+        guild_name,
+        total_members,
+        cached_members,
+        online_members,
+        new_in_town_count,
+        ready_for_graduation_count,
+        open_flags_count,
+        sam_channels_count,
+        avg_sam_health_score,
+        recent_flags,
+    }))
+}
+
+pub async fn get_guild_metadata(
+    _auth: StaffAuth,
+    State(state): State<AppState>,
+) -> Json<GuildMetadataResponse> {
+    let Some(gid) = state.config.guild_id else {
+        return Json(GuildMetadataResponse {
+            guild_id: None,
+            guild_name: None,
+            bot_connected: false,
+            cached_members: 0,
+            total_members: 0,
+            channels: vec![],
+            roles: vec![],
+        });
+    };
+
+    let Some(handle) = state.discord_handle().await else {
+        return Json(GuildMetadataResponse {
+            guild_id: Some(gid.to_string()),
+            guild_name: None,
+            bot_connected: false,
+            cached_members: 0,
+            total_members: 0,
+            channels: vec![],
+            roles: vec![],
+        });
+    };
+
+    let bot_uid = handle.cache.current_user().id;
+    let meta = handle.cache.guild(GuildId::new(gid)).map(|g| {
+        let bot_member = g.members.get(&bot_uid);
+        let mut channels: Vec<GuildChannelMeta> = g
+            .channels
+            .values()
+            .map(|c| {
+                let kind = match c.kind {
+                    ChannelType::Text => "text",
+                    ChannelType::News => "news",
+                    ChannelType::Voice => "voice",
+                    ChannelType::Stage => "stage",
+                    ChannelType::Category => "category",
+                    ChannelType::Forum => "forum",
+                    _ => "other",
+                }
+                .to_string();
+                let parent_name = c
+                    .parent_id
+                    .and_then(|pid| g.channels.get(&pid).map(|p| p.name.clone()));
+                let (bot_can_view, bot_can_send) = match bot_member {
+                    Some(bm) => {
+                        let perms = g.user_permissions_in(c, bm);
+                        (
+                            perms.contains(Permissions::VIEW_CHANNEL),
+                            perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
+                        )
+                    }
+                    None => (false, false),
+                };
+                GuildChannelMeta {
+                    id: c.id.get().to_string(),
+                    name: c.name.clone(),
+                    kind,
+                    parent_id: c.parent_id.map(|p| p.get().to_string()),
+                    parent_name,
+                    bot_can_view,
+                    bot_can_send,
+                }
+            })
+            .collect();
+        channels.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        let mut roles: Vec<GuildRoleMeta> = g
+            .roles
+            .values()
+            .filter(|r| r.id.get() != gid)
+            .map(|r| GuildRoleMeta {
+                id: r.id.get().to_string(),
+                name: r.name.clone(),
+                color: r.colour.0,
+                position: r.position,
+                managed: r.managed,
+            })
+            .collect();
+        roles.sort_by_key(|a| std::cmp::Reverse(a.position));
+
+        GuildMetadataResponse {
+            guild_id: Some(gid.to_string()),
+            guild_name: Some(g.name.clone()),
+            bot_connected: true,
+            cached_members: g.members.len(),
+            total_members: g.member_count,
+            channels,
+            roles,
+        }
+    });
+
+    Json(meta.unwrap_or(GuildMetadataResponse {
+        guild_id: Some(gid.to_string()),
+        guild_name: None,
+        bot_connected: false,
+        cached_members: 0,
+        total_members: 0,
+        channels: vec![],
+        roles: vec![],
+    }))
+}

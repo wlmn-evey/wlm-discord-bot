@@ -134,6 +134,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/community/stats", get(routes::get_community_stats))
         .route("/sam/reports", get(routes::get_sam_reports))
         .route("/sam/reports.csv", get(routes::export_sam_reports_csv))
+        .route("/sam/history", get(routes::get_sam_history))
+        .route(
+            "/sam/channels/{channel_id}/history",
+            get(routes::get_sam_channel_history),
+        )
         .route("/sam/refresh", post(routes::refresh_sam_reports))
         // Configuration, Pre-Save Testers & Admin Operations
         .route(
@@ -144,7 +149,6 @@ pub fn build_router(state: AppState) -> Router {
             "/config/test-pronoun-regex",
             post(routes::test_pronoun_regex),
         )
-        .route("/config/test-sheets", post(routes::test_sheets_connection))
         .route(
             "/actions/setup-waiting-room",
             post(routes::action_setup_waiting_room),

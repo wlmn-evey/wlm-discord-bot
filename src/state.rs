@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use axum_extra::extract::cookie::Key;
 use chrono::{DateTime, Utc};
@@ -14,7 +14,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::config::AppConfig;
-use crate::integrations::sheets::GoogleSheetsClient;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BotRuntimeStatus {
@@ -43,8 +42,6 @@ pub struct DiscordHandle {
     pub cache: Arc<Cache>,
 }
 
-pub type CachedSheetsClient = Option<(String, Option<SystemTime>, Arc<GoogleSheetsClient>)>;
-
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
@@ -55,7 +52,7 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub cookie_key: Key,
     pub shutdown: CancellationToken,
-    /// Prevents overlapping SAM channel appraisals & Google Sheets write races.
+    /// Prevents overlapping SAM channel appraisals & DB snapshot races.
     pub sam_lock: Arc<Mutex<()>>,
     /// Prevents concurrent admin SQLite VACUUM INTO backups.
     pub backup_lock: Arc<Mutex<()>>,
@@ -64,8 +61,6 @@ pub struct AppState {
     /// Fast-path in-memory cooldowns to avoid unnecessary SQLite write locks on message spam.
     pub xp_cooldowns: Arc<DashMap<u64, Instant>>,
     pub tomato_msg_cooldowns: Arc<DashMap<u64, Instant>>,
-    /// Cached Google Sheets client (keyed by service-account file path) so OAuth bearer tokens persist.
-    pub sheets_client: Arc<RwLock<CachedSheetsClient>>,
 }
 
 impl AppState {
@@ -96,7 +91,6 @@ impl AppState {
             approvals_in_flight: Arc::new(DashSet::new()),
             xp_cooldowns: Arc::new(DashMap::new()),
             tomato_msg_cooldowns: Arc::new(DashMap::new()),
-            sheets_client: Arc::new(RwLock::new(None)),
         }
     }
 

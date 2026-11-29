@@ -1,0 +1,118 @@
+mod commands;
+mod tasks;
+
+use poise::serenity_prelude as serenity;
+use serenity::{Message, MessageType, RoleId};
+use tracing::warn;
+
+use crate::bot::BotContext;
+use crate::db;
+use crate::state::AppState;
+
+pub use commands::{graduate, newmembers, ungraduate};
+pub use tasks::{
+    SuggestReportError, run_suggest_graduates_once, spawn_graduation_queue_task,
+    spawn_suggest_graduates_task,
+};
+
+/// Track message activity for all non-bot, non-system messages outside the waiting room.
+pub async fn on_message(message: &Message, state: &AppState) {
+    if message.author.bot {
+        return;
+    }
+    if !matches!(
+        message.kind,
+        MessageType::Regular | MessageType::InlineReply
+    ) {
+        return;
+    }
+    let Some(guild_id) = message.guild_id else {
+        return;
+    };
+    if state.config.guild_id != Some(guild_id.get()) {
+        return;
+    }
+    if state.config.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+        return;
+    }
+
+    if let Err(err) =
+        db::activity::increment_message_count(&state.pool, message.author.id.get()).await
+    {
+        warn!(user_id = message.author.id.get(), error = %err, "Failed to increment activity message count");
+    }
+}
+
+pub async fn has_welcome_wagon_permission(ctx: BotContext<'_>) -> bool {
+    if ctx
+        .data()
+        .config
+        .bot_owner_ids
+        .contains(&ctx.author().id.get())
+    {
+        return true;
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return false;
+    };
+    let Some(member) = ctx.author_member().await else {
+        return false;
+    };
+
+    let is_admin = ctx
+        .cache()
+        .guild(guild_id)
+        .map(|g| g.owner_id == member.user.id || g.member_permissions(&member).administrator())
+        .unwrap_or(false);
+    if is_admin {
+        return true;
+    }
+
+    ctx.data()
+        .config
+        .welcome_wagon_role_id
+        .is_some_and(|role_id| member.roles.contains(&RoleId::new(role_id)))
+}
+
+pub fn chunk_lines(lines: &[String], max_chars: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+
+    for line in lines {
+        let needed = if current.is_empty() {
+            line.len()
+        } else {
+            current.len() + 1 + line.len()
+        };
+        if needed > max_chars && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_long_member_lists_under_discord_limit() {
+        let lines: Vec<String> = (0..100)
+            .map(|i| format!("**Member {i:03}**: 42 messages"))
+            .collect();
+        let chunks = chunk_lines(&lines, 300);
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            assert!(chunk.len() <= 300);
+        }
+    }
+}

@@ -11,7 +11,7 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
   - Channel flags: `/yellow` (gentle de-escalation), `/red` (urgent alert + instant staff DMs), `/flags`, `/resolve-flag`
   - Member moderation: `/warn`, `/warnings`, `/timeout`, `/kick`, `/ban`, `/note`, `/notes` — all hierarchy-checked and recorded in SQLite audit logs + optional `mod_log_channel_id`
 - **Levels & XP**: Spam-resistant per-minute message XP, quadratic leveling curve, optional level-up announcements, `/rank`, and `/leaderboard`
-- **SAM Channel Health Appraisal**: Daily channel health scoring (topic, pins, naming convention, announcement permissions, 14-day utilization, and moderation flags) persisted in SQLite, sortable + CSV-exportable in the dashboard, with optional async Google Sheets REST v4 sync and `/sam-update`
+- **SAM Channel Health Appraisal**: Daily channel health scoring (topic, pins, naming convention, announcement permissions, 14-day utilization, and moderation flags) persisted natively in SQLite with 180-day appraisal history, trend deltas, sortable dashboard view, CSV export, `/sam-report`, and `/sam-update`
 - **Tomato Throwing Game**: `/claim`, `/daily` (22-hour cooldown), `/balance`, `/lootbox` (atomic coin deduction), `/inventory`, `/tomato` (interactive 8-second `Dodge!` button + Rotten/Golden effects), `/tomatostats`, `/give` (atomic coin transfers), `/tomatoleaderboard`, and persistent chat activity milestones
 - **Authenticated Staff Dashboard**: Discord OAuth2 login verified against configured server staff roles (or Server Admin / Bot Owner), responsive mobile navigation, and 6 live views: **Overview**, **Welcome Wagon**, **Flags & Moderation**, **SAM Reports**, **Community & Games**, and **Configuration**
 
@@ -60,16 +60,6 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
    (cd dashboard/frontend && npm run build)
    STATIC_FRONTEND_DIR=dashboard/frontend/dist cargo run --release
    ```
-
----
-
-## Optional: Google Sheets Sync for SAM
-
-SAM reports are always persisted to SQLite, viewable in the dashboard's **SAM Reports** page, and exportable as CSV. To also mirror reports to a Google Sheet:
-
-1. Create a Google Cloud service account with the Google Sheets API enabled and download its JSON key to `data/gcp_service_account.json`.
-2. Share your target Google Sheet with the service account's `client_email` (Editor permission).
-3. Set `GSHEET_SPREADSHEET_ID` (from the sheet URL) and `GSHEET_WORKSHEET_NAME` in `.env` or via the dashboard's **Configuration** page.
 
 ---
 

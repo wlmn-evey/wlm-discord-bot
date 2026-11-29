@@ -47,11 +47,6 @@ pub struct AppConfig {
     pub discord_redirect_uri: Option<String>,
     pub session_secret: Option<String>,
     pub dashboard_allow_unauthenticated_local: bool,
-
-    // Optional Google Sheets Sync (SAM)
-    pub gcp_service_account_path: Option<String>,
-    pub gsheet_spreadsheet_id: Option<String>,
-    pub gsheet_worksheet_name: String,
 }
 
 impl fmt::Debug for AppConfig {
@@ -77,15 +72,6 @@ impl fmt::Debug for AppConfig {
             .field("oauth_configured", &self.oauth_configured())
             .finish()
     }
-}
-
-/// Validate a Google Spreadsheet ID (`^[A-Za-z0-9_-]{10,128}$`) to prevent URL path/query injection.
-pub fn is_valid_spreadsheet_id(id: &str) -> bool {
-    let len = id.len();
-    (10..=128).contains(&len)
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 impl AppConfig {
@@ -157,12 +143,6 @@ impl AppConfig {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
-        let gcp_service_account_path = get("GCP_SERVICE_ACCOUNT_PATH");
-        let gsheet_spreadsheet_id =
-            get("GSHEET_SPREADSHEET_ID").filter(|id| is_valid_spreadsheet_id(id));
-        let gsheet_worksheet_name =
-            get("GSHEET_WORKSHEET_NAME").unwrap_or_else(|| "Channel Scores".to_string());
-
         Self {
             discord_bot_token,
             guild_id,
@@ -189,9 +169,6 @@ impl AppConfig {
             discord_redirect_uri,
             session_secret,
             dashboard_allow_unauthenticated_local,
-            gcp_service_account_path,
-            gsheet_spreadsheet_id,
-            gsheet_worksheet_name,
         }
     }
 
@@ -317,19 +294,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_pronoun_regex_and_spreadsheet_ids_are_rejected() {
+    fn invalid_pronoun_regex_is_rejected() {
         let mut map = HashMap::new();
         map.insert("PRONOUN_REGEX".into(), "[unclosed".into());
-        map.insert("GSHEET_SPREADSHEET_ID".into(), "../etc/passwd".into());
         let cfg = AppConfig::from_map(&map);
         assert!(
             cfg.validate()
                 .contains(&"PRONOUN_REGEX (invalid regex)".to_string())
         );
-        assert!(cfg.gsheet_spreadsheet_id.is_none());
-        assert!(is_valid_spreadsheet_id(
-            "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
-        ));
-        assert!(!is_valid_spreadsheet_id("bad/id?foo=bar"));
     }
 }

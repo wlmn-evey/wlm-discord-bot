@@ -1,0 +1,295 @@
+mod common;
+
+use chrono::{Duration, Utc};
+
+use wlm_discord_bot::db;
+use wlm_discord_bot::db::tomato::{
+    CoinTransferResult, DailyClaimResult, LootboxPurchaseResult, TomatoStatField,
+};
+
+use common::test_pool;
+
+#[tokio::test]
+async fn activity_counter_persists_increments() {
+    let pool = test_pool().await;
+
+    assert_eq!(db::activity::get_message_count(&pool, 42).await.unwrap(), 0);
+    assert_eq!(
+        db::activity::increment_message_count(&pool, 42)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db::activity::increment_message_count(&pool, 42)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(db::activity::get_message_count(&pool, 42).await.unwrap(), 2);
+
+    let all = db::activity::get_all_message_counts(&pool).await.unwrap();
+    assert_eq!(all.get(&42), Some(&2));
+}
+
+#[tokio::test]
+async fn graduation_queue_persists_until_explicitly_removed() {
+    let pool = test_pool().await;
+
+    assert!(
+        db::graduations::enqueue_graduation(&pool, 1001, Some(9001))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::graduations::enqueue_graduation(&pool, 1001, Some(9001))
+            .await
+            .unwrap()
+    );
+    assert!(
+        db::graduations::enqueue_graduation(&pool, 1002, None)
+            .await
+            .unwrap()
+    );
+
+    let pending = db::graduations::list_pending_graduations(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].user_id, 1001);
+    assert_eq!(pending[0].requested_by, Some(9001));
+
+    // Listing does not delete; explicit removal removes only the completed entry.
+    db::graduations::remove_from_queue(&pool, 1001)
+        .await
+        .unwrap();
+    let remaining = db::graduations::list_pending_graduations(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].user_id, 1002);
+}
+
+#[tokio::test]
+async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() {
+    let pool = test_pool().await;
+    let uid = 777;
+
+    assert!(
+        db::tomato::claim_starter_tomatoes(&pool, uid)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::tomato::claim_starter_tomatoes(&pool, uid)
+            .await
+            .unwrap()
+    );
+
+    let stats = db::tomato::get_or_create_stats(&pool, uid).await.unwrap();
+    assert!(stats.claimed_starter);
+
+    let inv = db::tomato::get_inventory(&pool, uid).await.unwrap();
+    assert_eq!(inv.len(), 1);
+    assert_eq!(inv[0].item_name, "Regular Tomato");
+    assert_eq!(inv[0].quantity, 5);
+
+    let now = Utc::now();
+    assert_eq!(
+        db::tomato::process_daily_claim(&pool, uid, 120, now)
+            .await
+            .unwrap(),
+        DailyClaimResult::Claimed {
+            reward: 120,
+            new_balance: 120
+        }
+    );
+
+    let cooldown = db::tomato::process_daily_claim(&pool, uid, 120, now + Duration::hours(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        cooldown,
+        DailyClaimResult::OnCooldown { hours: 20, .. }
+    ));
+
+    assert_eq!(
+        db::tomato::purchase_lootbox(&pool, uid, 100, "Golden Tomato")
+            .await
+            .unwrap(),
+        LootboxPurchaseResult::Purchased { new_balance: 20 }
+    );
+    assert_eq!(
+        db::tomato::purchase_lootbox(&pool, uid, 100, "Rotten Tomato")
+            .await
+            .unwrap(),
+        LootboxPurchaseResult::InsufficientFunds {
+            current_balance: 20
+        }
+    );
+    // Rejects non-positive cost
+    assert!(
+        db::tomato::purchase_lootbox(&pool, uid, -10, "Golden Tomato")
+            .await
+            .is_err()
+    );
+
+    assert!(
+        db::tomato::remove_from_inventory(&pool, uid, "Golden Tomato", 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::tomato::remove_from_inventory(&pool, uid, "Golden Tomato", 1)
+            .await
+            .unwrap()
+    );
+
+    db::tomato::increment_stat(&pool, uid, TomatoStatField::TomatoesThrown, 3)
+        .await
+        .unwrap();
+    let board = db::tomato::get_leaderboard(&pool, TomatoStatField::TomatoesThrown, 10)
+        .await
+        .unwrap();
+    assert_eq!(board.len(), 1);
+    assert_eq!(board[0].tomatoes_thrown, 3);
+}
+
+#[tokio::test]
+async fn tomato_coin_transfer_rejects_negative_self_and_overdraft() {
+    let pool = test_pool().await;
+    db::tomato::increment_stat(&pool, 10, TomatoStatField::Coins, 100)
+        .await
+        .unwrap();
+
+    // Negative or self transfers are rejected without altering balances
+    assert!(matches!(
+        db::tomato::transfer_coins(&pool, 10, 20, -50)
+            .await
+            .unwrap(),
+        CoinTransferResult::InsufficientFunds {
+            sender_balance: 100
+        }
+    ));
+    assert!(matches!(
+        db::tomato::transfer_coins(&pool, 10, 10, 10).await.unwrap(),
+        CoinTransferResult::InsufficientFunds {
+            sender_balance: 100
+        }
+    ));
+
+    assert_eq!(
+        db::tomato::transfer_coins(&pool, 10, 20, 40).await.unwrap(),
+        CoinTransferResult::Transferred {
+            sender_balance: 60,
+            recipient_balance: 40,
+        }
+    );
+    assert_eq!(
+        db::tomato::transfer_coins(&pool, 10, 20, 99).await.unwrap(),
+        CoinTransferResult::InsufficientFunds { sender_balance: 60 }
+    );
+
+    let summary = db::tomato::get_economy_summary(&pool).await.unwrap();
+    assert_eq!(summary.total_players, 2);
+    assert_eq!(summary.total_coins, 100);
+}
+
+#[tokio::test]
+async fn tomato_activity_milestones_persist_in_database() {
+    let pool = test_pool().await;
+    let uid = 888;
+
+    let first = db::tomato::record_activity_message(&pool, uid, 2)
+        .await
+        .unwrap();
+    assert_eq!(first.message_count, 1);
+    assert!(!first.reached_milestone);
+
+    let second = db::tomato::record_activity_message(&pool, uid, 2)
+        .await
+        .unwrap();
+    assert_eq!(second.message_count, 2);
+    assert!(!second.reached_milestone);
+
+    let third = db::tomato::record_activity_message(&pool, uid, 5)
+        .await
+        .unwrap();
+    assert_eq!(third.message_count, 3);
+    assert!(third.reached_milestone);
+
+    let stats = db::tomato::get_or_create_stats(&pool, uid).await.unwrap();
+    assert_eq!(stats.next_milestone, Some(8));
+}
+
+#[tokio::test]
+async fn levels_xp_cooldown_leveling_notes_and_readonly_rank() {
+    let pool = test_pool().await;
+    let guild_id = 1_382_491_029_384_756_289;
+    let now = Utc::now();
+
+    // Unranked user returns None and does NOT insert a row
+    assert_eq!(
+        db::levels::get_user_rank(&pool, 999, guild_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        db::levels::get_user(&pool, 999, guild_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let first = db::levels::award_message_xp(&pool, 101, guild_id, 100, now)
+        .await
+        .unwrap();
+    assert!(first.awarded);
+    assert!(!first.leveled_up());
+    assert_eq!(first.new_level, 1);
+
+    let throttled =
+        db::levels::award_message_xp(&pool, 101, guild_id, 100, now + Duration::seconds(20))
+            .await
+            .unwrap();
+    assert!(!throttled.awarded);
+    assert_eq!(throttled.total_xp, 100);
+
+    let leveled =
+        db::levels::award_message_xp(&pool, 101, guild_id, 60, now + Duration::seconds(65))
+            .await
+            .unwrap();
+    assert!(leveled.awarded);
+    assert!(leveled.leveled_up());
+    assert_eq!(leveled.new_level, 2);
+
+    db::levels::award_message_xp(&pool, 102, guild_id, 50, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::levels::get_user_rank(&pool, 101, guild_id)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        db::levels::get_user_rank(&pool, 102, guild_id)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    db::levels::set_user_approved(&pool, 101, guild_id, true)
+        .await
+        .unwrap();
+    db::levels::append_user_note(&pool, 101, guild_id, "mod_evey", "Super helpful in #help")
+        .await
+        .unwrap();
+    let profile = db::levels::get_user(&pool, 101, guild_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(profile.is_approved);
+    assert!(profile.notes.contains("Super helpful in #help"));
+}
