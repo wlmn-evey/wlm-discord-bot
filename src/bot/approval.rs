@@ -556,17 +556,24 @@ async fn run_pronoun_enforcement_once(ctx: &serenity::Context, state: &AppState)
 
     let candidates: Option<(String, Vec<(UserId, String)>)> =
         ctx.cache.guild(guild_id).map(|guild| {
-            let bot_top_pos = guild
+            let top_rank = |roles: &[RoleId]| -> (u16, std::cmp::Reverse<u64>) {
+                roles
+                    .iter()
+                    .filter_map(|r| {
+                        guild
+                            .roles
+                            .get(r)
+                            .map(|role| (role.position, std::cmp::Reverse(role.id.get())))
+                    })
+                    .max()
+                    .unwrap_or((0, std::cmp::Reverse(u64::MAX)))
+            };
+
+            let bot_top_rank = guild
                 .members
                 .get(&bot_user_id)
-                .and_then(|bot_m| {
-                    bot_m
-                        .roles
-                        .iter()
-                        .filter_map(|r| guild.roles.get(r).map(|role| role.position))
-                        .max()
-                })
-                .unwrap_or(0);
+                .map(|bot_m| top_rank(&bot_m.roles))
+                .unwrap_or((0, std::cmp::Reverse(u64::MAX)));
 
             let mut flagged = Vec::new();
             for member in guild.members.values() {
@@ -577,13 +584,8 @@ async fn run_pronoun_enforcement_once(ctx: &serenity::Context, state: &AppState)
                     continue;
                 }
 
-                let member_top_pos = member
-                    .roles
-                    .iter()
-                    .filter_map(|r| guild.roles.get(r).map(|role| role.position))
-                    .max()
-                    .unwrap_or(0);
-                if member_top_pos >= bot_top_pos {
+                let member_top_rank = top_rank(&member.roles);
+                if member_top_rank >= bot_top_rank {
                     continue;
                 }
 

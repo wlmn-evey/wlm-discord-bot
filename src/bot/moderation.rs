@@ -74,29 +74,36 @@ async fn check_hierarchy(
             return Err("You cannot moderate the server owner.");
         }
 
-        let top_pos = |roles: &[serenity::RoleId]| -> u16 {
+        // Match Discord's exact role-hierarchy tie-breaker: higher `position` wins; on equal
+        // `position` (common for freshly created roles), lower `RoleId` (older role) ranks higher.
+        let top_rank = |roles: &[serenity::RoleId]| -> (u16, std::cmp::Reverse<u64>) {
             roles
                 .iter()
-                .filter_map(|r| guild.roles.get(r).map(|role| role.position))
+                .filter_map(|r| {
+                    guild
+                        .roles
+                        .get(r)
+                        .map(|role| (role.position, std::cmp::Reverse(role.id.get())))
+                })
                 .max()
-                .unwrap_or(0)
+                .unwrap_or((0, std::cmp::Reverse(u64::MAX)))
         };
 
-        let target_pos = top_pos(&target.roles);
+        let target_rank = top_rank(&target.roles);
 
         if invoker.user.id != guild.owner_id {
-            let invoker_pos = top_pos(&invoker.roles);
-            if invoker_pos <= target_pos {
+            let invoker_rank = top_rank(&invoker.roles);
+            if invoker_rank <= target_rank {
                 return Err("You cannot moderate a member with an equal or higher role.");
             }
         }
 
-        let bot_pos = guild
+        let bot_rank = guild
             .members
             .get(&ctx.framework().bot_id())
-            .map(|bm| top_pos(&bm.roles))
-            .unwrap_or(0);
-        if bot_pos <= target_pos {
+            .map(|bm| top_rank(&bm.roles))
+            .unwrap_or((0, std::cmp::Reverse(u64::MAX)));
+        if bot_rank <= target_rank {
             return Err("My highest role is not above that member's highest role.");
         }
 
