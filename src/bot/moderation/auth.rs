@@ -1,7 +1,7 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ChannelId, CreateActionRow, CreateAllowedMentions, CreateButton, CreateEmbed,
-    CreateMessage, GuildId, Member, Permissions, RoleId, UserId,
+    ButtonStyle, ChannelId, CreateActionRow, CreateAllowedMentions, CreateButton, CreateComponent,
+    CreateEmbed, CreateMessage, GuildId, Member, Permissions, RoleId, UserId,
 };
 use tracing::warn;
 
@@ -10,6 +10,44 @@ use crate::db;
 use crate::state::AppState;
 
 pub const BTN_RESOLVE_FLAG_PREFIX: &str = "resolve_flag_";
+
+/// Resolve the **live** guild `Member` for an interaction (preferring the fresh `Member` payload
+/// attached by Discord to the component/modal interaction, then live Serenity guild cache, then
+/// Discord REST) instead of Poise's frozen initial slash-command `ctx.author_member()` snapshot.
+pub async fn resolve_live_member(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    user_id: UserId,
+    interaction_member: Option<&Member>,
+) -> Option<Member> {
+    if let Some(m) = interaction_member
+        && m.user.id == user_id
+    {
+        return Some(m.clone());
+    }
+    if let Some(cached) = ctx
+        .cache()
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&user_id).cloned())
+    {
+        return Some(cached);
+    }
+    guild_id.member(ctx.http(), user_id).await.ok()
+}
+
+/// True only when `member` currently holds Discord `MODERATE_MEMBERS`, `ADMINISTRATOR`,
+/// or is the guild owner (matches `/timeout` authorization strictly; fails closed on cache miss).
+pub fn member_can_timeout(cache: &serenity::Cache, guild_id: GuildId, member: &Member) -> bool {
+    cache
+        .guild(guild_id)
+        .map(|g| {
+            let perms = g.member_permissions(member);
+            g.owner_id == member.user.id
+                || perms.administrator()
+                || perms.contains(Permissions::MODERATE_MEMBERS)
+        })
+        .unwrap_or(false)
+}
 
 /// Check whether a guild member is a configured moderator, Guild Owner, Administrator,
 /// or holds Discord's `MODERATE_MEMBERS` permission.
@@ -48,7 +86,7 @@ pub async fn is_staff_moderator(ctx: BotContext<'_>) -> bool {
     let Some(member) = ctx.author_member().await else {
         return false;
     };
-    member_is_staff_moderator(ctx.cache(), guild_id, &member, ctx.data())
+    member_is_staff_moderator(ctx.cache(), guild_id, &member, &ctx.data())
 }
 
 /// Resolve the invoker's server nickname (falling back to global display name).
@@ -60,12 +98,15 @@ pub async fn invoker_display_name(ctx: BotContext<'_>) -> String {
 }
 
 /// Persistent one-click `"Resolve Flag"` action row for mod-log and alert embeds.
-pub fn resolve_flag_button_row(flag_id: i64) -> CreateActionRow {
-    CreateActionRow::Buttons(vec![
-        CreateButton::new(format!("{BTN_RESOLVE_FLAG_PREFIX}{flag_id}"))
-            .label(format!("Resolve Flag #{flag_id}"))
-            .style(ButtonStyle::Success),
-    ])
+pub fn resolve_flag_button_row<'a>(flag_id: i64) -> CreateComponent<'a> {
+    CreateComponent::ActionRow(CreateActionRow::Buttons(
+        vec![
+            CreateButton::new(format!("{BTN_RESOLVE_FLAG_PREFIX}{flag_id}"))
+                .label(format!("Resolve Flag #{flag_id}"))
+                .style(ButtonStyle::Success),
+        ]
+        .into(),
+    ))
 }
 
 /// Pure cached role-hierarchy check shared by Discord slash commands and Dashboard API endpoints.
@@ -78,7 +119,7 @@ pub(crate) fn check_member_hierarchy_in_guild(
     if target.user.id == actor_id {
         return Err("You cannot run moderation actions on yourself.");
     }
-    if target.user.bot {
+    if target.user.bot() {
         return Err("You cannot issue moderation warnings against a bot.");
     }
     if target.user.id == guild.owner_id {
@@ -87,7 +128,7 @@ pub(crate) fn check_member_hierarchy_in_guild(
 
     // Match Discord's exact role-hierarchy tie-breaker: higher `position` wins; on equal
     // `position` (common for freshly created roles), lower `RoleId` (older role) ranks higher.
-    let top_rank = |roles: &[RoleId]| -> (u16, std::cmp::Reverse<u64>) {
+    let top_rank = |roles: &[RoleId]| -> (i16, std::cmp::Reverse<u64>) {
         roles
             .iter()
             .filter_map(|r| {
@@ -97,7 +138,7 @@ pub(crate) fn check_member_hierarchy_in_guild(
                     .map(|role| (role.position, std::cmp::Reverse(role.id.get())))
             })
             .max()
-            .unwrap_or((0, std::cmp::Reverse(u64::MAX)))
+            .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
     };
 
     let target_rank = top_rank(&target.roles);
@@ -114,33 +155,33 @@ pub(crate) fn check_member_hierarchy_in_guild(
     Ok(())
 }
 
-/// Verify hierarchy safety before taking action against a target member.
+/// Verify hierarchy safety for an explicit live `actor` member against `target`.
 /// Fails CLOSED if guild cache metadata is temporarily unavailable.
-pub(crate) async fn check_hierarchy(
-    ctx: BotContext<'_>,
+pub(crate) fn check_hierarchy_for_actor(
+    cache: &serenity::Cache,
+    bot_id: UserId,
     guild_id: GuildId,
+    actor: &Member,
     target: &Member,
 ) -> Result<(), &'static str> {
-    let invoker_id = ctx.author().id;
-    if target.user.id == invoker_id {
+    if target.user.id == actor.user.id {
         return Err("You cannot run moderation actions on yourself.");
     }
-    if target.user.id == ctx.framework().bot_id() {
+    if target.user.id == bot_id {
         return Err("You cannot run moderation actions on the bot.");
     }
+    if target.user.bot() {
+        return Err("You cannot run moderation actions on a bot.");
+    }
 
-    let Some(invoker) = ctx.author_member().await else {
-        return Err("Could not verify your server roles.");
-    };
-
-    let check = ctx.cache().guild(guild_id).map(|guild| {
+    let check = cache.guild(guild_id).map(|guild| {
         if target.user.id == guild.owner_id {
             return Err("You cannot moderate the server owner.");
         }
 
         // Match Discord's exact role-hierarchy tie-breaker: higher `position` wins; on equal
         // `position` (common for freshly created roles), lower `RoleId` (older role) ranks higher.
-        let top_rank = |roles: &[RoleId]| -> (u16, std::cmp::Reverse<u64>) {
+        let top_rank = |roles: &[RoleId]| -> (i16, std::cmp::Reverse<u64>) {
             roles
                 .iter()
                 .filter_map(|r| {
@@ -150,23 +191,23 @@ pub(crate) async fn check_hierarchy(
                         .map(|role| (role.position, std::cmp::Reverse(role.id.get())))
                 })
                 .max()
-                .unwrap_or((0, std::cmp::Reverse(u64::MAX)))
+                .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
         };
 
         let target_rank = top_rank(&target.roles);
 
-        if invoker.user.id != guild.owner_id {
-            let invoker_rank = top_rank(&invoker.roles);
-            if invoker_rank <= target_rank {
+        if actor.user.id != guild.owner_id {
+            let actor_rank = top_rank(&actor.roles);
+            if actor_rank <= target_rank {
                 return Err("You cannot moderate a member with an equal or higher role.");
             }
         }
 
         let bot_rank = guild
             .members
-            .get(&ctx.framework().bot_id())
+            .get(&bot_id)
             .map(|bm| top_rank(&bm.roles))
-            .unwrap_or((0, std::cmp::Reverse(u64::MAX)));
+            .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
         if bot_rank <= target_rank {
             return Err("My highest role is not above that member's highest role.");
         }
@@ -178,6 +219,25 @@ pub(crate) async fn check_hierarchy(
     check.unwrap_or(Err(
         "Server role hierarchy is temporarily unavailable; please try again shortly.",
     ))
+}
+
+/// Verify hierarchy safety before taking action against a target member.
+/// Fails CLOSED if guild cache metadata is temporarily unavailable.
+pub(crate) async fn check_hierarchy(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    target: &Member,
+) -> Result<(), &'static str> {
+    let Some(invoker) = ctx.author_member().await else {
+        return Err("Could not verify your server roles.");
+    };
+    check_hierarchy_for_actor(
+        ctx.cache(),
+        ctx.framework().bot_id(),
+        guild_id,
+        &invoker,
+        target,
+    )
 }
 
 /// Resolve effective `mod_log_channel_id` respecting DB overrides and explicit admin clearing.
@@ -194,7 +254,8 @@ pub async fn resolve_mod_log_channel(state: &AppState, guild_id: GuildId) -> Opt
         ),
         None => state.config.mod_log_channel_id,
     };
-    id.and_then(std::num::NonZeroU64::new).map(ChannelId::from)
+    id.and_then(std::num::NonZeroU64::new)
+        .map(|nz| ChannelId::new(nz.get()))
 }
 
 /// Post an audit embed to the guild's configured `mod_log_channel_id` (if valid & set).
@@ -202,18 +263,18 @@ pub async fn send_mod_log(
     http: &serenity::Http,
     state: &AppState,
     guild_id: GuildId,
-    embed: CreateEmbed,
+    embed: CreateEmbed<'_>,
 ) {
     send_mod_log_with_components(http, state, guild_id, embed, vec![]).await;
 }
 
 /// Post an audit embed with optional interactive components (e.g., Resolve Flag button) to `#mod-log`.
-pub async fn send_mod_log_with_components(
+pub async fn send_mod_log_with_components<'a>(
     http: &serenity::Http,
     state: &AppState,
     guild_id: GuildId,
-    embed: CreateEmbed,
-    components: Vec<CreateActionRow>,
+    embed: CreateEmbed<'a>,
+    components: Vec<CreateComponent<'a>>,
 ) {
     if let Some(ch_id) = resolve_mod_log_channel(state, guild_id).await {
         let mut msg = CreateMessage::new()
@@ -222,7 +283,7 @@ pub async fn send_mod_log_with_components(
         if !components.is_empty() {
             msg = msg.components(components);
         }
-        if let Err(err) = ch_id.send_message(http, msg).await {
+        if let Err(err) = ch_id.widen().send_message(http, msg).await {
             warn!(channel_id = ch_id.get(), error = %err, "Failed to post to mod log channel");
         }
     }

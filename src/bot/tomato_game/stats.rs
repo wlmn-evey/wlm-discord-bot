@@ -1,12 +1,52 @@
-use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, Member};
+use std::collections::HashMap;
+use std::time::Duration;
 
+use futures_util::StreamExt;
+use poise::serenity_prelude as serenity;
+use serenity::{
+    Color, ComponentInteractionCollector, ComponentInteractionDataKind, CreateAllowedMentions,
+    CreateComponent, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, Member,
+};
+
+use crate::bot::ui::{
+    V2_COLLECTOR_MAX_SECS, container, divider, edit_v2_deferred, pagination_row, safe_v2_text,
+    section_thumb, select_row, send_v2_deferred, spawn_ephemeral_click_notice, text,
+    update_v2_component,
+};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::TomatoStatField;
+use tracing::warn;
 
 use super::ensure_configured_guild;
 use super::flavor::player_title;
+
+const BOARD_PER_PAGE: i64 = 10;
+
+fn board_meta(field: TomatoStatField) -> (&'static str, &'static str, &'static str) {
+    match field {
+        TomatoStatField::TomatoesThrown => ("thrown", "🍅 Most Tomatoes Thrown", "thrown"),
+        TomatoStatField::TomatoesLanded => ("landed", "🎯 Most Tomatoes Landed", "landed"),
+        TomatoStatField::TimesHit => ("hit", "💥 Most Times Hit", "hits"),
+        TomatoStatField::TomatoesDodged => ("dodged", "💨 Most Tomatoes Dodged", "dodges"),
+        TomatoStatField::Coins => ("coins", "💰 Richest Tomato Coin Holders", "coins"),
+        TomatoStatField::PerfectCatches => ("catches", "🧤 Most Perfect Catches", "catches"),
+        TomatoStatField::BestHitStreak => ("streaks", "🔥 Longest Hit Streaks", "best streak"),
+    }
+}
+
+fn board_from_key(key: &str) -> TomatoStatField {
+    match key {
+        "thrown" => TomatoStatField::TomatoesThrown,
+        "landed" => TomatoStatField::TomatoesLanded,
+        "hit" => TomatoStatField::TimesHit,
+        "dodged" => TomatoStatField::TomatoesDodged,
+        "coins" => TomatoStatField::Coins,
+        "catches" => TomatoStatField::PerfectCatches,
+        "streaks" => TomatoStatField::BestHitStreak,
+        _ => TomatoStatField::TomatoesLanded,
+    }
+}
 
 /// View the tomato game leaderboards.
 #[poise::command(
@@ -28,13 +68,7 @@ pub async fn thrown(
     #[max = 100]
     page: Option<i64>,
 ) -> Result<(), BotError> {
-    send_leaderboard(
-        ctx,
-        TomatoStatField::TomatoesThrown,
-        "Most Tomatoes Thrown",
-        page.unwrap_or(1),
-    )
-    .await
+    send_leaderboard(ctx, TomatoStatField::TomatoesThrown, page.unwrap_or(1)).await
 }
 
 /// Top most accurate throwers.
@@ -46,13 +80,7 @@ pub async fn landed(
     #[max = 100]
     page: Option<i64>,
 ) -> Result<(), BotError> {
-    send_leaderboard(
-        ctx,
-        TomatoStatField::TomatoesLanded,
-        "Most Tomatoes Landed",
-        page.unwrap_or(1),
-    )
-    .await
+    send_leaderboard(ctx, TomatoStatField::TomatoesLanded, page.unwrap_or(1)).await
 }
 
 /// Top most pelted members.
@@ -64,13 +92,7 @@ pub async fn hit(
     #[max = 100]
     page: Option<i64>,
 ) -> Result<(), BotError> {
-    send_leaderboard(
-        ctx,
-        TomatoStatField::TimesHit,
-        "Most Times Hit",
-        page.unwrap_or(1),
-    )
-    .await
+    send_leaderboard(ctx, TomatoStatField::TimesHit, page.unwrap_or(1)).await
 }
 
 /// Top best dodgers.
@@ -82,13 +104,7 @@ pub async fn dodged(
     #[max = 100]
     page: Option<i64>,
 ) -> Result<(), BotError> {
-    send_leaderboard(
-        ctx,
-        TomatoStatField::TomatoesDodged,
-        "Most Tomatoes Dodged",
-        page.unwrap_or(1),
-    )
-    .await
+    send_leaderboard(ctx, TomatoStatField::TomatoesDodged, page.unwrap_or(1)).await
 }
 
 /// Richest Tomato Coin holders.
@@ -100,13 +116,7 @@ pub async fn coins(
     #[max = 100]
     page: Option<i64>,
 ) -> Result<(), BotError> {
-    send_leaderboard(
-        ctx,
-        TomatoStatField::Coins,
-        "Richest Tomato Coin Holders",
-        page.unwrap_or(1),
-    )
-    .await
+    send_leaderboard(ctx, TomatoStatField::Coins, page.unwrap_or(1)).await
 }
 
 /// Fastest reflex catchers (Perfect Catches).
@@ -118,13 +128,7 @@ pub async fn catches(
     #[max = 100]
     page: Option<i64>,
 ) -> Result<(), BotError> {
-    send_leaderboard(
-        ctx,
-        TomatoStatField::PerfectCatches,
-        "Most Perfect Catches",
-        page.unwrap_or(1),
-    )
-    .await
+    send_leaderboard(ctx, TomatoStatField::PerfectCatches, page.unwrap_or(1)).await
 }
 
 /// Longest consecutive hit streaks.
@@ -136,57 +140,38 @@ pub async fn streaks(
     #[max = 100]
     page: Option<i64>,
 ) -> Result<(), BotError> {
-    send_leaderboard(
-        ctx,
-        TomatoStatField::BestHitStreak,
-        "Longest Hit Streaks",
-        page.unwrap_or(1),
-    )
-    .await
+    send_leaderboard(ctx, TomatoStatField::BestHitStreak, page.unwrap_or(1)).await
 }
 
-async fn send_leaderboard(
-    ctx: BotContext<'_>,
+async fn render_tomato_board<'a>(
+    pool: &sqlx::SqlitePool,
+    caller_uid: u64,
+    member_names: &HashMap<i64, String>,
     field: TomatoStatField,
-    title: &str,
     page: i64,
-) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
-        return Ok(());
-    }
-    ctx.defer().await?;
-    let page_num = page.clamp(1, 100);
-    let per_page = 10i64;
-    let offset = (page_num - 1) * per_page;
+    controls: Option<(&str, &str, &str, &str)>,
+) -> Result<(Vec<CreateComponent<'a>>, i64, i64), BotError> {
+    let total = db::tomato::count_leaderboard_players(pool, field).await?;
+    let total_pages = ((total + BOARD_PER_PAGE - 1) / BOARD_PER_PAGE).max(1);
+    let current_page = page.clamp(1, total_pages);
+    let offset = (current_page - 1) * BOARD_PER_PAGE;
 
-    let total = db::tomato::count_leaderboard_players(&ctx.data().pool, field).await?;
-    let total_pages = ((total + per_page - 1) / per_page).max(1);
-    let board = db::tomato::get_leaderboard_page(&ctx.data().pool, field, per_page, offset).await?;
-    let caller_rank = db::tomato::get_user_rank(&ctx.data().pool, ctx.author().id.get(), field)
+    let board = db::tomato::get_leaderboard_page(pool, field, BOARD_PER_PAGE, offset).await?;
+    let caller_rank = db::tomato::get_user_rank(pool, caller_uid, field)
         .await
         .ok()
         .flatten();
 
-    let member_names: std::collections::HashMap<i64, String> = ctx
-        .guild_id()
-        .and_then(|gid| {
-            ctx.cache().guild(gid).map(|g| {
-                g.members
-                    .iter()
-                    .map(|(uid, m)| (uid.get() as i64, m.display_name().to_string()))
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
+    let (cur_key, heading, unit_label) = board_meta(field);
 
-    let description = if board.is_empty() {
-        if page_num == 1 {
+    let body = if board.is_empty() {
+        if current_page == 1 {
             "The leaderboard is empty! Start throwing tomatoes!".to_string()
         } else {
-            format!("No entries on page {page_num} (total pages: {total_pages}).")
+            format!("No entries on page {current_page} (total pages: {total_pages}).")
         }
     } else {
-        board
+        let lines = board
             .iter()
             .enumerate()
             .map(|(idx, stats)| {
@@ -202,29 +187,199 @@ async fn send_leaderboard(
                     .get(&stats.user_id)
                     .map(|name| format!("**{name}**"))
                     .unwrap_or_else(|| format!("<@{}>", stats.user_id));
-                format!("{badge} {label} — **{value}**")
+                format!("{badge} {label} — **{value}** {unit_label}")
             })
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        safe_v2_text(&lines, 3_200)
     };
 
-    let footer = match caller_rank {
-        Some(r) => format!("Page {page_num} of {total_pages} · Your Rank: #{r}"),
-        None => format!("Page {page_num} of {total_pages}"),
+    let rank_note = match caller_rank {
+        Some(r) => format!("Your Rank: **#{r}** of {total}"),
+        None => format!("{total} ranked player(s)"),
     };
 
-    let embed = CreateEmbed::new()
-        .title(format!("🍅 {title} 🍅"))
-        .description(description)
-        .color(Color::RED)
-        .footer(CreateEmbedFooter::new(footer));
+    let mut children = vec![
+        text(format!("## {heading}\n{rank_note}")),
+        divider(),
+        text(body),
+    ];
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .allowed_mentions(CreateAllowedMentions::new()),
+    if let Some((select_id, prev_id, ind_id, next_id)) = controls {
+        let all_fields = [
+            TomatoStatField::TomatoesLanded,
+            TomatoStatField::TomatoesDodged,
+            TomatoStatField::PerfectCatches,
+            TomatoStatField::BestHitStreak,
+            TomatoStatField::Coins,
+            TomatoStatField::TomatoesThrown,
+            TomatoStatField::TimesHit,
+        ];
+        let options: Vec<CreateSelectMenuOption<'a>> = all_fields
+            .into_iter()
+            .map(|f| {
+                let (k, title, _) = board_meta(f);
+                CreateSelectMenuOption::new(title, k).default_selection(k == cur_key)
+            })
+            .collect();
+        children.push(divider());
+        children.push(select_row(
+            CreateSelectMenu::new(
+                select_id.to_string(),
+                CreateSelectMenuKind::String {
+                    options: options.into(),
+                },
+            )
+            .placeholder("Switch leaderboard category..."),
+        ));
+        if total_pages > 1 {
+            children.push(pagination_row(
+                prev_id,
+                ind_id,
+                next_id,
+                current_page,
+                total_pages,
+            ));
+        }
+        children.push(text("-# Controls close after 2m idle."));
+    } else {
+        children.push(text(format!(
+            "-# Page {current_page} of {total_pages} · Run `/tomatoleaderboard` to browse again."
+        )));
+    }
+
+    Ok((
+        vec![container(Color::RED, children)],
+        current_page,
+        total_pages,
+    ))
+}
+
+async fn send_leaderboard(
+    ctx: BotContext<'_>,
+    initial_field: TomatoStatField,
+    page: i64,
+) -> Result<(), BotError> {
+    if !ensure_configured_guild(ctx).await? {
+        return Ok(());
+    }
+    ctx.defer().await?;
+
+    let member_names: HashMap<i64, String> = ctx
+        .guild_id()
+        .and_then(|gid| {
+            ctx.cache().guild(gid).map(|g| {
+                g.members
+                    .iter()
+                    .map(|m| (m.user.id.get() as i64, m.display_name().to_string()))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+
+    let inv_id = ctx.id();
+    let select_id = format!("tlb_cat_{inv_id}");
+    let prev_id = format!("tlb_prev_{inv_id}");
+    let ind_id = format!("tlb_ind_{inv_id}");
+    let next_id = format!("tlb_next_{inv_id}");
+
+    let state = ctx.data();
+    let caller_id = ctx.author().id;
+    let mut field = initial_field;
+    let (components, mut current_page, mut total_pages) = render_tomato_board(
+        &state.pool,
+        caller_id.get(),
+        &member_names,
+        field,
+        page.clamp(1, 100),
+        Some((&select_id, &prev_id, &ind_id, &next_id)),
     )
     .await?;
+
+    send_v2_deferred(ctx, components, CreateAllowedMentions::new()).await?;
+
+    let s_f = select_id.clone();
+    let p_f = prev_id.clone();
+    let n_f = next_id.clone();
+    let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .filter(move |i| {
+            let cid = i.data.custom_id.as_str();
+            cid == s_f || cid == p_f || cid == n_f
+        })
+        .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
+        .stream();
+
+    loop {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let click = tokio::select! {
+            _ = state.shutdown.cancelled() => None,
+            res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+        };
+        let Some(comp) = click else {
+            break;
+        };
+        if comp.user.id != caller_id {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "Run `/tomatoleaderboard` to browse your own view!",
+            );
+            continue;
+        }
+        let cid = comp.data.custom_id.as_str();
+        if cid == select_id {
+            if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
+                && let Some(val) = values.first()
+            {
+                field = board_from_key(val);
+                current_page = 1;
+            }
+        } else if cid == prev_id {
+            current_page = (current_page - 1).max(1);
+        } else if cid == next_id {
+            current_page = (current_page + 1).min(total_pages);
+        }
+
+        match render_tomato_board(
+            &state.pool,
+            caller_id.get(),
+            &member_names,
+            field,
+            current_page,
+            Some((&select_id, &prev_id, &ind_id, &next_id)),
+        )
+        .await
+        {
+            Ok((updated, p, tp)) => {
+                current_page = p;
+                total_pages = tp;
+                let _ =
+                    update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
+                        .await;
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to render tomato leaderboard page");
+                spawn_ephemeral_click_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "Database error loading leaderboard; please try again.",
+                );
+            }
+        }
+    }
+
+    if let Ok((final_card, _, _)) = render_tomato_board(
+        &state.pool,
+        caller_id.get(),
+        &member_names,
+        field,
+        current_page,
+        None,
+    )
+    .await
+    {
+        edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
+    }
     Ok(())
 }
 
@@ -240,7 +395,7 @@ pub async fn tomatostats(
         return Ok(());
     }
     if let Some(ref m) = member
-        && m.user.bot
+        && m.user.bot()
     {
         ctx.send(
             poise::CreateReply::default()
@@ -352,35 +507,32 @@ pub async fn tomatostats(
         _ => "Chat with 5+ words to earn random coin/lootbox drops!".to_string(),
     };
 
-    let embed = CreateEmbed::new()
-        .title(format!("🍅 {display_name}'s Tomato Stats"))
-        .description(format!("**{title_badge}**\n{daily_line}"))
-        .thumbnail(avatar)
-        .color(Color::RED)
-        .field("💰 Coins", coins.to_string(), true)
-        .field("🎒 Bag Items", total_items.to_string(), true)
-        .field("🎯 Accuracy", accuracy, true)
-        .field("🍅 Landed / Thrown", format!("{landed} / {thrown}"), true)
-        .field("💨 Dodged / Hit", format!("{dodged} / {times_hit}"), true)
-        .field("🛡️ Dodge Rate", dodge_rate, true)
-        .field(
-            "🔥 Best Streaks",
-            format!("{best_hit} hit · {best_dodge} dodge"),
-            true,
-        )
-        .field(
-            "🧤 Catches / PB",
-            format!("{catches} ({fastest_str})"),
-            true,
-        )
-        .field("🤠 Duels W–L", format!("{duels_w}–{duels_l}"), true)
-        .field("Chat Activity Bonus", milestone_str, false);
+    let card = container(
+        Color::RED,
+        vec![
+            section_thumb(
+                vec![
+                    format!("## 🍅 {display_name}'s Tomato Stats"),
+                    format!("**{title_badge}**\n{daily_line}"),
+                    format!(
+                        "💰 **{coins} Coins** · 🎒 **{total_items} Bag Items** · 🤠 Duels **{duels_w}W–{duels_l}L**"
+                    ),
+                ],
+                avatar,
+                Some("Player avatar".into()),
+            ),
+            divider(),
+            text(format!(
+                "**🎯 Offense:** **{landed}** landed / **{thrown}** thrown (**{accuracy}** accuracy)\n\
+                 **🛡️ Defense:** **{dodged}** dodged / **{times_hit}** hit (**{dodge_rate}** dodge rate)\n\
+                 **🔥 Best Streaks:** **{best_hit}** hit · **{best_dodge}** dodge\n\
+                 **🧤 Perfect Catches:** **{catches}** · Fastest reflex PB: **{fastest_str}**"
+            )),
+            divider(),
+            text(format!("-# 💬 {milestone_str}")),
+        ],
+    );
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .allowed_mentions(CreateAllowedMentions::new()),
-    )
-    .await?;
+    send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
     Ok(())
 }

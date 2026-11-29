@@ -2,11 +2,13 @@ use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelId, Color, CreateAllowedMentions, CreateEmbed, CreateMessage, GuildId, RoleId, UserId,
+    ChannelId, Color, CreateAllowedMentions, CreateContainerComponent, CreateEmbed, GuildId,
+    RoleId, UserId,
 };
 use tracing::{info, warn};
 
 use crate::bot::moderation::send_mod_log;
+use crate::bot::ui::{container, divider, text, v2_channel_message};
 use crate::db;
 use crate::state::AppState;
 
@@ -80,7 +82,7 @@ async fn run_pronoun_enforcement_once(
     }
 
     let sweep: Option<EnforcementSweep> = cache.guild(guild_id).map(|guild| {
-        let top_rank = |roles: &[RoleId]| -> (u16, std::cmp::Reverse<u64>) {
+        let top_rank = |roles: &[RoleId]| -> (i16, std::cmp::Reverse<u64>) {
             roles
                 .iter()
                 .filter_map(|r| {
@@ -90,20 +92,20 @@ async fn run_pronoun_enforcement_once(
                         .map(|role| (role.position, std::cmp::Reverse(role.id.get())))
                 })
                 .max()
-                .unwrap_or((0, std::cmp::Reverse(u64::MAX)))
+                .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
         };
 
         let bot_top_rank = guild
             .members
             .get(&bot_user_id)
             .map(|bot_m| top_rank(&bot_m.roles))
-            .unwrap_or((0, std::cmp::Reverse(u64::MAX)));
+            .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
 
         let mut revert_targets = Vec::new();
         let mut roleless_targets = Vec::new();
 
-        for member in guild.members.values() {
-            if member.user.bot || member.user.id == guild.owner_id || member.pending {
+        for member in guild.members.iter() {
+            if member.user.bot() || member.user.id == guild.owner_id || member.pending() {
                 continue;
             }
             if top_rank(&member.roles) >= bot_top_rank {
@@ -135,7 +137,7 @@ async fn run_pronoun_enforcement_once(
         }
 
         EnforcementSweep {
-            guild_name: guild.name.clone(),
+            guild_name: guild.name.to_string(),
             revert_targets,
             roleless_targets,
         }
@@ -160,16 +162,25 @@ async fn run_pronoun_enforcement_once(
         } else {
             info!(user = %display_name, "Assigned unapproved role to member missed during downtime");
             if let Some(wr_id) = state.config.approval_waiting_room_channel_id {
+                let card = container(
+                    Color::from_rgb(88, 101, 242),
+                    vec![
+                        text(format!(
+                            "### 👋 Welcome, <@{}>!\nPlease choose your pronouns below (or use `/pronouns`) to unlock full server access.",
+                            user_id.get()
+                        )),
+                        divider(),
+                        CreateContainerComponent::ActionRow(pronoun_buttons_row()),
+                    ],
+                );
                 let _ = ChannelId::new(wr_id)
+                    .widen()
                     .send_message(
                         http,
-                        CreateMessage::new()
-                            .content(format!(
-                                "Welcome <@{}>! Please click a button below (or use `/pronouns`) to set your pronouns and unlock full server access.",
-                                user_id.get()
-                            ))
-                            .components(vec![pronoun_buttons_row()])
-                            .allowed_mentions(CreateAllowedMentions::new().users([user_id])),
+                        v2_channel_message(
+                            vec![card],
+                            CreateAllowedMentions::new().users(vec![user_id]),
+                        ),
                     )
                     .await;
             }
@@ -247,22 +258,31 @@ async fn run_pronoun_enforcement_once(
             sweep.guild_name, waiting_room_mention
         );
         let dm_sent = match user_id.create_dm_channel(http).await {
-            Ok(dm) => dm.say(http, &dm_text).await.is_ok(),
+            Ok(dm) => dm.id.widen().say(http, &dm_text).await.is_ok(),
             Err(_) => false,
         };
 
         // Fallback to waiting-room ping if member has DMs disabled so they aren't silently locked out.
         if !dm_sent && let Some(wr_id) = state.config.approval_waiting_room_channel_id {
+            let card = container(
+                Color::ORANGE,
+                vec![
+                    text(format!(
+                        "### 🔄 Action Needed, <@{}>\nYour nickname no longer includes pronouns, so your server access was temporarily paused. Tap a button below (or run `/pronouns`) to restore access right away!",
+                        user_id.get()
+                    )),
+                    divider(),
+                    CreateContainerComponent::ActionRow(pronoun_buttons_row()),
+                ],
+            );
             let _ = ChannelId::new(wr_id)
+                .widen()
                 .send_message(
                     http,
-                    CreateMessage::new()
-                        .content(format!(
-                            "Hi <@{}>! Your nickname no longer includes pronouns, so your server access was temporarily paused. Click a button below (or use `/pronouns`) to restore access right away!",
-                            user_id.get()
-                        ))
-                        .components(vec![pronoun_buttons_row()])
-                        .allowed_mentions(CreateAllowedMentions::new().users([user_id])),
+                    v2_channel_message(
+                        vec![card],
+                        CreateAllowedMentions::new().users(vec![user_id]),
+                    ),
                 )
                 .await;
         }

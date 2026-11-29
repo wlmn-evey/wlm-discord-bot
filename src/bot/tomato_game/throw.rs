@@ -1,10 +1,11 @@
 use std::time::{Duration, Instant};
 
+use ::serenity::small_fixed_array::FixedString;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, ComponentInteraction, ComponentInteractionCollector, CreateActionRow,
-    CreateAllowedMentions, CreateButton, CreateInteractionResponse,
+    CreateAllowedMentions, CreateButton, CreateComponent, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, EditMessage, Member, Permissions,
     ReactionType, UserId,
 };
@@ -24,12 +25,12 @@ use super::{
 async fn autocomplete_tomato_items<'a>(
     ctx: BotContext<'a>,
     partial: &'a str,
-) -> serenity::CreateAutocompleteResponse {
+) -> serenity::CreateAutocompleteResponse<'a> {
     let inv = db::tomato::get_inventory(&ctx.data().pool, ctx.author().id.get())
         .await
         .unwrap_or_default();
     let needle = partial.trim().to_lowercase();
-    let mut choices: Vec<(u8, serenity::AutocompleteChoice)> = inv
+    let mut choices: Vec<(u8, serenity::AutocompleteChoice<'a>)> = inv
         .into_iter()
         .filter_map(|item| {
             let kind = TomatoKind::from_item_name(&item.item_name)?;
@@ -50,8 +51,8 @@ async fn autocomplete_tomato_items<'a>(
         })
         .collect();
     choices.sort_by_key(|a| std::cmp::Reverse(a.0));
-    serenity::CreateAutocompleteResponse::new()
-        .set_choices(choices.into_iter().map(|(_, c)| c).collect())
+    let choices_vec: Vec<_> = choices.into_iter().map(|(_, c)| c).collect();
+    serenity::CreateAutocompleteResponse::new().set_choices(choices_vec)
 }
 
 async fn pick_fallback_tomato(
@@ -120,7 +121,7 @@ pub async fn tomato(
         .await?;
         return Ok(());
     }
-    if target.user.bot {
+    if target.user.bot() {
         ctx.send(
             poise::CreateReply::default()
                 .content("You can't throw tomatoes at bots—they can't dodge!")
@@ -136,12 +137,17 @@ pub async fn tomato(
             .cache()
             .guild(guild_id)
             .and_then(|g| {
-                let ch = g.channels.get(&ctx.channel_id()).or_else(|| {
-                    g.threads
-                        .iter()
-                        .find(|t| t.id == ctx.channel_id())
-                        .and_then(|t| t.parent_id.and_then(|pid| g.channels.get(&pid)))
-                })?;
+                let cid = ctx.channel_id().get();
+                let ch = g
+                    .viewable_channels
+                    .iter()
+                    .find(|c| c.id.get() == cid)
+                    .or_else(|| {
+                        g.threads
+                            .iter()
+                            .find(|t| t.id.get() == cid)
+                            .and_then(|t| g.viewable_channels.get(&t.parent_id))
+                    })?;
                 Some(
                     g.user_permissions_in(ch, &target)
                         .contains(Permissions::VIEW_CHANNEL),
@@ -329,7 +335,7 @@ async fn run_throw_rally(
         }
 
         let Some(outcome) =
-            execute_single_throw(ctx, state, round, &attacker, &defender, kind, target_lock)
+            execute_single_throw(ctx, &state, round, &attacker, &defender, kind, target_lock)
                 .await?
         else {
             return Ok(());
@@ -359,15 +365,19 @@ async fn run_throw_rally(
         } else {
             "Throw Back!"
         };
-        let tb_row = CreateActionRow::Buttons(vec![
-            CreateButton::new(&tb_id)
-                .label(tb_label)
-                .emoji(ReactionType::Unicode("🍅".into()))
-                .style(ButtonStyle::Danger),
-        ]);
+        let tb_row = CreateComponent::ActionRow(CreateActionRow::Buttons(
+            vec![
+                CreateButton::new(&tb_id)
+                    .label(tb_label)
+                    .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🍅")))
+                    .style(ButtonStyle::Danger),
+            ]
+            .into(),
+        ));
 
+        let tb_filter = tb_id.clone();
         let mut tb_stream = ComponentInteractionCollector::new(ctx.serenity_context())
-            .custom_ids(vec![tb_id])
+            .filter(move |i| i.data.custom_id.as_str() == tb_filter)
             .timeout(Duration::from_secs(THROW_BACK_WINDOW_SECS + 2))
             .stream();
 

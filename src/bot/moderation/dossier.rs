@@ -1,34 +1,31 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, RoleId, User};
+use serenity::{
+    ButtonStyle, Color, CreateAllowedMentions, CreateButton, CreateComponent, GuildId, Member,
+    RoleId, User,
+};
 
+use crate::bot::ui::{
+    button_row, container, divider, safe_v2_text, section_thumb, send_v2_deferred, text,
+    unicode_emoji,
+};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::moderation::ModerationLogFilter;
 use crate::serde_snowflake::{format_discord_timestamp, truncate_chars};
 
-use super::auth::is_staff_moderator;
+use super::auth::{is_staff_moderator, member_can_timeout};
+use super::dossier_actions::{DossierActionButtons, run_dossier_action_loop};
 
-/// View a unified staff dossier for any user (roles, timeout, XP, warnings, notes & recent logs).
-#[poise::command(slash_command, guild_only)]
-pub async fn dossier(
+/// Build the Components V2 `/dossier` card for `user` (reused for initial render, live modal refreshes,
+/// and timeout button cleanup). When `fresh_member` is provided (e.g., returned by Discord after
+/// applying a timeout), it is used immediately instead of potentially stale guild cache state.
+pub(super) async fn build_dossier_card<'a>(
     ctx: BotContext<'_>,
-    #[description = "User to inspect (works for departed members via ID too)"] user: User,
-) -> Result<(), BotError> {
-    if !is_staff_moderator(ctx).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("You need a Moderator role or Administrator permissions to view staff dossiers.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
-
-    ctx.defer_ephemeral().await?;
-
+    guild_id: GuildId,
+    user: &User,
+    actions: Option<&DossierActionButtons>,
+    fresh_member: Option<Member>,
+) -> Result<Vec<CreateComponent<'a>>, BotError> {
     let uid = user.id.get();
     let gid = guild_id.get();
     let cfg = &ctx.data().config;
@@ -44,14 +41,20 @@ pub async fn dossier(
         role_mentions: Vec<String>,
     }
 
-    let cached_member = ctx
-        .cache()
-        .guild(guild_id)
-        .and_then(|g| g.members.get(&user.id).cloned());
-    let resolved_member = match cached_member {
+    let resolved_member = match fresh_member {
         Some(m) => Some(m),
-        None => guild_id.member(ctx.http(), user.id).await.ok(),
+        None => {
+            let cached_member = ctx
+                .cache()
+                .guild(guild_id)
+                .and_then(|g| g.members.get(&user.id).cloned());
+            match cached_member {
+                Some(m) => Some(m),
+                None => guild_id.member(ctx.http(), user.id).await.ok(),
+            }
+        }
     };
+    let in_guild = resolved_member.is_some();
 
     let cached = resolved_member.map(|m| {
         let now_unix = chrono::Utc::now().timestamp();
@@ -59,15 +62,20 @@ pub async fn dossier(
             .communication_disabled_until
             .map(|ts| ts.unix_timestamp())
             .filter(|&ts| ts > now_unix);
-        let role_positions: std::collections::HashMap<RoleId, u16> = ctx
+        let role_positions: std::collections::HashMap<RoleId, i16> = ctx
             .cache()
             .guild(guild_id)
-            .map(|g| g.roles.iter().map(|(&id, r)| (id, r.position)).collect())
+            .map(|g| g.roles.iter().map(|r| (r.id, r.position)).collect())
             .unwrap_or_default();
-        let mut roles_sorted: Vec<(u16, u64)> = m
+        let mut roles_sorted: Vec<(i16, u64)> = m
             .roles
             .iter()
-            .map(|rid| (role_positions.get(rid).copied().unwrap_or(0), rid.get()))
+            .map(|rid| {
+                (
+                    role_positions.get(rid).copied().unwrap_or(i16::MIN),
+                    rid.get(),
+                )
+            })
             .collect();
         roles_sorted.sort_by_key(|a| std::cmp::Reverse(a.0));
         let role_mentions: Vec<String> = roles_sorted
@@ -100,15 +108,15 @@ pub async fn dossier(
     let (total_warns, active_warns) = db::warnings::count_user_warnings(pool, gid, uid)
         .await
         .unwrap_or((0, 0));
-    let recent_warns = db::warnings::list_user_warnings(pool, gid, uid, 2).await?;
+    let recent_warns = db::warnings::list_user_warnings(pool, gid, uid, 3).await?;
     let note_count = db::notes::count_notes(pool, gid, uid).await?;
-    let recent_notes = db::notes::list_notes(pool, gid, uid, 2, 0).await?;
+    let recent_notes = db::notes::list_notes(pool, gid, uid, 3, 0).await?;
     let (recent_logs, total_logs) = db::moderation::list_actions_filtered(
         pool,
         gid,
         &ModerationLogFilter {
             target_user_id: Some(uid),
-            limit: 3,
+            limit: 4,
             offset: 0,
             ..Default::default()
         },
@@ -118,7 +126,7 @@ pub async fn dossier(
     let (display_name, avatar_url, status_line, roles_text) = match &cached {
         Some(info) => {
             let mut tags = Vec::new();
-            if user.bot {
+            if user.bot() {
                 tags.push("🤖 Bot");
             } else if info.has_unapproved_role {
                 tags.push("⏳ Unapproved");
@@ -132,57 +140,40 @@ pub async fn dossier(
             if info.has_new_in_town {
                 tags.push("🌱 New In Town");
             }
-            if let Some(ts) = info.timeout_unix {
-                tags.push("🔇 Timed Out");
-                let joined = info
-                    .joined_unix
-                    .map(|j| format!("<t:{j}:R>"))
-                    .unwrap_or_else(|| "Unknown".into());
-                let status = format!(
-                    "{} · Timeout ends <t:{ts}:R>\nJoined: {joined} · Created: <t:{}:R>",
-                    tags.join(" · "),
-                    user.created_at().unix_timestamp()
-                );
-                let roles = if info.role_mentions.is_empty() {
-                    "None".to_string()
-                } else {
-                    info.role_mentions.join(" ")
-                };
-                (
-                    info.display_name.clone(),
-                    info.avatar_url.clone(),
-                    status,
-                    roles,
-                )
+            let joined = info
+                .joined_unix
+                .map(|j| format!("<t:{j}:R>"))
+                .unwrap_or_else(|| "Unknown".into());
+            let timeout_suffix = info
+                .timeout_unix
+                .map(|ts| {
+                    tags.push("🔇 Timed Out");
+                    format!(" · Ends <t:{ts}:R>")
+                })
+                .unwrap_or_default();
+            let status = format!(
+                "{}{timeout_suffix}\nJoined {joined} · Account created <t:{}:R>",
+                tags.join(" · "),
+                user.id.created_at().unix_timestamp()
+            );
+            let roles = if info.role_mentions.is_empty() {
+                "None".to_string()
             } else {
-                let joined = info
-                    .joined_unix
-                    .map(|j| format!("<t:{j}:R>"))
-                    .unwrap_or_else(|| "Unknown".into());
-                let status = format!(
-                    "{}\nJoined: {joined} · Created: <t:{}:R>",
-                    tags.join(" · "),
-                    user.created_at().unix_timestamp()
-                );
-                let roles = if info.role_mentions.is_empty() {
-                    "None".to_string()
-                } else {
-                    info.role_mentions.join(" ")
-                };
-                (
-                    info.display_name.clone(),
-                    info.avatar_url.clone(),
-                    status,
-                    roles,
-                )
-            }
+                info.role_mentions.join(" ")
+            };
+            (
+                info.display_name.clone(),
+                info.avatar_url.clone(),
+                status,
+                roles,
+            )
         }
         None => (
             user.display_name().to_string(),
             user.face(),
             format!(
-                "🚪 **Not currently in server** · Account created: <t:{}:R>",
-                user.created_at().unix_timestamp()
+                "🚪 **Not currently in server** · Account created <t:{}:R>",
+                user.id.created_at().unix_timestamp()
             ),
             "N/A (departed)".to_string(),
         ),
@@ -201,10 +192,10 @@ pub async fn dossier(
             .map(|w| {
                 let st = if w.is_active { "ACTIVE" } else { "RESOLVED" };
                 format!(
-                    "**#{}** [{} · {st}] {}",
+                    "• **#{}** `[{} · {st}]` {}",
                     w.id,
                     w.warning_type.to_uppercase(),
-                    truncate_chars(&w.reason, 90)
+                    truncate_chars(&w.reason, 95)
                 )
             })
             .collect::<Vec<_>>()
@@ -226,10 +217,10 @@ pub async fn dossier(
             .iter()
             .map(|n| {
                 format!(
-                    "**#{}** ({}): {}",
+                    "• **#{}** ({}): {}",
                     n.id,
                     format_discord_timestamp(&n.created_at),
-                    truncate_chars(&n.content, 90)
+                    truncate_chars(&n.content, 95)
                 )
             })
             .collect::<Vec<_>>()
@@ -247,58 +238,126 @@ pub async fn dossier(
             .iter()
             .map(|r| {
                 format!(
-                    "`{}` ({}) — {}",
+                    "• `{}` ({}) — {}",
                     r.action,
                     format_discord_timestamp(&r.created_at),
-                    truncate_chars(&r.reason, 85)
+                    truncate_chars(&r.reason, 90)
                 )
             })
             .collect::<Vec<_>>()
             .join("\n")
     };
 
-    let embed = CreateEmbed::new()
-        .title(format!("🗂️ Staff Dossier: {display_name}"))
-        .description(format!("User: `{}` (`{uid}`)\n{status_line}", user.name))
-        .thumbnail(avatar_url)
-        .color(if active_warns > 0 {
-            Color::ORANGE
-        } else {
-            Color::DARK_BLUE
-        })
-        .field(
-            "Level / XP",
-            format!("Lv. **{level}** ({xp} XP · {rank_str})"),
-            true,
-        )
-        .field("Messages", message_count.to_string(), true)
-        .field(
-            "Warnings",
-            format!("**{active_warns}** active · {total_warns} total"),
-            true,
-        )
-        .field("Roles (top 10)", roles_text, false)
-        .field("Recent Warnings", warn_text, false)
-        .field(
-            format!("Staff Notes ({note_count} total)"),
-            note_text,
-            false,
-        )
-        .field(
-            format!("Recent Mod Logs ({total_logs} total)"),
-            logs_text,
-            false,
-        )
-        .footer(CreateEmbedFooter::new(
-            "Use /warnings, /notes, or /modlogs for full paginated history",
-        ));
+    let accent = if active_warns > 0 {
+        Color::ORANGE
+    } else {
+        Color::from_rgb(59, 130, 246)
+    };
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .ephemeral(true)
-            .allowed_mentions(CreateAllowedMentions::new()),
-    )
-    .await?;
+    let mut children = vec![
+        section_thumb(
+            vec![
+                format!("## 🗂️ Staff Dossier — {display_name}"),
+                format!("User: `{}` (`{uid}`)\n{status_line}", user.name),
+                format!(
+                    "**Lv. {level}** (`{xp} XP` · {rank_str}) · **{message_count}** msgs · **{active_warns}** active / **{total_warns}** total warnings"
+                ),
+            ],
+            avatar_url,
+            Some("Member avatar".into()),
+        ),
+        divider(),
+        text(format!(
+            "**Roles (top 10):** {}",
+            safe_v2_text(&roles_text, 450)
+        )),
+        text(format!(
+            "**Recent Warnings**\n{}",
+            safe_v2_text(&warn_text, 650)
+        )),
+        text(format!(
+            "**Staff Notes ({note_count} total)**\n{}",
+            safe_v2_text(&note_text, 650)
+        )),
+        text(format!(
+            "**Recent Mod Logs ({total_logs} total)**\n{}",
+            safe_v2_text(&logs_text, 650)
+        )),
+    ];
+
+    if let Some(btns) = actions {
+        let mut row_btns = vec![
+            CreateButton::new(btns.note_id.clone())
+                .label("Add Note")
+                .emoji(unicode_emoji("📝"))
+                .style(ButtonStyle::Primary),
+        ];
+        if in_guild && !user.bot() && user.id != ctx.author().id {
+            row_btns.push(
+                CreateButton::new(btns.warn_id.clone())
+                    .label("Quick Warn")
+                    .emoji(unicode_emoji("⚠️"))
+                    .style(ButtonStyle::Secondary),
+            );
+            if btns.allow_timeout {
+                row_btns.push(
+                    CreateButton::new(btns.timeout_id.clone())
+                        .label("Timeout")
+                        .emoji(unicode_emoji("🔇"))
+                        .style(ButtonStyle::Danger),
+                );
+            }
+        }
+        children.push(divider());
+        children.push(button_row(row_btns));
+        children.push(text(
+            "-# Quick actions refresh this dossier live · Use `/warnings`, `/notes`, or `/modlogs` for full history.",
+        ));
+    } else {
+        children.push(text(
+            "-# Quick-action bar closed after inactivity · Run `/dossier` again for quick actions.",
+        ));
+    }
+
+    Ok(vec![container(accent, children)])
+}
+
+/// View a unified V2 staff dossier with live quick-action modals (Note, Warn, Timeout).
+#[poise::command(slash_command, guild_only)]
+pub async fn dossier(
+    ctx: BotContext<'_>,
+    #[description = "User to inspect (works for departed members via ID too)"] user: User,
+) -> Result<(), BotError> {
+    if !is_staff_moderator(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("You need a Moderator role or Administrator permissions to view staff dossiers.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+
+    ctx.defer_ephemeral().await?;
+
+    let inv_id = ctx.id();
+    let allow_timeout = ctx
+        .author_member()
+        .await
+        .is_some_and(|m| member_can_timeout(ctx.cache(), guild_id, &m));
+    let buttons = DossierActionButtons {
+        note_id: format!("dossier_note_{inv_id}"),
+        warn_id: format!("dossier_warn_{inv_id}"),
+        timeout_id: format!("dossier_timeout_{inv_id}"),
+        allow_timeout,
+    };
+
+    let components = build_dossier_card(ctx, guild_id, &user, Some(&buttons), None).await?;
+    send_v2_deferred(ctx, components, CreateAllowedMentions::new()).await?;
+
+    run_dossier_action_loop(ctx, guild_id, &user, buttons).await;
     Ok(())
 }

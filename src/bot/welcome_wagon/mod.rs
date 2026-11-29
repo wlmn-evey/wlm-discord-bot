@@ -2,7 +2,7 @@ mod commands;
 mod tasks;
 
 use poise::serenity_prelude as serenity;
-use serenity::{Message, MessageType, RoleId};
+use serenity::{GuildId, Member, Message, MessageType, RoleId};
 use tracing::warn;
 
 use crate::bot::BotContext;
@@ -17,7 +17,7 @@ pub use tasks::{
 
 /// Track message activity for all non-bot, non-system messages outside the waiting room.
 pub async fn on_message(message: &Message, state: &AppState) {
-    if message.author.bot {
+    if message.author.bot() {
         return;
     }
     if !matches!(
@@ -43,6 +43,29 @@ pub async fn on_message(message: &Message, state: &AppState) {
     }
 }
 
+/// Check whether an explicit live `Member` holds Welcome Wagon, Administrator, or Bot Owner access.
+pub fn member_has_welcome_wagon_permission(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    member: &Member,
+    state: &AppState,
+) -> bool {
+    if state.config.bot_owner_ids.contains(&member.user.id.get()) {
+        return true;
+    }
+    let is_admin = cache
+        .guild(guild_id)
+        .map(|g| g.owner_id == member.user.id || g.member_permissions(member).administrator())
+        .unwrap_or(false);
+    if is_admin {
+        return true;
+    }
+    state
+        .config
+        .welcome_wagon_role_id
+        .is_some_and(|role_id| member.roles.contains(&RoleId::new(role_id)))
+}
+
 pub async fn has_welcome_wagon_permission(ctx: BotContext<'_>) -> bool {
     if ctx
         .data()
@@ -58,20 +81,7 @@ pub async fn has_welcome_wagon_permission(ctx: BotContext<'_>) -> bool {
     let Some(member) = ctx.author_member().await else {
         return false;
     };
-
-    let is_admin = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.owner_id == member.user.id || g.member_permissions(&member).administrator())
-        .unwrap_or(false);
-    if is_admin {
-        return true;
-    }
-
-    ctx.data()
-        .config
-        .welcome_wagon_role_id
-        .is_some_and(|role_id| member.roles.contains(&RoleId::new(role_id)))
+    member_has_welcome_wagon_permission(ctx.cache(), guild_id, &member, &ctx.data())
 }
 
 pub fn chunk_lines(lines: &[String], max_chars: usize) -> Vec<String> {

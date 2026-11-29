@@ -1,7 +1,7 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, ChannelType, Color, CreateAllowedMentions, CreateEmbed, CreateMessage, GuildChannel,
-    GuildId, PermissionOverwriteType, Permissions, RoleId, TargetId,
+    GuildId, GuildThread, PermissionOverwriteType, Permissions, RoleId, TargetId,
 };
 use tracing::{error, info, warn};
 
@@ -12,13 +12,22 @@ use crate::serde_snowflake::{from_db_id, normalize_reason};
 
 use super::auth::{is_staff_moderator, send_mod_log};
 
+pub(super) enum ChannelPermTarget<'a> {
+    Channel(&'a GuildChannel),
+    Thread(&'a GuildThread),
+}
+
 pub(super) async fn check_channel_permissions(
     ctx: BotContext<'_>,
     guild_id: GuildId,
-    target_channel: &GuildChannel,
+    target: ChannelPermTarget<'_>,
     require_manage_roles_or_mod: bool,
 ) -> Result<(), &'static str> {
-    if target_channel.guild_id != guild_id {
+    let target_guild_id = match target {
+        ChannelPermTarget::Channel(ch) => ch.base.guild_id,
+        ChannelPermTarget::Thread(th) => th.base.guild_id,
+    };
+    if target_guild_id != guild_id {
         return Err("Please select a channel belonging to this server.");
     }
 
@@ -32,21 +41,16 @@ pub(super) async fn check_channel_permissions(
         false
     };
 
-    let is_thread = matches!(
-        target_channel.kind,
-        ChannelType::PublicThread | ChannelType::PrivateThread | ChannelType::NewsThread
-    );
+    let is_thread = matches!(target, ChannelPermTarget::Thread(_));
     let check = ctx.cache().guild(guild_id).map(|guild| {
-        let perm_channel = if is_thread {
-            let Some(parent) = target_channel
-                .parent_id
-                .and_then(|pid| guild.channels.get(&pid))
-            else {
-                return Err("Could not verify parent channel permissions for that thread.");
-            };
-            parent
-        } else {
-            target_channel
+        let perm_channel: &GuildChannel = match target {
+            ChannelPermTarget::Thread(th) => {
+                let Some(parent) = guild.viewable_channels.get(&th.parent_id) else {
+                    return Err("Could not verify parent channel permissions for that thread.");
+                };
+                parent
+            }
+            ChannelPermTarget::Channel(ch) => ch,
         };
 
         let base_perm = if is_thread {
@@ -156,27 +160,38 @@ pub async fn lock(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let target_id = channel
+    let target_generic = channel
         .as_ref()
-        .map(|c| c.id)
+        .map(|c| c.id.widen())
         .unwrap_or_else(|| ctx.channel_id());
 
     ctx.defer_ephemeral().await?;
 
-    let target_channel = match target_id.to_channel(ctx.http()).await {
-        Ok(serenity::Channel::Guild(gc)) => gc,
+    let target_channel = match target_generic.to_channel(ctx.http(), Some(guild_id)).await {
+        Ok(serenity::Channel::GuildViewable(gc)) => gc,
         _ => {
             ctx.say("This command can only lock standard server text channels.")
                 .await?;
             return Ok(());
         }
     };
-    if !matches!(target_channel.kind, ChannelType::Text | ChannelType::News) {
+    let target_id = target_channel.id;
+    if !matches!(
+        target_channel.base.kind,
+        ChannelType::Text | ChannelType::News
+    ) {
         ctx.say("Only standard Text or Announcement channels can be locked.")
             .await?;
         return Ok(());
     }
-    if let Err(msg) = check_channel_permissions(ctx, guild_id, &target_channel, true).await {
+    if let Err(msg) = check_channel_permissions(
+        ctx,
+        guild_id,
+        ChannelPermTarget::Channel(&target_channel),
+        true,
+    )
+    .await
+    {
         ctx.say(msg).await?;
         return Ok(());
     }
@@ -295,6 +310,7 @@ pub async fn lock(
 
     if announce.unwrap_or(true) {
         let _ = target_id
+            .widen()
             .send_message(
                 ctx.http(),
                 CreateMessage::new()
@@ -312,7 +328,7 @@ pub async fn lock(
         .field("Channel", format!("<#{}>", target_id.get()), true)
         .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
         .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     info!(channel_id = target_id.get(), by = %ctx.author().name, "Locked channel");
     ctx.say(format!("🔒 Locked <#{}>.", target_id.get()))
@@ -342,27 +358,38 @@ pub async fn unlock(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let target_id = channel
+    let target_generic = channel
         .as_ref()
-        .map(|c| c.id)
+        .map(|c| c.id.widen())
         .unwrap_or_else(|| ctx.channel_id());
 
     ctx.defer_ephemeral().await?;
 
-    let target_channel = match target_id.to_channel(ctx.http()).await {
-        Ok(serenity::Channel::Guild(gc)) => gc,
+    let target_channel = match target_generic.to_channel(ctx.http(), Some(guild_id)).await {
+        Ok(serenity::Channel::GuildViewable(gc)) => gc,
         _ => {
             ctx.say("This command can only unlock standard server text channels.")
                 .await?;
             return Ok(());
         }
     };
-    if !matches!(target_channel.kind, ChannelType::Text | ChannelType::News) {
+    let target_id = target_channel.id;
+    if !matches!(
+        target_channel.base.kind,
+        ChannelType::Text | ChannelType::News
+    ) {
         ctx.say("Only standard Text or Announcement channels can be unlocked.")
             .await?;
         return Ok(());
     }
-    if let Err(msg) = check_channel_permissions(ctx, guild_id, &target_channel, true).await {
+    if let Err(msg) = check_channel_permissions(
+        ctx,
+        guild_id,
+        ChannelPermTarget::Channel(&target_channel),
+        true,
+    )
+    .await
+    {
         ctx.say(msg).await?;
         return Ok(());
     }
@@ -388,7 +415,7 @@ pub async fn unlock(
         let Some(role_nz) = from_db_id(snap.role_id) else {
             continue;
         };
-        let role_id = RoleId::from(role_nz);
+        let role_id = RoleId::new(role_nz.get());
         let role_exists = ctx
             .cache()
             .guild(guild_id)
@@ -440,6 +467,7 @@ pub async fn unlock(
 
     if announce.unwrap_or(true) {
         let _ = target_id
+            .widen()
             .send_message(
                 ctx.http(),
                 CreateMessage::new()
@@ -457,7 +485,7 @@ pub async fn unlock(
         .field("Channel", format!("<#{}>", target_id.get()), true)
         .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
         .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     info!(channel_id = target_id.get(), by = %ctx.author().name, "Unlocked channel");
     ctx.say(format!(

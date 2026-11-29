@@ -88,7 +88,7 @@ async fn audit_xp_change(
             false,
         )
         .field("Reason", reason, false);
-    send_mod_log(ctx.http(), ctx.data(), guild_id, embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, embed).await;
 }
 
 /// Admin tools to adjust, set, or reset a member's server XP (Administrator or Bot Owner).
@@ -128,7 +128,7 @@ pub async fn xp_add(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    if user.bot {
+    if user.bot() {
         ctx.send(
             poise::CreateReply::default()
                 .content("Bots don't earn XP or levels!")
@@ -197,7 +197,7 @@ pub async fn xp_set(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    if user.bot {
+    if user.bot() {
         ctx.send(
             poise::CreateReply::default()
                 .content("Bots don't earn XP or levels!")
@@ -257,7 +257,7 @@ pub async fn xp_reset(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    if user.bot {
+    if user.bot() {
         ctx.send(
             poise::CreateReply::default()
                 .content("Bots don't earn XP or levels!")

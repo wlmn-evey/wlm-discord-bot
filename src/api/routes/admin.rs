@@ -61,22 +61,27 @@ pub async fn action_setup_waiting_room(
 
     let guild_name = if let Some(gid) = state.config.guild_id {
         if let Some(guild) = handle.cache.guild(GuildId::new(gid)) {
-            let Some(ch) = guild.channels.get(&ChannelId::new(target_cid)) else {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("Channel `{target_cid}` was not found in this Discord server."),
-                ));
+            let cid = ChannelId::new(target_cid);
+            let Some(ch) = guild.viewable_channels.get(&cid) else {
+                let msg = if guild.obfuscated_channels.contains_key(&cid) {
+                    format!(
+                        "The bot cannot view channel `{target_cid}` — grant View Channel permission to the bot first."
+                    )
+                } else {
+                    format!("Channel `{target_cid}` was not found in this Discord server.")
+                };
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
             };
-            if !matches!(ch.kind, ChannelType::Text | ChannelType::News) {
+            if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     format!(
                         "Channel `#{}` must be a Text or Announcement channel.",
-                        ch.name
+                        ch.base.name
                     ),
                 ));
             }
-            guild.name.clone()
+            guild.name.to_string()
         } else {
             "the server".to_string()
         }
@@ -84,7 +89,20 @@ pub async fn action_setup_waiting_room(
         "the server".to_string()
     };
 
-    post_waiting_room_panel(&handle.http, ChannelId::new(target_cid), &guild_name)
+    let format_hint = if let Some(gid) = state.config.guild_id {
+        crate::bot::approval::resolve_pronoun_config(&state, GuildId::new(gid))
+            .await
+            .1
+    } else {
+        None
+    };
+
+    post_waiting_room_panel(
+        &handle.http,
+        ChannelId::new(target_cid).widen(),
+        &guild_name,
+        format_hint.as_deref(),
+    )
         .await
         .map_err(|err| {
             warn!(channel_id = target_cid, error = %err, "Failed to post waiting room panel via API");

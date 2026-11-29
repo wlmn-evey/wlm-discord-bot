@@ -1,18 +1,23 @@
 pub mod approval;
 pub mod core;
 pub mod flag;
+pub mod help;
 pub mod levels;
 pub mod moderation;
 pub mod sam;
 pub mod tomato_game;
+pub mod ui;
 pub mod welcome_wagon;
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ActivityData, ChunkGuildFilter, FullEvent, GatewayIntents, GuildId, Interaction, UserId,
+    ActivityData, ChunkGuildFilter, FullEvent, GatewayIntents, GuildCreateGuild, GuildId,
+    Interaction, Token, UserId,
 };
 use tracing::{error, info, warn};
 
@@ -20,6 +25,29 @@ use crate::state::{AppState, DiscordHandle};
 
 pub type BotError = anyhow::Error;
 pub type BotContext<'a> = poise::Context<'a, AppState, BotError>;
+
+struct BotEventHandler {
+    spawn_background: Arc<AtomicBool>,
+    commands_registered: Arc<AtomicBool>,
+}
+
+#[serenity::async_trait]
+impl serenity::EventHandler for BotEventHandler {
+    async fn dispatch(&self, ctx: &serenity::Context, event: &FullEvent) {
+        let state = ctx.data_ref::<AppState>();
+        if let Err(err) = handle_event(
+            ctx,
+            event,
+            state,
+            &self.spawn_background,
+            &self.commands_registered,
+        )
+        .await
+        {
+            error!(error = %err, "Error handling Discord gateway event");
+        }
+    }
+}
 
 /// Start the Discord bot client with automatic exponential-backoff retry on transient failures,
 /// running cleanly until `state.shutdown` is cancelled.
@@ -39,8 +67,18 @@ pub async fn run_bot(state: AppState) {
         return;
     }
 
+    let parsed_token: Token = match token.parse() {
+        Ok(t) => t,
+        Err(err) => {
+            state
+                .mark_bot_error(format!("Invalid DISCORD_BOT_TOKEN format: {err}"))
+                .await;
+            return;
+        }
+    };
+
     let mut backoff_secs = 5u64;
-    let mut background_tasks_spawned = false;
+    let spawn_background = Arc::new(AtomicBool::new(true));
 
     loop {
         if state.shutdown.is_cancelled() {
@@ -55,88 +93,12 @@ pub async fn run_bot(state: AppState) {
             .map(UserId::new)
             .collect();
 
-        let setup_state = state.clone();
-        let spawn_bg = !background_tasks_spawned;
-        let framework = poise::Framework::builder()
-            .options(poise::FrameworkOptions {
-                commands: all_commands(),
-                owners,
-                on_error: |err| Box::pin(handle_framework_error(err)),
-                event_handler: |framework, event| {
-                    Box::pin(handle_event(
-                        framework.serenity_context,
-                        event,
-                        framework.user_data,
-                    ))
-                },
-                ..Default::default()
-            })
-            .setup(move |ctx, ready, framework| {
-                let state = setup_state.clone();
-                Box::pin(async move {
-                    info!(
-                        bot_tag = %ready.user.tag(),
-                        bot_id = ready.user.id.get(),
-                        "Logged into Discord"
-                    );
-
-                    if let Some(guild_id) = state.config.guild_id {
-                        if let Err(err) = poise::builtins::register_in_guild(
-                            ctx,
-                            &framework.options().commands,
-                            GuildId::new(guild_id),
-                        )
-                        .await
-                        {
-                            state
-                                .mark_bot_error(format!(
-                                    "Failed to register guild slash commands: {err}"
-                                ))
-                                .await;
-                            return Err(err.into());
-                        }
-                        info!(
-                            guild_id,
-                            commands = framework.options().commands.len(),
-                            "Registered guild slash commands"
-                        );
-                    } else if let Err(err) =
-                        poise::builtins::register_globally(ctx, &framework.options().commands).await
-                    {
-                        state
-                            .mark_bot_error(format!(
-                                "Failed to register global slash commands: {err}"
-                            ))
-                            .await;
-                        return Err(err.into());
-                    } else {
-                        info!("Registered global slash commands");
-                    }
-
-                    ctx.set_activity(Some(ActivityData::watching("for /help")));
-
-                    state
-                        .mark_bot_ready(
-                            ready.user.tag(),
-                            ready.user.id.get(),
-                            DiscordHandle {
-                                http: ctx.http.clone(),
-                                cache: ctx.cache.clone(),
-                            },
-                        )
-                        .await;
-
-                    if spawn_bg {
-                        approval::spawn_enforce_pronouns_task(state.clone());
-                        welcome_wagon::spawn_suggest_graduates_task(state.clone());
-                        welcome_wagon::spawn_graduation_queue_task(state.clone());
-                        sam::spawn_daily_appraisal_task(state.clone());
-                    }
-
-                    Ok(state)
-                })
-            })
-            .build();
+        let framework = poise::Framework::new(poise::FrameworkOptions {
+            commands: all_commands(),
+            owners,
+            on_error: |err| Box::pin(handle_framework_error(err)),
+            ..Default::default()
+        });
 
         let intents = GatewayIntents::GUILDS
             | GatewayIntents::GUILD_MEMBERS
@@ -146,8 +108,13 @@ pub async fn run_bot(state: AppState) {
             | GatewayIntents::DIRECT_MESSAGES
             | GatewayIntents::MESSAGE_CONTENT;
 
-        let mut client = match serenity::ClientBuilder::new(&token, intents)
-            .framework(framework)
+        let mut client = match serenity::ClientBuilder::new(parsed_token.clone(), intents)
+            .data(Arc::new(state.clone()))
+            .framework(Box::new(framework))
+            .event_handler(Arc::new(BotEventHandler {
+                spawn_background: Arc::clone(&spawn_background),
+                commands_registered: Arc::new(AtomicBool::new(false)),
+            }))
             .await
         {
             Ok(client) => client,
@@ -172,19 +139,18 @@ pub async fn run_bot(state: AppState) {
             }
         };
 
-        let shard_manager = client.shard_manager.clone();
+        let shutdown_trigger = client.shard_manager.get_shutdown_trigger();
         let shutdown_signal = state.shutdown.clone();
         let shutdown_watcher = tokio::spawn(async move {
             shutdown_signal.cancelled().await;
             info!("Shutdown signal received; disconnecting Discord gateway shards");
-            shard_manager.shutdown_all().await;
+            let _ = shutdown_trigger();
         });
 
         let start_result = client.start().await;
         shutdown_watcher.abort();
 
         if state.runtime.read().await.logged_in {
-            background_tasks_spawned = true;
             backoff_secs = 5;
         }
 
@@ -281,25 +247,120 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
     ]
 }
 
+async fn register_commands_with_retry(
+    http: Arc<serenity::Http>,
+    guild_id: Option<u64>,
+    shutdown: tokio_util::sync::CancellationToken,
+    commands_registered: Arc<AtomicBool>,
+) {
+    let commands = all_commands();
+    let count = commands.len();
+    let mut backoff_secs = 10u64;
+
+    for attempt in 1..=5u8 {
+        let res = match guild_id {
+            Some(gid) => {
+                poise::builtins::register_in_guild(&http, &commands, GuildId::new(gid)).await
+            }
+            None => poise::builtins::register_globally(&http, &commands).await,
+        };
+        match res {
+            Ok(()) => {
+                if let Some(gid) = guild_id {
+                    info!(
+                        guild_id = gid,
+                        commands = count,
+                        "Registered guild slash commands"
+                    );
+                } else {
+                    info!(commands = count, "Registered global slash commands");
+                }
+                return;
+            }
+            Err(err) => {
+                error!(
+                    attempt,
+                    retry_in_secs = backoff_secs,
+                    error = %err,
+                    "Failed to register slash commands"
+                );
+                if attempt == 5 {
+                    commands_registered.store(false, Ordering::SeqCst);
+                    return;
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        commands_registered.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                }
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+        }
+    }
+}
+
 async fn handle_event(
     ctx: &serenity::Context,
     event: &FullEvent,
     state: &AppState,
+    spawn_background: &AtomicBool,
+    commands_registered: &Arc<AtomicBool>,
 ) -> Result<(), BotError> {
     match event {
-        FullEvent::GuildCreate { guild, .. } => {
+        FullEvent::Ready { data_about_bot, .. } => {
+            info!(
+                bot_tag = %data_about_bot.user.tag(),
+                bot_id = data_about_bot.user.id.get(),
+                "Logged into Discord"
+            );
+
+            ctx.set_activity(Some(ActivityData::watching("for /help")));
+
+            state
+                .mark_bot_ready(
+                    data_about_bot.user.tag().into_owned(),
+                    data_about_bot.user.id.get(),
+                    DiscordHandle {
+                        http: ctx.http.clone(),
+                        cache: ctx.cache.clone(),
+                    },
+                )
+                .await;
+
+            if spawn_background.swap(false, Ordering::SeqCst) {
+                approval::spawn_enforce_pronouns_task(state.clone());
+                welcome_wagon::spawn_suggest_graduates_task(state.clone());
+                welcome_wagon::spawn_graduation_queue_task(state.clone());
+                sam::spawn_daily_appraisal_task(state.clone());
+            }
+
+            if !commands_registered.swap(true, Ordering::SeqCst) {
+                let http = ctx.http.clone();
+                let guild_id = state.config.guild_id;
+                let shutdown = state.shutdown.clone();
+                let flag = Arc::clone(commands_registered);
+                tokio::spawn(async move {
+                    register_commands_with_retry(http, guild_id, shutdown, flag).await;
+                });
+            }
+        }
+        FullEvent::GuildCreate {
+            guild: GuildCreateGuild::Available(guild),
+            ..
+        } => {
             if state.config.guild_id == Some(guild.id.get()) {
                 info!(
                     guild_id = guild.id.get(),
                     cached_members = guild.members.len(),
-                    total_members = guild.member_count,
+                    total_members = guild.member_count.get(),
                     "Requesting full guild member chunk"
                 );
-                ctx.shard
-                    .chunk_guild(guild.id, None, false, ChunkGuildFilter::None, None);
+                ctx.chunk_guild(guild.id, None, false, ChunkGuildFilter::None, None);
             }
         }
-        FullEvent::GuildMemberAddition { new_member } => {
+        FullEvent::GuildMemberAddition { new_member, .. } => {
             approval::on_member_join(ctx, new_member, state).await;
         }
         FullEvent::GuildMemberRemoval { guild_id, user, .. } => {
@@ -357,7 +418,7 @@ async fn handle_event(
             }
             approval::on_member_update(ctx, old_if_available.as_ref(), after, state).await;
         }
-        FullEvent::InteractionCreate { interaction } => {
+        FullEvent::InteractionCreate { interaction, .. } => {
             if let Interaction::Component(component) = interaction
                 && component
                     .data
@@ -365,11 +426,18 @@ async fn handle_event(
                     .starts_with(moderation::BTN_RESOLVE_FLAG_PREFIX)
             {
                 moderation::handle_resolve_flag_button(ctx, component, state).await;
+            } else if let Interaction::Modal(modal) = interaction
+                && modal
+                    .data
+                    .custom_id
+                    .starts_with(moderation::MODAL_RESOLVE_FLAG_PREFIX)
+            {
+                moderation::handle_resolve_flag_modal(ctx, modal, state).await;
             } else {
                 approval::on_interaction_create(ctx, interaction, state).await;
             }
         }
-        FullEvent::Message { new_message } => {
+        FullEvent::Message { new_message, .. } => {
             welcome_wagon::on_message(new_message, state).await;
             levels::on_message(ctx, new_message, state).await;
             tomato_game::on_message(ctx, new_message, state).await;
@@ -382,9 +450,6 @@ async fn handle_event(
 
 async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotError>) {
     match error {
-        poise::FrameworkError::Setup { error, .. } => {
-            error!(error = %error, "Failed to start bot framework");
-        }
         poise::FrameworkError::Command { error, ctx, .. } => {
             error!(command = %ctx.command().name, error = %error, "Error executing command");
             let _ = ctx

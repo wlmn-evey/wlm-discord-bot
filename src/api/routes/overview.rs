@@ -46,7 +46,7 @@ pub struct GuildRoleMeta {
     pub id: String,
     pub name: String,
     pub color: u32,
-    pub position: u16,
+    pub position: i16,
     pub managed: bool,
 }
 
@@ -91,7 +91,7 @@ pub async fn get_overview(
                 .map(|g| {
                     let online = g
                         .presences
-                        .values()
+                        .iter()
                         .filter(|p| {
                             matches!(
                                 p.status,
@@ -104,15 +104,15 @@ pub async fn get_overview(
                     let new_ids: Vec<u64> = new_role
                         .map(|rid| {
                             g.members
-                                .values()
-                                .filter(|m| !m.user.bot && m.roles.contains(&rid))
+                                .iter()
+                                .filter(|m| !m.user.bot() && m.roles.contains(&rid))
                                 .map(|m| m.user.id.get())
                                 .collect()
                         })
                         .unwrap_or_default();
                     (
-                        Some(g.name.clone()),
-                        g.member_count,
+                        Some(g.name.to_string()),
+                        u64::from(g.member_count.get()),
                         g.members.len(),
                         online,
                         new_ids,
@@ -213,10 +213,10 @@ pub async fn get_guild_metadata(
     let meta = handle.cache.guild(GuildId::new(gid)).map(|g| {
         let bot_member = g.members.get(&bot_uid);
         let mut channels: Vec<GuildChannelMeta> = g
-            .channels
-            .values()
+            .viewable_channels
+            .iter()
             .map(|c| {
-                let kind = match c.kind {
+                let kind = match c.base.kind {
                     ChannelType::Text => "text",
                     ChannelType::News => "news",
                     ChannelType::Voice => "voice",
@@ -226,9 +226,11 @@ pub async fn get_guild_metadata(
                     _ => "other",
                 }
                 .to_string();
-                let parent_name = c
-                    .parent_id
-                    .and_then(|pid| g.channels.get(&pid).map(|p| p.name.clone()));
+                let parent_name = c.parent_id.and_then(|pid| {
+                    g.viewable_channels
+                        .get(&pid)
+                        .map(|p| p.base.name.to_string())
+                });
                 let (bot_can_view, bot_can_send) = match bot_member {
                     Some(bm) => {
                         let perms = g.user_permissions_in(c, bm);
@@ -241,7 +243,7 @@ pub async fn get_guild_metadata(
                 };
                 GuildChannelMeta {
                     id: c.id.get().to_string(),
-                    name: c.name.clone(),
+                    name: c.base.name.to_string(),
                     kind,
                     parent_id: c.parent_id.map(|p| p.get().to_string()),
                     parent_name,
@@ -258,24 +260,24 @@ pub async fn get_guild_metadata(
 
         let mut roles: Vec<GuildRoleMeta> = g
             .roles
-            .values()
+            .iter()
             .filter(|r| r.id.get() != gid)
             .map(|r| GuildRoleMeta {
                 id: r.id.get().to_string(),
-                name: r.name.clone(),
+                name: r.name.to_string(),
                 color: r.colour.0,
                 position: r.position,
-                managed: r.managed,
+                managed: r.managed(),
             })
             .collect();
         roles.sort_by_key(|a| std::cmp::Reverse(a.position));
 
         GuildMetadataResponse {
             guild_id: Some(gid.to_string()),
-            guild_name: Some(g.name.clone()),
+            guild_name: Some(g.name.to_string()),
             bot_connected: true,
             cached_members: g.members.len(),
-            total_members: g.member_count,
+            total_members: u64::from(g.member_count.get()),
             channels,
             roles,
         }

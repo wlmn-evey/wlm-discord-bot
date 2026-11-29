@@ -83,8 +83,8 @@ pub async fn search_members(
         .map(|g| {
             let mut list: Vec<MemberSummaryDto> = g
                 .members
-                .values()
-                .filter(|m| !m.user.bot)
+                .iter()
+                .filter(|m| !m.user.bot())
                 .filter(|m| role_filter.is_none_or(|rf| m.roles.contains(&rf)))
                 .filter(|m| match &needle {
                     None => true,
@@ -96,14 +96,14 @@ pub async fn search_members(
                 })
                 .map(|m| MemberSummaryDto {
                     id: m.user.id.get().to_string(),
-                    username: m.user.name.clone(),
+                    username: m.user.name.to_string(),
                     display_name: m.display_name().to_string(),
                     avatar_url: m.face(),
-                    joined_at: m.joined_at.and_then(|ts| ts.to_rfc3339()),
+                    joined_at: m.joined_at.map(|ts| ts.to_rfc3339()),
                     communication_disabled_until: m
                         .communication_disabled_until
                         .filter(|ts| ts.unix_timestamp() > now_unix)
-                        .and_then(|ts| ts.to_rfc3339()),
+                        .map(|ts| ts.to_rfc3339()),
                     role_ids: m.roles.iter().map(|r| r.get().to_string()).collect(),
                 })
                 .collect();
@@ -138,17 +138,17 @@ pub async fn get_member_dossier(
     let now_unix = chrono::Utc::now().timestamp();
     let member: Option<MemberSummaryDto> = if let Some(handle) = state.discord_handle().await {
         handle.cache.guild(GuildId::new(gid)).and_then(|g| {
-            let m = g.members.get(&UserId::from(uid_nz))?;
+            let m = g.members.get(&UserId::new(uid_nz.get()))?;
             Some(MemberSummaryDto {
                 id: uid.to_string(),
-                username: m.user.name.clone(),
+                username: m.user.name.to_string(),
                 display_name: m.display_name().to_string(),
                 avatar_url: m.face(),
-                joined_at: m.joined_at.and_then(|ts| ts.to_rfc3339()),
+                joined_at: m.joined_at.map(|ts| ts.to_rfc3339()),
                 communication_disabled_until: m
                     .communication_disabled_until
                     .filter(|ts| ts.unix_timestamp() > now_unix)
-                    .and_then(|ts| ts.to_rfc3339()),
+                    .map(|ts| ts.to_rfc3339()),
                 role_ids: m.roles.iter().map(|r| r.get().to_string()).collect(),
             })
         })

@@ -1,7 +1,8 @@
 use chrono::{Duration, Utc};
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelType, Color, CreateEmbed, EditChannel, GetMessages, GuildChannel, MessageType, User,
+    ChannelType, Color, CreateEmbed, EditChannel, EditThread, GenericChannelId, GetMessages,
+    MessageType, User,
 };
 use tracing::{error, info};
 
@@ -10,7 +11,7 @@ use crate::db;
 use crate::serde_snowflake::normalize_reason;
 
 use super::auth::send_mod_log;
-use super::channels::check_channel_permissions;
+use super::channels::{ChannelPermTarget, check_channel_permissions};
 
 /// Set or clear slowmode in the current (or specified) text/forum/thread channel.
 #[poise::command(
@@ -26,7 +27,9 @@ pub async fn slowmode(
     #[min = 0]
     #[max = 21600]
     seconds: u16,
-    #[description = "Target channel (defaults to current channel)"] channel: Option<GuildChannel>,
+    #[description = "Target channel or thread (defaults to current channel)"] channel: Option<
+        GenericChannelId,
+    >,
     #[description = "Optional reason for audit log"]
     #[max_length = 400]
     reason: Option<String>,
@@ -34,58 +37,76 @@ pub async fn slowmode(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let target_id = channel
-        .as_ref()
-        .map(|c| c.id)
-        .unwrap_or_else(|| ctx.channel_id());
+    let target_id = channel.unwrap_or_else(|| ctx.channel_id());
 
     ctx.defer_ephemeral().await?;
-
-    let target_channel = match target_id.to_channel(ctx.http()).await {
-        Ok(serenity::Channel::Guild(gc)) => gc,
-        _ => {
-            ctx.say("Slowmode can only be changed on server text channels, forums, or threads.")
-                .await?;
-            return Ok(());
-        }
-    };
-
-    if !matches!(
-        target_channel.kind,
-        ChannelType::Text
-            | ChannelType::Forum
-            | ChannelType::PublicThread
-            | ChannelType::PrivateThread
-            | ChannelType::NewsThread
-    ) {
-        ctx.say("Discord only supports slowmode on Text channels, Forums, and Threads (not Categories, Announcements, or Voice channels).")
-            .await?;
-        return Ok(());
-    }
-
-    if let Err(msg) = check_channel_permissions(ctx, guild_id, &target_channel, false).await {
-        ctx.say(msg).await?;
-        return Ok(());
-    }
 
     let safe_reason = reason
         .as_deref()
         .map(|r| normalize_reason(r, 400))
         .unwrap_or_else(|| "Slowmode updated by staff".to_string());
+    let rate_limit =
+        ::serenity::nonmax::NonMaxU16::new(seconds).unwrap_or(::serenity::nonmax::NonMaxU16::ZERO);
 
-    if let Err(err) = target_id
-        .edit(
-            ctx.http(),
-            EditChannel::new()
-                .rate_limit_per_user(seconds)
-                .audit_log_reason(&safe_reason),
-        )
-        .await
-    {
-        error!(channel_id = target_id.get(), error = %err, "Failed to update channel slowmode");
-        ctx.say("Could not update slowmode—verify the bot has Manage Channels/Threads permission in that channel.")
-            .await?;
-        return Ok(());
+    match target_id.to_channel(ctx.http(), Some(guild_id)).await {
+        Ok(serenity::Channel::GuildViewable(gc)) => {
+            if !matches!(gc.base.kind, ChannelType::Text | ChannelType::Forum) {
+                ctx.say("Discord only supports slowmode on Text channels, Forums, and Threads (not Categories, Announcements, or Voice channels).")
+                    .await?;
+                return Ok(());
+            }
+            if let Err(msg) =
+                check_channel_permissions(ctx, guild_id, ChannelPermTarget::Channel(&gc), false)
+                    .await
+            {
+                ctx.say(msg).await?;
+                return Ok(());
+            }
+            if let Err(err) = gc
+                .id
+                .edit(
+                    ctx.http(),
+                    EditChannel::new()
+                        .rate_limit_per_user(rate_limit)
+                        .audit_log_reason(&safe_reason),
+                )
+                .await
+            {
+                error!(channel_id = target_id.get(), error = %err, "Failed to update channel slowmode");
+                ctx.say("Could not update slowmode—verify the bot has Manage Channels permission in that channel.")
+                    .await?;
+                return Ok(());
+            }
+        }
+        Ok(serenity::Channel::GuildThread(th)) => {
+            if let Err(msg) =
+                check_channel_permissions(ctx, guild_id, ChannelPermTarget::Thread(&th), false)
+                    .await
+            {
+                ctx.say(msg).await?;
+                return Ok(());
+            }
+            if let Err(err) = th
+                .id
+                .edit(
+                    ctx.http(),
+                    EditThread::new()
+                        .rate_limit_per_user(rate_limit)
+                        .audit_log_reason(&safe_reason),
+                )
+                .await
+            {
+                error!(channel_id = target_id.get(), error = %err, "Failed to update thread slowmode");
+                ctx.say("Could not update slowmode—verify the bot has Manage Threads permission in that thread.")
+                    .await?;
+                return Ok(());
+            }
+        }
+        _ => {
+            ctx.say("Slowmode can only be changed on server text channels, forums, or threads.")
+                .await?;
+            return Ok(());
+        }
     }
 
     let label = format_slowmode_duration(seconds);
@@ -111,7 +132,7 @@ pub async fn slowmode(
         .field("Delay", &label, true)
         .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
         .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     info!(channel_id = target_id.get(), seconds, by = %ctx.author().name, "Updated slowmode");
     ctx.say(format!(
@@ -199,7 +220,7 @@ pub async fn purge(
         }
     };
 
-    let cutoff = Utc::now() - Duration::days(14) + Duration::minutes(5);
+    let cutoff_unix = (Utc::now() - Duration::days(14) + Duration::minutes(5)).timestamp();
     let allow_pinned = include_pinned.unwrap_or(false);
     let mut to_delete = Vec::new();
     let mut skipped_old = 0usize;
@@ -216,11 +237,11 @@ pub async fn purge(
             skipped_system += 1;
             continue;
         }
-        if m.pinned && !allow_pinned {
+        if m.pinned() && !allow_pinned {
             skipped_pinned += 1;
             continue;
         }
-        if *m.timestamp < cutoff {
+        if m.timestamp.unix_timestamp() < cutoff_unix {
             skipped_old += 1;
             continue;
         }
@@ -289,7 +310,7 @@ pub async fn purge(
         log_embed = log_embed.field("Filtered User", format!("<@{uid}>"), true);
     }
     log_embed = log_embed.field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     let mut extras = Vec::new();
     if skipped_pinned > 0 {

@@ -11,7 +11,7 @@ use crate::serde_snowflake::truncate_chars;
 use super::commands::is_admin_or_owner;
 
 fn classify_exclusion_target(channel: &GuildChannel) -> Option<(SamExclusionTarget, &'static str)> {
-    match channel.kind {
+    match channel.base.kind {
         ChannelType::Category => Some((SamExclusionTarget::Category, "category")),
         ChannelType::Text | ChannelType::News => Some((SamExclusionTarget::Channel, "channel")),
         _ => None,
@@ -52,7 +52,7 @@ pub async fn sam_exclude_add(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    if channel.guild_id != guild_id {
+    if channel.base.guild_id != guild_id {
         ctx.send(
             poise::CreateReply::default()
                 .content("Please select a channel or category from this server.")
@@ -86,7 +86,7 @@ pub async fn sam_exclude_add(
     if !result.changed {
         ctx.say(format!(
             "ℹ️ {kind_label} **{}** (<#{}>) is already excluded from SAM appraisals.",
-            channel.name,
+            channel.base.name,
             channel.id.get()
         ))
         .await?;
@@ -102,7 +102,7 @@ pub async fn sam_exclude_add(
         ctx.author().id.get(),
         &format!(
             "Excluded {kind_label} #{} ({}) from SAM appraisals",
-            channel.name,
+            channel.base.name,
             channel.id.get()
         ),
     )
@@ -110,7 +110,7 @@ pub async fn sam_exclude_add(
 
     ctx.say(format!(
         "✅ Excluded {kind_label} **{}** (<#{}>) from future SAM appraisals. Run `/sam-update` to prune it from the current report.",
-        channel.name,
+        channel.base.name,
         channel.id.get()
     ))
     .await?;
@@ -138,7 +138,7 @@ pub async fn sam_exclude_remove(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    if channel.guild_id != guild_id {
+    if channel.base.guild_id != guild_id {
         ctx.send(
             poise::CreateReply::default()
                 .content("Please select a channel or category from this server.")
@@ -165,7 +165,7 @@ pub async fn sam_exclude_remove(
     if !result.changed {
         ctx.say(format!(
             "ℹ️ {kind_label} **{}** (<#{}>) is not currently on the SAM exclusion list.",
-            channel.name,
+            channel.base.name,
             channel.id.get()
         ))
         .await?;
@@ -181,7 +181,7 @@ pub async fn sam_exclude_remove(
         ctx.author().id.get(),
         &format!(
             "Re-included {kind_label} #{} ({}) in SAM appraisals",
-            channel.name,
+            channel.base.name,
             channel.id.get()
         ),
     )
@@ -189,7 +189,7 @@ pub async fn sam_exclude_remove(
 
     ctx.say(format!(
         "✅ Removed {kind_label} **{}** (<#{}>) from the SAM exclusion list. Run `/sam-update` to appraise it.",
-        channel.name,
+        channel.base.name,
         channel.id.get()
     ))
     .await?;
@@ -228,10 +228,10 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
         .cache()
         .guild(guild_id)
         .map(|g| {
-            g.channels
-                .values()
-                .filter(|c| c.kind == ChannelType::Category)
-                .map(|c| (c.id.get(), c.name.clone()))
+            g.viewable_channels
+                .iter()
+                .filter(|c| c.base.kind == ChannelType::Category)
+                .map(|c| (c.id.get(), c.base.name.to_string()))
                 .collect()
         })
         .unwrap_or_default();

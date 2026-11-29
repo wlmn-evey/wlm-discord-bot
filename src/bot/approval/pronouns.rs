@@ -1,11 +1,12 @@
 use poise::serenity_prelude as serenity;
 use regex::{Regex, RegexBuilder};
 use serenity::{
-    ButtonStyle, ChannelId, Color, CreateActionRow, CreateButton, CreateEmbed, CreateMessage,
-    EditMember, GuildId, UserId,
+    ButtonStyle, Color, CreateActionRow, CreateAllowedMentions, CreateButton, CreateComponent,
+    CreateContainerComponent, EditMember, GenericChannelId, GuildId, UserId,
 };
 use tracing::warn;
 
+use crate::bot::ui::{container, divider, text, unicode_emoji, v2_channel_message};
 use crate::config::DEFAULT_PRONOUN_REGEX;
 use crate::db;
 use crate::state::AppState;
@@ -25,7 +26,8 @@ pub fn build_pronoun_nickname(
     pronoun_re: &Regex,
     format_hint: Option<&str>,
 ) -> Result<String, String> {
-    let stripped_outer = pronouns
+    let clean_pronouns: String = pronouns.chars().filter(|c| !c.is_control()).collect();
+    let stripped_outer = clean_pronouns
         .trim()
         .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
         .trim();
@@ -63,7 +65,14 @@ pub fn build_pronoun_nickname(
         }
     };
 
-    let custom_base = preferred_name.map(str::trim).filter(|s| !s.is_empty());
+    let clean_preferred = preferred_name.map(|s| {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_string()
+    });
+    let custom_base = clean_preferred.as_deref().filter(|s| !s.is_empty());
     let base = if let Some(pref) = custom_base {
         let stripped = pronoun_re.replace_all(pref, "").trim().to_string();
         if stripped.is_empty() {
@@ -101,7 +110,7 @@ pub fn build_pronoun_nickname(
 
     if candidate.chars().count() > 32 {
         return Err(
-            "Your resulting nickname exceeds Discord's 32-character limit. Click **Custom** and enter a shorter **Preferred Name** along with your pronouns."
+            "Your resulting nickname exceeds Discord's 32-character limit. Click **Choose / Custom** and enter a shorter **Preferred Name** along with your pronouns."
                 .into(),
         );
     }
@@ -118,24 +127,66 @@ pub fn build_pronoun_nickname(
     Ok(candidate)
 }
 
-pub fn pronoun_buttons_row() -> CreateActionRow {
-    CreateActionRow::Buttons(vec![
-        CreateButton::new(BTN_SHE_HER)
-            .label("she/her")
-            .style(ButtonStyle::Secondary),
-        CreateButton::new(BTN_HE_HIM)
-            .label("he/him")
-            .style(ButtonStyle::Secondary),
-        CreateButton::new(BTN_THEY_THEM)
-            .label("they/them")
-            .style(ButtonStyle::Secondary),
-        CreateButton::new(BTN_SHE_THEY)
-            .label("she/they")
-            .style(ButtonStyle::Secondary),
-        CreateButton::new(BTN_CUSTOM)
-            .label("Custom / Name")
-            .style(ButtonStyle::Primary),
-    ])
+pub fn pronoun_buttons_row<'a>() -> CreateActionRow<'a> {
+    CreateActionRow::Buttons(
+        vec![
+            CreateButton::new(BTN_SHE_HER)
+                .label("she/her")
+                .style(ButtonStyle::Secondary),
+            CreateButton::new(BTN_HE_HIM)
+                .label("he/him")
+                .style(ButtonStyle::Secondary),
+            CreateButton::new(BTN_THEY_THEM)
+                .label("they/them")
+                .style(ButtonStyle::Secondary),
+            CreateButton::new(BTN_SHE_THEY)
+                .label("she/they")
+                .style(ButtonStyle::Secondary),
+            CreateButton::new(BTN_CUSTOM)
+                .label("Choose / Custom")
+                .emoji(unicode_emoji("✨"))
+                .style(ButtonStyle::Primary),
+        ]
+        .into(),
+    )
+}
+
+/// Strip existing pronoun segments from a member's current display name for modal pre-fill.
+pub(super) fn strip_existing_pronouns(name: &str, pronoun_re: &Regex) -> String {
+    let stripped = pronoun_re.replace_all(name, "").trim().to_string();
+    if stripped.is_empty() {
+        name.trim().to_string()
+    } else {
+        stripped
+    }
+}
+
+/// Build the Components V2 waiting-room pronoun panel container.
+pub fn build_waiting_room_card<'a>(
+    guild_name: &str,
+    format_hint: Option<&str>,
+) -> CreateComponent<'a> {
+    let format_line = format_hint
+        .map(|h| format!("**Server format:** {h}"))
+        .unwrap_or_else(|| "**Format:** `Name (pronoun/pronoun)` — e.g. `Alex (they/them)`".into());
+    container(
+        Color::from_rgb(88, 101, 242),
+        vec![
+            text(format!(
+                "## 👋 Welcome to {guild_name} — Set Your Pronouns\n\
+                 To keep our community welcoming and inclusive, all members display their pronouns in their server nickname.\n\n\
+                 {format_line}"
+            )),
+            divider(),
+            text(
+                "Tap a quick preset below, or click **✨ Choose / Custom** for more options & a preferred name:",
+            ),
+            CreateContainerComponent::ActionRow(pronoun_buttons_row()),
+            text(
+                "-# Selecting pronouns automatically updates your server nickname and unlocks full access.",
+            ),
+        ],
+    )
 }
 
 pub async fn resolve_pronoun_config(
@@ -171,26 +222,18 @@ pub async fn resolve_pronoun_config(
     (re, None)
 }
 
-/// Post the permanent waiting-room pronoun panel (usable from both `/setup-waiting-room` and Dashboard API).
+/// Post the permanent waiting-room pronoun panel as a Components V2 card (usable from both `/setup-waiting-room` and Dashboard API).
 pub async fn post_waiting_room_panel(
     http: &serenity::Http,
-    channel_id: ChannelId,
+    channel_id: GenericChannelId,
     guild_name: &str,
+    format_hint: Option<&str>,
 ) -> Result<(), Box<serenity::Error>> {
-    let embed = CreateEmbed::new()
-        .title(format!("Welcome to {guild_name} — Set Your Pronouns"))
-        .description(
-            "To keep our community welcoming and inclusive, all members display their pronouns in their server nickname.\n\n\
-             Click a button below (or **Custom / Name** if you'd like to set a preferred name or custom pronouns) to unlock full server access!",
-        )
-        .color(Color::BLUE);
-
+    let card = build_waiting_room_card(guild_name, format_hint);
     channel_id
         .send_message(
             http,
-            CreateMessage::new()
-                .embed(embed)
-                .components(vec![pronoun_buttons_row()]),
+            v2_channel_message(vec![card], CreateAllowedMentions::new()),
         )
         .await
         .map_err(Box::new)?;

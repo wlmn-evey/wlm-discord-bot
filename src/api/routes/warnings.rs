@@ -84,7 +84,7 @@ pub async fn create_warning(
     if let Some(ref handle) = handle
         && staff_uid > 0
     {
-        let target_user_id = UserId::from(uid_nz);
+        let target_user_id = UserId::new(uid_nz.get());
         let guild_id = GuildId::new(gid);
         let cached_member = handle
             .cache
@@ -108,7 +108,7 @@ pub async fn create_warning(
             },
         };
         if let Some(target_member) = resolved_member {
-            if target_member.user.bot {
+            if target_member.user.bot() {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     "You cannot issue moderation warnings against bots.",
@@ -168,14 +168,16 @@ pub async fn create_warning(
         let guild_name = handle
             .cache
             .guild(GuildId::new(gid))
-            .map(|g| g.name.clone())
+            .map(|g| g.name.to_string())
             .unwrap_or_else(|| "the server".to_string());
         let color = match flag_type {
             FlagType::Yellow => Color::from_rgb(250, 204, 21),
             FlagType::Red => Color::RED,
         };
         if payload.dm_user
-            && let Ok(dm) = UserId::from(uid_nz).create_dm_channel(&handle.http).await
+            && let Ok(dm) = UserId::new(uid_nz.get())
+                .create_dm_channel(&handle.http)
+                .await
         {
             let dm_embed = CreateEmbed::new()
                 .title(format!(
@@ -185,6 +187,8 @@ pub async fn create_warning(
                 .description(format!("**Reason:** {safe_reason}"))
                 .color(color);
             dm_sent = dm
+                .id
+                .widen()
                 .send_message(&handle.http, CreateMessage::new().embed(dm_embed))
                 .await
                 .is_ok();

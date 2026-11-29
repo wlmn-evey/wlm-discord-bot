@@ -356,18 +356,23 @@ pub async fn update_config(
             ("Level-up channel", level_up_channel_id),
         ] {
             if let Some(cid) = opt_id {
-                let Some(ch) = guild.channels.get(&ChannelId::new(cid)) else {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        format!("{label} (`{cid}`) was not found in this Discord server."),
-                    ));
+                let ch_id = ChannelId::new(cid);
+                let Some(ch) = guild.viewable_channels.get(&ch_id) else {
+                    let msg = if guild.obfuscated_channels.contains_key(&ch_id) {
+                        format!(
+                            "The bot cannot view {label} (`{cid}`) — grant View Channel permission to the bot first."
+                        )
+                    } else {
+                        format!("{label} (`{cid}`) was not found in this Discord server.")
+                    };
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
                 };
-                if !matches!(ch.kind, ChannelType::Text | ChannelType::News) {
+                if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
                     return Err(ApiError::new(
                         StatusCode::BAD_REQUEST,
                         format!(
                             "{label} (`#{}`) must be a Text or Announcement channel.",
-                            ch.name
+                            ch.base.name
                         ),
                     ));
                 }
@@ -509,8 +514,8 @@ pub async fn test_pronoun_regex(
     {
         let member_role = RoleId::new(member_role_id);
         if let Some(guild) = handle.cache.guild(GuildId::new(gid)) {
-            for m in guild.members.values() {
-                if m.user.bot || m.user.id == guild.owner_id || !m.roles.contains(&member_role) {
+            for m in guild.members.iter() {
+                if m.user.bot() || m.user.id == guild.owner_id || !m.roles.contains(&member_role) {
                     continue;
                 }
                 guild_checked += 1;

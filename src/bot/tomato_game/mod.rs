@@ -1,3 +1,4 @@
+mod bag;
 mod duel;
 mod economy;
 pub mod flavor;
@@ -20,8 +21,9 @@ use crate::db;
 use crate::db::tomato::{TomatoStatField, roll_lootbox_with_pity};
 use crate::state::AppState;
 
+pub use bag::inventory;
 pub use duel::tomato_duel;
-pub use economy::{balance, claim, daily, give, inventory, lootbox, tomato_info};
+pub use economy::{balance, claim, daily, give, lootbox, tomato_info};
 pub use shop::{tomato_optout, tomato_shop};
 pub use stats::{
     catches, coins, dodged, hit, landed, streaks, thrown, tomatoleaderboard, tomatostats,
@@ -230,7 +232,7 @@ pub(super) async fn ensure_configured_guild(
 
 /// Grant occasional coin or free lootbox rewards for active chatting outside `#waiting-room` (5+ words, 45s cooldown).
 pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppState) {
-    if message.author.bot {
+    if message.author.bot() {
         return;
     }
     if !matches!(
@@ -354,7 +356,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                     _ = tokio::time::sleep(Duration::from_secs(delete_after_secs)) => {}
                     _ = shutdown.cancelled() => {}
                 }
-                let _ = sent.delete(&http).await;
+                let _ = sent.delete(&http, None).await;
             });
         }
         Err(err) => {

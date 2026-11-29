@@ -39,7 +39,7 @@ pub async fn kick(
     let guild_name = ctx
         .cache()
         .guild(guild_id)
-        .map(|g| g.name.clone())
+        .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
     // DM BEFORE kicking so the bot still shares a mutual guild with the member.
@@ -48,6 +48,8 @@ pub async fn kick(
     } else {
         let sent = match member.user.id.create_dm_channel(ctx.http()).await {
             Ok(dm) => dm
+                .id
+                .widen()
                 .say(
                     ctx.http(),
                     format!(
@@ -66,7 +68,7 @@ pub async fn kick(
     };
 
     if let Err(err) = guild_id
-        .kick_with_reason(ctx.http(), member.user.id, &safe_reason)
+        .kick(ctx.http(), member.user.id, Some(&safe_reason))
         .await
     {
         error!(user_id = member.user.id.get(), error = %err, "Failed to kick member");
@@ -97,7 +99,7 @@ pub async fn kick(
         .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
         .field("DM Notice", dm_status, true)
         .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     ctx.say(format!(
         "👢 Kicked **{}**. {dm_status}.",
@@ -184,7 +186,7 @@ pub async fn ban(
     let guild_name = ctx
         .cache()
         .guild(guild_id)
-        .map(|g| g.name.clone())
+        .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
     let dm_status = if !notify.unwrap_or(true) || current_member.is_none() {
@@ -196,6 +198,8 @@ pub async fn ban(
     } else {
         let sent = match user.id.create_dm_channel(ctx.http()).await {
             Ok(dm) => dm
+                .id
+                .widen()
                 .say(
                     ctx.http(),
                     format!(
@@ -214,7 +218,12 @@ pub async fn ban(
     };
 
     if let Err(err) = guild_id
-        .ban_with_reason(ctx.http(), user.id, dmd, &safe_reason)
+        .ban(
+            ctx.http(),
+            user.id,
+            u32::from(dmd) * 86_400,
+            Some(&safe_reason),
+        )
         .await
     {
         error!(user_id = user.id.get(), error = %err, "Failed to ban user");
@@ -253,7 +262,7 @@ pub async fn ban(
     if dmd > 0 {
         log_embed = log_embed.field("Message Purge", format!("{dmd} day(s)"), true);
     }
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     let purge_note = if dmd > 0 {
         format!(" (purged {dmd}d of messages)")
@@ -300,7 +309,7 @@ pub async fn unban(
     };
 
     ctx.defer_ephemeral().await?;
-    let uid = UserId::from(uid_nz);
+    let uid = UserId::new(uid_nz.get());
     let safe_reason = reason
         .as_deref()
         .map(|r| normalize_reason(r, 450))
@@ -341,7 +350,7 @@ pub async fn unban(
         )
         .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
         .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     ctx.say(format!("🔓 Unbanned user `{}`.", uid.get()))
         .await?;

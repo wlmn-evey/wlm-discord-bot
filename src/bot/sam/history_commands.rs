@@ -57,7 +57,7 @@ pub async fn sam_channel(
         return Ok(());
     };
     if let Some(ref ch) = channel
-        && ch.guild_id != guild_id
+        && ch.base.guild_id != guild_id
     {
         ctx.send(
             poise::CreateReply::default()
@@ -70,11 +70,17 @@ pub async fn sam_channel(
 
     ctx.defer_ephemeral().await?;
 
-    let target_id = channel.as_ref().map(|c| c.id).unwrap_or(ctx.channel_id());
+    let target_id = channel
+        .as_ref()
+        .map(|c| c.id.widen())
+        .unwrap_or_else(|| ctx.channel_id());
     let parent_id = channel.as_ref().and_then(|c| c.parent_id).or_else(|| {
-        ctx.cache()
-            .guild(guild_id)
-            .and_then(|g| g.channels.get(&target_id).and_then(|c| c.parent_id))
+        ctx.cache().guild(guild_id).and_then(|g| {
+            g.viewable_channels
+                .iter()
+                .find(|c| c.id.get() == target_id.get())
+                .and_then(|c| c.parent_id)
+        })
     });
 
     let Some(report) =
@@ -254,7 +260,7 @@ pub async fn sam_history(
         return Ok(());
     };
     if let Some(ref ch) = channel
-        && ch.guild_id != guild_id
+        && ch.base.guild_id != guild_id
     {
         ctx.send(
             poise::CreateReply::default()
@@ -314,7 +320,7 @@ pub async fn sam_history(
             .join("\n");
 
         let embed = CreateEmbed::new()
-            .title(format!("📈 SAM History — #{}", ch.name))
+            .title(format!("📈 SAM History — #{}", ch.base.name))
             .color(score_color(latest))
             .field("Latest Score", format!("**{latest}/100**"), true)
             .field("Net Change", format!("{:+}", net_delta), true)

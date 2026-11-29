@@ -168,14 +168,14 @@ pub async fn get_new_members(
         .map(|guild| {
             guild
                 .members
-                .values()
-                .filter(|m| !m.user.bot && m.roles.contains(&role_id))
+                .iter()
+                .filter(|m| !m.user.bot() && m.roles.contains(&role_id))
                 .map(|m| CachedNewMember {
                     user_id: m.user.id.get(),
-                    username: m.user.name.clone(),
+                    username: m.user.name.to_string(),
                     display_name: m.display_name().to_string(),
                     avatar_url: m.face(),
-                    joined_at: m.joined_at.and_then(|ts| ts.to_rfc3339()),
+                    joined_at: m.joined_at.map(|ts| ts.to_rfc3339()),
                 })
                 .collect()
         })
@@ -254,7 +254,7 @@ pub async fn graduate_member(
         let guild_id = GuildId::new(guild_id_raw);
         let cached_has_role = handle.cache.guild(guild_id).and_then(|g| {
             g.members
-                .get(&UserId::from(user_id_nz))
+                .get(&UserId::new(user_id_nz.get()))
                 .map(|m| m.roles.contains(&role_id))
         });
         if cached_has_role == Some(false) {
@@ -269,7 +269,12 @@ pub async fn graduate_member(
         let reason = format!("Graduated via Web Dashboard by {}", staff.display_name);
         handle
             .http
-            .remove_member_role(guild_id, UserId::from(user_id_nz), role_id, Some(&reason))
+            .remove_member_role(
+                guild_id,
+                UserId::new(user_id_nz.get()),
+                role_id,
+                Some(&reason),
+            )
             .await
             .map_err(|err| {
                 if let serenity::Error::Http(ref http_err) = err
@@ -444,14 +449,14 @@ pub async fn get_waiting_room_members(
         .guild(GuildId::new(gid))
         .map(|g| {
             g.members
-                .values()
-                .filter(|m| !m.user.bot && m.roles.contains(&unapproved_role))
+                .iter()
+                .filter(|m| !m.user.bot() && m.roles.contains(&unapproved_role))
                 .map(|m| WaitingRoomMemberDto {
                     id: m.user.id.get().to_string(),
-                    username: m.user.name.clone(),
+                    username: m.user.name.to_string(),
                     display_name: m.display_name().to_string(),
                     avatar_url: m.face(),
-                    joined_at: m.joined_at.and_then(|ts| ts.to_rfc3339()),
+                    joined_at: m.joined_at.map(|ts| ts.to_rfc3339()),
                 })
                 .collect()
         })

@@ -20,9 +20,8 @@ pub async fn yellow(
     #[description = "Internal moderation reason for logging this yellow flag (not shown publicly)"]
     #[max_length = 450]
     reason: String,
-    #[description = "Optional channel to flag (defaults to the current channel)"] channel: Option<
-        serenity::GuildChannel,
-    >,
+    #[description = "Optional channel or thread to flag (defaults to the current channel)"]
+    channel: Option<serenity::GenericChannelId>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
@@ -40,7 +39,7 @@ pub async fn yellow(
 
     ctx.defer_ephemeral().await?;
 
-    let target_channel = channel.map(|c| c.id).unwrap_or_else(|| ctx.channel_id());
+    let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
     let embed = CreateEmbed::new()
         .title("A Gentle Reminder")
         .description(
@@ -100,7 +99,7 @@ pub async fn yellow(
         );
     send_mod_log_with_components(
         ctx.http(),
-        ctx.data(),
+        &ctx.data(),
         guild_id,
         log_embed,
         vec![resolve_flag_button_row(flag_id)],
@@ -122,9 +121,8 @@ pub async fn red(
     #[description = "Internal moderation reason for staff alert (NOT posted publicly in the channel)"]
     #[max_length = 450]
     reason: String,
-    #[description = "Optional channel to flag (defaults to the current channel)"] channel: Option<
-        serenity::GuildChannel,
-    >,
+    #[description = "Optional channel or thread to flag (defaults to the current channel)"]
+    channel: Option<serenity::GenericChannelId>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
@@ -142,7 +140,7 @@ pub async fn red(
 
     ctx.defer_ephemeral().await?;
 
-    let target_channel = channel.map(|c| c.id).unwrap_or_else(|| ctx.channel_id());
+    let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
     let channel_embed = CreateEmbed::new()
         .title("Attention Required")
         .description(
@@ -191,14 +189,15 @@ pub async fn red(
         .cache()
         .guild(guild_id)
         .and_then(|g| {
-            g.channels
-                .get(&target_channel)
-                .map(|c| c.name.clone())
+            g.viewable_channels
+                .iter()
+                .find(|c| c.id.get() == target_channel.get())
+                .map(|c| c.base.name.to_string())
                 .or_else(|| {
                     g.threads
                         .iter()
-                        .find(|t| t.id == target_channel)
-                        .map(|t| t.name.clone())
+                        .find(|t| t.id.get() == target_channel.get())
+                        .map(|t| t.base.name.to_string())
                 })
         })
         .unwrap_or_else(|| target_channel.get().to_string());
@@ -226,6 +225,8 @@ pub async fn red(
         match UserId::new(*uid).create_dm_channel(ctx.http()).await {
             Ok(dm) => {
                 if let Err(err) = dm
+                    .id
+                    .widen()
                     .send_message(
                         ctx.http(),
                         CreateMessage::new()
@@ -260,8 +261,8 @@ pub async fn red(
         None => ctx.data().config.flag_alert_channel_id,
     }
     .and_then(std::num::NonZeroU64::new)
-    .map(ChannelId::from);
-    let mod_log_channel = resolve_mod_log_channel(ctx.data(), guild_id).await;
+    .map(|nz| ChannelId::new(nz.get()));
+    let mod_log_channel = resolve_mod_log_channel(&ctx.data(), guild_id).await;
 
     let mod_roles: Vec<RoleId> = ctx
         .data()
@@ -299,6 +300,7 @@ pub async fn red(
 
     if let Some(ch) = alert_channel {
         if let Err(err) = ch
+            .widen()
             .send_message(ctx.http(), build_alert_message(should_ping_roles))
             .await
         {
@@ -318,6 +320,7 @@ pub async fn red(
     {
         let fallback_ping = !channel_pinged && should_ping_roles;
         if let Err(err) = ml_ch
+            .widen()
             .send_message(ctx.http(), build_alert_message(fallback_ping))
             .await
         {

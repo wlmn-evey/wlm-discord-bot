@@ -1,8 +1,11 @@
 use poise::serenity_prelude as serenity;
-use serenity::{ChannelId, Color, CreateAllowedMentions, CreateEmbed, EditMember, Member, RoleId};
+use serenity::{
+    ChannelId, Color, CreateAllowedMentions, CreateContainerComponent, EditMember, Member, RoleId,
+};
 use tracing::warn;
 
 use crate::bot::moderation::{check_hierarchy, is_staff_moderator};
+use crate::bot::ui::{container, divider, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 
 use super::pronouns::{
@@ -33,34 +36,45 @@ pub async fn pronouns(
             ctx.author().id,
             preferred_name.as_deref(),
             &direct,
-            ctx.data(),
+            &ctx.data(),
         )
         .await;
         ctx.say(format_pronoun_reply(result, direct.trim())).await?;
         return Ok(());
     }
 
+    ctx.defer_ephemeral().await?;
     let current_name = ctx
         .author_member()
         .await
         .map(|m| m.display_name().to_string())
         .unwrap_or_else(|| ctx.author().display_name().to_string());
+    let format_hint = match ctx.guild_id() {
+        Some(gid) => resolve_pronoun_config(&ctx.data(), gid).await.1,
+        None => None,
+    };
+    let hint_line = format_hint
+        .as_deref()
+        .map(|h| format!("**Server format:** {h}"))
+        .unwrap_or_else(|| "**Format:** `Name (pronoun/pronoun)`".into());
 
-    let embed = CreateEmbed::new()
-        .title("Set Your Pronouns")
-        .description(format!(
-            "Current server display name: **{current_name}**\n\n\
-             Choose one of the buttons below or click **Custom / Name** to update your pronouns (and optional preferred name)."
-        ))
-        .color(Color::BLUE);
+    let card = container(
+        Color::from_rgb(88, 101, 242),
+        vec![
+            text(format!(
+                "## 🏷️ Set Your Pronouns\n\
+                 Current server display name: **{current_name}**\n\
+                 {hint_line}"
+            )),
+            divider(),
+            text(
+                "Pick a quick preset below or open **✨ Choose / Custom** for additional pronouns and a preferred name:",
+            ),
+            CreateContainerComponent::ActionRow(pronoun_buttons_row()),
+        ],
+    );
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .components(vec![pronoun_buttons_row()])
-            .ephemeral(true),
-    )
-    .await?;
+    send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
     Ok(())
 }
 
@@ -85,7 +99,7 @@ pub async fn approve(
         .await?;
         return Ok(());
     }
-    if member.user.bot {
+    if member.user.bot() {
         ctx.send(
             poise::CreateReply::default()
                 .content("Bots do not need member approval.")
@@ -150,7 +164,7 @@ pub async fn approve(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&member.user.name);
-        let (re, hint) = resolve_pronoun_config(ctx.data(), guild_id).await;
+        let (re, hint) = resolve_pronoun_config(&ctx.data(), guild_id).await;
         match build_pronoun_nickname(
             fallback_name,
             member.nick.as_deref(),
@@ -191,7 +205,7 @@ pub async fn approve(
         member.user.id,
         &member.roles,
         Some(ctx.author().id.get()),
-        ctx.data(),
+        &ctx.data(),
     )
     .await
     {
@@ -248,19 +262,29 @@ pub async fn setup_waiting_room(
     ctx.defer_ephemeral().await?;
 
     let (target_channel, fell_back) = if let Some(ch) = channel {
-        (ch.id, false)
+        (ch.id.widen(), false)
     } else if let Some(configured) = ctx.data().config.approval_waiting_room_channel_id {
-        (ChannelId::new(configured), false)
+        (ChannelId::new(configured).widen(), false)
     } else {
         (ctx.channel_id(), true)
     };
 
     let guild_name = ctx
         .guild_id()
-        .and_then(|gid| ctx.cache().guild(gid).map(|g| g.name.clone()))
+        .and_then(|gid| ctx.cache().guild(gid).map(|g| g.name.to_string()))
         .unwrap_or_else(|| "the server".to_string());
+    let format_hint = match ctx.guild_id() {
+        Some(gid) => resolve_pronoun_config(&ctx.data(), gid).await.1,
+        None => None,
+    };
 
-    post_waiting_room_panel(ctx.http(), target_channel, &guild_name).await?;
+    post_waiting_room_panel(
+        ctx.http(),
+        target_channel,
+        &guild_name,
+        format_hint.as_deref(),
+    )
+    .await?;
 
     let note = if fell_back {
         " *(waiting room channel was not configured, so posted in this channel)*"

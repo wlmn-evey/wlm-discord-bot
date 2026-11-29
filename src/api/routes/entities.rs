@@ -60,7 +60,7 @@ pub(super) async fn resolve_guild_entities(
             let mut users = HashMap::new();
             for &uid in user_ids {
                 if let Some(nz) = std::num::NonZeroU64::new(uid)
-                    && let Some(m) = g.members.get(&UserId::from(nz))
+                    && let Some(m) = g.members.get(&UserId::new(nz.get()))
                 {
                     users.insert(uid, (m.display_name().to_string(), Some(m.face())));
                 }
@@ -68,11 +68,11 @@ pub(super) async fn resolve_guild_entities(
             let mut channels = HashMap::new();
             for &cid in channel_ids {
                 if let Some(nz) = std::num::NonZeroU64::new(cid) {
-                    let ch_id = ChannelId::from(nz);
-                    if let Some(c) = g.channels.get(&ch_id) {
-                        channels.insert(cid, c.name.clone());
-                    } else if let Some(t) = g.threads.iter().find(|t| t.id == ch_id) {
-                        channels.insert(cid, t.name.clone());
+                    let ch_id = ChannelId::new(nz.get());
+                    if let Some(c) = g.viewable_channels.get(&ch_id) {
+                        channels.insert(cid, c.base.name.to_string());
+                    } else if let Some(t) = g.threads.iter().find(|t| t.id.get() == cid) {
+                        channels.insert(cid, t.base.name.to_string());
                     }
                 }
             }

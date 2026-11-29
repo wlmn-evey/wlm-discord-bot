@@ -119,7 +119,7 @@ pub async fn timeout(
             ctx.http(),
             member.user.id,
             EditMember::new()
-                .disable_communication_until_datetime(until_ts)
+                .disable_communication_until(until_ts)
                 .audit_log_reason(&safe_reason),
         )
         .await
@@ -133,7 +133,7 @@ pub async fn timeout(
     let guild_name = ctx
         .cache()
         .guild(guild_id)
-        .map(|g| g.name.clone())
+        .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
     let dm_status = if !notify.unwrap_or(true) {
@@ -141,6 +141,8 @@ pub async fn timeout(
     } else {
         let sent = match member.user.id.create_dm_channel(ctx.http()).await {
             Ok(dm) => dm
+                .id
+                .widen()
                 .say(
                     ctx.http(),
                     format!(
@@ -181,7 +183,7 @@ pub async fn timeout(
         .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
         .field("DM Notice", dm_status, true)
         .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     info!(target = %member.display_name(), total_seconds, by = %ctx.author().name, "Timed out member");
     ctx.say(format!(
@@ -271,7 +273,7 @@ pub async fn untimeout(
         .field("Member", format!("<@{}>", member.user.id.get()), true)
         .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
         .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     ctx.say(format!(
         "🔊 Removed timeout from **{}**.",

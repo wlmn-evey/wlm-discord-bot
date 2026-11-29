@@ -50,7 +50,7 @@ pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
     let triggered_by = format!("discord:{}", ctx.author().name);
-    match run_sam_appraisal(ctx.http(), ctx.cache(), ctx.data(), &triggered_by).await {
+    match run_sam_appraisal(ctx.http(), ctx.cache(), &ctx.data(), &triggered_by).await {
         Ok(outcome) => {
             let count = outcome.reports.len();
             let avg = if count > 0 {

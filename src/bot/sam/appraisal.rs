@@ -117,9 +117,9 @@ pub async fn run_sam_appraisal(
         .map(|guild| {
             let bot_member = guild.members.get(&bot_user_id);
             let mut list: Vec<ChannelSnapshot> = guild
-                .channels
-                .values()
-                .filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News))
+                .viewable_channels
+                .iter()
+                .filter(|c| matches!(c.base.kind, ChannelType::Text | ChannelType::News))
                 .filter(|c| !excluded_channels.contains(&c.id.get()))
                 .filter(|c| {
                     c.parent_id
@@ -127,7 +127,7 @@ pub async fn run_sam_appraisal(
                 })
                 .filter(|c| match bot_member {
                     Some(bm) => {
-                        let perms = guild.user_permissions_in(c, bm);
+                        let perms = guild.user_permissions_in(*c, bm);
                         perms
                             .contains(Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY)
                     }
@@ -136,7 +136,12 @@ pub async fn run_sam_appraisal(
                 .map(|c| {
                     let category_name = c
                         .parent_id
-                        .and_then(|pid| guild.channels.get(&pid).map(|cat| cat.name.clone()))
+                        .and_then(|pid| {
+                            guild
+                                .viewable_channels
+                                .get(&pid)
+                                .map(|cat| cat.base.name.to_string())
+                        })
                         .unwrap_or_else(|| "N/A".to_string());
 
                     let has_topic = c
@@ -145,17 +150,17 @@ pub async fn run_sam_appraisal(
                         .map(|t| !t.trim().is_empty())
                         .unwrap_or(false);
 
-                    let is_announcement =
-                        c.kind == ChannelType::News || c.name.to_lowercase().contains("announce");
+                    let is_announcement = c.base.kind == ChannelType::News
+                        || c.base.name.to_lowercase().contains("announce");
                     let permissions_ok = if is_announcement {
-                        announcement_channel_locked(c, everyone_role, member_role, &guild.roles)
+                        announcement_channel_locked(c, everyone_role, member_role, &guild)
                     } else {
                         true
                     };
 
                     ChannelSnapshot {
                         id: c.id,
-                        name: c.name.clone(),
+                        name: c.base.name.to_string(),
                         category_name,
                         has_topic,
                         permissions_ok,
@@ -178,25 +183,31 @@ pub async fn run_sam_appraisal(
     for snap in snapshots {
         // Keep the channel ID in `active_ids` on transient Discord 429/5xx errors so
         // stale pruning never wipes a valid channel's report.
-        match snap.id.messages(http, GetMessages::new().limit(100)).await {
+        match snap
+            .id
+            .widen()
+            .messages(http, GetMessages::new().limit(100))
+            .await
+        {
             Ok(messages) => {
                 active_ids.push(snap.id.get());
 
-                let has_pinned_messages = match snap.id.pins(http).await {
-                    Ok(pins) => !pins.is_empty(),
+                let has_pinned_messages = match snap.id.widen().pins(http, None, Some(1)).await {
+                    Ok(pins) => !pins.items.is_empty(),
                     Err(err) => {
                         warn!(channel = %snap.name, error = %err, "Could not fetch pins for channel");
                         false
                     }
                 };
 
-                let last_message_at = messages.first().and_then(|m| m.timestamp.to_rfc3339());
+                let last_message_at = messages.first().map(|m| m.timestamp.to_rfc3339());
+                let fourteen_days_ago_unix = fourteen_days_ago.timestamp();
                 let message_count_14d = messages
                     .iter()
                     .filter(|m| {
-                        !m.author.bot
+                        !m.author.bot()
                             && matches!(m.kind, MessageType::Regular | MessageType::InlineReply)
-                            && *m.timestamp > fourteen_days_ago
+                            && m.timestamp.unix_timestamp() > fourteen_days_ago_unix
                     })
                     .count() as i64;
 
@@ -298,7 +309,7 @@ fn announcement_channel_locked(
     channel: &serenity::GuildChannel,
     everyone_role: RoleId,
     member_role: Option<RoleId>,
-    roles: &std::collections::HashMap<RoleId, serenity::Role>,
+    guild: &serenity::Guild,
 ) -> bool {
     let find_overwrite = |role_id: RoleId| {
         channel
@@ -311,7 +322,8 @@ fn announcement_channel_locked(
     // 1. Base guild permissions (@everyone | member_role if present)
     // 2. Apply @everyone channel deny, then @everyone channel allow
     // 3. Apply member_role channel deny, then member_role channel allow
-    let everyone_base = roles
+    let everyone_base = guild
+        .roles
         .get(&everyone_role)
         .map(|r| r.permissions)
         .unwrap_or_else(Permissions::empty);
@@ -325,7 +337,8 @@ fn announcement_channel_locked(
     let member_locked = match member_role {
         None => true,
         Some(m_role) => {
-            let member_base = roles
+            let member_base = guild
+                .roles
                 .get(&m_role)
                 .map(|r| r.permissions)
                 .unwrap_or_else(Permissions::empty);

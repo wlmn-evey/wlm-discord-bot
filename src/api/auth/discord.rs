@@ -75,7 +75,7 @@ pub(super) async fn lookup_live_capabilities(
 
     let gid = state.config.guild_id?;
     let handle = state.discord_handle().await?;
-    let uid = std::num::NonZeroU64::new(user_id).map(UserId::from)?;
+    let uid = std::num::NonZeroU64::new(user_id).map(|nz| UserId::new(nz.get()))?;
     let guild_id = GuildId::new(gid);
 
     let cached = handle.cache.guild(guild_id).and_then(|guild| {
@@ -168,7 +168,7 @@ pub(super) async fn verify_staff_capabilities(
     if let Some(handle) = state.discord_handle().await
         && let Some(uid_nz) = std::num::NonZeroU64::new(user_id)
     {
-        let uid = UserId::from(uid_nz);
+        let uid = UserId::new(uid_nz.get());
         let cached = handle
             .cache
             .guild(GuildId::new(guild_id_raw))
@@ -176,7 +176,7 @@ pub(super) async fn verify_staff_capabilities(
                 let member = guild.members.get(&uid)?;
                 Some((
                     capabilities_from_member(&guild, member, &state.config),
-                    member.nick.clone(),
+                    member.nick.as_deref().map(str::to_string),
                 ))
             });
         if let Some(result) = cached {

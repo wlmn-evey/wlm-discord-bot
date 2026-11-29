@@ -101,7 +101,7 @@ pub async fn run_suggest_graduates_once(
         None => state.config.welcome_wagon_report_channel_id,
     }
     .and_then(std::num::NonZeroU64::new)
-    .map(ChannelId::from);
+    .map(|nz| ChannelId::new(nz.get()));
 
     let Some(report_channel) = report_channel else {
         info!("Skipping daily graduation suggestions: report channel is not configured.");
@@ -114,8 +114,8 @@ pub async fn run_suggest_graduates_once(
     let Some(new_members): Option<Vec<(u64, String, Option<i64>)>> =
         cache.guild(GuildId::new(guild_id_raw)).map(|g| {
             g.members
-                .values()
-                .filter(|m| !m.user.bot && m.roles.contains(&role_id))
+                .iter()
+                .filter(|m| !m.user.bot() && m.roles.contains(&role_id))
                 .map(|m| {
                     (
                         m.user.id.get(),
@@ -173,6 +173,7 @@ pub async fn run_suggest_graduates_once(
             .color(Color::GOLD);
 
         report_channel
+            .widen()
             .send_message(
                 http,
                 CreateMessage::new()
@@ -243,7 +244,7 @@ async fn process_graduation_queue_once(http: &serenity::Http, state: &AppState) 
 
         // Check live guild member roles first so members graduated manually while offline
         // don't produce duplicate "graduate" audit logs.
-        match guild_id.member(http, UserId::from(uid_nz)).await {
+        match guild_id.member(http, UserId::new(uid)).await {
             Ok(member) if !member.roles.contains(&role_id) => {
                 info!(
                     user_id = uid,
@@ -280,7 +281,7 @@ async fn process_graduation_queue_once(http: &serenity::Http, state: &AppState) 
         match http
             .remove_member_role(
                 guild_id,
-                UserId::from(uid_nz),
+                UserId::new(uid),
                 role_id,
                 Some("Graduated via Web Dashboard queue."),
             )

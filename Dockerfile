@@ -11,7 +11,7 @@ RUN npm run build
 # Stage 2: Build the Rust Bot + Axum API Server (matched Debian Bookworm GLIBC)
 FROM rust:1-slim-bookworm AS rust-builder
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
 COPY src ./src

@@ -1,10 +1,11 @@
 use std::time::{Duration, Instant};
 
+use ::serenity::small_fixed_array::FixedString;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, ComponentInteraction, ComponentInteractionCollector, CreateActionRow,
-    CreateAllowedMentions, CreateButton, CreateInteractionResponse,
+    CreateAllowedMentions, CreateButton, CreateComponent, CreateInteractionResponse,
     CreateInteractionResponseMessage, EditMessage, Member, Permissions, ReactionType,
 };
 use tracing::warn;
@@ -51,6 +52,7 @@ async fn update_or_edit(
 }
 
 async fn edit_clear(http: &serenity::Http, msg: &mut serenity::Message, text: impl Into<String>) {
+    let text = text.into();
     let _ = msg
         .edit(
             http,
@@ -87,7 +89,7 @@ pub async fn tomato_duel(
         .await?;
         return Ok(());
     }
-    if opponent.user.bot {
+    if opponent.user.bot() {
         ctx.send(
             poise::CreateReply::default()
                 .content("Bots have unfair silicon reflexes—challenge a human instead!")
@@ -102,12 +104,17 @@ pub async fn tomato_duel(
             .cache()
             .guild(guild_id)
             .and_then(|g| {
-                let ch = g.channels.get(&ctx.channel_id()).or_else(|| {
-                    g.threads
-                        .iter()
-                        .find(|t| t.id == ctx.channel_id())
-                        .and_then(|t| t.parent_id.and_then(|pid| g.channels.get(&pid)))
-                })?;
+                let cid = ctx.channel_id().get();
+                let ch = g
+                    .viewable_channels
+                    .iter()
+                    .find(|c| c.id.get() == cid)
+                    .or_else(|| {
+                        g.threads
+                            .iter()
+                            .find(|t| t.id.get() == cid)
+                            .and_then(|t| g.viewable_channels.get(&t.parent_id))
+                    })?;
                 Some(
                     g.user_permissions_in(ch, &opponent)
                         .contains(Permissions::VIEW_CHANNEL),
@@ -201,19 +208,27 @@ pub async fn tomato_duel(
 
     let accept_id = format!("duel_accept_{}", ctx.id());
     let decline_id = format!("duel_decline_{}", ctx.id());
-    let challenge_row = CreateActionRow::Buttons(vec![
-        CreateButton::new(&accept_id)
-            .label("Accept Duel")
-            .emoji(ReactionType::Unicode("🍅".into()))
-            .style(ButtonStyle::Success),
-        CreateButton::new(&decline_id)
-            .label("Decline")
-            .emoji(ReactionType::Unicode("🏳️".into()))
-            .style(ButtonStyle::Secondary),
-    ]);
+    let challenge_row = CreateComponent::ActionRow(CreateActionRow::Buttons(
+        vec![
+            CreateButton::new(&accept_id)
+                .label("Accept Duel")
+                .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🍅")))
+                .style(ButtonStyle::Success),
+            CreateButton::new(&decline_id)
+                .label("Decline")
+                .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🏳️")))
+                .style(ButtonStyle::Secondary),
+        ]
+        .into(),
+    ));
 
+    let accept_filter = accept_id.clone();
+    let decline_filter = decline_id.clone();
     let mut challenge_stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .custom_ids(vec![accept_id.clone(), decline_id.clone()])
+        .filter(move |i| {
+            let cid = i.data.custom_id.as_str();
+            cid == accept_filter || cid == decline_filter
+        })
         .timeout(Duration::from_secs(CHALLENGE_TIMEOUT_SECS + 2))
         .stream();
 
@@ -224,7 +239,7 @@ pub async fn tomato_duel(
                     "🤠 **HIGH NOON CHALLENGE!** **{c_name}** challenges <@{o_id}> to a Tomato Quick-Draw{wager_label}! ({CHALLENGE_TIMEOUT_SECS}s to accept)"
                 ))
                 .components(vec![challenge_row])
-                .allowed_mentions(CreateAllowedMentions::new().users([opponent.user.id])),
+                .allowed_mentions(CreateAllowedMentions::new().users(vec![opponent.user.id])),
         )
         .await?
         .into_message()
@@ -308,15 +323,19 @@ pub async fn tomato_duel(
     // Phase 2: Suspense with a red `[✋ Hold Fire...]` bait button (clicking early = False Start!)
     let hold_id = format!("duel_hold_{}", ctx.id());
     let draw_id = format!("duel_draw_{}", ctx.id());
-    let hold_row = CreateActionRow::Buttons(vec![
-        CreateButton::new(&hold_id)
-            .label("Hold Fire...")
-            .emoji(ReactionType::Unicode("✋".into()))
-            .style(ButtonStyle::Danger),
-    ]);
+    let hold_row = CreateComponent::ActionRow(CreateActionRow::Buttons(
+        vec![
+            CreateButton::new(&hold_id)
+                .label("Hold Fire...")
+                .emoji(ReactionType::Unicode(FixedString::from_static_trunc("✋")))
+                .style(ButtonStyle::Danger),
+        ]
+        .into(),
+    ));
 
+    let hold_filter = hold_id.clone();
     let mut hold_stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .custom_ids(vec![hold_id])
+        .filter(move |i| i.data.custom_id.as_str() == hold_filter)
         .timeout(Duration::from_secs(7))
         .stream();
 
@@ -373,8 +392,9 @@ pub async fn tomato_duel(
                 Ok(s) => s,
                 Err(err) => {
                     let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
-                    edit_clear(
+                    update_or_edit(
                         ctx.http(),
+                        comp,
                         &mut msg,
                         "⚠️ Duel settlement failed—wagers refunded.",
                     )
@@ -395,14 +415,18 @@ pub async fn tomato_duel(
     }
 
     // Phase 3: DRAW!!
-    let draw_row = CreateActionRow::Buttons(vec![
-        CreateButton::new(&draw_id)
-            .label("THROW!!")
-            .emoji(ReactionType::Unicode("🍅".into()))
-            .style(ButtonStyle::Success),
-    ]);
+    let draw_row = CreateComponent::ActionRow(CreateActionRow::Buttons(
+        vec![
+            CreateButton::new(&draw_id)
+                .label("THROW!!")
+                .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🍅")))
+                .style(ButtonStyle::Success),
+        ]
+        .into(),
+    ));
+    let draw_filter = draw_id.clone();
     let mut draw_stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .custom_ids(vec![draw_id])
+        .filter(move |i| i.data.custom_id.as_str() == draw_filter)
         .timeout(Duration::from_secs(DRAW_TIMEOUT_SECS + 2))
         .stream();
 
@@ -459,8 +483,9 @@ pub async fn tomato_duel(
                 Ok(s) => s,
                 Err(err) => {
                     let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
-                    edit_clear(
+                    update_or_edit(
                         ctx.http(),
+                        comp,
                         &mut msg,
                         "⚠️ Duel settlement failed—wagers refunded.",
                     )

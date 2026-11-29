@@ -2,12 +2,11 @@ use chrono::Utc;
 use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, Member};
 
-use crate::bot::moderation::invoker_display_name;
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::{
     CoinTransferResult, DAILY_COOLDOWN_HOURS, DailyClaimResult, GOLDEN_PITY_THRESHOLD,
-    ITEM_TOMATO_UMBRELLA, LootboxRollResult, STARTER_COINS,
+    LootboxRollResult, STARTER_COINS,
 };
 
 use super::{
@@ -292,86 +291,6 @@ pub async fn lootbox(
     Ok(())
 }
 
-/// Check your tomato inventory, passive gear, and coin balance.
-#[poise::command(slash_command, guild_only)]
-pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
-        return Ok(());
-    }
-    ctx.defer_ephemeral().await?;
-    let uid = ctx.author().id.get();
-    let inv = db::tomato::get_inventory(&ctx.data().pool, uid).await?;
-    let stats = db::tomato::get_stats(&ctx.data().pool, uid).await?;
-    let coins = stats.as_ref().map(|s| s.coins).unwrap_or(0);
-    let pity = stats.as_ref().map(|s| s.lootbox_pity).unwrap_or(0);
-    let claimed_starter = stats.as_ref().is_some_and(|s| s.claimed_starter);
-    let display_name = invoker_display_name(ctx).await;
-
-    let mut throwables: Vec<(u8, String)> = Vec::new();
-    let mut gear: Vec<String> = Vec::new();
-
-    for item in &inv {
-        if let Some(kind) = TomatoKind::from_item_name(&item.item_name) {
-            throwables.push((
-                kind.rarity_rank(),
-                format!("{} **{}**: {}", kind.emoji(), item.item_name, item.quantity),
-            ));
-        } else {
-            let emoji = if item.item_name == ITEM_TOMATO_UMBRELLA {
-                "☂️"
-            } else {
-                "🛡️"
-            };
-            gear.push(format!("{emoji} **{}**: {}", item.item_name, item.quantity));
-        }
-    }
-    throwables.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    let throwable_text = if throwables.is_empty() {
-        if claimed_starter {
-            "Empty! Run `/daily`, `/lootbox`, or `/tomato-shop` to restock.".to_string()
-        } else {
-            "Empty! Run `/claim` for **5 free Regular Tomatoes + 50 coins**!".to_string()
-        }
-    } else {
-        throwables
-            .into_iter()
-            .map(|(_, line)| line)
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
-    let gear_text = if gear.is_empty() {
-        "None — grab a **☂️ Tomato Umbrella** in `/tomato-shop`!".to_string()
-    } else {
-        gear.join("\n")
-    };
-
-    let embed = CreateEmbed::new()
-        .title(format!("🎒 {display_name}'s Tomato Bag"))
-        .field("🍅 Throwables", throwable_text, false)
-        .field("🛡️ Passive Gear", gear_text, false)
-        .field("Tomato Coins", format!("💰 {coins}"), true)
-        .field(
-            "Golden Pity",
-            format!("✨ {pity}/{GOLDEN_PITY_THRESHOLD}"),
-            true,
-        )
-        .color(Color::DARK_GREEN)
-        .footer(CreateEmbedFooter::new(
-            "Use /tomato-info for rules & odds · /tomato-shop to buy gear",
-        ));
-
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .ephemeral(true)
-            .allowed_mentions(CreateAllowedMentions::new()),
-    )
-    .await?;
-    Ok(())
-}
-
 /// Gift Tomato Coins to another member.
 #[poise::command(slash_command, guild_only, user_cooldown = 5)]
 pub async fn give(
@@ -394,7 +313,7 @@ pub async fn give(
         .await?;
         return Ok(());
     }
-    if recipient.user.bot {
+    if recipient.user.bot() {
         ctx.send(
             poise::CreateReply::default()
                 .content("Bots don't need Tomato Coins!")
@@ -454,7 +373,7 @@ pub async fn give(
                         "💸 **{sender_name}** sent **{amount} Tomato Coins** to <@{}>!",
                         recipient.user.id.get(),
                     ))
-                    .allowed_mentions(CreateAllowedMentions::new().users([recipient.user.id])),
+                    .allowed_mentions(CreateAllowedMentions::new().users(vec![recipient.user.id])),
             )
             .await?;
         }

@@ -14,7 +14,7 @@ use super::auth::{
     check_hierarchy, is_staff_moderator, resolve_flag_button_row, send_mod_log,
     send_mod_log_with_components,
 };
-use super::flags::autocomplete_all_flags;
+use super::flag_manage::autocomplete_all_flags;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum WarningSeverity {
@@ -56,7 +56,7 @@ pub async fn warn(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    if member.user.bot {
+    if member.user.bot() {
         ctx.send(
             poise::CreateReply::default()
                 .content("You cannot issue moderation warnings against a bot.")
@@ -106,7 +106,7 @@ pub async fn warn(
     let guild_name = ctx
         .cache()
         .guild(guild_id)
-        .map(|g| g.name.clone())
+        .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
     let dm_color = match flag_type {
@@ -127,6 +127,8 @@ pub async fn warn(
             .color(dm_color);
         let sent = match member.user.id.create_dm_channel(ctx.http()).await {
             Ok(dm) => dm
+                .id
+                .widen()
                 .send_message(ctx.http(), CreateMessage::new().embed(dm_embed))
                 .await
                 .is_ok(),
@@ -154,7 +156,7 @@ pub async fn warn(
         .field("Reason", &safe_reason, false);
     send_mod_log_with_components(
         ctx.http(),
-        ctx.data(),
+        &ctx.data(),
         guild_id,
         log_embed,
         vec![resolve_flag_button_row(warn_id)],
@@ -375,7 +377,7 @@ pub async fn delwarn(
     if let Some(rm_reason) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         log_embed = log_embed.field("Removal Reason", truncate_chars(rm_reason, 300), false);
     }
-    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
 
     ctx.say(format!(
         "🗑️ Removed warning/flag **#{id}** from active records."

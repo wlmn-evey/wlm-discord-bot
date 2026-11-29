@@ -2,17 +2,23 @@ mod admin;
 
 pub use admin::xp;
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use rand::Rng;
 use serenity::{
-    ChannelId, Color, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, CreateMessage, Member,
-    Message, MessageType,
+    ChannelId, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateComponent,
+    CreateEmbed, CreateMessage, GuildId, Member, Message, MessageType,
 };
 use tracing::warn;
 
+use crate::bot::ui::{
+    V2_COLLECTOR_MAX_SECS, container, divider, edit_v2_deferred, pagination_row, safe_v2_text,
+    section_thumb, send_v2_deferred, spawn_ephemeral_click_notice, text, update_v2_component,
+};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::state::AppState;
@@ -34,7 +40,7 @@ pub fn render_progress_bar(current: i64, total: i64, width: usize) -> String {
 
 /// Award XP on non-bot regular messages outside `#waiting-room` (60-second per-user cooldown).
 pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppState) {
-    if message.author.bot {
+    if message.author.bot() {
         return;
     }
     if !matches!(
@@ -105,7 +111,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         .as_ref()
         .and_then(|s| s.resolve_opt_u64(s.level_up_channel_id, "level_up_channel_id", None))
         .and_then(std::num::NonZeroU64::new)
-        .map(ChannelId::from);
+        .map(|nz| ChannelId::new(nz.get()).widen());
     let target_channel = configured_channel.unwrap_or(message.channel_id);
 
     // Prefer guild nickname (which includes pronouns) & server avatar.
@@ -126,7 +132,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
 
     let embed = CreateEmbed::new()
         .title("✨ Level Up!")
-        .thumbnail(avatar_url)
+        .thumbnail(avatar_url, None)
         .description(format!(
             "Congratulations **{display_name}**! You reached **Level {}** (`{} total XP`).",
             outcome.new_level, outcome.total_xp
@@ -138,7 +144,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     if is_dedicated_channel {
         msg = msg
             .content(format!("🎉 <@{uid}>"))
-            .allowed_mentions(CreateAllowedMentions::new().users([message.author.id]));
+            .allowed_mentions(CreateAllowedMentions::new().users(vec![message.author.id]));
     } else {
         msg = msg.allowed_mentions(CreateAllowedMentions::new());
     }
@@ -173,7 +179,7 @@ pub async fn rank(
     };
 
     if let Some(ref m) = member
-        && m.user.bot
+        && m.user.bot()
     {
         ctx.send(
             poise::CreateReply::default()
@@ -183,6 +189,8 @@ pub async fn rank(
         .await?;
         return Ok(());
     }
+
+    ctx.defer().await?;
 
     let (target_id, display_name, avatar_url) = match &member {
         Some(m) => (m.user.id.get(), m.display_name().to_string(), m.face()),
@@ -215,37 +223,115 @@ pub async fn rank(
 
     let (level, into_level, needed) = db::levels::level_progress(xp);
     let remaining = (needed - into_level).max(0);
-    let bar = render_progress_bar(into_level, needed, 14);
+    let bar = render_progress_bar(into_level, needed, 16);
 
-    let embed = CreateEmbed::new()
-        .title(format!("{display_name}'s Rank"))
-        .thumbnail(avatar_url)
-        .color(Color::from_rgb(99, 102, 241))
-        .field("Server Rank", rank_str, true)
-        .field("Level", format!("{level}"), true)
-        .field("Total XP", format!("{xp} XP"), true)
-        .field(
-            "Progress to Next Level",
-            format!(
-                "{bar}\n`{into_level} / {needed} XP` ({remaining} XP to Level {})",
-                level + 1
+    let card = container(
+        Color::from_rgb(99, 102, 241),
+        vec![
+            section_thumb(
+                vec![
+                    format!("## ✨ {display_name}'s Rank"),
+                    format!("🏆 **Rank {rank_str}** · **Level {level}** · `{xp} Total XP`"),
+                ],
+                avatar_url,
+                Some("Member avatar".into()),
             ),
-            false,
-        )
-        .footer(CreateEmbedFooter::new(format!(
-            "Tracked messages: {msg_count} · Earn 15–25 XP per minute while chatting"
-        )));
+            divider(),
+            text(format!(
+                "**Progress to Level {}**\n{bar}\n`{into_level} / {needed} XP` *({remaining} XP to go)*",
+                level + 1
+            )),
+            divider(),
+            text(format!(
+                "-# 💬 {msg_count} tracked messages · Earn 15–25 XP per minute while chatting"
+            )),
+        ],
+    );
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .allowed_mentions(CreateAllowedMentions::new()),
-    )
-    .await?;
+    send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
     Ok(())
 }
 
-/// View the server XP leaderboard.
+async fn render_xp_leaderboard<'a>(
+    pool: &sqlx::SqlitePool,
+    guild_id: GuildId,
+    caller_uid: u64,
+    member_names: &HashMap<i64, String>,
+    page: i64,
+    controls: Option<(&str, &str, &str)>,
+) -> Result<(Vec<CreateComponent<'a>>, i64, i64), BotError> {
+    let per_page = 10i64;
+    let total_ranked = db::levels::count_ranked_users(pool, guild_id.get()).await?;
+    let total_pages = ((total_ranked + per_page - 1) / per_page).max(1);
+    let current_page = page.clamp(1, total_pages);
+    let offset = current_page.saturating_sub(1).saturating_mul(per_page);
+
+    let entries = db::levels::get_xp_leaderboard(pool, guild_id.get(), per_page, offset).await?;
+    let caller_rank = db::levels::get_user_rank(pool, caller_uid, guild_id.get()).await?;
+
+    let body = if entries.is_empty() {
+        if current_page == 1 {
+            "No XP has been earned yet—start chatting to climb the leaderboard!".to_string()
+        } else {
+            format!("No entries found on page {current_page} (total pages: {total_pages}).")
+        }
+    } else {
+        let joined = entries
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let rank_pos = offset.saturating_add(i as i64).saturating_add(1);
+                let medal = match rank_pos {
+                    1 => "🥇 ".to_string(),
+                    2 => "🥈 ".to_string(),
+                    3 => "🥉 ".to_string(),
+                    _ => format!("**#{rank_pos}** "),
+                };
+                let label = member_names
+                    .get(&row.user_id)
+                    .map(|name| format!("**{name}**"))
+                    .unwrap_or_else(|| format!("<@{}>", row.user_id));
+                format!("{medal}{label} — Level **{}** (`{} XP`)", row.level, row.xp)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        safe_v2_text(&joined, 3_300)
+    };
+
+    let subtitle = match caller_rank {
+        Some(r) => format!("Your Rank: **#{r}** of {total_ranked}"),
+        None => format!("{total_ranked} ranked member(s)"),
+    };
+
+    let mut children = vec![
+        text(format!("## 🏆 Server XP Leaderboard\n{subtitle}")),
+        divider(),
+        text(body),
+    ];
+
+    if let Some((prev_id, ind_id, next_id)) = controls
+        && total_pages > 1
+    {
+        children.push(divider());
+        children.push(pagination_row(
+            prev_id,
+            ind_id,
+            next_id,
+            current_page,
+            total_pages,
+        ));
+    } else {
+        children.push(text(format!("-# Page {current_page} of {total_pages}")));
+    }
+
+    Ok((
+        vec![container(Color::GOLD, children)],
+        current_page,
+        total_pages,
+    ))
+}
+
+/// View the interactive V2 server XP leaderboard.
 #[poise::command(slash_command, guild_only)]
 pub async fn leaderboard(
     ctx: BotContext<'_>,
@@ -257,77 +343,113 @@ pub async fn leaderboard(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
+    ctx.defer().await?;
 
-    let page_num = page.unwrap_or(1).clamp(1, 10_000);
-    let per_page = 10i64;
-    let offset = page_num.saturating_sub(1).saturating_mul(per_page);
-
-    let total_ranked = db::levels::count_ranked_users(&ctx.data().pool, guild_id.get()).await?;
-    let total_pages = ((total_ranked + per_page - 1) / per_page).max(1);
-    let entries =
-        db::levels::get_xp_leaderboard(&ctx.data().pool, guild_id.get(), per_page, offset).await?;
-    let caller_rank =
-        db::levels::get_user_rank(&ctx.data().pool, ctx.author().id.get(), guild_id.get()).await?;
-
-    let member_names: std::collections::HashMap<i64, String> = ctx
+    let member_names: HashMap<i64, String> = ctx
         .cache()
         .guild(guild_id)
         .map(|g| {
             g.members
                 .iter()
-                .map(|(uid, m)| (uid.get() as i64, m.display_name().to_string()))
+                .map(|m| (m.user.id.get() as i64, m.display_name().to_string()))
                 .collect()
         })
         .unwrap_or_default();
 
-    let description = if entries.is_empty() {
-        if page_num == 1 {
-            "No XP has been earned yet—start chatting to climb the leaderboard!".to_string()
-        } else {
-            format!("No entries found on page {page_num} (total pages: {total_pages}).")
-        }
-    } else {
-        entries
-            .iter()
-            .enumerate()
-            .map(|(i, row)| {
-                let rank_pos = offset.saturating_add(i as i64).saturating_add(1);
-                let medal = match rank_pos {
-                    1 => "🥇",
-                    2 => "🥈",
-                    3 => "🥉",
-                    _ => "",
-                };
-                let label = member_names
-                    .get(&row.user_id)
-                    .map(|name| format!("**{name}**"))
-                    .unwrap_or_else(|| format!("<@{}>", row.user_id));
-                format!(
-                    "{medal}**#{rank_pos}** {label} — Level **{}** (`{} XP`)",
-                    row.level, row.xp
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let inv_id = ctx.id();
+    let prev_id = format!("xplb_prev_{inv_id}");
+    let ind_id = format!("xplb_ind_{inv_id}");
+    let next_id = format!("xplb_next_{inv_id}");
 
-    let footer_text = match caller_rank {
-        Some(r) => format!("Page {page_num} of {total_pages} · Your Rank: #{r}"),
-        None => format!("Page {page_num} of {total_pages} · {total_ranked} ranked members"),
-    };
-
-    let embed = CreateEmbed::new()
-        .title("🏆 Server XP Leaderboard")
-        .description(description)
-        .color(Color::GOLD)
-        .footer(CreateEmbedFooter::new(footer_text));
-
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .allowed_mentions(CreateAllowedMentions::new()),
+    let state = ctx.data();
+    let caller_id = ctx.author().id;
+    let (components, mut current_page, mut total_pages) = render_xp_leaderboard(
+        &state.pool,
+        guild_id,
+        caller_id.get(),
+        &member_names,
+        page.unwrap_or(1).clamp(1, 10_000),
+        Some((&prev_id, &ind_id, &next_id)),
     )
     .await?;
+
+    send_v2_deferred(ctx, components, CreateAllowedMentions::new()).await?;
+    if total_pages <= 1 {
+        return Ok(());
+    }
+
+    let p_f = prev_id.clone();
+    let n_f = next_id.clone();
+    let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .filter(move |i| {
+            let cid = i.data.custom_id.as_str();
+            cid == p_f || cid == n_f
+        })
+        .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
+        .stream();
+
+    loop {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let click = tokio::select! {
+            _ = state.shutdown.cancelled() => None,
+            res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+        };
+        let Some(comp) = click else {
+            break;
+        };
+        if comp.user.id != caller_id {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "Run `/leaderboard` to page through your own view!",
+            );
+            continue;
+        }
+        if comp.data.custom_id.as_str() == prev_id {
+            current_page = (current_page - 1).max(1);
+        } else {
+            current_page = (current_page + 1).min(total_pages);
+        }
+        match render_xp_leaderboard(
+            &state.pool,
+            guild_id,
+            caller_id.get(),
+            &member_names,
+            current_page,
+            Some((&prev_id, &ind_id, &next_id)),
+        )
+        .await
+        {
+            Ok((updated, p, tp)) => {
+                current_page = p;
+                total_pages = tp;
+                let _ =
+                    update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
+                        .await;
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to render XP leaderboard page");
+                spawn_ephemeral_click_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "Database error loading leaderboard; please try again.",
+                );
+            }
+        }
+    }
+
+    if let Ok((final_card, _, _)) = render_xp_leaderboard(
+        &state.pool,
+        guild_id,
+        caller_id.get(),
+        &member_names,
+        current_page,
+        None,
+    )
+    .await
+    {
+        edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
+    }
     Ok(())
 }
 

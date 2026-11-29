@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
+use ::serenity::small_fixed_array::FixedString;
 use chrono::Utc;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, ComponentInteraction, ComponentInteractionCollector, CreateActionRow,
-    CreateAllowedMentions, CreateButton, CreateInteractionResponse,
+    CreateAllowedMentions, CreateButton, CreateComponent, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, EditMessage, ReactionType, UserId,
 };
 use tracing::warn;
@@ -45,15 +46,16 @@ pub(super) async fn execute_single_throw(
     let dodge_id = format!("tomato_dodge_{}_{round}", ctx.id());
     let button = CreateButton::new(&dodge_id)
         .label("Dodge!")
-        .emoji(ReactionType::Unicode("🏃".into()))
+        .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🏃")))
         .style(ButtonStyle::Primary);
 
     // Add +1s visual cushion to Discord's rounded `<t:...:R>` display to offset HTTP round-trip.
     let deadline_unix = (Utc::now() + chrono::Duration::seconds(dodge_secs as i64 + 1)).timestamp();
     let announcement = windup_line(&attacker.1, defender.0.get(), kind, deadline_unix, round);
 
+    let dodge_filter = dodge_id.clone();
     let mut collector_stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .custom_ids(vec![dodge_id])
+        .filter(move |i| i.data.custom_id.as_str() == dodge_filter)
         .timeout(Duration::from_secs(dodge_secs + 7))
         .stream();
 
@@ -62,8 +64,10 @@ pub(super) async fn execute_single_throw(
             .send(
                 poise::CreateReply::default()
                     .content(announcement)
-                    .components(vec![CreateActionRow::Buttons(vec![button])])
-                    .allowed_mentions(CreateAllowedMentions::new().users([defender.0])),
+                    .components(vec![CreateComponent::ActionRow(CreateActionRow::Buttons(
+                        vec![button].into(),
+                    ))])
+                    .allowed_mentions(CreateAllowedMentions::new().users(vec![defender.0])),
             )
             .await
         {
@@ -89,8 +93,10 @@ pub(super) async fn execute_single_throw(
                 ctx.http(),
                 CreateMessage::new()
                     .content(announcement)
-                    .components(vec![CreateActionRow::Buttons(vec![button])])
-                    .allowed_mentions(CreateAllowedMentions::new().users([defender.0])),
+                    .components(vec![CreateComponent::ActionRow(CreateActionRow::Buttons(
+                        vec![button].into(),
+                    ))])
+                    .allowed_mentions(CreateAllowedMentions::new().users(vec![defender.0])),
             )
             .await
         {
@@ -159,15 +165,42 @@ pub(super) async fn execute_single_throw(
     let (final_text, caught_kind) = match resolved {
         Ok(res) => res,
         Err(err) => {
-            let _ = sent_msg
-                .edit(
-                    ctx.http(),
-                    EditMessage::new()
-                        .content("⚠️ Something went wrong resolving that tomato throw.")
-                        .components(vec![])
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
-                .await;
+            let err_text = "⚠️ Something went wrong resolving that tomato throw.";
+            if let Some(comp) = dodge_comp {
+                if comp
+                    .create_response(
+                        ctx.http(),
+                        CreateInteractionResponse::UpdateMessage(
+                            CreateInteractionResponseMessage::new()
+                                .content(err_text)
+                                .components(vec![])
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        ),
+                    )
+                    .await
+                    .is_err()
+                {
+                    let _ = sent_msg
+                        .edit(
+                            ctx.http(),
+                            EditMessage::new()
+                                .content(err_text)
+                                .components(vec![])
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await;
+                }
+            } else {
+                let _ = sent_msg
+                    .edit(
+                        ctx.http(),
+                        EditMessage::new()
+                            .content(err_text)
+                            .components(vec![])
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await;
+            }
             return Err(err);
         }
     };
