@@ -2,14 +2,15 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use serenity::all::{Color, CreateEmbed, CreateMessage};
+use serenity::all::Color;
 use serenity::model::id::{GuildId, UserId};
 
 use super::flags::format_staff_actor;
 use super::{default_true, internal_db_error};
 use crate::api::auth::{ApiError, ModeratorAuth};
 use crate::bot::moderation::{
-    check_member_hierarchy_in_guild, resolve_warning_button_row, send_mod_log_with_components,
+    ModLogCard, check_member_hierarchy_in_guild, resolve_item_button, send_mod_log_v2,
+    send_warning_dm_v2,
 };
 use crate::db;
 use crate::db::warnings::FlagType;
@@ -170,33 +171,19 @@ pub async fn create_warning(
             .guild(GuildId::new(gid))
             .map(|g| g.name.to_string())
             .unwrap_or_else(|| "the server".to_string());
-        let (color, dm_title, dm_intro) = match flag_type {
-            FlagType::Yellow => (
-                Color::from_rgb(250, 204, 21),
-                format!("Yellow Warning from {guild_name}"),
-                format!("The staff team in **{guild_name}** sent you a gentle warning."),
-            ),
-            FlagType::Red => (
-                Color::RED,
-                format!("Red Warning from {guild_name}"),
-                format!("The staff team in **{guild_name}** sent you a serious warning."),
-            ),
+        let color = match flag_type {
+            FlagType::Yellow => Color::from_rgb(250, 204, 21),
+            FlagType::Red => Color::RED,
         };
-        if payload.dm_user
-            && let Ok(dm) = UserId::new(uid_nz.get())
-                .create_dm_channel(&handle.http)
-                .await
-        {
-            let dm_embed = CreateEmbed::new()
-                .title(dm_title)
-                .description(format!("{dm_intro}\n\n**Reason:** {safe_reason}"))
-                .color(color);
-            dm_sent = dm
-                .id
-                .widen()
-                .send_message(&handle.http, CreateMessage::new().embed(dm_embed))
-                .await
-                .is_ok();
+        if payload.dm_user {
+            dm_sent = send_warning_dm_v2(
+                &handle.http,
+                UserId::new(uid_nz.get()),
+                &guild_name,
+                flag_type,
+                &safe_reason,
+            )
+            .await;
         }
         let dm_status = if !payload.dm_user {
             "Skipped"
@@ -205,31 +192,21 @@ pub async fn create_warning(
         } else {
             "Couldn't DM (DMs off)"
         };
-        let log_embed = CreateEmbed::new()
-            .title(format!("⚠️ Member Warned (#{warn_id} · Dashboard)"))
-            .color(color)
-            .field("Member", format!("<@{}>", uid_nz.get()), true)
-            .field("Severity", flag_type.as_str().to_uppercase(), true)
+        let log_card = ModLogCard::new(format!("⚠️ Member Warned (#{warn_id} · Dashboard)"), color)
+            .field("Member", format!("<@{}>", uid_nz.get()))
+            .field("Severity", flag_type.as_str().to_uppercase())
             .field(
                 "Moderator",
                 format_staff_actor(&staff.display_name, staff_uid),
-                true,
             )
-            .field("DM Notice", dm_status, true)
+            .field("DM Notice", dm_status)
             .field(
                 "Warning History",
                 format!("{active_user_warnings} active · {total_user_warnings} total"),
-                true,
             )
-            .field("Reason", &safe_reason, false);
-        send_mod_log_with_components(
-            &handle.http,
-            &state,
-            GuildId::new(gid),
-            log_embed,
-            vec![resolve_warning_button_row(warn_id)],
-        )
-        .await;
+            .block("Reason", &safe_reason)
+            .button(resolve_item_button(warn_id, true));
+        send_mod_log_v2(&handle.http, &state, GuildId::new(gid), log_card).await;
     }
 
     Ok(Json(CreateWarningResponse {

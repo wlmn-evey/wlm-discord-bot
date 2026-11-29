@@ -3,13 +3,13 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use serenity::all::{Color, CreateEmbed};
+use serenity::all::Color;
 use serenity::model::id::GuildId;
 
 use super::entities::{WarningDto, enrich_warning_rows};
 use super::{internal_db_error, parse_optional_snowflake};
 use crate::api::auth::{ApiError, ModeratorAuth};
-use crate::bot::moderation::{resolve_item_button_row, send_mod_log_with_components};
+use crate::bot::moderation::{ModLogCard, resolve_item_button, send_mod_log_v2};
 use crate::db;
 use crate::db::warnings::WarningFilter;
 use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
@@ -415,27 +415,19 @@ async fn post_dashboard_flag_log(
     let Some(handle) = state.discord_handle().await else {
         return;
     };
-    let mut embed = CreateEmbed::new().title(title).color(color).field(
-        actor_label,
-        actor_name.to_string(),
-        true,
-    );
+    let mut card = ModLogCard::new(title, color).field(actor_label, actor_name.to_string());
     if let Some(uid) = target_uid {
-        embed = embed.field("Member", format!("<@{uid}>"), true);
+        card = card.field("Member", format!("<@{uid}>"));
     }
     if let Some(cid) = target_cid {
-        embed = embed.field("Channel", format!("<#{cid}>"), true);
+        card = card.field("Channel", format!("<#{cid}>"));
     }
-    embed = embed.field(
-        "Original Reason",
-        normalize_reason(original_reason, 400),
-        false,
-    );
+    card = card.field("Original Reason", normalize_reason(original_reason, 400));
     if let Some(n) = note {
-        embed = embed.field("Resolution Note", n, false);
+        card = card.block("Resolution Note", n);
     }
-    let components = resolve_button_flag_id
-        .map(|fid| vec![resolve_item_button_row(fid, target_uid.is_some())])
-        .unwrap_or_default();
-    send_mod_log_with_components(&handle.http, state, GuildId::new(gid), embed, components).await;
+    if let Some(fid) = resolve_button_flag_id {
+        card = card.button(resolve_item_button(fid, target_uid.is_some()));
+    }
+    send_mod_log_v2(&handle.http, state, GuildId::new(gid), card).await;
 }

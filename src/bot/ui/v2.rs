@@ -1,9 +1,10 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, Color, CreateActionRow, CreateButton, CreateComponent, CreateContainer,
+    ActionRow, ActionRowComponent, Button, ButtonKind, ButtonStyle, Color, Component,
+    ContainerComponent, CreateActionRow, CreateButton, CreateComponent, CreateContainer,
     CreateContainerComponent, CreateSection, CreateSectionAccessory, CreateSectionComponent,
     CreateSelectMenu, CreateSeparator, CreateTextDisplay, CreateThumbnail, CreateUnfurledMediaItem,
-    SeparatorSpacingSize,
+    SectionAccessory, SeparatorSpacingSize,
 };
 
 use crate::serde_snowflake::truncate_chars;
@@ -160,6 +161,177 @@ pub fn pagination_row<'a>(
     ])
 }
 
+fn rewrite_button_if_matching(
+    btn: &Button,
+    target_custom_id: &str,
+    new_custom_id: &str,
+    new_label: &str,
+) -> (CreateButton<'static>, bool) {
+    let matches = matches!(
+        &btn.data,
+        ButtonKind::NonLink { custom_id, .. } if custom_id.as_str() == target_custom_id
+    );
+    if matches {
+        (
+            CreateButton::new(new_custom_id.to_string())
+                .label(truncate_chars(new_label, 80))
+                .style(ButtonStyle::Secondary)
+                .disabled(true),
+            true,
+        )
+    } else {
+        (CreateButton::from(btn.clone()).into_owned(), false)
+    }
+}
+
+fn rewrite_action_row_buttons(
+    row: &ActionRow,
+    target_custom_id: &str,
+    new_custom_id: &str,
+    new_label: &str,
+) -> Option<(CreateActionRow<'static>, bool)> {
+    let all_buttons = row
+        .components
+        .iter()
+        .all(|c| matches!(c, ActionRowComponent::Button(_)));
+    if all_buttons {
+        let mut matched_any = false;
+        let buttons: Vec<CreateButton<'static>> = row
+            .components
+            .iter()
+            .filter_map(|c| match c {
+                ActionRowComponent::Button(b) => {
+                    let (cb, matched) =
+                        rewrite_button_if_matching(b, target_custom_id, new_custom_id, new_label);
+                    matched_any |= matched;
+                    Some(cb)
+                }
+                _ => None,
+            })
+            .collect();
+        Some((CreateActionRow::Buttons(buttons.into()), matched_any))
+    } else {
+        CreateActionRow::try_from(row.clone())
+            .ok()
+            .map(|r| (r.into_owned(), false))
+    }
+}
+
+fn rewrite_section_button(
+    sec: &serenity::Section,
+    target_custom_id: &str,
+    new_custom_id: &str,
+    new_label: &str,
+) -> (CreateSection<'static>, bool) {
+    let mut matched = false;
+    let accessory = match &*sec.accessory {
+        SectionAccessory::Button(b) => {
+            let (cb, m) = rewrite_button_if_matching(b, target_custom_id, new_custom_id, new_label);
+            matched = m;
+            CreateSectionAccessory::Button(cb)
+        }
+        other => CreateSectionAccessory::from(other.clone()).into_owned(),
+    };
+    let blocks: Vec<CreateSectionComponent<'static>> = sec
+        .components
+        .iter()
+        .cloned()
+        .map(|b| CreateSectionComponent::from(b).into_owned())
+        .collect();
+    (CreateSection::new(blocks, accessory), matched)
+}
+
+/// Clone an existing Components V2 (or legacy ActionRow) message tree while replacing any button
+/// whose `custom_id` equals `target_custom_id` with a disabled secondary button (`new_custom_id`,
+/// `new_label`). Preserves all text displays, sections, separators, and link buttons verbatim;
+/// optionally updates the `accent_color` of containers that held the matched button.
+/// Returns `None` if `target_custom_id` was not found anywhere in `components`.
+pub fn disable_button_in_v2_components(
+    components: &[Component],
+    target_custom_id: &str,
+    new_custom_id: &str,
+    new_label: &str,
+    new_accent: Option<Color>,
+) -> Option<Vec<CreateComponent<'static>>> {
+    let mut out = Vec::with_capacity(components.len());
+    let mut matched_any = false;
+
+    for comp in components {
+        match comp {
+            Component::Container(c) => {
+                let mut container_matched = false;
+                let mut children = Vec::with_capacity(c.components.len() as usize);
+                for child in &c.components {
+                    match child {
+                        ContainerComponent::ActionRow(row) => {
+                            if let Some((rebuilt, matched)) = rewrite_action_row_buttons(
+                                row,
+                                target_custom_id,
+                                new_custom_id,
+                                new_label,
+                            ) {
+                                container_matched |= matched;
+                                children.push(CreateContainerComponent::ActionRow(rebuilt));
+                            }
+                        }
+                        ContainerComponent::Section(sec) => {
+                            let (rebuilt, matched) = rewrite_section_button(
+                                sec,
+                                target_custom_id,
+                                new_custom_id,
+                                new_label,
+                            );
+                            container_matched |= matched;
+                            children.push(CreateContainerComponent::Section(rebuilt));
+                        }
+                        other => {
+                            if let Ok(converted) = CreateContainerComponent::try_from(other.clone())
+                            {
+                                children.push(converted.into_owned());
+                            }
+                        }
+                    }
+                }
+                matched_any |= container_matched;
+                let mut rebuilt = CreateContainer::new(children);
+                let accent = if container_matched {
+                    new_accent.or(c.accent_color)
+                } else {
+                    c.accent_color
+                };
+                if let Some(color) = accent {
+                    rebuilt = rebuilt.accent_color(color);
+                }
+                if let Some(spoiler) = c.spoiler {
+                    rebuilt = rebuilt.spoiler(spoiler);
+                }
+                out.push(CreateComponent::Container(rebuilt));
+            }
+            Component::ActionRow(row) => {
+                if let Some((rebuilt, matched)) =
+                    rewrite_action_row_buttons(row, target_custom_id, new_custom_id, new_label)
+                {
+                    matched_any |= matched;
+                    out.push(CreateComponent::ActionRow(rebuilt));
+                }
+            }
+            Component::Section(sec) => {
+                let (rebuilt, matched) =
+                    rewrite_section_button(sec, target_custom_id, new_custom_id, new_label);
+                matched_any |= matched;
+                out.push(CreateComponent::Section(rebuilt));
+            }
+            other => {
+                if let Ok(converted) = CreateComponent::try_from(other.clone()) {
+                    out.push(converted.into_owned());
+                }
+            }
+        }
+    }
+
+    (matched_any && !out.is_empty()).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +382,91 @@ mod tests {
         let blank = serde_json::to_value(text("   ")).expect("serialize blank text");
         assert_eq!(blank["type"], 10);
         assert_eq!(blank["content"], "\u{200B}");
+    }
+
+    #[test]
+    fn disable_button_in_v2_components_preserves_body_and_link_buttons() {
+        let original: Vec<CreateComponent<'_>> = vec![
+            CreateComponent::TextDisplay(CreateTextDisplay::new(
+                "🚨 Urgent Red Flag **#42** needs attention: <@&999>",
+            )),
+            container(
+                Color::DARK_RED,
+                vec![
+                    text("## 🚨 Red Flag #42\n**Alice** flagged <#123>."),
+                    divider(),
+                    button_row(vec![
+                        CreateButton::new_link("https://discord.com/channels/1/2/3")
+                            .label("Jump to Message"),
+                        CreateButton::new("resolve_flag_42")
+                            .label("Resolve Flag #42")
+                            .style(ButtonStyle::Success),
+                    ]),
+                ],
+            ),
+        ];
+
+        let raw_json = serde_json::to_string(&original).expect("serialize original V2");
+        let parsed: Vec<Component> =
+            serde_json::from_str(&raw_json).expect("deserialize original V2");
+
+        let updated = disable_button_in_v2_components(
+            &parsed,
+            "resolve_flag_42",
+            "resolve_flag_42_done",
+            "Resolved (Addressed) by Mod",
+            Some(Color::DARK_GREEN),
+        )
+        .expect("updated V2 components");
+
+        let json = serde_json::to_value(&updated).expect("serialize updated V2");
+        let arr = json.as_array().expect("top-level array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["type"], 10);
+        assert!(arr[0]["content"].as_str().unwrap().contains("<@&999>"));
+        assert_eq!(arr[1]["type"], 17);
+        assert_eq!(arr[1]["accent_color"], Color::DARK_GREEN.0);
+        let row = &arr[1]["components"][2]["components"];
+        assert_eq!(row[0]["url"], "https://discord.com/channels/1/2/3");
+        assert_eq!(row[1]["custom_id"], "resolve_flag_42_done");
+        assert_eq!(row[1]["label"], "Resolved (Addressed) by Mod");
+        assert_eq!(row[1]["disabled"], true);
+
+        // Unmatched target returns None (avoids redundant message edits).
+        assert!(
+            disable_button_in_v2_components(
+                &parsed,
+                "resolve_flag_999",
+                "resolve_flag_999_done",
+                "Resolved",
+                Some(Color::DARK_GREEN),
+            )
+            .is_none()
+        );
+
+        // Top-level Section accessory button is rewritten cleanly too.
+        let top_sec: Vec<CreateComponent<'_>> = vec![CreateComponent::Section(CreateSection::new(
+            vec![CreateSectionComponent::TextDisplay(CreateTextDisplay::new(
+                "Flag #7",
+            ))],
+            CreateSectionAccessory::Button(
+                CreateButton::new("resolve_flag_7")
+                    .label("Resolve")
+                    .style(ButtonStyle::Success),
+            ),
+        ))];
+        let parsed_sec: Vec<Component> =
+            serde_json::from_str(&serde_json::to_string(&top_sec).unwrap()).unwrap();
+        let updated_sec = disable_button_in_v2_components(
+            &parsed_sec,
+            "resolve_flag_7",
+            "resolve_flag_7_done",
+            "Resolved",
+            None,
+        )
+        .expect("top-level section should match");
+        let sec_json = serde_json::to_value(&updated_sec).unwrap();
+        assert_eq!(sec_json[0]["accessory"]["custom_id"], "resolve_flag_7_done");
+        assert_eq!(sec_json[0]["accessory"]["disabled"], true);
     }
 }

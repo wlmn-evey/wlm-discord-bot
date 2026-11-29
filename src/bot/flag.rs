@@ -1,69 +1,167 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelId, Color, CreateAllowedMentions, CreateEmbed, CreateMessage, RoleId, UserId,
+    ChannelId, Color, CreateAllowedMentions, CreateButton, CreateComponent, CreateModal,
+    CreateTextDisplay, GenericChannelId, GuildId, InputTextStyle, ModalInteraction, RoleId, UserId,
 };
 use tracing::{error, warn};
 
 use crate::bot::moderation::{
-    invoker_display_name, is_staff_moderator, resolve_flag_button_row, resolve_mod_log_channel,
-    send_mod_log_with_components,
+    ModLogCard, invoker_display_name, is_staff_moderator, member_is_staff_moderator,
+    resolve_item_button, resolve_live_member, resolve_mod_log_channel, send_mod_log_v2,
+};
+use crate::bot::ui::{
+    ModalValues, button_row, container, defer_modal_ephemeral, divider, modal_checkbox, modal_note,
+    modal_text_input, open_command_modal, reply_modal_ephemeral, safe_v2_text, text,
+    v2_channel_message,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::warnings::FlagType;
 use crate::serde_snowflake::normalize_reason;
 
-/// Post a gentle reminder in chat to help cool down a tense conversation.
-#[poise::command(slash_command, guild_only)]
-pub async fn yellow(
-    ctx: BotContext<'_>,
-    #[description = "Staff-only note for the log (not shown in chat)"]
-    #[max_length = 450]
-    reason: String,
-    #[description = "Channel or thread to flag (defaults to here)"] channel: Option<
-        serenity::GenericChannelId,
-    >,
-) -> Result<(), BotError> {
-    if !is_staff_moderator(ctx).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Only moderators can use this command.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
+const FIELD_FLAG_REASON: &str = "flag_modal_reason";
+const FIELD_RED_PING: &str = "flag_modal_ping_roles";
+const FLAG_MODAL_WAIT_SECS: u64 = 120;
 
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
+async fn channel_in_guild(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    target: GenericChannelId,
+) -> bool {
+    if target == ctx.channel_id() {
+        return true;
+    }
+    if let Some(guild) = ctx.cache().guild(guild_id)
+        && (guild
+            .viewable_channels
+            .contains_key(&ChannelId::new(target.get()))
+            || guild.threads.iter().any(|t| t.id.get() == target.get()))
+    {
+        return true;
+    }
+    ctx.http()
+        .get_channel(target)
+        .await
+        .ok()
+        .is_some_and(|ch| match ch {
+            serenity::Channel::GuildViewable(c) => c.base.guild_id == guild_id,
+            serenity::Channel::GuildObfuscated(c) => c.guild_id == guild_id,
+            serenity::Channel::GuildThread(t) => t.base.guild_id == guild_id,
+            _ => false,
+        })
+}
+
+async fn prompt_flag_modal(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    target_channel: GenericChannelId,
+    is_red: bool,
+) -> Result<Option<(ModalInteraction, String, bool)>, BotError> {
+    let modal_id = format!(
+        "flag_{}_modal_{}",
+        if is_red { "red" } else { "yellow" },
+        ctx.id()
+    );
+    let title = if is_red {
+        "Post Red Flag"
+    } else {
+        "Post Yellow Flag"
+    };
+    let mut fields = vec![modal_note(format!(
+        "Posting {} notice in <#{}>. Only staff see the reason you write below.",
+        if is_red {
+            "an urgent stop"
+        } else {
+            "a gentle reminder"
+        },
+        target_channel.get()
+    ))];
+    if is_red {
+        fields.push(modal_checkbox(
+            "Ping Staff Roles",
+            "Notify moderator roles in the staff alert channel right away.",
+            FIELD_RED_PING,
+            true,
+        ));
+    }
+    fields.push(modal_text_input(
+        "Staff Reason",
+        "Saved to #mod-log and staff alerts (never shown publicly in chat).",
+        FIELD_FLAG_REASON,
+        InputTextStyle::Paragraph,
+        Some("What's happening in this channel?".into()),
+        None,
+        true,
+        450,
+    ));
+
+    let modal = CreateModal::new(modal_id.clone(), title).components(fields);
+    let Some(modal_sub) = open_command_modal(ctx, &modal_id, modal, FLAG_MODAL_WAIT_SECS).await?
+    else {
+        return Ok(None);
     };
 
-    ctx.defer_ephemeral().await?;
+    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
+        return Ok(None);
+    }
 
-    let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
-    let embed = CreateEmbed::new()
-        .title("Gentle Reminder")
-        .description(
-            "Hey everyone, quick reminder to keep things kind and respectful in here. \
-             Let's take a breath and get the conversation back to a good place. Thanks!",
+    let state = ctx.data();
+    let still_mod = modal_sub.guild_id == Some(guild_id)
+        && resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
+            .await
+            .is_some_and(|m| member_is_staff_moderator(ctx.cache(), guild_id, &m, &state));
+    if !still_mod {
+        reply_modal_ephemeral(
+            ctx.http(),
+            &modal_sub,
+            "Your moderator permissions changed, so nothing was posted.",
         )
-        .color(Color::from_rgb(250, 204, 21));
+        .await;
+        return Ok(None);
+    }
+
+    let vals = ModalValues::extract(&modal_sub.data.components);
+    let Some(raw_reason) = vals.text(FIELD_FLAG_REASON) else {
+        reply_modal_ephemeral(
+            ctx.http(),
+            &modal_sub,
+            "Please enter a reason for the flag.",
+        )
+        .await;
+        return Ok(None);
+    };
+    let ping_roles = vals.checkbox(FIELD_RED_PING).unwrap_or(true);
+    Ok(Some((modal_sub, raw_reason.to_string(), ping_roles)))
+}
+
+async fn execute_yellow_flag(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    target_channel: GenericChannelId,
+    reason: &str,
+) -> Result<String, BotError> {
+    let public_card = vec![container(
+        Color::from_rgb(250, 204, 21),
+        vec![text(
+            "### 🟨 Gentle Reminder\nHey everyone, quick reminder to keep things kind and respectful in here. Let's take a breath and get the conversation back to a good place. Thanks!",
+        )],
+    )];
 
     let sent_msg = match target_channel
-        .send_message(ctx.http(), CreateMessage::new().embed(embed))
+        .send_message(
+            ctx.http(),
+            v2_channel_message(public_card, CreateAllowedMentions::new()),
+        )
         .await
     {
         Ok(m) => m,
         Err(err) => {
-            error!(channel_id = target_channel.get(), error = %err, "Failed to post yellow flag embed");
-            ctx.say("I couldn't post the reminder there. Make sure I have permission to send messages in that channel.")
-                .await?;
-            return Ok(());
+            error!(channel_id = target_channel.get(), error = %err, "Failed to post yellow flag card");
+            return Ok("I couldn't post the reminder there. Make sure I have permission to send messages in that channel.".into());
         }
     };
 
-    let safe_reason = normalize_reason(&reason, 450);
-
+    let safe_reason = normalize_reason(reason, 450);
     let flag_id = db::warnings::add_channel_warning(
         &ctx.data().pool,
         guild_id.get(),
@@ -85,84 +183,52 @@ pub async fn yellow(
     )
     .await?;
 
-    let log_embed = CreateEmbed::new()
-        .title(format!("🟨 Yellow Flag #{flag_id}"))
-        .color(Color::from_rgb(250, 204, 21))
-        .field("Channel", format!("<#{}>", target_channel.get()), true)
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
-        .field("Reason", &safe_reason, false)
-        .field(
-            "Message",
-            format!("[Jump to message]({})", sent_msg.link()),
-            false,
-        );
-    send_mod_log_with_components(
-        ctx.http(),
-        &ctx.data(),
-        guild_id,
-        log_embed,
-        vec![resolve_flag_button_row(flag_id)],
+    let log_card = ModLogCard::new(
+        format!("🟨 Yellow Flag #{flag_id}"),
+        Color::from_rgb(250, 204, 21),
     )
-    .await;
+    .field("Channel", format!("<#{}>", target_channel.get()))
+    .field("Moderator", format!("<@{}>", ctx.author().id.get()))
+    .block("Reason", &safe_reason)
+    .button(CreateButton::new_link(sent_msg.link().to_string()).label("Jump to Message"))
+    .button(resolve_item_button(flag_id, false));
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
-    ctx.say(format!(
+    Ok(format!(
         "🟨 Posted yellow flag **#{flag_id}** in <#{}> and logged it.",
         target_channel.get()
     ))
-    .await?;
-    Ok(())
 }
 
-/// Post an urgent stop notice in chat and alert staff right away.
-#[poise::command(slash_command, guild_only)]
-pub async fn red(
+async fn execute_red_flag(
     ctx: BotContext<'_>,
-    #[description = "Staff-only reason for the alert (not shown in chat)"]
-    #[max_length = 450]
-    reason: String,
-    #[description = "Channel or thread to flag (defaults to here)"] channel: Option<
-        serenity::GenericChannelId,
-    >,
-) -> Result<(), BotError> {
-    if !is_staff_moderator(ctx).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Only moderators can use this command.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
-
-    ctx.defer_ephemeral().await?;
-
-    let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
-    let channel_embed = CreateEmbed::new()
-        .title("Please Stop This Conversation")
-        .description(
-            "This conversation needs to stop right now. Staff have been alerted and a moderator will be here shortly.",
-        )
-        .color(Color::RED);
+    guild_id: GuildId,
+    target_channel: GenericChannelId,
+    reason: &str,
+    allow_role_ping: bool,
+) -> Result<String, BotError> {
+    let public_card = vec![container(
+        Color::RED,
+        vec![text(
+            "### 🚨 Please Stop This Conversation\nThis conversation needs to stop right now. Staff have been alerted and a moderator will be here shortly.",
+        )],
+    )];
 
     let sent_msg = match target_channel
-        .send_message(ctx.http(), CreateMessage::new().embed(channel_embed))
+        .send_message(
+            ctx.http(),
+            v2_channel_message(public_card, CreateAllowedMentions::new()),
+        )
         .await
     {
         Ok(m) => m,
         Err(err) => {
-            error!(channel_id = target_channel.get(), error = %err, "Failed to post red flag embed");
-            ctx.say("I couldn't post the notice there. Make sure I have permission to send messages in that channel.")
-                .await?;
-            return Ok(());
+            error!(channel_id = target_channel.get(), error = %err, "Failed to post red flag card");
+            return Ok("I couldn't post the notice there. Make sure I have permission to send messages in that channel.".into());
         }
     };
 
-    let safe_reason = normalize_reason(&reason, 450);
-
+    let safe_reason = normalize_reason(reason, 450);
     let flag_id = db::warnings::add_channel_warning(
         &ctx.data().pool,
         guild_id.get(),
@@ -202,21 +268,24 @@ pub async fn red(
         .unwrap_or_else(|| target_channel.get().to_string());
     let invoker_name = invoker_display_name(ctx).await;
 
-    let alert_embed = CreateEmbed::new()
-        .title(format!("🚨 Red Flag #{flag_id}"))
-        .description(format!(
-            "**{invoker_name}** flagged <#{}> (`#{channel_name}`).",
-            target_channel.get()
-        ))
-        .color(Color::DARK_RED)
-        .field("Reason", &safe_reason, false)
-        .field(
-            "Message",
-            format!("[Jump to message]({})", sent_msg.link()),
-            false,
-        );
-
-    let resolve_row = resolve_flag_button_row(flag_id);
+    let build_alert_container = || {
+        container(
+            Color::DARK_RED,
+            vec![
+                text(format!(
+                    "### 🚨 Red Flag #{flag_id}\n**{invoker_name}** flagged <#{}> (`#{channel_name}`).",
+                    target_channel.get()
+                )),
+                divider(),
+                text(safe_v2_text(&format!("**Reason**\n{safe_reason}"), 1_500)),
+                divider(),
+                button_row(vec![
+                    CreateButton::new_link(sent_msg.link().to_string()).label("Jump to Message"),
+                    resolve_item_button(flag_id, false),
+                ]),
+            ],
+        )
+    };
 
     let mut notified = 0usize;
     let notify_ids = ctx.data().config.flag_notify_user_ids.clone();
@@ -228,9 +297,10 @@ pub async fn red(
                     .widen()
                     .send_message(
                         ctx.http(),
-                        CreateMessage::new()
-                            .embed(alert_embed.clone())
-                            .components(vec![resolve_row.clone()]),
+                        v2_channel_message(
+                            vec![build_alert_container()],
+                            CreateAllowedMentions::new(),
+                        ),
                     )
                     .await
                 {
@@ -245,8 +315,6 @@ pub async fn red(
         }
     }
 
-    // Resolve dedicated `flag_alert_channel_id` (or fall back to `mod_log_channel_id`) so staff
-    // get a visible channel alert with moderator role pings if DMs failed or alert channel is set.
     let settings = db::settings::get_guild_settings(&ctx.data().pool, guild_id.get())
         .await
         .ok()
@@ -271,30 +339,30 @@ pub async fn red(
         .copied()
         .map(RoleId::new)
         .collect();
-    let should_ping_roles =
-        alert_channel.is_some() || notified < notify_ids.len() || notify_ids.is_empty();
+    let should_ping_roles = allow_role_ping
+        && (alert_channel.is_some() || notified < notify_ids.len() || notify_ids.is_empty());
+
     let build_alert_message = |with_ping: bool| {
-        let mut msg = CreateMessage::new()
-            .embed(alert_embed.clone())
-            .components(vec![resolve_row.clone()]);
         if with_ping && !mod_roles.is_empty() {
             let mentions = mod_roles
                 .iter()
                 .map(|r| format!("<@&{}>", r.get()))
                 .collect::<Vec<_>>()
                 .join(" ");
-            msg = msg
-                .content(format!(
+            let comps = vec![
+                CreateComponent::TextDisplay(CreateTextDisplay::new(format!(
                     "🚨 Urgent Red Flag **#{flag_id}** needs attention: {mentions}"
-                ))
-                .allowed_mentions(CreateAllowedMentions::new().roles(mod_roles.clone()));
+                ))),
+                build_alert_container(),
+            ];
+            v2_channel_message(comps, CreateAllowedMentions::new().roles(mod_roles.clone()))
         } else {
-            msg = msg.allowed_mentions(CreateAllowedMentions::new());
+            v2_channel_message(vec![build_alert_container()], CreateAllowedMentions::new())
         }
-        msg
     };
 
-    let mut channel_pinged = false;
+    let mut channel_posted = false;
+    let mut role_pinged = false;
     let mut posted_to_mod_log = false;
 
     if let Some(ch) = alert_channel {
@@ -305,33 +373,37 @@ pub async fn red(
         {
             warn!(channel_id = ch.get(), error = %err, "Failed to post red flag alert to dedicated alert channel");
         } else {
-            channel_pinged = true;
+            channel_posted = true;
+            role_pinged = should_ping_roles && !mod_roles.is_empty();
             if Some(ch) == mod_log_channel {
                 posted_to_mod_log = true;
             }
         }
     }
 
-    // If dedicated alert channel was not configured OR failed to deliver, fall back to mod-log
-    // WITH role pings; otherwise log quietly in mod-log when distinct from alert_channel.
     if let Some(ml_ch) = mod_log_channel
         && !posted_to_mod_log
     {
-        let fallback_ping = !channel_pinged && should_ping_roles;
+        let fallback_ping = !channel_posted && should_ping_roles;
         if let Err(err) = ml_ch
             .widen()
             .send_message(ctx.http(), build_alert_message(fallback_ping))
             .await
         {
             warn!(channel_id = ml_ch.get(), error = %err, "Failed to post red flag alert to mod-log channel");
-        } else if !channel_pinged {
-            channel_pinged = true;
+        } else if !channel_posted {
+            channel_posted = true;
+            role_pinged = fallback_ping && !mod_roles.is_empty();
         }
     }
 
-    let fallback_note = if channel_pinged && notified < notify_ids.len() {
-        " Pinged the staff channel too so it doesn't get missed."
-    } else if !channel_pinged && notified == 0 {
+    let fallback_note = if channel_posted && notified < notify_ids.len() {
+        if role_pinged {
+            " Pinged the staff channel too so it doesn't get missed."
+        } else {
+            " Posted in the staff channel too so it doesn't get missed."
+        }
+    } else if !channel_posted && notified == 0 {
         " ⚠️ Heads up: none of the staff DMs went through, and I couldn't reach a staff alert or mod-log channel."
     } else {
         ""
@@ -342,11 +414,123 @@ pub async fn red(
     } else {
         "staff members"
     };
-    ctx.say(format!(
+    Ok(format!(
         "🚨 Red flag **#{flag_id}** posted in <#{}>, logged, and sent to {notified}/{} {staff_word}.{fallback_note}",
         target_channel.get(),
         notify_ids.len()
     ))
-    .await?;
+}
+
+/// Post a gentle reminder in chat to help cool down a tense conversation.
+#[poise::command(slash_command, guild_only)]
+pub async fn yellow(
+    ctx: BotContext<'_>,
+    #[description = "Staff-only note for the log (leave blank to open a form)"]
+    #[max_length = 450]
+    reason: Option<String>,
+    #[description = "Channel or thread to flag (defaults to here)"] channel: Option<
+        GenericChannelId,
+    >,
+) -> Result<(), BotError> {
+    if !is_staff_moderator(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only moderators can use this command.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
+    if !channel_in_guild(ctx, guild_id, target_channel).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Please pick a channel or thread in this server.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ctx.defer_ephemeral().await?;
+        let reply = execute_yellow_flag(ctx, guild_id, target_channel, r).await?;
+        ctx.say(reply).await?;
+        return Ok(());
+    }
+
+    if let Some((modal_sub, modal_reason, _)) =
+        prompt_flag_modal(ctx, guild_id, target_channel, false).await?
+    {
+        let reply = match execute_yellow_flag(ctx, guild_id, target_channel, &modal_reason).await {
+            Ok(msg) => msg,
+            Err(err) => {
+                error!(error = %err, "Failed to post yellow flag from modal");
+                "Couldn't post the yellow flag right now. Please try again in a moment.".into()
+            }
+        };
+        reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
+    }
+    Ok(())
+}
+
+/// Post an urgent stop notice in chat and alert staff right away.
+#[poise::command(slash_command, guild_only)]
+pub async fn red(
+    ctx: BotContext<'_>,
+    #[description = "Staff-only reason for the alert (leave blank to open a form)"]
+    #[max_length = 450]
+    reason: Option<String>,
+    #[description = "Channel or thread to flag (defaults to here)"] channel: Option<
+        GenericChannelId,
+    >,
+) -> Result<(), BotError> {
+    if !is_staff_moderator(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only moderators can use this command.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
+    if !channel_in_guild(ctx, guild_id, target_channel).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Please pick a channel or thread in this server.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ctx.defer_ephemeral().await?;
+        let reply = execute_red_flag(ctx, guild_id, target_channel, r, true).await?;
+        ctx.say(reply).await?;
+        return Ok(());
+    }
+
+    if let Some((modal_sub, modal_reason, ping_roles)) =
+        prompt_flag_modal(ctx, guild_id, target_channel, true).await?
+    {
+        let reply = match execute_red_flag(ctx, guild_id, target_channel, &modal_reason, ping_roles)
+            .await
+        {
+            Ok(msg) => msg,
+            Err(err) => {
+                error!(error = %err, "Failed to post red flag from modal");
+                "Couldn't post the red flag right now. Please try again in a moment.".into()
+            }
+        };
+        reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
+    }
     Ok(())
 }

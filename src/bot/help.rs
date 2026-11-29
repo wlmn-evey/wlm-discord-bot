@@ -222,7 +222,7 @@ fn render_help_hub<'a>(
         "welcome" => (
             Color::DARK_GREEN,
             "## 👋 Welcome Wagon (Staff)",
-            "• `/newmembers [ready_only]` · Browse New In Town members and message counts\n\
+            "• `/newmembers [ready_only]` · Browse New In Town members and graduate them right from the list\n\
              • `/graduate @member [announce]` · Graduate a member from New In Town\n\
              • `/ungraduate @member` · Give New In Town back if someone graduated by mistake"
                 .to_string(),
@@ -231,11 +231,11 @@ fn render_help_hub<'a>(
             let mut lines = Vec::new();
             if perms.is_mod {
                 lines.push("• `/dossier @user` · Full member profile with quick notes, warnings, and timeouts");
-                lines.push("• `/yellow` · `/red` · Post a yellow heads-up or urgent red staff alert");
-                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · View and manage open channel flags");
-                lines.push("• `/warn` · `/delwarn` · `/note` · `/notes` · `/delnote` · `/modlogs`");
+                lines.push("• `/yellow` · `/red` · Post a yellow heads-up or urgent red alert (leave reason blank for a form)");
+                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · View and resolve open channel flags");
+                lines.push("• `/warn` · `/warnings` · `/delwarn` · `/note` · `/notes` · `/delnote` · `/modlogs`");
                 lines.push("• `/approve @member` · Manually approve someone from the waiting room");
-                lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Channel health scores and trends");
+                lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Interactive channel health scores and trends");
             }
             if perms.can_moderate_members {
                 lines.push("• `/timeout` · `/untimeout` · Put a member in timeout or lift it early");

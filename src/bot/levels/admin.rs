@@ -1,7 +1,7 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, CreateEmbed, User};
+use serenity::{Color, CreateAllowedMentions, User};
 
-use crate::bot::moderation::{invoker_display_name, send_mod_log};
+use crate::bot::moderation::{ModLogCard, invoker_display_name, send_mod_log_v2};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::levels::{MAX_USER_XP, XpAdjustment};
@@ -65,30 +65,19 @@ async fn audit_xp_change(
 
     let actor = invoker_display_name(ctx).await;
     let target_name = resolve_target_name(ctx, guild_id, user).await;
-    let embed = CreateEmbed::new()
-        .title("✨ XP Adjusted")
-        .color(Color::from_rgb(99, 102, 241))
-        .field(
-            "Member",
-            format!("{target_name} (<@{}>)", user.id.get()),
-            true,
-        )
-        .field(
-            "Admin",
-            format!("{actor} (<@{}>)", ctx.author().id.get()),
-            true,
-        )
-        .field("Operation", action_label, true)
+    let card = ModLogCard::new("✨ XP Adjusted", Color::from_rgb(99, 102, 241))
+        .field("Member", format!("{target_name} (<@{}>)", user.id.get()))
+        .field("Admin", format!("{actor} (<@{}>)", ctx.author().id.get()))
+        .field("Action", action_label)
         .field(
             "XP / Level",
             format!(
                 "`{} XP` (Lv {}) → **`{} XP`** (Lv {})",
                 adj.old_xp, adj.old_level, adj.new_xp, adj.new_level
             ),
-            false,
         )
-        .field("Reason", reason, false);
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, embed).await;
+        .block("Reason", reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
 }
 
 /// Add, set, or reset a member's server XP (Admin)

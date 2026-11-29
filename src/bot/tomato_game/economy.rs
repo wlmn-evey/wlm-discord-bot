@@ -1,7 +1,17 @@
-use chrono::Utc;
-use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, Member};
+use std::time::Duration;
 
+use chrono::Utc;
+use futures_util::StreamExt;
+use poise::serenity_prelude as serenity;
+use serenity::{
+    ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
+    CreateComponent, Member,
+};
+
+use crate::bot::ui::{
+    V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, send_v2_deferred,
+    spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component,
+};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::{
@@ -9,61 +19,29 @@ use crate::db::tomato::{
     LootboxRollResult, STARTER_COINS,
 };
 
-use super::{
-    DODGE_COINS, LOOTBOX_COST, TomatoKind, ensure_configured_guild, roll_range, roll_unit,
-};
+use super::lootbox::{render_lootbox_reveal_card, render_pity_bar, roll_and_sort_lootboxes};
+use super::{LOOTBOX_COST, TomatoKind, ensure_configured_guild, roll_range, roll_unit};
 
-/// See Tomato Game rules, items, streaks, duels, and lootbox odds
-#[poise::command(slash_command, guild_only, rename = "tomato-info")]
-pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
-        return Ok(());
+const WALLET_IDLE_SECS: u64 = 120;
+
+fn render_weekly_streak_bar(streak: i64) -> String {
+    let day_in_cycle = if streak <= 0 {
+        0
+    } else {
+        let rem = (streak % 7) as usize;
+        if rem == 0 { 7 } else { rem }
+    };
+    let mut parts = Vec::with_capacity(7);
+    for i in 1..=7 {
+        if i == 7 {
+            parts.push(if day_in_cycle == 7 { "🎁" } else { "📦" });
+        } else if i <= day_in_cycle {
+            parts.push("🔥");
+        } else {
+            parts.push("⬜");
+        }
     }
-    let embed = CreateEmbed::new()
-        .title("🍅 Tomato Game Guide")
-        .description(
-            "Toss tomatoes at friends, pull off lightning-fast **Perfect Catches**, start live **Throw Back!** food fights, and face off in **High-Noon Duels**!",
-        )
-        .color(Color::RED)
-        .field(
-            "Getting Started & Earning Coins",
-            format!(
-                "• `/claim` · Free starter pack: **5 Regular Tomatoes + {STARTER_COINS} coins**\n\
-                 • `/daily` · **75–125 coins** every {DAILY_COOLDOWN_HOURS}h + **+10/day streak bonus** (up to +100, 48h grace) & a **free bonus lootbox every 7 days!**\n\
-                 • Chatting (5+ words, 45s cooldown) drops **15–35 coins** or a free lootbox every 15–30 messages!"
-            ),
-            false,
-        )
-        .field(
-            format!(
-                "Lootboxes (`/lootbox` · {LOOTBOX_COST} coins, Golden guaranteed every {GOLDEN_PITY_THRESHOLD})"
-            ),
-            "• **55%** 🍅 Regular Tomato (8s dodge, +15 coins on hit)\n\
-             • **22%** 🤢 Rotten Tomato (5s dodge, 10% backfire, +25 coins)\n\
-             • **11%** 🌶️ Spicy Tomato (4s dodge, +35 coins)\n\
-             • **7%** 🎲 Mystery Tomato (7s dodge, 5 chaotic wildcard outcomes!)\n\
-             • **5%** ✨ Golden Tomato (8s dodge, +75 coins)",
-            false,
-        )
-        .field(
-            "Reflexes, Streaks & Shop",
-            format!(
-                "• **⚡ Perfect Catch (≤1.75s):** Snatch an incoming tomato out of mid-air and **keep it in your bag**!\n\
-                 • **💨 Dodge:** Earn **+{DODGE_COINS} coins** and build your Dodge Streak.\n\
-                 • **🔥 Hot-Hand Streak:** 3+ consecutive hits earn **+5 to +25 bonus coins**!\n\
-                 • **🍅 Throw Back!:** Click the button after any throw to launch an instant food-fight volley.\n\
-                 • **☂️ `/tomato-shop`:** Buy **Tomato Umbrellas** (passive splat block), Regular 3-Packs, or Mystery Tomatoes.\n\
-                 • **🤠 `/tomato-duel`:** Quick-draw showdown with optional coin wagers!"
-            ),
-            false,
-        )
-        .footer(CreateEmbedFooter::new(
-            "Use /inventory, /balance, /tomatostats, /give, /tomatoleaderboard, and /tomato-optout",
-        ));
-
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
-        .await?;
-    Ok(())
+    parts.join("")
 }
 
 /// Claim your starter pack of 5 Regular Tomatoes + 50 Tomato Coins.
@@ -75,14 +53,32 @@ pub async fn claim(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let claimed =
         db::tomato::claim_starter_tomatoes(&ctx.data().pool, ctx.author().id.get()).await?;
-    let msg = if claimed {
-        format!(
-            "🍅 You got **5 Regular Tomatoes** and **{STARTER_COINS} Tomato Coins**! Check `/inventory` to see your bag or `/tomato` to toss one."
-        )
+    let card = if claimed {
+        vec![container(
+            Color::DARK_GREEN,
+            vec![
+                text("## 🍅 Starter Pack Claimed!"),
+                divider(),
+                text(format!(
+                    "You got **5× Regular Tomatoes** and **{STARTER_COINS} Tomato Coins**!"
+                )),
+                text(
+                    "-# Check `/inventory` to see your bag, or `/tomato` to toss one at a friend.",
+                ),
+            ],
+        )]
     } else {
-        "You already claimed your starter pack! Grab coins with `/daily`, or stock up with `/lootbox` and `/tomato-shop`.".to_string()
+        vec![container(
+            Color::DARK_GREY,
+            vec![
+                text("## 🍅 Starter Pack Already Claimed"),
+                text(
+                    "You've already grabbed your starter pack! Pick up coins with `/daily`, or stock up with `/lootbox` and `/tomato-shop`.",
+                ),
+            ],
+        )]
     };
-    ctx.say(msg).await?;
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
 
@@ -93,18 +89,19 @@ pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
     ctx.defer_ephemeral().await?;
+    let uid = ctx.author().id.get();
     let base_roll = roll_range(75, 125);
     let bonus_roll = roll_unit();
     let outcome = db::tomato::process_daily_claim_with_bonus(
         &ctx.data().pool,
-        ctx.author().id.get(),
+        uid,
         base_roll,
         Utc::now(),
         bonus_roll,
     )
     .await?;
 
-    let msg = match outcome {
+    match outcome {
         DailyClaimResult::Claimed {
             reward,
             streak_bonus,
@@ -118,48 +115,66 @@ pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
             } else {
                 String::new()
             };
-            let weekly_note = match weekly_bonus_item {
+            let weekly_bar = render_weekly_streak_bar(streak);
+            let weekly_line = match weekly_bonus_item {
                 Some(item) => {
                     let emoji = TomatoKind::from_item_name(item)
                         .map(|k| k.emoji())
                         .unwrap_or("🍅");
                     format!(
-                        "\n🎁 **7-Day Streak Milestone!** You scored a free bonus lootbox containing {emoji} **{item}**!"
+                        "🎁 **7-Day Milestone!** You scored a free bonus box with {emoji} **{item}**!"
                     )
                 }
                 None => {
                     let days_left = 7 - (streak % 7);
-                    format!(" · {days_left}d until free bonus box")
+                    let day_word = if days_left == 1 { "day" } else { "days" };
+                    format!("{weekly_bar} · **{days_left} {day_word}** until your free bonus box")
                 }
             };
-            format!(
-                "🎉 You got **{reward} Tomato Coins**{bonus_note}!\n\
-                 🔥 Daily Streak: **Day {streak}** (Best: {best_streak}){weekly_note}\n\
-                 💰 New balance: **{new_balance} coins**."
-            )
+            let bal_word = if new_balance == 1 { "coin" } else { "coins" };
+            let card = vec![container(
+                Color::GOLD,
+                vec![
+                    text(format!(
+                        "## ☀️ Daily Reward Claimed!\nYou picked up **{reward} Tomato Coins**{bonus_note}!"
+                    )),
+                    divider(),
+                    text(format!(
+                        "🔥 **Daily Streak:** Day **{streak}** *(Best: {best_streak})*\n{weekly_line}\n💰 **Balance:** **{new_balance} {bal_word}**"
+                    )),
+                    text(
+                        "-# Spend coins in `/lootbox` or `/tomato-shop`, or check `/balance` anytime.",
+                    ),
+                ],
+            )];
+            send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         }
         DailyClaimResult::OnCooldown {
             next_available_unix,
             ..
         } => {
-            format!("⏳ You can claim your next daily reward <t:{next_available_unix}:R>.")
+            let card = vec![container(
+                Color::DARK_GREY,
+                vec![
+                    text("## ⏳ Daily Reward Cooling Down"),
+                    text(format!(
+                        "You can grab your next daily reward **<t:{next_available_unix}:R>**."
+                    )),
+                ],
+            )];
+            send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         }
-    };
-
-    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
-        .await?;
+    }
     Ok(())
 }
 
-/// Check your Tomato Coin balance, daily streak, and Golden pity progress.
-#[poise::command(slash_command, guild_only)]
-pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
-        return Ok(());
-    }
-    ctx.defer_ephemeral().await?;
+async fn render_balance_card<'a>(
+    pool: &sqlx::SqlitePool,
+    uid: u64,
+    controls: Option<(&str, &str)>,
+) -> Result<(Vec<CreateComponent<'a>>, i64, bool), BotError> {
     let now = Utc::now();
-    let stats = db::tomato::get_stats(&ctx.data().pool, ctx.author().id.get()).await?;
+    let stats = db::tomato::get_stats(pool, uid).await?;
     let coins = stats.as_ref().map(|s| s.coins).unwrap_or(0);
     let streak = stats
         .as_ref()
@@ -169,122 +184,209 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
     let can_buy = coins / LOOTBOX_COST;
     let lootbox_hint = if can_buy > 0 {
         let box_word = if can_buy == 1 { "lootbox" } else { "lootboxes" };
-        format!("Enough for **{can_buy}** {box_word} with `/lootbox`, or check out `/tomato-shop`.")
+        format!("Enough for **{can_buy}** {box_word}, or browse `/tomato-shop`.")
     } else {
-        format!("Lootboxes cost {LOOTBOX_COST} coins. Run `/daily` or dodge tomatoes to earn more!")
+        format!(
+            "Lootboxes cost {LOOTBOX_COST} coins. Claim `/daily` or dodge tomatoes to earn more!"
+        )
     };
-    let daily_status = match stats
+    let (daily_ready, daily_status) = match stats
         .as_ref()
         .and_then(|s| s.last_daily_claim.as_deref())
         .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
     {
         Some(last) => {
             let next_at = last.with_timezone(&Utc) + chrono::Duration::hours(DAILY_COOLDOWN_HOURS);
-            if next_at <= Utc::now() {
-                "Daily reward: **Ready now** (`/daily`)!".to_string()
+            if next_at <= now {
+                (true, "Daily reward: **Ready now!**".to_string())
             } else {
-                format!("Next `/daily` available **<t:{}:R>**.", next_at.timestamp())
+                (
+                    false,
+                    format!("Next daily reward **<t:{}:R>**.", next_at.timestamp()),
+                )
             }
         }
-        None => "Daily reward: **Ready now** (`/daily`)!".to_string(),
+        None => (true, "Daily reward: **Ready now!**".to_string()),
     };
-    ctx.send(
-        poise::CreateReply::default()
-            .content(format!(
-                "💰 You have **{coins} Tomato Coins**. {lootbox_hint}\n\
-                 ⏰ {daily_status} · 🔥 Streak: **Day {streak}** · ✨ Golden Pity: **{pity}/{GOLDEN_PITY_THRESHOLD}**"
-            ))
-            .ephemeral(true),
-    )
-    .await?;
-    Ok(())
+
+    let pity_bar = render_pity_bar(pity);
+    let coin_word = if coins == 1 {
+        "Tomato Coin"
+    } else {
+        "Tomato Coins"
+    };
+    let mut children = vec![
+        text(format!(
+            "## 💰 Tomato Wallet\n**{coins} {coin_word}** · {lootbox_hint}"
+        )),
+        divider(),
+        text(format!(
+            "⏰ {daily_status}\n🔥 **Daily Streak:** Day **{streak}**\n✨ **Golden Pity:** `{pity_bar}` **{pity}/{GOLDEN_PITY_THRESHOLD}**"
+        )),
+    ];
+
+    if let Some((daily_id, box_id)) = controls {
+        let mut btns = Vec::new();
+        if daily_ready {
+            btns.push(
+                CreateButton::new(daily_id.to_string())
+                    .label("Claim Daily")
+                    .emoji(unicode_emoji("☀️"))
+                    .style(ButtonStyle::Success),
+            );
+        }
+        if coins >= LOOTBOX_COST {
+            btns.push(
+                CreateButton::new(box_id.to_string())
+                    .label(format!("Open 1 Lootbox ({LOOTBOX_COST}c)"))
+                    .emoji(unicode_emoji("🎁"))
+                    .style(ButtonStyle::Primary),
+            );
+        }
+        if !btns.is_empty() {
+            children.push(divider());
+            children.push(button_row(btns));
+            children.push(text("-# Buttons expire after 2m."));
+        }
+    } else {
+        children.push(text(
+            "-# Run `/balance` again for quick actions, or `/inventory` to see your bag.",
+        ));
+    }
+
+    Ok((vec![container(Color::GOLD, children)], coins, daily_ready))
 }
 
-/// Open tomato lootboxes (100 coins each, Golden guaranteed every 15!)
-#[poise::command(slash_command, guild_only, user_cooldown = 3)]
-pub async fn lootbox(
-    ctx: BotContext<'_>,
-    #[description = "Number of lootboxes to open (1–25, defaults to 1)"]
-    #[min = 1]
-    #[max = 25]
-    count: Option<i64>,
-) -> Result<(), BotError> {
+/// Check your Tomato Coin balance, daily streak, and Golden pity progress.
+#[poise::command(slash_command, guild_only)]
+pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !ensure_configured_guild(ctx).await? {
         return Ok(());
     }
     ctx.defer_ephemeral().await?;
-    let qty = count.unwrap_or(1).clamp(1, 25);
-    let total_cost = qty * LOOTBOX_COST;
-    let rolls: Vec<f64> = (0..qty).map(|_| roll_unit()).collect();
 
-    let result = db::tomato::purchase_lootboxes_with_pity(
-        &ctx.data().pool,
-        ctx.author().id.get(),
-        LOOTBOX_COST,
-        &rolls,
-    )
-    .await?;
+    let uid = ctx.author().id.get();
+    let inv_id = ctx.id();
+    let daily_id = format!("bal_daily_{inv_id}");
+    let box_id = format!("bal_lbox_{inv_id}");
+    let state = ctx.data();
 
-    match result {
-        LootboxRollResult::Purchased {
-            mut items,
-            new_balance,
-            new_pity,
-        } => {
-            items.sort_by(|a, b| {
-                let ra = TomatoKind::from_item_name(a.0)
-                    .map(|k| k.rarity_rank())
-                    .unwrap_or(0);
-                let rb = TomatoKind::from_item_name(b.0)
-                    .map(|k| k.rarity_rank())
-                    .unwrap_or(0);
-                rb.cmp(&ra).then_with(|| a.0.cmp(b.0))
-            });
+    let (card, coins, daily_ready) =
+        render_balance_card(&state.pool, uid, Some((&daily_id, &box_id))).await?;
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
 
-            let best_kind = items
-                .first()
-                .and_then(|(name, _)| TomatoKind::from_item_name(name))
-                .unwrap_or(TomatoKind::Regular);
+    if !daily_ready && coins < LOOTBOX_COST {
+        return Ok(());
+    }
 
-            let title = if qty == 1 {
-                format!("🎁 Lootbox Opened ({}!)", best_kind.rarity_label())
-            } else {
-                format!("🎁 Opened {qty} Lootboxes!")
-            };
+    let caller_id = ctx.author().id;
+    let (d_f, b_f) = (daily_id.clone(), box_id.clone());
+    let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .filter(move |i| {
+            let cid = i.data.custom_id.as_str();
+            cid == d_f || cid == b_f
+        })
+        .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
+        .stream();
 
-            let desc = items
-                .iter()
-                .map(|(name, n)| {
-                    let kind = TomatoKind::from_item_name(name);
-                    let emoji = kind.map(|k| k.emoji()).unwrap_or("🍅");
-                    let rarity = kind.map(|k| k.rarity_label()).unwrap_or("Item");
-                    format!("{emoji} **{n}× {name}** *({rarity})*")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            let embed = CreateEmbed::new()
-                .title(title)
-                .description(desc)
-                .color(best_kind.embed_color())
-                .footer(CreateEmbedFooter::new(format!(
-                    "✨ Golden Pity: {new_pity}/{GOLDEN_PITY_THRESHOLD} · Remaining balance: {new_balance} coins"
-                )));
-
-            ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
-                .await?;
+    loop {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(WALLET_IDLE_SECS);
+        let click = tokio::select! {
+            _ = state.shutdown.cancelled() => None,
+            res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+        };
+        let Some(comp) = click else {
+            break;
+        };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
         }
-        LootboxRollResult::InsufficientFunds { current_balance } => {
-            let box_word = if qty == 1 { "lootbox" } else { "lootboxes" };
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "Not enough coins! Opening {qty} {box_word} costs **{total_cost} coins**, and you have **{current_balance}**."
-                    ))
-                    .ephemeral(true),
+        if comp.user.id != caller_id {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "Run `/balance` to check your own wallet!",
+            );
+            continue;
+        }
+        let cid = comp.data.custom_id.as_str();
+        if cid == daily_id {
+            let outcome = db::tomato::process_daily_claim_with_bonus(
+                &state.pool,
+                uid,
+                roll_range(75, 125),
+                Utc::now(),
+                roll_unit(),
             )
-            .await?;
+            .await;
+            let notice = match outcome {
+                Ok(DailyClaimResult::Claimed {
+                    reward,
+                    streak,
+                    weekly_bonus_item,
+                    ..
+                }) => match weekly_bonus_item {
+                    Some(item) => format!(
+                        "☀️ Claimed **{reward} coins** (Day {streak}) + **7-Day Bonus {item}**!"
+                    ),
+                    None => format!("☀️ Claimed **{reward} coins** (Day {streak} streak)!"),
+                },
+                Ok(DailyClaimResult::OnCooldown {
+                    next_available_unix,
+                    ..
+                }) => format!("⏳ Daily reward is ready again <t:{next_available_unix}:R>."),
+                Err(_) => "Couldn't claim your daily right now. Try again in a moment!".into(),
+            };
+            spawn_ephemeral_click_notice(ctx.serenity_context().http.clone(), comp, notice);
+            if let Ok((updated, _, _)) =
+                render_balance_card(&state.pool, uid, Some((&daily_id, &box_id))).await
+            {
+                edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+            }
+        } else if cid == box_id {
+            match roll_and_sort_lootboxes(&state.pool, uid, 1).await {
+                Ok(LootboxRollResult::Purchased {
+                    items,
+                    new_balance,
+                    new_pity,
+                }) => {
+                    let reveal = render_lootbox_reveal_card(1, &items, new_balance, new_pity, None);
+                    let _ = update_v2_component(
+                        ctx.http(),
+                        &comp,
+                        reveal,
+                        CreateAllowedMentions::new(),
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Ok(LootboxRollResult::InsufficientFunds { current_balance }) => {
+                    spawn_ephemeral_click_notice(
+                        ctx.serenity_context().http.clone(),
+                        comp,
+                        format!(
+                            "Not enough coins! A lootbox costs **{LOOTBOX_COST} coins**, and you have **{current_balance}**."
+                        ),
+                    );
+                    if let Ok((updated, _, _)) =
+                        render_balance_card(&state.pool, uid, Some((&daily_id, &box_id))).await
+                    {
+                        edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+                    }
+                }
+                Err(_) => {
+                    spawn_ephemeral_click_notice(
+                        ctx.serenity_context().http.clone(),
+                        comp,
+                        "Couldn't open a lootbox right now. Try again in a moment!",
+                    );
+                }
+            }
         }
+    }
+
+    if let Ok((final_card, _, _)) = render_balance_card(&state.pool, uid, None).await {
+        edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     }
     Ok(())
 }
@@ -328,7 +430,9 @@ pub async fn give(
     {
         ctx.send(
             poise::CreateReply::default()
-                .content("You're opted out of the Tomato Game. Run `/tomato-optout` first to jump back in!")
+                .content(
+                    "You're opted out of the Tomato Game. Run `/tomato-optout` first to jump back in!",
+                )
                 .ephemeral(true),
         )
         .await?;
@@ -365,13 +469,19 @@ pub async fn give(
         .await?
     {
         CoinTransferResult::Transferred { .. } => {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "💸 **{sender_name}** sent **{amount} Tomato Coins** to <@{}>!",
-                        recipient.user.id.get(),
-                    ))
-                    .allowed_mentions(CreateAllowedMentions::new().users(vec![recipient.user.id])),
+            ctx.defer().await?;
+            let coin_word = if amount == 1 { "Coin" } else { "Coins" };
+            let card = vec![container(
+                Color::GOLD,
+                vec![text(format!(
+                    "### 💸 Coin Gift!\n**{sender_name}** sent **{amount} Tomato {coin_word}** to <@{}>!",
+                    recipient.user.id.get()
+                ))],
+            )];
+            send_v2_deferred(
+                ctx,
+                card,
+                CreateAllowedMentions::new().users(vec![recipient.user.id]),
             )
             .await?;
         }

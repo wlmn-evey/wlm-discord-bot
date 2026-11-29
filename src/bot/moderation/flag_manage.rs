@@ -1,14 +1,13 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateEmbed};
+use serenity::Color;
 
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::warnings::WarningFilter;
 use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
 
-use super::auth::{
-    is_staff_moderator, resolve_item_button_row, send_mod_log, send_mod_log_with_components,
-};
+use super::auth::is_staff_moderator;
+use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2};
 
 async fn autocomplete_flags_by_state<'a>(
     ctx: BotContext<'a>,
@@ -115,6 +114,17 @@ pub async fn resolve_flag(
     } else {
         ("Flag", "flag")
     };
+    if !super::flag_resolve_modal::can_actor_resolve_warning(
+        ctx.cache(),
+        &ctx.data(),
+        guild_id,
+        ctx.author().id,
+        &existing,
+    ) {
+        ctx.say("You can't resolve your own warning. Ask another moderator to review it.")
+            .await?;
+        return Ok(());
+    }
     if !existing.is_active {
         ctx.say(format!("{kind} **#{id}** is already resolved."))
             .await?;
@@ -160,25 +170,19 @@ pub async fn resolve_flag(
     )
     .await?;
 
-    let mut log_embed = CreateEmbed::new()
-        .title(format!("✅ {kind} #{id} Resolved"))
-        .color(Color::DARK_GREEN)
-        .field("Resolved By", format!("<@{}>", ctx.author().id.get()), true)
-        .field(
-            "Original Reason",
-            normalize_reason(&existing.reason, 400),
-            false,
-        );
+    let mut log_card = ModLogCard::new(format!("✅ {kind} #{id} Resolved"), Color::DARK_GREEN)
+        .field("Resolved By", format!("<@{}>", ctx.author().id.get()));
     if let Some(uid) = target_uid {
-        log_embed = log_embed.field("Member", format!("<@{uid}>"), true);
+        log_card = log_card.field("Member", format!("<@{uid}>"));
     }
     if let Some(cid) = target_cid {
-        log_embed = log_embed.field("Channel", format!("<#{cid}>"), true);
+        log_card = log_card.field("Channel", format!("<#{cid}>"));
     }
+    log_card = log_card.field("Original Reason", normalize_reason(&existing.reason, 400));
     if let Some(n) = &cleaned_note {
-        log_embed = log_embed.field("Resolution Note", n, false);
+        log_card = log_card.block("Resolution Note", n);
     }
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     ctx.say(format!("✅ Marked {kind_lower} **#{id}** as resolved."))
         .await?;
@@ -256,31 +260,19 @@ pub async fn reopen_flag(
     )
     .await?;
 
-    let mut log_embed = CreateEmbed::new()
-        .title(format!("🔁 {kind} #{id} Reopened"))
-        .color(Color::ORANGE)
-        .field("Reopened By", format!("<@{}>", ctx.author().id.get()), true);
+    let mut log_card = ModLogCard::new(format!("🔁 {kind} #{id} Reopened"), Color::ORANGE)
+        .field("Reopened By", format!("<@{}>", ctx.author().id.get()));
     if let Some(uid) = target_uid {
-        log_embed = log_embed.field("Member", format!("<@{uid}>"), true);
+        log_card = log_card.field("Member", format!("<@{uid}>"));
     }
     if let Some(cid) = target_cid {
-        log_embed = log_embed.field("Channel", format!("<#{cid}>"), true);
+        log_card = log_card.field("Channel", format!("<#{cid}>"));
     }
-    log_embed = log_embed
-        .field(
-            "Original Reason",
-            normalize_reason(&existing.reason, 400),
-            false,
-        )
-        .field("Details", &note, false);
-    send_mod_log_with_components(
-        ctx.http(),
-        &ctx.data(),
-        guild_id,
-        log_embed,
-        vec![resolve_item_button_row(id, existing.user_id.is_some())],
-    )
-    .await;
+    log_card = log_card
+        .field("Original Reason", normalize_reason(&existing.reason, 400))
+        .block("Details", &note)
+        .button(resolve_item_button(id, existing.user_id.is_some()));
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     ctx.say(format!("🔁 Reopened {kind_lower} **#{id}**."))
         .await?;

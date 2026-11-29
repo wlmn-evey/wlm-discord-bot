@@ -1,4 +1,5 @@
 mod commands;
+mod newmembers;
 mod tasks;
 
 use poise::serenity_prelude as serenity;
@@ -9,7 +10,8 @@ use crate::bot::BotContext;
 use crate::db;
 use crate::state::AppState;
 
-pub use commands::{graduate, newmembers, ungraduate};
+pub use commands::{graduate, ungraduate};
+pub use newmembers::newmembers;
 pub use tasks::{
     SuggestReportError, run_suggest_graduates_once, spawn_graduation_queue_task,
     spawn_suggest_graduates_task,

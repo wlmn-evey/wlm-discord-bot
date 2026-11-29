@@ -1,20 +1,28 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, CreateMessage, Member, User,
+    ButtonStyle, Color, CreateButton, CreateComponent, CreateSelectMenu, CreateSelectMenuKind,
+    CreateSelectMenuOption, GuildId, Member, User,
 };
 
+use crate::bot::ui::{
+    button_row, container, defer_modal_ephemeral, divider, open_command_modal, pagination_row,
+    reply_modal_ephemeral, safe_v2_text, section_thumb, select_row, text, unicode_emoji,
+};
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::warnings::{FlagType, WarningFilter};
+use crate::db::warnings::{FlagType, WarningFilter, WarningRow};
 use crate::serde_snowflake::{
     format_discord_timestamp, from_db_id, normalize_reason, truncate_chars,
 };
 
 use super::auth::{
-    check_hierarchy, is_staff_moderator, resolve_warning_button_row, send_mod_log,
-    send_mod_log_with_components,
+    check_hierarchy, is_staff_moderator, member_is_staff_moderator, resolve_live_member,
 };
+use super::dossier_warn::{build_warn_modal_with_defaults, execute_warn_modal};
 use super::flag_manage::autocomplete_all_flags;
+use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2, send_warning_dm_v2};
+
+const WARN_MODAL_WAIT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum WarningSeverity {
@@ -38,10 +46,12 @@ impl From<WarningSeverity> for FlagType {
 pub async fn warn(
     ctx: BotContext<'_>,
     #[description = "Member to warn"] member: Member,
-    #[description = "How serious the warning is"] severity: WarningSeverity,
-    #[description = "Why you're warning them"]
+    #[description = "How serious (leave blank to open the full warning form)"] severity: Option<
+        WarningSeverity,
+    >,
+    #[description = "Why you're warning them (leave blank to open the form)"]
     #[max_length = 450]
-    reason: String,
+    reason: Option<String>,
     #[description = "Send them a DM notice (default: true)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
@@ -65,244 +75,143 @@ pub async fn warn(
         .await?;
         return Ok(());
     }
-
     if let Err(msg) = check_hierarchy(ctx, guild_id, &member).await {
         ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
             .await?;
         return Ok(());
     }
 
-    ctx.defer_ephemeral().await?;
+    let cleaned_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(sev), Some(raw_reason)) = (severity, cleaned_reason) {
+        ctx.defer_ephemeral().await?;
 
-    let safe_reason = normalize_reason(&reason, 450);
-    let flag_type: FlagType = severity.into();
-    let warn_id = db::warnings::add_user_warning(
-        &ctx.data().pool,
-        guild_id.get(),
-        member.user.id.get(),
-        Some(ctx.channel_id().get()),
-        ctx.author().id.get(),
-        &safe_reason,
-        flag_type,
-    )
-    .await?;
+        let safe_reason = normalize_reason(raw_reason, 450);
+        let flag_type: FlagType = sev.into();
+        let warn_id = db::warnings::add_user_warning(
+            &ctx.data().pool,
+            guild_id.get(),
+            member.user.id.get(),
+            Some(ctx.channel_id().get()),
+            ctx.author().id.get(),
+            &safe_reason,
+            flag_type,
+        )
+        .await?;
 
-    let (total_warns, active_warns) =
-        db::warnings::count_user_warnings(&ctx.data().pool, guild_id.get(), member.user.id.get())
-            .await
-            .unwrap_or((1, 1));
+        let (total_warns, active_warns) = db::warnings::count_user_warnings(
+            &ctx.data().pool,
+            guild_id.get(),
+            member.user.id.get(),
+        )
+        .await
+        .unwrap_or((1, 1));
 
-    db::moderation::record_action(
-        &ctx.data().pool,
-        guild_id.get(),
-        &format!("warn_{}", flag_type.as_str()),
-        Some(member.user.id.get()),
-        Some(ctx.channel_id().get()),
-        ctx.author().id.get(),
-        &safe_reason,
-    )
-    .await?;
+        db::moderation::record_action(
+            &ctx.data().pool,
+            guild_id.get(),
+            &format!("warn_{}", flag_type.as_str()),
+            Some(member.user.id.get()),
+            Some(ctx.channel_id().get()),
+            ctx.author().id.get(),
+            &safe_reason,
+        )
+        .await?;
 
-    let guild_name = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
-
-    let (dm_color, dm_title, dm_intro) = match flag_type {
-        FlagType::Yellow => (
-            Color::from_rgb(250, 204, 21),
-            format!("Yellow Warning from {guild_name}"),
-            format!("The staff team in **{guild_name}** sent you a gentle warning."),
-        ),
-        FlagType::Red => (
-            Color::RED,
-            format!("Red Warning from {guild_name}"),
-            format!("The staff team in **{guild_name}** sent you a serious warning."),
-        ),
-    };
-
-    let should_notify = notify.unwrap_or(true);
-    let dm_status = if !should_notify {
-        "Skipped"
-    } else {
-        let dm_embed = CreateEmbed::new()
-            .title(dm_title)
-            .description(format!("{dm_intro}\n\n**Reason:** {safe_reason}"))
-            .color(dm_color);
-        let sent = match member.user.id.create_dm_channel(ctx.http()).await {
-            Ok(dm) => dm
-                .id
-                .widen()
-                .send_message(ctx.http(), CreateMessage::new().embed(dm_embed))
-                .await
-                .is_ok(),
-            Err(_) => false,
+        let guild_name = ctx
+            .cache()
+            .guild(guild_id)
+            .map(|g| g.name.to_string())
+            .unwrap_or_else(|| "the server".to_string());
+        let dm_color = match flag_type {
+            FlagType::Yellow => Color::from_rgb(250, 204, 21),
+            FlagType::Red => Color::RED,
         };
-        if sent {
+        let dm_status = if !notify.unwrap_or(true) {
+            "Skipped"
+        } else if send_warning_dm_v2(
+            ctx.http(),
+            member.user.id,
+            &guild_name,
+            flag_type,
+            &safe_reason,
+        )
+        .await
+        {
             "DM sent"
         } else {
             "Couldn't DM (DMs off)"
-        }
-    };
+        };
 
-    let log_embed = CreateEmbed::new()
-        .title(format!("⚠️ Member Warned (#{warn_id})"))
-        .color(dm_color)
-        .field("Member", format!("<@{}>", member.user.id.get()), true)
-        .field("Severity", flag_type.as_str().to_uppercase(), true)
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
-        .field(
-            "Warning History",
-            format!("{active_warns} active · {total_warns} total"),
-            true,
-        )
-        .field("DM Notice", dm_status, true)
-        .field("Reason", &safe_reason, false);
-    send_mod_log_with_components(
-        ctx.http(),
-        &ctx.data(),
-        guild_id,
-        log_embed,
-        vec![resolve_warning_button_row(warn_id)],
-    )
-    .await;
+        let log_card = ModLogCard::new(format!("⚠️ Member Warned (#{warn_id})"), dm_color)
+            .field("Member", format!("<@{}>", member.user.id.get()))
+            .field("Severity", flag_type.as_str().to_uppercase())
+            .field("Moderator", format!("<@{}>", ctx.author().id.get()))
+            .field(
+                "Warning History",
+                format!("{active_warns} active · {total_warns} total"),
+            )
+            .field("DM Notice", dm_status)
+            .block("Reason", &safe_reason)
+            .button(resolve_item_button(warn_id, true));
+        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
-    let reply = if active_warns >= 3 {
-        format!(
-            "Logged **{}** warning **#{warn_id}** for **{}** · {dm_status}. ⚠️ Heads up: they now have **{active_warns} active** ({total_warns} total) warnings.",
-            flag_type.as_str(),
-            member.display_name()
-        )
-    } else {
-        format!(
-            "Logged **{}** warning **#{warn_id}** for **{}** · {dm_status} · {active_warns} active / {total_warns} total.",
-            flag_type.as_str(),
-            member.display_name()
-        )
-    };
-
-    ctx.say(reply).await?;
-    Ok(())
-}
-
-/// Check your own warnings, or look up anyone's if you're a moderator.
-#[poise::command(slash_command, guild_only)]
-pub async fn warnings(
-    ctx: BotContext<'_>,
-    #[description = "Who to check (mods only; defaults to you)"] user: Option<User>,
-    #[description = "Page number (10 per page)"]
-    #[min = 1]
-    #[max = 100]
-    page: Option<i64>,
-) -> Result<(), BotError> {
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
-
-    let is_mod = is_staff_moderator(ctx).await;
-    if let Some(ref target) = user
-        && target.id != ctx.author().id
-        && !is_mod
-    {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("You can only view your own warnings.")
-                .ephemeral(true),
-        )
-        .await?;
+        let reply = if active_warns >= 3 {
+            format!(
+                "Logged **{}** warning **#{warn_id}** for **{}** · {dm_status}. ⚠️ Heads up: they now have **{active_warns} active** ({total_warns} total) warnings.",
+                flag_type.as_str(),
+                member.display_name()
+            )
+        } else {
+            format!(
+                "Logged **{}** warning **#{warn_id}** for **{}** · {dm_status} · {active_warns} active / {total_warns} total.",
+                flag_type.as_str(),
+                member.display_name()
+            )
+        };
+        ctx.say(reply).await?;
         return Ok(());
     }
 
-    ctx.defer_ephemeral().await?;
-
-    let target_id = user
-        .as_ref()
-        .map(|u| u.id)
-        .unwrap_or_else(|| ctx.author().id);
-    let display_name = ctx
-        .cache()
-        .guild(guild_id)
-        .and_then(|g| {
-            g.members
-                .get(&target_id)
-                .map(|m| m.display_name().to_string())
-        })
-        .unwrap_or_else(|| {
-            user.as_ref()
-                .map(|u| u.display_name().to_string())
-                .unwrap_or_else(|| ctx.author().display_name().to_string())
-        });
-
-    let page_num = page.unwrap_or(1).clamp(1, 100);
-    let per_page = 10i64;
-    let offset = (page_num - 1) * per_page;
-
-    let (rows, total) = db::warnings::list_warnings_filtered(
-        &ctx.data().pool,
-        guild_id.get(),
-        &WarningFilter {
-            user_id: Some(target_id.get()),
-            limit: per_page,
-            offset,
-            ..Default::default()
-        },
-    )
-    .await?;
-    let total_pages = ((total + per_page - 1) / per_page).max(1);
-
-    let description = if rows.is_empty() {
-        if page_num == 1 {
-            format!("**{display_name}** doesn't have any warnings.")
-        } else {
-            format!("No warnings on page {page_num} (out of {total_pages}).")
-        }
-    } else {
-        let joined = rows
-            .iter()
-            .map(|w| {
-                let status = if w.is_active { "ACTIVE" } else { "RESOLVED" };
-                let ts = format_discord_timestamp(&w.created_at);
-                let mod_info = if is_mod {
-                    format!(" · by <@{}>", w.moderator_id)
-                } else {
-                    String::new()
-                };
-                let res_info = match (&w.resolved_by, &w.resolution_note) {
-                    (Some(rb), Some(note)) if is_mod => {
-                        format!("\n  ↳ Resolved by <@{rb}>: _{}_", truncate_chars(note, 120))
-                    }
-                    (Some(rb), None) if is_mod => format!("\n  ↳ Resolved by <@{rb}>"),
-                    _ => String::new(),
-                };
-                format!(
-                    "**#{}** [{} · {}] {ts}{mod_info}: {}{res_info}",
-                    w.id,
-                    w.warning_type.to_uppercase(),
-                    status,
-                    truncate_chars(&w.reason, 200)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        truncate_chars(&joined, 3900)
+    // Open Modals V2 dialog directly when severity or reason is omitted, preserving any pre-filled options.
+    let modal_id = format!("warn_cmd_modal_{}", ctx.id());
+    let default_sev = severity.map(FlagType::from).unwrap_or(FlagType::Yellow);
+    let default_notify = notify.unwrap_or(true);
+    let modal = build_warn_modal_with_defaults(
+        &modal_id,
+        &member.user,
+        default_sev,
+        cleaned_reason,
+        default_notify,
+    );
+    let Some(modal_sub) = open_command_modal(ctx, &modal_id, modal, WARN_MODAL_WAIT_SECS).await?
+    else {
+        return Ok(());
     };
 
-    let embed = CreateEmbed::new()
-        .title(format!("Warnings for {display_name} ({total} total)"))
-        .description(description)
-        .color(Color::ORANGE)
-        .footer(CreateEmbedFooter::new(format!(
-            "Page {page_num} of {total_pages}"
-        )));
+    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
+        return Ok(());
+    }
 
-    ctx.send(
-        poise::CreateReply::default()
-            .embed(embed)
-            .ephemeral(true)
-            .allowed_mentions(CreateAllowedMentions::new()),
-    )
-    .await?;
+    let state = ctx.data();
+    let live_actor =
+        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref()).await;
+    let Some(actor) = live_actor
+        .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+        .filter(|_| modal_sub.guild_id == Some(guild_id))
+    else {
+        reply_modal_ephemeral(
+            ctx.http(),
+            &modal_sub,
+            "Your moderator permissions changed, so nothing was applied.",
+        )
+        .await;
+        return Ok(());
+    };
+
+    let reply = match execute_warn_modal(ctx, guild_id, &member.user, &actor, &modal_sub).await {
+        Ok(msg) | Err(msg) => msg,
+    };
+    reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
     Ok(())
 }
 
@@ -370,27 +279,238 @@ pub async fn delwarn(
     )
     .await?;
 
-    let mut log_embed = CreateEmbed::new()
-        .title(format!("🗑️ {kind} #{id} Deleted"))
-        .color(Color::DARK_GREY)
-        .field("Deleted By", format!("<@{}>", ctx.author().id.get()), true);
+    let mut log_card = ModLogCard::new(format!("🗑️ {kind} #{id} Deleted"), Color::DARK_GREY)
+        .field("Deleted By", format!("<@{}>", ctx.author().id.get()));
     if let Some(uid) = target_uid {
-        log_embed = log_embed.field("Member", format!("<@{uid}>"), true);
+        log_card = log_card.field("Member", format!("<@{uid}>"));
     }
     if let Some(cid) = target_cid {
-        log_embed = log_embed.field("Channel", format!("<#{cid}>"), true);
+        log_card = log_card.field("Channel", format!("<#{cid}>"));
     }
-    log_embed = log_embed.field(
-        "Original Reason",
-        normalize_reason(&deleted.reason, 400),
-        false,
-    );
+    log_card = log_card.field("Original Reason", normalize_reason(&deleted.reason, 400));
     if let Some(rm_reason) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        log_embed = log_embed.field("Removal Reason", truncate_chars(rm_reason, 300), false);
+        log_card = log_card.block("Removal Reason", truncate_chars(rm_reason, 300));
     }
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     ctx.say(format!("🗑️ Deleted {kind_lower} **#{id}**."))
         .await?;
     Ok(())
+}
+
+const WARNINGS_PER_PAGE: i64 = 10;
+
+pub(super) struct WarningsTarget<'a> {
+    pub user: &'a User,
+    pub display_name: &'a str,
+    pub avatar_url: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WarningsView {
+    pub is_mod: bool,
+    pub active_only: Option<bool>,
+    pub page: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WarningsControls<'a> {
+    pub filter_id: &'a str,
+    pub resolve_id: &'a str,
+    pub warn_id: &'a str,
+    pub prev_id: &'a str,
+    pub ind_id: &'a str,
+    pub next_id: &'a str,
+    pub can_warn: bool,
+    pub can_resolve: bool,
+}
+
+pub(super) async fn render_warnings_card<'a>(
+    pool: &sqlx::SqlitePool,
+    guild_id: GuildId,
+    target: &WarningsTarget<'_>,
+    view: WarningsView,
+    controls: Option<WarningsControls<'_>>,
+) -> Result<(Vec<CreateComponent<'a>>, i64, i64, Vec<WarningRow>), BotError> {
+    let WarningsView {
+        is_mod,
+        active_only,
+        page,
+    } = view;
+    let uid = target.user.id.get();
+    let mut current_page = page.max(1);
+    let mut filter = WarningFilter {
+        user_id: Some(uid),
+        active_only,
+        limit: WARNINGS_PER_PAGE,
+        offset: (current_page - 1) * WARNINGS_PER_PAGE,
+        ..Default::default()
+    };
+    let (mut rows, total) =
+        db::warnings::list_warnings_filtered(pool, guild_id.get(), &filter).await?;
+    let total_pages = ((total + WARNINGS_PER_PAGE - 1) / WARNINGS_PER_PAGE).max(1);
+    if current_page > total_pages {
+        current_page = total_pages;
+        filter.offset = (current_page - 1) * WARNINGS_PER_PAGE;
+        rows = db::warnings::list_warnings_filtered(pool, guild_id.get(), &filter)
+            .await?
+            .0;
+    }
+    let (all_total, all_active) = db::warnings::count_user_warnings(pool, guild_id.get(), uid)
+        .await
+        .unwrap_or((total, 0));
+
+    let body = if rows.is_empty() {
+        let qualifier = match active_only {
+            Some(true) => "active ",
+            Some(false) => "resolved ",
+            None => "",
+        };
+        let icon = if active_only == Some(false) {
+            ""
+        } else {
+            "✅ "
+        };
+        format!(
+            "{icon}**{}** doesn't have any {qualifier}warnings.",
+            target.display_name
+        )
+    } else {
+        let joined = rows
+            .iter()
+            .map(|w| {
+                let status = if w.is_active { "ACTIVE" } else { "RESOLVED" };
+                let badge = if w.warning_type.eq_ignore_ascii_case("red") {
+                    "🚨"
+                } else {
+                    "🟨"
+                };
+                let ts = format_discord_timestamp(&w.created_at);
+                let mod_info = if is_mod {
+                    format!(" · by <@{}>", w.moderator_id)
+                } else {
+                    String::new()
+                };
+                let res_info = match (&w.resolved_by, &w.resolution_note) {
+                    (Some(rb), Some(note)) if is_mod => {
+                        format!("\n  ↳ Resolved by <@{rb}>: _{}_", truncate_chars(note, 110))
+                    }
+                    (Some(rb), None) if is_mod => format!("\n  ↳ Resolved by <@{rb}>"),
+                    _ => String::new(),
+                };
+                format!(
+                    "{badge} **#{}** `[{} · {}]` {ts}{mod_info}: {}{res_info}",
+                    w.id,
+                    w.warning_type.to_uppercase(),
+                    status,
+                    truncate_chars(&w.reason, 180)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        safe_v2_text(&joined, 3_100)
+    };
+
+    let accent = if all_active > 0 {
+        Color::ORANGE
+    } else {
+        Color::DARK_GREEN
+    };
+    let mut children = vec![
+        section_thumb(
+            vec![
+                format!("## ⚠️ Warnings: {}", target.display_name),
+                format!(
+                    "`{}` · **{all_active}** active / **{all_total}** total",
+                    target.user.name
+                ),
+            ],
+            target.avatar_url.to_string(),
+            Some("Member avatar".into()),
+        ),
+        divider(),
+        text(body),
+    ];
+
+    if let Some(ctrl) = controls {
+        let filter_opts: Vec<_> = [
+            ("📋 All Warnings", "all", active_only.is_none()),
+            ("⚠️ Active Only", "active", active_only == Some(true)),
+            ("✅ Resolved Only", "resolved", active_only == Some(false)),
+        ]
+        .into_iter()
+        .map(|(lbl, val, sel)| CreateSelectMenuOption::new(lbl, val).default_selection(sel))
+        .collect();
+        children.push(divider());
+        children.push(select_row(
+            CreateSelectMenu::new(
+                ctrl.filter_id.to_string(),
+                CreateSelectMenuKind::String {
+                    options: filter_opts.into(),
+                },
+            )
+            .placeholder("Filter warnings..."),
+        ));
+
+        if is_mod {
+            if ctrl.can_resolve {
+                let active_on_page: Vec<CreateSelectMenuOption<'a>> = rows
+                    .iter()
+                    .filter(|w| w.is_active)
+                    .take(10)
+                    .map(|w| {
+                        let sev = w.warning_type.to_uppercase();
+                        CreateSelectMenuOption::new(
+                            truncate_chars(&format!("#{} [{sev}] {}", w.id, w.reason), 95),
+                            w.id.to_string(),
+                        )
+                        .description("Open resolution form")
+                    })
+                    .collect();
+                if !active_on_page.is_empty() {
+                    children.push(select_row(
+                        CreateSelectMenu::new(
+                            ctrl.resolve_id.to_string(),
+                            CreateSelectMenuKind::String {
+                                options: active_on_page.into(),
+                            },
+                        )
+                        .placeholder("Resolve an active warning..."),
+                    ));
+                }
+            }
+            if ctrl.can_warn {
+                children.push(button_row(vec![
+                    CreateButton::new(ctrl.warn_id.to_string())
+                        .label("Warn Member")
+                        .emoji(unicode_emoji("⚠️"))
+                        .style(ButtonStyle::Danger),
+                ]));
+            }
+        }
+
+        if total_pages > 1 {
+            children.push(pagination_row(
+                ctrl.prev_id,
+                ctrl.ind_id,
+                ctrl.next_id,
+                current_page,
+                total_pages,
+            ));
+        }
+        children.push(text(format!(
+            "-# Page {current_page} of {total_pages} · Controls expire after 2m."
+        )));
+    } else {
+        children.push(text(format!(
+            "-# Page {current_page} of {total_pages} · Run `/warnings` again for controls."
+        )));
+    }
+
+    Ok((
+        vec![container(accent, children)],
+        current_page,
+        total_pages,
+        rows,
+    ))
 }

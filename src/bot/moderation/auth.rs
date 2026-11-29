@@ -1,9 +1,5 @@
 use poise::serenity_prelude as serenity;
-use serenity::{
-    ButtonStyle, ChannelId, CreateActionRow, CreateAllowedMentions, CreateButton, CreateComponent,
-    CreateEmbed, CreateMessage, GuildId, Member, Permissions, RoleId, UserId,
-};
-use tracing::warn;
+use serenity::{ChannelId, GuildId, Member, Permissions, RoleId, UserId};
 
 use crate::bot::BotContext;
 use crate::db;
@@ -22,6 +18,7 @@ pub async fn resolve_live_member(
 ) -> Option<Member> {
     if let Some(m) = interaction_member
         && m.user.id == user_id
+        && m.guild_id == guild_id
     {
         return Some(m.clone());
     }
@@ -47,6 +44,23 @@ pub fn member_can_timeout(cache: &serenity::Cache, guild_id: GuildId, member: &M
                 || perms.contains(Permissions::MODERATE_MEMBERS)
         })
         .unwrap_or(false)
+}
+
+/// Check whether a user ID still holds staff moderator permissions using live guild cache,
+/// short-circuiting `bot_owner_ids` so bot owners aren't false-revoked on member cache miss.
+pub fn cached_user_is_staff_moderator(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    user_id: UserId,
+    state: &AppState,
+) -> bool {
+    if state.config.bot_owner_ids.contains(&user_id.get()) {
+        return true;
+    }
+    cache
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&user_id).cloned())
+        .is_some_and(|m| member_is_staff_moderator(cache, guild_id, &m, state))
 }
 
 /// Check whether a guild member is a configured moderator, Guild Owner, Administrator,
@@ -95,29 +109,6 @@ pub async fn invoker_display_name(ctx: BotContext<'_>) -> String {
         .await
         .map(|m| m.display_name().to_string())
         .unwrap_or_else(|| ctx.author().display_name().to_string())
-}
-
-/// Persistent one-click `"Resolve Flag"` / `"Resolve Warning"` action row for mod-log embeds.
-pub fn resolve_item_button_row<'a>(id: i64, is_warning: bool) -> CreateComponent<'a> {
-    let kind = if is_warning { "Warning" } else { "Flag" };
-    CreateComponent::ActionRow(CreateActionRow::Buttons(
-        vec![
-            CreateButton::new(format!("{BTN_RESOLVE_FLAG_PREFIX}{id}"))
-                .label(format!("Resolve {kind} #{id}"))
-                .style(ButtonStyle::Success),
-        ]
-        .into(),
-    ))
-}
-
-/// Persistent one-click `"Resolve Flag"` action row for channel flag mod-log and alert embeds.
-pub fn resolve_flag_button_row<'a>(flag_id: i64) -> CreateComponent<'a> {
-    resolve_item_button_row(flag_id, false)
-}
-
-/// Persistent one-click `"Resolve Warning"` action row for member warning mod-log embeds.
-pub fn resolve_warning_button_row<'a>(warn_id: i64) -> CreateComponent<'a> {
-    resolve_item_button_row(warn_id, true)
 }
 
 /// Pure cached role-hierarchy check shared by Discord slash commands and Dashboard API endpoints.
@@ -267,35 +258,4 @@ pub async fn resolve_mod_log_channel(state: &AppState, guild_id: GuildId) -> Opt
     };
     id.and_then(std::num::NonZeroU64::new)
         .map(|nz| ChannelId::new(nz.get()))
-}
-
-/// Post an audit embed to the guild's configured `mod_log_channel_id` (if valid & set).
-pub async fn send_mod_log(
-    http: &serenity::Http,
-    state: &AppState,
-    guild_id: GuildId,
-    embed: CreateEmbed<'_>,
-) {
-    send_mod_log_with_components(http, state, guild_id, embed, vec![]).await;
-}
-
-/// Post an audit embed with optional interactive components (e.g., Resolve Flag button) to `#mod-log`.
-pub async fn send_mod_log_with_components<'a>(
-    http: &serenity::Http,
-    state: &AppState,
-    guild_id: GuildId,
-    embed: CreateEmbed<'a>,
-    components: Vec<CreateComponent<'a>>,
-) {
-    if let Some(ch_id) = resolve_mod_log_channel(state, guild_id).await {
-        let mut msg = CreateMessage::new()
-            .embed(embed)
-            .allowed_mentions(CreateAllowedMentions::new());
-        if !components.is_empty() {
-            msg = msg.components(components);
-        }
-        if let Err(err) = ch_id.widen().send_message(http, msg).await {
-            warn!(channel_id = ch_id.get(), error = %err, "Failed to post to mod log channel");
-        }
-    }
 }

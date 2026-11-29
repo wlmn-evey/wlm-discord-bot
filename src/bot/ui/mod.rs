@@ -1,22 +1,29 @@
 pub mod modals;
 pub mod v2;
 
+use std::pin::Pin;
+use std::time::Duration;
+
 use ::serenity::small_fixed_array::FixedString;
+use futures_util::{Stream, StreamExt};
 use poise::serenity_prelude as serenity;
 use serenity::{
     ComponentInteraction, CreateAllowedMentions, CreateComponent, CreateInteractionResponse,
-    CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, Message,
-    MessageFlags, ReactionType,
+    CreateInteractionResponseMessage, CreateMessage, CreateModal, EditInteractionResponse, Message,
+    MessageFlags, ModalInteraction, ModalInteractionCollector, ReactionType,
 };
 use tracing::warn;
 
 use crate::bot::{BotContext, BotError};
 
-pub use modals::{ModalValues, modal_checkbox, modal_note, modal_radio, modal_text_input};
+pub use modals::{
+    ModalValues, modal_checkbox, modal_checkbox_group, modal_note, modal_radio, modal_select_menu,
+    modal_text_input,
+};
 pub use v2::{
-    V2_MAX_COMPONENTS, V2_MAX_TEXT_CHARS, button_row, container, divider, large_divider,
-    pagination_row, revoked_access_card, safe_v2_text, section_button, section_thumb, select_row,
-    spacer, text,
+    V2_MAX_COMPONENTS, V2_MAX_TEXT_CHARS, button_row, container, disable_button_in_v2_components,
+    divider, large_divider, pagination_row, revoked_access_card, safe_v2_text, section_button,
+    section_thumb, select_row, spacer, text,
 };
 
 /// Upper bound (14m) on interactive V2 component collector lifetime, safely under Discord's
@@ -63,15 +70,11 @@ pub async fn send_v2_deferred<'a>(
             Ok(msg)
         }
         poise::Context::Prefix(_) => {
-            let handle = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .flags(MessageFlags::IS_COMPONENTS_V2)
-                        .components(components)
-                        .allowed_mentions(allowed_mentions),
-                )
+            let msg = ctx
+                .channel_id()
+                .send_message(ctx.http(), v2_channel_message(components, allowed_mentions))
                 .await?;
-            Ok(handle.into_message().await?)
+            Ok(msg)
         }
     }
 }
@@ -146,4 +149,114 @@ pub fn spawn_ephemeral_click_notice(
             )
             .await;
     });
+}
+
+/// Non-blocking collector handle for an open Modals V2 dialog launched from a component click.
+pub struct PendingModal<'a, T = ()> {
+    pub tag: T,
+    stream: Pin<Box<dyn Stream<Item = ModalInteraction> + Send + 'a>>,
+    deadline: tokio::time::Instant,
+}
+
+impl<'a, T> PendingModal<'a, T> {
+    /// Open `modal` in response to `comp` and subscribe a filtered collector for `ctx.author()`.
+    pub async fn open(
+        ctx: BotContext<'a>,
+        comp: &ComponentInteraction,
+        modal_id: &str,
+        modal: CreateModal<'_>,
+        tag: T,
+        timeout_secs: u64,
+    ) -> Option<Self> {
+        let expected = modal_id.to_string();
+        let caller_id = ctx.author().id;
+        let stream = ModalInteractionCollector::new(ctx.serenity_context())
+            .filter(move |m| m.data.custom_id.as_str() == expected && m.user.id == caller_id)
+            .timeout(Duration::from_secs(timeout_secs + 5))
+            .stream();
+
+        if let Err(err) = comp
+            .create_response(ctx.http(), CreateInteractionResponse::Modal(modal))
+            .await
+        {
+            warn!(modal_id, error = %err, "Failed to open Modals V2 dialog");
+            return None;
+        }
+
+        Some(Self {
+            tag,
+            stream: Box::pin(stream),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(timeout_secs),
+        })
+    }
+
+    /// Wait for the modal submission until `self.deadline` expires.
+    pub async fn next(&mut self) -> Option<ModalInteraction> {
+        tokio::time::timeout_at(self.deadline, self.stream.next())
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+/// Open a Modals V2 dialog directly from a slash command (must be called BEFORE any defer/reply),
+/// subscribing the collector stream BEFORE sending the modal response to avoid race windows.
+pub async fn open_command_modal(
+    ctx: BotContext<'_>,
+    modal_id: &str,
+    modal: CreateModal<'_>,
+    timeout_secs: u64,
+) -> Result<Option<ModalInteraction>, BotError> {
+    let poise::Context::Application(app_ctx) = ctx else {
+        return Ok(None);
+    };
+    let caller_id = ctx.author().id;
+    let expected = modal_id.to_string();
+    let mut stream = ModalInteractionCollector::new(ctx.serenity_context())
+        .filter(move |m| m.data.custom_id.as_str() == expected && m.user.id == caller_id)
+        .timeout(Duration::from_secs(timeout_secs + 5))
+        .stream();
+
+    app_ctx
+        .interaction
+        .create_response(ctx.http(), CreateInteractionResponse::Modal(modal))
+        .await?;
+
+    let state = ctx.data();
+    let sub = tokio::select! {
+        _ = state.shutdown.cancelled() => None,
+        res = tokio::time::timeout(Duration::from_secs(timeout_secs), stream.next()) => {
+            res.ok().flatten()
+        }
+    };
+    Ok(sub)
+}
+
+/// Defer a modal submission ephemerally so follow-up DB/Discord work never hits the 3s timeout.
+pub async fn defer_modal_ephemeral(http: &serenity::Http, modal: &ModalInteraction) -> bool {
+    modal
+        .create_response(
+            http,
+            CreateInteractionResponse::Defer(
+                CreateInteractionResponseMessage::new().ephemeral(true),
+            ),
+        )
+        .await
+        .is_ok()
+}
+
+/// Edit an ephemeral deferred modal response with safe `allowed_mentions`.
+pub async fn reply_modal_ephemeral(
+    http: &serenity::Http,
+    modal: &ModalInteraction,
+    content: impl Into<String>,
+) {
+    let _ = modal
+        .edit_response(
+            http,
+            EditInteractionResponse::new()
+                .content(content.into())
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await;
 }

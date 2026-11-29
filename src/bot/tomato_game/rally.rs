@@ -1,20 +1,20 @@
 use std::time::{Duration, Instant};
 
-use ::serenity::small_fixed_array::FixedString;
 use chrono::Utc;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ComponentInteraction, ComponentInteractionCollector, CreateActionRow,
-    CreateAllowedMentions, CreateButton, CreateComponent, CreateInteractionResponse,
-    CreateInteractionResponseMessage, CreateMessage, EditMessage, ReactionType, UserId,
+    ButtonStyle, Color, ComponentInteraction, ComponentInteractionCollector, CreateAllowedMentions,
+    CreateButton, UserId,
 };
 use tracing::warn;
 
+use crate::bot::ui::{send_v2_deferred, unicode_emoji, v2_channel_message};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::state::AppState;
 
+use super::cards::{action_card, edit_v2_message, update_or_edit_v2};
 use super::flavor::{
     MysteryOutcome, dodge_line, mystery_outcome_line, perfect_catch_line, roll_mystery_from_unit,
     splat_line, umbrella_block_line, windup_line,
@@ -28,6 +28,7 @@ use super::{
 pub(super) struct RoundResult {
     pub final_message: serenity::Message,
     pub final_text: String,
+    pub final_color: Color,
     pub caught_kind: Option<TomatoKind>,
 }
 
@@ -46,12 +47,18 @@ pub(super) async fn execute_single_throw(
     let dodge_id = format!("tomato_dodge_{}_{round}", ctx.id());
     let button = CreateButton::new(&dodge_id)
         .label("Dodge!")
-        .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🏃")))
+        .emoji(unicode_emoji("🏃"))
         .style(ButtonStyle::Primary);
 
     // Add +1s visual cushion to Discord's rounded `<t:...:R>` display to offset HTTP round-trip.
     let deadline_unix = (Utc::now() + chrono::Duration::seconds(dodge_secs as i64 + 1)).timestamp();
     let announcement = windup_line(&attacker.1, defender.0.get(), kind, deadline_unix, round);
+    let windup_card = action_card(
+        kind.embed_color(),
+        announcement,
+        Some("Tap within 1.75s for a Perfect Catch!"),
+        vec![button],
+    );
 
     let dodge_filter = dodge_id.clone();
     let mut collector_stream = ComponentInteractionCollector::new(ctx.serenity_context())
@@ -60,30 +67,23 @@ pub(super) async fn execute_single_throw(
         .stream();
 
     let mut sent_msg = if round == 1 {
-        match ctx
-            .send(
-                poise::CreateReply::default()
-                    .content(announcement)
-                    .components(vec![CreateComponent::ActionRow(CreateActionRow::Buttons(
-                        vec![button].into(),
-                    ))])
-                    .allowed_mentions(CreateAllowedMentions::new().users(vec![defender.0])),
-            )
-            .await
+        if let Err(err) = ctx.defer().await {
+            drop(target_lock);
+            let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
+            return Err(err.into());
+        }
+        match send_v2_deferred(
+            ctx,
+            windup_card,
+            CreateAllowedMentions::new().users(vec![defender.0]),
+        )
+        .await
         {
-            Ok(h) => match h.into_message().await {
-                Ok(m) => m,
-                Err(err) => {
-                    drop(target_lock);
-                    let _ =
-                        db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
-                    return Err(err.into());
-                }
-            },
+            Ok(m) => m,
             Err(err) => {
                 drop(target_lock);
                 let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
-                return Err(err.into());
+                return Err(err);
             }
         }
     } else {
@@ -91,12 +91,10 @@ pub(super) async fn execute_single_throw(
             .channel_id()
             .send_message(
                 ctx.http(),
-                CreateMessage::new()
-                    .content(announcement)
-                    .components(vec![CreateComponent::ActionRow(CreateActionRow::Buttons(
-                        vec![button].into(),
-                    ))])
-                    .allowed_mentions(CreateAllowedMentions::new().users(vec![defender.0])),
+                v2_channel_message(
+                    windup_card,
+                    CreateAllowedMentions::new().users(vec![defender.0]),
+                ),
             )
             .await
         {
@@ -104,7 +102,7 @@ pub(super) async fn execute_single_throw(
             Err(err) => {
                 drop(target_lock);
                 let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
-                warn!(round, error = %err, "Failed to post Throw Back volley message; refunded tomato");
+                warn!(round, error = %err, "Failed to post Throw Back volley card; refunded tomato");
                 return Ok(None);
             }
         }
@@ -123,18 +121,22 @@ pub(super) async fn execute_single_throw(
                 // Graceful shutdown mid-throw: refund tomato cleanly without altering thrown stats.
                 drop(target_lock);
                 let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
-                let _ = sent_msg
-                    .edit(
-                        ctx.http(),
-                        EditMessage::new()
-                            .content(format!(
-                                "⚙️ Bot's restarting, so **{}**'s **{item_name}** went right back in their bag.",
-                                attacker.1
-                            ))
-                            .components(vec![])
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    )
-                    .await;
+                let restart_card = action_card(
+                    Color::DARK_GREY,
+                    format!(
+                        "⚙️ Bot's restarting, so **{}**'s **{item_name}** went right back in their bag.",
+                        attacker.1
+                    ),
+                    None,
+                    vec![],
+                );
+                let _ = edit_v2_message(
+                    ctx.http(),
+                    &mut sent_msg,
+                    restart_card,
+                    CreateAllowedMentions::new(),
+                )
+                .await;
                 return Ok(None);
             }
             res = tokio::time::timeout_at(deadline, collector_stream.next()) => res.ok().flatten(),
@@ -143,6 +145,9 @@ pub(super) async fn execute_single_throw(
         let Some(comp) = next_event else {
             break;
         };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
+        }
         if comp.user.id != defender.0 {
             spawn_ephemeral_notice(
                 ctx.serenity_context().http.clone(),
@@ -162,90 +167,62 @@ pub(super) async fn execute_single_throw(
         resolve_throw_outcome(state, attacker, defender, kind, dodge_secs, dodged_elapsed).await;
     drop(target_lock);
 
-    let (final_text, caught_kind) = match resolved {
+    let (final_text, final_color, caught_kind) = match resolved {
         Ok(res) => res,
         Err(err) => {
-            let err_text = "⚠️ Something went wrong with that throw. Sorry about that!";
+            let err_card = action_card(
+                Color::DARK_GREY,
+                "⚠️ Something went wrong with that throw. Sorry about that!",
+                None,
+                vec![],
+            );
             if let Some(comp) = dodge_comp {
-                if comp
-                    .create_response(
-                        ctx.http(),
-                        CreateInteractionResponse::UpdateMessage(
-                            CreateInteractionResponseMessage::new()
-                                .content(err_text)
-                                .components(vec![])
-                                .allowed_mentions(CreateAllowedMentions::new()),
-                        ),
-                    )
-                    .await
-                    .is_err()
-                {
-                    let _ = sent_msg
-                        .edit(
-                            ctx.http(),
-                            EditMessage::new()
-                                .content(err_text)
-                                .components(vec![])
-                                .allowed_mentions(CreateAllowedMentions::new()),
-                        )
-                        .await;
-                }
+                update_or_edit_v2(
+                    ctx.http(),
+                    &comp,
+                    &mut sent_msg,
+                    err_card,
+                    CreateAllowedMentions::new(),
+                )
+                .await;
             } else {
-                let _ = sent_msg
-                    .edit(
-                        ctx.http(),
-                        EditMessage::new()
-                            .content(err_text)
-                            .components(vec![])
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    )
-                    .await;
+                let _ = edit_v2_message(
+                    ctx.http(),
+                    &mut sent_msg,
+                    err_card,
+                    CreateAllowedMentions::new(),
+                )
+                .await;
             }
             return Err(err);
         }
     };
 
-    // Acknowledge the interaction cleanly (or edit directly on timeout / transient ACK error).
+    let result_card = action_card(final_color, &final_text, None, vec![]);
     if let Some(comp) = dodge_comp {
-        if let Err(err) = comp
-            .create_response(
-                ctx.http(),
-                CreateInteractionResponse::UpdateMessage(
-                    CreateInteractionResponseMessage::new()
-                        .content(&final_text)
-                        .components(vec![])
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                ),
-            )
-            .await
-        {
-            warn!(error = %err, "Failed to update message on dodge click; falling back to edit");
-            let _ = sent_msg
-                .edit(
-                    ctx.http(),
-                    EditMessage::new()
-                        .content(&final_text)
-                        .components(vec![])
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
-                .await;
-        }
-    } else if let Err(err) = sent_msg
-        .edit(
+        update_or_edit_v2(
             ctx.http(),
-            EditMessage::new()
-                .content(&final_text)
-                .components(vec![])
-                .allowed_mentions(CreateAllowedMentions::new()),
+            &comp,
+            &mut sent_msg,
+            result_card,
+            CreateAllowedMentions::new(),
         )
-        .await
+        .await;
+    } else if let Err(err) = edit_v2_message(
+        ctx.http(),
+        &mut sent_msg,
+        result_card,
+        CreateAllowedMentions::new(),
+    )
+    .await
     {
-        warn!(error = %err, "Could not edit tomato throw result message");
+        warn!(error = %err, "Could not edit tomato throw result card");
     }
 
     Ok(Some(RoundResult {
         final_message: sent_msg,
         final_text,
+        final_color,
         caught_kind,
     }))
 }
@@ -257,7 +234,7 @@ async fn resolve_throw_outcome(
     kind: TomatoKind,
     dodge_secs: u64,
     dodged_elapsed: Option<Duration>,
-) -> Result<(String, Option<TomatoKind>), BotError> {
+) -> Result<(String, Color, Option<TomatoKind>), BotError> {
     let pool = &state.pool;
     let item_name = kind.as_str();
 
@@ -285,7 +262,7 @@ async fn resolve_throw_outcome(
                     catch_res.dodge_streak
                 ));
             }
-            return Ok((text, Some(kind)));
+            return Ok((text, Color::GOLD, Some(kind)));
         }
 
         let dodge_res =
@@ -303,7 +280,7 @@ async fn resolve_throw_outcome(
                 dodge_res.dodge_streak
             ));
         }
-        return Ok((text, None));
+        return Ok((text, Color::TEAL, None));
     }
 
     if matches!(kind, TomatoKind::Mystery) {
@@ -314,15 +291,19 @@ async fn resolve_throw_outcome(
             MysteryOutcome::DoubleSplat | MysteryOutcome::GoldenJackpot
         ) && db::tomato::record_umbrella_block(pool, attacker.0.get(), defender.0.get()).await?
         {
-            return Ok((umbrella_block_line(&attacker.1, &defender.1, kind), None));
+            return Ok((
+                umbrella_block_line(&attacker.1, &defender.1, kind),
+                Color::BLUE,
+                None,
+            ));
         }
 
-        let text = match outcome {
+        let (text, color) = match outcome {
             MysteryOutcome::DoubleSplat | MysteryOutcome::GoldenJackpot => {
-                let base = if matches!(outcome, MysteryOutcome::GoldenJackpot) {
-                    60
+                let (base, accent) = if matches!(outcome, MysteryOutcome::GoldenJackpot) {
+                    (60, Color::GOLD)
                 } else {
-                    40
+                    (40, Color::PURPLE)
                 };
                 let hit_res = db::tomato::record_throw_hit(
                     pool,
@@ -345,28 +326,41 @@ async fn resolve_throw_outcome(
                         hit_res.hit_streak, hit_res.streak_bonus_coins
                     ));
                 }
-                line
+                (line, accent)
             }
             MysteryOutcome::CoinPinata => {
                 db::tomato::record_mystery_pinata(pool, attacker.0.get(), defender.0.get(), 25)
                     .await?;
                 set_target_grace_cooldown(state, defender.0.get());
-                mystery_outcome_line(&attacker.1, &defender.1, outcome, 25)
+                (
+                    mystery_outcome_line(&attacker.1, &defender.1, outcome, 25),
+                    Color::GOLD,
+                )
             }
             MysteryOutcome::Boomerang => {
                 db::tomato::record_boomerang(pool, attacker.0.get()).await?;
-                mystery_outcome_line(&attacker.1, &defender.1, outcome, 0)
+                (
+                    mystery_outcome_line(&attacker.1, &defender.1, outcome, 0),
+                    Color::ORANGE,
+                )
             }
             MysteryOutcome::ConfettiDud => {
                 db::tomato::record_confetti_dud(pool, attacker.0.get(), 5).await?;
-                mystery_outcome_line(&attacker.1, &defender.1, outcome, 5)
+                (
+                    mystery_outcome_line(&attacker.1, &defender.1, outcome, 5),
+                    Color::PURPLE,
+                )
             }
         };
-        return Ok((text, None));
+        return Ok((text, color, None));
     }
 
     if db::tomato::record_umbrella_block(pool, attacker.0.get(), defender.0.get()).await? {
-        return Ok((umbrella_block_line(&attacker.1, &defender.1, kind), None));
+        return Ok((
+            umbrella_block_line(&attacker.1, &defender.1, kind),
+            Color::BLUE,
+            None,
+        ));
     }
 
     let base_coins = kind.hit_coins();
@@ -386,7 +380,7 @@ async fn resolve_throw_outcome(
             hit_res.hit_streak, hit_res.streak_bonus_coins
         ));
     }
-    Ok((text, None))
+    Ok((text, kind.embed_color(), None))
 }
 
 fn set_target_grace_cooldown(state: &AppState, target_id: u64) {

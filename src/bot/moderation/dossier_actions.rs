@@ -19,9 +19,15 @@ use crate::bot::ui::{
 use crate::db;
 use crate::serde_snowflake::truncate_chars;
 
-use super::auth::{member_can_timeout, member_is_staff_moderator, resolve_live_member};
+use super::auth::{
+    cached_user_is_staff_moderator, member_can_timeout, member_is_staff_moderator,
+    resolve_live_member,
+};
 use super::dossier::build_dossier_card;
-use super::dossier_timeout::{build_dossier_timeout_modal, process_dossier_timeout_modal};
+use super::dossier_timeout::{
+    build_dossier_timeout_modal, build_dossier_untimeout_modal, process_dossier_timeout_modal,
+    process_dossier_untimeout_modal,
+};
 use super::dossier_warn::{build_warn_modal, process_warn_modal};
 
 const DOSSIER_IDLE_SECS: u64 = 180;
@@ -32,6 +38,7 @@ pub(super) struct DossierActionButtons {
     pub note_id: String,
     pub warn_id: String,
     pub timeout_id: String,
+    pub untimeout_id: String,
     pub allow_timeout: bool,
 }
 
@@ -45,6 +52,7 @@ enum PendingModalKind {
     Note,
     Warn,
     Timeout,
+    Untimeout,
 }
 
 struct PendingDossierModal<'a> {
@@ -71,11 +79,12 @@ pub(super) async fn run_dossier_action_loop(
     let note_f = buttons.note_id.clone();
     let warn_f = buttons.warn_id.clone();
     let timeout_f = buttons.timeout_id.clone();
+    let untimeout_f = buttons.untimeout_id.clone();
 
     let mut comp_stream = ComponentInteractionCollector::new(ctx.serenity_context())
         .filter(move |i| {
             let cid = i.data.custom_id.as_str();
-            cid == note_f || cid == warn_f || cid == timeout_f
+            cid == note_f || cid == warn_f || cid == timeout_f || cid == untimeout_f
         })
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
@@ -210,6 +219,25 @@ pub(super) async fn run_dossier_action_loop(
                         PendingModalKind::Timeout,
                     )
                     .await;
+                } else if cid == buttons.untimeout_id {
+                    if !buttons.allow_timeout {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            "You need Moderate Members permission to lift timeouts.",
+                        );
+                        continue;
+                    }
+                    let modal_id = format!("dossier_untimeout_modal_{}_{seq}", ctx.id());
+                    let modal = build_dossier_untimeout_modal(&modal_id, user);
+                    pending_modal = open_modal_nonblocking(
+                        ctx,
+                        &comp,
+                        &modal_id,
+                        modal,
+                        PendingModalKind::Untimeout,
+                    )
+                    .await;
                 }
             }
             LoopEvent::Modal(modal_sub) => {
@@ -258,6 +286,10 @@ pub(super) async fn run_dossier_action_loop(
                     PendingModalKind::Timeout => {
                         process_dossier_timeout_modal(ctx, guild_id, user, &actor, &modal_sub).await
                     }
+                    PendingModalKind::Untimeout => {
+                        process_dossier_untimeout_modal(ctx, guild_id, user, &actor, &modal_sub)
+                            .await
+                    }
                 };
 
                 if let ModalActionOutcome::Refreshed(fresh_member) = outcome
@@ -276,12 +308,8 @@ pub(super) async fn run_dossier_action_loop(
         }
     }
 
-    let still_mod_on_exit = !revoked
-        && ctx
-            .cache()
-            .guild(guild_id)
-            .and_then(|g| g.members.get(&caller_id).cloned())
-            .is_some_and(|m| member_is_staff_moderator(ctx.cache(), guild_id, &m, &state));
+    let still_mod_on_exit =
+        !revoked && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state);
 
     if !still_mod_on_exit {
         edit_v2_deferred(
@@ -351,7 +379,7 @@ pub(super) async fn reply_modal(
         .await;
 }
 
-fn build_note_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
+pub(super) fn build_note_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
     CreateModal::new(modal_id, "Add Staff Note").components(vec![
         modal_note(format!(
             "Private note for **{}** (`{}`).",
@@ -371,22 +399,21 @@ fn build_note_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
     ])
 }
 
-async fn process_note_modal(
+pub(super) async fn save_note_from_modal(
     ctx: BotContext<'_>,
     guild_id: GuildId,
     user: &User,
     live_actor: &Member,
     modal_sub: &ModalInteraction,
-) -> ModalActionOutcome {
+) -> Result<i64, String> {
     let vals = ModalValues::extract(&modal_sub.data.components);
     let Some(raw) = vals.text(FIELD_NOTE_BODY) else {
-        reply_modal(ctx.http(), modal_sub, "Please enter a note first.").await;
-        return ModalActionOutcome::NoRefresh;
+        return Err("Please enter a note first.".into());
     };
     let safe_text = truncate_chars(raw, 450);
     let author_name = live_actor.display_name().to_string();
 
-    let inserted = match db::notes::add_note(
+    let inserted = db::notes::add_note(
         &ctx.data().pool,
         guild_id.get(),
         user.id.get(),
@@ -395,19 +422,10 @@ async fn process_note_modal(
         &safe_text,
     )
     .await
-    {
-        Ok(row) => row,
-        Err(err) => {
-            error!(user_id = user.id.get(), error = %err, "Failed to save dossier staff note");
-            reply_modal(
-                ctx.http(),
-                modal_sub,
-                "Couldn't save that note right now. Please try again.",
-            )
-            .await;
-            return ModalActionOutcome::NoRefresh;
-        }
-    };
+    .map_err(|err| {
+        error!(user_id = user.id.get(), error = %err, "Failed to save staff note from modal");
+        "Couldn't save that note right now. Please try again.".to_string()
+    })?;
 
     let _ = db::moderation::record_action(
         &ctx.data().pool,
@@ -420,14 +438,29 @@ async fn process_note_modal(
     )
     .await;
 
-    reply_modal(
-        ctx.http(),
-        modal_sub,
-        format!(
-            "📝 Added note **#{}** and refreshed the dossier above.",
-            inserted.id
-        ),
-    )
-    .await;
-    ModalActionOutcome::Refreshed(None)
+    Ok(inserted.id)
+}
+
+async fn process_note_modal(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    user: &User,
+    live_actor: &Member,
+    modal_sub: &ModalInteraction,
+) -> ModalActionOutcome {
+    match save_note_from_modal(ctx, guild_id, user, live_actor, modal_sub).await {
+        Ok(note_id) => {
+            reply_modal(
+                ctx.http(),
+                modal_sub,
+                format!("📝 Added note **#{note_id}** and refreshed the dossier above."),
+            )
+            .await;
+            ModalActionOutcome::Refreshed(None)
+        }
+        Err(msg) => {
+            reply_modal(ctx.http(), modal_sub, msg).await;
+            ModalActionOutcome::NoRefresh
+        }
+    }
 }

@@ -1,0 +1,271 @@
+use poise::serenity_prelude as serenity;
+use serenity::{
+    ButtonStyle, Color, CreateAllowedMentions, CreateButton, CreateComponent, GuildId, UserId,
+};
+use tracing::warn;
+
+use crate::bot::ui::{button_row, container, divider, safe_v2_text, text, v2_channel_message};
+use crate::db::warnings::FlagType;
+use crate::state::AppState;
+
+use super::auth::{BTN_RESOLVE_FLAG_PREFIX, resolve_mod_log_channel};
+
+/// Reusable Components V2 card builder for `#mod-log` audit posts.
+#[derive(Debug, Clone)]
+pub struct ModLogCard {
+    title: String,
+    color: Color,
+    summary: Option<String>,
+    fields: Vec<(String, String)>,
+    reason: Option<(String, String)>,
+    footer: Option<String>,
+    buttons: Vec<CreateButton<'static>>,
+}
+
+impl ModLogCard {
+    pub fn new(title: impl Into<String>, color: Color) -> Self {
+        Self {
+            title: title.into(),
+            color,
+            summary: None,
+            fields: Vec::new(),
+            reason: None,
+            footer: None,
+            buttons: Vec::new(),
+        }
+    }
+
+    pub fn summary(mut self, summary: impl Into<String>) -> Self {
+        let s = summary.into();
+        if !s.trim().is_empty() {
+            self.summary = Some(s);
+        }
+        self
+    }
+
+    pub fn field(mut self, label: impl Into<String>, value: impl Into<String>) -> Self {
+        self.fields.push((label.into(), value.into()));
+        self
+    }
+
+    pub fn block(mut self, label: impl Into<String>, value: impl Into<String>) -> Self {
+        self.reason = Some((label.into(), value.into()));
+        self
+    }
+
+    pub fn footer(mut self, footer: impl Into<String>) -> Self {
+        self.footer = Some(footer.into());
+        self
+    }
+
+    pub fn button(mut self, btn: CreateButton<'static>) -> Self {
+        self.buttons.push(btn);
+        self
+    }
+
+    pub fn into_components(self) -> Vec<CreateComponent<'static>> {
+        let mut children = Vec::new();
+        let header = match self.summary {
+            Some(s) => format!("### {}\n{}", self.title, safe_v2_text(&s, 800)),
+            None => format!("### {}", self.title),
+        };
+        children.push(text(header));
+
+        if !self.fields.is_empty() || self.reason.is_some() {
+            children.push(divider());
+        }
+        if !self.fields.is_empty() {
+            let meta = self
+                .fields
+                .into_iter()
+                .map(|(k, v)| format!("**{k}:** {v}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            children.push(text(safe_v2_text(&meta, 1_500)));
+        }
+        if let Some((label, value)) = self.reason {
+            children.push(text(safe_v2_text(&format!("**{label}**\n{value}"), 1_500)));
+        }
+        if !self.buttons.is_empty() {
+            children.push(divider());
+            children.push(button_row(self.buttons));
+        }
+        if let Some(foot) = self.footer {
+            children.push(text(format!("-# {}", safe_v2_text(&foot, 300))));
+        }
+
+        vec![container(self.color, children)]
+    }
+}
+
+/// Build a standalone `Resolve Flag #N` or `Resolve Warning #N` button for V2 cards.
+pub fn resolve_item_button(id: i64, is_warning: bool) -> CreateButton<'static> {
+    let kind = if is_warning { "Warning" } else { "Flag" };
+    CreateButton::new(format!("{BTN_RESOLVE_FLAG_PREFIX}{id}"))
+        .label(format!("Resolve {kind} #{id}"))
+        .style(ButtonStyle::Success)
+}
+
+/// Post a Components V2 audit card to the guild's configured `#mod-log` channel (if set).
+pub async fn send_mod_log_v2(
+    http: &serenity::Http,
+    state: &AppState,
+    guild_id: GuildId,
+    card: ModLogCard,
+) {
+    if let Some(ch_id) = resolve_mod_log_channel(state, guild_id).await {
+        let msg = v2_channel_message(card.into_components(), CreateAllowedMentions::new());
+        if let Err(err) = ch_id.widen().send_message(http, msg).await {
+            warn!(channel_id = ch_id.get(), error = %err, "Failed to post V2 card to mod log channel");
+        }
+    }
+}
+
+/// Send a calm, humanized Components V2 warning DM to a member.
+pub async fn send_warning_dm_v2(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    flag_type: FlagType,
+    reason: &str,
+) -> bool {
+    let (color, title, intro) = match flag_type {
+        FlagType::Yellow => (
+            Color::from_rgb(250, 204, 21),
+            format!("🟨 Yellow Warning from {guild_name}"),
+            format!("The staff team in **{guild_name}** sent you a gentle warning."),
+        ),
+        FlagType::Red => (
+            Color::RED,
+            format!("🚨 Red Warning from {guild_name}"),
+            format!("The staff team in **{guild_name}** sent you a serious warning."),
+        ),
+    };
+    let card = vec![container(
+        color,
+        vec![
+            text(format!("## {title}\n{intro}")),
+            divider(),
+            text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
+            text("-# If you have questions about this, feel free to reach out to the staff team."),
+        ],
+    )];
+    let Ok(dm) = user_id.create_dm_channel(http).await else {
+        return false;
+    };
+    dm.id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+        .is_ok()
+}
+
+/// Send a calm, humanized Components V2 timeout DM to a member.
+pub async fn send_timeout_dm_v2(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    human_dur: &str,
+    until_unix: i64,
+    reason: &str,
+) -> bool {
+    let card = vec![container(
+        Color::ORANGE,
+        vec![
+            text(format!(
+                "## 🔇 Timeout Notice from {guild_name}\nYou've been timed out in **{guild_name}** for **{human_dur}** (ends <t:{until_unix}:R>)."
+            )),
+            divider(),
+            text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
+            text("-# You'll be able to chat and join voice again once the timeout ends."),
+        ],
+    )];
+    let Ok(dm) = user_id.create_dm_channel(http).await else {
+        return false;
+    };
+    dm.id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+        .is_ok()
+}
+
+/// Send a calm, humanized Components V2 kick DM to a member (before kicking).
+pub async fn send_kick_dm_v2(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    reason: &str,
+) -> bool {
+    let card = vec![container(
+        Color::DARK_ORANGE,
+        vec![
+            text(format!(
+                "## 👢 Removed from {guild_name}\nYou've been kicked from **{guild_name}**."
+            )),
+            divider(),
+            text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
+        ],
+    )];
+    let Ok(dm) = user_id.create_dm_channel(http).await else {
+        return false;
+    };
+    dm.id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+        .is_ok()
+}
+
+/// Send a calm, humanized Components V2 ban DM to a member (before banning).
+pub async fn send_ban_dm_v2(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    reason: &str,
+) -> bool {
+    let card = vec![container(
+        Color::DARK_RED,
+        vec![
+            text(format!(
+                "## 🔨 Banned from {guild_name}\nYou've been banned from **{guild_name}**."
+            )),
+            divider(),
+            text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
+        ],
+    )];
+    let Ok(dm) = user_id.create_dm_channel(http).await else {
+        return false;
+    };
+    dm.id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mod_log_card_serializes_v2_container_with_buttons() {
+        let card = ModLogCard::new("🟨 Yellow Flag #7", Color::from_rgb(250, 204, 21))
+            .field("Channel", "<#123>")
+            .field("Moderator", "<@456>")
+            .block("Reason", "Keep chat respectful")
+            .button(
+                CreateButton::new_link("https://discord.com/channels/1/2/3")
+                    .label("Jump to Message"),
+            )
+            .button(resolve_item_button(7, false));
+
+        let comps = card.into_components();
+        let json = serde_json::to_value(&comps).expect("serialize mod log card");
+        let arr = json.as_array().expect("top array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["type"], 17);
+        let children = arr[0]["components"].as_array().expect("children");
+        assert!(children.len() >= 5);
+    }
+}

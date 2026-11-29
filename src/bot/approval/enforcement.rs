@@ -2,12 +2,11 @@ use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelId, Color, CreateAllowedMentions, CreateContainerComponent, CreateEmbed, GuildId,
-    RoleId, UserId,
+    ChannelId, Color, CreateAllowedMentions, CreateContainerComponent, GuildId, RoleId, UserId,
 };
 use tracing::{info, warn};
 
-use crate::bot::moderation::send_mod_log;
+use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::ui::{container, divider, text, v2_channel_message};
 use crate::db;
 use crate::state::AppState;
@@ -252,13 +251,29 @@ async fn run_pronoun_enforcement_once(
         )
         .await;
 
-        let dm_text = format!(
-            "Hey there! Looks like your nickname on **{}** doesn't have pronouns anymore, so your access is paused for now.\n\n\
-             Head to {} and click a pronoun button (or run `/pronouns`) to jump right back in!",
-            sweep.guild_name, waiting_room_mention
-        );
+        let dm_card = vec![container(
+            Color::ORANGE,
+            vec![
+                text(format!(
+                    "## 👋 Quick Pronoun Check\nHey there! Looks like your nickname on **{}** doesn't have pronouns anymore, so your access is paused for now.",
+                    sweep.guild_name
+                )),
+                divider(),
+                text(format!(
+                    "Head over to {waiting_room_mention} and tap a pronoun button (or run `/pronouns`) to hop right back in!"
+                )),
+            ],
+        )];
         let dm_sent = match user_id.create_dm_channel(http).await {
-            Ok(dm) => dm.id.widen().say(http, &dm_text).await.is_ok(),
+            Ok(dm) => dm
+                .id
+                .widen()
+                .send_message(
+                    http,
+                    v2_channel_message(dm_card, CreateAllowedMentions::new()),
+                )
+                .await
+                .is_ok(),
             Err(_) => false,
         };
 
@@ -287,25 +302,18 @@ async fn run_pronoun_enforcement_once(
                 .await;
         }
 
-        let mod_embed = CreateEmbed::new()
-            .title("🔄 Missing Pronouns (Reverted)")
-            .field(
-                "Member",
-                format!("{display_name} (<@{}>)", user_id.get()),
-                true,
-            )
+        let mod_card = ModLogCard::new("🔄 Missing Pronouns (Reverted)", Color::ORANGE)
+            .summary("Nickname was missing pronouns, so they were moved back to Unapproved.")
+            .field("Member", format!("{display_name} (<@{}>)", user_id.get()))
             .field(
                 "Notification",
                 if dm_sent {
                     "DM sent"
                 } else {
-                    "DM closed (pinged in waiting room)"
+                    "DMs closed (pinged in waiting room)"
                 },
-                true,
-            )
-            .description("Nickname was missing pronouns, so they were moved back to Unapproved.")
-            .color(Color::ORANGE);
-        send_mod_log(http, state, guild_id, mod_embed).await;
+            );
+        send_mod_log_v2(http, state, guild_id, mod_card).await;
     }
 
     true

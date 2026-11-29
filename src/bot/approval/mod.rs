@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use dashmap::DashSet;
 use poise::serenity_prelude as serenity;
-use serenity::{GuildId, RoleId, UserId};
+use serenity::{Color, CreateAllowedMentions, GuildId, RoleId, UserId};
 use tracing::{error, warn};
 
+use crate::bot::ui::{container, divider, text, v2_channel_message};
 use crate::db;
 use crate::state::AppState;
 
@@ -227,14 +228,24 @@ async fn approve_member_inner(
         .unwrap_or_else(|| "the server".to_string());
 
     if let Ok(dm) = user_id.create_dm_channel(&ctx.http).await {
+        let card = vec![container(
+            Color::DARK_GREEN,
+            vec![
+                text(format!(
+                    "## 🎉 Welcome to {guild_name}!\nYou're all set! Your nickname is updated and you now have full access to **{guild_name}**."
+                )),
+                divider(),
+                text(
+                    "-# You can update your pronouns anytime with `/pronouns`, or check `/help` to explore server commands.",
+                ),
+            ],
+        )];
         let _ = dm
             .id
             .widen()
-            .say(
+            .send_message(
                 &ctx.http,
-                format!(
-                    "You're all set! Your nickname is updated and you now have full access to **{guild_name}**. Welcome in!"
-                ),
+                v2_channel_message(card, CreateAllowedMentions::new()),
             )
             .await;
     }

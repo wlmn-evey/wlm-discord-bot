@@ -1,7 +1,7 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, CreateEmbed, CreateMessage, CreateModal, CreateRadioGroupOption, GuildId,
-    InputTextStyle, Member, ModalInteraction, User,
+    Color, CreateModal, CreateRadioGroupOption, GuildId, InputTextStyle, Member, ModalInteraction,
+    User,
 };
 use tracing::error;
 
@@ -11,16 +11,31 @@ use crate::db;
 use crate::db::warnings::FlagType;
 use crate::serde_snowflake::normalize_reason;
 
-use super::auth::{
-    check_hierarchy_for_actor, resolve_warning_button_row, send_mod_log_with_components,
-};
+use super::auth::check_hierarchy_for_actor;
 use super::dossier_actions::{ModalActionOutcome, reply_modal};
+use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2, send_warning_dm_v2};
 
 const FIELD_WARN_SEVERITY: &str = "dossier_warn_severity";
 const FIELD_WARN_DM: &str = "dossier_warn_dm";
 const FIELD_WARN_REASON: &str = "dossier_warn_reason";
 
 pub(super) fn build_warn_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
+    build_warn_modal_with_defaults(modal_id, user, FlagType::Yellow, None, true)
+}
+
+pub(super) fn build_warn_modal_with_defaults<'a>(
+    modal_id: &'a str,
+    user: &User,
+    default_severity: FlagType,
+    default_reason: Option<&str>,
+    default_notify: bool,
+) -> CreateModal<'a> {
+    let mut reason_opt = default_reason.map(|s| s.to_string());
+    if let Some(ref mut s) = reason_opt
+        && s.chars().count() > 450
+    {
+        *s = crate::serde_snowflake::truncate_chars(s, 450);
+    }
     CreateModal::new(modal_id, "Warn Member").components(vec![
         modal_note(format!(
             "Logging a warning for **{}** (`{}`).",
@@ -33,8 +48,9 @@ pub(super) fn build_warn_modal<'a>(modal_id: &'a str, user: &User) -> CreateModa
             FIELD_WARN_SEVERITY,
             vec![
                 CreateRadioGroupOption::new("Yellow (Gentle Warning)", "yellow")
-                    .default_selection(true),
-                CreateRadioGroupOption::new("Red (Serious Warning)", "red"),
+                    .default_selection(default_severity == FlagType::Yellow),
+                CreateRadioGroupOption::new("Red (Serious Warning)", "red")
+                    .default_selection(default_severity == FlagType::Red),
             ],
             true,
         ),
@@ -42,7 +58,7 @@ pub(super) fn build_warn_modal<'a>(modal_id: &'a str, user: &User) -> CreateModa
             "DM Member",
             "Send them a private message with the warning.",
             FIELD_WARN_DM,
-            true,
+            default_notify,
         ),
         modal_text_input(
             "Reason",
@@ -50,32 +66,26 @@ pub(super) fn build_warn_modal<'a>(modal_id: &'a str, user: &User) -> CreateModa
             FIELD_WARN_REASON,
             InputTextStyle::Paragraph,
             Some("What happened? Keep it clear and specific...".into()),
-            None,
+            reason_opt,
             true,
             450,
         ),
     ])
 }
 
-pub(super) async fn process_warn_modal(
+/// Validate and execute a submitted Modals V2 member warning (shared by `/dossier`, `/warn`, and `/warnings`).
+pub(super) async fn execute_warn_modal(
     ctx: BotContext<'_>,
     guild_id: GuildId,
     user: &User,
     live_actor: &Member,
     modal_sub: &ModalInteraction,
-) -> ModalActionOutcome {
+) -> Result<String, String> {
     let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "That person isn't in the server anymore.",
-        )
-        .await;
-        return ModalActionOutcome::NoRefresh;
+        return Err("That person isn't in the server anymore.".into());
     };
     if member.user.bot() {
-        reply_modal(ctx.http(), modal_sub, "You can't warn a bot.").await;
-        return ModalActionOutcome::NoRefresh;
+        return Err("You can't warn a bot.".into());
     }
     if let Err(msg) = check_hierarchy_for_actor(
         ctx.cache(),
@@ -84,8 +94,7 @@ pub(super) async fn process_warn_modal(
         live_actor,
         &member,
     ) {
-        reply_modal(ctx.http(), modal_sub, msg).await;
-        return ModalActionOutcome::NoRefresh;
+        return Err(msg.to_string());
     }
 
     let vals = ModalValues::extract(&modal_sub.data.components);
@@ -95,17 +104,11 @@ pub(super) async fn process_warn_modal(
     };
     let should_dm = vals.checkbox(FIELD_WARN_DM).unwrap_or(true);
     let Some(raw_reason) = vals.text(FIELD_WARN_REASON) else {
-        reply_modal(
-            ctx.http(),
-            modal_sub,
-            "Please enter a reason for the warning.",
-        )
-        .await;
-        return ModalActionOutcome::NoRefresh;
+        return Err("Please enter a reason for the warning.".into());
     };
     let safe_reason = normalize_reason(raw_reason, 450);
 
-    let warn_id = match db::warnings::add_user_warning(
+    let warn_id = db::warnings::add_user_warning(
         &ctx.data().pool,
         guild_id.get(),
         member.user.id.get(),
@@ -115,19 +118,10 @@ pub(super) async fn process_warn_modal(
         flag_type,
     )
     .await
-    {
-        Ok(id) => id,
-        Err(err) => {
-            error!(user_id = member.user.id.get(), error = %err, "Failed to log dossier warning");
-            reply_modal(
-                ctx.http(),
-                modal_sub,
-                "Couldn't save that warning right now. Please try again.",
-            )
-            .await;
-            return ModalActionOutcome::NoRefresh;
-        }
-    };
+    .map_err(|err| {
+        error!(user_id = member.user.id.get(), error = %err, "Failed to log modal warning");
+        "Couldn't save that warning right now. Please try again.".to_string()
+    })?;
 
     let (total_warns, active_warns) =
         db::warnings::count_user_warnings(&ctx.data().pool, guild_id.get(), member.user.id.get())
@@ -150,76 +144,75 @@ pub(super) async fn process_warn_modal(
         .guild(guild_id)
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
-    let (dm_color, dm_title, dm_intro) = match flag_type {
-        FlagType::Yellow => (
-            Color::from_rgb(250, 204, 21),
-            format!("Yellow Warning from {guild_name}"),
-            format!("The staff team in **{guild_name}** sent you a gentle warning."),
-        ),
-        FlagType::Red => (
-            Color::RED,
-            format!("Red Warning from {guild_name}"),
-            format!("The staff team in **{guild_name}** sent you a serious warning."),
-        ),
+    let dm_color = match flag_type {
+        FlagType::Yellow => Color::from_rgb(250, 204, 21),
+        FlagType::Red => Color::RED,
     };
     let dm_status = if !should_dm {
         "Skipped"
+    } else if send_warning_dm_v2(
+        ctx.http(),
+        member.user.id,
+        &guild_name,
+        flag_type,
+        &safe_reason,
+    )
+    .await
+    {
+        "DM sent"
     } else {
-        let dm_embed = CreateEmbed::new()
-            .title(dm_title)
-            .description(format!("{dm_intro}\n\n**Reason:** {safe_reason}"))
-            .color(dm_color);
-        let sent = match member.user.id.create_dm_channel(ctx.http()).await {
-            Ok(dm) => dm
-                .id
-                .widen()
-                .send_message(ctx.http(), CreateMessage::new().embed(dm_embed))
-                .await
-                .is_ok(),
-            Err(_) => false,
-        };
-        if sent {
-            "DM sent"
-        } else {
-            "Couldn't DM (DMs off)"
-        }
+        "Couldn't DM (DMs off)"
     };
 
-    let log_embed = CreateEmbed::new()
-        .title(format!("⚠️ Member Warned (#{warn_id})"))
-        .color(dm_color)
-        .field("Member", format!("<@{}>", member.user.id.get()), true)
-        .field("Severity", flag_type.as_str().to_uppercase(), true)
-        .field(
-            "Moderator",
-            format!("<@{}>", live_actor.user.id.get()),
-            true,
-        )
+    let log_card = ModLogCard::new(format!("⚠️ Member Warned (#{warn_id})"), dm_color)
+        .field("Member", format!("<@{}>", member.user.id.get()))
+        .field("Severity", flag_type.as_str().to_uppercase())
+        .field("Moderator", format!("<@{}>", live_actor.user.id.get()))
         .field(
             "Warning History",
             format!("{active_warns} active · {total_warns} total"),
-            true,
         )
-        .field("DM Notice", dm_status, true)
-        .field("Reason", &safe_reason, false);
-    send_mod_log_with_components(
-        ctx.http(),
-        &ctx.data(),
-        guild_id,
-        log_embed,
-        vec![resolve_warning_button_row(warn_id)],
-    )
-    .await;
+        .field("DM Notice", dm_status)
+        .block("Reason", &safe_reason)
+        .button(resolve_item_button(warn_id, true));
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
-    reply_modal(
-        ctx.http(),
-        modal_sub,
+    let summary = if active_warns >= 3 {
         format!(
-            "⚠️ Logged **{}** warning **#{warn_id}** for **{}** · {dm_status}. Dossier refreshed.",
+            "⚠️ Logged **{}** warning **#{warn_id}** for **{}** · {dm_status}. Heads up: they now have **{active_warns} active** ({total_warns} total) warnings.",
             flag_type.as_str(),
             member.display_name()
-        ),
-    )
-    .await;
-    ModalActionOutcome::Refreshed(None)
+        )
+    } else {
+        format!(
+            "⚠️ Logged **{}** warning **#{warn_id}** for **{}** · {dm_status}.",
+            flag_type.as_str(),
+            member.display_name()
+        )
+    };
+    Ok(summary)
+}
+
+pub(super) async fn process_warn_modal(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    user: &User,
+    live_actor: &Member,
+    modal_sub: &ModalInteraction,
+) -> ModalActionOutcome {
+    match execute_warn_modal(ctx, guild_id, user, live_actor, modal_sub).await {
+        Ok(summary) => {
+            reply_modal(
+                ctx.http(),
+                modal_sub,
+                format!("{summary} Dossier refreshed."),
+            )
+            .await;
+            ModalActionOutcome::Refreshed(None)
+        }
+        Err(msg) => {
+            reply_modal(ctx.http(), modal_sub, msg).await;
+            ModalActionOutcome::NoRefresh
+        }
+    }
 }

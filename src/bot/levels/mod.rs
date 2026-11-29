@@ -11,13 +11,14 @@ use poise::serenity_prelude as serenity;
 use rand::Rng;
 use serenity::{
     ChannelId, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateComponent,
-    CreateEmbed, CreateMessage, GuildId, Member, Message, MessageType,
+    GuildId, Member, Message, MessageType,
 };
 use tracing::warn;
 
 use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, container, divider, edit_v2_deferred, pagination_row, safe_v2_text,
     section_thumb, send_v2_deferred, spawn_ephemeral_click_notice, text, update_v2_component,
+    v2_channel_message,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
@@ -130,24 +131,35 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             )
         });
 
-    let embed = CreateEmbed::new()
-        .title("✨ Level Up!")
-        .thumbnail(avatar_url, None)
-        .description(format!(
-            "Way to go, **{display_name}**! You just hit **Level {}** (`{} XP` total).",
-            outcome.new_level, outcome.total_xp
-        ))
-        .color(Color::GOLD);
-
     let is_dedicated_channel = configured_channel.is_some() && target_channel != message.channel_id;
-    let mut msg = CreateMessage::new().embed(embed.clone());
-    if is_dedicated_channel {
-        msg = msg
-            .content(format!("🎉 <@{uid}>"))
-            .allowed_mentions(CreateAllowedMentions::new().users(vec![message.author.id]));
+    let build_card = |with_ping: bool| {
+        let heading = if with_ping {
+            format!("### ✨ Level Up, <@{uid}>!")
+        } else {
+            "### ✨ Level Up!".to_string()
+        };
+        vec![container(
+            Color::GOLD,
+            vec![section_thumb(
+                vec![
+                    heading,
+                    format!(
+                        "Way to go, **{display_name}**! You just hit **Level {}** (`{} XP` total).",
+                        outcome.new_level, outcome.total_xp
+                    ),
+                ],
+                avatar_url.clone(),
+                Some("Member avatar".into()),
+            )],
+        )]
+    };
+
+    let primary_mentions = if is_dedicated_channel {
+        CreateAllowedMentions::new().users(vec![message.author.id])
     } else {
-        msg = msg.allowed_mentions(CreateAllowedMentions::new());
-    }
+        CreateAllowedMentions::new()
+    };
+    let msg = v2_channel_message(build_card(is_dedicated_channel), primary_mentions);
 
     if let Err(err) = target_channel.send_message(&ctx.http, msg).await {
         warn!(channel_id = target_channel.get(), error = %err, "Could not send level-up announcement to target channel");
@@ -157,9 +169,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                 .channel_id
                 .send_message(
                     &ctx.http,
-                    CreateMessage::new()
-                        .embed(embed)
-                        .allowed_mentions(CreateAllowedMentions::new()),
+                    v2_channel_message(build_card(false), CreateAllowedMentions::new()),
                 )
                 .await;
         }

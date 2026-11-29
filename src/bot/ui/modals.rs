@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use poise::serenity_prelude as serenity;
 use serenity::{
-    CreateCheckbox, CreateInputText, CreateLabel, CreateModalComponent, CreateRadioGroup,
-    CreateRadioGroupOption, CreateTextDisplay, InputTextStyle, LabelComponent, ModalComponent,
+    CreateCheckbox, CreateCheckboxGroup, CreateCheckboxGroupOption, CreateInputText, CreateLabel,
+    CreateModalComponent, CreateRadioGroup, CreateRadioGroupOption, CreateSelectMenu,
+    CreateTextDisplay, InputTextStyle, LabelComponent, ModalComponent,
 };
 
 /// Parsed values submitted from a Discord Modals V2 dialog (`ModalInteractionData::components`).
@@ -199,9 +200,42 @@ pub fn modal_checkbox<'a>(
     CreateModalComponent::Label(lbl)
 }
 
+/// Build a labeled `CheckboxGroup` inside a Modals V2 dialog.
+pub fn modal_checkbox_group<'a>(
+    label: impl Into<String>,
+    description: impl Into<String>,
+    custom_id: impl Into<String>,
+    options: Vec<CreateCheckboxGroupOption<'a>>,
+    min_values: Option<u8>,
+    max_values: Option<u8>,
+    required: bool,
+) -> CreateModalComponent<'a> {
+    let mut group = CreateCheckboxGroup::new(custom_id.into(), options).required(required);
+    if let Some(min) = min_values {
+        group = group.min_values(min);
+    }
+    if let Some(max) = max_values {
+        group = group.max_values(max);
+    }
+    let lbl = CreateLabel::checkbox_group(clamp_modal_label(label), group)
+        .description(clamp_modal_desc(description));
+    CreateModalComponent::Label(lbl)
+}
+
+/// Build a labeled `SelectMenu` (String, User, Role, Mentionable, or Channel) inside a Modals V2 dialog.
+pub fn modal_select_menu<'a>(
+    label: impl Into<String>,
+    description: impl Into<String>,
+    select_menu: CreateSelectMenu<'a>,
+) -> CreateModalComponent<'a> {
+    let lbl = CreateLabel::select_menu(clamp_modal_label(label), select_menu)
+        .description(clamp_modal_desc(description));
+    CreateModalComponent::Label(lbl)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::serenity::CreateModal;
+    use super::serenity::{ChannelType, CreateModal, CreateSelectMenuKind, CreateSelectMenuOption};
     use super::*;
 
     fn assert_no_null_fields(val: &serde_json::Value) {
@@ -306,5 +340,63 @@ mod tests {
         );
         assert_eq!(vals.select_values("cat"), &["mod".to_string()]);
         assert_eq!(vals.text("missing"), None);
+    }
+
+    #[test]
+    fn v2_modal_select_menu_and_checkbox_group_serialize_without_nulls() {
+        let modal = CreateModal::new("test_select_modal", "Select & Group Test").components(vec![
+            modal_select_menu(
+                "Pick Channels",
+                "Choose text channels or categories to update.",
+                CreateSelectMenu::new(
+                    "channels",
+                    CreateSelectMenuKind::Channel {
+                        channel_types: Some(
+                            vec![ChannelType::Text, ChannelType::News, ChannelType::Category]
+                                .into(),
+                        ),
+                        default_channels: None,
+                    },
+                )
+                .placeholder("Select one or more channels...")
+                .min_values(1)
+                .max_values(10)
+                .required(true),
+            ),
+            modal_select_menu(
+                "Member",
+                "Choose a member from the list.",
+                CreateSelectMenu::new(
+                    "member",
+                    CreateSelectMenuKind::String {
+                        options: vec![CreateSelectMenuOption::new("Alice", "12345")].into(),
+                    },
+                )
+                .required(true),
+            ),
+            modal_checkbox_group(
+                "Options",
+                "Pick any options that apply.",
+                "opts",
+                vec![
+                    CreateCheckboxGroupOption::new("Option A", "a"),
+                    CreateCheckboxGroupOption::new("Option B", "b"),
+                ],
+                Some(0),
+                Some(2),
+                false,
+            ),
+        ]);
+
+        let json = serde_json::to_value(&modal).expect("select/group modal should serialize");
+        assert_no_null_fields(&json);
+        let comps = json["components"].as_array().expect("modal components");
+        assert_eq!(comps.len(), 3);
+        assert_eq!(comps[0]["type"], 18);
+        assert_eq!(comps[0]["component"]["type"], 8); // ChannelSelect
+        assert_eq!(comps[1]["type"], 18);
+        assert_eq!(comps[1]["component"]["type"], 3); // StringSelect
+        assert_eq!(comps[2]["type"], 18);
+        assert_eq!(comps[2]["component"]["type"], 22); // CheckboxGroup
     }
 }

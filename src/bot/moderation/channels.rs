@@ -1,16 +1,18 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelId, ChannelType, Color, CreateAllowedMentions, CreateEmbed, CreateMessage, GuildChannel,
-    GuildId, GuildThread, PermissionOverwriteType, Permissions, RoleId, TargetId,
+    ChannelId, ChannelType, Color, CreateAllowedMentions, GuildChannel, GuildId, GuildThread,
+    PermissionOverwriteType, Permissions, RoleId, TargetId,
 };
 use tracing::{error, info, warn};
 
+use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::channel_locks::NewChannelLockEntry;
 use crate::serde_snowflake::{from_db_id, normalize_reason};
 
-use super::auth::{is_staff_moderator, send_mod_log};
+use super::auth::is_staff_moderator;
+use super::mod_log::{ModLogCard, send_mod_log_v2};
 
 pub(super) enum ChannelPermTarget<'a> {
     Channel(&'a GuildChannel),
@@ -312,28 +314,28 @@ pub async fn lock(
     .await?;
 
     if announce.unwrap_or(true) {
-        let notice = match &custom_reason {
-            Some(r) => format!("🔒 **This channel is locked for now.**\n*Reason: {r}*"),
-            None => "🔒 **This channel is locked for now.**".to_string(),
-        };
+        let mut children = vec![text("### 🔒 This channel is locked for now.")];
+        if let Some(r) = &custom_reason {
+            children.push(divider());
+            children.push(text(safe_v2_text(&format!("**Reason:** {r}"), 600)));
+        }
         let _ = target_id
             .widen()
             .send_message(
                 ctx.http(),
-                CreateMessage::new()
-                    .content(notice)
-                    .allowed_mentions(CreateAllowedMentions::new()),
+                v2_channel_message(
+                    vec![container(Color::RED, children)],
+                    CreateAllowedMentions::new(),
+                ),
             )
             .await;
     }
 
-    let log_embed = CreateEmbed::new()
-        .title("🔒 Channel Locked")
-        .color(Color::RED)
-        .field("Channel", format!("<#{}>", target_id.get()), true)
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
-        .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
+    let log_card = ModLogCard::new("🔒 Channel Locked", Color::RED)
+        .field("Channel", format!("<#{}>", target_id.get()))
+        .field("Moderator", format!("<@{}>", ctx.author().id.get()))
+        .block("Reason", &safe_reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     info!(channel_id = target_id.get(), by = %ctx.author().name, "Locked channel");
     ctx.say(format!("🔒 Locked <#{}>.", target_id.get()))
@@ -474,28 +476,28 @@ pub async fn unlock(
     .await?;
 
     if announce.unwrap_or(true) {
-        let notice = match &custom_reason {
-            Some(r) => format!("🔓 **This channel is open again.**\n*Note: {r}*"),
-            None => "🔓 **This channel is open again.**".to_string(),
-        };
+        let mut children = vec![text("### 🔓 This channel is open again.")];
+        if let Some(r) = &custom_reason {
+            children.push(divider());
+            children.push(text(safe_v2_text(&format!("**Note:** {r}"), 600)));
+        }
         let _ = target_id
             .widen()
             .send_message(
                 ctx.http(),
-                CreateMessage::new()
-                    .content(notice)
-                    .allowed_mentions(CreateAllowedMentions::new()),
+                v2_channel_message(
+                    vec![container(Color::DARK_GREEN, children)],
+                    CreateAllowedMentions::new(),
+                ),
             )
             .await;
     }
 
-    let log_embed = CreateEmbed::new()
-        .title("🔓 Channel Unlocked")
-        .color(Color::DARK_GREEN)
-        .field("Channel", format!("<#{}>", target_id.get()), true)
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
-        .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
+    let log_card = ModLogCard::new("🔓 Channel Unlocked", Color::DARK_GREEN)
+        .field("Channel", format!("<#{}>", target_id.get()))
+        .field("Moderator", format!("<@{}>", ctx.author().id.get()))
+        .block("Reason", &safe_reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     info!(channel_id = target_id.get(), by = %ctx.author().name, "Unlocked channel");
     ctx.say(format!(

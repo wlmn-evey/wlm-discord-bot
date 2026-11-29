@@ -1,11 +1,10 @@
 use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
-use serenity::{
-    ChannelId, Color, CreateAllowedMentions, CreateEmbed, CreateMessage, GuildId, RoleId, UserId,
-};
+use serenity::{ChannelId, Color, CreateAllowedMentions, GuildId, RoleId, UserId};
 use tracing::{error, info, warn};
 
+use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
 use crate::db;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
@@ -159,26 +158,28 @@ pub async fn run_suggest_graduates_once(
         })
         .collect();
 
-    for (idx, chunk) in chunk_lines(&lines, 3600).into_iter().enumerate() {
+    for (idx, chunk) in chunk_lines(&lines, 3400).into_iter().enumerate() {
         let title = if idx == 0 {
-            format!("🎓 Ready to Graduate ({total_suggested})")
+            format!("## 🎓 Ready to Graduate ({total_suggested})")
         } else {
-            format!("🎓 Ready to Graduate (part {})", idx + 1)
+            format!("## 🎓 Ready to Graduate (part {})", idx + 1)
         };
-        let embed = CreateEmbed::new()
-            .title(title)
-            .description(format!(
-                "These New In Town members have hit **{threshold}+ messages**! Run `/graduate @member` or use the dashboard when you're ready to graduate them:\n\n{chunk}"
-            ))
-            .color(Color::GOLD);
+        let card = vec![container(
+            Color::GOLD,
+            vec![
+                text(format!(
+                    "{title}\nThese New In Town members have hit **{threshold}+ messages**! Run `/newmembers` (with Quick Graduate), `/graduate @member`, or use the dashboard when you're ready:"
+                )),
+                divider(),
+                text(safe_v2_text(&chunk, 3_500)),
+            ],
+        )];
 
         report_channel
             .widen()
             .send_message(
                 http,
-                CreateMessage::new()
-                    .embed(embed)
-                    .allowed_mentions(CreateAllowedMentions::new()),
+                v2_channel_message(card, CreateAllowedMentions::new()),
             )
             .await
             .map_err(|err| {

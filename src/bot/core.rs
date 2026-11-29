@@ -1,9 +1,9 @@
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateEmbed, CreateEmbedFooter, GuildId, OnlineStatus};
+use serenity::{Color, CreateAllowedMentions, GuildId, OnlineStatus};
 
+use crate::bot::ui::{container, divider, safe_v2_text, section_thumb, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
-use crate::serde_snowflake::truncate_chars;
 
 pub use crate::bot::help::help;
 
@@ -49,6 +49,8 @@ pub async fn ping(ctx: BotContext<'_>) -> Result<(), BotError> {
 /// See bot version, uptime, and what's running
 #[poise::command(slash_command)]
 pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
+    ctx.defer().await?;
+
     let state = ctx.data();
     let started_at = state.runtime.read().await.started_at;
     let uptime = Utc::now().signed_duration_since(started_at);
@@ -62,21 +64,32 @@ pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
     } else {
         format!("{days}d {hours}h {minutes}m")
     };
+    let bot_avatar = ctx.cache().current_user().face();
 
-    let embed = CreateEmbed::new()
-        .title("WLM Network Bot")
-        .description("Community bot for the Wanna Learn More Network.")
-        .color(Color::BLUE)
-        .field("Uptime", uptime_str, true)
-        .field("Version", env!("CARGO_PKG_VERSION"), true)
-        .field(
-            "Features",
-            "Core · Pronouns & Approval · Welcome Wagon · Moderation & Flags · Levels · SAM · Tomato Game",
-            false,
-        )
-        .footer(CreateEmbedFooter::new("Use /help to browse commands"));
+    let card = vec![container(
+        Color::BLUE,
+        vec![
+            section_thumb(
+                vec![
+                    "## 🤖 WLM Network Bot".to_string(),
+                    "Community bot for the Wanna Learn More Network.".to_string(),
+                    format!(
+                        "**Version:** `{}` · **Uptime:** `{uptime_str}`",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                ],
+                bot_avatar,
+                Some("Bot avatar".into()),
+            ),
+            divider(),
+            text(
+                "**What's Running**\nCore · Pronouns & Approval · Welcome Wagon · Moderation & Flags · Levels · SAM · Tomato Game",
+            ),
+            text("-# Run `/help` anytime to browse all commands."),
+        ],
+    )];
 
-    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
 
@@ -200,33 +213,28 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
 
-    let mut embed = CreateEmbed::new()
-        .title(name)
-        .description(format!("Created on {created_at} ({days_old} days ago)"))
-        .color(Color::BLUE)
-        .field("Owner", format!("<@{}>", owner_id.get()), true)
-        .field("Members", format!("👥 {member_count}"), true)
-        .field(
-            "Status",
-            format!("🟢 {online} 🟠 {idle} 🔴 {dnd} ⚪ {offline}"),
-            false,
-        )
-        .field(
-            "Channels",
-            format!(
-                "📝 {text_channels} text | 🎙️ {voice_channels} voice | 💬 {forum_channels} forums | 🧵 {active_threads} threads | 📂 {categories} categories"
-            ),
-            false,
-        );
+    ctx.defer().await?;
 
-    if let Some(url) = icon_url {
-        embed = embed.thumbnail(url, None);
-    }
-
-    if !features.is_empty() {
-        let features_str = truncate_chars(&features.join(", "), 1020);
-        embed = embed.field("Features", features_str, false);
-    }
+    let day_word = if days_old == 1 { "day" } else { "days" };
+    let header_lines = vec![
+        format!("## 🏠 {name}"),
+        format!("Created on {created_at} ({days_old} {day_word} ago)"),
+        format!(
+            "**Owner:** <@{}> · **Members:** 👥 {member_count}",
+            owner_id.get()
+        ),
+    ];
+    let mut children = vec![match icon_url {
+        Some(url) => section_thumb(header_lines, url, Some("Server icon".into())),
+        None => text(header_lines.join("\n")),
+    }];
+    children.push(divider());
+    children.push(text(format!(
+        "**Online Status**\n🟢 {online} online · 🟠 {idle} idle · 🔴 {dnd} DND · ⚪ {offline} offline"
+    )));
+    children.push(text(format!(
+        "**Channels**\n📝 {text_channels} text · 🎙️ {voice_channels} voice · 💬 {forum_channels} forums · 🧵 {active_threads} threads · 📂 {categories} categories"
+    )));
 
     let tier_num = match premium_tier {
         serenity::PremiumTier::Tier1 => 1u8,
@@ -236,14 +244,23 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
     if tier_num > 0 {
         let boost_word = if boost_count == 1 { "boost" } else { "boosts" };
-        embed = embed.field(
-            "Server Boost",
-            format!("Level {tier_num} with {boost_count} {boost_word}"),
-            false,
-        );
+        children.push(text(format!(
+            "**Server Boost**\n🚀 Level {tier_num} with {boost_count} {boost_word}"
+        )));
+    }
+    if !features.is_empty() {
+        children.push(text(format!(
+            "**Features**\n{}",
+            safe_v2_text(&features.join(", "), 900)
+        )));
     }
 
-    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    send_v2_deferred(
+        ctx,
+        vec![container(Color::BLUE, children)],
+        CreateAllowedMentions::new(),
+    )
+    .await?;
     Ok(())
 }
 

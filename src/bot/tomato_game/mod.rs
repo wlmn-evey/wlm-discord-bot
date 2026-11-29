@@ -1,7 +1,9 @@
 mod bag;
+mod cards;
 mod duel;
 mod economy;
 pub mod flavor;
+mod lootbox;
 mod rally;
 mod shop;
 mod stats;
@@ -23,7 +25,8 @@ use crate::state::AppState;
 
 pub use bag::inventory;
 pub use duel::tomato_duel;
-pub use economy::{balance, claim, daily, give, lootbox, tomato_info};
+pub use economy::{balance, claim, daily, give};
+pub use lootbox::{lootbox, tomato_info};
 pub use shop::{tomato_optout, tomato_shop};
 pub use stats::{
     catches, coins, dodged, hit, landed, streaks, thrown, tomatoleaderboard, tomatostats,

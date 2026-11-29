@@ -1,12 +1,13 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateEmbed, Member, User, UserId};
+use serenity::{Color, Member, User, UserId};
 use tracing::{error, warn};
 
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::serde_snowflake::{normalize_reason, parse_snowflake};
 
-use super::auth::{check_hierarchy, send_mod_log};
+use super::auth::check_hierarchy;
+use super::mod_log::{ModLogCard, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2};
 
 /// Kick a member from the server (and optionally DM them first).
 #[poise::command(
@@ -45,24 +46,10 @@ pub async fn kick(
     // DM BEFORE kicking so the bot still shares a mutual guild with the member.
     let dm_status = if !notify.unwrap_or(true) {
         "Skipped"
+    } else if send_kick_dm_v2(ctx.http(), member.user.id, &guild_name, &safe_reason).await {
+        "DM sent"
     } else {
-        let sent = match member.user.id.create_dm_channel(ctx.http()).await {
-            Ok(dm) => dm
-                .id
-                .widen()
-                .say(
-                    ctx.http(),
-                    format!("You've been kicked from **{guild_name}**.\n**Reason:** {safe_reason}"),
-                )
-                .await
-                .is_ok(),
-            Err(_) => false,
-        };
-        if sent {
-            "DM sent"
-        } else {
-            "Couldn't DM (DMs off)"
-        }
+        "Couldn't DM (DMs off)"
     };
 
     if let Err(err) = guild_id
@@ -86,18 +73,15 @@ pub async fn kick(
     )
     .await?;
 
-    let log_embed = CreateEmbed::new()
-        .title("👢 Member Kicked")
-        .color(Color::DARK_ORANGE)
+    let log_card = ModLogCard::new("👢 Member Kicked", Color::DARK_ORANGE)
         .field(
             "Member",
             format!("{} (`{}`)", member.display_name(), member.user.id.get()),
-            true,
         )
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
-        .field("DM Notice", dm_status, true)
-        .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
+        .field("Moderator", format!("<@{}>", ctx.author().id.get()))
+        .field("DM Notice", dm_status)
+        .block("Reason", &safe_reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     ctx.say(format!(
         "👢 Kicked **{}** · {dm_status}.",
@@ -192,24 +176,10 @@ pub async fn ban(
         } else {
             "Skipped"
         }
+    } else if send_ban_dm_v2(ctx.http(), user.id, &guild_name, &safe_reason).await {
+        "DM sent"
     } else {
-        let sent = match user.id.create_dm_channel(ctx.http()).await {
-            Ok(dm) => dm
-                .id
-                .widen()
-                .say(
-                    ctx.http(),
-                    format!("You've been banned from **{guild_name}**.\n**Reason:** {safe_reason}"),
-                )
-                .await
-                .is_ok(),
-            Err(_) => false,
-        };
-        if sent {
-            "DM sent"
-        } else {
-            "Couldn't DM (DMs off)"
-        }
+        "Couldn't DM (DMs off)"
     };
 
     if let Err(err) = guild_id
@@ -243,22 +213,16 @@ pub async fn ban(
     )
     .await?;
 
-    let mut log_embed = CreateEmbed::new()
-        .title("🔨 User Banned")
-        .color(Color::DARK_RED)
-        .field(
-            "User",
-            format!("{display_name} (`{}`)", user.id.get()),
-            true,
-        )
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
-        .field("DM Notice", dm_status, true)
-        .field("Reason", &safe_reason, false);
+    let mut log_card = ModLogCard::new("🔨 User Banned", Color::DARK_RED)
+        .field("User", format!("{display_name} (`{}`)", user.id.get()))
+        .field("Moderator", format!("<@{}>", ctx.author().id.get()))
+        .field("DM Notice", dm_status);
     if dmd > 0 {
         let day_word = if dmd == 1 { "day" } else { "days" };
-        log_embed = log_embed.field("Message Purge", format!("{dmd} {day_word}"), true);
+        log_card = log_card.field("Message Purge", format!("{dmd} {day_word}"));
     }
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
+    log_card = log_card.block("Reason", &safe_reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     let purge_note = if dmd > 0 {
         format!(", deleted {dmd}d of messages")
@@ -336,17 +300,11 @@ pub async fn unban(
     )
     .await?;
 
-    let log_embed = CreateEmbed::new()
-        .title("🔓 User Unbanned")
-        .color(Color::DARK_GREEN)
-        .field(
-            "User ID",
-            format!("`{}` (<@{}>)", uid.get(), uid.get()),
-            true,
-        )
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
-        .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
+    let log_card = ModLogCard::new("🔓 User Unbanned", Color::DARK_GREEN)
+        .field("User ID", format!("`{}` (<@{}>)", uid.get(), uid.get()))
+        .field("Moderator", format!("<@{}>", ctx.author().id.get()))
+        .block("Reason", &safe_reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     ctx.say(format!("🔓 Unbanned user `{}`.", uid.get()))
         .await?;

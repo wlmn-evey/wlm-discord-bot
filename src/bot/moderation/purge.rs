@@ -1,8 +1,7 @@
 use chrono::{Duration, Utc};
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelType, Color, CreateEmbed, EditChannel, EditThread, GenericChannelId, GetMessages,
-    MessageType, User,
+    ChannelType, Color, EditChannel, EditThread, GenericChannelId, GetMessages, MessageType, User,
 };
 use tracing::{error, info};
 
@@ -10,8 +9,8 @@ use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::serde_snowflake::normalize_reason;
 
-use super::auth::send_mod_log;
 use super::channels::{ChannelPermTarget, check_channel_permissions};
+use super::mod_log::{ModLogCard, send_mod_log_v2};
 
 /// Set or turn off slowmode in a text channel, forum, or thread.
 #[poise::command(
@@ -121,18 +120,19 @@ pub async fn slowmode(
     )
     .await?;
 
-    let log_embed = CreateEmbed::new()
-        .title("🐢 Channel Slowmode Updated")
-        .color(if seconds > 0 {
+    let log_card = ModLogCard::new(
+        "🐢 Channel Slowmode Updated",
+        if seconds > 0 {
             Color::ORANGE
         } else {
             Color::DARK_GREEN
-        })
-        .field("Channel", format!("<#{}>", target_id.get()), true)
-        .field("Delay", &label, true)
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
-        .field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
+        },
+    )
+    .field("Channel", format!("<#{}>", target_id.get()))
+    .field("Delay", &label)
+    .field("Moderator", format!("<@{}>", ctx.author().id.get()))
+    .block("Reason", &safe_reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     info!(channel_id = target_id.get(), seconds, by = %ctx.author().name, "Updated slowmode");
     let reply = if seconds == 0 {
@@ -325,17 +325,15 @@ pub async fn purge(
     )
     .await?;
 
-    let mut log_embed = CreateEmbed::new()
-        .title("🧹 Messages Purged")
-        .color(Color::DARK_ORANGE)
-        .field("Channel", format!("<#{}>", channel_id.get()), true)
-        .field("Deleted", deleted_count.to_string(), true)
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true);
+    let mut log_card = ModLogCard::new("🧹 Messages Purged", Color::DARK_ORANGE)
+        .field("Channel", format!("<#{}>", channel_id.get()))
+        .field("Deleted", deleted_count.to_string())
+        .field("Moderator", format!("<@{}>", ctx.author().id.get()));
     if let Some(uid) = target_uid {
-        log_embed = log_embed.field("Filtered User", format!("<@{uid}>"), true);
+        log_card = log_card.field("Filtered User", format!("<@{uid}>"));
     }
-    log_embed = log_embed.field("Reason", &safe_reason, false);
-    send_mod_log(ctx.http(), &ctx.data(), guild_id, log_embed).await;
+    log_card = log_card.block("Reason", &safe_reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     let mut extras = Vec::new();
     if skipped_pinned > 0 {

@@ -1,68 +1,23 @@
 use std::time::{Duration, Instant};
 
-use ::serenity::small_fixed_array::FixedString;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ComponentInteraction, ComponentInteractionCollector, CreateActionRow,
-    CreateAllowedMentions, CreateButton, CreateComponent, CreateInteractionResponse,
-    CreateInteractionResponseMessage, EditMessage, Member, Permissions, ReactionType,
+    ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
+    CreateInteractionResponse, Member, Permissions,
 };
-use tracing::warn;
 
 use crate::bot::moderation::invoker_display_name;
+use crate::bot::ui::{send_v2_deferred, unicode_emoji};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 
+use super::cards::{action_card, edit_v2_message, update_or_edit_v2};
 use super::throw::spawn_ephemeral_notice;
 use super::{UserSetGuard, ensure_configured_guild, roll_range};
 
 const CHALLENGE_TIMEOUT_SECS: u64 = 30;
 const DRAW_TIMEOUT_SECS: u64 = 10;
-
-async fn update_or_edit(
-    http: &serenity::Http,
-    comp: ComponentInteraction,
-    msg: &mut serenity::Message,
-    text: &str,
-) {
-    if let Err(err) = comp
-        .create_response(
-            http,
-            CreateInteractionResponse::UpdateMessage(
-                CreateInteractionResponseMessage::new()
-                    .content(text)
-                    .components(vec![])
-                    .allowed_mentions(CreateAllowedMentions::new()),
-            ),
-        )
-        .await
-    {
-        warn!(error = %err, "Failed to update duel interaction message; falling back to edit");
-        let _ = msg
-            .edit(
-                http,
-                EditMessage::new()
-                    .content(text)
-                    .components(vec![])
-                    .allowed_mentions(CreateAllowedMentions::new()),
-            )
-            .await;
-    }
-}
-
-async fn edit_clear(http: &serenity::Http, msg: &mut serenity::Message, text: impl Into<String>) {
-    let text = text.into();
-    let _ = msg
-        .edit(
-            http,
-            EditMessage::new()
-                .content(text)
-                .components(vec![])
-                .allowed_mentions(CreateAllowedMentions::new()),
-        )
-        .await;
-}
 
 /// Challenge another member to a High-Noon Tomato Quick-Draw showdown!
 #[poise::command(slash_command, guild_only, rename = "tomato-duel", user_cooldown = 10)]
@@ -200,27 +155,32 @@ pub async fn tomato_duel(
 
     let c_name = invoker_display_name(ctx).await;
     let o_name = opponent.display_name().to_string();
+    let wager_coin_word = if wager == 1 { "Coin" } else { "Coins" };
     let wager_label = if wager > 0 {
-        format!(" for **{wager} Tomato Coins**")
+        format!(" for **{wager} Tomato {wager_coin_word}**")
     } else {
         " *(friendly match, no coins on the line)*".to_string()
     };
 
     let accept_id = format!("duel_accept_{}", ctx.id());
     let decline_id = format!("duel_decline_{}", ctx.id());
-    let challenge_row = CreateComponent::ActionRow(CreateActionRow::Buttons(
+    let challenge_card = action_card(
+        Color::GOLD,
+        format!(
+            "### 🤠 HIGH NOON CHALLENGE!\n**{c_name}** challenges <@{o_id}> to a Tomato Quick-Draw{wager_label}!"
+        ),
+        Some("30 seconds to accept or decline."),
         vec![
             CreateButton::new(&accept_id)
                 .label("Accept Duel")
-                .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🍅")))
+                .emoji(unicode_emoji("🍅"))
                 .style(ButtonStyle::Success),
             CreateButton::new(&decline_id)
                 .label("Decline")
-                .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🏳️")))
+                .emoji(unicode_emoji("🏳️"))
                 .style(ButtonStyle::Secondary),
-        ]
-        .into(),
-    ));
+        ],
+    );
 
     let accept_filter = accept_id.clone();
     let decline_filter = decline_id.clone();
@@ -232,18 +192,13 @@ pub async fn tomato_duel(
         .timeout(Duration::from_secs(CHALLENGE_TIMEOUT_SECS + 2))
         .stream();
 
-    let mut msg = ctx
-        .send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "🤠 **HIGH NOON CHALLENGE!** **{c_name}** challenges <@{o_id}> to a Tomato Quick-Draw{wager_label}! ({CHALLENGE_TIMEOUT_SECS}s to accept)"
-                ))
-                .components(vec![challenge_row])
-                .allowed_mentions(CreateAllowedMentions::new().users(vec![opponent.user.id])),
-        )
-        .await?
-        .into_message()
-        .await?;
+    ctx.defer().await?;
+    let mut msg = send_v2_deferred(
+        ctx,
+        challenge_card,
+        CreateAllowedMentions::new().users(vec![opponent.user.id]),
+    )
+    .await?;
 
     // Phase 1: Wait for opponent to accept or decline
     let c_deadline = tokio::time::Instant::now() + Duration::from_secs(CHALLENGE_TIMEOUT_SECS);
@@ -251,7 +206,8 @@ pub async fn tomato_duel(
     loop {
         let click = tokio::select! {
             _ = state.shutdown.cancelled() => {
-                edit_clear(ctx.http(), &mut msg, "⚙️ Bot's restarting, so this duel was cancelled.").await;
+                let card = action_card(Color::DARK_GREY, "⚙️ Bot's restarting, so this duel was cancelled.", None, vec![]);
+                let _ = edit_v2_message(ctx.http(), &mut msg, card, CreateAllowedMentions::new()).await;
                 return Ok(());
             }
             res = tokio::time::timeout_at(c_deadline, challenge_stream.next()) => res.ok().flatten(),
@@ -259,6 +215,9 @@ pub async fn tomato_duel(
         let Some(comp) = click else {
             break;
         };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
+        }
         if comp.user.id != opponent.user.id {
             spawn_ephemeral_notice(
                 ctx.serenity_context().http.clone(),
@@ -268,8 +227,20 @@ pub async fn tomato_duel(
             continue;
         }
         if comp.data.custom_id == decline_id {
-            let text = format!("🏳️ **{o_name}** declined **{c_name}**'s duel challenge.");
-            update_or_edit(ctx.http(), comp, &mut msg, &text).await;
+            let card = action_card(
+                Color::DARK_GREY,
+                format!("🏳️ **{o_name}** declined **{c_name}**'s duel challenge."),
+                None,
+                vec![],
+            );
+            update_or_edit_v2(
+                ctx.http(),
+                &comp,
+                &mut msg,
+                card,
+                CreateAllowedMentions::new(),
+            )
+            .await;
             return Ok(());
         }
         // Type 6 (DEFERRED_UPDATE_MESSAGE) silently ACKs without posting a stuck "is thinking..." reply.
@@ -281,12 +252,13 @@ pub async fn tomato_duel(
     }
 
     if !accepted {
-        edit_clear(
-            ctx.http(),
-            &mut msg,
+        let card = action_card(
+            Color::DARK_GREY,
             format!("⌛ **{o_name}** didn't answer **{c_name}**'s duel in time."),
-        )
-        .await;
+            None,
+            vec![],
+        );
+        let _ = edit_v2_message(ctx.http(), &mut msg, card, CreateAllowedMentions::new()).await;
         return Ok(());
     }
 
@@ -298,40 +270,46 @@ pub async fn tomato_duel(
         .await?
         .is_some_and(|s| s.opted_out);
     if c_opted_out || o_opted_out {
-        edit_clear(
-            ctx.http(),
-            &mut msg,
+        let card = action_card(
+            Color::DARK_GREY,
             "🛡️ Duel cancelled because one of the duelists opted out of the Tomato Game.",
-        )
-        .await;
+            None,
+            vec![],
+        );
+        let _ = edit_v2_message(ctx.http(), &mut msg, card, CreateAllowedMentions::new()).await;
         return Ok(());
     }
 
     // Atomically escrow wagers from BOTH duelists before Phase 2 starts (eliminates freerolls!).
     if !db::tomato::escrow_duel_wager(pool, c_id, o_id, wager).await? {
-        edit_clear(
-            ctx.http(),
-            &mut msg,
+        let card = action_card(
+            Color::DARK_GREY,
             format!(
-                "💸 Duel cancelled because one of the duelists doesn't have **{wager} Tomato Coins** anymore."
+                "💸 Duel cancelled because one of the duelists doesn't have **{wager} Tomato {wager_coin_word}** anymore."
             ),
-        )
-        .await;
+            None,
+            vec![],
+        );
+        let _ = edit_v2_message(ctx.http(), &mut msg, card, CreateAllowedMentions::new()).await;
         return Ok(());
     }
 
     // Phase 2: Suspense with a red `[✋ Hold Fire...]` bait button (clicking early = False Start!)
     let hold_id = format!("duel_hold_{}", ctx.id());
     let draw_id = format!("duel_draw_{}", ctx.id());
-    let hold_row = CreateComponent::ActionRow(CreateActionRow::Buttons(
+    let hold_card = action_card(
+        Color::DARK_RED,
+        format!(
+            "### 🤠 {c_name} vs {o_name}{wager_label}\n*Tumbleweeds roll by... wait for the green **DRAW!!** signal (don't flinch!)*"
+        ),
+        Some("Clicking early is an instant False Start!"),
         vec![
             CreateButton::new(&hold_id)
                 .label("Hold Fire...")
-                .emoji(ReactionType::Unicode(FixedString::from_static_trunc("✋")))
+                .emoji(unicode_emoji("✋"))
                 .style(ButtonStyle::Danger),
-        ]
-        .into(),
-    ));
+        ],
+    );
 
     let hold_filter = hold_id.clone();
     let mut hold_stream = ComponentInteractionCollector::new(ctx.serenity_context())
@@ -339,17 +317,13 @@ pub async fn tomato_duel(
         .timeout(Duration::from_secs(7))
         .stream();
 
-    if let Err(err) = msg
-        .edit(
-            ctx.http(),
-            EditMessage::new()
-                .content(format!(
-                    "🤠 **{c_name}** vs **{o_name}**{wager_label}\n*Tumbleweeds roll by... wait for the green **DRAW!!** signal (don't flinch!)*"
-                ))
-                .components(vec![hold_row])
-                .allowed_mentions(CreateAllowedMentions::new()),
-        )
-        .await
+    if let Err(err) = edit_v2_message(
+        ctx.http(),
+        &mut msg,
+        hold_card,
+        CreateAllowedMentions::new(),
+    )
+    .await
     {
         let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
         return Err(err.into());
@@ -363,7 +337,8 @@ pub async fn tomato_duel(
             _ = state.shutdown.cancelled() => {
                 let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
                 let note = if wager > 0 { " Wagers refunded." } else { "" };
-                edit_clear(ctx.http(), &mut msg, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}")).await;
+                let card = action_card(Color::DARK_GREY, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}"), None, vec![]);
+                let _ = edit_v2_message(ctx.http(), &mut msg, card, CreateAllowedMentions::new()).await;
                 return Ok(());
             }
             res = tokio::time::timeout_at(suspense_end, hold_stream.next()) => res.ok().flatten(),
@@ -371,6 +346,9 @@ pub async fn tomato_duel(
         let Some(comp) = click else {
             break;
         };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
+        }
         let is_c = comp.user.id == challenger.id;
         let is_o = comp.user.id == opponent.user.id;
         if !is_c && !is_o {
@@ -392,55 +370,77 @@ pub async fn tomato_duel(
                 Ok(s) => s,
                 Err(err) => {
                     let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
-                    update_or_edit(
-                        ctx.http(),
-                        comp,
-                        &mut msg,
+                    let err_card = action_card(
+                        Color::DARK_GREY,
                         "⚠️ Something went wrong finishing the duel, so all wagers were refunded.",
+                        None,
+                        vec![],
+                    );
+                    update_or_edit_v2(
+                        ctx.http(),
+                        &comp,
+                        &mut msg,
+                        err_card,
+                        CreateAllowedMentions::new(),
                     )
                     .await;
                     return Err(err.into());
                 }
             };
         let payout_str = if settlement.paid_amount > 0 {
-            format!(" and wins **{} Tomato Coins**!", settlement.paid_amount)
+            let word = if settlement.paid_amount == 1 {
+                "Coin"
+            } else {
+                "Coins"
+            };
+            format!(" and wins **{} Tomato {word}**!", settlement.paid_amount)
         } else {
             "!".to_string()
         };
-        let text = format!(
-            "🚨 **FALSE START!** **{loser_name}** flinched and dropped their tomato! **{winner_name}** wins by default{payout_str}"
+        let card = action_card(
+            Color::RED,
+            format!(
+                "### 🚨 FALSE START!\n**{loser_name}** flinched and dropped their tomato! **{winner_name}** wins by default{payout_str}"
+            ),
+            None,
+            vec![],
         );
-        update_or_edit(ctx.http(), comp, &mut msg, &text).await;
+        update_or_edit_v2(
+            ctx.http(),
+            &comp,
+            &mut msg,
+            card,
+            CreateAllowedMentions::new(),
+        )
+        .await;
         return Ok(());
     }
 
     // Phase 3: DRAW!!
-    let draw_row = CreateComponent::ActionRow(CreateActionRow::Buttons(
+    let draw_card = action_card(
+        Color::from_rgb(34, 197, 94),
+        format!("### 🍅🔥 DRAW!!\n**{c_name}** vs **{o_name}**! FIRST CLICK WINS!"),
+        None,
         vec![
             CreateButton::new(&draw_id)
                 .label("THROW!!")
-                .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🍅")))
+                .emoji(unicode_emoji("🍅"))
                 .style(ButtonStyle::Success),
-        ]
-        .into(),
-    ));
+        ],
+    );
     let draw_filter = draw_id.clone();
     let mut draw_stream = ComponentInteractionCollector::new(ctx.serenity_context())
         .filter(move |i| i.data.custom_id.as_str() == draw_filter)
         .timeout(Duration::from_secs(DRAW_TIMEOUT_SECS + 2))
         .stream();
 
-    if let Err(err) = msg
-        .edit(
-            ctx.http(),
-            EditMessage::new()
-                .content(format!(
-                    "🍅🔥 **DRAW!!** **{c_name}** vs **{o_name}**! FIRST CLICK WINS!"
-                ))
-                .components(vec![draw_row])
-                .allowed_mentions(CreateAllowedMentions::new()),
-        )
-        .await
+    if let Err(err) = edit_v2_message(
+        ctx.http(),
+        &mut msg,
+        draw_card,
+        CreateAllowedMentions::new(),
+    )
+    .await
     {
         let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
         return Err(err.into());
@@ -453,7 +453,8 @@ pub async fn tomato_duel(
             _ = state.shutdown.cancelled() => {
                 let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
                 let note = if wager > 0 { " Wagers refunded." } else { "" };
-                edit_clear(ctx.http(), &mut msg, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}")).await;
+                let card = action_card(Color::DARK_GREY, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}"), None, vec![]);
+                let _ = edit_v2_message(ctx.http(), &mut msg, card, CreateAllowedMentions::new()).await;
                 return Ok(());
             }
             res = tokio::time::timeout_at(draw_end, draw_stream.next()) => res.ok().flatten(),
@@ -461,6 +462,9 @@ pub async fn tomato_duel(
         let Some(comp) = click else {
             break;
         };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
+        }
         let is_c = comp.user.id == challenger.id;
         let is_o = comp.user.id == opponent.user.id;
         if !is_c && !is_o {
@@ -483,25 +487,49 @@ pub async fn tomato_duel(
                 Ok(s) => s,
                 Err(err) => {
                     let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
-                    update_or_edit(
-                        ctx.http(),
-                        comp,
-                        &mut msg,
+                    let err_card = action_card(
+                        Color::DARK_GREY,
                         "⚠️ Something went wrong finishing the duel, so all wagers were refunded.",
+                        None,
+                        vec![],
+                    );
+                    update_or_edit_v2(
+                        ctx.http(),
+                        &comp,
+                        &mut msg,
+                        err_card,
+                        CreateAllowedMentions::new(),
                     )
                     .await;
                     return Err(err.into());
                 }
             };
         let payout_str = if settlement.paid_amount > 0 {
-            format!(" and claimed **{} Tomato Coins**!", settlement.paid_amount)
+            let word = if settlement.paid_amount == 1 {
+                "Coin"
+            } else {
+                "Coins"
+            };
+            format!(" and claimed **{} Tomato {word}**!", settlement.paid_amount)
         } else {
             "!".to_string()
         };
-        let text = format!(
-            "🏆 **QUICKDRAW!** **{winner_name}** splatted **{loser_name}** in **`{reaction_secs:.2}s`**{payout_str}"
+        let win_card = action_card(
+            Color::GOLD,
+            format!(
+                "### 🏆 QUICKDRAW!\n**{winner_name}** splatted **{loser_name}** in **`{reaction_secs:.2}s`**{payout_str}"
+            ),
+            None,
+            vec![],
         );
-        update_or_edit(ctx.http(), comp, &mut msg, &text).await;
+        update_or_edit_v2(
+            ctx.http(),
+            &comp,
+            &mut msg,
+            win_card,
+            CreateAllowedMentions::new(),
+        )
+        .await;
 
         // Cleanly acknowledge a simultaneous loser click if already queued so they don't see an error toast.
         if let Ok(Some(late)) =
@@ -522,10 +550,17 @@ pub async fn tomato_duel(
     } else {
         " Nobody loses any coins."
     };
-    edit_clear(
+    let draw_timeout_card = action_card(
+        Color::DARK_GREY,
+        format!("### 🤷 DRAW!\nNeither **{c_name}** nor **{o_name}** threw in time.{refund_note}"),
+        None,
+        vec![],
+    );
+    let _ = edit_v2_message(
         ctx.http(),
         &mut msg,
-        format!("🤷 **DRAW!** Neither **{c_name}** nor **{o_name}** threw in time.{refund_note}"),
+        draw_timeout_card,
+        CreateAllowedMentions::new(),
     )
     .await;
     Ok(())

@@ -1,20 +1,19 @@
 use std::time::{Duration, Instant};
 
-use ::serenity::small_fixed_array::FixedString;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ComponentInteraction, ComponentInteractionCollector, CreateActionRow,
-    CreateAllowedMentions, CreateButton, CreateComponent, CreateInteractionResponse,
-    CreateInteractionResponseMessage, CreateMessage, EditMessage, Member, Permissions,
-    ReactionType, UserId,
+    ButtonStyle, Color, ComponentInteraction, ComponentInteractionCollector, CreateAllowedMentions,
+    CreateButton, CreateInteractionResponse, CreateInteractionResponseMessage, Member, Permissions,
+    UserId,
 };
-use tracing::warn;
 
 use crate::bot::moderation::invoker_display_name;
+use crate::bot::ui::{send_v2_deferred, unicode_emoji, v2_channel_message};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 
+use super::cards::{action_card, edit_v2_message, update_or_edit_v2};
 use super::flavor::backfire_line;
 use super::rally::execute_single_throw;
 use super::{
@@ -313,22 +312,16 @@ async fn run_throw_rally(
         if matches!(kind, TomatoKind::Rotten) && roll_chance(0.10) {
             drop(target_lock);
             db::tomato::record_backfire(pool, attacker.0.get()).await?;
-            let text = backfire_line(&attacker.1);
+            let card = action_card(Color::DARK_GREEN, backfire_line(&attacker.1), None, vec![]);
             if round == 1 {
-                ctx.send(
-                    poise::CreateReply::default()
-                        .content(text)
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
-                .await?;
+                ctx.defer().await?;
+                send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
             } else {
                 let _ = ctx
                     .channel_id()
                     .send_message(
                         ctx.http(),
-                        CreateMessage::new()
-                            .content(text)
-                            .allowed_mentions(CreateAllowedMentions::new()),
+                        v2_channel_message(card, CreateAllowedMentions::new()),
                     )
                     .await;
             }
@@ -344,37 +337,31 @@ async fn run_throw_rally(
 
         if round >= MAX_RALLY_VOLLEYS {
             let mut msg = outcome.final_message;
-            let _ = msg
-                .edit(
-                    ctx.http(),
-                    EditMessage::new()
-                        .content(format!(
-                            "{}\n🏁 *What a {MAX_RALLY_VOLLEYS}-volley food fight! Pausing to catch our breath!*",
-                            outcome.final_text
-                        ))
-                        .components(vec![])
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
-                .await;
+            let cap_card = action_card(
+                outcome.final_color,
+                format!(
+                    "{}\n🏁 *What a {MAX_RALLY_VOLLEYS}-volley food fight! Pausing to catch our breath!*",
+                    outcome.final_text
+                ),
+                None,
+                vec![],
+            );
+            let _ =
+                edit_v2_message(ctx.http(), &mut msg, cap_card, CreateAllowedMentions::new()).await;
             return Ok(());
         }
 
-        // Attach a 20-second `[🍅 Throw Back!]` button for the defender to start/continue a rally!
+        // Attach a 20-second `[🍅 Throw Back!]` button inside the V2 Container!
         let tb_id = format!("tomato_tb_{}_{round}", ctx.id());
         let tb_label = if outcome.caught_kind.is_some() {
             "Throw It Back!"
         } else {
             "Throw Back!"
         };
-        let tb_row = CreateComponent::ActionRow(CreateActionRow::Buttons(
-            vec![
-                CreateButton::new(&tb_id)
-                    .label(tb_label)
-                    .emoji(ReactionType::Unicode(FixedString::from_static_trunc("🍅")))
-                    .style(ButtonStyle::Danger),
-            ]
-            .into(),
-        ));
+        let tb_btn = CreateButton::new(&tb_id)
+            .label(tb_label)
+            .emoji(unicode_emoji("🍅"))
+            .style(ButtonStyle::Danger);
 
         let tb_filter = tb_id.clone();
         let mut tb_stream = ComponentInteractionCollector::new(ctx.serenity_context())
@@ -383,14 +370,13 @@ async fn run_throw_rally(
             .stream();
 
         let mut msg = outcome.final_message;
-        if msg
-            .edit(
-                ctx.http(),
-                EditMessage::new()
-                    .content(&outcome.final_text)
-                    .components(vec![tb_row])
-                    .allowed_mentions(CreateAllowedMentions::new()),
-            )
+        let tb_card = action_card(
+            outcome.final_color,
+            &outcome.final_text,
+            Some("20s to fire back!"),
+            vec![tb_btn],
+        );
+        if edit_v2_message(ctx.http(), &mut msg, tb_card, CreateAllowedMentions::new())
             .await
             .is_err()
         {
@@ -408,6 +394,9 @@ async fn run_throw_rally(
             let Some(comp) = next_click else {
                 break;
             };
+            if comp.guild_id != ctx.guild_id() {
+                continue;
+            }
             if comp.user.id != defender.0 {
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),
@@ -498,29 +487,15 @@ async fn run_throw_rally(
                 continue;
             }
 
-            if let Err(err) = comp
-                .create_response(
-                    ctx.http(),
-                    CreateInteractionResponse::UpdateMessage(
-                        CreateInteractionResponseMessage::new()
-                            .content(&outcome.final_text)
-                            .components(vec![])
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    ),
-                )
-                .await
-            {
-                warn!(error = %err, "Failed to update message on Throw Back click; falling back to edit");
-                let _ = msg
-                    .edit(
-                        ctx.http(),
-                        EditMessage::new()
-                            .content(&outcome.final_text)
-                            .components(vec![])
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    )
-                    .await;
-            }
+            let cleared = action_card(outcome.final_color, &outcome.final_text, None, vec![]);
+            update_or_edit_v2(
+                ctx.http(),
+                &comp,
+                &mut msg,
+                cleared,
+                CreateAllowedMentions::new(),
+            )
+            .await;
 
             next_volley = Some((retaliation_kind, next_lock));
             break;
@@ -531,15 +506,9 @@ async fn run_throw_rally(
             kind = retal_kind;
             target_lock = next_lock;
         } else {
-            let _ = msg
-                .edit(
-                    ctx.http(),
-                    EditMessage::new()
-                        .content(&outcome.final_text)
-                        .components(vec![])
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
-                .await;
+            let cleared = action_card(outcome.final_color, &outcome.final_text, None, vec![]);
+            let _ =
+                edit_v2_message(ctx.http(), &mut msg, cleared, CreateAllowedMentions::new()).await;
             return Ok(());
         }
     }

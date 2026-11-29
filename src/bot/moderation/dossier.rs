@@ -306,6 +306,14 @@ pub(super) async fn build_dossier_card<'a>(
                         .emoji(unicode_emoji("🔇"))
                         .style(ButtonStyle::Danger),
                 );
+                if cached.as_ref().is_some_and(|c| c.timeout_unix.is_some()) {
+                    row_btns.push(
+                        CreateButton::new(btns.untimeout_id.clone())
+                            .label("Lift Timeout")
+                            .emoji(unicode_emoji("🔊"))
+                            .style(ButtonStyle::Success),
+                    );
+                }
             }
         }
         children.push(divider());
@@ -352,6 +360,7 @@ pub async fn dossier(
         note_id: format!("dossier_note_{inv_id}"),
         warn_id: format!("dossier_warn_{inv_id}"),
         timeout_id: format!("dossier_timeout_{inv_id}"),
+        untimeout_id: format!("dossier_untimeout_{inv_id}"),
         allow_timeout,
     };
 

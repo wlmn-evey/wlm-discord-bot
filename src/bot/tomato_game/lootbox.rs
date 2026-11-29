@@ -1,0 +1,473 @@
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use poise::serenity_prelude as serenity;
+use serenity::{
+    ButtonStyle, Color, ComponentInteractionCollector, ComponentInteractionDataKind,
+    CreateAllowedMentions, CreateButton, CreateComponent, CreateSelectMenu, CreateSelectMenuKind,
+    CreateSelectMenuOption,
+};
+
+use crate::bot::ui::{
+    V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, select_row,
+    send_v2_deferred, spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component,
+};
+use crate::bot::{BotContext, BotError};
+use crate::db;
+use crate::db::tomato::{
+    DAILY_COOLDOWN_HOURS, GOLDEN_PITY_THRESHOLD, LootboxRollResult, STARTER_COINS,
+};
+
+use super::{DODGE_COINS, LOOTBOX_COST, TomatoKind, ensure_configured_guild, roll_unit};
+
+const TOMATO_UI_IDLE_SECS: u64 = 120;
+
+pub(super) fn render_pity_bar(pity: i64) -> String {
+    let clamped = pity.clamp(0, GOLDEN_PITY_THRESHOLD) as usize;
+    let total = GOLDEN_PITY_THRESHOLD as usize;
+    format!("{}{}", "▰".repeat(clamped), "▱".repeat(total - clamped))
+}
+
+#[derive(Clone, Copy)]
+enum InfoTab {
+    Basics,
+    Lootboxes,
+    Combat,
+}
+
+impl InfoTab {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Basics => "basics",
+            Self::Lootboxes => "lootboxes",
+            Self::Combat => "combat",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "lootboxes" => Self::Lootboxes,
+            "combat" => Self::Combat,
+            _ => Self::Basics,
+        }
+    }
+}
+
+fn render_tomato_info_card<'a>(
+    tab: InfoTab,
+    starter_claimed: bool,
+    controls: Option<(&str, &str)>,
+) -> Vec<CreateComponent<'a>> {
+    let (accent, section_title, body) = match tab {
+        InfoTab::Basics => (
+            Color::RED,
+            "Getting Started & Earning Coins",
+            format!(
+                "• `/claim`: Free starter pack (**5 Regular Tomatoes + {STARTER_COINS} coins**)\n\
+                 • `/daily`: **75–125 coins** every {DAILY_COOLDOWN_HOURS}h + **+10/day streak bonus** (up to +100, 48h grace) & a **free bonus lootbox every 7 days!**\n\
+                 • Chatting (5+ words, 45s cooldown) drops **15–35 coins** or a free lootbox every 15–30 messages.\n\
+                 • Check `/inventory`, `/balance`, `/tomatostats`, `/give`, `/tomatoleaderboard`, or `/tomato-optout` anytime."
+            ),
+        ),
+        InfoTab::Lootboxes => (
+            Color::GOLD,
+            "Lootboxes & Rarity Odds",
+            format!(
+                "Open boxes with `/lootbox` (**{LOOTBOX_COST} coins** each, Golden guaranteed every **{GOLDEN_PITY_THRESHOLD}** boxes!):\n\
+                 • **55%** 🍅 Regular Tomato (8s dodge · +15 coins on hit)\n\
+                 • **22%** 🤢 Rotten Tomato (5s dodge · 10% backfire · +25 coins)\n\
+                 • **11%** 🌶️ Spicy Tomato (4s dodge · +35 coins)\n\
+                 • **7%** 🎲 Mystery Tomato (7s dodge · 5 chaotic wildcard outcomes!)\n\
+                 • **5%** ✨ Golden Tomato (8s dodge · +75 coins)"
+            ),
+        ),
+        InfoTab::Combat => (
+            Color::ORANGE,
+            "Reflexes, Streaks, Shop & Duels",
+            format!(
+                "• **⚡ Perfect Catch (≤1.75s):** Snatch an incoming tomato out of mid-air and **keep it in your bag**!\n\
+                 • **💨 Dodge:** Earn **+{DODGE_COINS} coins** and build your Dodge Streak.\n\
+                 • **🔥 Hot-Hand Streak:** 3+ hits in a row earn **+5 to +25 bonus coins**!\n\
+                 • **🍅 Throw Back!:** Tap the button after any throw to kick off a live food-fight rally.\n\
+                 • **☂️ `/tomato-shop`:** Grab **Tomato Umbrellas** (passive splat block), Regular 3-Packs, or Mystery Tomatoes.\n\
+                 • **🤠 `/tomato-duel`:** High-Noon quick-draw showdown with optional coin wagers!"
+            ),
+        ),
+    };
+
+    let mut children = vec![
+        text(
+            "## 🍅 Tomato Game Guide\nToss tomatoes at friends, pull off **Perfect Catches**, spark **Throw Back!** rallies, and face off in **High-Noon Duels**!",
+        ),
+        divider(),
+        text(format!("**{section_title}**\n{body}")),
+    ];
+
+    if let Some((select_id, claim_id)) = controls {
+        let cur = tab.key();
+        children.push(divider());
+        children.push(select_row(
+            CreateSelectMenu::new(
+                select_id.to_string(),
+                CreateSelectMenuKind::String {
+                    options: vec![
+                        CreateSelectMenuOption::new("🌱 Basics & Earning", "basics")
+                            .default_selection(cur == "basics"),
+                        CreateSelectMenuOption::new("🎁 Lootboxes & Odds", "lootboxes")
+                            .default_selection(cur == "lootboxes"),
+                        CreateSelectMenuOption::new("⚡ Reflexes, Shop & Duels", "combat")
+                            .default_selection(cur == "combat"),
+                    ]
+                    .into(),
+                },
+            )
+            .placeholder("Switch guide section..."),
+        ));
+        if !starter_claimed {
+            children.push(button_row(vec![
+                CreateButton::new(claim_id.to_string())
+                    .label("Claim Free Starter")
+                    .emoji(unicode_emoji("🍅"))
+                    .style(ButtonStyle::Success),
+            ]));
+        }
+        children.push(text("-# Menu expires after 2m."));
+    } else {
+        children.push(text("-# Run `/tomato-info` again to browse sections."));
+    }
+
+    vec![container(accent, children)]
+}
+
+/// See Tomato Game rules, items, streaks, duels, and lootbox odds.
+#[poise::command(slash_command, guild_only, rename = "tomato-info")]
+pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
+    if !ensure_configured_guild(ctx).await? {
+        return Ok(());
+    }
+    ctx.defer_ephemeral().await?;
+
+    let uid = ctx.author().id.get();
+    let mut starter_claimed = db::tomato::get_stats(&ctx.data().pool, uid)
+        .await?
+        .is_some_and(|s| s.claimed_starter);
+    let mut tab = InfoTab::Basics;
+
+    let inv_id = ctx.id();
+    let select_id = format!("tinfo_tab_{inv_id}");
+    let claim_id = format!("tinfo_claim_{inv_id}");
+
+    let card = render_tomato_info_card(tab, starter_claimed, Some((&select_id, &claim_id)));
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+
+    let caller_id = ctx.author().id;
+    let state = ctx.data();
+    let (s_f, c_f) = (select_id.clone(), claim_id.clone());
+    let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .filter(move |i| {
+            let cid = i.data.custom_id.as_str();
+            cid == s_f || cid == c_f
+        })
+        .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
+        .stream();
+
+    loop {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(TOMATO_UI_IDLE_SECS);
+        let click = tokio::select! {
+            _ = state.shutdown.cancelled() => None,
+            res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+        };
+        let Some(comp) = click else {
+            break;
+        };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
+        }
+        if comp.user.id != caller_id {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "Run `/tomato-info` to open your own guide!",
+            );
+            continue;
+        }
+        let cid = comp.data.custom_id.as_str();
+        if cid == select_id {
+            if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
+                && let Some(val) = values.first()
+            {
+                tab = InfoTab::from_key(val);
+            }
+            let updated =
+                render_tomato_info_card(tab, starter_claimed, Some((&select_id, &claim_id)));
+            let _ =
+                update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new()).await;
+        } else if cid == claim_id {
+            let (notice, refresh) = match db::tomato::claim_starter_tomatoes(&state.pool, uid).await
+            {
+                Ok(true) => {
+                    starter_claimed = true;
+                    (
+                        format!(
+                            "🍅 Claimed **5 Regular Tomatoes** and **{STARTER_COINS} Tomato Coins**! Check `/inventory` or toss one with `/tomato`."
+                        ),
+                        true,
+                    )
+                }
+                Ok(false) => {
+                    starter_claimed = true;
+                    ("You already claimed your starter pack!".to_string(), true)
+                }
+                Err(_) => (
+                    "Couldn't claim your starter pack right now. Try again in a moment!"
+                        .to_string(),
+                    false,
+                ),
+            };
+            spawn_ephemeral_click_notice(ctx.serenity_context().http.clone(), comp, notice);
+            if refresh {
+                let updated =
+                    render_tomato_info_card(tab, starter_claimed, Some((&select_id, &claim_id)));
+                edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+            }
+        }
+    }
+
+    let final_card = render_tomato_info_card(tab, starter_claimed, None);
+    edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
+    Ok(())
+}
+
+pub(super) fn render_lootbox_reveal_card<'a>(
+    qty: i64,
+    items: &[(&'static str, i64)],
+    new_balance: i64,
+    new_pity: i64,
+    controls: Option<(&str, &str)>,
+) -> Vec<CreateComponent<'a>> {
+    let best_kind = items
+        .first()
+        .and_then(|(name, _)| TomatoKind::from_item_name(name))
+        .unwrap_or(TomatoKind::Regular);
+
+    let title = if qty == 1 {
+        format!("## 🎁 Lootbox Opened ({}!)", best_kind.rarity_label())
+    } else {
+        format!("## 🎁 Opened {qty} Lootboxes!")
+    };
+
+    let pulls = items
+        .iter()
+        .map(|(name, n)| {
+            let kind = TomatoKind::from_item_name(name);
+            let emoji = kind.map(|k| k.emoji()).unwrap_or("🍅");
+            let rarity = kind.map(|k| k.rarity_label()).unwrap_or("Item");
+            format!("{emoji} **{n}× {name}** *({rarity})*")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let pity_bar = render_pity_bar(new_pity);
+    let coin_word = if new_balance == 1 { "coin" } else { "coins" };
+    let mut children = vec![
+        text(title),
+        divider(),
+        text(pulls),
+        divider(),
+        text(format!(
+            "✨ **Golden Pity:** `{pity_bar}` **{new_pity}/{GOLDEN_PITY_THRESHOLD}**\n💰 **Balance:** **{new_balance} {coin_word}**"
+        )),
+    ];
+
+    if let Some((open1_id, open5_id)) = controls {
+        let mut btns = vec![
+            CreateButton::new(open1_id.to_string())
+                .label(format!("Open 1 More ({LOOTBOX_COST}c)"))
+                .emoji(unicode_emoji("🎁"))
+                .style(ButtonStyle::Primary)
+                .disabled(new_balance < LOOTBOX_COST),
+            CreateButton::new(open5_id.to_string())
+                .label(format!("Open 5 ({}c)", LOOTBOX_COST * 5))
+                .emoji(unicode_emoji("✨"))
+                .style(ButtonStyle::Secondary)
+                .disabled(new_balance < LOOTBOX_COST * 5),
+        ];
+        if new_balance < LOOTBOX_COST {
+            btns.truncate(1);
+        }
+        children.push(button_row(btns));
+        children.push(text(
+            "-# Check `/inventory` to see your full bag · Buttons expire after 2m.",
+        ));
+    } else {
+        children.push(text(
+            "-# Run `/lootbox` to open more, or `/inventory` to check your bag.",
+        ));
+    }
+
+    vec![container(best_kind.embed_color(), children)]
+}
+
+pub(super) async fn roll_and_sort_lootboxes(
+    pool: &sqlx::SqlitePool,
+    user_id: u64,
+    qty: i64,
+) -> Result<LootboxRollResult, BotError> {
+    let rolls: Vec<f64> = (0..qty).map(|_| roll_unit()).collect();
+    let mut result =
+        db::tomato::purchase_lootboxes_with_pity(pool, user_id, LOOTBOX_COST, &rolls).await?;
+    if let LootboxRollResult::Purchased { ref mut items, .. } = result {
+        items.sort_by(|a, b| {
+            let ra = TomatoKind::from_item_name(a.0)
+                .map(|k| k.rarity_rank())
+                .unwrap_or(0);
+            let rb = TomatoKind::from_item_name(b.0)
+                .map(|k| k.rarity_rank())
+                .unwrap_or(0);
+            rb.cmp(&ra).then_with(|| a.0.cmp(b.0))
+        });
+    }
+    Ok(result)
+}
+
+/// Open tomato lootboxes (100 coins each, Golden guaranteed every 15!).
+#[poise::command(slash_command, guild_only, user_cooldown = 3)]
+pub async fn lootbox(
+    ctx: BotContext<'_>,
+    #[description = "Number of lootboxes to open (1–25, defaults to 1)"]
+    #[min = 1]
+    #[max = 25]
+    count: Option<i64>,
+) -> Result<(), BotError> {
+    if !ensure_configured_guild(ctx).await? {
+        return Ok(());
+    }
+    ctx.defer_ephemeral().await?;
+    let mut qty = count.unwrap_or(1).clamp(1, 25);
+    let uid = ctx.author().id.get();
+    let state = ctx.data();
+
+    let (mut last_items, mut last_balance, mut last_pity) = match roll_and_sort_lootboxes(
+        &state.pool,
+        uid,
+        qty,
+    )
+    .await?
+    {
+        LootboxRollResult::Purchased {
+            items,
+            new_balance,
+            new_pity,
+        } => (items, new_balance, new_pity),
+        LootboxRollResult::InsufficientFunds { current_balance } => {
+            let total_cost = qty * LOOTBOX_COST;
+            let box_word = if qty == 1 { "lootbox" } else { "lootboxes" };
+            ctx.say(format!(
+                    "Not enough coins! Opening {qty} {box_word} costs **{total_cost} coins**, and you have **{current_balance}**."
+                ))
+                .await?;
+            return Ok(());
+        }
+    };
+
+    let inv_id = ctx.id();
+    let open1_id = format!("lbox_open1_{inv_id}");
+    let open5_id = format!("lbox_open5_{inv_id}");
+    let card = render_lootbox_reveal_card(
+        qty,
+        &last_items,
+        last_balance,
+        last_pity,
+        Some((&open1_id, &open5_id)),
+    );
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+
+    let caller_id = ctx.author().id;
+    let (o1_f, o5_f) = (open1_id.clone(), open5_id.clone());
+    let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .filter(move |i| {
+            let cid = i.data.custom_id.as_str();
+            cid == o1_f || cid == o5_f
+        })
+        .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
+        .stream();
+
+    loop {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(TOMATO_UI_IDLE_SECS);
+        let click = tokio::select! {
+            _ = state.shutdown.cancelled() => None,
+            res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+        };
+        let Some(comp) = click else {
+            break;
+        };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
+        }
+        if comp.user.id != caller_id {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "Run `/lootbox` to open your own boxes!",
+            );
+            continue;
+        }
+        let next_qty = if comp.data.custom_id.as_str() == open5_id {
+            5
+        } else {
+            1
+        };
+        match roll_and_sort_lootboxes(&state.pool, uid, next_qty).await {
+            Ok(LootboxRollResult::Purchased {
+                items,
+                new_balance,
+                new_pity,
+            }) => {
+                qty = next_qty;
+                last_items = items;
+                last_balance = new_balance;
+                last_pity = new_pity;
+                let updated = render_lootbox_reveal_card(
+                    qty,
+                    &last_items,
+                    last_balance,
+                    last_pity,
+                    Some((&open1_id, &open5_id)),
+                );
+                let _ =
+                    update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
+                        .await;
+            }
+            Ok(LootboxRollResult::InsufficientFunds { current_balance }) => {
+                last_balance = current_balance;
+                let need = next_qty * LOOTBOX_COST;
+                spawn_ephemeral_click_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    format!(
+                        "Not enough coins! That costs **{need} coins**, and you have **{current_balance}**."
+                    ),
+                );
+                let updated = render_lootbox_reveal_card(
+                    qty,
+                    &last_items,
+                    last_balance,
+                    last_pity,
+                    Some((&open1_id, &open5_id)),
+                );
+                edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+            }
+            Err(_) => {
+                spawn_ephemeral_click_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "Couldn't open that lootbox right now. Try again in a moment!",
+                );
+            }
+        }
+    }
+
+    let final_card = render_lootbox_reveal_card(qty, &last_items, last_balance, last_pity, None);
+    edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
+    Ok(())
+}
