@@ -14,7 +14,7 @@ use crate::db;
 
 use super::cards::{action_card, edit_v2_message, update_or_edit_v2};
 use super::throw::spawn_ephemeral_notice;
-use super::{UserSetGuard, ensure_configured_guild, roll_range};
+use super::{UserSetGuard, ensure_configured_guild, reject_with_cooldown_refund, roll_range};
 
 const CHALLENGE_TIMEOUT_SECS: u64 = 30;
 const DRAW_TIMEOUT_SECS: u64 = 10;
@@ -36,22 +36,15 @@ pub async fn tomato_duel(
     let wager = wager.unwrap_or(50).clamp(0, 500);
 
     if opponent.user.id == challenger.id {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("You can't duel yourself! Find a worthy rival.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
+        return reject_with_cooldown_refund(ctx, "You can't duel yourself! Find a worthy rival.")
+            .await;
     }
     if opponent.user.bot() {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Bots have unfair reflexes! Challenge a human instead.")
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            "Bots have unfair reflexes! Challenge a human instead.",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     if let Some(guild_id) = ctx.guild_id() {
@@ -77,13 +70,7 @@ pub async fn tomato_duel(
             })
             .unwrap_or(true);
         if !can_view {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content("Your opponent can't see this channel!")
-                    .ephemeral(true),
-            )
-            .await?;
-            return Ok(());
+            return reject_with_cooldown_refund(ctx, "Your opponent can't see this channel!").await;
         }
     }
 
@@ -95,62 +82,50 @@ pub async fn tomato_duel(
     let o_stats = db::tomato::get_stats(pool, o_id).await?;
 
     if c_stats.as_ref().is_some_and(|s| s.opted_out) {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("You're opted out of the Tomato Game. Run `/tomato-optout` first!")
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            "You're opted out of the Tomato Game. Run `/tomato-optout` first!",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     if o_stats.as_ref().is_some_and(|s| s.opted_out) {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "🛡️ **{}** has opted out of the Tomato Game.",
-                    opponent.display_name()
-                ))
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** has opted out of the Tomato Game.",
+                opponent.display_name()
+            ),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let c_coins = c_stats.as_ref().map(|s| s.coins).unwrap_or(0);
     let o_coins = o_stats.as_ref().map(|s| s.coins).unwrap_or(0);
     if wager > 0 && c_coins < wager {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "You don't have enough coins to wager **{wager}** (you have **{c_coins}**)."
-                ))
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            format!("You don't have enough coins to wager **{wager}** (you have **{c_coins}**)."),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     if wager > 0 && o_coins < wager {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "**{}** doesn't have **{wager} coins** to match that wager (try a smaller wager or `0` for a friendly duel!).",
-                    opponent.display_name()
-                ))
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "**{}** doesn't have **{wager} coins** to match that wager (try a smaller wager or `0` for a friendly duel!).",
+                opponent.display_name()
+            ),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let Some(_duel_guard) = UserSetGuard::try_acquire_pair(&state.tomato_active_duels, c_id, o_id)
     else {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("One of you is already in a duel. Wait for it to wrap up!")
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            "One of you is already in a duel. Wait for it to wrap up!",
         )
-        .await?;
-        return Ok(());
+        .await;
     };
 
     let c_name = invoker_display_name(ctx).await;

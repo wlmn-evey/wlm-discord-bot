@@ -159,15 +159,51 @@ async fn autocomplete_help_commands<'a>(
 ) -> serenity::CreateAutocompleteResponse<'a> {
     let perms = caller_roles(ctx).await;
     let needle = partial.trim().trim_start_matches('/').to_lowercase();
-    let choices: Vec<serenity::AutocompleteChoice<'a>> = ctx
-        .framework()
-        .options()
-        .commands
-        .iter()
-        .filter(|c| can_view_command(&c.name, &perms))
-        .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle))
+    let mut scored: Vec<(u8, String, String)> = Vec::new();
+    for cmd in &ctx.framework().options().commands {
+        if !can_view_command(&cmd.name, &perms) {
+            continue;
+        }
+        let mut entries: Vec<(String, &str)> = vec![(
+            cmd.name.to_string(),
+            cmd.description.as_deref().unwrap_or(""),
+        )];
+        for sub in &cmd.subcommands {
+            entries.push((
+                format!("{} {}", cmd.name, sub.name),
+                sub.description.as_deref().unwrap_or(""),
+            ));
+        }
+        for (full_name, desc) in entries {
+            let name_lc = full_name.to_lowercase();
+            let desc_lc = desc.to_lowercase();
+            let rank = if needle.is_empty() {
+                if full_name.contains(' ') {
+                    continue;
+                }
+                0
+            } else if name_lc.starts_with(&needle) {
+                0
+            } else if name_lc.contains(&needle) {
+                1
+            } else if desc_lc.contains(&needle) {
+                2
+            } else {
+                continue;
+            };
+            let label = if desc.is_empty() {
+                format!("/{full_name}")
+            } else {
+                crate::serde_snowflake::truncate_chars(&format!("/{full_name} · {desc}"), 95)
+            };
+            scored.push((rank, label, full_name));
+        }
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    let choices: Vec<serenity::AutocompleteChoice<'a>> = scored
+        .into_iter()
         .take(25)
-        .map(|c| serenity::AutocompleteChoice::new(format!("/{}", c.name), c.name.clone()))
+        .map(|(_, label, value)| serenity::AutocompleteChoice::new(label, value))
         .collect();
     serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
@@ -282,23 +318,38 @@ fn render_help_hub<'a>(
             )
         }
         _ => {
-            let mut sections = vec![
-                "**🧭 Core & Profile:** `/pronouns` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`",
-                "**✨ Levels & XP:** `/rank` · `/leaderboard`",
-                "**🍅 Tomato Game:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/lootbox` · `/tomato` · `/tomato-duel` · `/tomatostats` · `/tomatoleaderboard`",
+            let mut sections: Vec<String> = vec![
+                "**🧭 Core & Profile:** `/pronouns` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
+                "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
+                "**🍅 Tomato Game:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/lootbox` · `/tomato` · `/tomato-duel` · `/tomatostats` · `/tomatoleaderboard`".into(),
             ];
             if perms.is_ww {
-                sections.push("**👋 Welcome Wagon:** `/newmembers` · `/graduate` · `/ungraduate`");
+                sections.push(
+                    "**👋 Welcome Wagon:** `/newmembers` · `/graduate` · `/ungraduate`".into(),
+                );
             }
             if perms.has_mod_category() {
                 sections.push(
-                    "**🛡️ Moderation & SAM:** `/dossier` · `/flags` · `/warn` · `/yellow` · `/red` · `/modlogs` · `/sam-report` (+ channel & removal tools)",
+                    "**🛡️ Moderation & SAM:** `/dossier` · `/flags` · `/warn` · `/yellow` · `/red` · `/modlogs` · `/sam-report` (+ channel & removal tools)".into(),
                 );
             }
             if perms.has_admin_category() {
-                sections.push(
-                    "**⚙️ Admin & Ops:** `/setup-waiting-room` · `/sam-update` · `/sam-exclude` · `/xp`",
-                );
+                let mut ops = Vec::new();
+                if perms.can_manage_roles {
+                    ops.push("`/setup-waiting-room`");
+                }
+                if perms.is_admin {
+                    ops.push("`/sam-update`");
+                    ops.push("`/sam-exclude`");
+                    ops.push("`/xp`");
+                }
+                if perms.is_owner {
+                    ops.push("`/sync`");
+                    ops.push("`/shutdown`");
+                }
+                if !ops.is_empty() {
+                    sections.push(format!("**⚙️ Admin & Ops:** {}", ops.join(" · ")));
+                }
             }
             (
                 Color::from_rgb(88, 101, 242),

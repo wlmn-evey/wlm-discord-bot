@@ -278,12 +278,16 @@ pub async fn delete_member_note(
         ));
     };
 
-    let _deleted = db::notes::delete_note_for_user(&state.pool, gid, uid_nz.get(), note_id)
+    let deleted = db::notes::delete_note_for_user(&state.pool, gid, uid_nz.get(), note_id)
         .await
         .map_err(|err| internal_db_error("delete_note_for_user", err))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Member note not found."))?;
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let preserved = crate::serde_snowflake::truncate_chars(&deleted.content, 300);
+    let author_label = crate::serde_snowflake::from_db_id(deleted.author_id)
+        .map(|id| format!("<@{}>", id.get()))
+        .unwrap_or_else(|| deleted.author_name.clone());
     let _ = db::moderation::record_action(
         &state.pool,
         gid,
@@ -291,9 +295,32 @@ pub async fn delete_member_note(
         Some(uid_nz.get()),
         None,
         staff_uid,
-        &format!("Deleted staff note #{note_id} via dashboard"),
+        &format!("Deleted staff note #{note_id} via dashboard (by {author_label}): {preserved}"),
     )
     .await;
+
+    if let Some(handle) = state.discord_handle().await {
+        let actor_str = if staff_uid > 0 {
+            format!("<@{staff_uid}>")
+        } else {
+            staff.display_name.clone()
+        };
+        let log_card = crate::bot::moderation::ModLogCard::new(
+            format!("🗑️ Staff Note #{note_id} Deleted (Dashboard)"),
+            poise::serenity_prelude::Color::DARK_GREY,
+        )
+        .field("Deleted By", actor_str)
+        .field("Member", format!("<@{}>", uid_nz.get()))
+        .field("Original Author", author_label)
+        .block("Original Note", &preserved);
+        crate::bot::moderation::send_mod_log_v2(
+            &handle.http,
+            &state,
+            poise::serenity_prelude::GuildId::new(gid),
+            log_card,
+        )
+        .await;
+    }
 
     Ok(Json(serde_json::json!({ "deleted": true, "id": note_id })))
 }

@@ -3,13 +3,12 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, Color, ComponentInteraction, ComponentInteractionCollector, CreateAllowedMentions,
-    CreateButton, CreateInteractionResponse, CreateInteractionResponseMessage, Member, Permissions,
-    UserId,
+    Color, ComponentInteraction, ComponentInteractionCollector, CreateAllowedMentions,
+    CreateInteractionResponse, CreateInteractionResponseMessage, Member, Permissions, UserId,
 };
 
 use crate::bot::moderation::invoker_display_name;
-use crate::bot::ui::{send_v2_deferred, unicode_emoji, v2_channel_message};
+use crate::bot::ui::{send_v2_deferred, v2_channel_message};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 
@@ -18,7 +17,7 @@ use super::flavor::backfire_line;
 use super::rally::execute_single_throw;
 use super::{
     MAX_RALLY_VOLLEYS, THROW_BACK_WINDOW_SECS, TomatoKind, UserSetGuard, ensure_configured_guild,
-    roll_chance,
+    reject_with_cooldown_refund, roll_chance,
 };
 
 async fn autocomplete_tomato_items<'a>(
@@ -112,22 +111,14 @@ pub async fn tomato(
     }
     let thrower = ctx.author();
     if target.user.id == thrower.id {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("You can't throw a tomato at yourself!")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
+        return reject_with_cooldown_refund(ctx, "You can't throw a tomato at yourself!").await;
     }
     if target.user.bot() {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("You can't throw tomatoes at bots. They can't dodge!")
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            "You can't throw tomatoes at bots. They can't dodge!",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     // Prevent farming unreachable targets in private channels or threads they cannot view.
@@ -154,13 +145,11 @@ pub async fn tomato(
             })
             .unwrap_or(true);
         if !target_can_view {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content("They can't see this channel, so that wouldn't be fair!")
-                    .ephemeral(true),
+            return reject_with_cooldown_refund(
+                ctx,
+                "They can't see this channel, so that wouldn't be fair!",
             )
-            .await?;
-            return Ok(());
+            .await;
         }
     }
 
@@ -169,30 +158,24 @@ pub async fn tomato(
         .await?
         .is_some_and(|s| s.opted_out)
     {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(
-                    "You're opted out of the Tomato Game. Run `/tomato-optout` to jump back in!",
-                )
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            "You're opted out of the Tomato Game. Run `/tomato-optout` to jump back in!",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     if db::tomato::get_stats(pool, target.user.id.get())
         .await?
         .is_some_and(|s| s.opted_out)
     {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "🛡️ **{}** has opted out of the Tomato Game.",
-                    target.display_name()
-                ))
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** has opted out of the Tomato Game.",
+                target.display_name()
+            ),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     // Drop the DashMap shard guard BEFORE awaiting Discord HTTP!
@@ -205,41 +188,36 @@ pub async fn tomato(
             (*until > now_inst).then(|| until.duration_since(now_inst).as_secs().max(1))
         });
     if let Some(rem) = remaining_cooldown_secs {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "🛡️ **{}** is still wiping off tomato sauce! Give them **{rem}s** to recover.",
-                    target.display_name()
-                ))
-                .ephemeral(true),
+        let ready_unix = (chrono::Utc::now() + chrono::Duration::seconds(rem as i64)).timestamp();
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** is still wiping off tomato sauce! Try again <t:{ready_unix}:R>.",
+                target.display_name()
+            ),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let chosen_kind = match item.as_deref() {
         Some(raw) => match TomatoKind::from_item_name(raw) {
             Some(k) => k,
             None => {
-                ctx.send(
-                    poise::CreateReply::default()
-                        .content("I don't recognize that tomato! Pick one from the list (Regular, Rotten, Spicy, Mystery, or Golden).")
-                        .ephemeral(true),
+                return reject_with_cooldown_refund(
+                    ctx,
+                    "I don't recognize that tomato! Pick one from the list (Regular, Rotten, Spicy, Mystery, or Golden).",
                 )
-                .await?;
-                return Ok(());
+                .await;
             }
         },
         None => match pick_fallback_tomato(pool, thrower.id.get(), true).await.0 {
             Some(k) => k,
             None => {
-                ctx.send(
-                    poise::CreateReply::default()
-                        .content("Your tomato bag is empty! Run `/claim`, `/daily`, or `/lootbox` to restock.")
-                        .ephemeral(true),
+                return reject_with_cooldown_refund(
+                    ctx,
+                    "Your tomato bag is empty! Run `/claim`, `/daily`, or `/lootbox` to restock.",
                 )
-                .await?;
-                return Ok(());
+                .await;
             }
         },
     };
@@ -250,15 +228,13 @@ pub async fn tomato(
     let Some(first_lock) =
         UserSetGuard::try_acquire_one(&ctx.data().tomato_targets_in_flight, target.user.id.get())
     else {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "⏳ **{target_name}** already has a tomato headed their way. Give them a second!"
-                ))
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "⏳ **{target_name}** already has a tomato headed their way. Give them a second!"
+            ),
         )
-        .await?;
-        return Ok(());
+        .await;
     };
 
     let item_name = chosen_kind.as_str();
@@ -278,13 +254,11 @@ pub async fn tomato(
         } else {
             format!("In your bag right now: {}.", owned.join(", "))
         };
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!("You don't have any **{item_name}**! {hint}"))
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            format!("You don't have any **{item_name}**! {hint}"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     run_throw_rally(
@@ -328,60 +302,36 @@ async fn run_throw_rally(
             return Ok(());
         }
 
-        let Some(outcome) =
-            execute_single_throw(ctx, &state, round, &attacker, &defender, kind, target_lock)
-                .await?
+        // Subscribe to Throw Back! BEFORE rendering the result card so both land in ONE single edit.
+        let tb_id = (round < MAX_RALLY_VOLLEYS).then(|| format!("tomato_tb_{}_{round}", ctx.id()));
+        let mut tb_stream = tb_id.as_ref().map(|id| {
+            let tb_filter = id.clone();
+            ComponentInteractionCollector::new(ctx.serenity_context())
+                .filter(move |i| i.data.custom_id.as_str() == tb_filter)
+                .timeout(Duration::from_secs(
+                    kind.dodge_window_secs() + THROW_BACK_WINDOW_SECS + 10,
+                ))
+                .stream()
+        });
+
+        let Some(outcome) = execute_single_throw(
+            ctx,
+            round,
+            &attacker,
+            &defender,
+            kind,
+            target_lock,
+            tb_id.as_deref(),
+        )
+        .await?
         else {
             return Ok(());
         };
 
-        if round >= MAX_RALLY_VOLLEYS {
-            let mut msg = outcome.final_message;
-            let cap_card = action_card(
-                outcome.final_color,
-                format!(
-                    "{}\n🏁 *What a {MAX_RALLY_VOLLEYS}-volley food fight! Pausing to catch our breath!*",
-                    outcome.final_text
-                ),
-                None,
-                vec![],
-            );
-            let _ =
-                edit_v2_message(ctx.http(), &mut msg, cap_card, CreateAllowedMentions::new()).await;
+        let Some(mut tb_stream) = tb_stream.take() else {
             return Ok(());
-        }
-
-        // Attach a 20-second `[🍅 Throw Back!]` button inside the V2 Container!
-        let tb_id = format!("tomato_tb_{}_{round}", ctx.id());
-        let tb_label = if outcome.caught_kind.is_some() {
-            "Throw It Back!"
-        } else {
-            "Throw Back!"
         };
-        let tb_btn = CreateButton::new(&tb_id)
-            .label(tb_label)
-            .emoji(unicode_emoji("🍅"))
-            .style(ButtonStyle::Danger);
-
-        let tb_filter = tb_id.clone();
-        let mut tb_stream = ComponentInteractionCollector::new(ctx.serenity_context())
-            .filter(move |i| i.data.custom_id.as_str() == tb_filter)
-            .timeout(Duration::from_secs(THROW_BACK_WINDOW_SECS + 2))
-            .stream();
-
         let mut msg = outcome.final_message;
-        let tb_card = action_card(
-            outcome.final_color,
-            &outcome.final_text,
-            Some("20s to fire back!"),
-            vec![tb_btn],
-        );
-        if edit_v2_message(ctx.http(), &mut msg, tb_card, CreateAllowedMentions::new())
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
 
         let tb_deadline = tokio::time::Instant::now() + Duration::from_secs(THROW_BACK_WINDOW_SECS);
         let mut next_volley: Option<(TomatoKind, UserSetGuard)> = None;

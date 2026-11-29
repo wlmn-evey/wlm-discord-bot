@@ -33,6 +33,37 @@ pub use stats::{
 };
 pub use throw::tomato;
 
+/// Refund the caller's Poise `user_cooldown` when a Tomato command rejects on early validation.
+pub(super) fn refund_user_cooldown(ctx: BotContext<'_>) {
+    let dur = ctx
+        .command()
+        .cooldown_config
+        .read()
+        .ok()
+        .and_then(|c| c.user)
+        .unwrap_or(Duration::from_secs(15));
+    if let Some(past) = Instant::now().checked_sub(dur + Duration::from_secs(1))
+        && let Ok(mut tracker) = ctx.command().cooldowns.lock()
+    {
+        tracker.set_last_invocation(poise::CooldownType::User(ctx.author().id), past);
+    }
+}
+
+/// Reply ephemerally and refund the caller's command cooldown on early validation rejection.
+pub(super) async fn reject_with_cooldown_refund(
+    ctx: BotContext<'_>,
+    msg: impl Into<String>,
+) -> Result<(), crate::bot::BotError> {
+    refund_user_cooldown(ctx);
+    ctx.send(
+        poise::CreateReply::default()
+            .content(msg.into())
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
 pub(super) const LOOTBOX_COST: i64 = 100;
 pub(super) const DODGE_COINS: i64 = 10;
 pub(super) const PERFECT_CATCH_WINDOW_MS: u128 = 1_750;

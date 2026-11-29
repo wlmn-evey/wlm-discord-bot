@@ -23,6 +23,7 @@ use super::auth::{
     member_is_staff_moderator, resolve_live_member,
 };
 use super::dossier_actions::{build_note_modal, save_note_from_modal};
+use super::mod_log::{ModLogCard, send_mod_log_v2};
 
 const NOTES_PER_PAGE: i64 = 10;
 const NOTES_IDLE_SECS: u64 = 120;
@@ -504,16 +505,30 @@ pub async fn delnote(
         return Ok(());
     };
 
+    let target_uid = from_db_id(deleted.user_id).map(|n| n.get());
+    let preserved = truncate_chars(&deleted.content, 300);
+    let author_label = from_db_id(deleted.author_id)
+        .map(|id| format!("<@{}>", id.get()))
+        .unwrap_or_else(|| deleted.author_name.clone());
     db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
         "note_deleted",
-        from_db_id(deleted.user_id).map(|n| n.get()),
+        target_uid,
         None,
         ctx.author().id.get(),
-        &format!("Deleted staff note #{id}"),
+        &format!("Deleted staff note #{id} (by {author_label}): {preserved}"),
     )
     .await?;
+
+    let mut log_card = ModLogCard::new(format!("🗑️ Staff Note #{id} Deleted"), Color::DARK_GREY)
+        .field("Deleted By", format!("<@{}>", ctx.author().id.get()))
+        .field("Original Author", author_label);
+    if let Some(uid) = target_uid {
+        log_card = log_card.field("Member", format!("<@{uid}>"));
+    }
+    log_card = log_card.block("Original Note", &preserved);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     ctx.say(format!("🗑️ Deleted staff note **#{id}**.")).await?;
     Ok(())

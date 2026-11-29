@@ -240,6 +240,11 @@ async fn run_pronoun_enforcement_once(
 
         let _ =
             db::levels::set_user_approved(&state.pool, user_id.get(), guild_id.get(), false).await;
+        let revert_reason = if has_nit {
+            "Reverted to Unapproved: nickname missing pronouns [had_new_in_town]"
+        } else {
+            "Reverted to Unapproved: nickname missing pronouns"
+        };
         let _ = db::moderation::record_action(
             &state.pool,
             guild_id.get(),
@@ -247,7 +252,7 @@ async fn run_pronoun_enforcement_once(
             Some(user_id.get()),
             None,
             bot_user_id.get(),
-            "Reverted to Unapproved: nickname missing pronouns",
+            revert_reason,
         )
         .await;
 

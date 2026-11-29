@@ -20,45 +20,9 @@ use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::serde_snowflake::{format_discord_timestamp, truncate_chars};
 
+use super::{format_delta, format_delta_f64, format_msg_count, score_color};
+
 const SAM_VIEW_IDLE_SECS: u64 = 120;
-
-pub(super) fn format_delta(delta: i64) -> String {
-    if delta > 0 {
-        format!(" (+{delta})")
-    } else if delta < 0 {
-        format!(" ({delta})")
-    } else {
-        String::new()
-    }
-}
-
-fn format_delta_f64(delta: f64) -> String {
-    if delta.abs() < 0.05 {
-        String::new()
-    } else if delta > 0.0 {
-        format!(" (+{delta:.1})")
-    } else {
-        format!(" ({delta:.1})")
-    }
-}
-
-pub(super) fn score_color(score: i64) -> Color {
-    if score >= 80 {
-        Color::DARK_GREEN
-    } else if score >= 50 {
-        Color::GOLD
-    } else {
-        Color::RED
-    }
-}
-
-fn format_msg_count(n: i64) -> String {
-    if n >= 100 {
-        "100+".to_string()
-    } else {
-        n.to_string()
-    }
-}
 
 async fn require_sam_staff_and_channel(
     ctx: BotContext<'_>,
@@ -108,41 +72,44 @@ pub(super) async fn build_sam_channel_sections<'a>(
     let msg_label = format_msg_count(report.message_count_14d);
 
     let rubric = [
-        if report.has_topic {
-            "✅ Channel Topic"
-        } else {
-            "❌ Missing Channel Topic `(-10)`"
-        },
-        if report.has_pinned_messages {
-            "✅ Pinned Messages"
-        } else {
-            "❌ No Pinned Messages `(-5)`"
-        },
-        if report.naming_convention_ok {
-            "✅ Naming Convention"
-        } else {
-            "❌ Naming Convention `(-5)`"
-        },
-        if report.permissions_ok {
-            "✅ Permissions Check"
-        } else {
-            "❌ Announcement Channel Unlocked `(-20)`"
-        },
-        if !report.is_underutilized {
-            "✅ Active (`>= 10` human msgs in 14d)"
-        } else {
-            "⚠️ Quiet (`< 10` human msgs in 14d, `-15`)"
-        },
-        if report.moderation_actions_14d == 0 {
-            "✅ Clean 14d Mod History"
-        } else {
-            "⚠️ Recent Mod Actions (`-10` each)"
-        },
+        (
+            report.has_topic,
+            "✅ Channel Topic",
+            "❌ Missing Channel Topic `(-10)`",
+        ),
+        (
+            report.has_pinned_messages,
+            "✅ Pinned Messages",
+            "❌ No Pinned Messages `(-5)`",
+        ),
+        (
+            report.naming_convention_ok,
+            "✅ Naming Convention",
+            "❌ Naming Convention `(-5)`",
+        ),
+        (
+            report.permissions_ok,
+            "✅ Permissions Check",
+            "❌ Announcement Channel Unlocked `(-20)`",
+        ),
+        (
+            !report.is_underutilized,
+            "✅ Active (`>= 10` human msgs in 14d)",
+            "⚠️ Quiet (`< 10` human msgs in 14d, `-15`)",
+        ),
+        (
+            report.moderation_actions_14d == 0,
+            "✅ Clean 14d Mod History",
+            "⚠️ Recent Mod Actions (`-10` each)",
+        ),
     ]
+    .into_iter()
+    .map(|(ok, pass, fail)| if ok { pass } else { fail })
+    .collect::<Vec<_>>()
     .join("\n");
 
     let recent_trend = if history.is_empty() {
-        "No past snapshots yet.".to_string()
+        "No past checks yet.".to_string()
     } else {
         history
             .iter()
@@ -253,8 +220,8 @@ async fn render_channel_toggle_card<'a>(
     history_limit: i64,
     toggle_id: Option<&str>,
 ) -> Result<Option<Vec<CreateComponent<'a>>>, BotError> {
-    if show_history {
-        let Some((color, mut children)) = build_channel_history_sections(
+    let (color, mut children) = if show_history {
+        let Some(parts) = build_channel_history_sections(
             pool,
             guild_id,
             channel_id,
@@ -265,43 +232,40 @@ async fn render_channel_toggle_card<'a>(
         else {
             return Ok(None);
         };
-        if let Some(tid) = toggle_id {
-            children.push(divider());
-            children.push(button_row(vec![
-                CreateButton::new(tid.to_string())
-                    .label("View Checklist")
-                    .emoji(unicode_emoji("📋"))
-                    .style(ButtonStyle::Secondary),
-            ]));
-            children.push(text("-# Kept for 180 days · Controls expire after 2m."));
-        } else {
-            children.push(text(
-                "-# Kept for 180 days · Run `/sam-channel` for the full checklist.",
-            ));
-        }
-        Ok(Some(vec![container(color, children)]))
+        parts
     } else {
-        let Some((color, mut children, _)) =
-            build_sam_channel_sections(pool, guild_id, channel_id).await?
-        else {
+        let Some((c, ch, _)) = build_sam_channel_sections(pool, guild_id, channel_id).await? else {
             return Ok(None);
         };
-        if let Some(tid) = toggle_id {
-            children.push(divider());
-            children.push(button_row(vec![
-                CreateButton::new(tid.to_string())
-                    .label("Longer History")
-                    .emoji(unicode_emoji("📈"))
-                    .style(ButtonStyle::Secondary),
-            ]));
-            children.push(text("-# Controls expire after 2m."));
+        (c, ch)
+    };
+    if let Some(tid) = toggle_id {
+        let (label, emoji, foot) = if show_history {
+            (
+                "View Checklist",
+                "📋",
+                "-# Kept for 180 days · Controls expire after 2m.",
+            )
         } else {
-            children.push(text(
-                "-# Run `/sam-history channel:#name` to see a longer trend.",
-            ));
-        }
-        Ok(Some(vec![container(color, children)]))
+            ("Longer History", "📈", "-# Controls expire after 2m.")
+        };
+        children.push(divider());
+        children.push(button_row(vec![
+            CreateButton::new(tid.to_string())
+                .label(label)
+                .emoji(unicode_emoji(emoji))
+                .style(ButtonStyle::Secondary),
+        ]));
+        children.push(text(foot));
+    } else {
+        let foot = if show_history {
+            "-# Kept for 180 days · Run `/sam-channel` for the full checklist."
+        } else {
+            "-# Run `/sam-history channel:#name` to see a longer trend."
+        };
+        children.push(text(foot));
     }
+    Ok(Some(vec![container(color, children)]))
 }
 
 async fn run_channel_toggle_loop(
@@ -322,6 +286,8 @@ async fn run_channel_toggle_loop(
         .stream();
 
     let mut revoked = false;
+    let http = ctx.serenity_context().http.clone();
+    let notice = |comp, msg: &'static str| spawn_ephemeral_click_notice(http.clone(), comp, msg);
     loop {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(SAM_VIEW_IDLE_SECS);
         let click = tokio::select! {
@@ -332,8 +298,7 @@ async fn run_channel_toggle_loop(
             break;
         };
         if comp.user.id != caller_id {
-            spawn_ephemeral_click_notice(
-                ctx.serenity_context().http.clone(),
+            notice(
                 comp,
                 "Only the moderator who opened this view can use its buttons.",
             );
@@ -344,8 +309,7 @@ async fn run_channel_toggle_loop(
                 .await
                 .is_some_and(|m| member_is_staff_moderator(ctx.cache(), guild_id, &m, &state));
         if !still_mod {
-            spawn_ephemeral_click_notice(
-                ctx.serenity_context().http.clone(),
+            notice(
                 comp,
                 "Your moderator permissions changed, so this view was closed.",
             );
@@ -371,20 +335,11 @@ async fn run_channel_toggle_loop(
                     update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
                         .await;
             }
-            Ok(None) => {
-                spawn_ephemeral_click_notice(
-                    ctx.serenity_context().http.clone(),
-                    comp,
-                    "No check history saved for that channel yet.",
-                );
-            }
-            Err(_) => {
-                spawn_ephemeral_click_notice(
-                    ctx.serenity_context().http.clone(),
-                    comp,
-                    "Couldn't load that view right now. Try again in a moment.",
-                );
-            }
+            Ok(None) => notice(comp, "No check history saved for that channel yet."),
+            Err(_) => notice(
+                comp,
+                "Couldn't load that view right now. Try again in a moment.",
+            ),
         }
     }
 
@@ -431,22 +386,44 @@ pub async fn sam_channel(
 
     ctx.defer_ephemeral().await?;
 
-    let target_id = channel
-        .as_ref()
-        .map(|c| c.id.widen())
-        .unwrap_or_else(|| ctx.channel_id());
-    let (parent_id, fallback_name) = match &channel {
-        Some(c) => (c.parent_id, c.base.name.to_string()),
-        None => ctx
-            .cache()
-            .guild(guild_id)
-            .and_then(|g| {
-                g.viewable_channels
-                    .iter()
-                    .find(|c| c.id.get() == target_id.get())
-                    .map(|c| (c.parent_id, c.base.name.to_string()))
-            })
-            .unwrap_or_else(|| (None, target_id.get().to_string())),
+    let (target_id, parent_id, fallback_name) = match &channel {
+        Some(c) => (c.id.widen(), c.parent_id, c.base.name.to_string()),
+        None => {
+            let cur = ctx.channel_id();
+            let cached = ctx.cache().guild(guild_id).and_then(|g| {
+                if let Some(ch) = g.viewable_channels.iter().find(|c| c.id.get() == cur.get()) {
+                    Some((cur, ch.parent_id, ch.base.name.to_string()))
+                } else {
+                    let pid = g
+                        .threads
+                        .iter()
+                        .find(|t| t.id.get() == cur.get())?
+                        .parent_id;
+                    let p = g.viewable_channels.get(&pid);
+                    let name = p
+                        .map(|c| c.base.name.to_string())
+                        .unwrap_or_else(|| pid.get().to_string());
+                    Some((pid.widen(), p.and_then(|c| c.parent_id), name))
+                }
+            });
+            match cached {
+                Some(v) => v,
+                None => match ctx.http().get_channel(cur).await.ok() {
+                    Some(serenity::Channel::GuildThread(th)) => {
+                        let pid = th.parent_id;
+                        ctx.cache()
+                            .guild(guild_id)
+                            .and_then(|g| {
+                                g.viewable_channels
+                                    .get(&pid)
+                                    .map(|c| (pid.widen(), c.parent_id, c.base.name.to_string()))
+                            })
+                            .unwrap_or_else(|| (pid.widen(), None, pid.get().to_string()))
+                    }
+                    _ => (cur, None, cur.get().to_string()),
+                },
+            }
+        }
     };
 
     let toggle_id = format!("sam_ch_toggle_{}", ctx.id());

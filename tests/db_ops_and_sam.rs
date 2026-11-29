@@ -171,10 +171,11 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
     );
 
     // 3. Prior onboarding history check
-    assert!(
-        !db::moderation::has_prior_onboarding_history(&pool, guild_id, user_id)
+    assert_eq!(
+        db::moderation::has_prior_onboarding_history(&pool, guild_id, user_id)
             .await
-            .unwrap()
+            .unwrap(),
+        None
     );
     db::moderation::record_action(
         &pool,
@@ -187,10 +188,11 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
     )
     .await
     .unwrap();
-    assert!(
+    assert_eq!(
         db::moderation::has_prior_onboarding_history(&pool, guild_id, user_id)
             .await
-            .unwrap()
+            .unwrap(),
+        Some(true)
     );
 
     // 4. Bulk lootbox purchase atomicity + pagination

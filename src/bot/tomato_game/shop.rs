@@ -287,6 +287,7 @@ pub async fn tomato_shop(
                 .await?;
             }
             ShopPurchaseResult::InsufficientFunds { current_balance } => {
+                super::refund_user_cooldown(ctx);
                 ctx.say(format!(
                     "Not enough coins! **{item_name}** costs **{cost} coins** and you have **{current_balance}**."
                 ))
@@ -296,6 +297,7 @@ pub async fn tomato_shop(
                 current_quantity,
                 max_quantity,
             } => {
+                super::refund_user_cooldown(ctx);
                 ctx.say(format!(
                     "☂️ You already have **{current_quantity}/{max_quantity}** {item_name}s (that's the max!)."
                 ))

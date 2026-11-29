@@ -10,6 +10,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, GuildId, RoleId, UserId};
 use tracing::{error, warn};
 
+use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::ui::{container, divider, text, v2_channel_message};
 use crate::db;
 use crate::state::AppState;
@@ -151,17 +152,22 @@ async fn approve_member_inner(
     }
 
     // Check prior onboarding history BEFORE recording this approval so returning veterans
-    // (or members reverted by pronoun enforcement) are NOT re-enrolled into `New In Town`.
+    // (or members reverted by pronoun enforcement) are NOT re-enrolled into `New In Town`,
+    // while explicit `ungraduate` or `pronoun_revert [had_new_in_town]` overrides `users.is_approved`.
     let prior_history =
         db::moderation::has_prior_onboarding_history(&state.pool, guild_id.get(), user_id.get())
             .await
-            .unwrap_or(false);
-    let already_approved_row = db::levels::get_user(&state.pool, user_id.get(), guild_id.get())
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|u| u.is_approved);
-    let is_returning_veteran = prior_history || already_approved_row;
+            .ok()
+            .flatten();
+    let is_returning_veteran = match prior_history {
+        Some(v) => v,
+        None => db::levels::get_user(&state.pool, user_id.get(), guild_id.get())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|u| u.is_approved),
+    };
+    let already_has_nit = member.roles.contains(&new_in_town_role);
 
     // Add Member role BEFORE removing Unapproved role so failures never strand a user roleless.
     if !member.roles.contains(&member_role) {
@@ -170,8 +176,7 @@ async fn approve_member_inner(
             .await?;
     }
 
-    let granted_new_in_town = if !is_returning_veteran && !member.roles.contains(&new_in_town_role)
-    {
+    let granted_new_in_town = if !is_returning_veteran && !already_has_nit {
         if let Err(err) = ctx
             .http
             .add_member_role(
@@ -221,6 +226,23 @@ async fn approve_member_inner(
     )
     .await;
 
+    if let Some(staff_id) = approved_by {
+        let nit_status = if granted_new_in_town {
+            "Added to New In Town"
+        } else if already_has_nit {
+            "Already in New In Town"
+        } else if is_returning_veteran {
+            "Returning / already graduated"
+        } else {
+            "Could not add New In Town"
+        };
+        let log_card = ModLogCard::new("✅ Member Approved", Color::DARK_GREEN)
+            .field("Member", format!("<@{}>", user_id.get()))
+            .field("Approved By", format!("<@{staff_id}>"))
+            .field("Welcome Wagon", nit_status);
+        send_mod_log_v2(&ctx.http, state, guild_id, log_card).await;
+    }
+
     let guild_name = ctx
         .cache
         .guild(guild_id)
@@ -228,12 +250,19 @@ async fn approve_member_inner(
         .unwrap_or_else(|| "the server".to_string());
 
     if let Ok(dm) = user_id.create_dm_channel(&ctx.http).await {
+        let heading_body = if is_returning_veteran {
+            format!(
+                "## 👋 Welcome Back to {guild_name}!\nYour pronouns are updated and your full access to **{guild_name}** is restored."
+            )
+        } else {
+            format!(
+                "## 🎉 Welcome to {guild_name}!\nYou're all set! Your nickname is updated and you now have full access to **{guild_name}**."
+            )
+        };
         let card = vec![container(
             Color::DARK_GREEN,
             vec![
-                text(format!(
-                    "## 🎉 Welcome to {guild_name}!\nYou're all set! Your nickname is updated and you now have full access to **{guild_name}**."
-                )),
+                text(heading_body),
                 divider(),
                 text(
                     "-# You can update your pronouns anytime with `/pronouns`, or check `/help` to explore server commands.",

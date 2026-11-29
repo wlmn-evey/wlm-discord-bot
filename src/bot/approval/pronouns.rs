@@ -16,6 +16,18 @@ use super::{
     BTN_THEY_THEM, approve_member_locked,
 };
 
+/// Extract the existing pronoun tag from a display name when it already matches `pronoun_re`,
+/// stripping surrounding parentheses/brackets (e.g., `"Alex (they/them)"` -> `Some("they/them")`).
+pub(super) fn extract_existing_pronouns(display_name: &str, pronoun_re: &Regex) -> Option<String> {
+    let m = pronoun_re.find_iter(display_name).last()?;
+    let cleaned = m
+        .as_str()
+        .trim()
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
+        .trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
 /// Build a sanitized nickname with appended pronouns, stripping accidental outer parentheses/brackets,
 /// respecting optional preferred names and custom admin regexes, and staying within Discord's 32-char limit.
 pub fn build_pronoun_nickname(
@@ -372,5 +384,25 @@ mod tests {
         assert!(build_pronoun_nickname("evey", None, None, "she/her", &strict_re, None).is_ok());
         assert!(build_pronoun_nickname("evey", None, None, "any", &strict_re, None).is_ok());
         assert!(build_pronoun_nickname("evey", None, None, "foo/bar", &strict_re, None).is_err());
+    }
+
+    #[test]
+    fn extracts_existing_pronouns_from_parentheses_and_brackets() {
+        let re = Regex::new(DEFAULT_PRONOUN_REGEX).unwrap();
+        assert_eq!(
+            extract_existing_pronouns("Alex (they/them)", &re).as_deref(),
+            Some("they/them")
+        );
+        assert_eq!(
+            extract_existing_pronouns("Alex (Dev/Ops) (they/them)", &re).as_deref(),
+            Some("they/them")
+        );
+        assert_eq!(extract_existing_pronouns("Alex", &re), None);
+
+        let bracket_re = Regex::new(r"\[[^\[\]]*\/[^\[\]]*\]").unwrap();
+        assert_eq!(
+            extract_existing_pronouns("Sam [she/they]", &bracket_re).as_deref(),
+            Some("she/they")
+        );
     }
 }

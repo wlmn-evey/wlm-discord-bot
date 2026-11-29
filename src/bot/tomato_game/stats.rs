@@ -499,11 +499,13 @@ pub async fn tomatostats(
         .map(|ms| format!("{:.2}s", ms as f64 / 1000.0))
         .unwrap_or_else(|| "—".to_string());
 
+    let is_self = uid == ctx.author().id.get();
     let milestone_str = match next_ms {
         Some(target) if target > msg_count => {
             let left = target - msg_count;
             let msg_word = if left == 1 { "message" } else { "messages" };
-            format!("{left} chat {msg_word} until your next bonus drop")
+            let owner_word = if is_self { "your" } else { "their" };
+            format!("{left} chat {msg_word} until {owner_word} next bonus drop")
         }
         _ => "Chat with 5+ words to earn random coin and lootbox drops!".to_string(),
     };

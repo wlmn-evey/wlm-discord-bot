@@ -24,7 +24,8 @@ use crate::serde_snowflake::{from_db_id, truncate_chars};
 use crate::state::AppState;
 
 use super::appraisal::{SamError, run_sam_appraisal};
-use super::history_commands::{build_sam_channel_sections, format_delta};
+use super::format_delta;
+use super::history_commands::build_sam_channel_sections;
 
 const SAM_REPORT_PER_PAGE: usize = 10;
 const SAM_REPORT_IDLE_SECS: u64 = 120;
@@ -236,18 +237,24 @@ async fn render_sam_report_card<'a>(
         let joined = slice
             .iter()
             .map(|r| {
-                let mut flags = Vec::new();
+                let mut flags: Vec<String> = Vec::new();
                 if !r.has_topic {
-                    flags.push("no topic");
+                    flags.push("no topic".into());
                 }
                 if !r.has_pinned_messages {
-                    flags.push("no pins");
+                    flags.push("no pins".into());
+                }
+                if !r.naming_convention_ok {
+                    flags.push("naming".into());
                 }
                 if !r.permissions_ok {
-                    flags.push("permissions");
+                    flags.push("permissions".into());
                 }
                 if r.is_underutilized {
-                    flags.push("quiet");
+                    flags.push("quiet".into());
+                }
+                if r.moderation_actions_14d > 0 {
+                    flags.push(format!("{} mod", r.moderation_actions_14d));
                 }
                 let issues = if flags.is_empty() {
                     "healthy".to_string()
@@ -432,24 +439,16 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
-    let ids = (
+    let ids = [
         filter_id.clone(),
         inspect_id.clone(),
         back_id.clone(),
         refresh_id.clone(),
         prev_id.clone(),
         next_id.clone(),
-    );
+    ];
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .filter(move |i| {
-            let cid = i.data.custom_id.as_str();
-            cid == ids.0
-                || cid == ids.1
-                || cid == ids.2
-                || cid == ids.3
-                || cid == ids.4
-                || cid == ids.5
-        })
+        .filter(move |i| ids.iter().any(|id| id == i.data.custom_id.as_str()))
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
 

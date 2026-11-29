@@ -178,22 +178,43 @@ pub async fn list_recent_actions(
     Ok(rows)
 }
 
-/// Check whether a user already has an approval or graduation history in this guild
-/// (used so re-approving a veteran after a pronoun revert/rejoin doesn't re-enroll them in New In Town).
+/// Check whether a user should be treated as a returning/graduated veteran rather than newly
+/// enrolled in `New In Town`.
+///
+/// Returns:
+/// - `Ok(None)` when the user has no onboarding history in `moderation_logs` (caller may check legacy `users.is_approved`)
+/// - `Ok(Some(false))` when their latest onboarding event is `ungraduate` or `pronoun_revert [had_new_in_town]`
+/// - `Ok(Some(true))` when they have prior `approve`, `graduate`, or veteran `pronoun_revert` history
 pub async fn has_prior_onboarding_history(
     pool: &SqlitePool,
     guild_id: u64,
     user_id: u64,
-) -> sqlx::Result<bool> {
-    let (count,): (i64,) = sqlx::query_as(
+) -> sqlx::Result<Option<bool>> {
+    let latest: Option<(String, Option<String>)> = sqlx::query_as(
         r#"
-        SELECT COUNT(*) FROM moderation_logs
-        WHERE guild_id = ? AND target_user_id = ? AND action IN ('approve', 'graduate', 'pronoun_revert')
+        SELECT action, reason FROM moderation_logs
+        WHERE guild_id = ? AND target_user_id = ?
+          AND action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert')
+        ORDER BY id DESC
+        LIMIT 1
         "#,
     )
     .bind(guild_id as i64)
     .bind(user_id as i64)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(count > 0)
+
+    match latest {
+        None => Ok(None),
+        Some((action, _)) if action == "ungraduate" => Ok(Some(false)),
+        Some((action, reason))
+            if action == "pronoun_revert"
+                && reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("[had_new_in_town]")) =>
+        {
+            Ok(Some(false))
+        }
+        Some(_) => Ok(Some(true)),
+    }
 }

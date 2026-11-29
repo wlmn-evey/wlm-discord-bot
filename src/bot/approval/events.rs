@@ -199,6 +199,95 @@ pub async fn on_member_update(
     }
 }
 
+pub(super) fn build_custom_pronoun_modal<'a>(
+    current_display: &str,
+    re: &regex::Regex,
+    format_hint: Option<&str>,
+    preferred_override: Option<&str>,
+) -> CreateModal<'a> {
+    let existing_pronouns = super::pronouns::extract_existing_pronouns(current_display, re);
+    let existing_lower = existing_pronouns.as_deref().map(str::to_lowercase);
+    let matched_preset = existing_lower
+        .as_deref()
+        .filter(|p| PRONOUN_PRESETS.contains(p));
+    let custom_prefill = match (&existing_pronouns, matched_preset) {
+        (Some(p), None) => Some(p.chars().take(20).collect::<String>()),
+        _ => None,
+    };
+
+    let prefill_name = preferred_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(24).collect::<String>())
+        .or_else(|| {
+            let base = strip_existing_pronouns(current_display, re);
+            let trimmed = base
+                .chars()
+                .take(20)
+                .collect::<String>()
+                .trim_end()
+                .to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+
+    let guide_text = format_hint
+        .map(|h| {
+            format!("**Format:** {h}\nPick a preset below, or choose **Custom** and type your own.")
+        })
+        .unwrap_or_else(|| {
+            "**Example:** `Alex (they/them)`\nPick a preset below, or choose **Custom** and type your own."
+                .to_string()
+        });
+
+    let mut radio_opts: Vec<CreateRadioGroupOption<'a>> = PRONOUN_PRESETS
+        .iter()
+        .map(|&preset| {
+            let mut opt = CreateRadioGroupOption::new(preset, preset);
+            if matched_preset == Some(preset) {
+                opt = opt.default_selection(true);
+            }
+            opt
+        })
+        .collect();
+    let mut custom_opt = CreateRadioGroupOption::new("Custom (type below)", RADIO_PRONOUNS_CUSTOM)
+        .description("Enter your own pronouns in the box below");
+    if custom_prefill.is_some() {
+        custom_opt = custom_opt.default_selection(true);
+    }
+    radio_opts.push(custom_opt);
+
+    CreateModal::new(MODAL_CUSTOM, "Pronouns & Preferred Name").components(vec![
+        modal_note(guide_text),
+        modal_radio(
+            "Pronouns",
+            "Pick a preset, or choose Custom to type your own below.",
+            RADIO_PRONOUNS,
+            radio_opts,
+            true,
+        ),
+        modal_text_input(
+            "Custom Pronouns",
+            "Only needed if you picked Custom (e.g. ze/zir, fae/faer, it/its)",
+            INPUT_PRONOUNS,
+            InputTextStyle::Short,
+            Some("e.g. ze/zir, fae/faer".into()),
+            custom_prefill,
+            false,
+            20,
+        ),
+        modal_text_input(
+            "Preferred Name (optional)",
+            "Pre-filled with your name. Shorten it here if you'd like a shorter nickname.",
+            INPUT_PREFERRED_NAME,
+            InputTextStyle::Short,
+            Some("Leave as is, or type a shorter name".into()),
+            prefill_name,
+            false,
+            24,
+        ),
+    ])
+}
+
 /// Handle persistent pronoun buttons and custom pronoun modal submissions.
 pub async fn on_interaction_create(
     ctx: &serenity::Context,
@@ -237,65 +326,12 @@ pub async fn on_interaction_create(
                             })
                         })
                         .unwrap_or_else(|| component.user.display_name().to_string());
-                    let prefill_name = {
-                        let base = strip_existing_pronouns(&current_display, &re);
-                        let trimmed = base
-                            .chars()
-                            .take(20)
-                            .collect::<String>()
-                            .trim_end()
-                            .to_string();
-                        (!trimmed.is_empty()).then_some(trimmed)
-                    };
-
-                    let guide_text = format_hint
-                        .as_deref()
-                        .map(|h| format!("**Format:** {h}\nPick a preset below, or choose **Custom** and type your own."))
-                        .unwrap_or_else(|| {
-                            "**Example:** `Alex (they/them)`\nPick a preset below, or choose **Custom** and type your own."
-                                .to_string()
-                        });
-
-                    let modal = CreateModal::new(MODAL_CUSTOM, "Pronouns & Preferred Name")
-                        .components(vec![
-                            modal_note(guide_text),
-                            modal_radio(
-                                "Pronouns",
-                                "Pick a preset, or choose Custom to type your own below.",
-                                RADIO_PRONOUNS,
-                                vec![
-                                    CreateRadioGroupOption::new("she/her", "she/her"),
-                                    CreateRadioGroupOption::new("he/him", "he/him"),
-                                    CreateRadioGroupOption::new("they/them", "they/them"),
-                                    CreateRadioGroupOption::new("she/they", "she/they"),
-                                    CreateRadioGroupOption::new("he/they", "he/they"),
-                                    CreateRadioGroupOption::new("any/all", "any/all"),
-                                    CreateRadioGroupOption::new("Custom (type below)", RADIO_PRONOUNS_CUSTOM)
-                                        .description("Enter your own pronouns in the box below"),
-                                ],
-                                true,
-                            ),
-                            modal_text_input(
-                                "Custom Pronouns",
-                                "Only needed if you picked Custom (e.g. ze/zir, fae/faer, it/its)",
-                                INPUT_PRONOUNS,
-                                InputTextStyle::Short,
-                                Some("e.g. ze/zir, fae/faer".into()),
-                                None,
-                                false,
-                                20,
-                            ),
-                            modal_text_input(
-                                "Preferred Name (optional)",
-                                "Pre-filled with your name. Shorten it here if you'd like a shorter nickname.",
-                                INPUT_PREFERRED_NAME,
-                                InputTextStyle::Short,
-                                Some("Leave as is, or type a shorter name".into()),
-                                prefill_name,
-                                false,
-                                24,
-                            ),
-                        ]);
+                    let modal = build_custom_pronoun_modal(
+                        &current_display,
+                        &re,
+                        format_hint.as_deref(),
+                        None,
+                    );
                     if let Err(err) = component
                         .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
                         .await
@@ -393,13 +429,14 @@ async fn handle_pronoun_modal(ctx: &serenity::Context, modal: &ModalInteraction,
     let custom_pronouns = vals.text(INPUT_PRONOUNS);
     let preferred_name = vals.text(INPUT_PREFERRED_NAME);
 
-    // If the user typed explicit custom pronouns, honor them; otherwise validate the selected preset.
-    let pronouns = if let Some(custom) = custom_pronouns {
-        custom.to_string()
-    } else {
-        match selected_radio {
-            Some(preset) if PRONOUN_PRESETS.contains(&preset) => preset.to_string(),
-            Some(RADIO_PRONOUNS_CUSTOM) | None => {
+    // Respect the selected radio option first so switching from pre-filled custom pronouns back
+    // to a preset honors the preset instead of keeping stale text in the Custom Pronouns field.
+    let pronouns = match selected_radio {
+        Some(preset) if PRONOUN_PRESETS.contains(&preset) => preset.to_string(),
+        Some(RADIO_PRONOUNS_CUSTOM) | None => {
+            if let Some(custom) = custom_pronouns {
+                custom.to_string()
+            } else {
                 let _ = modal
                     .edit_response(
                         &ctx.http,
@@ -412,17 +449,17 @@ async fn handle_pronoun_modal(ctx: &serenity::Context, modal: &ModalInteraction,
                     .await;
                 return;
             }
-            Some(_) => {
-                let _ = modal
-                    .edit_response(
-                        &ctx.http,
-                        EditInteractionResponse::new()
-                            .content("Something went wrong with that selection. Please try again!")
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    )
-                    .await;
-                return;
-            }
+        }
+        Some(_) => {
+            let _ = modal
+                .edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new()
+                        .content("Something went wrong with that selection. Please try again!")
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await;
+            return;
         }
     };
 

@@ -243,7 +243,7 @@ pub(super) fn render_lootbox_reveal_card<'a>(
     items: &[(&'static str, i64)],
     new_balance: i64,
     new_pity: i64,
-    controls: Option<(&str, &str)>,
+    controls: Option<(&str, &str, Option<&str>)>,
 ) -> Vec<CreateComponent<'a>> {
     let best_kind = items
         .first()
@@ -279,7 +279,7 @@ pub(super) fn render_lootbox_reveal_card<'a>(
         )),
     ];
 
-    if let Some((open1_id, open5_id)) = controls {
+    if let Some((open1_id, open5_id, back_id)) = controls {
         let mut btns = vec![
             CreateButton::new(open1_id.to_string())
                 .label(format!("Open 1 More ({LOOTBOX_COST}c)"))
@@ -294,6 +294,13 @@ pub(super) fn render_lootbox_reveal_card<'a>(
         ];
         if new_balance < LOOTBOX_COST {
             btns.truncate(1);
+        }
+        if let Some(bid) = back_id {
+            btns.push(
+                CreateButton::new(bid.to_string())
+                    .label("◀ Back to Wallet")
+                    .style(ButtonStyle::Secondary),
+            );
         }
         children.push(button_row(btns));
         children.push(text(
@@ -360,6 +367,7 @@ pub async fn lootbox(
             new_pity,
         } => (items, new_balance, new_pity),
         LootboxRollResult::InsufficientFunds { current_balance } => {
+            super::refund_user_cooldown(ctx);
             let total_cost = qty * LOOTBOX_COST;
             let box_word = if qty == 1 { "lootbox" } else { "lootboxes" };
             ctx.say(format!(
@@ -378,7 +386,7 @@ pub async fn lootbox(
         &last_items,
         last_balance,
         last_pity,
-        Some((&open1_id, &open5_id)),
+        Some((&open1_id, &open5_id, None)),
     );
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
 
@@ -432,7 +440,7 @@ pub async fn lootbox(
                     &last_items,
                     last_balance,
                     last_pity,
-                    Some((&open1_id, &open5_id)),
+                    Some((&open1_id, &open5_id, None)),
                 );
                 let _ =
                     update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
@@ -453,7 +461,7 @@ pub async fn lootbox(
                     &last_items,
                     last_balance,
                     last_pity,
-                    Some((&open1_id, &open5_id)),
+                    Some((&open1_id, &open5_id, None)),
                 );
                 edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
             }

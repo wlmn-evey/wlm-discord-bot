@@ -1,6 +1,7 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelId, Color, CreateAllowedMentions, CreateContainerComponent, EditMember, Member, RoleId,
+    ChannelId, Color, CreateAllowedMentions, CreateContainerComponent, CreateInteractionResponse,
+    EditMember, Member, RoleId,
 };
 use tracing::warn;
 
@@ -8,13 +9,14 @@ use crate::bot::moderation::{check_hierarchy, is_staff_moderator};
 use crate::bot::ui::{container, divider, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 
+use super::events::build_custom_pronoun_modal;
 use super::pronouns::{
-    apply_pronouns_and_approve, build_pronoun_nickname, format_pronoun_reply,
-    post_waiting_room_panel, pronoun_buttons_row, resolve_pronoun_config,
+    apply_pronouns_and_approve, build_pronoun_nickname, extract_existing_pronouns,
+    format_pronoun_reply, post_waiting_room_panel, pronoun_buttons_row, resolve_pronoun_config,
 };
 use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked};
 
-/// Set or update your server pronouns
+/// Set or update your server pronouns.
 #[poise::command(slash_command, guild_only)]
 pub async fn pronouns(
     ctx: BotContext<'_>,
@@ -41,6 +43,43 @@ pub async fn pronouns(
         .await;
         ctx.say(format_pronoun_reply(result, direct.trim())).await?;
         return Ok(());
+    }
+
+    let cleaned_pref = preferred_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let (Some(pref), Some(guild_id)) = (cleaned_pref, ctx.guild_id()) {
+        let current_display = ctx
+            .author_member()
+            .await
+            .map(|m| m.display_name().to_string())
+            .unwrap_or_else(|| ctx.author().display_name().to_string());
+        let (re, hint) = resolve_pronoun_config(&ctx.data(), guild_id).await;
+        if let Some(existing_p) = extract_existing_pronouns(&current_display, &re) {
+            ctx.defer_ephemeral().await?;
+            let result = apply_pronouns_and_approve(
+                ctx.serenity_context(),
+                guild_id,
+                ctx.author().id,
+                Some(pref),
+                &existing_p,
+                &ctx.data(),
+            )
+            .await;
+            ctx.say(format_pronoun_reply(result, &existing_p)).await?;
+            return Ok(());
+        }
+        if let poise::Context::Application(app_ctx) = ctx {
+            let modal =
+                build_custom_pronoun_modal(&current_display, &re, hint.as_deref(), Some(pref));
+            app_ctx
+                .interaction
+                .create_response(ctx.http(), CreateInteractionResponse::Modal(modal))
+                .await?;
+            return Ok(());
+        }
     }
 
     ctx.defer_ephemeral().await?;
@@ -155,6 +194,7 @@ pub async fn approve(
         return Ok(());
     };
 
+    let (re, hint) = resolve_pronoun_config(&ctx.data(), guild_id).await;
     let mut updated_nick: Option<String> = None;
     let mut nick_warning: Option<String> = None;
     if let Some(ref p) = pronouns {
@@ -164,7 +204,6 @@ pub async fn approve(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&member.user.name);
-        let (re, hint) = resolve_pronoun_config(&ctx.data(), guild_id).await;
         match build_pronoun_nickname(
             fallback_name,
             member.nick.as_deref(),
@@ -198,6 +237,12 @@ pub async fn approve(
         }
     }
 
+    let effective_after = updated_nick
+        .as_deref()
+        .or(member.nick.as_deref())
+        .or(member.user.global_name.as_deref());
+    let missing_pronouns_after = !effective_after.is_some_and(|n| re.is_match(n));
+
     let warn_prefix = nick_warning.unwrap_or_default();
     let reply_text = match approve_member_locked(
         ctx.serenity_context(),
@@ -226,8 +271,13 @@ pub async fn approve(
             } else {
                 ""
             };
+            let enforcement_warn = if missing_pronouns_after {
+                "\n⚠️ **Heads up:** their current display name doesn't match the server's pronoun format yet, so the hourly check will move them back to Unapproved unless they run `/pronouns` (or you update their server nickname with pronouns directly)."
+            } else {
+                ""
+            };
             format!(
-                "{warn_prefix}✅ Approved **{}** (<@{}>){nick_note}{nit_note}.",
+                "{warn_prefix}✅ Approved **{}** (<@{}>){nick_note}{nit_note}.{enforcement_warn}",
                 member.display_name(),
                 member.user.id.get()
             )

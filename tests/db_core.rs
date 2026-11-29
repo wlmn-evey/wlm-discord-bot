@@ -298,3 +298,102 @@ async fn levels_xp_cooldown_leveling_notes_and_readonly_rank() {
     assert!(profile.is_approved);
     assert!(profile.notes.contains("Super helpful in #help"));
 }
+
+#[tokio::test]
+async fn onboarding_history_restores_new_in_town_after_ungraduated_pronoun_revert() {
+    let pool = test_pool().await;
+    let guild_id = 1_382_491_029_384_756_289;
+    let newbie = 5001;
+    let veteran = 5002;
+    let staff = 9001;
+
+    // Brand new member -> no onboarding history yet
+    assert_eq!(
+        db::moderation::has_prior_onboarding_history(&pool, guild_id, newbie)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Approved initially, then reverted while STILL holding New In Town
+    db::moderation::record_action(&pool, guild_id, "approve", Some(newbie), None, staff, "ok")
+        .await
+        .unwrap();
+    assert_eq!(
+        db::moderation::has_prior_onboarding_history(&pool, guild_id, newbie)
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    db::moderation::record_action(
+        &pool,
+        guild_id,
+        "pronoun_revert",
+        Some(newbie),
+        None,
+        staff,
+        "Reverted to Unapproved: nickname missing pronouns [had_new_in_town]",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db::moderation::has_prior_onboarding_history(&pool, guild_id, newbie)
+            .await
+            .unwrap(),
+        Some(false),
+        "ungraduated member reverted for pronouns must get New In Town restored"
+    );
+
+    // Graduated veteran reverted WITHOUT [had_new_in_town] stays a veteran
+    db::moderation::record_action(&pool, guild_id, "approve", Some(veteran), None, staff, "ok")
+        .await
+        .unwrap();
+    db::moderation::record_action(
+        &pool,
+        guild_id,
+        "graduate",
+        Some(veteran),
+        None,
+        staff,
+        "grad",
+    )
+    .await
+    .unwrap();
+    db::moderation::record_action(
+        &pool,
+        guild_id,
+        "pronoun_revert",
+        Some(veteran),
+        None,
+        staff,
+        "Reverted to Unapproved: nickname missing pronouns",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db::moderation::has_prior_onboarding_history(&pool, guild_id, veteran)
+            .await
+            .unwrap(),
+        Some(true),
+        "graduated veteran must NOT be re-enrolled in New In Town"
+    );
+
+    // Explicit /ungraduate clears veteran flag until re-graduated
+    db::moderation::record_action(
+        &pool,
+        guild_id,
+        "ungraduate",
+        Some(veteran),
+        None,
+        staff,
+        "undo",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db::moderation::has_prior_onboarding_history(&pool, guild_id, veteran)
+            .await
+            .unwrap(),
+        Some(false)
+    );
+}

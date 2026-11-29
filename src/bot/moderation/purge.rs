@@ -192,7 +192,7 @@ fn is_bulk_deletable_message_type(kind: MessageType) -> bool {
 )]
 pub async fn purge(
     ctx: BotContext<'_>,
-    #[description = "How many recent messages to check (1-100)"]
+    #[description = "How many messages to delete (1-100; scans up to 100 when filtering)"]
     #[min = 1]
     #[max = 100]
     count: u8,
@@ -208,8 +208,9 @@ pub async fn purge(
     ctx.defer_ephemeral().await?;
 
     let channel_id = ctx.channel_id();
+    let fetch_limit = if user.is_some() { 100 } else { count };
     let fetched = match channel_id
-        .messages(ctx.http(), GetMessages::new().limit(count))
+        .messages(ctx.http(), GetMessages::new().limit(fetch_limit))
         .await
     {
         Ok(msgs) => msgs,
@@ -225,12 +226,16 @@ pub async fn purge(
 
     let cutoff_unix = (Utc::now() - Duration::days(14) + Duration::minutes(5)).timestamp();
     let allow_pinned = include_pinned.unwrap_or(false);
+    let target_limit = count as usize;
     let mut to_delete = Vec::new();
     let mut skipped_old = 0usize;
     let mut skipped_pinned = 0usize;
     let mut skipped_system = 0usize;
 
     for m in fetched {
+        if to_delete.len() >= target_limit {
+            break;
+        }
         if let Some(ref filter_user) = user
             && m.author.id != filter_user.id
         {

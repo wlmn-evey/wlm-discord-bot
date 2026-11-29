@@ -21,8 +21,8 @@ use super::flavor::{
 };
 use super::throw::spawn_ephemeral_notice;
 use super::{
-    CLUTCH_DODGE_REMAINING_MS, DODGE_COINS, PERFECT_CATCH_WINDOW_MS, TARGET_HIT_COOLDOWN_SECS,
-    TomatoKind, UserSetGuard, roll_unit,
+    CLUTCH_DODGE_REMAINING_MS, DODGE_COINS, MAX_RALLY_VOLLEYS, PERFECT_CATCH_WINDOW_MS,
+    TARGET_HIT_COOLDOWN_SECS, TomatoKind, UserSetGuard, roll_unit,
 };
 
 pub(super) struct RoundResult {
@@ -34,13 +34,14 @@ pub(super) struct RoundResult {
 
 pub(super) async fn execute_single_throw(
     ctx: BotContext<'_>,
-    state: &AppState,
     round: usize,
     attacker: &(UserId, String),
     defender: &(UserId, String),
     kind: TomatoKind,
     target_lock: UserSetGuard,
+    throw_back_id: Option<&str>,
 ) -> Result<Option<RoundResult>, BotError> {
+    let state = ctx.data();
     let pool = &state.pool;
     let item_name = kind.as_str();
     let dodge_secs = kind.dodge_window_secs();
@@ -164,7 +165,7 @@ pub(super) async fn execute_single_throw(
     // Keep `target_lock` held across outcome resolution so anti-dogpile cooldown is active before
     // releasing `tomato_targets_in_flight`.
     let resolved =
-        resolve_throw_outcome(state, attacker, defender, kind, dodge_secs, dodged_elapsed).await;
+        resolve_throw_outcome(&state, attacker, defender, kind, dodge_secs, dodged_elapsed).await;
     drop(target_lock);
 
     let (final_text, final_color, caught_kind) = match resolved {
@@ -198,7 +199,33 @@ pub(super) async fn execute_single_throw(
         }
     };
 
-    let result_card = action_card(final_color, &final_text, None, vec![]);
+    let (card_text, footer, buttons) = match throw_back_id {
+        Some(tb_id) => {
+            let label = if caught_kind.is_some() {
+                "Throw It Back!"
+            } else {
+                "Throw Back!"
+            };
+            (
+                final_text.clone(),
+                Some("20s to fire back!"),
+                vec![
+                    CreateButton::new(tb_id)
+                        .label(label)
+                        .emoji(unicode_emoji("🍅"))
+                        .style(ButtonStyle::Danger),
+                ],
+            )
+        }
+        None => (
+            format!(
+                "{final_text}\n🏁 *What a {MAX_RALLY_VOLLEYS}-volley food fight! Pausing to catch our breath!*"
+            ),
+            None,
+            vec![],
+        ),
+    };
+    let result_card = action_card(final_color, card_text, footer, buttons);
     if let Some(comp) = dodge_comp {
         update_or_edit_v2(
             ctx.http(),

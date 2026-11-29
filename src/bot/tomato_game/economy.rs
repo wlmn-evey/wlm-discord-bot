@@ -20,7 +20,10 @@ use crate::db::tomato::{
 };
 
 use super::lootbox::{render_lootbox_reveal_card, render_pity_bar, roll_and_sort_lootboxes};
-use super::{LOOTBOX_COST, TomatoKind, ensure_configured_guild, roll_range, roll_unit};
+use super::{
+    LOOTBOX_COST, TomatoKind, ensure_configured_guild, reject_with_cooldown_refund, roll_range,
+    roll_unit,
+};
 
 const WALLET_IDLE_SECS: u64 = 120;
 
@@ -269,6 +272,8 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
     let inv_id = ctx.id();
     let daily_id = format!("bal_daily_{inv_id}");
     let box_id = format!("bal_lbox_{inv_id}");
+    let box5_id = format!("bal_lbox5_{inv_id}");
+    let back_id = format!("bal_back_{inv_id}");
     let state = ctx.data();
 
     let (card, coins, daily_ready) =
@@ -280,14 +285,24 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
     }
 
     let caller_id = ctx.author().id;
-    let (d_f, b_f) = (daily_id.clone(), box_id.clone());
+    let ids = [
+        daily_id.clone(),
+        box_id.clone(),
+        box5_id.clone(),
+        back_id.clone(),
+    ];
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .filter(move |i| {
-            let cid = i.data.custom_id.as_str();
-            cid == d_f || cid == b_f
-        })
+        .filter(move |i| ids.iter().any(|id| id == i.data.custom_id.as_str()))
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
+
+    struct LastWalletReveal {
+        qty: i64,
+        items: Vec<(&'static str, i64)>,
+        balance: i64,
+        pity: i64,
+    }
+    let mut last_reveal: Option<LastWalletReveal> = None;
 
     loop {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(WALLET_IDLE_SECS);
@@ -310,7 +325,30 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
             continue;
         }
         let cid = comp.data.custom_id.as_str();
-        if cid == daily_id {
+        if cid == back_id {
+            match render_balance_card(&state.pool, uid, Some((&daily_id, &box_id))).await {
+                Ok((updated, coins_now, daily_ready_now)) => {
+                    last_reveal = None;
+                    let _ = update_v2_component(
+                        ctx.http(),
+                        &comp,
+                        updated,
+                        CreateAllowedMentions::new(),
+                    )
+                    .await;
+                    if !daily_ready_now && coins_now < LOOTBOX_COST {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    spawn_ephemeral_click_notice(
+                        ctx.serenity_context().http.clone(),
+                        comp,
+                        "Couldn't load your wallet right now. Try again in a moment!",
+                    );
+                }
+            }
+        } else if cid == daily_id {
             let outcome = db::tomato::process_daily_claim_with_bonus(
                 &state.pool,
                 uid,
@@ -343,14 +381,27 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
             {
                 edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
             }
-        } else if cid == box_id {
-            match roll_and_sort_lootboxes(&state.pool, uid, 1).await {
+        } else if cid == box_id || cid == box5_id {
+            let qty = if cid == box5_id { 5 } else { 1 };
+            match roll_and_sort_lootboxes(&state.pool, uid, qty).await {
                 Ok(LootboxRollResult::Purchased {
                     items,
                     new_balance,
                     new_pity,
                 }) => {
-                    let reveal = render_lootbox_reveal_card(1, &items, new_balance, new_pity, None);
+                    let reveal = render_lootbox_reveal_card(
+                        qty,
+                        &items,
+                        new_balance,
+                        new_pity,
+                        Some((&box_id, &box5_id, Some(&back_id))),
+                    );
+                    last_reveal = Some(LastWalletReveal {
+                        qty,
+                        items,
+                        balance: new_balance,
+                        pity: new_pity,
+                    });
                     let _ = update_v2_component(
                         ctx.http(),
                         &comp,
@@ -358,19 +409,21 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
                         CreateAllowedMentions::new(),
                     )
                     .await;
-                    return Ok(());
                 }
                 Ok(LootboxRollResult::InsufficientFunds { current_balance }) => {
+                    let cost = qty * LOOTBOX_COST;
+                    let box_word = if qty == 1 { "lootbox" } else { "lootboxes" };
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
                         comp,
                         format!(
-                            "Not enough coins! A lootbox costs **{LOOTBOX_COST} coins**, and you have **{current_balance}**."
+                            "Not enough coins! Opening {qty} {box_word} costs **{cost} coins**, and you have **{current_balance}**."
                         ),
                     );
                     if let Ok((updated, _, _)) =
                         render_balance_card(&state.pool, uid, Some((&daily_id, &box_id))).await
                     {
+                        last_reveal = None;
                         edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
                     }
                 }
@@ -385,7 +438,11 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     }
 
-    if let Ok((final_card, _, _)) = render_balance_card(&state.pool, uid, None).await {
+    if let Some(rev) = last_reveal {
+        let final_card =
+            render_lootbox_reveal_card(rev.qty, &rev.items, rev.balance, rev.pity, None);
+        edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
+    } else if let Ok((final_card, _, _)) = render_balance_card(&state.pool, uid, None).await {
         edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     }
     Ok(())
@@ -405,22 +462,10 @@ pub async fn give(
         return Ok(());
     }
     if recipient.user.id == ctx.author().id {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("You can't send coins to yourself!")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
+        return reject_with_cooldown_refund(ctx, "You can't send coins to yourself!").await;
     }
     if recipient.user.bot() {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Bots don't need Tomato Coins!")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
+        return reject_with_cooldown_refund(ctx, "Bots don't need Tomato Coins!").await;
     }
 
     let pool = &ctx.data().pool;
@@ -428,30 +473,24 @@ pub async fn give(
         .await?
         .is_some_and(|s| s.opted_out)
     {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(
-                    "You're opted out of the Tomato Game. Run `/tomato-optout` first to jump back in!",
-                )
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            "You're opted out of the Tomato Game. Run `/tomato-optout` first to jump back in!",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     if db::tomato::get_stats(pool, recipient.user.id.get())
         .await?
         .is_some_and(|s| s.opted_out)
     {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "🛡️ **{}** has opted out of the Tomato Game.",
-                    recipient.display_name()
-                ))
-                .ephemeral(true),
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** has opted out of the Tomato Game.",
+                recipient.display_name()
+            ),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let sender_name = ctx
@@ -486,14 +525,11 @@ pub async fn give(
             .await?;
         }
         CoinTransferResult::InsufficientFunds { sender_balance } => {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "Not enough coins! You have **{sender_balance} Tomato Coins** right now."
-                    ))
-                    .ephemeral(true),
+            return reject_with_cooldown_refund(
+                ctx,
+                format!("Not enough coins! You have **{sender_balance} Tomato Coins** right now."),
             )
-            .await?;
+            .await;
         }
     }
     Ok(())
