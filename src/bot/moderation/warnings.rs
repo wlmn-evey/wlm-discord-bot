@@ -153,7 +153,18 @@ pub async fn warn(
             .field("DM Notice", dm_status)
             .block("Reason", &safe_reason)
             .button(resolve_item_button(warn_id, true));
-        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+        if let Some((ch_id, msg_id)) =
+            send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await
+        {
+            let _ = db::warnings::set_warning_log_message(
+                &ctx.data().pool,
+                guild_id.get(),
+                warn_id,
+                ch_id.get(),
+                msg_id.get(),
+            )
+            .await;
+        }
 
         let reply = if active_warns >= 3 {
             format!(
@@ -241,6 +252,25 @@ pub async fn delwarn(
 
     ctx.defer_ephemeral().await?;
 
+    let Some(existing) =
+        db::warnings::get_warning_by_id(&ctx.data().pool, guild_id.get(), id).await?
+    else {
+        ctx.say(format!("Couldn't find a warning or flag with ID `#{id}`."))
+            .await?;
+        return Ok(());
+    };
+    if !super::flag_resolve_modal::can_actor_resolve_warning(
+        ctx.cache(),
+        &ctx.data(),
+        guild_id,
+        ctx.author().id,
+        &existing,
+    ) {
+        ctx.say("You can't delete your own warning. Ask another moderator or admin to review it.")
+            .await?;
+        return Ok(());
+    }
+
     let Some(deleted) =
         db::warnings::soft_delete_warning(&ctx.data().pool, guild_id.get(), id).await?
     else {
@@ -292,6 +322,13 @@ pub async fn delwarn(
         log_card = log_card.block("Removal Reason", truncate_chars(rm_reason, 300));
     }
     send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    let actor_name = super::auth::invoker_display_name(ctx).await;
+    super::flag_resolve_modal::sync_resolved_mod_log_button(
+        ctx.http(),
+        &deleted,
+        format!("Deleted by {actor_name}"),
+    )
+    .await;
 
     ctx.say(format!("🗑️ Deleted {kind_lower} **#{id}**."))
         .await?;

@@ -1,0 +1,473 @@
+use poise::serenity_prelude as serenity;
+use serenity::{
+    Color, CreateContainerComponent, CreateModal, GuildId, InputTextStyle, Member,
+    ModalInteraction, RoleId, User,
+};
+use tracing::error;
+
+use crate::bot::approval::{ApprovalOutcome, approve_member_with_handle};
+use crate::bot::ui::{ModalValues, divider, modal_note, modal_text_input, safe_v2_text, text};
+use crate::bot::{BotContext, BotError};
+use crate::db;
+use crate::db::moderation::ModerationLogFilter;
+use crate::db::warnings::{WarningFilter, WarningRow};
+use crate::serde_snowflake::{format_discord_timestamp, tail_chars, truncate_chars};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DossierTab {
+    Overview,
+    Warnings,
+    Notes,
+    ModLogs,
+}
+
+impl DossierTab {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Warnings => "warnings",
+            Self::Notes => "notes",
+            Self::ModLogs => "modlogs",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw {
+            "warnings" => Self::Warnings,
+            "notes" => Self::Notes,
+            "modlogs" => Self::ModLogs,
+            _ => Self::Overview,
+        }
+    }
+}
+
+pub(super) async fn build_dossier_tab_body<'a>(
+    pool: &sqlx::SqlitePool,
+    guild_id: GuildId,
+    user: &User,
+    tab: DossierTab,
+    roles_text: &str,
+    legacy_notes: Option<&str>,
+) -> Result<(Vec<CreateContainerComponent<'a>>, Vec<WarningRow>, Color), BotError> {
+    let uid = user.id.get();
+    let gid = guild_id.get();
+    let active_warns_list = db::warnings::list_warnings_filtered(
+        pool,
+        gid,
+        &WarningFilter {
+            user_id: Some(uid),
+            active_only: Some(true),
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        },
+    )
+    .await?
+    .0;
+
+    let accent = if !active_warns_list.is_empty() {
+        Color::ORANGE
+    } else {
+        Color::from_rgb(59, 130, 246)
+    };
+
+    match tab {
+        DossierTab::Overview => {
+            let recent_warns = db::warnings::list_user_warnings(pool, gid, uid, 3).await?;
+            let note_count = db::notes::count_notes(pool, gid, uid).await?;
+            let recent_notes = db::notes::list_notes(pool, gid, uid, 3, 0).await?;
+            let (recent_logs, total_logs) = db::moderation::list_actions_filtered(
+                pool,
+                gid,
+                &ModerationLogFilter {
+                    target_user_id: Some(uid),
+                    limit: 4,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+            let warn_text = if recent_warns.is_empty() {
+                "None".to_string()
+            } else {
+                recent_warns
+                    .iter()
+                    .map(|w| {
+                        let st = if w.is_active { "ACTIVE" } else { "RESOLVED" };
+                        format!(
+                            "• **#{}** `[{} · {st}]` {}",
+                            w.id,
+                            w.warning_type.to_uppercase(),
+                            truncate_chars(&w.reason, 95)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+
+            let note_text = if recent_notes.is_empty() {
+                match legacy_notes {
+                    Some(leg) => format!("*(Legacy note)* {}", truncate_chars(leg, 200)),
+                    None => "None".to_string(),
+                }
+            } else {
+                let mut formatted = recent_notes
+                    .iter()
+                    .map(|n| {
+                        format!(
+                            "• **#{}** ({}): {}",
+                            n.id,
+                            format_discord_timestamp(&n.created_at),
+                            truncate_chars(&n.content, 95)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if legacy_notes.is_some() {
+                    formatted.push_str("\n*(+ legacy notes visible under Notes tab)*");
+                }
+                formatted
+            };
+
+            let logs_text = if recent_logs.is_empty() {
+                "No mod actions recorded.".to_string()
+            } else {
+                recent_logs
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "• `{}` ({}): {}",
+                            r.action,
+                            format_discord_timestamp(&r.created_at),
+                            truncate_chars(&r.reason, 90)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+
+            Ok((
+                vec![
+                    text(format!(
+                        "**Roles (top 10):** {}",
+                        safe_v2_text(roles_text, 450)
+                    )),
+                    text(format!(
+                        "**Recent Warnings**\n{}",
+                        safe_v2_text(&warn_text, 600)
+                    )),
+                    text(format!(
+                        "**Staff Notes ({note_count} total)**\n{}",
+                        safe_v2_text(&note_text, 600)
+                    )),
+                    text(format!(
+                        "**Recent Mod Logs ({total_logs} total)**\n{}",
+                        safe_v2_text(&logs_text, 600)
+                    )),
+                ],
+                active_warns_list,
+                accent,
+            ))
+        }
+        DossierTab::Warnings => {
+            let (rows, total) = db::warnings::list_warnings_filtered(
+                pool,
+                gid,
+                &WarningFilter {
+                    user_id: Some(uid),
+                    limit: 12,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let body = if rows.is_empty() {
+                "✅ No warnings on record for this member.".to_string()
+            } else {
+                rows.iter()
+                    .map(|w| {
+                        let badge = if w.warning_type.eq_ignore_ascii_case("red") {
+                            "🚨"
+                        } else {
+                            "🟨"
+                        };
+                        let st = if w.is_active { "ACTIVE" } else { "RESOLVED" };
+                        let ts = format_discord_timestamp(&w.created_at);
+                        let res = match (w.is_active, w.resolved_by, w.resolution_note.as_deref()) {
+                            (false, Some(rb), Some(note)) => {
+                                format!("\n  ↳ Resolved by <@{rb}>: _{}_", truncate_chars(note, 90))
+                            }
+                            (false, Some(rb), None) => format!("\n  ↳ Resolved by <@{rb}>"),
+                            _ => String::new(),
+                        };
+                        format!(
+                            "{badge} **#{}** `[{st}]` by <@{}> ({ts}): {}{res}",
+                            w.id,
+                            w.moderator_id,
+                            truncate_chars(&w.reason, 130)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok((
+                vec![text(format!(
+                    "**Warnings ({total} total, showing latest 12)**\n{}",
+                    safe_v2_text(&body, 2_700)
+                ))],
+                active_warns_list,
+                accent,
+            ))
+        }
+        DossierTab::Notes => {
+            let total = db::notes::count_notes(pool, gid, uid).await?;
+            let rows = db::notes::list_notes(pool, gid, uid, 12, 0).await?;
+            let mut blocks = Vec::new();
+            if !rows.is_empty() {
+                blocks.push(
+                    rows.iter()
+                        .map(|n| {
+                            format!(
+                                "• **#{}** ({} by <@{}>): {}",
+                                n.id,
+                                format_discord_timestamp(&n.created_at),
+                                n.author_id,
+                                truncate_chars(&n.content, 200)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            if let Some(leg) = legacy_notes {
+                blocks.push(format!("**Older Notes**\n{}", tail_chars(leg, 800)));
+            }
+            let body = if blocks.is_empty() {
+                "No staff notes recorded yet.".to_string()
+            } else {
+                blocks.join("\n\n")
+            };
+            Ok((
+                vec![text(format!(
+                    "**Staff Notes ({total} total, showing latest 12)**\n{}",
+                    safe_v2_text(&body, 2_700)
+                ))],
+                active_warns_list,
+                accent,
+            ))
+        }
+        DossierTab::ModLogs => {
+            let (rows, total) = db::moderation::list_actions_filtered(
+                pool,
+                gid,
+                &ModerationLogFilter {
+                    target_user_id: Some(uid),
+                    limit: 12,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let body = if rows.is_empty() {
+                "No moderation log entries recorded for this member.".to_string()
+            } else {
+                rows.iter()
+                    .map(|r| {
+                        let actor = if r.moderator_id > 0 {
+                            format!("<@{}>", r.moderator_id)
+                        } else {
+                            "System".to_string()
+                        };
+                        format!(
+                            "• **`{}`** · by {actor} ({}): {}",
+                            r.action,
+                            format_discord_timestamp(&r.created_at),
+                            truncate_chars(&r.reason, 115)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            Ok((
+                vec![
+                    text(format!(
+                        "**Mod Logs ({total} total, showing latest 12)**\n{}",
+                        safe_v2_text(&body, 2_700)
+                    )),
+                    divider(),
+                    text("-# Use `/modlogs user:@member` for full paginated history."),
+                ],
+                active_warns_list,
+                accent,
+            ))
+        }
+    }
+}
+
+const FIELD_NOTE_BODY: &str = "dossier_note_body";
+
+pub(super) async fn handle_dossier_approve(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    user: &User,
+    actor: &Member,
+) -> String {
+    if user.bot() {
+        return "Bots don't need approval.".into();
+    }
+    if user.id == actor.user.id {
+        return "You can't approve yourself from a dossier. Use `/pronouns` if you want to update your pronouns.".into();
+    }
+    let cfg = &ctx.data().config;
+    if cfg.approval_member_role_id.is_none()
+        || cfg.approval_unapproved_role_id.is_none()
+        || cfg.welcome_new_in_town_role_id.is_none()
+    {
+        return "The server's approval roles aren't configured yet.".into();
+    }
+    let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
+        return "That person isn't in the server anymore.".into();
+    };
+    match approve_member_with_handle(
+        ctx.http(),
+        ctx.cache(),
+        guild_id,
+        member.user.id,
+        &member.roles,
+        Some(actor.user.id.get()),
+        None,
+        &ctx.data(),
+    )
+    .await
+    {
+        Ok(ApprovalOutcome::AlreadyApproved) => {
+            format!("ℹ️ **{}** is already approved.", member.display_name())
+        }
+        Ok(ApprovalOutcome::Approved {
+            granted_new_in_town,
+        }) => {
+            let nit = if granted_new_in_town {
+                " and added to **New In Town**"
+            } else {
+                ""
+            };
+            format!(
+                "✅ Approved **{}**{nit}. Dossier refreshed.",
+                member.display_name()
+            )
+        }
+        Err(msg) => format!("❌ {msg}"),
+    }
+}
+
+pub(super) async fn handle_dossier_graduate(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    user: &User,
+    actor: &Member,
+) -> String {
+    let Some(nit_id) = ctx.data().config.welcome_new_in_town_role_id else {
+        return "The New In Town role isn't configured yet.".into();
+    };
+    let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
+        return "That person isn't in the server anymore.".into();
+    };
+    let role_id = RoleId::new(nit_id);
+    if !member.roles.contains(&role_id) {
+        return format!(
+            "ℹ️ **{}** doesn't have the New In Town role anymore.",
+            member.display_name()
+        );
+    }
+    if let Err(err) = ctx
+        .http()
+        .remove_member_role(
+            guild_id,
+            member.user.id,
+            role_id,
+            Some("Graduated via /dossier."),
+        )
+        .await
+    {
+        error!(user_id = member.user.id.get(), error = %err, "Failed to graduate member from dossier");
+        return "Couldn't remove the New In Town role. Check my Manage Roles permission and role order.".into();
+    }
+    let _ = db::graduations::remove_from_queue(&ctx.data().pool, member.user.id.get() as i64).await;
+    let _ = db::moderation::record_action(
+        &ctx.data().pool,
+        guild_id.get(),
+        "graduate",
+        Some(member.user.id.get()),
+        Some(ctx.channel_id().get()),
+        actor.user.id.get(),
+        "Graduated from /dossier",
+    )
+    .await;
+    format!(
+        "🎓 Graduated **{}** from **New In Town**! Dossier refreshed.",
+        member.display_name()
+    )
+}
+
+pub(crate) fn build_note_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
+    CreateModal::new(modal_id, "Add Staff Note").components(vec![
+        modal_note(format!(
+            "Private note for **{}** (`{}`).",
+            user.display_name(),
+            user.id.get()
+        )),
+        modal_text_input(
+            "Staff Note",
+            "Only staff can see this (in /dossier, /notes, and the dashboard).",
+            FIELD_NOTE_BODY,
+            InputTextStyle::Paragraph,
+            Some("Add context for other mods...".into()),
+            None,
+            true,
+            450,
+        ),
+    ])
+}
+
+pub(crate) async fn save_note_from_modal(
+    ctx: BotContext<'_>,
+    guild_id: GuildId,
+    user: &User,
+    live_actor: &Member,
+    modal_sub: &ModalInteraction,
+) -> Result<i64, String> {
+    let vals = ModalValues::extract(&modal_sub.data.components);
+    let Some(raw) = vals.text(FIELD_NOTE_BODY) else {
+        return Err("Please enter a note first.".into());
+    };
+    let safe_text = truncate_chars(raw, 450);
+    let author_name = live_actor.display_name().to_string();
+
+    let inserted = db::notes::add_note(
+        &ctx.data().pool,
+        guild_id.get(),
+        user.id.get(),
+        live_actor.user.id.get(),
+        &author_name,
+        &safe_text,
+    )
+    .await
+    .map_err(|err| {
+        error!(user_id = user.id.get(), error = %err, "Failed to save staff note from modal");
+        "Couldn't save that note right now. Please try again.".to_string()
+    })?;
+
+    let _ = db::moderation::record_action(
+        &ctx.data().pool,
+        guild_id.get(),
+        "note",
+        Some(user.id.get()),
+        None,
+        live_actor.user.id.get(),
+        &safe_text,
+    )
+    .await;
+
+    Ok(inserted.id)
+}

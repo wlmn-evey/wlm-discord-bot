@@ -1,17 +1,24 @@
 mod auth;
+mod ban_events;
+mod channel_ops;
 mod channels;
 mod dossier;
 mod dossier_actions;
 mod dossier_timeout;
+mod dossier_views;
 mod dossier_warn;
 mod flag_manage;
 mod flag_resolve_modal;
 mod flags;
+mod flags_render;
+mod locks;
 mod mod_log;
 mod modlogs;
 mod notes;
+mod notes_delete;
 mod purge;
 mod removals;
+mod removals_modals;
 mod timeouts;
 mod warnings;
 mod warnings_list;
@@ -21,20 +28,32 @@ pub use auth::{
     is_staff_moderator, member_can_timeout, member_is_staff_moderator, resolve_live_member,
     resolve_mod_log_channel,
 };
-pub(crate) use auth::{check_hierarchy, check_member_hierarchy_in_guild};
-pub use channels::{UnlockChannelError, lock, unlock, unlock_channel_with_handle};
+pub(crate) use auth::{
+    check_hierarchy, check_hierarchy_for_actor, check_member_hierarchy_in_guild,
+};
+pub use ban_events::spawn_native_ban_audit_log;
+pub use channel_ops::{UnlockChannelError, unlock_channel_with_handle};
+pub use channels::{lock, unlock};
 pub use dossier::dossier;
+pub(crate) use dossier::open_dossier_workstation;
+pub(crate) use dossier_views::{build_note_modal, save_note_from_modal};
+pub(crate) use dossier_warn::{build_warn_modal, execute_warn_modal};
 pub use flag_manage::{reopen_flag, resolve_flag};
 pub use flag_resolve_modal::{
     MODAL_RESOLVE_FLAG_PREFIX, handle_resolve_flag_button, handle_resolve_flag_modal,
+    sync_resolved_mod_log_button,
 };
-pub use flags::{FlagStatusFilter, flags};
+pub use flags::{FlagScopeFilter, FlagStatusFilter, flags};
+pub use locks::{
+    BTN_UNLOCK_CHANNEL_PREFIX, handle_unlock_channel_button, locks, spawn_auto_unlock_task,
+};
 pub use mod_log::{
     ModLogCard, resolve_item_button, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2,
     send_timeout_dm_v2, send_warning_dm_v2,
 };
 pub use modlogs::modlogs;
-pub use notes::{delnote, note, notes};
+pub use notes::{note, notes};
+pub use notes_delete::delnote;
 pub use purge::{purge, slowmode};
 pub use removals::{ban, kick, unban};
 pub use timeouts::{TimeoutUnit, timeout, untimeout};

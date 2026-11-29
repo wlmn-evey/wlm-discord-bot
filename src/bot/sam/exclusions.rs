@@ -19,7 +19,7 @@ use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::settings::SamExclusionTarget;
 
-use super::commands::{is_admin_or_owner, member_is_admin_or_owner};
+use super::{is_admin_or_owner, member_is_admin_or_owner};
 
 const FIELD_SKIP_ACTION: &str = "sam_skip_action";
 const FIELD_SKIP_CHANNELS: &str = "sam_skip_channels";
@@ -106,6 +106,11 @@ pub async fn sam_exclude_add(
         return Ok(());
     }
 
+    if matches!(target, SamExclusionTarget::Channel) {
+        let _ = db::sam::delete_channel_report(&ctx.data().pool, guild_id.get(), channel.id.get())
+            .await;
+    }
+
     let _ = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
@@ -121,8 +126,13 @@ pub async fn sam_exclude_add(
     )
     .await;
 
+    let extra = if matches!(target, SamExclusionTarget::Channel) {
+        " and removed it from the current report."
+    } else {
+        ". Run `/sam-update` to refresh the current report."
+    };
     ctx.say(format!(
-        "✅ SAM will now skip the {kind_label} **{}** (<#{}>). Run `/sam-update` to remove it from the current report.",
+        "✅ SAM will now skip the {kind_label} **{}** (<#{}>){extra}",
         channel.base.name,
         channel.id.get()
     ))

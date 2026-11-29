@@ -1,15 +1,77 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, Member, User, UserId};
-use tracing::{error, warn};
+use serenity::{Color, Member, Permissions, User, UserId};
+use tracing::error;
 
+use crate::bot::ui::{defer_modal_ephemeral, open_command_modal, reply_modal_ephemeral};
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::serde_snowflake::{normalize_reason, parse_snowflake};
+use crate::serde_snowflake::{normalize_reason, parse_snowflake, truncate_chars};
 
-use super::auth::check_hierarchy;
-use super::mod_log::{ModLogCard, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2};
+use super::auth::{check_hierarchy, resolve_live_member};
+use super::ban_events::{clear_bot_ban_event, mark_bot_ban_event};
+use super::mod_log::{ModLogCard, send_mod_log_v2};
+use super::removals_modals::{
+    build_ban_modal, build_kick_modal, execute_ban, execute_kick, member_has_guild_perm,
+    process_ban_modal, process_kick_modal,
+};
 
-/// Kick a member from the server (and optionally DM them first).
+const REMOVAL_MODAL_WAIT_SECS: u64 = 120;
+
+/// Autocomplete banned users for `/unban`, searching username, display name, ID, and ban reason.
+async fn autocomplete_guild_bans<'a>(
+    ctx: BotContext<'a>,
+    partial: &'a str,
+) -> serenity::CreateAutocompleteResponse<'a> {
+    let Some(guild_id) = ctx.guild_id() else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    let can_ban = ctx.author_member().await.is_some_and(|m| {
+        member_has_guild_perm(ctx.cache(), guild_id, &m, Permissions::BAN_MEMBERS)
+    });
+    if !can_ban {
+        return serenity::CreateAutocompleteResponse::new();
+    }
+    let limit = ::serenity::nonmax::NonMaxU16::new(200);
+    let bans = ctx
+        .http()
+        .get_bans(guild_id, None, limit)
+        .await
+        .unwrap_or_default();
+    let needle = partial.trim().to_lowercase();
+    let choices: Vec<serenity::AutocompleteChoice<'a>> = bans
+        .into_iter()
+        .filter(|b| {
+            if needle.is_empty() {
+                return true;
+            }
+            let uid = b.user.id.get().to_string();
+            uid.contains(&needle)
+                || b.user.name.to_lowercase().contains(&needle)
+                || b.user.display_name().to_lowercase().contains(&needle)
+                || b.reason
+                    .as_deref()
+                    .is_some_and(|r| r.to_lowercase().contains(&needle))
+        })
+        .take(25)
+        .map(|b| {
+            let reason_part = b
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(|r| format!(" · {}", truncate_chars(r, 40)))
+                .unwrap_or_default();
+            let label = truncate_chars(
+                &format!("{} ({}){reason_part}", b.user.name, b.user.id.get()),
+                95,
+            );
+            serenity::AutocompleteChoice::new(label, b.user.id.get().to_string())
+        })
+        .collect();
+    serenity::CreateAutocompleteResponse::new().set_choices(choices)
+}
+
+/// Kick a member from the server (leave reason blank to open a form).
 #[poise::command(
     slash_command,
     guild_only,
@@ -20,9 +82,9 @@ use super::mod_log::{ModLogCard, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v
 pub async fn kick(
     ctx: BotContext<'_>,
     #[description = "Member to kick"] member: Member,
-    #[description = "Why they're being kicked"]
+    #[description = "Why they're being kicked (leave blank to open a form)"]
     #[max_length = 450]
-    reason: String,
+    reason: Option<String>,
     #[description = "DM them before kicking (default: true)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
@@ -34,64 +96,58 @@ pub async fn kick(
         return Ok(());
     }
 
-    ctx.defer_ephemeral().await?;
-
-    let safe_reason = normalize_reason(&reason, 450);
-    let guild_name = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
-
-    // DM BEFORE kicking so the bot still shares a mutual guild with the member.
-    let dm_status = if !notify.unwrap_or(true) {
-        "Skipped"
-    } else if send_kick_dm_v2(ctx.http(), member.user.id, &guild_name, &safe_reason).await {
-        "DM sent"
-    } else {
-        "Couldn't DM (DMs off)"
-    };
-
-    if let Err(err) = guild_id
-        .kick(ctx.http(), member.user.id, Some(&safe_reason))
+    if let Some(raw_reason) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ctx.defer_ephemeral().await?;
+        let Some(actor) = ctx.author_member().await else {
+            ctx.say("Couldn't verify your permissions right now.")
+                .await?;
+            return Ok(());
+        };
+        let reply = match execute_kick(
+            ctx,
+            guild_id,
+            &actor,
+            &member,
+            raw_reason,
+            notify.unwrap_or(true),
+        )
         .await
-    {
-        error!(user_id = member.user.id.get(), error = %err, "Failed to kick member");
-        ctx.say("Couldn't kick them. Make sure I have Kick Members permission and a higher role.")
-            .await?;
+        {
+            Ok(msg) | Err(msg) => msg,
+        };
+        ctx.say(reply).await?;
         return Ok(());
     }
 
-    db::moderation::record_action(
-        &ctx.data().pool,
-        guild_id.get(),
-        "kick",
-        Some(member.user.id.get()),
-        Some(ctx.channel_id().get()),
-        ctx.author().id.get(),
-        &safe_reason,
-    )
-    .await?;
-
-    let log_card = ModLogCard::new("👢 Member Kicked", Color::DARK_ORANGE)
-        .field(
-            "Member",
-            format!("{} (`{}`)", member.display_name(), member.user.id.get()),
+    let modal_id = format!("kick_cmd_modal_{}", ctx.id());
+    let modal = build_kick_modal(&modal_id, &member, notify.unwrap_or(true));
+    let Some(modal_sub) =
+        open_command_modal(ctx, &modal_id, modal, REMOVAL_MODAL_WAIT_SECS).await?
+    else {
+        return Ok(());
+    };
+    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
+        return Ok(());
+    }
+    let Some(actor) =
+        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
+            .await
+            .filter(|_| modal_sub.guild_id == Some(guild_id))
+    else {
+        reply_modal_ephemeral(
+            ctx.http(),
+            &modal_sub,
+            "Couldn't verify your permissions, so nothing was applied.",
         )
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()))
-        .field("DM Notice", dm_status)
-        .block("Reason", &safe_reason);
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
-
-    ctx.say(format!(
-        "👢 Kicked **{}** · {dm_status}.",
-        member.display_name()
-    ))
-    .await?;
+        .await;
+        return Ok(());
+    };
+    let reply = process_kick_modal(ctx, guild_id, &actor, &member, &modal_sub).await;
+    reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
     Ok(())
 }
 
-/// Ban someone from the server (also works by user ID if they left).
+/// Ban someone from the server (leave reason blank for purge options & softban form).
 #[poise::command(
     slash_command,
     guild_only,
@@ -102,13 +158,15 @@ pub async fn kick(
 pub async fn ban(
     ctx: BotContext<'_>,
     #[description = "Who to ban (works by user ID if they left)"] user: User,
-    #[description = "Why they're being banned"]
+    #[description = "Why they're being banned (leave blank to open the full form)"]
     #[max_length = 450]
-    reason: String,
+    reason: Option<String>,
     #[description = "Days of recent messages to delete (0-7)"]
     #[min = 0]
     #[max = 7]
     delete_days: Option<u8>,
+    #[description = "Ban & immediately unban to purge spam without a permanent ban"]
+    softban: Option<bool>,
     #[description = "DM them first if they're still here (default: true)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
@@ -133,111 +191,64 @@ pub async fn ban(
         return Ok(());
     }
 
-    ctx.defer_ephemeral().await?;
+    let delete_secs = u32::from(delete_days.unwrap_or(0)) * 86_400;
+    let is_softban = softban.unwrap_or(false);
+    let should_dm = notify.unwrap_or(true);
 
-    // If the user is currently in the guild, enforce full role hierarchy checks.
-    // Fail CLOSED on any transient Discord error (only treat HTTP 404 Not Found as a hackban!).
-    let current_member = match guild_id.member(ctx.http(), user.id).await {
-        Ok(member) => Some(member),
-        Err(serenity::Error::Http(ref http_err))
-            if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-        {
-            None
-        }
-        Err(err) => {
-            warn!(user_id = user.id.get(), error = %err, "Failed to verify target membership before /ban");
-            ctx.say("Couldn't check their server roles right now because of a Discord hiccup. Try again in a moment.")
+    if let Some(raw_reason) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ctx.defer_ephemeral().await?;
+        let Some(actor) = ctx.author_member().await else {
+            ctx.say("Couldn't verify your permissions right now.")
                 .await?;
             return Ok(());
-        }
-    };
-    if let Some(ref m) = current_member
-        && let Err(msg) = check_hierarchy(ctx, guild_id, m).await
-    {
-        ctx.say(msg).await?;
-        return Ok(());
-    }
-
-    let safe_reason = normalize_reason(&reason, 450);
-    let dmd = delete_days.unwrap_or(0);
-    let display_name = current_member
-        .as_ref()
-        .map(|m| m.display_name().to_string())
-        .unwrap_or_else(|| user.display_name().to_string());
-    let guild_name = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
-
-    let dm_status = if !notify.unwrap_or(true) || current_member.is_none() {
-        if current_member.is_none() {
-            "Not in server (banned by ID)"
-        } else {
-            "Skipped"
-        }
-    } else if send_ban_dm_v2(ctx.http(), user.id, &guild_name, &safe_reason).await {
-        "DM sent"
-    } else {
-        "Couldn't DM (DMs off)"
-    };
-
-    if let Err(err) = guild_id
-        .ban(
-            ctx.http(),
-            user.id,
-            u32::from(dmd) * 86_400,
-            Some(&safe_reason),
+        };
+        let reply = match execute_ban(
+            ctx,
+            guild_id,
+            &actor,
+            &user,
+            raw_reason,
+            delete_secs,
+            is_softban,
+            should_dm,
         )
         .await
-    {
-        error!(user_id = user.id.get(), error = %err, "Failed to ban user");
-        ctx.say("Couldn't ban them. Make sure I have Ban Members permission and a higher role.")
-            .await?;
+        {
+            Ok(msg) | Err(msg) => msg,
+        };
+        ctx.say(reply).await?;
         return Ok(());
     }
 
-    let audit_reason = if dmd > 0 {
-        format!("{safe_reason} (deleted {dmd}d of messages)")
-    } else {
-        safe_reason.clone()
+    let modal_id = format!("ban_cmd_modal_{}", ctx.id());
+    let modal = build_ban_modal(&modal_id, &user, delete_secs, is_softban, should_dm);
+    let Some(modal_sub) =
+        open_command_modal(ctx, &modal_id, modal, REMOVAL_MODAL_WAIT_SECS).await?
+    else {
+        return Ok(());
     };
-    db::moderation::record_action(
-        &ctx.data().pool,
-        guild_id.get(),
-        "ban",
-        Some(user.id.get()),
-        Some(ctx.channel_id().get()),
-        ctx.author().id.get(),
-        &audit_reason,
-    )
-    .await?;
-
-    let mut log_card = ModLogCard::new("🔨 User Banned", Color::DARK_RED)
-        .field("User", format!("{display_name} (`{}`)", user.id.get()))
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()))
-        .field("DM Notice", dm_status);
-    if dmd > 0 {
-        let day_word = if dmd == 1 { "day" } else { "days" };
-        log_card = log_card.field("Message Purge", format!("{dmd} {day_word}"));
+    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
+        return Ok(());
     }
-    log_card = log_card.block("Reason", &safe_reason);
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
-
-    let purge_note = if dmd > 0 {
-        format!(", deleted {dmd}d of messages")
-    } else {
-        String::new()
+    let Some(actor) =
+        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
+            .await
+            .filter(|_| modal_sub.guild_id == Some(guild_id))
+    else {
+        reply_modal_ephemeral(
+            ctx.http(),
+            &modal_sub,
+            "Couldn't verify your permissions, so nothing was applied.",
+        )
+        .await;
+        return Ok(());
     };
-    ctx.say(format!(
-        "🔨 Banned **{display_name}** (`{}`){purge_note} · {dm_status}.",
-        user.id.get()
-    ))
-    .await?;
+    let reply = process_ban_modal(ctx, guild_id, &actor, &user, &modal_sub).await;
+    reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
     Ok(())
 }
 
-/// Unban someone by their Discord user ID.
+/// Unban someone by picking from the server's ban list or pasting their user ID.
 #[poise::command(
     slash_command,
     guild_only,
@@ -247,7 +258,9 @@ pub async fn ban(
 )]
 pub async fn unban(
     ctx: BotContext<'_>,
-    #[description = "Discord user ID to unban"] user_id: String,
+    #[description = "Banned user to unban (search by name, reason, or user ID)"]
+    #[autocomplete = "autocomplete_guild_bans"]
+    user_id: String,
     #[description = "Why you're unbanning them (optional)"]
     #[max_length = 450]
     reason: Option<String>,
@@ -275,11 +288,13 @@ pub async fn unban(
         .map(|r| normalize_reason(r, 450))
         .unwrap_or_else(|| "Unbanned by staff".to_string());
 
+    mark_bot_ban_event(&ctx.data(), guild_id.get(), uid.get(), false);
     if let Err(err) = ctx
         .http()
         .remove_ban(guild_id, uid, Some(&safe_reason))
         .await
     {
+        clear_bot_ban_event(&ctx.data(), guild_id.get(), uid.get(), false);
         error!(user_id = uid.get(), error = %err, "Failed to unban user");
         ctx.say(format!(
             "Couldn't unban `{}`. Double-check that they're currently banned and I have Ban Members permission.",

@@ -5,9 +5,9 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, Color, ComponentInteractionCollector, ComponentInteractionDataKind,
     CreateAllowedMentions, CreateButton, CreateComponent, CreateSelectMenu, CreateSelectMenuKind,
-    CreateSelectMenuOption, GuildId, Member,
+    CreateSelectMenuOption, GuildId,
 };
-use tracing::{error, warn};
+use tracing::warn;
 
 use crate::bot::moderation::{
     cached_user_is_staff_moderator, is_staff_moderator, member_is_staff_moderator,
@@ -20,109 +20,23 @@ use crate::bot::ui::{
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::db::settings::SamExclusionTarget;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
-use crate::state::AppState;
 
-use super::appraisal::{SamError, run_sam_appraisal};
-use super::format_delta;
+use super::appraisal::run_sam_appraisal;
+use super::digest::format_category_summary;
 use super::history_commands::build_sam_channel_sections;
+use super::{format_delta, format_sam_run_result, is_admin_or_owner, member_is_admin_or_owner};
 
 const SAM_REPORT_PER_PAGE: usize = 10;
 const SAM_REPORT_IDLE_SECS: u64 = 120;
-
-pub(super) fn member_is_admin_or_owner(
-    cache: &serenity::Cache,
-    guild_id: GuildId,
-    member: &Member,
-    state: &AppState,
-) -> bool {
-    if state.config.bot_owner_ids.contains(&member.user.id.get()) {
-        return true;
-    }
-    cache
-        .guild(guild_id)
-        .map(|g| g.owner_id == member.user.id || g.member_permissions(member).administrator())
-        .unwrap_or(false)
-}
-
-pub(super) async fn is_admin_or_owner(ctx: BotContext<'_>) -> bool {
-    let Some(guild_id) = ctx.guild_id() else {
-        return false;
-    };
-    let Some(member) = ctx.author_member().await else {
-        return false;
-    };
-    member_is_admin_or_owner(ctx.cache(), guild_id, &member, &ctx.data())
-}
-
-fn format_sam_run_result(
-    res: Result<super::appraisal::SamAppraisalOutcome, SamError>,
-    refreshed_card: bool,
-) -> String {
-    match res {
-        Ok(outcome) => {
-            let count = outcome.reports.len();
-            let avg = if count > 0 {
-                outcome.reports.iter().map(|r| r.health_score).sum::<i64>() as f64 / count as f64
-            } else {
-                0.0
-            };
-            let under = outcome
-                .reports
-                .iter()
-                .filter(|r| r.is_underutilized)
-                .count();
-            let ch_word = if count == 1 { "channel" } else { "channels" };
-            let tail = if refreshed_card {
-                " and refreshed the report above"
-            } else {
-                ""
-            };
-            format!(
-                "✅ Checked **{count}** {ch_word} (avg **{avg:.1}/100**, {under} quiet), saved check **#{}**{tail}.",
-                outcome.run_id
-            )
-        }
-        Err(SamError::AlreadyRunning) => {
-            "⏳ A SAM check is already running. Give it a moment.".into()
-        }
-        Err(err) => {
-            error!(error = %err, "Manual SAM update failed");
-            "❌ Couldn't finish the SAM check. Check the server logs for details.".into()
-        }
-    }
-}
-
-/// Run a SAM channel health check right now (Admin or Owner).
-#[poise::command(
-    slash_command,
-    guild_only,
-    rename = "sam-update",
-    default_member_permissions = "ADMINISTRATOR"
-)]
-pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !is_admin_or_owner(ctx).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Only server admins or the bot owner can run SAM checks.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    ctx.defer_ephemeral().await?;
-    let triggered_by = format!("discord:{}", ctx.author().name);
-    let res = run_sam_appraisal(ctx.http(), ctx.cache(), &ctx.data(), &triggered_by).await;
-    ctx.say(format_sam_run_result(res, false)).await?;
-    Ok(())
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SamReportView {
     Lowest,
     Quiet,
     MissingTopic,
+    Categories,
     All,
 }
 
@@ -132,6 +46,7 @@ impl SamReportView {
             Self::Lowest => "lowest",
             Self::Quiet => "quiet",
             Self::MissingTopic => "no_topic",
+            Self::Categories => "categories",
             Self::All => "all",
         }
     }
@@ -140,6 +55,7 @@ impl SamReportView {
         match key {
             "quiet" => Self::Quiet,
             "no_topic" => Self::MissingTopic,
+            "categories" => Self::Categories,
             "all" => Self::All,
             _ => Self::Lowest,
         }
@@ -150,6 +66,7 @@ impl SamReportView {
             Self::Lowest => "Lowest-Scoring Channels",
             Self::Quiet => "Quiet Channels (<10 msgs)",
             Self::MissingTopic => "Channels Missing a Topic",
+            Self::Categories => "Category Averages",
             Self::All => "All Checked Channels",
         }
     }
@@ -160,6 +77,7 @@ struct SamReportControls<'a> {
     filter_id: &'a str,
     inspect_id: &'a str,
     back_id: &'a str,
+    exclude_id: &'a str,
     refresh_id: &'a str,
     prev_id: &'a str,
     ind_id: &'a str,
@@ -180,12 +98,21 @@ async fn render_sam_report_card<'a>(
             build_sam_channel_sections(pool, guild_id, cid).await?
     {
         if let Some(ctrl) = controls {
-            children.push(divider());
-            children.push(button_row(vec![
+            let mut btns = vec![
                 CreateButton::new(ctrl.back_id.to_string())
                     .label("◀ Back to Summary")
                     .style(ButtonStyle::Secondary),
-            ]));
+            ];
+            if ctrl.is_admin {
+                btns.push(
+                    CreateButton::new(ctrl.exclude_id.to_string())
+                        .label("Exclude Channel")
+                        .emoji(unicode_emoji("🚫"))
+                        .style(ButtonStyle::Danger),
+                );
+            }
+            children.push(divider());
+            children.push(button_row(btns));
             children.push(text("-# Controls expire after 2m."));
         }
         return Ok((vec![container(color, children)], page, 1));
@@ -193,6 +120,9 @@ async fn render_sam_report_card<'a>(
 
     let mut reports = db::sam::list_reports(pool, guild_id.get()).await?;
     let prev_scores = db::sam::previous_channel_scores(pool, guild_id.get())
+        .await
+        .unwrap_or_default();
+    let baseline_7d = db::sam::baseline_channel_scores_days_ago(pool, guild_id.get(), 7)
         .await
         .unwrap_or_default();
     let history_runs = db::sam::count_appraisal_runs(pool, guild_id.get())
@@ -208,76 +138,92 @@ async fn render_sam_report_card<'a>(
     let underutilized = reports.iter().filter(|r| r.is_underutilized).count();
     let missing_topics = reports.iter().filter(|r| !r.has_topic).count();
 
-    match view {
-        SamReportView::Lowest | SamReportView::All => {
-            reports.sort_by_key(|r| (r.health_score, r.message_count_14d));
-        }
-        SamReportView::Quiet => {
-            reports.retain(|r| r.is_underutilized);
-            reports.sort_by_key(|r| (r.message_count_14d, r.health_score));
-        }
-        SamReportView::MissingTopic => {
-            reports.retain(|r| !r.has_topic);
-            reports.sort_by_key(|r| (r.health_score, r.channel_name.to_lowercase()));
-        }
-    }
-
-    let total_pages = reports.len().div_ceil(SAM_REPORT_PER_PAGE).max(1);
-    let current_page = page.clamp(1, total_pages);
-    let start = (current_page - 1) * SAM_REPORT_PER_PAGE;
-    let slice: Vec<_> = reports
-        .iter()
-        .skip(start)
-        .take(SAM_REPORT_PER_PAGE)
-        .collect();
-
-    let body = if slice.is_empty() {
-        "✅ No channels match this filter!".to_string()
+    let (body, current_page, total_pages, slice) = if view == SamReportView::Categories {
+        (
+            format_category_summary(&reports),
+            1usize,
+            1usize,
+            Vec::new(),
+        )
     } else {
-        let joined = slice
+        match view {
+            SamReportView::Lowest | SamReportView::All | SamReportView::Categories => {
+                reports.sort_by_key(|r| (r.health_score, r.message_count_14d));
+            }
+            SamReportView::Quiet => {
+                reports.retain(|r| r.is_underutilized);
+                reports.sort_by_key(|r| (r.message_count_14d, r.health_score));
+            }
+            SamReportView::MissingTopic => {
+                reports.retain(|r| !r.has_topic);
+                reports.sort_by_key(|r| (r.health_score, r.channel_name.to_lowercase()));
+            }
+        }
+        let tp = reports.len().div_ceil(SAM_REPORT_PER_PAGE).max(1);
+        let cp = page.clamp(1, tp);
+        let start = (cp - 1) * SAM_REPORT_PER_PAGE;
+        let sl: Vec<_> = reports
             .iter()
-            .map(|r| {
-                let mut flags: Vec<String> = Vec::new();
-                if !r.has_topic {
-                    flags.push("no topic".into());
-                }
-                if !r.has_pinned_messages {
-                    flags.push("no pins".into());
-                }
-                if !r.naming_convention_ok {
-                    flags.push("naming".into());
-                }
-                if !r.permissions_ok {
-                    flags.push("permissions".into());
-                }
-                if r.is_underutilized {
-                    flags.push("quiet".into());
-                }
-                if r.moderation_actions_14d > 0 {
-                    flags.push(format!("{} mod", r.moderation_actions_14d));
-                }
-                let issues = if flags.is_empty() {
-                    "healthy".to_string()
-                } else {
-                    flags.join(", ")
-                };
-                let msg_label = if r.message_count_14d >= 100 {
-                    "100+".to_string()
-                } else {
-                    r.message_count_14d.to_string()
-                };
-                let delta_str = from_db_id(r.channel_id)
-                    .and_then(|cid| prev_scores.get(&cid.get()).copied())
-                    .map(|prev| format_delta(r.health_score - prev))
-                    .unwrap_or_default();
-                format!(
-                    "• <#{}>: **{}/100**{delta_str} ({msg_label} msgs/14d · {issues})",
-                    r.channel_id, r.health_score
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        safe_v2_text(&joined, 2_800)
+            .skip(start)
+            .take(SAM_REPORT_PER_PAGE)
+            .cloned()
+            .collect();
+
+        let text_body = if sl.is_empty() {
+            "✅ No channels match this filter!".to_string()
+        } else {
+            let joined = sl
+                .iter()
+                .map(|r| {
+                    let mut flags: Vec<String> = Vec::new();
+                    if !r.has_topic {
+                        flags.push("no topic".into());
+                    }
+                    if !r.has_pinned_messages {
+                        flags.push("no pins".into());
+                    }
+                    if !r.naming_convention_ok {
+                        flags.push("naming".into());
+                    }
+                    if !r.permissions_ok {
+                        flags.push("permissions".into());
+                    }
+                    if r.is_underutilized {
+                        flags.push("quiet".into());
+                    }
+                    if r.moderation_actions_14d > 0 {
+                        flags.push(format!("{} mod", r.moderation_actions_14d));
+                    }
+                    let issues = if flags.is_empty() {
+                        "healthy".to_string()
+                    } else {
+                        flags.join(", ")
+                    };
+                    let msg_label = if r.message_count_14d >= 100 {
+                        "100+".to_string()
+                    } else {
+                        r.message_count_14d.to_string()
+                    };
+                    let delta_str = from_db_id(r.channel_id)
+                        .and_then(|cid| prev_scores.get(&cid.get()).copied())
+                        .map(|prev| format_delta(r.health_score - prev))
+                        .unwrap_or_default();
+                    let d7_str = from_db_id(r.channel_id)
+                        .and_then(|cid| baseline_7d.get(&cid.get()).copied())
+                        .map(|b| r.health_score - b)
+                        .filter(|&d| d != 0)
+                        .map(|d| format!(" · 7d `{d:+}`"))
+                        .unwrap_or_default();
+                    format!(
+                        "• <#{}>: **{}/100**{delta_str}{d7_str} ({msg_label} msgs/14d · {issues})",
+                        r.channel_id, r.health_score
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            safe_v2_text(&joined, 2_800)
+        };
+        (text_body, cp, tp, sl)
     };
 
     let check_label = if history_runs == 1 {
@@ -309,6 +255,8 @@ async fn render_sam_report_card<'a>(
                             .default_selection(cur_key == "quiet"),
                         CreateSelectMenuOption::new("📝 Missing Topic", "no_topic")
                             .default_selection(cur_key == "no_topic"),
+                        CreateSelectMenuOption::new("📂 Category Summary", "categories")
+                            .default_selection(cur_key == "categories"),
                         CreateSelectMenuOption::new("📋 All Channels", "all")
                             .default_selection(cur_key == "all"),
                     ]
@@ -329,7 +277,7 @@ async fn render_sam_report_card<'a>(
                         ),
                         r.channel_id.to_string(),
                     )
-                    .description("See full checklist & recent trend")
+                    .description("See full checklist, tips & 7d trend")
                 })
                 .collect();
             children.push(select_row(
@@ -376,7 +324,7 @@ async fn render_sam_report_card<'a>(
     ))
 }
 
-/// See the latest SAM channel health summary and lowest scores.
+/// See the latest SAM channel health summary, category averages, and 7d deltas.
 #[poise::command(slash_command, guild_only, rename = "sam-report")]
 pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
@@ -404,6 +352,7 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
     let filter_id = format!("sam_rep_filter_{inv_id}");
     let inspect_id = format!("sam_rep_inspect_{inv_id}");
     let back_id = format!("sam_rep_back_{inv_id}");
+    let exclude_id = format!("sam_rep_excl_{inv_id}");
     let refresh_id = format!("sam_rep_refresh_{inv_id}");
     let prev_id = format!("sam_rep_prev_{inv_id}");
     let ind_id = format!("sam_rep_ind_{inv_id}");
@@ -414,6 +363,7 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
         filter_id: &filter_id,
         inspect_id: &inspect_id,
         back_id: &back_id,
+        exclude_id: &exclude_id,
         refresh_id: &refresh_id,
         prev_id: &prev_id,
         ind_id: &ind_id,
@@ -443,6 +393,7 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
         filter_id.clone(),
         inspect_id.clone(),
         back_id.clone(),
+        exclude_id.clone(),
         refresh_id.clone(),
         prev_id.clone(),
         next_id.clone(),
@@ -525,7 +476,39 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
             continue;
         }
 
-        if cid == filter_id {
+        if cid == exclude_id {
+            if !is_admin {
+                spawn_ephemeral_click_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "Only server admins or the bot owner can exclude channels from SAM.",
+                );
+                continue;
+            }
+            if let Some(target_cid) = inspect_cid {
+                let _ = db::settings::mutate_sam_exclusion(
+                    &state.pool,
+                    guild_id.get(),
+                    SamExclusionTarget::Channel,
+                    target_cid,
+                    true,
+                )
+                .await;
+                let _ =
+                    db::sam::delete_channel_report(&state.pool, guild_id.get(), target_cid).await;
+                let _ = db::moderation::record_action(
+                    &state.pool,
+                    guild_id.get(),
+                    "config_updated",
+                    None,
+                    Some(target_cid),
+                    actor.user.id.get(),
+                    &format!("Excluded channel {target_cid} inline from /sam-report"),
+                )
+                .await;
+                inspect_cid = None;
+            }
+        } else if cid == filter_id {
             if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
                 && let Some(val) = values.first()
             {

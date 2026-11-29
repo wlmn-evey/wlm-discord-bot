@@ -22,6 +22,7 @@ pub struct ModerationLogRow {
 #[derive(Debug, Clone, Default)]
 pub struct ModerationLogFilter<'a> {
     pub action: Option<&'a str>,
+    pub category: Option<&'a str>,
     pub target_user_id: Option<u64>,
     pub moderator_id: Option<u64>,
     pub channel_id: Option<u64>,
@@ -67,6 +68,7 @@ pub async fn list_actions_filtered(
     filter: &ModerationLogFilter<'_>,
 ) -> sqlx::Result<(Vec<ModerationLogRow>, i64)> {
     let action_clean = filter.action.map(str::trim).filter(|s| !s.is_empty());
+    let category_clean = filter.category.map(str::trim).filter(|s| !s.is_empty());
     let search_clean = filter.search.map(str::trim).filter(|s| !s.is_empty());
     let from_clean = filter.from.map(str::trim).filter(|s| !s.is_empty());
     let to_clean = filter.to.map(str::trim).filter(|s| !s.is_empty());
@@ -80,6 +82,13 @@ pub async fn list_actions_filtered(
         FROM moderation_logs
         WHERE guild_id = ?
           AND (? IS NULL OR action = ?)
+          AND (? IS NULL OR (
+                (? = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
+             OR (? = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
+             OR (? = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
+             OR (? = 'notes' AND action IN ('note', 'note_deleted'))
+             OR (? = 'onboarding_admin' AND action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked'))
+          ))
           AND (? IS NULL OR target_user_id = ?)
           AND (? IS NULL OR moderator_id = ?)
           AND (? IS NULL OR channel_id = ?)
@@ -92,6 +101,12 @@ pub async fn list_actions_filtered(
     .bind(guild_id as i64)
     .bind(action_clean)
     .bind(action_clean)
+    .bind(category_clean)
+    .bind(category_clean)
+    .bind(category_clean)
+    .bind(category_clean)
+    .bind(category_clean)
+    .bind(category_clean)
     .bind(filter.target_user_id.map(|id| id as i64))
     .bind(filter.target_user_id.map(|id| id as i64))
     .bind(filter.moderator_id.map(|id| id as i64))
@@ -115,6 +130,13 @@ pub async fn list_actions_filtered(
         FROM moderation_logs
         WHERE guild_id = ?
           AND (? IS NULL OR action = ?)
+          AND (? IS NULL OR (
+                (? = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
+             OR (? = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
+             OR (? = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
+             OR (? = 'notes' AND action IN ('note', 'note_deleted'))
+             OR (? = 'onboarding_admin' AND action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked'))
+          ))
           AND (? IS NULL OR target_user_id = ?)
           AND (? IS NULL OR moderator_id = ?)
           AND (? IS NULL OR channel_id = ?)
@@ -129,6 +151,12 @@ pub async fn list_actions_filtered(
     .bind(guild_id as i64)
     .bind(action_clean)
     .bind(action_clean)
+    .bind(category_clean)
+    .bind(category_clean)
+    .bind(category_clean)
+    .bind(category_clean)
+    .bind(category_clean)
+    .bind(category_clean)
     .bind(filter.target_user_id.map(|id| id as i64))
     .bind(filter.target_user_id.map(|id| id as i64))
     .bind(filter.moderator_id.map(|id| id as i64))

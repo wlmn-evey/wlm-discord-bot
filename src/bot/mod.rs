@@ -1,10 +1,12 @@
 pub mod approval;
+pub mod context_menus;
 pub mod core;
 pub mod flag;
 pub mod help;
 pub mod levels;
 pub mod moderation;
 pub mod sam;
+pub mod status;
 pub mod tomato_game;
 pub mod ui;
 pub mod welcome_wagon;
@@ -187,11 +189,13 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         core::ping(),
         core::about(),
         core::serverinfo(),
+        status::status(),
         core::sync(),
         core::shutdown(),
         // Approval & Pronouns
         approval::pronouns(),
         approval::approve(),
+        approval::waitingroom(),
         approval::setup_waiting_room(),
         // Welcome Wagon
         welcome_wagon::newmembers(),
@@ -219,6 +223,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         moderation::slowmode(),
         moderation::lock(),
         moderation::unlock(),
+        moderation::locks(),
         moderation::purge(),
         // Levels & XP
         levels::rank(),
@@ -230,6 +235,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         sam::sam_channel(),
         sam::sam_history(),
         sam::sam_exclude(),
+        sam::sam_digest(),
         // Tomato Game
         tomato_game::claim(),
         tomato_game::daily(),
@@ -244,6 +250,13 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         tomato_game::tomatostats(),
         tomato_game::give(),
         tomato_game::tomatoleaderboard(),
+        // Context Menus (5 User + 1 Message)
+        context_menus::ctx_toss_tomato(),
+        context_menus::ctx_check_rank(),
+        context_menus::ctx_staff_dossier(),
+        context_menus::ctx_quick_warn(),
+        context_menus::ctx_add_staff_note(),
+        context_menus::ctx_warn_message(),
     ]
 }
 
@@ -334,6 +347,7 @@ async fn handle_event(
                 welcome_wagon::spawn_suggest_graduates_task(state.clone());
                 welcome_wagon::spawn_graduation_queue_task(state.clone());
                 sam::spawn_daily_appraisal_task(state.clone());
+                moderation::spawn_auto_unlock_task(state.clone());
             }
 
             if !commands_registered.swap(true, Ordering::SeqCst) {
@@ -388,6 +402,30 @@ async fn handle_event(
                     banned_user.id.get() as i64,
                 )
                 .await;
+                moderation::spawn_native_ban_audit_log(
+                    ctx.http.clone(),
+                    ctx.cache.clone(),
+                    state.clone(),
+                    *guild_id,
+                    banned_user.clone(),
+                    true,
+                );
+            }
+        }
+        FullEvent::GuildBanRemoval {
+            guild_id,
+            unbanned_user,
+            ..
+        } => {
+            if state.config.guild_id == Some(guild_id.get()) {
+                moderation::spawn_native_ban_audit_log(
+                    ctx.http.clone(),
+                    ctx.cache.clone(),
+                    state.clone(),
+                    *guild_id,
+                    unbanned_user.clone(),
+                    false,
+                );
             }
         }
         FullEvent::GuildMemberUpdate {
@@ -426,6 +464,13 @@ async fn handle_event(
                     .starts_with(moderation::BTN_RESOLVE_FLAG_PREFIX)
             {
                 moderation::handle_resolve_flag_button(ctx, component, state).await;
+            } else if let Interaction::Component(component) = interaction
+                && component
+                    .data
+                    .custom_id
+                    .starts_with(moderation::BTN_UNLOCK_CHANNEL_PREFIX)
+            {
+                moderation::handle_unlock_channel_button(ctx, component, state).await;
             } else if let Interaction::Modal(modal) = interaction
                 && modal
                     .data

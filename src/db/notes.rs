@@ -130,3 +130,34 @@ pub async fn delete_note_for_user(
     .fetch_optional(pool)
     .await
 }
+
+/// List recent staff notes across a guild for `/delnote` autocomplete.
+pub async fn list_recent_guild_notes(
+    pool: &SqlitePool,
+    guild_id: u64,
+    search: Option<&str>,
+    limit: i64,
+) -> sqlx::Result<Vec<MemberNoteRow>> {
+    let q = search.map(str::trim).filter(|s| !s.is_empty());
+    sqlx::query_as(
+        r#"
+        SELECT id, guild_id, user_id, author_id, author_name, content, created_at
+        FROM member_notes
+        WHERE guild_id = ?
+          AND (? IS NULL
+               OR CAST(id AS TEXT) LIKE '%' || ? || '%'
+               OR LOWER(content) LIKE '%' || LOWER(?) || '%'
+               OR LOWER(author_name) LIKE '%' || LOWER(?) || '%')
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(q)
+    .bind(q)
+    .bind(q)
+    .bind(q)
+    .bind(limit.clamp(1, 50))
+    .fetch_all(pool)
+    .await
+}

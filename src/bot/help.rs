@@ -17,6 +17,9 @@ use crate::bot::{BotContext, BotError};
 
 const WELCOME_WAGON_COMMANDS: &[&str] = &["newmembers", "graduate", "ungraduate"];
 const STAFF_MOD_COMMANDS: &[&str] = &[
+    "status",
+    "waitingroom",
+    "locks",
     "yellow",
     "red",
     "flags",
@@ -34,7 +37,7 @@ const STAFF_MOD_COMMANDS: &[&str] = &[
     "sam-channel",
     "sam-history",
 ];
-const ADMIN_COMMANDS: &[&str] = &["sam-update", "sam-exclude", "xp"];
+const ADMIN_COMMANDS: &[&str] = &["sam-update", "sam-exclude", "sam-digest", "xp"];
 const OWNER_ONLY_COMMANDS: &[&str] = &["sync", "shutdown"];
 
 struct CallerPerms {
@@ -161,7 +164,7 @@ async fn autocomplete_help_commands<'a>(
     let needle = partial.trim().trim_start_matches('/').to_lowercase();
     let mut scored: Vec<(u8, String, String)> = Vec::new();
     for cmd in &ctx.framework().options().commands {
-        if !can_view_command(&cmd.name, &perms) {
+        if cmd.slash_action.is_none() || !can_view_command(&cmd.name, &perms) {
             continue;
         }
         let mut entries: Vec<(String, &str)> = vec![(
@@ -266,30 +269,32 @@ fn render_help_hub<'a>(
         "mod" => {
             let mut lines = Vec::new();
             if perms.is_mod {
-                lines.push("• `/dossier @user` · Full member profile with quick notes, warnings, and timeouts");
-                lines.push("• `/yellow` · `/red` · Post a yellow heads-up or urgent red alert (leave reason blank for a form)");
-                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · View and resolve open channel flags");
+                lines.push("• `/status` · Check bot health, permissions, channels, and live queues");
+                lines.push("• `/dossier @user` · Single-pane member workstation (overview, warnings, notes, logs, actions)");
+                lines.push("• `/waitingroom` · `/approve @member` · Review and quick-approve waiting members");
+                lines.push("• `/yellow` · `/red` · Post a yellow heads-up or urgent red alert");
+                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · View, search, and resolve flags & warnings");
                 lines.push("• `/warn` · `/warnings` · `/delwarn` · `/note` · `/notes` · `/delnote` · `/modlogs`");
-                lines.push("• `/approve @member` · Manually approve someone from the waiting room");
-                lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Interactive channel health scores and trends");
+                lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Channel health, categories, and 7d trends");
+                lines.push("• *Right-click shortcuts:* `Staff Dossier`, `Quick Warn`, `Add Staff Note`, and `Warn & Log Message`");
             }
             if perms.can_moderate_members {
                 lines.push("• `/timeout` · `/untimeout` · Put a member in timeout or lift it early");
             }
             if perms.can_kick {
-                lines.push("• `/kick` · Kick a member (sends them a DM first)");
+                lines.push("• `/kick` · Kick a member (leave reason blank for a form)");
             }
             if perms.can_ban {
-                lines.push("• `/ban` · `/unban` · Ban a user (works with user IDs too) or unban them");
+                lines.push("• `/ban` · `/unban` · Ban, softban, or unban (with ban-list search)");
             }
             if perms.can_manage_channels {
                 lines.push("• `/slowmode` · Set channel or thread slowmode");
                 if perms.can_manage_roles || perms.is_mod {
-                    lines.push("• `/lock` · `/unlock` · Lock a channel and restore its exact permissions afterward");
+                    lines.push("• `/lock` · `/unlock` · `/locks` · Lock channels or threads (with optional auto-unlock timers)");
                 }
             }
             if perms.can_manage_messages {
-                lines.push("• `/purge` · Bulk-delete recent messages (skips pins, system messages, and >14d old)");
+                lines.push("• `/purge` · Bulk-delete messages (with user, bot, link, attachment, and text filters)");
             }
             (
                 Color::ORANGE,
@@ -304,6 +309,7 @@ fn render_help_hub<'a>(
             }
             if perms.is_admin {
                 lines.push("• `/sam-update` · Run a SAM channel health check right now");
+                lines.push("• `/sam-digest` · Configure automated daily, weekly, or alert-only SAM digests");
                 lines.push("• `/sam-exclude add|remove|list` · Manage channels and categories excluded from SAM");
                 lines.push("• `/xp add|set|reset` · Add, set, or reset someone's server XP");
             }

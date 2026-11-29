@@ -3,14 +3,16 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, ComponentInteractionCollector, CreateAllowedMentions, CreateComponent, GuildId, User,
+    Color, ComponentInteractionCollector, ComponentInteractionDataKind, CreateAllowedMentions,
+    CreateComponent, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption,
+    GenericChannelId, GuildId, User,
 };
 use tracing::warn;
 
 use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, container, divider, edit_v2_deferred, pagination_row,
-    revoked_access_card, safe_v2_text, send_v2_deferred, spawn_ephemeral_click_notice, text,
-    update_v2_component,
+    revoked_access_card, safe_v2_text, select_row, send_v2_deferred, spawn_ephemeral_click_notice,
+    text, update_v2_component,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
@@ -45,22 +47,93 @@ async fn autocomplete_modlog_actions<'a>(
     serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModLogCategory {
+    All,
+    Disciplinary,
+    WarningsFlags,
+    Removals,
+    Channels,
+    Notes,
+    OnboardingAdmin,
+}
+
+impl ModLogCategory {
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Disciplinary => "disciplinary",
+            Self::WarningsFlags => "warnings_flags",
+            Self::Removals => "removals",
+            Self::Channels => "channels",
+            Self::Notes => "notes",
+            Self::OnboardingAdmin => "onboarding_admin",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "disciplinary" => Self::Disciplinary,
+            "warnings_flags" => Self::WarningsFlags,
+            "removals" => Self::Removals,
+            "channels" => Self::Channels,
+            "notes" => Self::Notes,
+            "onboarding_admin" => Self::OnboardingAdmin,
+            _ => Self::All,
+        }
+    }
+
+    fn db_category(self) -> Option<&'static str> {
+        match self {
+            Self::WarningsFlags => Some("warnings_flags"),
+            Self::Removals => Some("removals"),
+            Self::Channels => Some("channels"),
+            Self::Notes => Some("notes"),
+            Self::OnboardingAdmin => Some("onboarding_admin"),
+            Self::All | Self::Disciplinary => None,
+        }
+    }
+}
+
+struct ModLogsQueryCtx {
+    title_prefix: String,
+    target_user_id: Option<u64>,
+    moderator_id: Option<u64>,
+    channel_id: Option<u64>,
+    action: Option<String>,
+    search: Option<String>,
+}
+
+struct ModLogsControls<'a> {
+    cat_id: &'a str,
+    prev_id: &'a str,
+    ind_id: &'a str,
+    next_id: &'a str,
+}
+
 async fn render_modlogs_card<'a>(
     pool: &sqlx::SqlitePool,
     guild_id: GuildId,
-    title_prefix: &str,
-    target_user_id: Option<u64>,
-    action: Option<&str>,
+    q: &ModLogsQueryCtx,
+    category: ModLogCategory,
     page: i64,
-    controls: Option<(&str, &str, &str)>,
+    controls: Option<ModLogsControls<'_>>,
 ) -> Result<(Vec<CreateComponent<'a>>, i64, i64), BotError> {
     let per_page = 12i64;
+    let disciplinary_only = matches!(category, ModLogCategory::Disciplinary);
+    let db_cat = category.db_category();
+
     let (_, total) = db::moderation::list_actions_filtered(
         pool,
         guild_id.get(),
         &ModerationLogFilter {
-            action,
-            target_user_id,
+            action: q.action.as_deref(),
+            category: db_cat,
+            target_user_id: q.target_user_id,
+            moderator_id: q.moderator_id,
+            channel_id: q.channel_id,
+            search: q.search.as_deref(),
+            disciplinary_only,
             limit: 1,
             offset: 0,
             ..Default::default()
@@ -75,8 +148,13 @@ async fn render_modlogs_card<'a>(
         pool,
         guild_id.get(),
         &ModerationLogFilter {
-            action,
-            target_user_id,
+            action: q.action.as_deref(),
+            category: db_cat,
+            target_user_id: q.target_user_id,
+            moderator_id: q.moderator_id,
+            channel_id: q.channel_id,
+            search: q.search.as_deref(),
+            disciplinary_only,
             limit: per_page,
             offset,
             ..Default::default()
@@ -96,35 +174,85 @@ async fn render_modlogs_card<'a>(
                     (None, Some(cid)) => format!(" <#{cid}>"),
                     _ => String::new(),
                 };
+                let actor = if r.moderator_id > 0 {
+                    format!("<@{}>", r.moderator_id)
+                } else {
+                    "System".to_string()
+                };
                 format!(
-                    "**`{}`**{target} · by <@{}> ({ts}): {}",
+                    "**`{}`**{target} · by {actor} ({ts}): {}",
                     r.action,
-                    r.moderator_id,
-                    truncate_chars(&r.reason, 130)
+                    truncate_chars(&r.reason, 125)
                 )
             })
             .collect::<Vec<_>>()
             .join("\n");
-        safe_v2_text(&joined, 3_400)
+        safe_v2_text(&joined, 3_300)
     };
 
-    let mut children = vec![
-        text(format!("## 📋 {title_prefix} ({total} total)")),
-        divider(),
-        text(body),
-    ];
+    let mut chips = Vec::new();
+    if let Some(mid) = q.moderator_id {
+        chips.push(format!("Mod: <@{mid}>"));
+    }
+    if let Some(cid) = q.channel_id {
+        chips.push(format!("Channel: <#{cid}>"));
+    }
+    if let Some(ref act) = q.action {
+        chips.push(format!("Action: `{act}`"));
+    }
+    if let Some(ref s) = q.search {
+        chips.push(format!("Search: \"{}\"", truncate_chars(s, 30)));
+    }
+    let heading = if chips.is_empty() {
+        format!("## 📋 {} ({total} total)", q.title_prefix)
+    } else {
+        format!(
+            "## 📋 {} ({total} total)\n{}",
+            q.title_prefix,
+            chips.join(" · ")
+        )
+    };
 
-    if let Some((prev_id, ind_id, next_id)) = controls
-        && total_pages > 1
-    {
+    let mut children = vec![text(heading), divider(), text(body)];
+
+    if let Some(ctrl) = controls {
         children.push(divider());
-        children.push(pagination_row(
-            prev_id,
-            ind_id,
-            next_id,
-            current_page,
-            total_pages,
+        let ck = category.key();
+        let cat_opts = vec![
+            CreateSelectMenuOption::new("📋 All Actions", "all").default_selection(ck == "all"),
+            CreateSelectMenuOption::new("🛡️ Disciplinary Only", "disciplinary")
+                .default_selection(ck == "disciplinary"),
+            CreateSelectMenuOption::new("⚠️ Warnings & Flags", "warnings_flags")
+                .default_selection(ck == "warnings_flags"),
+            CreateSelectMenuOption::new("🔨 Timeouts, Kicks & Bans", "removals")
+                .default_selection(ck == "removals"),
+            CreateSelectMenuOption::new("🔒 Channel Locks, Slowmode & Purge", "channels")
+                .default_selection(ck == "channels"),
+            CreateSelectMenuOption::new("📝 Staff Notes", "notes").default_selection(ck == "notes"),
+            CreateSelectMenuOption::new("⚙️ Onboarding & Admin", "onboarding_admin")
+                .default_selection(ck == "onboarding_admin"),
+        ];
+        children.push(select_row(
+            CreateSelectMenu::new(
+                ctrl.cat_id.to_string(),
+                CreateSelectMenuKind::String {
+                    options: cat_opts.into(),
+                },
+            )
+            .placeholder("Filter by category..."),
         ));
+        if total_pages > 1 {
+            children.push(pagination_row(
+                ctrl.prev_id,
+                ctrl.ind_id,
+                ctrl.next_id,
+                current_page,
+                total_pages,
+            ));
+        }
+        children.push(text(format!(
+            "-# Page {current_page} of {total_pages} · Controls expire after 2m."
+        )));
     } else {
         children.push(text(format!("-# Page {current_page} of {total_pages}")));
     }
@@ -136,15 +264,25 @@ async fn render_modlogs_card<'a>(
     ))
 }
 
-/// Browse mod history (warnings, timeouts, kicks, bans, and flags).
+/// Browse mod history with member, moderator, channel, search, and category filters.
 #[poise::command(slash_command, guild_only)]
+#[allow(clippy::too_many_arguments)]
 pub async fn modlogs(
     ctx: BotContext<'_>,
-    #[description = "Only show logs for this person (optional)"] user: Option<User>,
-    #[description = "Filter by action type (optional)"]
+    #[description = "Only show logs targeting this person (optional)"] user: Option<User>,
+    #[description = "Only show actions taken by this moderator (optional)"] moderator: Option<User>,
+    #[description = "Only show actions in this channel (optional)"] channel: Option<
+        GenericChannelId,
+    >,
+    #[description = "Filter by exact action type (optional)"]
     #[autocomplete = "autocomplete_modlog_actions"]
     #[max_length = 40]
     action: Option<String>,
+    #[description = "Search reason text (optional)"]
+    #[max_length = 80]
+    search: Option<String>,
+    #[description = "Hide routine onboarding/admin events (default: false)"]
+    disciplinary_only: Option<bool>,
     #[description = "Page number (12 per page)"]
     #[min = 1]
     #[max = 100]
@@ -176,38 +314,59 @@ pub async fn modlogs(
         }
         None => "Server Moderation Logs".to_string(),
     };
-    let target_uid = user.as_ref().map(|u| u.id.get());
+
+    let q = ModLogsQueryCtx {
+        title_prefix,
+        target_user_id: user.as_ref().map(|u| u.id.get()),
+        moderator_id: moderator.as_ref().map(|u| u.id.get()),
+        channel_id: channel.map(|c| c.get()),
+        action: action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        search: search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    };
+
+    let mut category = if disciplinary_only.unwrap_or(false) {
+        ModLogCategory::Disciplinary
+    } else {
+        ModLogCategory::All
+    };
 
     let inv_id = ctx.id();
+    let cat_id = format!("modlogs_cat_{inv_id}");
     let prev_id = format!("modlogs_prev_{inv_id}");
     let ind_id = format!("modlogs_ind_{inv_id}");
     let next_id = format!("modlogs_next_{inv_id}");
+    let make_ctrl = || ModLogsControls {
+        cat_id: &cat_id,
+        prev_id: &prev_id,
+        ind_id: &ind_id,
+        next_id: &next_id,
+    };
 
     let state = ctx.data();
     let (components, mut current_page, mut total_pages) = render_modlogs_card(
         &state.pool,
         guild_id,
-        &title_prefix,
-        target_uid,
-        action.as_deref(),
+        &q,
+        category,
         page.unwrap_or(1).clamp(1, 100),
-        Some((&prev_id, &ind_id, &next_id)),
+        Some(make_ctrl()),
     )
     .await?;
 
     send_v2_deferred(ctx, components, CreateAllowedMentions::new()).await?;
-    if total_pages <= 1 {
-        return Ok(());
-    }
 
     let caller_id = ctx.author().id;
-    let p_f = prev_id.clone();
-    let n_f = next_id.clone();
+    let ids = [cat_id.clone(), prev_id.clone(), next_id.clone()];
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .filter(move |i| {
-            let cid = i.data.custom_id.as_str();
-            cid == p_f || cid == n_f
-        })
+        .filter(move |i| ids.iter().any(|id| id == i.data.custom_id.as_str()))
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
 
@@ -225,7 +384,7 @@ pub async fn modlogs(
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
-                "Only the moderator who ran `/modlogs` can change pages.",
+                "Only the moderator who ran `/modlogs` can use these controls.",
             );
             continue;
         }
@@ -242,19 +401,26 @@ pub async fn modlogs(
             revoked = true;
             break;
         }
-        if comp.data.custom_id.as_str() == prev_id {
+        let cid = comp.data.custom_id.as_str();
+        if cid == cat_id {
+            if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
+                && let Some(val) = values.first()
+            {
+                category = ModLogCategory::from_key(val);
+                current_page = 1;
+            }
+        } else if cid == prev_id {
             current_page = (current_page - 1).max(1);
-        } else {
+        } else if cid == next_id {
             current_page = (current_page + 1).min(total_pages);
         }
         match render_modlogs_card(
             &state.pool,
             guild_id,
-            &title_prefix,
-            target_uid,
-            action.as_deref(),
+            &q,
+            category,
             current_page,
-            Some((&prev_id, &ind_id, &next_id)),
+            Some(make_ctrl()),
         )
         .await
         {
@@ -286,16 +452,8 @@ pub async fn modlogs(
             CreateAllowedMentions::new(),
         )
         .await;
-    } else if let Ok((final_card, _, _)) = render_modlogs_card(
-        &state.pool,
-        guild_id,
-        &title_prefix,
-        target_uid,
-        action.as_deref(),
-        current_page,
-        None,
-    )
-    .await
+    } else if let Ok((final_card, _, _)) =
+        render_modlogs_card(&state.pool, guild_id, &q, category, current_page, None).await
     {
         edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     }

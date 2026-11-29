@@ -29,6 +29,8 @@ pub struct ConfigResponse {
     pub level_up_announcements: bool,
     pub sam_excluded_channel_ids: Vec<String>,
     pub sam_excluded_category_ids: Vec<String>,
+    pub sam_report_channel_id: Option<String>,
+    pub sam_digest_cadence: String,
     pub oauth_configured: bool,
     pub session_secret_ephemeral: bool,
     pub updated_at: Option<String>,
@@ -80,6 +82,10 @@ pub struct ConfigUpdateRequest {
     pub sam_excluded_channel_ids: Option<Vec<String>>,
     #[serde(default)]
     pub sam_excluded_category_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub sam_report_channel_id: PatchField<String>,
+    #[serde(default)]
+    pub sam_digest_cadence: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,6 +202,16 @@ pub async fn get_config(
         })
         .unwrap_or_default();
 
+    let sam_report_channel_id = db_settings
+        .as_ref()
+        .and_then(|s| s.sam_report_channel_id)
+        .and_then(from_db_id)
+        .map(|id| id.get().to_string());
+    let sam_digest_cadence = db_settings
+        .as_ref()
+        .map(|s| s.sam_digest_cadence_str().to_string())
+        .unwrap_or_else(|| "off".to_string());
+
     let mut flag_mod_roles: Vec<String> = state
         .config
         .flag_moderator_role_ids
@@ -216,6 +232,8 @@ pub async fn get_config(
         level_up_announcements,
         sam_excluded_channel_ids,
         sam_excluded_category_ids,
+        sam_report_channel_id,
+        sam_digest_cadence,
         oauth_configured: state.config.oauth_configured(),
         session_secret_ephemeral: state
             .config
@@ -343,6 +361,32 @@ pub async fn update_config(
         "Level-up channel ID",
         existing.as_ref().and_then(|s| s.level_up_channel_id),
     )?;
+    let sam_report_channel_id = resolve_snowflake_patch(
+        &payload.sam_report_channel_id,
+        "sam_report_channel_id",
+        "SAM digest channel ID",
+        existing.as_ref().and_then(|s| s.sam_report_channel_id),
+    )?;
+    let sam_digest_cadence = match payload.sam_digest_cadence.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(val @ ("off" | "daily" | "weekly" | "alerts_only")) => Some(val.to_string()),
+        Some(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "SAM digest cadence must be 'off', 'daily', 'weekly', or 'alerts_only'.",
+            ));
+        }
+    };
+    let effective_sam_cadence = sam_digest_cadence
+        .as_deref()
+        .or_else(|| existing.as_ref().map(|s| s.sam_digest_cadence_str()))
+        .unwrap_or("off");
+    if effective_sam_cadence != "off" && sam_report_channel_id.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Choose a SAM digest channel before enabling a scheduled SAM digest cadence.",
+        ));
+    }
 
     // Validate submitted text channels against live Serenity guild cache when connected.
     let handle = state.discord_handle().await;
@@ -354,13 +398,14 @@ pub async fn update_config(
             ("Moderation log channel", mod_log_channel_id),
             ("Flag alert channel", flag_alert_channel_id),
             ("Level-up channel", level_up_channel_id),
+            ("SAM digest channel", sam_report_channel_id),
         ] {
             if let Some(cid) = opt_id {
                 let ch_id = ChannelId::new(cid);
                 let Some(ch) = guild.viewable_channels.get(&ch_id) else {
                     let msg = if guild.obfuscated_channels.contains_key(&ch_id) {
                         format!(
-                            "The bot cannot view {label} (`{cid}`) — grant View Channel permission to the bot first."
+                            "The bot cannot view {label} (`{cid}`). Grant View Channel permission to the bot first."
                         )
                     } else {
                         format!("{label} (`{cid}`) was not found in this Discord server.")
@@ -421,6 +466,8 @@ pub async fn update_config(
             level_up_announcements: payload.level_up_announcements,
             sam_excluded_channel_ids,
             sam_excluded_category_ids,
+            sam_report_channel_id,
+            sam_digest_cadence,
             cleared_fields,
         },
     )

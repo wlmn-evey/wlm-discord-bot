@@ -176,16 +176,13 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     }
 }
 
-/// Check your (or someone else's) level, rank, and XP
-#[poise::command(slash_command, guild_only)]
-pub async fn rank(
+/// Shared rank card renderer used by `/rank` and the `✨ Check Rank` user context menu.
+pub(crate) async fn show_rank_for_member(
     ctx: BotContext<'_>,
-    #[description = "Member to check (leave blank for yourself)"] member: Option<Member>,
+    guild_id: GuildId,
+    member: Option<Member>,
+    ephemeral: bool,
 ) -> Result<(), BotError> {
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
-
     if let Some(ref m) = member
         && m.user.bot()
     {
@@ -198,7 +195,11 @@ pub async fn rank(
         return Ok(());
     }
 
-    ctx.defer().await?;
+    if ephemeral {
+        ctx.defer_ephemeral().await?;
+    } else {
+        ctx.defer().await?;
+    }
 
     let (target_id, display_name, avatar_url) = match &member {
         Some(m) => (m.user.id.get(), m.display_name().to_string(), m.face()),
@@ -263,6 +264,18 @@ pub async fn rank(
 
     send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
     Ok(())
+}
+
+/// Check your (or someone else's) level, rank, and XP
+#[poise::command(slash_command, guild_only)]
+pub async fn rank(
+    ctx: BotContext<'_>,
+    #[description = "Member to check (leave blank for yourself)"] member: Option<Member>,
+) -> Result<(), BotError> {
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    show_rank_for_member(ctx, guild_id, member, false).await
 }
 
 async fn render_xp_leaderboard<'a>(

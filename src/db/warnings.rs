@@ -23,6 +23,10 @@ pub struct WarningRow {
     pub resolved_by: Option<i64>,
     pub resolved_at: Option<String>,
     pub resolution_note: Option<String>,
+    #[serde(skip_serializing)]
+    pub log_channel_id: Option<i64>,
+    #[serde(skip_serializing)]
+    pub log_message_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -108,6 +112,31 @@ pub async fn add_user_warning(
     Ok(row.0)
 }
 
+/// Store the `#mod-log` channel + message ID for a warning/flag so resolving or deleting it
+/// anywhere (slash command, inline list, or web dashboard) can disable the mod-log Resolve button.
+pub async fn set_warning_log_message(
+    pool: &SqlitePool,
+    guild_id: u64,
+    warning_id: i64,
+    log_channel_id: u64,
+    log_message_id: u64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE warnings
+        SET log_channel_id = ?, log_message_id = ?
+        WHERE id = ? AND guild_id = ?
+        "#,
+    )
+    .bind(log_channel_id as i64)
+    .bind(log_message_id as i64)
+    .bind(warning_id)
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Fetch a single non-deleted warning/flag by ID within a guild.
 pub async fn get_warning_by_id(
     pool: &SqlitePool,
@@ -118,7 +147,7 @@ pub async fn get_warning_by_id(
         r#"
         SELECT id, guild_id, channel_id, user_id, moderator_id, reason, warning_type,
                CAST(is_active AS BOOLEAN) AS is_active, created_at, resolved_by, resolved_at,
-               resolution_note
+               resolution_note, log_channel_id, log_message_id
         FROM warnings
         WHERE id = ? AND guild_id = ? AND deleted_at IS NULL
         "#,
@@ -197,7 +226,7 @@ pub async fn soft_delete_warning(
         WHERE id = ? AND guild_id = ? AND deleted_at IS NULL
         RETURNING id, guild_id, channel_id, user_id, moderator_id, reason, warning_type,
                   CAST(is_active AS BOOLEAN) AS is_active, created_at, resolved_by, resolved_at,
-                  resolution_note
+                  resolution_note, log_channel_id, log_message_id
         "#,
     )
     .bind(warning_id)
@@ -310,7 +339,7 @@ pub async fn list_warnings_filtered(
         r#"
         SELECT id, guild_id, channel_id, user_id, moderator_id, reason, warning_type,
                CAST(is_active AS BOOLEAN) AS is_active, created_at, resolved_by, resolved_at,
-               resolution_note
+               resolution_note, log_channel_id, log_message_id
         FROM warnings
         WHERE guild_id = ?
           AND deleted_at IS NULL

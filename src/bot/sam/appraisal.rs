@@ -373,10 +373,23 @@ pub fn spawn_daily_appraisal_task(state: AppState) {
                 .await
                 .unwrap_or(false)
                 && let Some(handle) = state.discord_handle().await
-                && let Err(err) =
-                    run_sam_appraisal(&handle.http, &handle.cache, &state, "scheduled").await
             {
-                error!(error = %err, "Scheduled daily SAM appraisal failed");
+                match run_sam_appraisal(&handle.http, &handle.cache, &state, "scheduled").await {
+                    Ok(outcome) => {
+                        if let Some(gid) = state.config.guild_id {
+                            super::digest::maybe_post_scheduled_sam_digest(
+                                &handle.http,
+                                &state,
+                                GuildId::new(gid),
+                                &outcome.reports,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        error!(error = %err, "Scheduled daily SAM appraisal failed");
+                    }
+                }
             }
 
             tokio::select! {

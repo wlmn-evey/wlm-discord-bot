@@ -31,6 +31,7 @@ pub use shop::{tomato_optout, tomato_shop};
 pub use stats::{
     catches, coins, dodged, hit, landed, streaks, thrown, tomatoleaderboard, tomatostats,
 };
+pub(crate) use throw::execute_tomato_throw;
 pub use throw::tomato;
 
 /// Refund the caller's Poise `user_cooldown` when a Tomato command rejects on early validation.

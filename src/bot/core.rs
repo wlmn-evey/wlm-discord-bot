@@ -16,21 +16,41 @@ pub use crate::bot::help::help;
 pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let commands = &ctx.framework().options().commands;
-    if let Some(guild_id) = ctx.data().config.guild_id {
+    let scope = if let Some(guild_id) = ctx.data().config.guild_id {
         poise::builtins::register_in_guild(ctx.http(), commands, GuildId::new(guild_id)).await?;
-        ctx.say(format!(
-            "✅ Synced **{}** slash commands to this server.",
-            commands.len()
-        ))
-        .await?;
+        let _ = crate::db::moderation::record_action(
+            &ctx.data().pool,
+            guild_id,
+            "config_updated",
+            None,
+            Some(ctx.channel_id().get()),
+            ctx.author().id.get(),
+            &format!("Synced {} commands to server via /sync", commands.len()),
+        )
+        .await;
+        let card = crate::bot::moderation::ModLogCard::new(
+            "🔄 Commands Synced",
+            Color::from_rgb(59, 130, 246),
+        )
+        .field("Owner", format!("<@{}>", ctx.author().id.get()))
+        .field("Commands", commands.len().to_string());
+        crate::bot::moderation::send_mod_log_v2(
+            ctx.http(),
+            &ctx.data(),
+            GuildId::new(guild_id),
+            card,
+        )
+        .await;
+        "to this server"
     } else {
         poise::builtins::register_globally(ctx.http(), commands).await?;
-        ctx.say(format!(
-            "✅ Synced **{}** slash commands globally.",
-            commands.len()
-        ))
-        .await?;
-    }
+        "globally"
+    };
+    ctx.say(format!(
+        "✅ Synced **{}** commands {scope}.",
+        commands.len()
+    ))
+    .await?;
     Ok(())
 }
 
@@ -271,6 +291,28 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
     default_member_permissions = "ADMINISTRATOR"
 )]
 pub async fn shutdown(ctx: BotContext<'_>) -> Result<(), BotError> {
+    if let Some(guild_id) = ctx.data().config.guild_id {
+        let _ = crate::db::moderation::record_action(
+            &ctx.data().pool,
+            guild_id,
+            "config_updated",
+            None,
+            Some(ctx.channel_id().get()),
+            ctx.author().id.get(),
+            "Initiated clean bot and dashboard shutdown via /shutdown",
+        )
+        .await;
+        let card = crate::bot::moderation::ModLogCard::new("🛑 Bot Shutdown", Color::DARK_GREY)
+            .field("Initiated By", format!("<@{}>", ctx.author().id.get()))
+            .block("Details", "Clean shutdown requested via /shutdown.");
+        crate::bot::moderation::send_mod_log_v2(
+            ctx.http(),
+            &ctx.data(),
+            GuildId::new(guild_id),
+            card,
+        )
+        .await;
+    }
     ctx.send(
         poise::CreateReply::default()
             .content("👋 Shutting down bot and dashboard cleanly...")

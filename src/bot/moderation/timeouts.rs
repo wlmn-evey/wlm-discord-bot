@@ -3,12 +3,16 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, EditMember, Member, Timestamp};
 use tracing::{error, info};
 
+use crate::bot::ui::{defer_modal_ephemeral, open_command_modal, reply_modal_ephemeral};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::serde_snowflake::normalize_reason;
 
-use super::auth::check_hierarchy;
+use super::auth::{check_hierarchy, resolve_live_member};
+use super::dossier_timeout::{build_timeout_modal_with_defaults, process_dossier_timeout_modal};
 use super::mod_log::{ModLogCard, send_mod_log_v2, send_timeout_dm_v2};
+
+const TIMEOUT_MODAL_WAIT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum TimeoutUnit {
@@ -65,7 +69,7 @@ impl TimeoutUnit {
     }
 }
 
-/// Time out a member for a set duration (up to 28 days).
+/// Time out a member for a set duration (leave duration or reason blank to open a form).
 #[poise::command(
     slash_command,
     guild_only,
@@ -76,14 +80,14 @@ impl TimeoutUnit {
 pub async fn timeout(
     ctx: BotContext<'_>,
     #[description = "Member to time out"] member: Member,
-    #[description = "How long (e.g. 10, 2, 7)"]
+    #[description = "How long (leave blank to pick from the form)"]
     #[min = 1]
     #[max = 40320]
-    duration: i64,
+    duration: Option<i64>,
     #[description = "Time unit (defaults to Minutes)"] unit: Option<TimeoutUnit>,
-    #[description = "Why you're timing them out"]
+    #[description = "Why you're timing them out (leave blank to open the form)"]
     #[max_length = 450]
-    reason: String,
+    reason: Option<String>,
     #[description = "Send them a DM notice (default: true)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
@@ -95,90 +99,138 @@ pub async fn timeout(
         return Ok(());
     }
 
-    let unit = unit.unwrap_or(TimeoutUnit::Minutes);
-    let Some(total_seconds) = unit.to_seconds(duration) else {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Timeouts have to be between 1 minute and 28 days.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    };
+    let cleaned_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let chosen_unit = unit.unwrap_or(TimeoutUnit::Minutes);
 
-    ctx.defer_ephemeral().await?;
+    if let (Some(dur_val), Some(raw_reason)) = (duration, cleaned_reason) {
+        let Some(total_seconds) = chosen_unit.to_seconds(dur_val) else {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content("Timeouts have to be between 1 minute and 28 days.")
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        };
 
-    let safe_reason = normalize_reason(&reason, 450);
-    let human_dur = unit.format_human(duration);
-    let until_dt = Utc::now() + Duration::seconds(total_seconds);
-    let until_unix = until_dt.timestamp();
-    let until_ts = Timestamp::from_unix_timestamp(until_unix)
-        .map_err(|err| anyhow::anyhow!("invalid timeout timestamp: {err}"))?;
+        ctx.defer_ephemeral().await?;
 
-    if let Err(err) = guild_id
-        .edit_member(
+        let safe_reason = normalize_reason(raw_reason, 450);
+        let human_dur = chosen_unit.format_human(dur_val);
+        let until_dt = Utc::now() + Duration::seconds(total_seconds);
+        let until_unix = until_dt.timestamp();
+        let until_ts = Timestamp::from_unix_timestamp(until_unix)
+            .map_err(|err| anyhow::anyhow!("invalid timeout timestamp: {err}"))?;
+
+        if let Err(err) = guild_id
+            .edit_member(
+                ctx.http(),
+                member.user.id,
+                EditMember::new()
+                    .disable_communication_until(until_ts)
+                    .audit_log_reason(&safe_reason),
+            )
+            .await
+        {
+            error!(user_id = member.user.id.get(), error = %err, "Failed to timeout member");
+            ctx.say("Couldn't time them out. Make sure I have Moderate Members permission and a higher role.")
+                .await?;
+            return Ok(());
+        }
+
+        let guild_name = ctx
+            .cache()
+            .guild(guild_id)
+            .map(|g| g.name.to_string())
+            .unwrap_or_else(|| "the server".to_string());
+
+        let dm_status = if !notify.unwrap_or(true) {
+            "Skipped"
+        } else if send_timeout_dm_v2(
             ctx.http(),
             member.user.id,
-            EditMember::new()
-                .disable_communication_until(until_ts)
-                .audit_log_reason(&safe_reason),
+            &guild_name,
+            &human_dur,
+            until_unix,
+            &safe_reason,
         )
         .await
-    {
-        error!(user_id = member.user.id.get(), error = %err, "Failed to timeout member");
-        ctx.say("Couldn't time them out. Make sure I have Moderate Members permission and a higher role.")
-            .await?;
+        {
+            "DM sent"
+        } else {
+            "Couldn't DM (DMs off)"
+        };
+
+        db::moderation::record_action(
+            &ctx.data().pool,
+            guild_id.get(),
+            "timeout",
+            Some(member.user.id.get()),
+            Some(ctx.channel_id().get()),
+            ctx.author().id.get(),
+            &format!("{human_dur}: {safe_reason}"),
+        )
+        .await?;
+
+        let log_card = ModLogCard::new("🔇 Member Timed Out", Color::ORANGE)
+            .field("Member", format!("<@{}>", member.user.id.get()))
+            .field("Duration", format!("{human_dur} (ends <t:{until_unix}:R>)"))
+            .field("Moderator", format!("<@{}>", ctx.author().id.get()))
+            .field("DM Notice", dm_status)
+            .block("Reason", &safe_reason);
+        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+
+        info!(target = %member.display_name(), total_seconds, by = %ctx.author().name, "Timed out member");
+        ctx.say(format!(
+            "🔇 Timed out **{}** for **{human_dur}** (ends <t:{until_unix}:R>) · {dm_status}.",
+            member.display_name()
+        ))
+        .await?;
         return Ok(());
     }
 
-    let guild_name = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.name.to_string())
-        .unwrap_or_else(|| "the server".to_string());
-
-    let dm_status = if !notify.unwrap_or(true) {
-        "Skipped"
-    } else if send_timeout_dm_v2(
-        ctx.http(),
-        member.user.id,
-        &guild_name,
-        &human_dur,
-        until_unix,
-        &safe_reason,
-    )
-    .await
-    {
-        "DM sent"
-    } else {
-        "Couldn't DM (DMs off)"
+    // Open Modals V2 timeout dialog when duration or reason is omitted.
+    let default_radio = match duration.and_then(|d| chosen_unit.to_seconds(d)) {
+        Some(s) if s <= 450 => "300",
+        Some(s) if s <= 1800 => "900",
+        Some(s) if s <= 10800 => "3600",
+        Some(s) if s <= 43200 => "21600",
+        Some(s) if s <= 259200 => "86400",
+        Some(s) if s <= 1_209_600 => "604800",
+        Some(_) => "2419170",
+        None => "3600",
     };
-
-    db::moderation::record_action(
-        &ctx.data().pool,
-        guild_id.get(),
-        "timeout",
-        Some(member.user.id.get()),
-        Some(ctx.channel_id().get()),
-        ctx.author().id.get(),
-        &format!("{human_dur}: {safe_reason}"),
-    )
-    .await?;
-
-    let log_card = ModLogCard::new("🔇 Member Timed Out", Color::ORANGE)
-        .field("Member", format!("<@{}>", member.user.id.get()))
-        .field("Duration", format!("{human_dur} (ends <t:{until_unix}:R>)"))
-        .field("Moderator", format!("<@{}>", ctx.author().id.get()))
-        .field("DM Notice", dm_status)
-        .block("Reason", &safe_reason);
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
-
-    info!(target = %member.display_name(), total_seconds, by = %ctx.author().name, "Timed out member");
-    ctx.say(format!(
-        "🔇 Timed out **{}** for **{human_dur}** (ends <t:{until_unix}:R>) · {dm_status}.",
-        member.display_name()
-    ))
-    .await?;
+    let modal_id = format!("timeout_cmd_modal_{}", ctx.id());
+    let modal = build_timeout_modal_with_defaults(
+        &modal_id,
+        &member.user,
+        default_radio,
+        cleaned_reason,
+        notify.unwrap_or(true),
+    );
+    let Some(modal_sub) =
+        open_command_modal(ctx, &modal_id, modal, TIMEOUT_MODAL_WAIT_SECS).await?
+    else {
+        return Ok(());
+    };
+    if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
+        return Ok(());
+    }
+    let Some(actor) =
+        resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
+            .await
+            .filter(|_| modal_sub.guild_id == Some(guild_id))
+    else {
+        reply_modal_ephemeral(
+            ctx.http(),
+            &modal_sub,
+            "Couldn't verify your permissions, so nothing was applied.",
+        )
+        .await;
+        return Ok(());
+    };
+    let _ =
+        process_dossier_timeout_modal(ctx, guild_id, &member.user, &actor, &modal_sub, false).await;
     Ok(())
 }
 

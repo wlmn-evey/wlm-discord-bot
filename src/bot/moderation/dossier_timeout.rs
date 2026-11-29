@@ -21,6 +21,22 @@ const FIELD_TIMEOUT_REASON: &str = "dossier_timeout_reason";
 const FIELD_UNTIMEOUT_REASON: &str = "dossier_untimeout_reason";
 
 pub(super) fn build_dossier_timeout_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
+    build_timeout_modal_with_defaults(modal_id, user, "3600", None, true)
+}
+
+pub(super) fn build_timeout_modal_with_defaults<'a>(
+    modal_id: &'a str,
+    user: &User,
+    default_dur_secs: &str,
+    default_reason: Option<&str>,
+    default_dm: bool,
+) -> CreateModal<'a> {
+    let mut reason_opt = default_reason.map(|s| s.to_string());
+    if let Some(ref mut s) = reason_opt
+        && s.chars().count() > 450
+    {
+        *s = crate::serde_snowflake::truncate_chars(s, 450);
+    }
     CreateModal::new(modal_id, "Timeout Member").components(vec![
         modal_note(format!(
             "Timing out **{}** (`{}`).",
@@ -32,12 +48,20 @@ pub(super) fn build_dossier_timeout_modal<'a>(modal_id: &'a str, user: &User) ->
             "How long they'll be muted from chat and voice.",
             FIELD_TIMEOUT_DUR,
             vec![
-                CreateRadioGroupOption::new("5 Minutes", "300"),
-                CreateRadioGroupOption::new("15 Minutes", "900"),
-                CreateRadioGroupOption::new("1 Hour", "3600").default_selection(true),
-                CreateRadioGroupOption::new("6 Hours", "21600"),
-                CreateRadioGroupOption::new("24 Hours", "86400"),
-                CreateRadioGroupOption::new("7 Days", "604800"),
+                CreateRadioGroupOption::new("5 Minutes", "300")
+                    .default_selection(default_dur_secs == "300"),
+                CreateRadioGroupOption::new("15 Minutes", "900")
+                    .default_selection(default_dur_secs == "900"),
+                CreateRadioGroupOption::new("1 Hour", "3600")
+                    .default_selection(default_dur_secs == "3600"),
+                CreateRadioGroupOption::new("6 Hours", "21600")
+                    .default_selection(default_dur_secs == "21600"),
+                CreateRadioGroupOption::new("24 Hours", "86400")
+                    .default_selection(default_dur_secs == "86400"),
+                CreateRadioGroupOption::new("7 Days", "604800")
+                    .default_selection(default_dur_secs == "604800"),
+                CreateRadioGroupOption::new("28 Days (Max)", "2419170")
+                    .default_selection(default_dur_secs == "2419170"),
             ],
             true,
         ),
@@ -45,7 +69,7 @@ pub(super) fn build_dossier_timeout_modal<'a>(modal_id: &'a str, user: &User) ->
             "DM Member",
             "Let them know privately about the timeout.",
             FIELD_TIMEOUT_DM,
-            true,
+            default_dm,
         ),
         modal_text_input(
             "Reason",
@@ -53,7 +77,7 @@ pub(super) fn build_dossier_timeout_modal<'a>(modal_id: &'a str, user: &User) ->
             FIELD_TIMEOUT_REASON,
             InputTextStyle::Paragraph,
             Some("Why are you timing them out?".into()),
-            None,
+            reason_opt,
             true,
             450,
         ),
@@ -66,6 +90,7 @@ pub(super) async fn process_dossier_timeout_modal(
     user: &User,
     live_actor: &Member,
     modal_sub: &ModalInteraction,
+    from_dossier: bool,
 ) -> ModalActionOutcome {
     if !member_can_timeout(ctx.cache(), guild_id, live_actor) {
         reply_modal(
@@ -117,6 +142,7 @@ pub(super) async fn process_dossier_timeout_modal(
         Some("21600") => (21_600, "6 hours"),
         Some("86400") => (86_400, "24 hours"),
         Some("604800") => (604_800, "7 days"),
+        Some("2419170") => (2_419_170, "28 days"),
         _ => (3_600, "1 hour"),
     };
     let should_dm = vals.checkbox(FIELD_TIMEOUT_DM).unwrap_or(true);
@@ -206,11 +232,16 @@ pub(super) async fn process_dossier_timeout_modal(
         .block("Reason", &safe_reason);
     send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
+    let tail = if from_dossier {
+        " Dossier refreshed."
+    } else {
+        ""
+    };
     reply_modal(
         ctx.http(),
         modal_sub,
         format!(
-            "🔇 Timed out **{}** for **{human_dur}** (ends <t:{until_unix}:R>) · {dm_status}. Dossier refreshed.",
+            "🔇 Timed out **{}** for **{human_dur}** (ends <t:{until_unix}:R>) · {dm_status}.{tail}",
             member.display_name()
         ),
     )

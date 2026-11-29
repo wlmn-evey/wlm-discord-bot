@@ -23,32 +23,69 @@ const FIELD_FLAG_REASON: &str = "flag_modal_reason";
 const FIELD_RED_PING: &str = "flag_modal_ping_roles";
 const FLAG_MODAL_WAIT_SECS: u64 = 120;
 
-async fn channel_in_guild(
+async fn can_mod_flag_channel(
     ctx: BotContext<'_>,
     guild_id: GuildId,
     target: GenericChannelId,
-) -> bool {
+) -> Result<(), &'static str> {
     if target == ctx.channel_id() {
-        return true;
+        return Ok(());
     }
-    if let Some(guild) = ctx.cache().guild(guild_id)
-        && (guild
-            .viewable_channels
-            .contains_key(&ChannelId::new(target.get()))
-            || guild.threads.iter().any(|t| t.id.get() == target.get()))
-    {
-        return true;
-    }
-    ctx.http()
-        .get_channel(target)
-        .await
-        .ok()
-        .is_some_and(|ch| match ch {
-            serenity::Channel::GuildViewable(c) => c.base.guild_id == guild_id,
-            serenity::Channel::GuildObfuscated(c) => c.guild_id == guild_id,
-            serenity::Channel::GuildThread(t) => t.base.guild_id == guild_id,
-            _ => false,
+    let Some(invoker) = ctx.author_member().await else {
+        return Err("Couldn't check your permissions in that channel right now.");
+    };
+    let can_view_parent = |guild: &serenity::Guild, ch: &serenity::GuildChannel| {
+        let perms = guild.user_permissions_in(ch, &invoker);
+        guild.owner_id == invoker.user.id
+            || perms.administrator()
+            || perms.contains(serenity::Permissions::VIEW_CHANNEL)
+    };
+    let cached_check = ctx.cache().guild(guild_id).and_then(|guild| {
+        if let Some(ch) = guild.viewable_channels.get(&ChannelId::new(target.get())) {
+            if !matches!(
+                ch.base.kind,
+                serenity::ChannelType::Text | serenity::ChannelType::News
+            ) {
+                return Some(Err("Pick a text channel, announcement channel, or thread."));
+            }
+            return Some(if can_view_parent(&guild, ch) {
+                Ok(())
+            } else {
+                Err("You don't have access to view that channel.")
+            });
+        }
+        let th = guild.threads.iter().find(|t| t.id.get() == target.get())?;
+        let Some(parent) = guild.viewable_channels.get(&th.parent_id) else {
+            return Some(Err("Couldn't verify permissions on that thread's channel."));
+        };
+        Some(if can_view_parent(&guild, parent) {
+            Ok(())
+        } else {
+            Err("You don't have access to view that thread.")
         })
+    });
+    if let Some(res) = cached_check {
+        return res;
+    }
+    match ctx.http().get_channel(target).await {
+        Ok(serenity::Channel::GuildThread(th)) if th.base.guild_id == guild_id => ctx
+            .cache()
+            .guild(guild_id)
+            .and_then(|g| {
+                g.viewable_channels
+                    .get(&th.parent_id)
+                    .map(|p| can_view_parent(&g, p))
+            })
+            .map(|ok| {
+                if ok {
+                    Ok(())
+                } else {
+                    Err("You don't have access to view that thread.")
+                }
+            })
+            .unwrap_or(Err("Couldn't verify permissions on that thread's channel.")),
+        _ => Err("Pick a text channel or thread in this server that you can view."),
+    }
 }
 
 async fn prompt_flag_modal(
@@ -190,9 +227,23 @@ async fn execute_yellow_flag(
     .field("Channel", format!("<#{}>", target_channel.get()))
     .field("Moderator", format!("<@{}>", ctx.author().id.get()))
     .block("Reason", &safe_reason)
-    .button(CreateButton::new_link(sent_msg.link().to_string()).label("Jump to Message"))
+    .button(
+        CreateButton::new_link(sent_msg.id.link(target_channel, Some(guild_id)).to_string())
+            .label("Jump to Message"),
+    )
     .button(resolve_item_button(flag_id, false));
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    if let Some((ch_id, msg_id)) =
+        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await
+    {
+        let _ = db::warnings::set_warning_log_message(
+            &ctx.data().pool,
+            guild_id.get(),
+            flag_id,
+            ch_id.get(),
+            msg_id.get(),
+        )
+        .await;
+    }
 
     Ok(format!(
         "🟨 Posted yellow flag **#{flag_id}** in <#{}> and logged it.",
@@ -280,7 +331,10 @@ async fn execute_red_flag(
                 text(safe_v2_text(&format!("**Reason**\n{safe_reason}"), 1_500)),
                 divider(),
                 button_row(vec![
-                    CreateButton::new_link(sent_msg.link().to_string()).label("Jump to Message"),
+                    CreateButton::new_link(
+                        sent_msg.id.link(target_channel, Some(guild_id)).to_string(),
+                    )
+                    .label("Jump to Message"),
                     resolve_item_button(flag_id, false),
                 ]),
             ],
@@ -365,18 +419,23 @@ async fn execute_red_flag(
     let mut role_pinged = false;
     let mut posted_to_mod_log = false;
 
+    let mut saved_log_msg: Option<(ChannelId, serenity::MessageId)> = None;
     if let Some(ch) = alert_channel {
-        if let Err(err) = ch
+        match ch
             .widen()
             .send_message(ctx.http(), build_alert_message(should_ping_roles))
             .await
         {
-            warn!(channel_id = ch.get(), error = %err, "Failed to post red flag alert to dedicated alert channel");
-        } else {
-            channel_posted = true;
-            role_pinged = should_ping_roles && !mod_roles.is_empty();
-            if Some(ch) == mod_log_channel {
-                posted_to_mod_log = true;
+            Ok(sent_alert) => {
+                channel_posted = true;
+                role_pinged = should_ping_roles && !mod_roles.is_empty();
+                saved_log_msg = Some((ch, sent_alert.id));
+                if Some(ch) == mod_log_channel {
+                    posted_to_mod_log = true;
+                }
+            }
+            Err(err) => {
+                warn!(channel_id = ch.get(), error = %err, "Failed to post red flag alert to dedicated alert channel");
             }
         }
     }
@@ -385,16 +444,33 @@ async fn execute_red_flag(
         && !posted_to_mod_log
     {
         let fallback_ping = !channel_posted && should_ping_roles;
-        if let Err(err) = ml_ch
+        match ml_ch
             .widen()
             .send_message(ctx.http(), build_alert_message(fallback_ping))
             .await
         {
-            warn!(channel_id = ml_ch.get(), error = %err, "Failed to post red flag alert to mod-log channel");
-        } else if !channel_posted {
-            channel_posted = true;
-            role_pinged = fallback_ping && !mod_roles.is_empty();
+            Ok(sent_ml) => {
+                saved_log_msg = Some((ml_ch, sent_ml.id));
+                if !channel_posted {
+                    channel_posted = true;
+                    role_pinged = fallback_ping && !mod_roles.is_empty();
+                }
+            }
+            Err(err) => {
+                warn!(channel_id = ml_ch.get(), error = %err, "Failed to post red flag alert to mod-log channel");
+            }
         }
+    }
+
+    if let Some((log_ch, log_msg)) = saved_log_msg {
+        let _ = db::warnings::set_warning_log_message(
+            &ctx.data().pool,
+            guild_id.get(),
+            flag_id,
+            log_ch.get(),
+            log_msg.get(),
+        )
+        .await;
     }
 
     let fallback_note = if channel_posted && notified < notify_ids.len() {
@@ -445,13 +521,9 @@ pub async fn yellow(
         return Ok(());
     };
     let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
-    if !channel_in_guild(ctx, guild_id, target_channel).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Please pick a channel or thread in this server.")
-                .ephemeral(true),
-        )
-        .await?;
+    if let Err(msg) = can_mod_flag_channel(ctx, guild_id, target_channel).await {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
         return Ok(());
     }
 
@@ -501,13 +573,9 @@ pub async fn red(
         return Ok(());
     };
     let target_channel = channel.unwrap_or_else(|| ctx.channel_id());
-    if !channel_in_guild(ctx, guild_id, target_channel).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Please pick a channel or thread in this server.")
-                .ephemeral(true),
-        )
-        .await?;
+    if let Err(msg) = can_mod_flag_channel(ctx, guild_id, target_channel).await {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
         return Ok(());
     }
 

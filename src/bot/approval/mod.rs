@@ -2,6 +2,7 @@ mod commands;
 mod enforcement;
 mod events;
 mod pronouns;
+mod waiting_room;
 
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ pub use events::{on_interaction_create, on_member_join, on_member_update};
 pub use pronouns::{
     build_pronoun_nickname, post_waiting_room_panel, pronoun_buttons_row, resolve_pronoun_config,
 };
+pub use waiting_room::waitingroom;
 
 pub const BTN_SHE_HER: &str = "pronoun_she_her";
 pub const BTN_HE_HIM: &str = "pronoun_he_him";

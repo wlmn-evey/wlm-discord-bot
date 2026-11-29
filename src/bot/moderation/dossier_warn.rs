@@ -19,7 +19,7 @@ const FIELD_WARN_SEVERITY: &str = "dossier_warn_severity";
 const FIELD_WARN_DM: &str = "dossier_warn_dm";
 const FIELD_WARN_REASON: &str = "dossier_warn_reason";
 
-pub(super) fn build_warn_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
+pub(crate) fn build_warn_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
     build_warn_modal_with_defaults(modal_id, user, FlagType::Yellow, None, true)
 }
 
@@ -73,8 +73,8 @@ pub(super) fn build_warn_modal_with_defaults<'a>(
     ])
 }
 
-/// Validate and execute a submitted Modals V2 member warning (shared by `/dossier`, `/warn`, and `/warnings`).
-pub(super) async fn execute_warn_modal(
+/// Validate and execute a submitted Modals V2 member warning (shared by `/dossier`, `/warn`, `/warnings`, and Context Menu).
+pub(crate) async fn execute_warn_modal(
     ctx: BotContext<'_>,
     guild_id: GuildId,
     user: &User,
@@ -175,7 +175,18 @@ pub(super) async fn execute_warn_modal(
         .field("DM Notice", dm_status)
         .block("Reason", &safe_reason)
         .button(resolve_item_button(warn_id, true));
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    if let Some((ch_id, msg_id)) =
+        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await
+    {
+        let _ = db::warnings::set_warning_log_message(
+            &ctx.data().pool,
+            guild_id.get(),
+            warn_id,
+            ch_id.get(),
+            msg_id.get(),
+        )
+        .await;
+    }
 
     let summary = if active_warns >= 3 {
         format!(

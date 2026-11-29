@@ -68,39 +68,46 @@ pub(super) async fn build_sam_channel_sections<'a>(
     let history = db::sam::list_channel_history(pool, guild_id.get(), channel_id, 6)
         .await
         .unwrap_or_default();
+    let baseline_7d = db::sam::baseline_channel_scores_days_ago(pool, guild_id.get(), 7)
+        .await
+        .unwrap_or_default();
     let delta = (history.len() >= 2).then(|| report.health_score - history[1].health_score);
+    let delta_7d = baseline_7d
+        .get(&channel_id)
+        .copied()
+        .map(|b| report.health_score - b);
     let msg_label = format_msg_count(report.message_count_14d);
 
     let rubric = [
         (
             report.has_topic,
             "✅ Channel Topic",
-            "❌ Missing Channel Topic `(-10)`",
+            "❌ Missing Channel Topic `(-10)` *(Tip: add a short topic in Channel Settings)*",
         ),
         (
             report.has_pinned_messages,
             "✅ Pinned Messages",
-            "❌ No Pinned Messages `(-5)`",
+            "❌ No Pinned Messages `(-5)` *(Tip: pin a welcome or rules note)*",
         ),
         (
             report.naming_convention_ok,
             "✅ Naming Convention",
-            "❌ Naming Convention `(-5)`",
+            "❌ Naming Convention `(-5)` *(Tip: use lowercase letters, digits, and hyphens)*",
         ),
         (
             report.permissions_ok,
             "✅ Permissions Check",
-            "❌ Announcement Channel Unlocked `(-20)`",
+            "❌ Announcement Channel Unlocked `(-20)` *(Tip: deny Send Messages for @everyone and Member)*",
         ),
         (
             !report.is_underutilized,
             "✅ Active (`>= 10` human msgs in 14d)",
-            "⚠️ Quiet (`< 10` human msgs in 14d, `-15`)",
+            "⚠️ Quiet (`< 10` human msgs in 14d, `-15`) *(Tip: host a prompt, archive, or exclude it)*",
         ),
         (
             report.moderation_actions_14d == 0,
             "✅ Clean 14d Mod History",
-            "⚠️ Recent Mod Actions (`-10` each)",
+            "⚠️ Recent Mod Actions (`-10` each) *(Tip: check `/flags channel:` for open issues)*",
         ),
     ]
     .into_iter()
@@ -137,6 +144,9 @@ pub(super) async fn build_sam_channel_sections<'a>(
         .map(format_discord_timestamp)
         .unwrap_or_else(|| "None".to_string());
     let delta_str = delta.map(format_delta).unwrap_or_default();
+    let base7_str = delta_7d
+        .map(|d| format!(" · **7d:** `{d:+}`"))
+        .unwrap_or_default();
 
     let children = vec![
         text(format!(
@@ -144,7 +154,7 @@ pub(super) async fn build_sam_channel_sections<'a>(
             report.channel_name, report.channel_id, report.category_name
         )),
         text(format!(
-            "**Score:** **{}/100**{delta_str} · **14-Day Activity:** {msg_label} msgs · {} mod",
+            "**Score:** **{}/100**{delta_str}{base7_str} · **14-Day Activity:** {msg_label} msgs · {} mod",
             report.health_score, report.moderation_actions_14d
         )),
         divider(),

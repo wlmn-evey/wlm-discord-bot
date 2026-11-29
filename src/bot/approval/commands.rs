@@ -337,6 +337,26 @@ pub async fn setup_waiting_room(
     )
     .await?;
 
+    if let Some(guild_id) = ctx.guild_id() {
+        let _ = crate::db::moderation::record_action(
+            &ctx.data().pool,
+            guild_id.get(),
+            "config_updated",
+            None,
+            Some(target_channel.get()),
+            ctx.author().id.get(),
+            "Posted waiting room pronoun panel via /setup-waiting-room",
+        )
+        .await;
+        let log_card = crate::bot::moderation::ModLogCard::new(
+            "🪧 Waiting Room Panel Posted",
+            Color::from_rgb(88, 101, 242),
+        )
+        .field("Channel", format!("<#{}>", target_channel.get()))
+        .field("Staff", format!("<@{}>", ctx.author().id.get()));
+        crate::bot::moderation::send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    }
+
     let note = if fell_back {
         " *(no waiting room channel is set, so I posted it here)*"
     } else {

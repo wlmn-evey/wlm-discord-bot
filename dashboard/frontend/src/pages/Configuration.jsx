@@ -36,6 +36,8 @@ function formFromConfig(cfg) {
     level_up_announcements: Boolean(cfg.level_up_announcements),
     sam_excluded_channel_ids: cfg.sam_excluded_channel_ids || [],
     sam_excluded_category_ids: cfg.sam_excluded_category_ids || [],
+    sam_report_channel_id: cfg.sam_report_channel_id || '',
+    sam_digest_cadence: cfg.sam_digest_cadence || 'off',
   };
 }
 
@@ -125,6 +127,8 @@ function Configuration({ user, onDirtyChange }) {
         level_up_announcements: Boolean(form.level_up_announcements),
         sam_excluded_channel_ids: form.sam_excluded_channel_ids,
         sam_excluded_category_ids: form.sam_excluded_category_ids,
+        sam_report_channel_id: form.sam_report_channel_id || null,
+        sam_digest_cadence: form.sam_digest_cadence || 'off',
       };
       const updated = await apiFetch('/api/config', {
         method: 'PUT',

@@ -9,7 +9,7 @@ use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::serde_snowflake::normalize_reason;
 
-use super::channels::{ChannelPermTarget, check_channel_permissions};
+use super::channel_ops::{ChannelPermTarget, check_channel_permissions};
 use super::mod_log::{ModLogCard, send_mod_log_v2};
 
 /// Set or turn off slowmode in a text channel, forum, or thread.
@@ -190,6 +190,7 @@ fn is_bulk_deletable_message_type(kind: MessageType) -> bool {
     required_bot_permissions = "MANAGE_MESSAGES | READ_MESSAGE_HISTORY",
     default_member_permissions = "MANAGE_MESSAGES"
 )]
+#[allow(clippy::too_many_arguments)]
 pub async fn purge(
     ctx: BotContext<'_>,
     #[description = "How many messages to delete (1-100; scans up to 100 when filtering)"]
@@ -197,6 +198,14 @@ pub async fn purge(
     #[max = 100]
     count: u8,
     #[description = "Only delete messages from this person (optional)"] user: Option<User>,
+    #[description = "Only delete messages from bots (optional)"] bots_only: Option<bool>,
+    #[description = "Only delete messages containing links or invites (optional)"]
+    links_only: Option<bool>,
+    #[description = "Only delete messages with files or attachments (optional)"]
+    attachments_only: Option<bool>,
+    #[description = "Only delete messages containing this text (case-insensitive)"]
+    #[max_length = 100]
+    contains: Option<String>,
     #[description = "Also delete pinned messages (default: false)"] include_pinned: Option<bool>,
     #[description = "Reason for the mod log (optional)"]
     #[max_length = 400]
@@ -207,8 +216,19 @@ pub async fn purge(
     };
     ctx.defer_ephemeral().await?;
 
+    let only_bots = bots_only.unwrap_or(false);
+    let only_links = links_only.unwrap_or(false);
+    let only_attachments = attachments_only.unwrap_or(false);
+    let contains_needle = contains
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let has_filter =
+        user.is_some() || only_bots || only_links || only_attachments || contains_needle.is_some();
+
     let channel_id = ctx.channel_id();
-    let fetch_limit = if user.is_some() { 100 } else { count };
+    let fetch_limit = if has_filter { 100 } else { count };
     let fetched = match channel_id
         .messages(ctx.http(), GetMessages::new().limit(fetch_limit))
         .await
@@ -228,6 +248,7 @@ pub async fn purge(
     let allow_pinned = include_pinned.unwrap_or(false);
     let target_limit = count as usize;
     let mut to_delete = Vec::new();
+    let mut author_counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     let mut skipped_old = 0usize;
     let mut skipped_pinned = 0usize;
     let mut skipped_system = 0usize;
@@ -238,6 +259,20 @@ pub async fn purge(
         }
         if let Some(ref filter_user) = user
             && m.author.id != filter_user.id
+        {
+            continue;
+        }
+        if only_bots && !m.author.bot() {
+            continue;
+        }
+        if only_links && !message_contains_link(&m.content) {
+            continue;
+        }
+        if only_attachments && m.attachments.is_empty() {
+            continue;
+        }
+        if let Some(ref needle) = contains_needle
+            && !m.content.to_lowercase().contains(needle)
         {
             continue;
         }
@@ -253,6 +288,7 @@ pub async fn purge(
             skipped_old += 1;
             continue;
         }
+        *author_counts.entry(m.author.id.get()).or_insert(0) += 1;
         to_delete.push(m.id);
     }
 
@@ -268,7 +304,7 @@ pub async fn purge(
             skipped.push(format!("{skipped_system} system"));
         }
         let msg = if skipped.is_empty() {
-            "Didn't find any messages to delete.".to_string()
+            "Didn't find any matching messages to delete.".to_string()
         } else {
             format!(
                 "No messages could be deleted (skipped {}).",
@@ -304,20 +340,38 @@ pub async fn purge(
         return Ok(());
     }
 
+    let mut active_filters = Vec::new();
+    if let Some(ref u) = user {
+        active_filters.push(format!("user {}", u.name));
+    }
+    if only_bots {
+        active_filters.push("bots only".into());
+    }
+    if only_links {
+        active_filters.push("links only".into());
+    }
+    if only_attachments {
+        active_filters.push("attachments only".into());
+    }
+    if let Some(raw_contains) = contains.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        active_filters.push(format!(
+            "contains \"{}\"",
+            crate::serde_snowflake::truncate_chars(raw_contains, 30)
+        ));
+    }
+
     let msg_word = if deleted_count == 1 {
         "message"
     } else {
         "messages"
     };
     let target_uid = user.as_ref().map(|u| u.id.get());
-    let audit_detail = match &user {
-        Some(u) => format!(
-            "Purged {deleted_count} {msg_word} by {} ({}): {safe_reason}",
-            u.name,
-            u.id.get()
-        ),
-        None => format!("Purged {deleted_count} {msg_word}: {safe_reason}"),
+    let filter_note = if active_filters.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", active_filters.join(", "))
     };
+    let audit_detail = format!("Purged {deleted_count} {msg_word}{filter_note}: {safe_reason}");
 
     db::moderation::record_action(
         &ctx.data().pool,
@@ -330,12 +384,30 @@ pub async fn purge(
     )
     .await?;
 
+    let mut sorted_authors: Vec<(u64, usize)> = author_counts.into_iter().collect();
+    sorted_authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let author_summary = sorted_authors
+        .iter()
+        .take(5)
+        .map(|(uid, c)| format!("<@{uid}> ×{c}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let extra_authors = sorted_authors.len().saturating_sub(5);
+    let authors_line = if extra_authors > 0 {
+        format!("{author_summary} (+{extra_authors} more)")
+    } else {
+        author_summary
+    };
+
     let mut log_card = ModLogCard::new("🧹 Messages Purged", Color::DARK_ORANGE)
         .field("Channel", format!("<#{}>", channel_id.get()))
         .field("Deleted", deleted_count.to_string())
         .field("Moderator", format!("<@{}>", ctx.author().id.get()));
-    if let Some(uid) = target_uid {
-        log_card = log_card.field("Filtered User", format!("<@{uid}>"));
+    if !active_filters.is_empty() {
+        log_card = log_card.field("Filters", active_filters.join(" · "));
+    }
+    if !authors_line.is_empty() {
+        log_card = log_card.field("Authors", authors_line);
     }
     log_card = log_card.block("Reason", &safe_reason);
     send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
@@ -361,6 +433,15 @@ pub async fn purge(
     ))
     .await?;
     Ok(())
+}
+
+fn message_contains_link(content: &str) -> bool {
+    let lower = content.to_lowercase();
+    lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("discord.gg/")
+        || lower.contains("discord.com/invite/")
+        || lower.contains("www.")
 }
 
 #[cfg(test)]

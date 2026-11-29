@@ -183,6 +183,13 @@ pub async fn resolve_flag(
         log_card = log_card.block("Resolution Note", n);
     }
     send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    let resolver_name = super::auth::invoker_display_name(ctx).await;
+    super::flag_resolve_modal::sync_resolved_mod_log_button(
+        ctx.http(),
+        &existing,
+        format!("Resolved by {resolver_name}"),
+    )
+    .await;
 
     ctx.say(format!("✅ Marked {kind_lower} **#{id}** as resolved."))
         .await?;
@@ -272,7 +279,18 @@ pub async fn reopen_flag(
         .field("Original Reason", normalize_reason(&existing.reason, 400))
         .block("Details", &note)
         .button(resolve_item_button(id, existing.user_id.is_some()));
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    if let Some((ch_id, msg_id)) =
+        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await
+    {
+        let _ = db::warnings::set_warning_log_message(
+            &ctx.data().pool,
+            guild_id.get(),
+            id,
+            ch_id.get(),
+            msg_id.get(),
+        )
+        .await;
+    }
 
     ctx.say(format!("🔁 Reopened {kind_lower} **#{id}**."))
         .await?;

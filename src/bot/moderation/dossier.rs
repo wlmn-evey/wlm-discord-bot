@@ -1,31 +1,34 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, Color, CreateAllowedMentions, CreateButton, CreateComponent, GuildId, Member,
-    RoleId, User,
+    ButtonStyle, CreateAllowedMentions, CreateButton, CreateComponent, CreateSelectMenu,
+    CreateSelectMenuKind, CreateSelectMenuOption, GuildId, Member, RoleId, User,
 };
 
 use crate::bot::ui::{
-    button_row, container, divider, safe_v2_text, section_thumb, send_v2_deferred, text,
+    button_row, container, divider, section_thumb, select_row, send_v2_deferred, text,
     unicode_emoji,
 };
+use crate::bot::welcome_wagon::member_has_welcome_wagon_permission;
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::moderation::ModerationLogFilter;
-use crate::serde_snowflake::{format_discord_timestamp, truncate_chars};
+use crate::db::warnings::WarningRow;
+use crate::serde_snowflake::truncate_chars;
 
 use super::auth::{is_staff_moderator, member_can_timeout};
 use super::dossier_actions::{DossierActionButtons, run_dossier_action_loop};
+use super::dossier_views::{DossierTab, build_dossier_tab_body};
+use super::flag_resolve_modal::can_actor_resolve_warning;
 
-/// Build the Components V2 `/dossier` card for `user` (reused for initial render, live modal refreshes,
-/// and timeout button cleanup). When `fresh_member` is provided (e.g., returned by Discord after
-/// applying a timeout), it is used immediately instead of potentially stale guild cache state.
+/// Build the Components V2 `/dossier` workstation card for `user` (reused for initial render,
+/// tab switching, live modal refreshes, and timeout button cleanup).
 pub(super) async fn build_dossier_card<'a>(
     ctx: BotContext<'_>,
     guild_id: GuildId,
     user: &User,
+    tab: DossierTab,
     actions: Option<&DossierActionButtons>,
     fresh_member: Option<Member>,
-) -> Result<Vec<CreateComponent<'a>>, BotError> {
+) -> Result<(Vec<CreateComponent<'a>>, Vec<WarningRow>), BotError> {
     let uid = user.id.get();
     let gid = guild_id.get();
     let cfg = &ctx.data().config;
@@ -55,6 +58,12 @@ pub(super) async fn build_dossier_card<'a>(
         }
     };
     let in_guild = resolved_member.is_some();
+
+    let ban_info = if !in_guild {
+        ctx.http().get_ban(guild_id, user.id).await.ok().flatten()
+    } else {
+        None
+    };
 
     let cached = resolved_member.map(|m| {
         let now_unix = chrono::Utc::now().timestamp();
@@ -108,20 +117,6 @@ pub(super) async fn build_dossier_card<'a>(
     let (total_warns, active_warns) = db::warnings::count_user_warnings(pool, gid, uid)
         .await
         .unwrap_or((0, 0));
-    let recent_warns = db::warnings::list_user_warnings(pool, gid, uid, 3).await?;
-    let note_count = db::notes::count_notes(pool, gid, uid).await?;
-    let recent_notes = db::notes::list_notes(pool, gid, uid, 3, 0).await?;
-    let (recent_logs, total_logs) = db::moderation::list_actions_filtered(
-        pool,
-        gid,
-        &ModerationLogFilter {
-            target_user_id: Some(uid),
-            limit: 4,
-            offset: 0,
-            ..Default::default()
-        },
-    )
-    .await?;
 
     let (display_name, avatar_url, status_line, roles_text) = match &cached {
         Some(info) => {
@@ -168,91 +163,50 @@ pub(super) async fn build_dossier_card<'a>(
                 roles,
             )
         }
-        None => (
-            user.display_name().to_string(),
-            user.face(),
-            format!(
-                "🚪 **Not in the server** · Account created <t:{}:R>",
-                user.id.created_at().unix_timestamp()
-            ),
-            "None (left server)".to_string(),
-        ),
+        None => {
+            let status = match &ban_info {
+                Some(ban) => {
+                    let ban_reason = ban
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|r| format!("\nBan reason: _{}_", truncate_chars(r, 120)))
+                        .unwrap_or_default();
+                    format!(
+                        "🔨 **Currently Banned** · Account created <t:{}:R>{ban_reason}",
+                        user.id.created_at().unix_timestamp()
+                    )
+                }
+                None => format!(
+                    "🚪 **Not in the server** · Account created <t:{}:R>",
+                    user.id.created_at().unix_timestamp()
+                ),
+            };
+            (
+                user.display_name().to_string(),
+                user.face(),
+                status,
+                if ban_info.is_some() {
+                    "None (banned)".to_string()
+                } else {
+                    "None (left server)".to_string()
+                },
+            )
+        }
     };
 
     let (xp, level) = profile.as_ref().map(|p| (p.xp, p.level)).unwrap_or((0, 1));
     let rank_str = rank
         .map(|r| format!("#{r}"))
         .unwrap_or_else(|| "Unranked".into());
-
-    let warn_text = if recent_warns.is_empty() {
-        "None".to_string()
-    } else {
-        recent_warns
-            .iter()
-            .map(|w| {
-                let st = if w.is_active { "ACTIVE" } else { "RESOLVED" };
-                format!(
-                    "• **#{}** `[{} · {st}]` {}",
-                    w.id,
-                    w.warning_type.to_uppercase(),
-                    truncate_chars(&w.reason, 95)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
     let legacy_notes = profile
         .as_ref()
         .map(|p| p.notes.trim())
         .filter(|s| !s.is_empty());
 
-    let note_text = if recent_notes.is_empty() {
-        match legacy_notes {
-            Some(leg) => format!("*(Legacy note)* {}", truncate_chars(leg, 200)),
-            None => "None".to_string(),
-        }
-    } else {
-        let mut formatted = recent_notes
-            .iter()
-            .map(|n| {
-                format!(
-                    "• **#{}** ({}): {}",
-                    n.id,
-                    format_discord_timestamp(&n.created_at),
-                    truncate_chars(&n.content, 95)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if legacy_notes.is_some() {
-            formatted.push_str("\n*(+ legacy notes visible in `/notes`)*");
-        }
-        formatted
-    };
-
-    let logs_text = if recent_logs.is_empty() {
-        "No mod actions recorded.".to_string()
-    } else {
-        recent_logs
-            .iter()
-            .map(|r| {
-                format!(
-                    "• `{}` ({}): {}",
-                    r.action,
-                    format_discord_timestamp(&r.created_at),
-                    truncate_chars(&r.reason, 90)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
-    let accent = if active_warns > 0 {
-        Color::ORANGE
-    } else {
-        Color::from_rgb(59, 130, 246)
-    };
+    let (tab_children, active_warns_list, accent) =
+        build_dossier_tab_body(pool, guild_id, user, tab, &roles_text, legacy_notes).await?;
 
     let mut children = vec![
         section_thumb(
@@ -267,25 +221,61 @@ pub(super) async fn build_dossier_card<'a>(
             Some("Member avatar".into()),
         ),
         divider(),
-        text(format!(
-            "**Roles (top 10):** {}",
-            safe_v2_text(&roles_text, 450)
-        )),
-        text(format!(
-            "**Recent Warnings**\n{}",
-            safe_v2_text(&warn_text, 650)
-        )),
-        text(format!(
-            "**Staff Notes ({note_count} total)**\n{}",
-            safe_v2_text(&note_text, 650)
-        )),
-        text(format!(
-            "**Recent Mod Logs ({total_logs} total)**\n{}",
-            safe_v2_text(&logs_text, 650)
-        )),
     ];
+    children.extend(tab_children);
 
     if let Some(btns) = actions {
+        let tk = tab.key();
+        children.push(divider());
+        children.push(select_row(
+            CreateSelectMenu::new(
+                btns.tab_id.clone(),
+                CreateSelectMenuKind::String {
+                    options: vec![
+                        CreateSelectMenuOption::new("📋 Overview", "overview")
+                            .default_selection(tk == "overview"),
+                        CreateSelectMenuOption::new("⚠️ Full Warnings", "warnings")
+                            .default_selection(tk == "warnings"),
+                        CreateSelectMenuOption::new("📝 Full Staff Notes", "notes")
+                            .default_selection(tk == "notes"),
+                        CreateSelectMenuOption::new("📜 Recent Mod Logs", "modlogs")
+                            .default_selection(tk == "modlogs"),
+                    ]
+                    .into(),
+                },
+            )
+            .placeholder("Switch dossier section..."),
+        ));
+
+        let resolvable: Vec<CreateSelectMenuOption<'a>> = active_warns_list
+            .iter()
+            .filter(|w| {
+                can_actor_resolve_warning(ctx.cache(), &ctx.data(), guild_id, ctx.author().id, w)
+            })
+            .take(10)
+            .map(|w| {
+                CreateSelectMenuOption::new(
+                    truncate_chars(
+                        &format!("#{} [{}] {}", w.id, w.warning_type.to_uppercase(), w.reason),
+                        95,
+                    ),
+                    w.id.to_string(),
+                )
+                .description("Open resolution form")
+            })
+            .collect();
+        if !resolvable.is_empty() {
+            children.push(select_row(
+                CreateSelectMenu::new(
+                    btns.resolve_id.clone(),
+                    CreateSelectMenuKind::String {
+                        options: resolvable.into(),
+                    },
+                )
+                .placeholder("Resolve an active warning..."),
+            ));
+        }
+
         let mut row_btns = vec![
             CreateButton::new(btns.note_id.clone())
                 .label("Add Note")
@@ -316,25 +306,58 @@ pub(super) async fn build_dossier_card<'a>(
                 }
             }
         }
-        children.push(divider());
+        let is_guild_owner = ctx
+            .cache()
+            .guild(guild_id)
+            .is_some_and(|g| g.owner_id == user.id);
+        let approval_configured = cfg.approval_member_role_id.is_some()
+            && cfg.approval_unapproved_role_id.is_some()
+            && cfg.welcome_new_in_town_role_id.is_some();
+        let needs_approval = approval_configured
+            && !user.bot()
+            && user.id != ctx.author().id
+            && !is_guild_owner
+            && cached
+                .as_ref()
+                .is_some_and(|c| c.has_unapproved_role || !c.has_member_role);
+        if needs_approval && row_btns.len() < 5 {
+            row_btns.push(
+                CreateButton::new(btns.approve_id.clone())
+                    .label("Approve")
+                    .emoji(unicode_emoji("✅"))
+                    .style(ButtonStyle::Success),
+            );
+        }
+        let can_grad_target = btns.allow_graduate
+            && cached
+                .as_ref()
+                .is_some_and(|c| !user.bot() && c.has_new_in_town);
+        if can_grad_target && row_btns.len() < 5 {
+            row_btns.push(
+                CreateButton::new(btns.graduate_id.clone())
+                    .label("Graduate")
+                    .emoji(unicode_emoji("🎓"))
+                    .style(ButtonStyle::Success),
+            );
+        }
+
         children.push(button_row(row_btns));
         children.push(text(
-            "-# Actions update this card live · Use `/warnings`, `/notes`, or `/modlogs` for the full history.",
+            "-# Switch tabs or take action right here · Controls expire after 3m of inactivity.",
         ));
     } else {
         children.push(text(
-            "-# Buttons timed out · Run `/dossier` again if you need them.",
+            "-# Controls timed out · Run `/dossier` again if you need them.",
         ));
     }
 
-    Ok(vec![container(accent, children)])
+    Ok((vec![container(accent, children)], active_warns_list))
 }
 
-/// View a member's staff summary, with buttons to add a note, warn, or time them out.
-#[poise::command(slash_command, guild_only)]
-pub async fn dossier(
+/// Open the full interactive Staff Dossier workstation (shared by `/dossier` and the User Context Menu).
+pub(crate) async fn open_dossier_workstation(
     ctx: BotContext<'_>,
-    #[description = "Who to look up (also works by user ID if they left)"] user: User,
+    user: User,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
@@ -352,21 +375,46 @@ pub async fn dossier(
     ctx.defer_ephemeral().await?;
 
     let inv_id = ctx.id();
-    let allow_timeout = ctx
-        .author_member()
-        .await
-        .is_some_and(|m| member_can_timeout(ctx.cache(), guild_id, &m));
+    let author_member = ctx.author_member().await;
+    let allow_timeout = author_member
+        .as_deref()
+        .is_some_and(|m| member_can_timeout(ctx.cache(), guild_id, m));
+    let allow_graduate = author_member.as_deref().is_some_and(|m| {
+        member_has_welcome_wagon_permission(ctx.cache(), guild_id, m, &ctx.data())
+    });
     let buttons = DossierActionButtons {
+        tab_id: format!("dossier_tab_{inv_id}"),
+        resolve_id: format!("dossier_resolve_{inv_id}"),
         note_id: format!("dossier_note_{inv_id}"),
         warn_id: format!("dossier_warn_{inv_id}"),
         timeout_id: format!("dossier_timeout_{inv_id}"),
         untimeout_id: format!("dossier_untimeout_{inv_id}"),
+        approve_id: format!("dossier_approve_{inv_id}"),
+        graduate_id: format!("dossier_graduate_{inv_id}"),
         allow_timeout,
+        allow_graduate,
     };
 
-    let components = build_dossier_card(ctx, guild_id, &user, Some(&buttons), None).await?;
+    let (components, active_warns) = build_dossier_card(
+        ctx,
+        guild_id,
+        &user,
+        DossierTab::Overview,
+        Some(&buttons),
+        None,
+    )
+    .await?;
     send_v2_deferred(ctx, components, CreateAllowedMentions::new()).await?;
 
-    run_dossier_action_loop(ctx, guild_id, &user, buttons).await;
+    run_dossier_action_loop(ctx, guild_id, &user, buttons, active_warns).await;
     Ok(())
+}
+
+/// View a member's full staff workstation (overview, warnings, notes, logs, and quick actions).
+#[poise::command(slash_command, guild_only)]
+pub async fn dossier(
+    ctx: BotContext<'_>,
+    #[description = "Who to look up (also works by user ID if they left)"] user: User,
+) -> Result<(), BotError> {
+    open_dossier_workstation(ctx, user).await
 }

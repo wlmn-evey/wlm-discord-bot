@@ -413,6 +413,41 @@ export function SamSkipListStepPanel({ form, updateField, onFocusStep }) {
 
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
+      <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-4 space-y-3">
+        <div>
+          <p className="text-sm font-semibold text-white">Automated SAM Digest</p>
+          <p className="text-xs text-gray-400">
+            Post a tidy channel health summary to a staff channel after scheduled SAM checks.
+          </p>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-1">
+            <label htmlFor="cfg-sam-cadence" className="block text-xs font-medium text-gray-300">
+              Digest Schedule
+            </label>
+            <select
+              id="cfg-sam-cadence"
+              value={form.sam_digest_cadence || 'off'}
+              onChange={(e) => updateField('sam_digest_cadence', e.target.value)}
+              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+            >
+              <option value="off">Off (manual only)</option>
+              <option value="daily">Daily (every scheduled check)</option>
+              <option value="weekly">Weekly (every 7 days)</option>
+              <option value="alerts_only">Alerts only (score &lt; 50 or 7d drop &gt;= 15)</option>
+            </select>
+          </div>
+          <ChannelPicker
+            id="cfg-sam-digest-ch"
+            label="Digest Channel"
+            value={form.sam_report_channel_id || ''}
+            onChange={(v) => updateField('sam_report_channel_id', v)}
+            onFocusField={onFocusStep}
+            emptyLabel="Not assigned"
+          />
+        </div>
+      </div>
+
       <div className="space-y-2.5">
         <label htmlFor="cfg-skip-ch" className="block text-sm font-medium text-gray-200">
           Skip Individual Channels

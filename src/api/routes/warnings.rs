@@ -206,7 +206,18 @@ pub async fn create_warning(
             )
             .block("Reason", &safe_reason)
             .button(resolve_item_button(warn_id, true));
-        send_mod_log_v2(&handle.http, &state, GuildId::new(gid), log_card).await;
+        if let Some((ch_id, msg_id)) =
+            send_mod_log_v2(&handle.http, &state, GuildId::new(gid), log_card).await
+        {
+            let _ = db::warnings::set_warning_log_message(
+                &state.pool,
+                gid,
+                warn_id,
+                ch_id.get(),
+                msg_id.get(),
+            )
+            .await;
+        }
     }
 
     Ok(Json(CreateWarningResponse {

@@ -464,3 +464,81 @@ pub async fn previous_channel_scores(
         .filter_map(|(cid, score)| serde_snowflake::from_db_id(cid).map(|nz| (nz.get(), score)))
         .collect())
 }
+
+/// Immediately prune a single channel from `sam_reports` (used when an admin excludes a channel
+/// inline from `/sam-report` or `/sam-channel`).
+pub async fn delete_channel_report(
+    pool: &SqlitePool,
+    guild_id: u64,
+    channel_id: u64,
+) -> sqlx::Result<bool> {
+    let res = sqlx::query("DELETE FROM sam_reports WHERE guild_id = ? AND channel_id = ?")
+        .bind(guild_id as i64)
+        .bind(channel_id as i64)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Load each channel's baseline health score from roughly `days` ago (picking the most recent run
+/// at or before `now - days`, or falling back to the oldest run older than 24h when the server
+/// has fewer than `days` of history).
+pub async fn baseline_channel_scores_days_ago(
+    pool: &SqlitePool,
+    guild_id: u64,
+    days: i64,
+) -> sqlx::Result<HashMap<u64, i64>> {
+    let target_cutoff = (Utc::now() - Duration::days(days.max(1)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    let run_id: Option<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT id FROM sam_appraisal_runs
+        WHERE guild_id = ? AND created_at <= ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&target_cutoff)
+    .fetch_optional(pool)
+    .await?;
+
+    let chosen_run_id = match run_id {
+        Some((id,)) => Some(id),
+        None => {
+            let min_age = (Utc::now() - Duration::hours(24))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
+            let fallback: Option<(i64,)> = sqlx::query_as(
+                r#"
+                SELECT id FROM sam_appraisal_runs
+                WHERE guild_id = ? AND created_at <= ?
+                ORDER BY created_at ASC, id ASC
+                LIMIT 1
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(&min_age)
+            .fetch_optional(pool)
+            .await?;
+            fallback.map(|(id,)| id)
+        }
+    };
+
+    let Some(rid) = chosen_run_id else {
+        return Ok(HashMap::new());
+    };
+
+    let rows: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT channel_id, health_score FROM sam_report_history WHERE run_id = ?")
+            .bind(rid)
+            .fetch_all(pool)
+            .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|(cid, score)| serde_snowflake::from_db_id(cid).map(|nz| (nz.get(), score)))
+        .collect())
+}

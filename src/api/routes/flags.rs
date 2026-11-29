@@ -9,7 +9,9 @@ use serenity::model::id::GuildId;
 use super::entities::{WarningDto, enrich_warning_rows};
 use super::{internal_db_error, parse_optional_snowflake};
 use crate::api::auth::{ApiError, ModeratorAuth};
-use crate::bot::moderation::{ModLogCard, resolve_item_button, send_mod_log_v2};
+use crate::bot::moderation::{
+    ModLogCard, resolve_item_button, send_mod_log_v2, sync_resolved_mod_log_button,
+};
 use crate::db;
 use crate::db::warnings::WarningFilter;
 use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
@@ -142,6 +144,40 @@ pub async fn get_flags(
     }))
 }
 
+async fn ensure_not_self_warning(
+    state: &AppState,
+    gid: u64,
+    staff_uid: u64,
+    existing: &db::warnings::WarningRow,
+    action_verb: &str,
+) -> Result<(), ApiError> {
+    if staff_uid == 0 || existing.user_id != Some(staff_uid as i64) {
+        return Ok(());
+    }
+    if state.config.bot_owner_ids.contains(&staff_uid) {
+        return Ok(());
+    }
+    let is_guild_owner = state
+        .discord_handle()
+        .await
+        .and_then(|h| {
+            h.cache
+                .guild(GuildId::new(gid))
+                .map(|g| g.owner_id.get() == staff_uid)
+        })
+        .unwrap_or(false);
+    if is_guild_owner {
+        return Ok(());
+    }
+    Err(ApiError::with_code(
+        StatusCode::FORBIDDEN,
+        "self_warning_forbidden",
+        format!(
+            "You cannot {action_verb} your own warning. Ask another moderator or admin to review it."
+        ),
+    ))
+}
+
 pub async fn resolve_flag(
     ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
@@ -167,6 +203,9 @@ pub async fn resolve_flag(
         .map_err(|err| internal_db_error("get_warning_by_id", err))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Flag or warning not found."))?;
 
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    ensure_not_self_warning(&state, gid, staff_uid, &existing, "resolve").await?;
+
     if !existing.is_active {
         return Err(ApiError::with_code(
             StatusCode::CONFLICT,
@@ -182,7 +221,6 @@ pub async fn resolve_flag(
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, 300));
 
-    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let updated = db::warnings::resolve_warning(
         &state.pool,
         gid,
@@ -237,6 +275,15 @@ pub async fn resolve_flag(
         None,
     )
     .await;
+
+    if let Some(handle) = state.discord_handle().await {
+        sync_resolved_mod_log_button(
+            &handle.http,
+            &existing,
+            format!("Resolved by {}", staff.display_name),
+        )
+        .await;
+    }
 
     let active_count = db::warnings::count_active_flags(&state.pool, gid)
         .await
@@ -304,7 +351,7 @@ pub async fn reopen_flag(
     )
     .await;
 
-    post_dashboard_flag_log(
+    if let Some((ch_id, msg_id)) = post_dashboard_flag_log(
         &state,
         gid,
         format!("🔁 {kind} #{flag_id} Reopened (Dashboard)"),
@@ -317,7 +364,17 @@ pub async fn reopen_flag(
         None,
         Some(flag_id),
     )
-    .await;
+    .await
+    {
+        let _ = db::warnings::set_warning_log_message(
+            &state.pool,
+            gid,
+            flag_id,
+            ch_id.get(),
+            msg_id.get(),
+        )
+        .await;
+    }
 
     let active_count = db::warnings::count_active_flags(&state.pool, gid)
         .await
@@ -341,6 +398,13 @@ pub async fn delete_flag(
         ));
     };
 
+    let existing = db::warnings::get_warning_by_id(&state.pool, gid, flag_id)
+        .await
+        .map_err(|err| internal_db_error("get_warning_by_id", err))?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Flag or warning not found."))?;
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    ensure_not_self_warning(&state, gid, staff_uid, &existing, "delete").await?;
+
     let deleted = db::warnings::soft_delete_warning(&state.pool, gid, flag_id)
         .await
         .map_err(|err| internal_db_error("soft_delete_warning", err))?
@@ -353,7 +417,6 @@ pub async fn delete_flag(
     };
     let target_uid = deleted.user_id.and_then(from_db_id).map(|n| n.get());
     let target_cid = deleted.channel_id.and_then(from_db_id).map(|n| n.get());
-    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let _ = db::moderation::record_action(
         &state.pool,
         gid,
@@ -379,6 +442,15 @@ pub async fn delete_flag(
         None,
     )
     .await;
+
+    if let Some(handle) = state.discord_handle().await {
+        sync_resolved_mod_log_button(
+            &handle.http,
+            &deleted,
+            format!("Deleted by {}", staff.display_name),
+        )
+        .await;
+    }
 
     let active_count = db::warnings::count_active_flags(&state.pool, gid)
         .await
@@ -411,10 +483,11 @@ async fn post_dashboard_flag_log(
     original_reason: &str,
     note: Option<&str>,
     resolve_button_flag_id: Option<i64>,
-) {
-    let Some(handle) = state.discord_handle().await else {
-        return;
-    };
+) -> Option<(
+    serenity::model::id::ChannelId,
+    serenity::model::id::MessageId,
+)> {
+    let handle = state.discord_handle().await?;
     let mut card = ModLogCard::new(title, color).field(actor_label, actor_name.to_string());
     if let Some(uid) = target_uid {
         card = card.field("Member", format!("<@{uid}>"));
@@ -429,5 +502,5 @@ async fn post_dashboard_flag_log(
     if let Some(fid) = resolve_button_flag_id {
         card = card.button(resolve_item_button(fid, target_uid.is_some()));
     }
-    send_mod_log_v2(&handle.http, state, GuildId::new(gid), card).await;
+    send_mod_log_v2(&handle.http, state, GuildId::new(gid), card).await
 }

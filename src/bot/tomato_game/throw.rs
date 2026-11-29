@@ -106,6 +106,15 @@ pub async fn tomato(
     #[autocomplete = "autocomplete_tomato_items"]
     item: Option<String>,
 ) -> Result<(), BotError> {
+    execute_tomato_throw(ctx, target, item).await
+}
+
+/// Shared tomato throw execution used by `/tomato` and the `🍅 Toss Tomato` user context menu.
+pub(crate) async fn execute_tomato_throw(
+    ctx: BotContext<'_>,
+    target: Member,
+    item: Option<String>,
+) -> Result<(), BotError> {
     if !ensure_configured_guild(ctx).await? {
         return Ok(());
     }

@@ -4,20 +4,19 @@ use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
     Color, ComponentInteraction, ComponentInteractionCollector, ComponentInteractionDataKind,
-    CreateAllowedMentions, CreateComponent, CreateSelectMenu, CreateSelectMenuKind,
-    CreateSelectMenuOption, GuildId, ModalInteraction,
+    CreateAllowedMentions, GenericChannelId, ModalInteraction, User,
 };
 use tracing::warn;
 
 use crate::bot::ui::{
-    PendingModal, V2_COLLECTOR_MAX_SECS, container, defer_modal_ephemeral, divider,
-    edit_v2_deferred, pagination_row, reply_modal_ephemeral, revoked_access_card, safe_v2_text,
-    select_row, send_v2_deferred, spawn_ephemeral_click_notice, text, update_v2_component,
+    PendingModal, V2_COLLECTOR_MAX_SECS, defer_modal_ephemeral, edit_v2_deferred,
+    reply_modal_ephemeral, revoked_access_card, send_v2_deferred, spawn_ephemeral_click_notice,
+    update_v2_component,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::warnings::{FlagType, WarningFilter, WarningRow};
-use crate::serde_snowflake::{format_discord_timestamp, truncate_chars};
+use crate::db::warnings::FlagType;
+use crate::serde_snowflake::{from_db_id, normalize_reason};
 
 use super::auth::{
     cached_user_is_staff_moderator, is_staff_moderator, member_is_staff_moderator,
@@ -27,104 +26,14 @@ use super::flag_resolve_modal::{
     ResolveSubmitOutcome, build_resolve_flag_modal, can_actor_resolve_warning,
     execute_resolve_flag_modal,
 };
+use super::flags_render::{FlagsControls, FlagsQueryContext, FlagsViewFilter, render_flags_card};
+use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2};
 use super::warnings::WarningSeverity;
 
-const FLAGS_PER_PAGE: i64 = 10;
+pub use super::flags_render::{FlagScopeFilter, FlagStatusFilter};
+
 const FLAGS_COLLECTOR_IDLE_SECS: u64 = 120;
 const FLAGS_MODAL_WAIT_SECS: u64 = 120;
-
-#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
-pub enum FlagStatusFilter {
-    #[name = "Active Only"]
-    Active,
-    #[name = "Resolved Only"]
-    Resolved,
-    #[name = "All"]
-    All,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FlagsViewFilter {
-    active_only: Option<bool>,
-    severity: Option<&'static str>,
-}
-
-impl FlagsViewFilter {
-    fn key(self) -> &'static str {
-        match (self.active_only, self.severity) {
-            (Some(true), Some("red")) => "active_red",
-            (Some(true), Some("yellow")) => "active_yellow",
-            (Some(true), _) => "active_all",
-            (Some(false), _) => "resolved_all",
-            (None, Some("red")) => "all_red",
-            (None, Some("yellow")) => "all_yellow",
-            (None, _) => "all_all",
-        }
-    }
-
-    fn from_key(key: &str) -> Self {
-        match key {
-            "active_red" => Self {
-                active_only: Some(true),
-                severity: Some("red"),
-            },
-            "active_yellow" => Self {
-                active_only: Some(true),
-                severity: Some("yellow"),
-            },
-            "resolved_all" => Self {
-                active_only: Some(false),
-                severity: None,
-            },
-            "all_red" => Self {
-                active_only: None,
-                severity: Some("red"),
-            },
-            "all_yellow" => Self {
-                active_only: None,
-                severity: Some("yellow"),
-            },
-            "all_all" => Self {
-                active_only: None,
-                severity: None,
-            },
-            _ => Self {
-                active_only: Some(true),
-                severity: None,
-            },
-        }
-    }
-
-    fn accent(self) -> Color {
-        match (self.active_only, self.severity) {
-            (Some(false), _) => Color::DARK_GREEN,
-            (_, Some("yellow")) => Color::from_rgb(250, 204, 21),
-            (Some(true), _) => Color::RED,
-            _ => Color::from_rgb(59, 130, 246),
-        }
-    }
-
-    fn heading(self) -> &'static str {
-        match self.key() {
-            "active_red" => "Active Red Flags",
-            "active_yellow" => "Active Yellow Flags",
-            "resolved_all" => "Resolved Flags & Warnings",
-            "all_red" => "All Red Flags & Warnings",
-            "all_yellow" => "All Yellow Flags & Warnings",
-            "all_all" => "All Flags & Warnings",
-            _ => "Active Flags & Warnings",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct FlagsControls<'a> {
-    filter_id: &'a str,
-    resolve_id: &'a str,
-    prev_id: &'a str,
-    ind_id: &'a str,
-    next_id: &'a str,
-}
 
 enum FlagsLoopEvent {
     Component(ComponentInteraction),
@@ -133,162 +42,19 @@ enum FlagsLoopEvent {
     Stop,
 }
 
-async fn render_flags_card<'a>(
-    pool: &sqlx::SqlitePool,
-    guild_id: GuildId,
-    filter: FlagsViewFilter,
-    page: i64,
-    controls: Option<FlagsControls<'_>>,
-) -> Result<(Vec<CreateComponent<'a>>, i64, i64, Vec<WarningRow>), BotError> {
-    let (_, total) = db::warnings::list_warnings_filtered(
-        pool,
-        guild_id.get(),
-        &WarningFilter {
-            active_only: filter.active_only,
-            severity: filter.severity,
-            limit: 1,
-            offset: 0,
-            ..Default::default()
-        },
-    )
-    .await?;
-    let total_pages = ((total + FLAGS_PER_PAGE - 1) / FLAGS_PER_PAGE).max(1);
-    let current_page = page.clamp(1, total_pages);
-    let offset = (current_page - 1) * FLAGS_PER_PAGE;
-
-    let (rows, _) = db::warnings::list_warnings_filtered(
-        pool,
-        guild_id.get(),
-        &WarningFilter {
-            active_only: filter.active_only,
-            severity: filter.severity,
-            limit: FLAGS_PER_PAGE,
-            offset,
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    let body = if rows.is_empty() {
-        "✅ No matching flags or warnings found!".to_string()
-    } else {
-        let joined = rows
-            .iter()
-            .map(|w| {
-                let scope = match (w.user_id, w.channel_id) {
-                    (Some(uid), Some(cid)) => format!("User <@{uid}> in <#{cid}>"),
-                    (Some(uid), None) => format!("User <@{uid}>"),
-                    (None, Some(cid)) => format!("Channel <#{cid}>"),
-                    _ => "Server".to_string(),
-                };
-                let badge = if w.warning_type.eq_ignore_ascii_case("red") {
-                    "🚨"
-                } else {
-                    "🟨"
-                };
-                let state_tag = if w.is_active { "ACTIVE" } else { "RESOLVED" };
-                let ts = format_discord_timestamp(&w.created_at);
-                format!(
-                    "{badge} **#{}** `[{state_tag}]` {scope} · by <@{}> ({ts})\n↳ {}",
-                    w.id,
-                    w.moderator_id,
-                    truncate_chars(&w.reason, 130),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        safe_v2_text(&joined, 3_200)
-    };
-
-    let mut children = vec![
-        text(format!("## 🚩 {} ({total} matching)", filter.heading())),
-        divider(),
-        text(body),
-    ];
-
-    if let Some(ctrl) = controls {
-        let cur_key = filter.key();
-        let options = vec![
-            CreateSelectMenuOption::new("🚩 Active Flags & Warnings", "active_all")
-                .default_selection(cur_key == "active_all"),
-            CreateSelectMenuOption::new("🚨 Active Red Only", "active_red")
-                .default_selection(cur_key == "active_red"),
-            CreateSelectMenuOption::new("🟨 Active Yellow Only", "active_yellow")
-                .default_selection(cur_key == "active_yellow"),
-            CreateSelectMenuOption::new("✅ Resolved Only", "resolved_all")
-                .default_selection(cur_key == "resolved_all"),
-            CreateSelectMenuOption::new("📋 All Flags & Warnings", "all_all")
-                .default_selection(cur_key == "all_all"),
-        ];
-        children.push(divider());
-        children.push(select_row(
-            CreateSelectMenu::new(
-                ctrl.filter_id.to_string(),
-                CreateSelectMenuKind::String {
-                    options: options.into(),
-                },
-            )
-            .placeholder("Filter flags & warnings..."),
-        ));
-
-        let active_opts: Vec<CreateSelectMenuOption<'a>> = rows
-            .iter()
-            .filter(|w| w.is_active)
-            .take(10)
-            .map(|w| {
-                let kind = if w.user_id.is_some() { "Warn" } else { "Flag" };
-                let sev = w.warning_type.to_uppercase();
-                CreateSelectMenuOption::new(
-                    truncate_chars(&format!("#{} [{kind} · {sev}] {}", w.id, w.reason), 95),
-                    w.id.to_string(),
-                )
-                .description("Open resolution form")
-            })
-            .collect();
-        if !active_opts.is_empty() {
-            children.push(select_row(
-                CreateSelectMenu::new(
-                    ctrl.resolve_id.to_string(),
-                    CreateSelectMenuKind::String {
-                        options: active_opts.into(),
-                    },
-                )
-                .placeholder("Resolve an active flag or warning..."),
-            ));
-        }
-
-        if total_pages > 1 {
-            children.push(pagination_row(
-                ctrl.prev_id,
-                ctrl.ind_id,
-                ctrl.next_id,
-                current_page,
-                total_pages,
-            ));
-        }
-        children.push(text(
-            "-# Pick an item above to resolve it right here, or use `/reopen-flag` · Controls expire after 2m.",
-        ));
-    } else {
-        children.push(text(format!(
-            "-# Page {current_page} of {total_pages} · Run `/flags` again for live filters."
-        )));
-    }
-
-    Ok((
-        vec![container(filter.accent(), children)],
-        current_page,
-        total_pages,
-        rows,
-    ))
-}
-
-/// Browse channel flags and member warnings with live filters and pages.
+/// Browse channel flags and member warnings with live filters, search, and inline actions.
 #[poise::command(slash_command, guild_only)]
+#[allow(clippy::too_many_arguments)]
 pub async fn flags(
     ctx: BotContext<'_>,
     #[description = "Filter by status (default: Active Only)"] status: Option<FlagStatusFilter>,
     #[description = "Filter by severity"] severity: Option<WarningSeverity>,
+    #[description = "Filter by channel flags or member warnings"] scope: Option<FlagScopeFilter>,
+    #[description = "Only show items for this member"] user: Option<User>,
+    #[description = "Only show items in this channel"] channel: Option<GenericChannelId>,
+    #[description = "Search reason text"]
+    #[max_length = 80]
+    search: Option<String>,
     #[description = "Page number (10 per page)"]
     #[min = 1]
     #[max = 100]
@@ -316,42 +82,63 @@ pub async fn flags(
             FlagStatusFilter::All => None,
         },
         severity: severity.map(|s| FlagType::from(s).as_str()),
+        scope: match scope {
+            Some(FlagScopeFilter::Channel) => Some("channel"),
+            Some(FlagScopeFilter::User) => Some("user"),
+            _ => None,
+        },
+    };
+    let query = FlagsQueryContext {
+        user_id: user.as_ref().map(|u| u.id.get()),
+        channel_id: channel.map(|c| c.get()),
+        search: search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     };
     let mut current_page = page.unwrap_or(1).clamp(1, 100);
 
     let inv_id = ctx.id();
     let filter_id = format!("flags_filter_{inv_id}");
     let resolve_id = format!("flags_resolve_{inv_id}");
+    let reopen_id = format!("flags_reopen_{inv_id}");
     let prev_id = format!("flags_prev_{inv_id}");
     let ind_id = format!("flags_ind_{inv_id}");
     let next_id = format!("flags_next_{inv_id}");
     let ctrl = FlagsControls {
         filter_id: &filter_id,
         resolve_id: &resolve_id,
+        reopen_id: &reopen_id,
         prev_id: &prev_id,
         ind_id: &ind_id,
         next_id: &next_id,
     };
 
     let state = ctx.data();
-    let (components, resolved_page, mut total_pages, mut visible_rows) =
-        render_flags_card(&state.pool, guild_id, filter, current_page, Some(ctrl)).await?;
+    let (components, resolved_page, mut total_pages, mut visible_rows) = render_flags_card(
+        &state.pool,
+        guild_id,
+        filter,
+        &query,
+        current_page,
+        Some(ctrl),
+    )
+    .await?;
     current_page = resolved_page;
 
     send_v2_deferred(ctx, components, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
-    let ids = (
+    let ids = [
         filter_id.clone(),
         resolve_id.clone(),
+        reopen_id.clone(),
         prev_id.clone(),
         next_id.clone(),
-    );
+    ];
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
-        .filter(move |i| {
-            let cid = i.data.custom_id.as_str();
-            cid == ids.0 || cid == ids.1 || cid == ids.2 || cid == ids.3
-        })
+        .filter(move |i| ids.iter().any(|id| id == i.data.custom_id.as_str()))
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
 
@@ -389,13 +176,12 @@ pub async fn flags(
                     );
                     continue;
                 }
-                let still_mod = comp.guild_id == Some(guild_id)
-                    && resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref())
-                        .await
-                        .is_some_and(|m| {
-                            member_is_staff_moderator(ctx.cache(), guild_id, &m, &state)
-                        });
-                if !still_mod {
+                let live_actor =
+                    resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
+                let Some(actor) = live_actor
+                    .filter(|_| comp.guild_id == Some(guild_id))
+                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+                else {
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
                         comp,
@@ -403,7 +189,7 @@ pub async fn flags(
                     );
                     revoked = true;
                     break;
-                }
+                };
 
                 idle_deadline =
                     tokio::time::Instant::now() + Duration::from_secs(FLAGS_COLLECTOR_IDLE_SECS);
@@ -451,11 +237,69 @@ pub async fn flags(
                     continue;
                 }
 
-                if cid == filter_id {
+                let mut reopened_log: Option<(i64, ModLogCard)> = None;
+                if cid == reopen_id {
+                    let selected_id = match &comp.data.kind {
+                        ComponentInteractionDataKind::StringSelect { values } => {
+                            values.first().and_then(|v| v.parse::<i64>().ok())
+                        }
+                        _ => None,
+                    };
+                    let Some(fid) = selected_id else {
+                        continue;
+                    };
+                    let Some(row) = visible_rows
+                        .iter()
+                        .find(|r| r.id == fid && !r.is_active)
+                        .cloned()
+                    else {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            "That item is already open.",
+                        );
+                        continue;
+                    };
+                    if db::warnings::reopen_warning(&state.pool, guild_id.get(), fid)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        let (kind, kind_lower) = if row.user_id.is_some() {
+                            ("Warning", "warning")
+                        } else {
+                            ("Flag", "flag")
+                        };
+                        let target_uid = row.user_id.and_then(from_db_id).map(|n| n.get());
+                        let target_cid = row.channel_id.and_then(from_db_id).map(|n| n.get());
+                        let _ = db::moderation::record_action(
+                            &state.pool,
+                            guild_id.get(),
+                            "flag_reopened",
+                            target_uid,
+                            target_cid,
+                            actor.user.id.get(),
+                            &format!("Reopened {kind_lower} #{fid} from /flags"),
+                        )
+                        .await;
+                        let mut log_card =
+                            ModLogCard::new(format!("🔁 {kind} #{fid} Reopened"), Color::ORANGE)
+                                .field("Reopened By", format!("<@{}>", actor.user.id.get()));
+                        if let Some(uid) = target_uid {
+                            log_card = log_card.field("Member", format!("<@{uid}>"));
+                        }
+                        if let Some(ch_id) = target_cid {
+                            log_card = log_card.field("Channel", format!("<#{ch_id}>"));
+                        }
+                        log_card = log_card
+                            .field("Original Reason", normalize_reason(&row.reason, 400))
+                            .button(resolve_item_button(fid, row.user_id.is_some()));
+                        reopened_log = Some((fid, log_card));
+                    }
+                } else if cid == filter_id {
                     if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
                         && let Some(val) = values.first()
                     {
-                        filter = FlagsViewFilter::from_key(val);
+                        filter.apply_status_key(val);
                         current_page = 1;
                     }
                 } else if cid == prev_id {
@@ -464,8 +308,15 @@ pub async fn flags(
                     current_page = (current_page + 1).min(total_pages);
                 }
 
-                match render_flags_card(&state.pool, guild_id, filter, current_page, Some(ctrl))
-                    .await
+                match render_flags_card(
+                    &state.pool,
+                    guild_id,
+                    filter,
+                    &query,
+                    current_page,
+                    Some(ctrl),
+                )
+                .await
                 {
                     Ok((updated, p, tp, rows)) => {
                         current_page = p;
@@ -487,6 +338,20 @@ pub async fn flags(
                             "Couldn't refresh the list right now. Try again in a moment.",
                         );
                     }
+                }
+
+                if let Some((fid, log_card)) = reopened_log
+                    && let Some((log_ch, log_msg)) =
+                        send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await
+                {
+                    let _ = db::warnings::set_warning_log_message(
+                        &state.pool,
+                        guild_id.get(),
+                        fid,
+                        log_ch.get(),
+                        log_msg.get(),
+                    )
+                    .await;
                 }
             }
             FlagsLoopEvent::Modal(modal_sub) => {
@@ -533,9 +398,15 @@ pub async fn flags(
                 };
                 reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
                 if should_refresh
-                    && let Ok((updated, p, tp, rows)) =
-                        render_flags_card(&state.pool, guild_id, filter, current_page, Some(ctrl))
-                            .await
+                    && let Ok((updated, p, tp, rows)) = render_flags_card(
+                        &state.pool,
+                        guild_id,
+                        filter,
+                        &query,
+                        current_page,
+                        Some(ctrl),
+                    )
+                    .await
                 {
                     current_page = p;
                     total_pages = tp;
@@ -557,7 +428,7 @@ pub async fn flags(
         )
         .await;
     } else if let Ok((final_card, _, _, _)) =
-        render_flags_card(&state.pool, guild_id, filter, current_page, None).await
+        render_flags_card(&state.pool, guild_id, filter, &query, current_page, None).await
     {
         edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     }

@@ -23,6 +23,9 @@ pub struct GuildSettingsRow {
     pub level_up_announcements: bool,
     pub sam_excluded_channel_ids: Option<String>,
     pub sam_excluded_category_ids: Option<String>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub sam_report_channel_id: Option<i64>,
+    pub sam_digest_cadence: String,
     pub cleared_fields: Option<String>,
     pub updated_at: Option<String>,
 }
@@ -48,6 +51,10 @@ impl GuildSettingsRow {
 
     pub fn excluded_sam_categories(&self) -> HashSet<u64> {
         parse_id_json_list(self.sam_excluded_category_ids.as_deref())
+    }
+
+    pub fn sam_digest_cadence_str(&self) -> &'static str {
+        normalize_sam_digest_cadence(Some(self.sam_digest_cadence.as_str()))
     }
 
     /// Resolve an optional channel ID respecting explicit admin clearing before falling back to `.env`.
@@ -91,7 +98,18 @@ pub struct UpdateGuildSettings {
     pub level_up_announcements: bool,
     pub sam_excluded_channel_ids: Option<Vec<String>>,
     pub sam_excluded_category_ids: Option<Vec<String>>,
+    pub sam_report_channel_id: Option<u64>,
+    pub sam_digest_cadence: Option<String>,
     pub cleared_fields: Vec<String>,
+}
+
+pub fn normalize_sam_digest_cadence(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).unwrap_or("off") {
+        "daily" => "daily",
+        "weekly" => "weekly",
+        "alerts_only" => "alerts_only",
+        _ => "off",
+    }
 }
 
 pub async fn get_guild_settings(
@@ -112,6 +130,8 @@ pub async fn get_guild_settings(
             CAST(level_up_announcements AS BOOLEAN) AS level_up_announcements,
             sam_excluded_channel_ids,
             sam_excluded_category_ids,
+            sam_report_channel_id,
+            COALESCE(sam_digest_cadence, 'off') AS sam_digest_cadence,
             cleared_fields,
             updated_at
         FROM guild_settings
@@ -136,6 +156,10 @@ pub async fn upsert_guild_settings(
         .sam_excluded_category_ids
         .as_ref()
         .and_then(|v| serde_json::to_string(v).ok());
+    let sam_cadence = update
+        .sam_digest_cadence
+        .as_deref()
+        .map(|s| normalize_sam_digest_cadence(Some(s)));
     let cleared_json = serde_json::to_string(&update.cleared_fields).ok();
 
     sqlx::query(
@@ -152,10 +176,12 @@ pub async fn upsert_guild_settings(
             level_up_announcements,
             sam_excluded_channel_ids,
             sam_excluded_category_ids,
+            sam_report_channel_id,
+            sam_digest_cadence,
             cleared_fields,
             updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'off'), ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         ON CONFLICT(guild_id) DO UPDATE SET
             welcome_graduation_threshold = excluded.welcome_graduation_threshold,
             welcome_wagon_report_channel_id = excluded.welcome_wagon_report_channel_id,
@@ -167,6 +193,8 @@ pub async fn upsert_guild_settings(
             level_up_announcements = excluded.level_up_announcements,
             sam_excluded_channel_ids = COALESCE(excluded.sam_excluded_channel_ids, guild_settings.sam_excluded_channel_ids),
             sam_excluded_category_ids = COALESCE(excluded.sam_excluded_category_ids, guild_settings.sam_excluded_category_ids),
+            sam_report_channel_id = excluded.sam_report_channel_id,
+            sam_digest_cadence = COALESCE(?, guild_settings.sam_digest_cadence),
             cleared_fields = excluded.cleared_fields,
             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
         "#,
@@ -182,9 +210,53 @@ pub async fn upsert_guild_settings(
     .bind(update.level_up_announcements)
     .bind(&sam_excl_ch)
     .bind(&sam_excl_cat)
+    .bind(update.sam_report_channel_id.map(|id| id as i64))
+    .bind(sam_cadence)
     .bind(&cleared_json)
+    .bind(sam_cadence)
     .execute(pool)
     .await?;
+
+    get_guild_settings(pool, guild_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// Atomically update only the SAM automated digest channel and cadence without disturbing
+/// other guild settings.
+pub async fn update_sam_digest_settings(
+    pool: &SqlitePool,
+    guild_id: u64,
+    report_channel_id: Option<u64>,
+    cadence: &str,
+) -> sqlx::Result<GuildSettingsRow> {
+    let norm = normalize_sam_digest_cadence(Some(cadence));
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE guild_settings
+        SET sam_report_channel_id = ?,
+            sam_digest_cadence = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE guild_id = ?
+        "#,
+    )
+    .bind(report_channel_id.map(|id| id as i64))
+    .bind(norm)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
 
     get_guild_settings(pool, guild_id)
         .await?

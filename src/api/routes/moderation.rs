@@ -125,6 +125,7 @@ pub async fn get_moderation_logs(
         gid,
         &ModerationLogFilter {
             action: query.action.as_deref(),
+            category: None,
             target_user_id,
             moderator_id,
             channel_id,
@@ -158,6 +159,8 @@ pub struct ChannelLockDto {
     pub locked_by: String,
     pub locked_by_name: String,
     pub locked_at: String,
+    pub unlock_at: Option<String>,
+    pub is_thread: bool,
     pub role_count: i64,
 }
 
@@ -217,6 +220,8 @@ pub async fn get_channel_locks(
             locked_by: r.locked_by.to_string(),
             locked_by_name: entities.user_name(r.locked_by),
             locked_at: r.locked_at,
+            unlock_at: r.unlock_at,
+            is_thread: r.is_thread,
             role_count: r.role_count,
         })
         .collect();
@@ -269,62 +274,154 @@ pub async fn unlock_channel(
     let bot_id = handle.cache.current_user().id;
 
     let perm_check = handle.cache.guild(guild_id).map(|guild| {
-        let Some(ch) = guild.viewable_channels.get(&target_id) else {
-            return Err((
-                StatusCode::NOT_FOUND,
-                "That channel was not found or cannot be viewed by the bot.",
-            ));
-        };
-        if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "Only text or announcement channels can be unlocked here.",
-            ));
-        }
-        if let Some(bot_member) = guild.members.get(&bot_id) {
-            let bot_perms = guild.user_permissions_in(ch, bot_member);
-            if !bot_perms.contains(
-                Permissions::VIEW_CHANNEL
-                    | Permissions::MANAGE_CHANNELS
-                    | Permissions::MANAGE_ROLES,
-            ) {
+        if let Some(ch) = guild.viewable_channels.get(&target_id) {
+            if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
                 return Err((
-                    StatusCode::BAD_GATEWAY,
-                    "The bot needs View Channel, Manage Channels, and Manage Permissions in that channel.",
+                    StatusCode::BAD_REQUEST,
+                    "Only text channels, announcement channels, or threads can be unlocked here.",
                 ));
             }
+            if let Some(bot_member) = guild.members.get(&bot_id) {
+                let bot_perms = guild.user_permissions_in(ch, bot_member);
+                if !bot_perms.contains(
+                    Permissions::VIEW_CHANNEL
+                        | Permissions::MANAGE_CHANNELS
+                        | Permissions::MANAGE_ROLES,
+                ) {
+                    return Err((
+                        StatusCode::BAD_GATEWAY,
+                        "The bot needs View Channel, Manage Channels, and Manage Permissions in that channel.",
+                    ));
+                }
+            }
+            if staff_uid > 0 && !state.config.bot_owner_ids.contains(&staff_uid) {
+                let Some(actor_member) = guild.members.get(&UserId::new(staff_uid)) else {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "Could not verify your channel permissions right now.",
+                    ));
+                };
+                let user_perms = guild.user_permissions_in(ch, actor_member);
+                let is_mod_role = actor_member
+                    .roles
+                    .iter()
+                    .any(|r| state.config.flag_moderator_role_ids.contains(&r.get()))
+                    || guild
+                        .member_permissions(actor_member)
+                        .contains(Permissions::MODERATE_MEMBERS);
+                let can_manage = guild.owner_id == actor_member.user.id
+                    || user_perms.administrator()
+                    || (user_perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_CHANNELS)
+                        && (user_perms.contains(Permissions::MANAGE_ROLES) || is_mod_role));
+                if !can_manage {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "You need Manage Channels and Manage Permissions (or a Moderator role) in that channel to unlock it.",
+                    ));
+                }
+            }
+            return Ok(Some(format!("#{}", ch.base.name)));
         }
-        if staff_uid > 0 && !state.config.bot_owner_ids.contains(&staff_uid) {
-            let Some(actor_member) = guild.members.get(&UserId::new(staff_uid)) else {
+        if let Some(th) = guild.threads.iter().find(|t| t.id.get() == target_id.get()) {
+            let Some(parent) = guild.viewable_channels.get(&th.parent_id) else {
                 return Err((
-                    StatusCode::FORBIDDEN,
-                    "Could not verify your channel permissions right now.",
+                    StatusCode::NOT_FOUND,
+                    "Could not inspect that thread's parent channel.",
                 ));
             };
-            let user_perms = guild.user_permissions_in(ch, actor_member);
-            let is_mod_role = actor_member
-                .roles
-                .iter()
-                .any(|r| state.config.flag_moderator_role_ids.contains(&r.get()))
-                || guild
-                    .member_permissions(actor_member)
-                    .contains(Permissions::MODERATE_MEMBERS);
-            let can_manage = guild.owner_id == actor_member.user.id
-                || user_perms.administrator()
-                || (user_perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_CHANNELS)
-                    && (user_perms.contains(Permissions::MANAGE_ROLES) || is_mod_role));
-            if !can_manage {
+            if let Some(bot_member) = guild.members.get(&bot_id)
+                && !guild
+                    .user_permissions_in(parent, bot_member)
+                    .contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_THREADS)
+            {
                 return Err((
-                    StatusCode::FORBIDDEN,
-                    "You need Manage Channels and Manage Permissions (or a Moderator role) in that channel to unlock it.",
+                    StatusCode::BAD_GATEWAY,
+                    "The bot needs View Channel and Manage Threads in that thread's channel.",
                 ));
             }
+            if staff_uid > 0 && !state.config.bot_owner_ids.contains(&staff_uid) {
+                let Some(actor_member) = guild.members.get(&UserId::new(staff_uid)) else {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "Could not verify your thread permissions right now.",
+                    ));
+                };
+                let perms = guild.user_permissions_in(parent, actor_member);
+                if !(guild.owner_id == actor_member.user.id
+                    || perms.administrator()
+                    || perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_THREADS))
+                {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "You need Manage Threads permission in that channel to unlock this thread.",
+                    ));
+                }
+            }
+            return Ok(Some(format!("🧵 {}", th.base.name)));
         }
-        Ok(format!("#{}", ch.base.name))
+        Ok(None)
     });
 
     let channel_name = match perm_check {
-        Some(Ok(name)) => name,
+        Some(Ok(Some(name))) => name,
+        Some(Ok(None)) => match handle.http.get_channel(target_id.widen()).await {
+            Ok(serenity::all::Channel::GuildThread(th)) if th.base.guild_id == guild_id => {
+                let thread_perm = handle.cache.guild(guild_id).map(|guild| {
+                    let Some(parent) = guild.viewable_channels.get(&th.parent_id) else {
+                        return Err((
+                            StatusCode::NOT_FOUND,
+                            "Could not inspect that thread's parent channel.",
+                        ));
+                    };
+                    if let Some(bot_member) = guild.members.get(&bot_id)
+                        && !guild
+                            .user_permissions_in(parent, bot_member)
+                            .contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_THREADS)
+                    {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            "The bot needs View Channel and Manage Threads in that thread's channel.",
+                        ));
+                    }
+                    if staff_uid > 0 && !state.config.bot_owner_ids.contains(&staff_uid) {
+                        let Some(actor_member) = guild.members.get(&UserId::new(staff_uid)) else {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                "Could not verify your thread permissions right now.",
+                            ));
+                        };
+                        let perms = guild.user_permissions_in(parent, actor_member);
+                        if !(guild.owner_id == actor_member.user.id
+                            || perms.administrator()
+                            || perms
+                                .contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_THREADS))
+                        {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                "You need Manage Threads permission in that channel to unlock this thread.",
+                            ));
+                        }
+                    }
+                    Ok(format!("🧵 {}", th.base.name))
+                });
+                match thread_perm {
+                    Some(Ok(name)) => name,
+                    Some(Err((status, msg))) => return Err(ApiError::new(status, msg)),
+                    None => {
+                        return Err(ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Server channel cache is temporarily unavailable.",
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "That channel or thread was not found or cannot be viewed by the bot.",
+                ));
+            }
+        },
         Some(Err((status, msg))) => return Err(ApiError::new(status, msg)),
         None => {
             return Err(ApiError::new(

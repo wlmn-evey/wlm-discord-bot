@@ -1,8 +1,9 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, ComponentInteraction, CreateAllowedMentions, CreateInteractionResponse,
+    ChannelId, Color, ComponentInteraction, CreateAllowedMentions, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateModal, CreateRadioGroupOption, EditInteractionResponse,
-    EditMessage, GuildId, InputTextStyle, Message, MessageFlags, ModalInteraction, UserId,
+    EditMessage, GuildId, InputTextStyle, Message, MessageFlags, MessageId, ModalInteraction,
+    UserId,
 };
 use tracing::{error, warn};
 
@@ -63,6 +64,27 @@ async fn disable_resolve_button_on_message(
         }
         let _ = msg.clone().edit(http, edit).await;
     }
+}
+
+/// Sync (disable) the persisted `#mod-log` Resolve button for a warning/flag when it is resolved
+/// or deleted from `/flags`, `/resolve-flag`, `/delwarn`, `/dossier`, or the Web Dashboard.
+pub async fn sync_resolved_mod_log_button(
+    http: &serenity::Http,
+    row: &WarningRow,
+    label: impl Into<String>,
+) {
+    let (Some(ch_raw), Some(msg_raw)) = (
+        row.log_channel_id.and_then(from_db_id),
+        row.log_message_id.and_then(from_db_id),
+    ) else {
+        return;
+    };
+    let ch_id = ChannelId::new(ch_raw.get());
+    let msg_id = MessageId::new(msg_raw.get());
+    let Ok(msg) = ch_id.widen().message(http, msg_id).await else {
+        return;
+    };
+    disable_resolve_button_on_message(http, &msg, row.id, label.into()).await;
 }
 
 /// Build the Modals V2 resolve dialog for any active flag or warning row (shared by `#mod-log`
@@ -212,14 +234,19 @@ pub(super) async fn execute_resolve_flag_modal(
     )
     .await;
 
+    let resolved_label = format!("Resolved ({outcome_label}) by {}", actor.display_name());
+    let mut synced_source_msg_id: Option<u64> = None;
     if update_source_message && let Some(msg) = modal_sub.message.as_ref() {
-        disable_resolve_button_on_message(
-            &ctx.http,
-            msg,
-            flag_id,
-            format!("Resolved ({outcome_label}) by {}", actor.display_name()),
-        )
-        .await;
+        synced_source_msg_id = Some(msg.id.get());
+        disable_resolve_button_on_message(&ctx.http, msg, flag_id, resolved_label.clone()).await;
+    }
+    if existing
+        .log_message_id
+        .and_then(from_db_id)
+        .map(|n| n.get())
+        != synced_source_msg_id
+    {
+        sync_resolved_mod_log_button(&ctx.http, &existing, resolved_label).await;
     }
 
     let mut card = ModLogCard::new(format!("✅ {kind} #{flag_id} Resolved"), Color::DARK_GREEN)
