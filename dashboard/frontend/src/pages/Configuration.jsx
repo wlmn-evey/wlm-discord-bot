@@ -8,6 +8,9 @@ function Configuration() {
     pronoun_regex: '\\(.*\\/.*\\)',
     gsheet_spreadsheet_id: '',
     gsheet_worksheet_name: 'Channel Scores',
+    mod_log_channel_id: '',
+    level_up_channel_id: '',
+    level_up_announcements: true,
   });
   const [meta, setMeta] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -29,6 +32,9 @@ function Configuration() {
           pronoun_regex: cfg.pronoun_regex ?? '\\(.*\\/.*\\)',
           gsheet_spreadsheet_id: cfg.gsheet_spreadsheet_id ?? '',
           gsheet_worksheet_name: cfg.gsheet_worksheet_name ?? 'Channel Scores',
+          mod_log_channel_id: cfg.mod_log_channel_id ?? '',
+          level_up_channel_id: cfg.level_up_channel_id ?? '',
+          level_up_announcements: cfg.level_up_announcements ?? true,
         });
       } catch (e) {
         if (active) setError(e.message);
@@ -56,9 +62,22 @@ function Configuration() {
           pronoun_regex: form.pronoun_regex.trim(),
           gsheet_spreadsheet_id: form.gsheet_spreadsheet_id.trim() || null,
           gsheet_worksheet_name: form.gsheet_worksheet_name.trim(),
+          mod_log_channel_id: form.mod_log_channel_id.trim() || null,
+          level_up_channel_id: form.level_up_channel_id.trim() || null,
+          level_up_announcements: Boolean(form.level_up_announcements),
         }),
       });
       setMeta(updated);
+      setForm({
+        welcome_graduation_threshold: updated.welcome_graduation_threshold ?? 50,
+        welcome_wagon_report_channel_id: updated.welcome_wagon_report_channel_id ?? '',
+        pronoun_regex: updated.pronoun_regex ?? '\\(.*\\/.*\\)',
+        gsheet_spreadsheet_id: updated.gsheet_spreadsheet_id ?? '',
+        gsheet_worksheet_name: updated.gsheet_worksheet_name ?? 'Channel Scores',
+        mod_log_channel_id: updated.mod_log_channel_id ?? '',
+        level_up_channel_id: updated.level_up_channel_id ?? '',
+        level_up_announcements: updated.level_up_announcements ?? true,
+      });
       setSavedNotice('Settings saved to database and applied immediately.');
     } catch (e) {
       setError(e.message);
@@ -75,8 +94,23 @@ function Configuration() {
     );
   }
 
+  if (!meta) {
+    return (
+      <main className="flex-1 p-8 space-y-4">
+        <h1 className="text-3xl font-bold text-white">Configuration</h1>
+        <p className="text-red-400">Could not load configuration: {error || 'Unknown error'}</p>
+        <button
+          onClick={() => window.location.reload()}
+          className="bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold px-4 py-2 rounded"
+        >
+          Retry
+        </button>
+      </main>
+    );
+  }
+
   return (
-    <main className="flex-1 p-8 space-y-6 max-w-4xl">
+    <main className="flex-1 p-6 md:p-8 space-y-6 max-w-4xl">
       <h1 className="text-3xl font-bold text-white">Configuration</h1>
 
       {savedNotice && (
@@ -96,36 +130,82 @@ function Configuration() {
       >
         <h2 className="text-lg font-semibold text-white">Runtime Guild Settings</h2>
 
-        <div>
-          <label className="block text-sm text-gray-300 mb-1">
-            Welcome Wagon Graduation Threshold (messages)
-          </label>
-          <input
-            type="number"
-            min="1"
-            required
-            value={form.welcome_graduation_threshold}
-            onChange={(e) =>
-              setForm((prev) => ({ ...prev, welcome_graduation_threshold: e.target.value }))
-            }
-            className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white"
-          />
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-sm text-gray-300 mb-1">
+              Welcome Wagon Graduation Threshold (messages)
+            </label>
+            <input
+              type="number"
+              min="1"
+              required
+              value={form.welcome_graduation_threshold}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, welcome_graduation_threshold: e.target.value }))
+              }
+              className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm text-gray-300 mb-1">
+              Welcome Wagon Report Channel ID (optional)
+            </label>
+            <input
+              type="text"
+              value={form.welcome_wagon_report_channel_id}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, welcome_wagon_report_channel_id: e.target.value }))
+              }
+              placeholder="Discord channel snowflake ID"
+              className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white font-mono"
+            />
+          </div>
         </div>
 
-        <div>
-          <label className="block text-sm text-gray-300 mb-1">
-            Welcome Wagon Daily Report Channel ID (optional)
-          </label>
-          <input
-            type="text"
-            value={form.welcome_wagon_report_channel_id}
-            onChange={(e) =>
-              setForm((prev) => ({ ...prev, welcome_wagon_report_channel_id: e.target.value }))
-            }
-            placeholder="Discord channel snowflake ID"
-            className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white font-mono"
-          />
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-sm text-gray-300 mb-1">
+              Moderation Log Channel ID (optional)
+            </label>
+            <input
+              type="text"
+              value={form.mod_log_channel_id}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, mod_log_channel_id: e.target.value }))
+              }
+              placeholder="Channel for /warn, /flag, /timeout, /kick, /ban logs"
+              className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm text-gray-300 mb-1">
+              Level-Up Announcement Channel ID (optional)
+            </label>
+            <input
+              type="text"
+              value={form.level_up_channel_id}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, level_up_channel_id: e.target.value }))
+              }
+              placeholder="Blank = announce in the active channel"
+              className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white font-mono"
+            />
+          </div>
         </div>
+
+        <label className="inline-flex items-center gap-2.5 text-sm text-gray-200 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={form.level_up_announcements}
+            onChange={(e) =>
+              setForm((prev) => ({ ...prev, level_up_announcements: e.target.checked }))
+            }
+            className="rounded border-gray-600 bg-gray-900 text-indigo-500"
+          />
+          Enable XP level-up announcements in Discord
+        </label>
 
         <div>
           <label className="block text-sm text-gray-300 mb-1">Pronoun Validation Regex</label>

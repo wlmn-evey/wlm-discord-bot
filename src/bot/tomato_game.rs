@@ -1,21 +1,26 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use rand::Rng;
 use serenity::{
-    ButtonStyle, Color, ComponentInteractionCollector, CreateActionRow, CreateButton, CreateEmbed,
-    CreateInteractionResponse, CreateInteractionResponseMessage, Member, Message, ReactionType,
+    ButtonStyle, Color, ComponentInteractionCollector, CreateActionRow, CreateAllowedMentions,
+    CreateButton, CreateEmbed, CreateInteractionResponse, CreateInteractionResponseMessage,
+    CreateMessage, Member, Message, ReactionType,
 };
 use tracing::{info, warn};
 
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::tomato::{DailyClaimResult, LootboxPurchaseResult, TomatoStatField};
+use crate::db::tomato::{
+    CoinTransferResult, DailyClaimResult, LootboxPurchaseResult, TomatoStatField,
+};
 use crate::state::AppState;
 
 const LOOTBOX_COST: i64 = 100;
 const GOLDEN_BONUS_COINS: i64 = 25;
+const TOMATO_MSG_COOLDOWN_SECS: u64 = 45;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum TomatoChoice {
@@ -64,7 +69,7 @@ fn roll_chance(probability: f64) -> bool {
 }
 
 /// Claim your starter pack of 5 Regular Tomatoes.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn claim(ctx: BotContext<'_>) -> Result<(), BotError> {
     let claimed =
         db::tomato::claim_starter_tomatoes(&ctx.data().pool, ctx.author().id.get()).await?;
@@ -79,7 +84,7 @@ pub async fn claim(ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 /// Claim your daily Tomato Coins (every 22 hours).
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
     let reward_roll = roll_range(50, 150);
     let outcome = db::tomato::process_daily_claim(
@@ -108,12 +113,15 @@ pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 /// Check your Tomato Coin balance.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
-    let stats = db::tomato::get_or_create_stats(&ctx.data().pool, ctx.author().id.get()).await?;
+    let coins = db::tomato::get_stats(&ctx.data().pool, ctx.author().id.get())
+        .await?
+        .map(|s| s.coins)
+        .unwrap_or(0);
     ctx.send(
         poise::CreateReply::default()
-            .content(format!("💰 You have {} Tomato Coins.", stats.coins))
+            .content(format!("💰 You have {coins} Tomato Coins."))
             .ephemeral(true),
     )
     .await?;
@@ -121,7 +129,7 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 /// Buy a tomato lootbox for 100 Tomato Coins.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only, user_cooldown = 3)]
 pub async fn lootbox(ctx: BotContext<'_>) -> Result<(), BotError> {
     let chosen_item = roll_lootbox_item();
     let result = db::tomato::purchase_lootbox(
@@ -134,9 +142,13 @@ pub async fn lootbox(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     match result {
         LootboxPurchaseResult::Purchased { new_balance } => {
-            ctx.say(format!(
-                "You open the lootbox and find... a **{chosen_item}**! It has been added to your inventory. (Remaining balance: {new_balance} coins)"
-            ))
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!(
+                        "You open the lootbox and find... a **{chosen_item}**! It has been added to your inventory. (Remaining balance: {new_balance} coins)"
+                    ))
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
             .await?;
         }
         LootboxPurchaseResult::InsufficientFunds { current_balance } => {
@@ -154,7 +166,7 @@ pub async fn lootbox(ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 /// Check your tomato inventory.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let inv = db::tomato::get_inventory(&ctx.data().pool, ctx.author().id.get()).await?;
@@ -173,13 +185,18 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
         .description(description)
         .color(Color::DARK_GREEN);
 
-    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
-        .await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .ephemeral(true)
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+    .await?;
     Ok(())
 }
 
 /// Pelt another member with a tomato from your inventory!
-#[poise::command(slash_command, guild_only)]
+#[poise::command(slash_command, guild_only, user_cooldown = 5)]
 pub async fn tomato(
     ctx: BotContext<'_>,
     #[description = "Who do you want to throw a tomato at?"] target: Member,
@@ -222,19 +239,22 @@ pub async fn tomato(
         return Ok(());
     }
 
-    db::tomato::increment_stat(
-        &ctx.data().pool,
-        thrower.id.get(),
-        TomatoStatField::TomatoesThrown,
-        1,
-    )
-    .await?;
-
     // Rotten Tomato 10% backfire
     if matches!(item_choice, TomatoChoice::Rotten) && roll_chance(0.10) {
-        ctx.say(format!(
-            "🤢 Oh no! Your {item_name} was so rotten it fell apart in your hand! You've made a mess of yourself."
-        ))
+        db::tomato::increment_stat(
+            &ctx.data().pool,
+            thrower.id.get(),
+            TomatoStatField::TomatoesThrown,
+            1,
+        )
+        .await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "🤢 Oh no! Your {item_name} was so rotten it fell apart in your hand! You've made a mess of yourself."
+                ))
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
         .await?;
         return Ok(());
     }
@@ -251,35 +271,40 @@ pub async fn tomato(
         target.display_name()
     );
 
-    let reply_handle = ctx
+    // Pre-register the collector stream BEFORE sending the message so instant target clicks can never be missed.
+    let mut collector_stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .custom_ids(vec![dodge_id])
+        .timeout(Duration::from_secs(15))
+        .stream();
+
+    let reply_handle = match ctx
         .send(
             poise::CreateReply::default()
                 .content(announcement)
-                .components(vec![CreateActionRow::Buttons(vec![button])]),
+                .components(vec![CreateActionRow::Buttons(vec![button])])
+                .allowed_mentions(CreateAllowedMentions::new()),
         )
-        .await?;
-
-    let msg_id = reply_handle.message().await?.id;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    let mut dodged = false;
-
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break;
+        .await
+    {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = db::tomato::add_to_inventory(&ctx.data().pool, thrower.id.get(), item_name, 1)
+                .await;
+            return Err(err.into());
         }
-        let remaining = deadline - now;
+    };
 
-        let interaction = ComponentInteractionCollector::new(ctx.serenity_context())
-            .message_id(msg_id)
-            .custom_ids(vec![dodge_id.clone()])
-            .timeout(remaining)
-            .await;
+    let _ = db::tomato::increment_stat(
+        &ctx.data().pool,
+        thrower.id.get(),
+        TomatoStatField::TomatoesThrown,
+        1,
+    )
+    .await;
 
-        let Some(comp) = interaction else {
-            break;
-        };
-
+    let mut dodged = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while let Ok(Some(comp)) = tokio::time::timeout_at(deadline, collector_stream.next()).await {
         if comp.user.id != target.user.id {
             let _ = comp
                 .create_response(
@@ -294,8 +319,7 @@ pub async fn tomato(
             continue;
         }
 
-        dodged = true;
-        let _ = comp
+        match comp
             .create_response(
                 ctx.http(),
                 CreateInteractionResponse::UpdateMessage(
@@ -305,11 +329,20 @@ pub async fn tomato(
                             target.display_name(),
                             thrower.display_name()
                         ))
-                        .components(vec![]),
+                        .components(vec![])
+                        .allowed_mentions(CreateAllowedMentions::new()),
                 ),
             )
-            .await;
-        break;
+            .await
+        {
+            Ok(()) => {
+                dodged = true;
+                break;
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to update message on dodge click");
+            }
+        }
     }
 
     if dodged {
@@ -367,7 +400,8 @@ pub async fn tomato(
                 ctx,
                 poise::CreateReply::default()
                     .content(hit_message)
-                    .components(vec![]),
+                    .components(vec![])
+                    .allowed_mentions(CreateAllowedMentions::new()),
             )
             .await
         {
@@ -381,6 +415,7 @@ pub async fn tomato(
 /// View the tomato game leaderboards.
 #[poise::command(
     slash_command,
+    guild_only,
     subcommands("thrown", "landed", "hit", "dodged"),
     subcommand_required
 )]
@@ -389,25 +424,25 @@ pub async fn tomatoleaderboard(_ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 /// Top 10 tomato throwers.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn thrown(ctx: BotContext<'_>) -> Result<(), BotError> {
     send_leaderboard(ctx, TomatoStatField::TomatoesThrown, "Most Tomatoes Thrown").await
 }
 
 /// Top 10 most accurate throwers.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn landed(ctx: BotContext<'_>) -> Result<(), BotError> {
     send_leaderboard(ctx, TomatoStatField::TomatoesLanded, "Most Tomatoes Landed").await
 }
 
 /// Top 10 most pelted members.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn hit(ctx: BotContext<'_>) -> Result<(), BotError> {
     send_leaderboard(ctx, TomatoStatField::TimesHit, "Most Times Hit").await
 }
 
 /// Top 10 best dodgers.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn dodged(ctx: BotContext<'_>) -> Result<(), BotError> {
     send_leaderboard(ctx, TomatoStatField::TomatoesDodged, "Most Tomatoes Dodged").await
 }
@@ -445,13 +480,147 @@ async fn send_leaderboard(
         .description(description)
         .color(Color::RED);
 
-    ctx.send(poise::CreateReply::default().embed(embed)).await?;
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+    .await?;
     Ok(())
 }
 
-/// Grant occasional coin or free lootbox rewards for active guild chatting (5+ words).
+/// View your (or another member's) detailed Tomato Game statistics.
+#[poise::command(slash_command, guild_only)]
+pub async fn tomatostats(
+    ctx: BotContext<'_>,
+    #[description = "Member whose tomato stats to inspect (defaults to yourself)"] member: Option<
+        Member,
+    >,
+) -> Result<(), BotError> {
+    let (uid, display_name, avatar) = match &member {
+        Some(m) => (m.user.id.get(), m.display_name().to_string(), m.face()),
+        None => (
+            ctx.author().id.get(),
+            ctx.author().display_name().to_string(),
+            ctx.author().face(),
+        ),
+    };
+
+    // Read-only lookup: inspecting a bot or non-player never creates an empty player row.
+    let stats = db::tomato::get_stats(&ctx.data().pool, uid).await?;
+    let inv = db::tomato::get_inventory(&ctx.data().pool, uid).await?;
+    let total_tomatoes: i64 = inv.iter().map(|i| i.quantity).sum();
+
+    let (coins, thrown, landed, dodged, times_hit) = stats
+        .map(|s| {
+            (
+                s.coins,
+                s.tomatoes_thrown,
+                s.tomatoes_landed,
+                s.tomatoes_dodged,
+                s.times_hit,
+            )
+        })
+        .unwrap_or((0, 0, 0, 0, 0));
+
+    let accuracy = if thrown > 0 {
+        format!("{:.1}%", (landed as f64 / thrown as f64) * 100.0)
+    } else {
+        "—".to_string()
+    };
+
+    let embed = CreateEmbed::new()
+        .title(format!("🍅 {display_name}'s Tomato Stats"))
+        .thumbnail(avatar)
+        .color(Color::RED)
+        .field("Tomato Coins", format!("💰 {coins}"), true)
+        .field("Tomatoes in Bag", format!("🎒 {total_tomatoes}"), true)
+        .field("Accuracy", accuracy, true)
+        .field("Thrown", thrown.to_string(), true)
+        .field("Landed", landed.to_string(), true)
+        .field("Dodged", dodged.to_string(), true)
+        .field("Times Hit", times_hit.to_string(), true);
+
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Gift Tomato Coins to another member.
+#[poise::command(slash_command, guild_only, user_cooldown = 5)]
+pub async fn give(
+    ctx: BotContext<'_>,
+    #[description = "Member to receive Tomato Coins"] recipient: Member,
+    #[description = "Amount of Tomato Coins to send"]
+    #[min = 1]
+    amount: i64,
+) -> Result<(), BotError> {
+    if recipient.user.id == ctx.author().id {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("You can't send coins to yourself!")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if recipient.user.bot {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Bots don't need Tomato Coins!")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    match db::tomato::transfer_coins(
+        &ctx.data().pool,
+        ctx.author().id.get(),
+        recipient.user.id.get(),
+        amount,
+    )
+    .await?
+    {
+        CoinTransferResult::Transferred { sender_balance, .. } => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!(
+                        "💸 **{}** sent **{amount} Tomato Coins** to **{}**! (Remaining balance: {sender_balance} coins)",
+                        ctx.author().display_name(),
+                        recipient.display_name()
+                    ))
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await?;
+        }
+        CoinTransferResult::InsufficientFunds { sender_balance } => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!(
+                        "You don't have enough coins! You currently have {sender_balance} Tomato Coins."
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Grant occasional coin or free lootbox rewards for active chatting in the configured guild (5+ words, 45s cooldown).
 pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppState) {
-    if message.author.bot || message.guild_id.is_none() {
+    if message.author.bot {
+        return;
+    }
+    let Some(guild_id) = message.guild_id else {
+        return;
+    };
+    if state.config.guild_id != Some(guild_id.get()) {
         return;
     }
     if message.content.split_whitespace().count() < 5 {
@@ -459,6 +628,14 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     }
 
     let user_id = message.author.id.get();
+    let now_inst = Instant::now();
+    if let Some(last) = state.tomato_msg_cooldowns.get(&user_id)
+        && now_inst.duration_since(*last) < Duration::from_secs(TOMATO_MSG_COOLDOWN_SECS)
+    {
+        return;
+    }
+    state.tomato_msg_cooldowns.insert(user_id, now_inst);
+
     let next_gap = roll_range(15, 30);
 
     let progress = match db::tomato::record_activity_message(&state.pool, user_id, next_gap).await {
@@ -506,7 +683,16 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         )
     };
 
-    match message.channel_id.say(&ctx.http, notification).await {
+    match message
+        .channel_id
+        .send_message(
+            &ctx.http,
+            CreateMessage::new()
+                .content(notification)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await
+    {
         Ok(sent) => {
             let http = ctx.http.clone();
             let shutdown = state.shutdown.clone();

@@ -1,6 +1,9 @@
 pub mod activity;
 pub mod graduations;
+pub mod levels;
+pub mod moderation;
 pub mod sam;
+pub mod sessions;
 pub mod settings;
 pub mod tomato;
 pub mod warnings;

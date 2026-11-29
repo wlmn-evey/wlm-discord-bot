@@ -1,33 +1,46 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Routes, Route } from 'react-router-dom';
+import { Routes, Route, Navigate } from 'react-router-dom';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import Dashboard from './pages/Dashboard';
 import WelcomeWagon from './pages/WelcomeWagon';
+import Moderation from './pages/Moderation';
 import SamReports from './pages/SamReports';
+import Community from './pages/Community';
 import Configuration from './pages/Configuration';
 import ConfigError from './components/ConfigError';
-import { apiFetch, apiUrl } from './api';
+import { apiFetch, apiUrl, setUnauthorizedHandler } from './api';
 
 function App() {
   const [status, setStatus] = useState(null);
   const [user, setUser] = useState(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const authErrorParam = new URLSearchParams(window.location.search).get('auth_error');
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setUser(null);
+      setSessionExpired(true);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
 
   const loadBootstrap = useCallback(async () => {
     try {
       setLoading(true);
       setError(null);
-      const statusData = await apiFetch('/api/status');
+      const statusData = await apiFetch('/api/status', { suppressUnauthorized: true });
       setStatus(statusData);
 
       if ((statusData.missing_config || []).length === 0) {
         try {
-          const me = await apiFetch('/api/auth/me');
+          const me = await apiFetch('/api/auth/me', { suppressUnauthorized: true });
           setUser(me);
+          setSessionExpired(false);
         } catch (authErr) {
           if (authErr.status === 401) {
             setUser(null);
@@ -50,9 +63,11 @@ function App() {
 
   const handleLogout = async () => {
     try {
-      await apiFetch('/api/auth/logout', { method: 'POST' });
-    } finally {
+      await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
       setUser(null);
+      setSessionExpired(false);
+    } catch (e) {
+      setError(`Sign-out failed: ${e.message}`);
     }
   };
 
@@ -91,9 +106,14 @@ function App() {
         <div className="bg-gray-800 border border-gray-700 rounded-xl shadow-xl p-8 max-w-md w-full text-center">
           <h1 className="text-2xl font-bold mb-2">WLM Staff Dashboard</h1>
           <p className="text-gray-400 mb-6">
-            Sign in with your Discord staff account to manage Welcome Wagon, SAM Reports, and bot settings.
+            Sign in with your Discord staff account to manage Welcome Wagon, Moderation, SAM Reports, and bot settings.
           </p>
 
+          {sessionExpired && (
+            <div className="mb-4 p-3 rounded bg-yellow-900/50 border border-yellow-600 text-yellow-200 text-sm">
+              Your session expired. Please sign in again.
+            </div>
+          )}
           {authErrorParam === 'unauthorized' && (
             <div className="mb-4 p-3 rounded bg-red-900/50 border border-red-500 text-red-200 text-sm">
               Your Discord account does not have a configured staff role in this server.
@@ -102,6 +122,11 @@ function App() {
           {authErrorParam === 'cancelled' && (
             <div className="mb-4 p-3 rounded bg-yellow-900/50 border border-yellow-600 text-yellow-200 text-sm">
               Discord sign-in was cancelled.
+            </div>
+          )}
+          {authErrorParam === 'oauth_failed' && (
+            <div className="mb-4 p-3 rounded bg-red-900/50 border border-red-500 text-red-200 text-sm">
+              Discord authentication failed or expired. Please try signing in again.
             </div>
           )}
 
@@ -131,9 +156,14 @@ function App() {
 
   return (
     <div className="flex h-screen bg-gray-900 text-white overflow-hidden">
-      <Sidebar />
+      <Sidebar mobileOpen={mobileMenuOpen} onClose={() => setMobileMenuOpen(false)} />
       <div className="flex flex-col flex-1 min-w-0">
-        <Header status={status} user={user} onLogout={handleLogout} />
+        <Header
+          status={status}
+          user={user}
+          onLogout={handleLogout}
+          onOpenMenu={() => setMobileMenuOpen(true)}
+        />
         {status && !status.logged_in && (
           <div className="bg-yellow-900/60 border-b border-yellow-700 px-6 py-2 text-sm text-yellow-200">
             Bot is currently disconnected from Discord.
@@ -144,8 +174,11 @@ function App() {
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/welcome-wagon" element={<WelcomeWagon />} />
+            <Route path="/moderation" element={<Moderation />} />
             <Route path="/sam-reports" element={<SamReports />} />
+            <Route path="/community" element={<Community />} />
             <Route path="/configuration" element={<Configuration />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </div>
       </div>

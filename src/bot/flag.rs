@@ -2,30 +2,11 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateEmbed, CreateMessage, UserId};
 use tracing::{error, warn};
 
+use crate::bot::moderation::{is_staff_moderator, send_mod_log};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::warnings::FlagType;
-
-async fn is_flag_moderator(ctx: BotContext<'_>) -> bool {
-    let Some(guild_id) = ctx.guild_id() else {
-        return false;
-    };
-    let Some(member) = ctx.author_member().await else {
-        return false;
-    };
-
-    let is_admin = ctx
-        .cache()
-        .guild(guild_id)
-        .map(|g| g.member_permissions(&member).administrator())
-        .unwrap_or(false);
-    if is_admin {
-        return true;
-    }
-
-    let allowed = &ctx.data().config.flag_moderator_role_ids;
-    member.roles.iter().any(|r| allowed.contains(&r.get()))
-}
+use crate::serde_snowflake::normalize_reason;
 
 /// Issue a gentle warning to de-escalate a tense conversation.
 #[poise::command(
@@ -35,9 +16,11 @@ async fn is_flag_moderator(ctx: BotContext<'_>) -> bool {
 )]
 pub async fn yellow(
     ctx: BotContext<'_>,
-    #[description = "Internal moderation reason for logging this yellow flag"] reason: String,
+    #[description = "Internal moderation reason for logging this yellow flag"]
+    #[max_length = 450]
+    reason: String,
 ) -> Result<(), BotError> {
-    if !is_flag_moderator(ctx).await {
+    if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
                 .content("You do not have permission to use this command.")
@@ -73,17 +56,41 @@ pub async fn yellow(
         return Ok(());
     }
 
-    db::warnings::add_channel_warning(
+    let safe_reason = normalize_reason(&reason, 450);
+
+    let flag_id = db::warnings::add_channel_warning(
         &ctx.data().pool,
         guild_id.get(),
         ctx.channel_id().get(),
         ctx.author().id.get(),
-        &reason,
+        &safe_reason,
         FlagType::Yellow,
     )
     .await?;
 
-    ctx.say("Yellow flag has been raised and logged.").await?;
+    db::moderation::record_action(
+        &ctx.data().pool,
+        guild_id.get(),
+        "flag_yellow",
+        None,
+        Some(ctx.channel_id().get()),
+        ctx.author().id.get(),
+        &safe_reason,
+    )
+    .await?;
+
+    let log_embed = CreateEmbed::new()
+        .title(format!("🟨 Yellow Flag Raised (#{flag_id})"))
+        .color(Color::from_rgb(250, 204, 21))
+        .field("Channel", format!("<#{}>", ctx.channel_id().get()), true)
+        .field("Moderator", format!("<@{}>", ctx.author().id.get()), true)
+        .field("Reason", &safe_reason, false);
+    send_mod_log(ctx.http(), ctx.data(), guild_id, log_embed).await;
+
+    ctx.say(format!(
+        "Yellow flag **#{flag_id}** has been raised and logged."
+    ))
+    .await?;
     Ok(())
 }
 
@@ -95,9 +102,11 @@ pub async fn yellow(
 )]
 pub async fn red(
     ctx: BotContext<'_>,
-    #[description = "Reason for raising this urgent red flag"] reason: String,
+    #[description = "Reason for raising this urgent red flag"]
+    #[max_length = 450]
+    reason: String,
 ) -> Result<(), BotError> {
-    if !is_flag_moderator(ctx).await {
+    if !is_staff_moderator(ctx).await {
         ctx.send(
             poise::CreateReply::default()
                 .content("You do not have permission to use this command.")
@@ -133,13 +142,26 @@ pub async fn red(
         return Ok(());
     }
 
-    db::warnings::add_channel_warning(
+    let safe_reason = normalize_reason(&reason, 450);
+
+    let flag_id = db::warnings::add_channel_warning(
         &ctx.data().pool,
         guild_id.get(),
         ctx.channel_id().get(),
         ctx.author().id.get(),
-        &reason,
+        &safe_reason,
         FlagType::Red,
+    )
+    .await?;
+
+    db::moderation::record_action(
+        &ctx.data().pool,
+        guild_id.get(),
+        "flag_red",
+        None,
+        Some(ctx.channel_id().get()),
+        ctx.author().id.get(),
+        &safe_reason,
     )
     .await?;
 
@@ -155,18 +177,20 @@ pub async fn red(
     );
 
     let alert_embed = CreateEmbed::new()
-        .title("🚨 Red Flag Alert 🚨")
+        .title(format!("🚨 Red Flag Alert (#{flag_id}) 🚨"))
         .description(format!(
             "A red flag was raised in `#{channel_name}` by **{}**.",
             ctx.author().display_name()
         ))
         .color(Color::DARK_RED)
-        .field("Reason", &reason, false)
+        .field("Reason", &safe_reason, false)
         .field(
             "Jump to Channel",
             format!("[Click Here]({jump_url})"),
             false,
         );
+
+    send_mod_log(ctx.http(), ctx.data(), guild_id, alert_embed.clone()).await;
 
     let mut notified = 0usize;
     let notify_ids = ctx.data().config.flag_notify_user_ids.clone();
@@ -189,7 +213,7 @@ pub async fn red(
     }
 
     ctx.say(format!(
-        "Red flag has been raised, logged, and sent to {notified}/{} staff member(s).",
+        "Red flag **#{flag_id}** has been raised, logged, and sent to {notified}/{} staff member(s).",
         notify_ids.len()
     ))
     .await?;

@@ -1,35 +1,45 @@
 use sqlx::SqlitePool;
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct QueuedGraduation {
+    pub user_id: i64,
+    pub requested_by: Option<i64>,
+}
+
 /// Add a user to the fallback graduation queue. Returns `true` if newly inserted.
-pub async fn enqueue_graduation(pool: &SqlitePool, user_id: u64) -> sqlx::Result<bool> {
+pub async fn enqueue_graduation(
+    pool: &SqlitePool,
+    user_id: u64,
+    requested_by: Option<u64>,
+) -> sqlx::Result<bool> {
     let result = sqlx::query(
         r#"
-        INSERT OR IGNORE INTO graduation_queue (user_id)
-        VALUES (?)
+        INSERT OR IGNORE INTO graduation_queue (user_id, requested_by)
+        VALUES (?, ?)
         "#,
     )
     .bind(user_id as i64)
+    .bind(requested_by.map(|id| id as i64))
     .execute(pool)
     .await?;
 
     Ok(result.rows_affected() > 0)
 }
 
-/// Atomically drain and return all queued user IDs.
-pub async fn drain_graduation_queue(pool: &SqlitePool) -> sqlx::Result<Vec<u64>> {
-    let mut tx = pool.begin().await?;
+/// List all pending graduations without deleting them (call `remove_from_queue` only after Discord succeeds).
+pub async fn list_pending_graduations(pool: &SqlitePool) -> sqlx::Result<Vec<QueuedGraduation>> {
+    sqlx::query_as(
+        "SELECT user_id, requested_by FROM graduation_queue ORDER BY added_at ASC, user_id ASC",
+    )
+    .fetch_all(pool)
+    .await
+}
 
-    let rows: Vec<(i64,)> =
-        sqlx::query_as("SELECT user_id FROM graduation_queue ORDER BY added_at")
-            .fetch_all(&mut *tx)
-            .await?;
-
-    if !rows.is_empty() {
-        sqlx::query("DELETE FROM graduation_queue")
-            .execute(&mut *tx)
-            .await?;
-    }
-
-    tx.commit().await?;
-    Ok(rows.into_iter().map(|(id,)| id as u64).collect())
+/// Remove a single user row from the graduation queue once processed (accepts raw `i64` to clean invalid rows too).
+pub async fn remove_from_queue(pool: &SqlitePool, user_id: i64) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM graduation_queue WHERE user_id = ?")
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }

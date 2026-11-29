@@ -1,9 +1,13 @@
 use serde::Serialize;
 use sqlx::SqlitePool;
 
+use crate::serde_snowflake;
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct SamChannelReport {
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
     pub channel_id: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
     pub guild_id: i64,
     pub channel_name: String,
     pub category_name: String,

@@ -1,6 +1,8 @@
 pub mod approval;
 pub mod core;
 pub mod flag;
+pub mod levels;
+pub mod moderation;
 pub mod sam;
 pub mod tomato_game;
 pub mod welcome_wagon;
@@ -8,7 +10,7 @@ pub mod welcome_wagon;
 use std::collections::HashSet;
 
 use poise::serenity_prelude as serenity;
-use serenity::{ActivityData, FullEvent, GatewayIntents, GuildId, UserId};
+use serenity::{ActivityData, ChunkGuildFilter, FullEvent, GatewayIntents, GuildId, UserId};
 use tracing::{error, info, warn};
 
 use crate::state::{AppState, DiscordHandle};
@@ -67,15 +69,33 @@ pub async fn run_bot(state: AppState) {
                 );
 
                 if let Some(guild_id) = state.config.guild_id {
-                    poise::builtins::register_in_guild(
+                    if let Err(err) = poise::builtins::register_in_guild(
                         ctx,
                         &framework.options().commands,
                         GuildId::new(guild_id),
                     )
-                    .await?;
-                    info!(guild_id, "Registered guild slash commands");
+                    .await
+                    {
+                        state
+                            .mark_bot_error(format!(
+                                "Failed to register guild slash commands: {err}"
+                            ))
+                            .await;
+                        return Err(err.into());
+                    }
+                    info!(
+                        guild_id,
+                        commands = framework.options().commands.len(),
+                        "Registered guild slash commands"
+                    );
+                } else if let Err(err) =
+                    poise::builtins::register_globally(ctx, &framework.options().commands).await
+                {
+                    state
+                        .mark_bot_error(format!("Failed to register global slash commands: {err}"))
+                        .await;
+                    return Err(err.into());
                 } else {
-                    poise::builtins::register_globally(ctx, &framework.options().commands).await?;
                     info!("Registered global slash commands");
                 }
 
@@ -143,21 +163,45 @@ pub async fn run_bot(state: AppState) {
 
 pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
     vec![
+        // Core
+        core::help(),
         core::ping(),
         core::about(),
         core::serverinfo(),
+        core::sync(),
         core::shutdown(),
+        // Approval & Pronouns
+        approval::pronouns(),
+        approval::setup_waiting_room(),
+        // Welcome Wagon
         welcome_wagon::newmembers(),
         welcome_wagon::graduate(),
+        // Moderation & Flags
         flag::yellow(),
         flag::red(),
+        moderation::warn(),
+        moderation::warnings(),
+        moderation::flags(),
+        moderation::resolve_flag(),
+        moderation::timeout(),
+        moderation::kick(),
+        moderation::ban(),
+        moderation::note(),
+        moderation::notes(),
+        // Levels & XP
+        levels::rank(),
+        levels::leaderboard(),
+        // SAM
         sam::sam_update(),
+        // Tomato Game
         tomato_game::claim(),
         tomato_game::daily(),
         tomato_game::balance(),
         tomato_game::lootbox(),
         tomato_game::inventory(),
         tomato_game::tomato(),
+        tomato_game::tomatostats(),
+        tomato_game::give(),
         tomato_game::tomatoleaderboard(),
     ]
 }
@@ -168,14 +212,65 @@ async fn handle_event(
     state: &AppState,
 ) -> Result<(), BotError> {
     match event {
+        FullEvent::GuildCreate { guild, .. } => {
+            // Hydrate offline members for guilds >= 250 members so Welcome Wagon, Pronouns & OAuth cache stay complete.
+            if state.config.guild_id == Some(guild.id.get()) {
+                info!(
+                    guild_id = guild.id.get(),
+                    "Requesting full guild member chunk"
+                );
+                ctx.shard
+                    .chunk_guild(guild.id, None, false, ChunkGuildFilter::None, None);
+            }
+        }
         FullEvent::GuildMemberAddition { new_member } => {
             approval::on_member_join(ctx, new_member, state).await;
+        }
+        FullEvent::GuildMemberRemoval { guild_id, user, .. } => {
+            if state.config.guild_id == Some(guild_id.get()) {
+                let _ =
+                    crate::db::sessions::revoke_all_user_sessions(&state.pool, user.id.get()).await;
+            }
+        }
+        FullEvent::GuildBanAddition {
+            guild_id,
+            banned_user,
+            ..
+        } => {
+            if state.config.guild_id == Some(guild_id.get()) {
+                let _ = crate::db::sessions::revoke_all_user_sessions(
+                    &state.pool,
+                    banned_user.id.get(),
+                )
+                .await;
+            }
         }
         FullEvent::GuildMemberUpdate {
             old_if_available,
             new: Some(after),
             ..
         } => {
+            if state.config.guild_id == Some(after.guild_id.get()) {
+                let updated_caps = ctx.cache.guild(after.guild_id).map(|guild| {
+                    crate::api::auth::capabilities_from_member(&guild, after, &state.config)
+                });
+                if let Some(caps) = updated_caps {
+                    let uid = after.user.id.get();
+                    if !caps.has_any_staff_access() {
+                        let _ =
+                            crate::db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
+                    } else {
+                        let _ = crate::db::sessions::update_user_session_capabilities(
+                            &state.pool,
+                            uid,
+                            caps.is_admin,
+                            caps.is_moderator,
+                            caps.is_welcome_wagon,
+                        )
+                        .await;
+                    }
+                }
+            }
             approval::on_member_update(ctx, old_if_available.as_ref(), after, state).await;
         }
         FullEvent::InteractionCreate { interaction } => {
@@ -183,6 +278,7 @@ async fn handle_event(
         }
         FullEvent::Message { new_message } => {
             welcome_wagon::on_message(new_message, state).await;
+            levels::on_message(ctx, new_message, state).await;
             tomato_game::on_message(ctx, new_message, state).await;
         }
         _ => {}
@@ -193,6 +289,9 @@ async fn handle_event(
 
 async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotError>) {
     match error {
+        poise::FrameworkError::Setup { error, .. } => {
+            error!(error = %error, "Poise framework setup failed");
+        }
         poise::FrameworkError::Command { error, ctx, .. } => {
             error!(
                 command = %ctx.command().qualified_name,

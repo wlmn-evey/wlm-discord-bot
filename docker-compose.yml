@@ -10,7 +10,23 @@ services:
       STATIC_FRONTEND_DIR: /app/dashboard/frontend/dist
       DATABASE_URL: sqlite:///app/data/bot.db?mode=rwc
       LOG_DIR: /app/data
+    # Bind to localhost by default; place nginx/Caddy/Cloudflare Tunnel in front for TLS.
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
-      - ./data:/app/data
+      # Named volume inherits UID 10001 ownership from the image's /app/data automatically.
+      - wlm-data:/app/data
+      # Optional: mount a GCP service account key read-only if using Google Sheets sync:
+      # - ./gcp_service_account.json:/app/data/gcp_service_account.json:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
+
+volumes:
+  wlm-data:

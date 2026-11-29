@@ -9,8 +9,12 @@ anyhow = "1"
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie-signed"] }
 chrono = { version = "0.4", features = ["serde"] }
+cookie = "0.18"
+dashmap = "6"
 dotenvy = "0.15"
+futures-util = "0.3"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+percent-encoding = "2"
 poise = { version = "0.7", features = ["collector"] }
 rand = "0.9"
 regex = "1"
@@ -30,6 +34,7 @@ serenity = { version = "0.12", default-features = false, features = [
     "rustls_backend",
     "utils",
 ] }
+sha2 = "0.10"
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "chrono"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

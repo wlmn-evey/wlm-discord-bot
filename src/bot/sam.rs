@@ -1,16 +1,27 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use poise::serenity_prelude as serenity;
 use serenity::{Cache, ChannelId, ChannelType, GetMessages, GuildId, Http, Permissions, RoleId};
+use thiserror::Error;
 use tracing::{error, info, warn};
 
 use crate::bot::{BotContext, BotError};
+use crate::config::is_valid_spreadsheet_id;
 use crate::db;
 use crate::db::sam::{SamChannelReport, UpsertSamReport};
 use crate::integrations::sheets::GoogleSheetsClient;
 use crate::state::AppState;
+
+#[derive(Debug, Error)]
+pub enum SamError {
+    #[error("A SAM channel appraisal is already in progress.")]
+    AlreadyRunning,
+    #[error("{0}")]
+    Other(#[from] anyhow::Error),
+}
 
 #[derive(Debug, Clone)]
 pub struct ChannelScoreInputs {
@@ -64,27 +75,44 @@ struct ChannelSnapshot {
     permissions_ok: bool,
 }
 
-/// Appraise every text channel in the configured guild, persist results to SQLite,
-/// and optionally push them to Google Sheets if credentials and a spreadsheet ID are configured.
+/// Appraise every bot-accessible text channel in the configured guild, persist results to SQLite,
+/// and optionally push them to Google Sheets if credentials and a valid spreadsheet ID are configured.
 pub async fn run_sam_appraisal(
     http: &Http,
     cache: &Cache,
     state: &AppState,
-) -> anyhow::Result<SamAppraisalOutcome> {
+) -> Result<SamAppraisalOutcome, SamError> {
+    let _guard = state
+        .sam_lock
+        .try_lock()
+        .map_err(|_| SamError::AlreadyRunning)?;
+
     let Some(guild_id_raw) = state.config.guild_id else {
-        anyhow::bail!("GUILD_ID is not configured");
+        return Err(SamError::Other(anyhow::anyhow!(
+            "GUILD_ID is not configured"
+        )));
     };
     let guild_id = GuildId::new(guild_id_raw);
     let everyone_role = RoleId::new(guild_id_raw);
+    let bot_user_id = cache.current_user().id;
 
-    // Snapshot text channels from cache without holding DashMap locks across awaits.
+    // Snapshot only text channels the bot can actually read (prevents private-channel leakage & false 0s).
     let snapshots: Vec<ChannelSnapshot> = cache
         .guild(guild_id)
         .map(|guild| {
+            let bot_member = guild.members.get(&bot_user_id);
             let mut list: Vec<ChannelSnapshot> = guild
                 .channels
                 .values()
                 .filter(|c| matches!(c.kind, ChannelType::Text | ChannelType::News))
+                .filter(|c| match bot_member {
+                    Some(bm) => {
+                        let perms = guild.user_permissions_in(c, bm);
+                        perms
+                            .contains(Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY)
+                    }
+                    None => true,
+                })
                 .map(|c| {
                     let category_name = c
                         .parent_id
@@ -115,13 +143,26 @@ pub async fn run_sam_appraisal(
             list.sort_by_key(|c| c.name.to_lowercase());
             list
         })
-        .ok_or_else(|| anyhow::anyhow!("Guild {guild_id_raw} is not currently cached"))?;
+        .ok_or_else(|| {
+            SamError::Other(anyhow::anyhow!(
+                "Guild {guild_id_raw} is not currently cached"
+            ))
+        })?;
 
     let fourteen_days_ago = Utc::now() - ChronoDuration::days(14);
     let mut upserts = Vec::with_capacity(snapshots.len());
     let mut active_ids = Vec::with_capacity(snapshots.len());
 
     for snap in snapshots {
+        // Skip channels where Discord rejects read access dynamically
+        let messages = match snap.id.messages(http, GetMessages::new().limit(100)).await {
+            Ok(msgs) => msgs,
+            Err(err) => {
+                warn!(channel = %snap.name, error = %err, "Skipping inaccessible channel during SAM appraisal");
+                continue;
+            }
+        };
+
         active_ids.push(snap.id.get());
 
         let has_pinned_messages = match snap.id.pins(http).await {
@@ -132,21 +173,11 @@ pub async fn run_sam_appraisal(
             }
         };
 
-        let (message_count_14d, last_message_at) =
-            match snap.id.messages(http, GetMessages::new().limit(100)).await {
-                Ok(messages) => {
-                    let last = messages.first().and_then(|m| m.timestamp.to_rfc3339());
-                    let count = messages
-                        .iter()
-                        .filter(|m| *m.timestamp > fourteen_days_ago)
-                        .count() as i64;
-                    (count, last)
-                }
-                Err(err) => {
-                    warn!(channel = %snap.name, error = %err, "Could not read history for channel");
-                    (0, None)
-                }
-            };
+        let last_message_at = messages.first().and_then(|m| m.timestamp.to_rfc3339());
+        let message_count_14d = messages
+            .iter()
+            .filter(|m| *m.timestamp > fourteen_days_ago)
+            .count() as i64;
 
         let naming_convention_ok = snap.name.contains('-') || snap.name.contains('_');
         let moderation_actions_14d = db::warnings::count_channel_warnings_since(
@@ -155,7 +186,8 @@ pub async fn run_sam_appraisal(
             snap.id.get(),
             fourteen_days_ago,
         )
-        .await?;
+        .await
+        .map_err(|e| SamError::Other(e.into()))?;
 
         let (health_score, is_underutilized) = compute_health_score(&ChannelScoreInputs {
             has_topic: snap.has_topic,
@@ -183,16 +215,21 @@ pub async fn run_sam_appraisal(
             updated_at: Utc::now().to_rfc3339(),
         };
 
-        db::sam::upsert_report(&state.pool, &report).await?;
+        db::sam::upsert_report(&state.pool, &report)
+            .await
+            .map_err(|e| SamError::Other(e.into()))?;
         upserts.push(report);
     }
 
-    db::sam::delete_stale_channels(&state.pool, guild_id_raw, &active_ids).await?;
+    db::sam::delete_stale_channels(&state.pool, guild_id_raw, &active_ids)
+        .await
+        .map_err(|e| SamError::Other(e.into()))?;
 
-    // Optional Google Sheets sync
     let (sheets_synced, sheets_error) = try_sync_google_sheets(state, guild_id_raw, &upserts).await;
 
-    let reports = db::sam::list_reports(&state.pool, guild_id_raw).await?;
+    let reports = db::sam::list_reports(&state.pool, guild_id_raw)
+        .await
+        .map_err(|e| SamError::Other(e.into()))?;
     info!(
         channels = reports.len(),
         sheets_synced, "Completed SAM channel appraisal"
@@ -203,6 +240,27 @@ pub async fn run_sam_appraisal(
         sheets_synced,
         sheets_error,
     })
+}
+
+async fn get_or_init_sheets_client(
+    state: &AppState,
+    sa_path: &str,
+) -> anyhow::Result<Arc<GoogleSheetsClient>> {
+    {
+        let guard = state.sheets_client.read().await;
+        if let Some((cached_path, client)) = guard.as_ref()
+            && cached_path == sa_path
+        {
+            return Ok(client.clone());
+        }
+    }
+
+    let client = Arc::new(GoogleSheetsClient::from_file(state.http_client.clone(), sa_path).await?);
+    {
+        let mut guard = state.sheets_client.write().await;
+        *guard = Some((sa_path.to_string(), client.clone()));
+    }
+    Ok(client)
 }
 
 async fn try_sync_google_sheets(
@@ -231,6 +289,13 @@ async fn try_sync_google_sheets(
         return (false, None);
     };
 
+    if !is_valid_spreadsheet_id(sheet_id) {
+        return (
+            false,
+            Some("Configured Google Spreadsheet ID is invalid.".to_string()),
+        );
+    }
+
     if !Path::new(sa_path).is_file() {
         info!(
             path = sa_path,
@@ -239,7 +304,7 @@ async fn try_sync_google_sheets(
         return (false, None);
     }
 
-    match GoogleSheetsClient::from_file(state.http_client.clone(), sa_path).await {
+    match get_or_init_sheets_client(state, sa_path).await {
         Ok(client) => match client
             .sync_channel_reports(sheet_id, &worksheet_name, reports)
             .await
@@ -247,12 +312,20 @@ async fn try_sync_google_sheets(
             Ok(()) => (true, None),
             Err(err) => {
                 error!(error = %err, "Google Sheets sync failed");
-                (false, Some(err.to_string()))
+                (
+                    false,
+                    Some("Google Sheets sync failed (see server logs for details).".to_string()),
+                )
             }
         },
         Err(err) => {
             error!(error = %err, "Failed to initialize Google Sheets client");
-            (false, Some(err.to_string()))
+            (
+                false,
+                Some(
+                    "Google Sheets credentials could not be loaded (see server logs).".to_string(),
+                ),
+            )
         }
     }
 }
@@ -288,15 +361,16 @@ pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     match run_sam_appraisal(ctx.http(), ctx.cache(), ctx.data()).await {
         Ok(outcome) => {
-            let sheet_note = if outcome.sheets_synced {
-                " and synced to Google Sheets"
-            } else if let Some(err) = outcome.sheets_error {
+            if let Some(err) = outcome.sheets_error {
                 ctx.say(format!(
-                    "⚠️ Appraised **{}** channels and saved to dashboard, but Google Sheets sync failed: `{err}`",
+                    "⚠️ Appraised **{}** channels and saved to dashboard, but Google Sheets sync failed: {err}",
                     outcome.reports.len()
                 ))
                 .await?;
                 return Ok(());
+            }
+            let sheet_note = if outcome.sheets_synced {
+                " and synced to Google Sheets"
             } else {
                 " (Google Sheets sync not configured)"
             };
@@ -307,9 +381,14 @@ pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
             ))
             .await?;
         }
+        Err(SamError::AlreadyRunning) => {
+            ctx.say("⏳ A SAM appraisal is already running—please wait a moment.")
+                .await?;
+        }
         Err(err) => {
             error!(error = %err, "Manual SAM update failed");
-            ctx.say(format!("❌ SAM update failed: `{err}`")).await?;
+            ctx.say("❌ SAM update failed—check server logs for details.")
+                .await?;
         }
     }
     Ok(())
@@ -355,17 +434,16 @@ mod tests {
         assert!(!under);
 
         let (penalized, under) = compute_health_score(&ChannelScoreInputs {
-            has_topic: false,            // -10
-            has_pinned_messages: false,  // -5
-            naming_convention_ok: false, // -5
-            permissions_ok: false,       // -20
-            message_count_14d: 3,        // -15
-            moderation_actions_14d: 2,   // -20
+            has_topic: false,
+            has_pinned_messages: false,
+            naming_convention_ok: false,
+            permissions_ok: false,
+            message_count_14d: 3,
+            moderation_actions_14d: 2,
         });
         assert_eq!(penalized, 25);
         assert!(under);
 
-        // Score never drops below zero
         let (clamped, _) = compute_health_score(&ChannelScoreInputs {
             has_topic: false,
             has_pinned_messages: false,

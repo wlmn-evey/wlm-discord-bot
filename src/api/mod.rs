@@ -3,8 +3,10 @@ pub mod routes;
 
 use std::path::PathBuf;
 
-use axum::extract::{FromRef, State};
-use axum::http::{HeaderValue, Method, header};
+use axum::extract::{FromRef, Request, State};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_extra::extract::cookie::Key;
@@ -13,6 +15,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
+use crate::api::auth::ApiError;
 use crate::state::AppState;
 
 impl FromRef<AppState> for Key {
@@ -27,10 +30,16 @@ pub struct StatusResponse {
     pub bot_tag: Option<String>,
     pub bot_id: Option<String>,
     pub started_at: String,
-    pub last_error: Option<String>,
     pub missing_config: Vec<String>,
     pub oauth_configured: bool,
     pub auth_required: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub db: &'static str,
+    pub bot_logged_in: bool,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -38,7 +47,9 @@ pub fn build_router(state: AppState) -> Router {
         .config
         .dashboard_origin
         .split(',')
-        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
+        .map(|origin| origin.trim().trim_end_matches('/'))
+        .filter(|origin| !origin.is_empty())
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
         .collect();
 
     if allowed_origins.is_empty() {
@@ -55,31 +66,47 @@ pub fn build_router(state: AppState) -> Router {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::CONTENT_TYPE, header::ACCEPT, header::AUTHORIZATION]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::AUTHORIZATION,
+            HeaderName::from_static("x-requested-with"),
+        ]);
 
     let api_router = Router::new()
-        // Public status & OAuth2 endpoints
+        // Public health, status & OAuth2 endpoints
+        .route("/health", get(get_health))
         .route("/status", get(get_status))
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))
         .route("/auth/me", get(auth::me))
         .route("/auth/logout", post(auth::logout))
-        // Staff-authenticated dashboard endpoints
+        // Staff-authenticated dashboard endpoints (tiered RBAC enforced per route)
         .route("/overview", get(routes::get_overview))
         .route("/welcome-wagon/new-members", get(routes::get_new_members))
         .route(
             "/welcome-wagon/graduate/{user_id}",
             post(routes::graduate_member),
         )
+        .route("/flags", get(routes::get_flags))
+        .route("/flags/{id}/resolve", post(routes::resolve_flag))
+        .route("/flags/{id}/reopen", post(routes::reopen_flag))
+        .route("/moderation/logs", get(routes::get_moderation_logs))
+        .route("/community/stats", get(routes::get_community_stats))
         .route("/sam/reports", get(routes::get_sam_reports))
         .route("/sam/refresh", post(routes::refresh_sam_reports))
         .route(
             "/config",
             get(routes::get_config).put(routes::update_config),
-        );
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            csrf_protection_middleware,
+        ));
 
     let mut router = Router::new()
         .nest("/api", api_router)
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
@@ -96,19 +123,233 @@ pub fn build_router(state: AppState) -> Router {
     router
 }
 
+/// CSRF guard on all mutating `/api/*` requests (`POST`, `PUT`, `PATCH`, `DELETE`):
+/// requires the non-safelisted `X-Requested-With: fetch` header (defeating simple `<form>` / `no-cors` CSRF)
+/// and verifies any `Origin` header matches configured dashboard origins.
+async fn csrf_protection_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let has_xrw = req
+            .headers()
+            .get("x-requested-with")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty());
+
+        if !has_xrw {
+            return ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Missing required X-Requested-With header.",
+            )
+            .into_response();
+        }
+
+        if let Some(origin_hdr) = req.headers().get(header::ORIGIN) {
+            let Ok(origin) = origin_hdr.to_str() else {
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Malformed Origin header blocked by CSRF policy.",
+                )
+                .into_response();
+            };
+            let require_https = state
+                .config
+                .discord_redirect_uri
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://"));
+            let request_host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok());
+            let allowed = is_allowed_origin(
+                origin,
+                &state.config.dashboard_origin,
+                request_host,
+                require_https,
+            );
+            if !allowed {
+                return ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Cross-origin request blocked by CSRF policy.",
+                )
+                .into_response();
+            }
+        }
+    }
+
+    next.run(req).await
+}
+
+fn is_allowed_origin(
+    origin: &str,
+    configured_origins: &str,
+    request_host: Option<&str>,
+    require_https: bool,
+) -> bool {
+    let normalized = origin.trim().trim_end_matches('/');
+    if configured_origins
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/'))
+        .any(|allowed| !allowed.is_empty() && allowed.eq_ignore_ascii_case(normalized))
+    {
+        return true;
+    }
+
+    // Also allow exact same-origin requests when the React SPA is served directly by Axum,
+    // enforcing valid HTTP(S) schemes (and HTTPS-only when OAuth2 redirect URI is HTTPS).
+    if let Some(host) = request_host
+        && let Ok(parsed) = url::Url::parse(normalized)
+        && let Some(origin_host) = parsed.host_str()
+    {
+        let scheme_ok = if require_https {
+            parsed.scheme() == "https"
+        } else {
+            matches!(parsed.scheme(), "http" | "https")
+        };
+        if !scheme_ok
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || (!parsed.path().is_empty() && parsed.path() != "/")
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return false;
+        }
+        let origin_authority = match parsed.port() {
+            Some(p) => format!("{origin_host}:{p}"),
+            None => origin_host.to_string(),
+        };
+        if origin_authority.eq_ignore_ascii_case(host.trim()) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Apply standard HTTP security headers to all API and static SPA responses.
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+        ),
+    );
+
+    resp
+}
+
+async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .is_ok();
+    let bot_logged_in = state.runtime.read().await.logged_in;
+
+    if db_ok {
+        (
+            StatusCode::OK,
+            Json(HealthResponse {
+                ok: true,
+                db: "ok",
+                bot_logged_in,
+            }),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse {
+                ok: false,
+                db: "error",
+                bot_logged_in,
+            }),
+        )
+    }
+}
+
 async fn get_status(State(state): State<AppState>) -> Json<StatusResponse> {
     let runtime = state.runtime.read().await;
-    let auth_required =
-        !(state.config.dashboard_allow_unauthenticated_local && state.config.is_loopback_bind());
+    let auth_required = !state.config.local_unauthenticated_bypass_enabled();
 
     Json(StatusResponse {
         logged_in: runtime.logged_in,
         bot_tag: runtime.bot_tag.clone(),
         bot_id: runtime.bot_id.clone(),
         started_at: runtime.started_at.to_rfc3339(),
-        last_error: runtime.last_error.clone(),
         missing_config: state.missing_config.clone(),
         oauth_configured: state.config.oauth_configured(),
         auth_required,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_validation_enforces_scheme_authority_and_https_mode() {
+        // Explicit configured origin match
+        assert!(is_allowed_origin(
+            "https://dash.example.com",
+            "https://dash.example.com, http://localhost:5173",
+            Some("api.example.com"),
+            true
+        ));
+        // Same-origin SPA match over HTTP in local mode
+        assert!(is_allowed_origin(
+            "http://localhost:8080",
+            "http://localhost:5173",
+            Some("localhost:8080"),
+            false
+        ));
+        // HTTPS-required mode rejects plain HTTP same-host origin
+        assert!(!is_allowed_origin(
+            "http://bot.example.com",
+            "https://dash.example.com",
+            Some("bot.example.com"),
+            true
+        ));
+        assert!(is_allowed_origin(
+            "https://bot.example.com",
+            "https://dash.example.com",
+            Some("bot.example.com"),
+            true
+        ));
+        // Reject non-HTTP(S) schemes, userinfo, and paths/queries
+        for bad in [
+            "ftp://bot.example.com",
+            "javascript://bot.example.com",
+            "https://evil@bot.example.com",
+            "https://bot.example.com/path",
+            "https://bot.example.com?x=1",
+            "null",
+        ] {
+            assert!(
+                !is_allowed_origin(
+                    bad,
+                    "https://dash.example.com",
+                    Some("bot.example.com"),
+                    false
+                ),
+                "expected origin to be rejected: {bad}"
+            );
+        }
+    }
 }

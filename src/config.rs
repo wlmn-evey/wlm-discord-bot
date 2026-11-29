@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::net::SocketAddr;
 
 use regex::Regex;
@@ -6,7 +7,7 @@ use regex::Regex;
 pub const PLACEHOLDER_ID: u64 = 1_234_567_890;
 pub const DEFAULT_PRONOUN_REGEX: &str = r"\(.*\/.*\)";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     // Discord Bot
     pub discord_bot_token: Option<String>,
@@ -43,13 +44,46 @@ pub struct AppConfig {
     pub discord_client_secret: Option<String>,
     pub discord_redirect_uri: Option<String>,
     pub session_secret: Option<String>,
-    pub dashboard_staff_role_ids: HashSet<u64>,
     pub dashboard_allow_unauthenticated_local: bool,
 
     // Optional Google Sheets Sync (SAM)
     pub gcp_service_account_path: Option<String>,
     pub gsheet_spreadsheet_id: Option<String>,
     pub gsheet_worksheet_name: String,
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppConfig")
+            .field(
+                "discord_bot_token",
+                &self.discord_bot_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("guild_id", &self.guild_id)
+            .field("bot_owner_ids", &self.bot_owner_ids)
+            .field("api_bind_addr", &self.api_bind_addr)
+            .field("dashboard_origin", &self.dashboard_origin)
+            .field("discord_client_id", &self.discord_client_id)
+            .field(
+                "discord_client_secret",
+                &self.discord_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("oauth_configured", &self.oauth_configured())
+            .finish()
+    }
+}
+
+/// Validate a Google Spreadsheet ID (`^[A-Za-z0-9_-]{10,128}$`) to prevent URL path/query injection.
+pub fn is_valid_spreadsheet_id(id: &str) -> bool {
+    let len = id.len();
+    (10..=128).contains(&len)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 impl AppConfig {
@@ -114,23 +148,13 @@ impl AppConfig {
         let discord_redirect_uri = get("DISCORD_REDIRECT_URI");
         let session_secret = get("SESSION_SECRET");
 
-        let mut dashboard_staff_role_ids: HashSet<u64> =
-            parse_id_list(get("DASHBOARD_STAFF_ROLE_IDS").as_deref())
-                .into_iter()
-                .collect();
-        if dashboard_staff_role_ids.is_empty() {
-            dashboard_staff_role_ids.extend(&flag_moderator_role_ids);
-            if let Some(ww_role) = welcome_wagon_role_id {
-                dashboard_staff_role_ids.insert(ww_role);
-            }
-        }
-
         let dashboard_allow_unauthenticated_local = get("DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
         let gcp_service_account_path = get("GCP_SERVICE_ACCOUNT_PATH");
-        let gsheet_spreadsheet_id = get("GSHEET_SPREADSHEET_ID");
+        let gsheet_spreadsheet_id =
+            get("GSHEET_SPREADSHEET_ID").filter(|id| is_valid_spreadsheet_id(id));
         let gsheet_worksheet_name =
             get("GSHEET_WORKSHEET_NAME").unwrap_or_else(|| "Channel Scores".to_string());
 
@@ -157,7 +181,6 @@ impl AppConfig {
             discord_client_secret,
             discord_redirect_uri,
             session_secret,
-            dashboard_staff_role_ids,
             dashboard_allow_unauthenticated_local,
             gcp_service_account_path,
             gsheet_spreadsheet_id,
@@ -212,11 +235,18 @@ impl AppConfig {
     pub fn is_loopback_bind(&self) -> bool {
         self.api_bind_addr.ip().is_loopback()
     }
+
+    /// True only in debug builds when explicitly enabled AND bound strictly to a loopback interface.
+    pub fn local_unauthenticated_bypass_enabled(&self) -> bool {
+        cfg!(debug_assertions)
+            && self.dashboard_allow_unauthenticated_local
+            && self.is_loopback_bind()
+    }
 }
 
 fn parse_valid_id(raw: Option<&str>) -> Option<u64> {
-    raw.and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&id| id > 0 && id != PLACEHOLDER_ID)
+    raw.and_then(|s| crate::serde_snowflake::parse_snowflake(s).ok())
+        .map(|nz| nz.get())
 }
 
 fn parse_id_list(raw: Option<&str>) -> Vec<u64> {
@@ -256,9 +286,11 @@ mod tests {
     }
 
     #[test]
-    fn valid_config_passes_validation() {
+    fn valid_config_passes_validation_and_redacts_secrets_in_debug() {
         let mut map = HashMap::new();
-        map.insert("DISCORD_BOT_TOKEN".into(), "real-token".into());
+        map.insert("DISCORD_BOT_TOKEN".into(), "super-secret-token".into());
+        map.insert("DISCORD_CLIENT_SECRET".into(), "oauth-secret".into());
+        map.insert("SESSION_SECRET".into(), "session-secret".into());
         map.insert("GUILD_ID".into(), "111111111111111111".into());
         map.insert("APPROVAL_WAITING_ROOM_CHANNEL_ID".into(), "222".into());
         map.insert("APPROVAL_UNAPPROVED_ROLE_ID".into(), "333".into());
@@ -270,19 +302,27 @@ mod tests {
 
         let cfg = AppConfig::from_map(&map);
         assert!(cfg.validate().is_empty());
-        assert_eq!(cfg.flag_moderator_role_ids.len(), 2);
-        assert!(cfg.dashboard_staff_role_ids.contains(&555));
-        assert!(cfg.dashboard_staff_role_ids.contains(&777));
+        let debug_str = format!("{cfg:?}");
+        assert!(!debug_str.contains("super-secret-token"));
+        assert!(!debug_str.contains("oauth-secret"));
+        assert!(!debug_str.contains("session-secret"));
+        assert!(debug_str.contains("[REDACTED]"));
     }
 
     #[test]
-    fn invalid_pronoun_regex_is_flagged() {
+    fn invalid_pronoun_regex_and_spreadsheet_ids_are_rejected() {
         let mut map = HashMap::new();
         map.insert("PRONOUN_REGEX".into(), "[unclosed".into());
+        map.insert("GSHEET_SPREADSHEET_ID".into(), "../etc/passwd".into());
         let cfg = AppConfig::from_map(&map);
         assert!(
             cfg.validate()
                 .contains(&"PRONOUN_REGEX (invalid regex)".to_string())
         );
+        assert!(cfg.gsheet_spreadsheet_id.is_none());
+        assert!(is_valid_spreadsheet_id(
+            "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms"
+        ));
+        assert!(!is_valid_spreadsheet_id("bad/id?foo=bar"));
     }
 }

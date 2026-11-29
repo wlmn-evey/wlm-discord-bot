@@ -1,0 +1,144 @@
+//! Safe 64-bit Discord snowflake parsing/serialization and UTF-8-safe text helpers.
+
+use std::num::NonZeroU64;
+
+use serde::Serializer;
+
+use crate::config::PLACEHOLDER_ID;
+
+pub fn serialize_i64<S>(val: &i64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&val.to_string())
+}
+
+pub fn serialize_opt_i64<S>(val: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match val {
+        Some(v) => serializer.serialize_some(&v.to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Strictly parse a Discord snowflake string into a `NonZeroU64` safe for SQLite `INTEGER` (`<= i64::MAX`)
+/// and guaranteed non-zero / non-placeholder (preventing `serenity::model::id::*::new(0)` panics).
+pub fn parse_snowflake(raw: &str) -> Result<NonZeroU64, &'static str> {
+    let trimmed = raw.trim();
+    let parsed: u64 = trimmed
+        .parse()
+        .map_err(|_| "must be a positive numeric Discord snowflake ID")?;
+    if parsed == 0 {
+        return Err("Discord snowflake ID cannot be 0");
+    }
+    if parsed == PLACEHOLDER_ID {
+        return Err("Discord snowflake ID cannot be the placeholder value");
+    }
+    if parsed > i64::MAX as u64 {
+        return Err("Discord snowflake ID exceeds valid 63-bit integer range");
+    }
+    NonZeroU64::new(parsed).ok_or("Discord snowflake ID cannot be 0")
+}
+
+/// Safely convert a stored SQLite `i64` back into a `NonZeroU64` (returns `None` for `<= 0`).
+pub fn from_db_id(raw: i64) -> Option<NonZeroU64> {
+    if raw <= 0 {
+        None
+    } else {
+        NonZeroU64::new(raw as u64)
+    }
+}
+
+/// Safely truncate a string to at most `max_chars` Unicode scalar values, appending `...` if shortened.
+pub fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    if max_chars <= 3 {
+        return input.chars().take(max_chars).collect();
+    }
+    let prefix: String = input.chars().take(max_chars - 3).collect();
+    format!("{prefix}...")
+}
+
+/// Safely keep the trailing `max_chars` Unicode scalar values of a string, prepending `...\n` if trimmed.
+pub fn tail_chars(input: &str, max_chars: usize) -> String {
+    let total = input.chars().count();
+    if total <= max_chars {
+        return input.to_string();
+    }
+    let keep = max_chars.saturating_sub(4);
+    let skip = total.saturating_sub(keep);
+    let suffix: String = input.chars().skip(skip).collect();
+    format!("...\n{suffix}")
+}
+
+/// Safely normalize a moderation reason or note: trims whitespace, falls back to
+/// `"No reason provided"` if empty (preventing Discord HTTP 400 on empty embed fields),
+/// and truncates cleanly on a UTF-8 char boundary.
+pub fn normalize_reason(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        "No reason provided".to_string()
+    } else {
+        truncate_chars(trimmed, max_chars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+
+    use super::*;
+
+    #[derive(Serialize)]
+    struct Sample {
+        #[serde(serialize_with = "super::serialize_i64")]
+        guild_id: i64,
+        #[serde(serialize_with = "super::serialize_opt_i64")]
+        channel_id: Option<i64>,
+        #[serde(serialize_with = "super::serialize_opt_i64")]
+        empty_id: Option<i64>,
+    }
+
+    #[test]
+    fn preserves_full_64bit_discord_snowflake_precision() {
+        let s = Sample {
+            guild_id: 1_382_491_029_384_756_289,
+            channel_id: Some(1_382_491_029_384_756_999),
+            empty_id: None,
+        };
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["guild_id"], "1382491029384756289");
+        assert_eq!(json["channel_id"], "1382491029384756999");
+        assert!(json["empty_id"].is_null());
+    }
+
+    #[test]
+    fn rejects_zero_placeholder_and_overflow_snowflakes() {
+        assert!(parse_snowflake("0").is_err());
+        assert!(parse_snowflake("1234567890").is_err());
+        assert!(parse_snowflake(&u64::MAX.to_string()).is_err());
+        assert!(parse_snowflake("-5").is_err());
+        assert_eq!(
+            parse_snowflake("1382491029384756289").unwrap().get(),
+            1_382_491_029_384_756_289
+        );
+        assert!(from_db_id(0).is_none());
+        assert!(from_db_id(-1).is_none());
+    }
+
+    #[test]
+    fn utf8_truncation_never_panics_on_multibyte_emojis() {
+        let emojis = "🍅✨🔥🎉".repeat(50);
+        let head = truncate_chars(&emojis, 15);
+        assert!(head.chars().count() <= 15);
+        assert!(head.ends_with("..."));
+
+        let tail = tail_chars(&emojis, 20);
+        assert!(tail.chars().count() <= 20);
+        assert!(tail.starts_with("...\n"));
+    }
+}

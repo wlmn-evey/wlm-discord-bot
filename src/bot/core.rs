@@ -1,8 +1,147 @@
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateEmbed, CreateEmbedFooter, OnlineStatus};
+use serenity::{Color, CreateEmbed, CreateEmbedFooter, GuildId, OnlineStatus};
 
 use crate::bot::{BotContext, BotError};
+use crate::serde_snowflake::truncate_chars;
+
+/// Browse all available bot commands grouped by category.
+#[poise::command(slash_command)]
+pub async fn help(
+    ctx: BotContext<'_>,
+    #[description = "Optional command name to inspect in detail"]
+    #[max_length = 64]
+    command: Option<String>,
+) -> Result<(), BotError> {
+    if let Some(cmd_name) = command {
+        let needle = cmd_name.trim().trim_start_matches('/').to_lowercase();
+        let found = ctx
+            .framework()
+            .options()
+            .commands
+            .iter()
+            .find(|c| c.name.to_lowercase() == needle);
+
+        let Some(cmd) = found else {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!(
+                        "No command found matching `/{needle}`. Use `/help` to list all commands."
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        };
+
+        let mut embed = CreateEmbed::new()
+            .title(format!("/{}", cmd.name))
+            .description(
+                cmd.description
+                    .as_deref()
+                    .unwrap_or("No description available."),
+            )
+            .color(Color::BLUE);
+
+        if !cmd.parameters.is_empty() {
+            let params = cmd
+                .parameters
+                .iter()
+                .map(|p| {
+                    let req = if p.required { "required" } else { "optional" };
+                    let desc = p.description.as_deref().unwrap_or("");
+                    format!("• `{}` ({req}) — {desc}", p.name)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            embed = embed.field("Parameters", params, false);
+        }
+
+        if !cmd.subcommands.is_empty() {
+            let subs = cmd
+                .subcommands
+                .iter()
+                .map(|s| {
+                    format!(
+                        "• `/{} {}` — {}",
+                        cmd.name,
+                        s.name,
+                        s.description.as_deref().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            embed = embed.field("Subcommands", subs, false);
+        }
+
+        ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
+    let embed = CreateEmbed::new()
+        .title("WLM Network Bot — Command Guide")
+        .description("Use `/help command:<name>` for details on any command.")
+        .color(Color::BLUE)
+        .field(
+            "🧭 Core & Profile",
+            "`/ping` · `/about` · `/serverinfo` · `/pronouns` · `/help`",
+            false,
+        )
+        .field(
+            "✨ Levels & XP",
+            "`/rank` · `/leaderboard`",
+            false,
+        )
+        .field(
+            "🍅 Tomato Game",
+            "`/claim` · `/daily` · `/balance` · `/lootbox` · `/inventory` · `/tomato` · `/tomatostats` · `/give` · `/tomatoleaderboard`",
+            false,
+        )
+        .field(
+            "👋 Welcome Wagon (Staff)",
+            "`/newmembers` · `/graduate` · `/setup-waiting-room`",
+            false,
+        )
+        .field(
+            "🛡️ Moderation & Flags (Staff)",
+            "`/yellow` · `/red` · `/flags` · `/resolve-flag` · `/warn` · `/warnings` · `/timeout` · `/kick` · `/ban` · `/note` · `/notes`",
+            false,
+        )
+        .field(
+            "⚙️ Owner Operations",
+            "`/sam-update` · `/sync` · `/shutdown`",
+            false,
+        )
+        .footer(CreateEmbedFooter::new("WLM Network Bot (Rust)"));
+
+    ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
+        .await?;
+    Ok(())
+}
+
+/// Re-register guild slash commands on demand (Bot owner only).
+#[poise::command(slash_command, owners_only)]
+pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+    let commands = &ctx.framework().options().commands;
+    if let Some(guild_id) = ctx.data().config.guild_id {
+        poise::builtins::register_in_guild(ctx.http(), commands, GuildId::new(guild_id)).await?;
+        ctx.say(format!(
+            "✅ Synced **{}** slash commands to guild `{guild_id}`.",
+            commands.len()
+        ))
+        .await?;
+    } else {
+        poise::builtins::register_globally(ctx.http(), commands).await?;
+        ctx.say(format!(
+            "✅ Synced **{}** slash commands globally.",
+            commands.len()
+        ))
+        .await?;
+    }
+    Ok(())
+}
 
 /// Check the bot's gateway responsiveness.
 #[poise::command(slash_command)]
@@ -36,7 +175,7 @@ pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
         .field("Runtime", "Rust / Poise + Serenity", true)
         .field(
             "Loaded Modules",
-            "`Core`, `MemberApproval`, `WelcomeWagon`, `Flag`, `SAM`, `TomatoGame`",
+            "`Core`, `MemberApproval`, `WelcomeWagon`, `Moderation & Flag`, `Levels`, `SAM`, `TomatoGame`",
             false,
         )
         .footer(CreateEmbedFooter::new(
@@ -179,11 +318,7 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
     }
 
     if !features.is_empty() {
-        let mut features_str = features.join(", ");
-        if features_str.len() > 1020 {
-            features_str.truncate(1017);
-            features_str.push_str("...");
-        }
+        let features_str = truncate_chars(&features.join(", "), 1020);
         embed = embed.field("Features", features_str, false);
     }
 

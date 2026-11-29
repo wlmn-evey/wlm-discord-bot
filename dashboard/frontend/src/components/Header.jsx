@@ -1,14 +1,23 @@
 import React from 'react';
+import { Bars3Icon } from '@heroicons/react/24/outline';
 
-function Header({ status, user, onLogout }) {
+function Header({ status, user, onLogout, onOpenMenu }) {
   const isOnline = Boolean(status?.logged_in);
 
   return (
-    <header className="bg-gray-800 border-b border-gray-700 text-white px-6 py-3 shadow-md flex items-center justify-between">
-      <div className="flex items-center gap-3">
-        <h1 className="text-xl font-semibold">WLM Bot Dashboard</h1>
+    <header className="bg-gray-800 border-b border-gray-700 text-white px-4 md:px-6 py-3 shadow-md flex items-center justify-between gap-4">
+      <div className="flex items-center gap-3 min-w-0">
+        <button
+          type="button"
+          onClick={onOpenMenu}
+          className="md:hidden text-gray-300 hover:text-white p-1.5 rounded hover:bg-gray-700"
+          aria-label="Open navigation menu"
+        >
+          <Bars3Icon className="h-6 w-6" />
+        </button>
+        <h1 className="text-lg md:text-xl font-semibold truncate">WLM Bot Dashboard</h1>
         <span
-          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium ${
+          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium shrink-0 ${
             isOnline
               ? 'bg-green-900/60 text-green-300 border border-green-700'
               : 'bg-red-900/60 text-red-300 border border-red-700'
@@ -22,7 +31,7 @@ function Header({ status, user, onLogout }) {
       </div>
 
       {user && (
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 shrink-0">
           {user.avatar_url && (
             <img
               src={user.avatar_url}
@@ -30,7 +39,9 @@ function Header({ status, user, onLogout }) {
               className="h-8 w-8 rounded-full border border-gray-600"
             />
           )}
-          <span className="text-sm text-gray-200 font-medium">{user.display_name}</span>
+          <span className="hidden sm:inline text-sm text-gray-200 font-medium">
+            {user.display_name}
+          </span>
           {status?.auth_required && (
             <button
               onClick={onLogout}

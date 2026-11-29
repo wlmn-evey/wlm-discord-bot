@@ -2,8 +2,11 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
+use crate::serde_snowflake;
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct TomatoStats {
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
     pub user_id: i64,
     pub tomatoes_thrown: i64,
     pub tomatoes_landed: i64,
@@ -18,9 +21,30 @@ pub struct TomatoStats {
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct TomatoInventoryItem {
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
     pub user_id: i64,
     pub item_name: String,
     pub quantity: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoinTransferResult {
+    Transferred {
+        sender_balance: i64,
+        recipient_balance: i64,
+    },
+    InsufficientFunds {
+        sender_balance: i64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct TomatoEconomySummary {
+    pub total_players: i64,
+    pub total_coins: i64,
+    pub total_thrown: i64,
+    pub total_landed: i64,
+    pub total_dodged: i64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,9 +127,8 @@ async fn ensure_stats_row(
     Ok(())
 }
 
-/// Fetch or create a user's `tomato_stats` row.
-pub async fn get_or_create_stats(pool: &SqlitePool, user_id: u64) -> sqlx::Result<TomatoStats> {
-    ensure_stats_row(pool, user_id).await?;
+/// Read-only lookup of a user's `tomato_stats` row (returns `None` if user hasn't played yet).
+pub async fn get_stats(pool: &SqlitePool, user_id: u64) -> sqlx::Result<Option<TomatoStats>> {
     sqlx::query_as(
         r#"
         SELECT
@@ -117,8 +140,16 @@ pub async fn get_or_create_stats(pool: &SqlitePool, user_id: u64) -> sqlx::Resul
         "#,
     )
     .bind(user_id as i64)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
+}
+
+/// Fetch or create a user's `tomato_stats` row.
+pub async fn get_or_create_stats(pool: &SqlitePool, user_id: u64) -> sqlx::Result<TomatoStats> {
+    ensure_stats_row(pool, user_id).await?;
+    get_stats(pool, user_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
 }
 
 /// Atomically claim the 5 starter Regular Tomatoes (once per user).
@@ -211,6 +242,11 @@ pub async fn purchase_lootbox(
     cost: i64,
     chosen_item: &str,
 ) -> sqlx::Result<LootboxPurchaseResult> {
+    if cost <= 0 {
+        return Err(sqlx::Error::Protocol(
+            "lootbox cost must be positive".into(),
+        ));
+    }
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
 
@@ -386,6 +422,9 @@ pub async fn remove_from_inventory(
     item_name: &str,
     quantity: i64,
 ) -> sqlx::Result<bool> {
+    if quantity <= 0 {
+        return Ok(false);
+    }
     let mut tx = pool.begin().await?;
 
     let updated = sqlx::query(
@@ -417,4 +456,85 @@ pub async fn remove_from_inventory(
 
     tx.commit().await?;
     Ok(true)
+}
+
+/// Atomically transfer Tomato Coins from `sender_id` to `recipient_id`.
+pub async fn transfer_coins(
+    pool: &SqlitePool,
+    sender_id: u64,
+    recipient_id: u64,
+    amount: i64,
+) -> sqlx::Result<CoinTransferResult> {
+    if amount <= 0 || sender_id == recipient_id {
+        let sender_balance = get_stats(pool, sender_id)
+            .await?
+            .map(|s| s.coins)
+            .unwrap_or(0);
+        return Ok(CoinTransferResult::InsufficientFunds { sender_balance });
+    }
+    let mut tx = pool.begin().await?;
+    ensure_stats_row(&mut *tx, sender_id).await?;
+    ensure_stats_row(&mut *tx, recipient_id).await?;
+
+    let updated = sqlx::query(
+        r#"
+        UPDATE tomato_stats
+        SET coins = coins - ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE user_id = ? AND coins >= ?
+        "#,
+    )
+    .bind(amount)
+    .bind(sender_id as i64)
+    .bind(amount)
+    .execute(&mut *tx)
+    .await?;
+
+    let (sender_balance,): (i64,) =
+        sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = ?")
+            .bind(sender_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    if updated.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(CoinTransferResult::InsufficientFunds { sender_balance });
+    }
+
+    let (recipient_balance,): (i64,) = sqlx::query_as(
+        r#"
+        UPDATE tomato_stats
+        SET coins = coins + ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE user_id = ?
+        RETURNING coins
+        "#,
+    )
+    .bind(amount)
+    .bind(recipient_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(CoinTransferResult::Transferred {
+        sender_balance,
+        recipient_balance,
+    })
+}
+
+/// Aggregate summary of the Tomato Game economy for the dashboard.
+pub async fn get_economy_summary(pool: &SqlitePool) -> sqlx::Result<TomatoEconomySummary> {
+    sqlx::query_as(
+        r#"
+        SELECT
+            COUNT(*) AS total_players,
+            COALESCE(SUM(coins), 0) AS total_coins,
+            COALESCE(SUM(tomatoes_thrown), 0) AS total_thrown,
+            COALESCE(SUM(tomatoes_landed), 0) AS total_landed,
+            COALESCE(SUM(tomatoes_dodged), 0) AS total_dodged
+        FROM tomato_stats
+        "#,
+    )
+    .fetch_one(pool)
+    .await
 }

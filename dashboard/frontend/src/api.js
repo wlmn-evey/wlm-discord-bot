@@ -1,29 +1,62 @@
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = handler;
+}
+
 export function apiUrl(path) {
   return `${API_BASE}${path}`;
 }
 
 export async function apiFetch(path, options = {}) {
+  const {
+    headers = {},
+    credentials = 'include',
+    suppressUnauthorized = false,
+    ...rest
+  } = options;
+
+  const mergedHeaders = {
+    'X-Requested-With': 'fetch',
+    ...headers,
+  };
+
+  if (
+    rest.body !== undefined &&
+    !(rest.body instanceof FormData) &&
+    !Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'content-type')
+  ) {
+    mergedHeaders['Content-Type'] = 'application/json';
+  }
+
   const response = await fetch(apiUrl(path), {
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
-    ...options,
+    ...rest,
+    credentials,
+    headers: mergedHeaders,
   });
 
   if (!response.ok) {
     let detail = response.statusText || `HTTP ${response.status}`;
-    try {
-      const data = await response.json();
-      if (data && (data.error || data.detail)) {
-        detail = data.error || data.detail;
+    const rawText = await response.text().catch(() => '');
+    if (rawText) {
+      try {
+        const data = JSON.parse(rawText);
+        if (data && (data.error || data.detail)) {
+          detail = data.error || data.detail;
+        } else {
+          detail = rawText.trim();
+        }
+      } catch {
+        detail = rawText.trim();
       }
-    } catch {
-      // Ignore JSON parse errors on non-JSON error responses
     }
+
+    if (response.status === 401 && !suppressUnauthorized && unauthorizedHandler) {
+      unauthorizedHandler(detail);
+    }
+
     const err = new Error(detail);
     err.status = response.status;
     throw err;

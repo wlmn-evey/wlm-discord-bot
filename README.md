@@ -4,13 +4,16 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
 
 ## Features
 
-- **Core Utilities**: `/ping`, `/about`, `/serverinfo`, and owner-only graceful `/shutdown`
-- **Member Approval & Pronoun Policy**: Assigns the unapproved role on join, greets new members with persistent pronoun buttons (`she/her`, `he/him`, `they/them`, `Custom` modal), approves automatically on nickname update, and runs a safe hourly compliance check (skipping bots, server owner, and higher roles)
+- **Core & Help**: `/help` (categorized command browser), `/ping`, `/about`, `/serverinfo`, owner-only `/sync` and graceful `/shutdown`
+- **Member Approval & Pronoun Policy**: Assigns the unapproved role on join, greets new members with persistent pronoun buttons (`she/her`, `he/him`, `they/them`, `Custom` modal), self-service `/pronouns`, permanent `/setup-waiting-room` panel, automatic approval on nickname update, and a safe hourly compliance loop (skipping bots, server owner, and higher roles)
 - **Welcome Wagon**: Tracks non-bot server message activity, `/newmembers`, `/graduate`, daily graduation suggestions to a configured report channel, and one-click graduation from the staff dashboard
-- **Two-Tier Channel Flagging**: `/yellow` (gentle de-escalation) and `/red` (urgent warning + instant staff DMs + SQLite audit log)
-- **SAM Channel Health Appraisal**: Daily channel health scoring (topic, pins, naming convention, announcement permissions, 14-day utilization, and moderation flags) saved to SQLite for the dashboard, with optional async Google Sheets REST v4 sync and `/sam-update`
-- **Tomato Throwing Game**: `/claim`, `/daily` (22-hour cooldown), `/balance`, `/lootbox` (atomic coin deduction), `/inventory`, `/tomato` (interactive 8-second `Dodge!` button + Rotten/Golden effects), `/tomatoleaderboard`, and persistent chat activity milestones
-- **Authenticated Staff Dashboard**: Discord OAuth2 login verified against configured server staff roles (or Server Admin / Bot Owner), with Overview, Welcome Wagon, SAM Reports, and live Configuration views
+- **Moderation & Two-Tier Flagging**:
+  - Channel flags: `/yellow` (gentle de-escalation), `/red` (urgent alert + instant staff DMs), `/flags`, `/resolve-flag`
+  - Member moderation: `/warn`, `/warnings`, `/timeout`, `/kick`, `/ban`, `/note`, `/notes` — all hierarchy-checked and recorded in SQLite audit logs + optional `mod_log_channel_id`
+- **Levels & XP**: Spam-resistant per-minute message XP, quadratic leveling curve, optional level-up announcements, `/rank`, and `/leaderboard`
+- **SAM Channel Health Appraisal**: Daily channel health scoring (topic, pins, naming convention, announcement permissions, 14-day utilization, and moderation flags) persisted in SQLite, sortable + CSV-exportable in the dashboard, with optional async Google Sheets REST v4 sync and `/sam-update`
+- **Tomato Throwing Game**: `/claim`, `/daily` (22-hour cooldown), `/balance`, `/lootbox` (atomic coin deduction), `/inventory`, `/tomato` (interactive 8-second `Dodge!` button + Rotten/Golden effects), `/tomatostats`, `/give` (atomic coin transfers), `/tomatoleaderboard`, and persistent chat activity milestones
+- **Authenticated Staff Dashboard**: Discord OAuth2 login verified against configured server staff roles (or Server Admin / Bot Owner), responsive mobile navigation, and 6 live views: **Overview**, **Welcome Wagon**, **Flags & Moderation**, **SAM Reports**, **Community & Games**, and **Configuration**
 
 ---
 
@@ -42,6 +45,7 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
    ```
    - SQLite migrations in `migrations/` run automatically on startup.
    - If required `.env` keys are missing, the Discord client skips login while the Axum server stays online so the dashboard displays the `ConfigError` screen.
+   - `GET /api/health` returns container/database liveness without exposing secrets.
 
 3. **Start the React dashboard (development mode):**
    ```bash
@@ -61,7 +65,7 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
 
 ## Optional: Google Sheets Sync for SAM
 
-SAM reports are always persisted to SQLite and viewable in the dashboard's **SAM Reports** page. To also mirror reports to a Google Sheet:
+SAM reports are always persisted to SQLite, viewable in the dashboard's **SAM Reports** page, and exportable as CSV. To also mirror reports to a Google Sheet:
 
 1. Create a Google Cloud service account with the Google Sheets API enabled and download its JSON key to `data/gcp_service_account.json`.
 2. Share your target Google Sheet with the service account's `client_email` (Editor permission).
@@ -77,7 +81,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-The container builds both the React bundle and the Rust release binary into a minimal `debian:bookworm-slim` runtime image serving the dashboard and API on port `8080` while persisting `data/bot.db` and logs on the host `./data` volume.
+The multi-stage image builds both the React bundle and the Rust release binary into a minimal `debian:bookworm-slim` container with a built-in `/api/health` `HEALTHCHECK`, serving the dashboard and API on port `8080` while persisting `bot.db` and logs in the named Docker volume `wlm-data` mounted at `/app/data`.
 
 ---
 

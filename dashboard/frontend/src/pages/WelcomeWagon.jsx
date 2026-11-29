@@ -5,7 +5,8 @@ function WelcomeWagon() {
   const [newMembers, setNewMembers] = useState([]);
   const [threshold, setThreshold] = useState(50);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [actionError, setActionError] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [notice, setNotice] = useState(null);
   const [selectedMember, setSelectedMember] = useState(null);
@@ -13,12 +14,12 @@ function WelcomeWagon() {
   const fetchNewMembers = useCallback(async () => {
     try {
       setLoading(true);
-      setError(null);
+      setLoadError(null);
       const data = await apiFetch('/api/welcome-wagon/new-members');
       setNewMembers(data.members || []);
       setThreshold(data.graduation_threshold || 50);
     } catch (e) {
-      setError(e.message);
+      setLoadError(e.message);
       console.error('Failed to fetch new members:', e);
     } finally {
       setLoading(false);
@@ -33,20 +34,19 @@ function WelcomeWagon() {
     try {
       setBusyId(member.id);
       setNotice(null);
+      setActionError(null);
       const result = await apiFetch(`/api/welcome-wagon/graduate/${member.id}`, {
         method: 'POST',
       });
       setNewMembers((prev) => prev.filter((m) => m.id !== member.id));
-      if (selectedMember?.id === member.id) {
-        setSelectedMember(null);
-      }
+      setSelectedMember((prev) => (prev?.id === member.id ? null : prev));
       setNotice(
         result.status === 'graduated'
           ? `Graduated ${member.display_name} from the New In Town program.`
           : `Queued ${member.display_name} for graduation once the bot reconnects.`
       );
     } catch (e) {
-      setError(`Failed to graduate ${member.display_name}: ${e.message}`);
+      setActionError(`Failed to graduate ${member.display_name}: ${e.message}`);
     } finally {
       setBusyId(null);
     }
@@ -83,11 +83,16 @@ function WelcomeWagon() {
           {notice}
         </div>
       )}
+      {actionError && (
+        <div className="bg-red-900/50 border border-red-600 text-red-200 px-4 py-3 rounded">
+          {actionError}
+        </div>
+      )}
 
       <div className="bg-gray-800 border border-gray-700 p-6 rounded-lg shadow-lg">
         {loading && <p className="text-white">Loading new members...</p>}
-        {error && <p className="text-red-400">Error: {error}</p>}
-        {!loading && !error && (
+        {loadError && <p className="text-red-400">Error: {loadError}</p>}
+        {!loading && !loadError && (
           <div className="overflow-x-auto">
             <table className="min-w-full text-left text-sm text-white">
               <thead className="border-b border-gray-700 text-gray-400">

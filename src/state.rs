@@ -1,15 +1,21 @@
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum_extra::extract::cookie::Key;
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use serde::Serialize;
 use serenity::cache::Cache;
 use serenity::http::Http;
+use sha2::{Digest, Sha512};
 use sqlx::SqlitePool;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::config::AppConfig;
+use crate::integrations::sheets::GoogleSheetsClient;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BotRuntimeStatus {
@@ -38,6 +44,8 @@ pub struct DiscordHandle {
     pub cache: Arc<Cache>,
 }
 
+pub type CachedSheetsClient = Option<(String, Arc<GoogleSheetsClient>)>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
@@ -48,6 +56,15 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub cookie_key: Key,
     pub shutdown: CancellationToken,
+    /// Prevents overlapping SAM channel appraisals & Google Sheets write races.
+    pub sam_lock: Arc<Mutex<()>>,
+    /// Deduplicates concurrent member approvals triggered by button + `GUILD_MEMBER_UPDATE`.
+    pub approvals_in_flight: Arc<Mutex<HashSet<u64>>>,
+    /// Fast-path in-memory cooldowns to avoid unnecessary SQLite write locks on message spam.
+    pub xp_cooldowns: Arc<DashMap<u64, Instant>>,
+    pub tomato_msg_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Cached Google Sheets client (keyed by service-account file path) so OAuth bearer tokens persist.
+    pub sheets_client: Arc<RwLock<CachedSheetsClient>>,
 }
 
 impl AppState {
@@ -58,15 +75,26 @@ impl AppState {
         shutdown: CancellationToken,
     ) -> Self {
         let cookie_key = derive_cookie_key(config.session_secret.as_deref());
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Self {
             pool,
             config,
             missing_config,
             runtime: Arc::new(RwLock::new(BotRuntimeStatus::default())),
             discord: Arc::new(RwLock::new(None)),
-            http_client: reqwest::Client::new(),
+            http_client,
             cookie_key,
             shutdown,
+            sam_lock: Arc::new(Mutex::new(())),
+            approvals_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            xp_cooldowns: Arc::new(DashMap::new()),
+            tomato_msg_cooldowns: Arc::new(DashMap::new()),
+            sheets_client: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -83,6 +111,10 @@ impl AppState {
     }
 
     pub async fn mark_bot_error(&self, err: impl Into<String>) {
+        {
+            let mut discord = self.discord.write().await;
+            *discord = None;
+        }
         let mut status = self.runtime.write().await;
         status.logged_in = false;
         status.last_error = Some(err.into());
@@ -91,15 +123,18 @@ impl AppState {
 
 fn derive_cookie_key(secret: Option<&str>) -> Key {
     match secret {
-        Some(s) if s.len() >= 64 => Key::from(s.as_bytes()),
         Some(s) if !s.is_empty() => {
-            // Expand shorter secrets deterministically via simple repeated fill so Key::from (>=64 bytes) never panics.
-            let mut bytes = Vec::with_capacity(64);
-            while bytes.len() < 64 {
-                bytes.extend_from_slice(s.as_bytes());
+            if s.len() < 32 {
+                warn!(
+                    "SESSION_SECRET is shorter than 32 bytes; generate a strong secret (e.g. `openssl rand -hex 64`) for production."
+                );
             }
-            bytes.truncate(64);
-            Key::from(&bytes)
+            // Derive a uniform 64-byte signing/encryption key via SHA-512 with domain separation.
+            let mut hasher = Sha512::new();
+            hasher.update(b"wlm-discord-bot:cookie-key:v1:");
+            hasher.update(s.as_bytes());
+            let digest = hasher.finalize();
+            Key::from(&digest[..])
         }
         _ => Key::generate(),
     }

@@ -1,16 +1,26 @@
+use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context, bail};
 use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::info;
 
+use crate::config::is_valid_spreadsheet_id;
 use crate::db::sam::UpsertSamReport;
 
 const SHEETS_SCOPE: &str = "https://www.googleapis.com/auth/spreadsheets";
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+
+/// Strict RFC 3986 unreserved-only path-segment encode set (encodes spaces as `%20`, backslashes, slashes, quotes, etc.).
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 pub const HEADER_ROW: [&str; 13] = [
     "Channel ID",
@@ -28,12 +38,22 @@ pub const HEADER_ROW: [&str; 13] = [
     "Last Updated",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ServiceAccountKey {
     client_email: String,
     private_key: String,
     #[serde(default = "default_token_uri")]
     token_uri: String,
+}
+
+impl fmt::Debug for ServiceAccountKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceAccountKey")
+            .field("client_email", &self.client_email)
+            .field("private_key", &"[REDACTED]")
+            .field("token_uri", &self.token_uri)
+            .finish()
+    }
 }
 
 fn default_token_uri() -> String {
@@ -101,6 +121,11 @@ impl GoogleSheetsClient {
             key,
             token_cache: RwLock::new(None),
         })
+    }
+
+    async fn invalidate_token(&self) {
+        let mut guard = self.token_cache.write().await;
+        *guard = None;
     }
 
     async fn get_access_token(&self) -> anyhow::Result<String> {
@@ -179,6 +204,10 @@ impl GoogleSheetsClient {
             .await
             .context("failed to fetch Google Spreadsheet metadata")?;
 
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            self.invalidate_token().await;
+            bail!("Google Sheets rejected OAuth token (401)");
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -230,27 +259,55 @@ impl GoogleSheetsClient {
     }
 
     /// Replace the worksheet contents with the latest header and SAM channel rows in a single batch write.
+    /// Uses `valueInputOption=RAW` to prevent spreadsheet formula injection and preserve 64-bit channel IDs.
     pub async fn sync_channel_reports(
         &self,
         spreadsheet_id: &str,
         worksheet_name: &str,
         reports: &[UpsertSamReport],
     ) -> anyhow::Result<()> {
+        if !is_valid_spreadsheet_id(spreadsheet_id) {
+            bail!("Invalid Google Spreadsheet ID format");
+        }
+        let ws_trimmed = worksheet_name.trim();
+        if ws_trimmed.is_empty() || ws_trimmed.chars().count() > 100 {
+            bail!("Worksheet name must be 1..=100 characters");
+        }
+
         let token = self.get_access_token().await?;
-        self.ensure_worksheet(&token, spreadsheet_id, worksheet_name)
+        if let Err(err) = self
+            .sync_with_token(&token, spreadsheet_id, ws_trimmed, reports)
+            .await
+        {
+            if err.to_string().contains("401") {
+                self.invalidate_token().await;
+                let fresh = self.get_access_token().await?;
+                return self
+                    .sync_with_token(&fresh, spreadsheet_id, ws_trimmed, reports)
+                    .await;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn sync_with_token(
+        &self,
+        token: &str,
+        spreadsheet_id: &str,
+        worksheet_name: &str,
+        reports: &[UpsertSamReport],
+    ) -> anyhow::Result<()> {
+        self.ensure_worksheet(token, spreadsheet_id, worksheet_name)
             .await?;
 
-        let escaped_sheet = format!("'{}'", worksheet_name.replace('\'', "''"));
-        let clear_range = format!("{escaped_sheet}!A:M");
-        let clear_url = format!(
-            "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{}:clear",
-            urlencoding(&clear_range)
-        );
+        let (clear_url, write_url, write_range) =
+            build_values_urls(spreadsheet_id, worksheet_name)?;
 
         let clear_resp = self
             .http
             .post(&clear_url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .json(&serde_json::json!({}))
             .send()
             .await
@@ -262,16 +319,10 @@ impl GoogleSheetsClient {
         }
 
         let values = build_sheet_values(reports);
-        let write_range = format!("{escaped_sheet}!A1");
-        let write_url = format!(
-            "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{}?valueInputOption=USER_ENTERED",
-            urlencoding(&write_range)
-        );
-
         let write_resp = self
             .http
             .put(&write_url)
-            .bearer_auth(&token)
+            .bearer_auth(token)
             .json(&serde_json::json!({
                 "range": write_range,
                 "majorDimension": "ROWS",
@@ -294,6 +345,34 @@ impl GoogleSheetsClient {
         );
         Ok(())
     }
+}
+
+/// Construct RFC 3986 path-encoded Google Sheets clear and write URLs (`valueInputOption=RAW`).
+pub fn build_values_urls(
+    spreadsheet_id: &str,
+    worksheet_name: &str,
+) -> anyhow::Result<(String, String, String)> {
+    if !is_valid_spreadsheet_id(spreadsheet_id) {
+        bail!("Invalid Google Spreadsheet ID format");
+    }
+    if worksheet_name.trim().is_empty() || worksheet_name.chars().count() > 100 {
+        bail!("Google Sheets worksheet name must be 1–100 characters");
+    }
+    let escaped_sheet = format!("'{}'", worksheet_name.replace('\'', "''"));
+    let clear_range = format!("{escaped_sheet}!A:M");
+    let write_range = format!("{escaped_sheet}!A1");
+
+    let clear_encoded = encode_path_segment(&clear_range);
+    let write_encoded = encode_path_segment(&write_range);
+
+    let clear_url = format!(
+        "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{clear_encoded}:clear"
+    );
+    let write_url = format!(
+        "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{write_encoded}?valueInputOption=RAW"
+    );
+
+    Ok((clear_url, write_url, write_range))
 }
 
 pub fn build_sheet_values(reports: &[UpsertSamReport]) -> Vec<Vec<serde_json::Value>> {
@@ -334,8 +413,8 @@ fn yes_no(b: bool) -> &'static str {
     if b { "Yes" } else { "No" }
 }
 
-fn urlencoding(input: &str) -> String {
-    url::form_urlencoded::byte_serialize(input.as_bytes()).collect()
+fn encode_path_segment(input: &str) -> String {
+    utf8_percent_encode(input, PATH_SEGMENT_ENCODE_SET).to_string()
 }
 
 #[cfg(test)]
@@ -345,7 +424,7 @@ mod tests {
     #[test]
     fn serializes_header_and_sam_rows_for_google_sheets() {
         let reports = vec![UpsertSamReport {
-            channel_id: 12345,
+            channel_id: 1_382_491_029_384_756_289,
             guild_id: 999,
             channel_name: "general-chat".into(),
             category_name: "Community".into(),
@@ -364,10 +443,34 @@ mod tests {
         let values = build_sheet_values(&reports);
         assert_eq!(values.len(), 2);
         assert_eq!(values[0].len(), 13);
-        assert_eq!(values[1][0], "12345");
+        assert_eq!(values[1][0], "1382491029384756289");
         assert_eq!(values[1][3], "Yes");
         assert_eq!(values[1][4], "No");
         assert_eq!(values[1][7], "N/A");
         assert_eq!(values[1][11], 85);
+    }
+
+    #[test]
+    fn encodes_worksheet_spaces_as_percent20_and_uses_raw_input_option() {
+        let (clear_url, write_url, range) = build_values_urls(
+            "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms",
+            "Channel Scores",
+        )
+        .unwrap();
+
+        assert_eq!(range, "'Channel Scores'!A1");
+        assert!(clear_url.contains("Channel%20Scores"));
+        assert!(!clear_url.contains("Channel+Scores"));
+        assert!(write_url.contains("Channel%20Scores"));
+        assert!(write_url.ends_with("?valueInputOption=RAW"));
+        assert!(build_values_urls("../evil?x=1", "Channel Scores").is_err());
+
+        let (bs_clear, _, _) = build_values_urls(
+            "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms",
+            r"Team\..\Scores",
+        )
+        .unwrap();
+        assert!(!bs_clear.contains('\\'));
+        assert!(bs_clear.contains("%5C"));
     }
 }

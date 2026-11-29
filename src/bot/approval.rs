@@ -5,11 +5,12 @@ use regex::Regex;
 use serenity::{
     ActionRowComponent, ButtonStyle, ChannelId, Color, ComponentInteraction, CreateActionRow,
     CreateButton, CreateEmbed, CreateInputText, CreateInteractionResponse,
-    CreateInteractionResponseMessage, CreateMessage, CreateModal, EditMember, GuildId,
-    InputTextStyle, Interaction, Member, ModalInteraction, RoleId, UserId,
+    CreateInteractionResponseMessage, CreateMessage, CreateModal, EditInteractionResponse,
+    EditMember, GuildId, InputTextStyle, Interaction, Member, ModalInteraction, RoleId, UserId,
 };
 use tracing::{error, info, warn};
 
+use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::state::AppState;
 
@@ -20,7 +21,8 @@ pub const BTN_CUSTOM: &str = "pronoun_custom";
 pub const MODAL_CUSTOM: &str = "pronoun_custom_modal";
 pub const INPUT_PRONOUNS: &str = "pronouns_input";
 
-/// Build a sanitized nickname with appended pronouns, returning `Err` if > 32 chars.
+/// Build a sanitized nickname with appended pronouns, ensuring non-empty segments on both sides of `/`,
+/// matching the configured `pronoun_re`, and staying within Discord's 32-character limit.
 pub fn build_pronoun_nickname(
     username: &str,
     current_nick: Option<&str>,
@@ -28,9 +30,16 @@ pub fn build_pronoun_nickname(
     pronoun_re: &Regex,
 ) -> Result<String, String> {
     let cleaned_pronouns = pronouns.trim();
-    if !cleaned_pronouns.contains('/') || cleaned_pronouns.len() < 3 {
+    let segments: Vec<&str> = cleaned_pronouns
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().any(char::is_alphabetic))
+        .collect();
+
+    if segments.len() < 2 {
         return Err("Please use the format `pronoun/pronoun` (e.g., `she/her`, `ze/zir`).".into());
     }
+    let normalized_pronouns = segments.join("/");
 
     let base = match current_nick {
         Some(nick) => {
@@ -44,10 +53,17 @@ pub fn build_pronoun_nickname(
         None => username.to_string(),
     };
 
-    let candidate = format!("{base} ({cleaned_pronouns})");
+    let candidate = format!("{base} ({normalized_pronouns})");
     if candidate.chars().count() > 32 {
         return Err(
             "Your resulting nickname exceeds Discord's 32-character limit. Please shorten your nickname and try again."
+                .into(),
+        );
+    }
+
+    if !pronoun_re.is_match(&candidate) {
+        return Err(
+            "Those pronouns do not match this server's required pronoun format. Please try again."
                 .into(),
         );
     }
@@ -185,33 +201,42 @@ pub async fn on_interaction_create(
     state: &AppState,
 ) {
     match interaction {
-        Interaction::Component(component) => match component.data.custom_id.as_str() {
-            BTN_SHE_HER => handle_pronoun_button(ctx, component, "she/her", state).await,
-            BTN_HE_HIM => handle_pronoun_button(ctx, component, "he/him", state).await,
-            BTN_THEY_THEM => handle_pronoun_button(ctx, component, "they/them", state).await,
-            BTN_CUSTOM => {
-                let modal = CreateModal::new(MODAL_CUSTOM, "Set Custom Pronouns").components(vec![
-                    CreateActionRow::InputText(
-                        CreateInputText::new(
-                            InputTextStyle::Short,
-                            "Your Pronouns",
-                            INPUT_PRONOUNS,
-                        )
-                        .placeholder("e.g., ze/zir, fae/faer")
-                        .required(true)
-                        .max_length(20),
-                    ),
-                ]);
-                if let Err(err) = component
-                    .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
-                    .await
-                {
-                    warn!(error = %err, "Failed to open custom pronoun modal");
-                }
+        Interaction::Component(component) => {
+            if state.config.guild_id != component.guild_id.map(|g| g.get()) {
+                return;
             }
-            _ => {}
-        },
+            match component.data.custom_id.as_str() {
+                BTN_SHE_HER => handle_pronoun_button(ctx, component, "she/her", state).await,
+                BTN_HE_HIM => handle_pronoun_button(ctx, component, "he/him", state).await,
+                BTN_THEY_THEM => handle_pronoun_button(ctx, component, "they/them", state).await,
+                BTN_CUSTOM => {
+                    let modal =
+                        CreateModal::new(MODAL_CUSTOM, "Set Custom Pronouns").components(vec![
+                            CreateActionRow::InputText(
+                                CreateInputText::new(
+                                    InputTextStyle::Short,
+                                    "Your Pronouns",
+                                    INPUT_PRONOUNS,
+                                )
+                                .placeholder("e.g., ze/zir, fae/faer")
+                                .required(true)
+                                .max_length(20),
+                            ),
+                        ]);
+                    if let Err(err) = component
+                        .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                        .await
+                    {
+                        warn!(error = %err, "Failed to open custom pronoun modal");
+                    }
+                }
+                _ => {}
+            }
+        }
         Interaction::Modal(modal) if modal.data.custom_id == MODAL_CUSTOM => {
+            if state.config.guild_id != modal.guild_id.map(|g| g.get()) {
+                return;
+            }
             handle_pronoun_modal(ctx, modal, state).await;
         }
         _ => {}
@@ -224,10 +249,27 @@ async fn handle_pronoun_button(
     pronouns: &str,
     state: &AppState,
 ) {
+    // Defer immediately so multi-step REST/DB work never misses Discord's 3-second deadline.
+    if let Err(err) = component
+        .create_response(
+            &ctx.http,
+            CreateInteractionResponse::Defer(
+                CreateInteractionResponseMessage::new().ephemeral(true),
+            ),
+        )
+        .await
+    {
+        warn!(error = %err, "Failed to defer pronoun button interaction");
+        return;
+    }
+
     let Some(guild_id) = component.guild_id else {
-        let _ =
-            reply_component_ephemeral(ctx, component, "This button can only be used in a server.")
-                .await;
+        let _ = component
+            .edit_response(
+                &ctx.http,
+                EditInteractionResponse::new().content("This button can only be used in a server."),
+            )
+            .await;
         return;
     };
 
@@ -244,12 +286,39 @@ async fn handle_pronoun_button(
         Ok(nick) => format!("Your pronouns have been set to `{pronouns}` (`{nick}`)!"),
         Err(msg) => msg,
     };
-    let _ = reply_component_ephemeral(ctx, component, &reply_text).await;
+    if let Err(err) = component
+        .edit_response(
+            &ctx.http,
+            EditInteractionResponse::new().content(reply_text),
+        )
+        .await
+    {
+        warn!(error = %err, "Failed to edit deferred pronoun button response");
+    }
 }
 
 async fn handle_pronoun_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: &AppState) {
+    if let Err(err) = modal
+        .create_response(
+            &ctx.http,
+            CreateInteractionResponse::Defer(
+                CreateInteractionResponseMessage::new().ephemeral(true),
+            ),
+        )
+        .await
+    {
+        warn!(error = %err, "Failed to defer pronoun modal interaction");
+        return;
+    }
+
     let Some(guild_id) = modal.guild_id else {
-        reply_modal_ephemeral(ctx, modal, "This form can only be submitted in a server.").await;
+        let _ = modal
+            .edit_response(
+                &ctx.http,
+                EditInteractionResponse::new()
+                    .content("This form can only be submitted in a server."),
+            )
+            .await;
         return;
     };
 
@@ -282,7 +351,15 @@ async fn handle_pronoun_modal(ctx: &serenity::Context, modal: &ModalInteraction,
         ),
         Err(msg) => msg,
     };
-    reply_modal_ephemeral(ctx, modal, &reply_text).await;
+    if let Err(err) = modal
+        .edit_response(
+            &ctx.http,
+            EditInteractionResponse::new().content(reply_text),
+        )
+        .await
+    {
+        warn!(error = %err, "Failed to edit deferred pronoun modal response");
+    }
 }
 
 async fn apply_pronouns_and_approve(
@@ -334,29 +411,93 @@ async fn approve_member(
         return;
     }
 
+    // Deduplicate concurrent calls triggered by button handler + `GUILD_MEMBER_UPDATE`.
+    {
+        let mut in_flight = state.approvals_in_flight.lock().await;
+        if !in_flight.insert(user_id.get()) {
+            return;
+        }
+    }
+
+    let result = approve_member_inner(
+        ctx,
+        guild_id,
+        user_id,
+        unapproved_role,
+        RoleId::new(member_id),
+        RoleId::new(new_in_town_id),
+        state,
+    )
+    .await;
+
+    {
+        let mut in_flight = state.approvals_in_flight.lock().await;
+        in_flight.remove(&user_id.get());
+    }
+
+    if let Err(err) = result {
+        error!(user_id = user_id.get(), error = %err, "Member approval encountered an error");
+    }
+}
+
+async fn approve_member_inner(
+    ctx: &serenity::Context,
+    guild_id: GuildId,
+    user_id: UserId,
+    unapproved_role: RoleId,
+    member_role: RoleId,
+    new_in_town_role: RoleId,
+    state: &AppState,
+) -> anyhow::Result<()> {
+    // Re-check fresh member roles to prevent duplicate work after a concurrent approval finished.
+    let fresh_member = guild_id.member(&ctx.http, user_id).await?;
+    if !fresh_member.roles.contains(&unapproved_role) {
+        return Ok(());
+    }
+
+    // Add target roles BEFORE removing unapproved role so failures never strand a user roleless.
+    ctx.http
+        .add_member_role(
+            guild_id,
+            user_id,
+            member_role,
+            Some("Pronoun-based approval."),
+        )
+        .await?;
     if let Err(err) = ctx
         .http
+        .add_member_role(
+            guild_id,
+            user_id,
+            new_in_town_role,
+            Some("Pronoun-based approval."),
+        )
+        .await
+    {
+        warn!(user_id = user_id.get(), error = %err, "Failed to assign New In Town role");
+    }
+
+    ctx.http
         .remove_member_role(
             guild_id,
             user_id,
             unapproved_role,
             Some("Pronouns set; member approved."),
         )
-        .await
-    {
-        error!(user_id = user_id.get(), error = %err, "Failed to remove unapproved role");
-        return;
-    }
+        .await?;
 
-    for role_id in [RoleId::new(member_id), RoleId::new(new_in_town_id)] {
-        if let Err(err) = ctx
-            .http
-            .add_member_role(guild_id, user_id, role_id, Some("Pronoun-based approval."))
-            .await
-        {
-            error!(user_id = user_id.get(), role_id = role_id.get(), error = %err, "Failed to add approval role");
-        }
-    }
+    let bot_user_id = ctx.cache.current_user().id.get();
+    let _ = db::levels::set_user_approved(&state.pool, user_id.get(), guild_id.get(), true).await;
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id.get(),
+        "approve",
+        Some(user_id.get()),
+        None,
+        bot_user_id,
+        "Approved via pronoun check",
+    )
+    .await;
 
     let guild_name = ctx
         .cache
@@ -374,13 +515,14 @@ async fn approve_member(
             )
             .await;
     }
+
+    Ok(())
 }
 
 /// Periodically verify approved members still display pronouns, skipping bots, owner, and higher roles.
 pub fn spawn_enforce_pronouns_task(ctx: serenity::Context, state: AppState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
-        // Skip immediate tick right at boot to let cache hydrate
         interval.tick().await;
 
         loop {
@@ -412,7 +554,6 @@ async fn run_pronoun_enforcement_once(ctx: &serenity::Context, state: &AppState)
     let bot_user_id = ctx.cache.current_user().id;
     let re = resolve_pronoun_regex(state, guild_id).await;
 
-    // Collect non-compliant candidates without holding DashMap cache locks across awaits.
     let candidates: Option<(String, Vec<(UserId, String)>)> =
         ctx.cache.guild(guild_id).map(|guild| {
             let bot_top_pos = guild
@@ -466,20 +607,7 @@ async fn run_pronoun_enforcement_once(ctx: &serenity::Context, state: &AppState)
     }
 
     for (user_id, display_name) in flagged {
-        if let Err(err) = ctx
-            .http
-            .remove_member_role(
-                guild_id,
-                user_id,
-                member_role,
-                Some("Pronoun policy enforcement."),
-            )
-            .await
-        {
-            warn!(user = %display_name, error = %err, "Skipping pronoun revert (missing permissions)");
-            continue;
-        }
-
+        // Add unapproved role BEFORE removing member role so failures never strand a user roleless.
         if let Err(err) = ctx
             .http
             .add_member_role(
@@ -490,9 +618,26 @@ async fn run_pronoun_enforcement_once(ctx: &serenity::Context, state: &AppState)
             )
             .await
         {
-            warn!(user = %display_name, error = %err, "Failed to re-add unapproved role");
+            warn!(user = %display_name, error = %err, "Skipping pronoun revert (could not assign unapproved role)");
             continue;
         }
+
+        if let Err(err) = ctx
+            .http
+            .remove_member_role(
+                guild_id,
+                user_id,
+                member_role,
+                Some("Pronoun policy enforcement."),
+            )
+            .await
+        {
+            warn!(user = %display_name, error = %err, "Failed to remove member role during pronoun revert");
+            continue;
+        }
+
+        let _ =
+            db::levels::set_user_approved(&state.pool, user_id.get(), guild_id.get(), false).await;
 
         if let Ok(dm) = user_id.create_dm_channel(&ctx.http).await {
             let _ = dm
@@ -508,40 +653,72 @@ async fn run_pronoun_enforcement_once(ctx: &serenity::Context, state: &AppState)
     }
 }
 
-async fn reply_component_ephemeral(
-    ctx: &serenity::Context,
-    component: &ComponentInteraction,
-    content: &str,
-) {
-    if let Err(err) = component
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new()
-                    .content(content)
-                    .ephemeral(true),
-            ),
+/// Set or update your server pronouns using interactive buttons.
+#[poise::command(slash_command, guild_only)]
+pub async fn pronouns(ctx: BotContext<'_>) -> Result<(), BotError> {
+    let embed = CreateEmbed::new()
+        .title("Set Your Pronouns")
+        .description(
+            "Choose one of the buttons below or click **Custom** to update your server nickname with your pronouns.",
         )
-        .await
-    {
-        warn!(error = %err, "Failed to send ephemeral pronoun button response");
-    }
+        .color(Color::BLUE);
+
+    ctx.send(
+        poise::CreateReply::default()
+            .embed(embed)
+            .components(vec![pronoun_buttons_row()])
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
 }
 
-async fn reply_modal_ephemeral(ctx: &serenity::Context, modal: &ModalInteraction, content: &str) {
-    if let Err(err) = modal
-        .create_response(
-            &ctx.http,
-            CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new()
-                    .content(content)
-                    .ephemeral(true),
-            ),
+/// Post a permanent pronoun-selection panel in the waiting room (Staff only).
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_permissions = "MANAGE_ROLES",
+    default_member_permissions = "MANAGE_ROLES",
+    rename = "setup-waiting-room"
+)]
+pub async fn setup_waiting_room(ctx: BotContext<'_>) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
+
+    let target_channel = ctx
+        .data()
+        .config
+        .approval_waiting_room_channel_id
+        .map(ChannelId::new)
+        .unwrap_or_else(|| ctx.channel_id());
+
+    let guild_name = ctx
+        .guild_id()
+        .and_then(|gid| ctx.cache().guild(gid).map(|g| g.name.clone()))
+        .unwrap_or_else(|| "the server".to_string());
+
+    let embed = CreateEmbed::new()
+        .title(format!("Welcome to {guild_name} — Set Your Pronouns"))
+        .description(
+            "To keep our community welcoming and inclusive, all members display their pronouns in their server nickname.\n\n\
+             Click a button below to add or update your pronouns and unlock full server access!",
         )
-        .await
-    {
-        warn!(error = %err, "Failed to send ephemeral pronoun modal response");
-    }
+        .color(Color::BLUE);
+
+    target_channel
+        .send_message(
+            ctx.http(),
+            CreateMessage::new()
+                .embed(embed)
+                .components(vec![pronoun_buttons_row()]),
+        )
+        .await?;
+
+    ctx.say(format!(
+        "✅ Posted permanent pronoun selection panel in <#{}>.",
+        target_channel.get()
+    ))
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -557,11 +734,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_format_and_overlong_nicknames() {
+    fn rejects_invalid_format_slashes_only_and_overlong_nicknames() {
         let re = Regex::new(crate::config::DEFAULT_PRONOUN_REGEX).unwrap();
         assert!(build_pronoun_nickname("evey", None, "noslash", &re).is_err());
+        assert!(build_pronoun_nickname("evey", None, "///", &re).is_err());
+        assert!(build_pronoun_nickname("evey", None, "é/", &re).is_err());
 
         let long_name = "a".repeat(28);
         assert!(build_pronoun_nickname(&long_name, None, "they/them", &re).is_err());
+    }
+
+    #[test]
+    fn enforces_custom_pronoun_regex_match() {
+        let strict_re = Regex::new(r"\((she/her|he/him|they/them)\)").unwrap();
+        assert!(build_pronoun_nickname("evey", None, "she/her", &strict_re).is_ok());
+        assert!(build_pronoun_nickname("evey", None, "foo/bar", &strict_re).is_err());
     }
 }

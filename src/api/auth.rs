@@ -1,21 +1,28 @@
+use std::path::Path;
+
 use axum::Json;
 use axum::extract::{FromRequestParts, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum_extra::extract::SignedCookieJar;
 use axum_extra::extract::cookie::{Cookie, Key, SameSite};
+use axum_extra::extract::{CookieJar, SignedCookieJar};
 use chrono::{Duration, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use serenity::model::id::{GuildId, UserId};
+use serenity::model::id::{GuildId, RoleId, UserId};
+use serenity::model::permissions::Permissions;
 use tracing::{error, info, warn};
 
+use crate::db;
+use crate::db::sessions::NewSession;
+use crate::serde_snowflake::parse_snowflake;
 use crate::state::AppState;
 
-const SESSION_COOKIE_NAME: &str = "wlm_session";
+pub const SESSION_COOKIE_NAME: &str = "wlm_session";
 const OAUTH_STATE_COOKIE_NAME: &str = "wlm_oauth_state";
 const SESSION_TTL_DAYS: i64 = 7;
+const OAUTH_STATE_TTL_SECS: i64 = 600;
 
 /// Lightweight JSON error type (avoids returning large `axum::response::Response` in `Result::Err`).
 #[derive(Debug)]
@@ -43,18 +50,55 @@ impl IntoResponse for ApiError {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StaffCapabilities {
+    pub is_admin: bool,
+    pub is_moderator: bool,
+    pub is_welcome_wagon: bool,
+}
+
+impl StaffCapabilities {
+    pub fn has_any_staff_access(&self) -> bool {
+        self.is_admin || self.is_moderator || self.is_welcome_wagon
+    }
+
+    pub fn can_manage_welcome_wagon(&self) -> bool {
+        self.is_admin || self.is_welcome_wagon
+    }
+
+    pub fn can_moderate(&self) -> bool {
+        self.is_admin || self.is_moderator
+    }
+
+    pub fn can_admin(&self) -> bool {
+        self.is_admin
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StaffSession {
     pub user_id: String,
     pub username: String,
     pub display_name: String,
     pub avatar_url: Option<String>,
-    pub exp: i64,
+    pub capabilities: StaffCapabilities,
 }
 
-/// Axum extractor enforcing authenticated staff access on dashboard endpoints.
+/// Base extractor: any authenticated staff member (Welcome Wagon, Moderator, or Admin).
 #[derive(Debug, Clone)]
 pub struct StaffAuth(pub StaffSession);
+
+/// Restricted extractor: Welcome Wagon volunteers or Admins.
+#[derive(Debug, Clone)]
+pub struct WelcomeWagonAuth(pub StaffSession);
+
+/// Restricted extractor: Moderators or Admins (flags, warnings, moderation audit logs).
+#[derive(Debug, Clone)]
+pub struct ModeratorAuth(pub StaffSession);
+
+/// Restricted extractor: Guild Administrators or Bot Owners (configuration edits, SAM refresh).
+#[derive(Debug, Clone)]
+pub struct AdminAuth(pub StaffSession);
 
 impl FromRequestParts<AppState> for StaffAuth {
     type Rejection = ApiError;
@@ -63,13 +107,24 @@ impl FromRequestParts<AppState> for StaffAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        if state.config.dashboard_allow_unauthenticated_local && state.config.is_loopback_bind() {
+        if state.config.local_unauthenticated_bypass_enabled() {
+            // Never honor local bypass if the request appears proxied or targets a non-loopback Host.
+            if has_proxy_headers(parts) || !has_loopback_or_absent_host(parts) {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "Local development bypass cannot be used through proxies or non-loopback hosts.",
+                ));
+            }
             return Ok(StaffAuth(StaffSession {
                 user_id: "0".to_string(),
                 username: "local-dev".to_string(),
                 display_name: "Local Dev Staff".to_string(),
                 avatar_url: None,
-                exp: (Utc::now() + Duration::hours(1)).timestamp(),
+                capabilities: StaffCapabilities {
+                    is_admin: true,
+                    is_moderator: true,
+                    is_welcome_wagon: true,
+                },
             }));
         }
 
@@ -89,17 +144,112 @@ impl FromRequestParts<AppState> for StaffAuth {
             ));
         };
 
-        let session: StaffSession = serde_json::from_str(cookie.value())
-            .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, "Invalid session payload."))?;
+        let session_id = cookie.value();
+        let row = db::sessions::get_active_session(&state.pool, session_id)
+            .await
+            .map_err(|err| {
+                error!(error = %err, "Failed to query session store");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Session lookup failed.")
+            })?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "Session expired or revoked. Please sign in again.",
+                )
+            })?;
 
-        if session.exp <= Utc::now().timestamp() {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "Session expired. Please sign in again.",
-            ));
+        let uid = row.user_id as u64;
+        let db_caps = StaffCapabilities {
+            is_admin: row.is_admin,
+            is_moderator: row.is_moderator,
+            is_welcome_wagon: row.is_welcome_wagon,
+        };
+        let mut caps = db_caps;
+
+        // Re-verify live Discord membership & roles whenever the bot is connected so
+        // kicked, banned, departed, or demoted staff members lose access immediately.
+        if let Some(live_caps) = lookup_live_capabilities(state, uid).await {
+            if !live_caps.has_any_staff_access() {
+                let _ = db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Your staff access has been revoked.",
+                ));
+            }
+            if live_caps != db_caps {
+                let _ = db::sessions::update_user_session_capabilities(
+                    &state.pool,
+                    uid,
+                    live_caps.is_admin,
+                    live_caps.is_moderator,
+                    live_caps.is_welcome_wagon,
+                )
+                .await;
+            }
+            caps = live_caps;
         }
 
-        Ok(StaffAuth(session))
+        Ok(StaffAuth(StaffSession {
+            user_id: uid.to_string(),
+            username: row.username,
+            display_name: row.display_name,
+            avatar_url: row.avatar_url,
+            capabilities: caps,
+        }))
+    }
+}
+
+impl FromRequestParts<AppState> for WelcomeWagonAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let StaffAuth(session) = StaffAuth::from_request_parts(parts, state).await?;
+        if !session.capabilities.can_manage_welcome_wagon() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Welcome Wagon or Administrator role required.",
+            ));
+        }
+        Ok(WelcomeWagonAuth(session))
+    }
+}
+
+impl FromRequestParts<AppState> for ModeratorAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let StaffAuth(session) = StaffAuth::from_request_parts(parts, state).await?;
+        if !session.capabilities.can_moderate() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Moderator or Administrator role required.",
+            ));
+        }
+        Ok(ModeratorAuth(session))
+    }
+}
+
+impl FromRequestParts<AppState> for AdminAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let StaffAuth(session) = StaffAuth::from_request_parts(parts, state).await?;
+        if !session.capabilities.can_admin() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Administrator or Bot Owner permissions required.",
+            ));
+        }
+        Ok(AdminAuth(session))
     }
 }
 
@@ -130,29 +280,49 @@ struct DiscordGuildMember {
     roles: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct DiscordUserGuild {
+    id: String,
+    #[serde(default)]
+    owner: bool,
+    #[serde(default)]
+    permissions: String,
+}
+
 /// Start Discord OAuth2 authorization flow.
 pub async fn login(
     State(state): State<AppState>,
     jar: SignedCookieJar,
 ) -> Result<(SignedCookieJar, Redirect), ApiError> {
-    let (Some(client_id), Some(redirect_uri)) = (
-        state.config.discord_client_id.as_deref(),
-        state.config.discord_redirect_uri.as_deref(),
-    ) else {
+    if !state.config.oauth_configured() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "Discord OAuth2 is not configured. Set DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, and DISCORD_REDIRECT_URI.",
         ));
-    };
+    }
 
-    let csrf_state = random_hex_token(16);
+    let client_id = state
+        .config
+        .discord_client_id
+        .as_deref()
+        .unwrap_or_default();
+    let redirect_uri = state
+        .config
+        .discord_redirect_uri
+        .as_deref()
+        .unwrap_or_default();
+
+    let csrf_nonce = random_hex_token(16);
+    let exp = (Utc::now() + Duration::seconds(OAUTH_STATE_TTL_SECS)).timestamp();
+    let state_cookie_val = format!("{csrf_nonce}:{exp}");
     let secure_cookie = redirect_uri.starts_with("https://");
 
-    let mut state_cookie = Cookie::new(OAUTH_STATE_COOKIE_NAME, csrf_state.clone());
+    let mut state_cookie = Cookie::new(OAUTH_STATE_COOKIE_NAME, state_cookie_val);
     state_cookie.set_http_only(true);
     state_cookie.set_same_site(SameSite::Lax);
     state_cookie.set_path("/");
     state_cookie.set_secure(secure_cookie);
+    state_cookie.set_max_age(cookie::time::Duration::seconds(OAUTH_STATE_TTL_SECS));
 
     let mut authorize_url = url::Url::parse("https://discord.com/api/oauth2/authorize")
         .expect("static Discord authorize URL is valid");
@@ -161,8 +331,8 @@ pub async fn login(
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("response_type", "code")
-        .append_pair("scope", "identify guilds.members.read")
-        .append_pair("state", &csrf_state);
+        .append_pair("scope", "identify guilds guilds.members.read")
+        .append_pair("state", &csrf_nonce);
 
     Ok((
         jar.add(state_cookie),
@@ -170,40 +340,51 @@ pub async fn login(
     ))
 }
 
-/// Complete Discord OAuth2 callback, verify guild staff membership, and issue a signed session cookie.
+/// Complete Discord OAuth2 callback, verify guild staff capabilities, and store a revocable SQLite session.
 pub async fn callback(
     State(state): State<AppState>,
-    jar: SignedCookieJar,
+    signed_jar: SignedCookieJar,
+    plain_jar: CookieJar,
     Query(query): Query<CallbackQuery>,
-) -> Result<(SignedCookieJar, Redirect), ApiError> {
+) -> (CookieJar, SignedCookieJar, Redirect) {
     let frontend_redirect = primary_frontend_url(&state);
+    let secure_cookie = state
+        .config
+        .discord_redirect_uri
+        .as_deref()
+        .is_some_and(|u| u.starts_with("https://"));
+
+    let state_cookie_raw = signed_jar
+        .get(OAUTH_STATE_COOKIE_NAME)
+        .map(|c| c.value().to_string());
+    // Unconditionally expire the OAuth2 CSRF state cookie on Path=/ regardless of outcome
+    // or whether the incoming cookie passed HMAC verification.
+    let plain_jar = plain_jar.add(removal_cookie(OAUTH_STATE_COOKIE_NAME, secure_cookie));
 
     if let Some(oauth_err) = query.error {
         warn!(error = %oauth_err, "Discord OAuth2 returned an error");
-        let cleaned = jar.remove(Cookie::from(OAUTH_STATE_COOKIE_NAME));
-        return Ok((
-            cleaned,
+        return (
+            plain_jar,
+            signed_jar,
             Redirect::temporary(&format!("{frontend_redirect}?auth_error=cancelled")),
-        ));
+        );
     }
 
     let (Some(code), Some(returned_state)) = (query.code, query.state) else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Missing OAuth2 code or state parameter.",
-        ));
+        return (
+            plain_jar,
+            signed_jar,
+            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+        );
     };
 
-    let expected_state = jar
-        .get(OAUTH_STATE_COOKIE_NAME)
-        .map(|c| c.value().to_string());
-    let jar = jar.remove(Cookie::from(OAUTH_STATE_COOKIE_NAME));
-
-    if expected_state.as_deref() != Some(returned_state.as_str()) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Invalid or expired OAuth2 state token.",
-        ));
+    if !verify_state_cookie(state_cookie_raw.as_deref(), &returned_state) {
+        warn!("Rejected OAuth2 callback due to missing, mismatched, or expired state token");
+        return (
+            plain_jar,
+            signed_jar,
+            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+        );
     }
 
     let (Some(client_id), Some(client_secret), Some(redirect_uri)) = (
@@ -211,13 +392,14 @@ pub async fn callback(
         state.config.discord_client_secret.as_deref(),
         state.config.discord_redirect_uri.as_deref(),
     ) else {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Discord OAuth2 is not configured.",
-        ));
+        return (
+            plain_jar,
+            signed_jar,
+            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+        );
     };
 
-    let token_resp = state
+    let token_resp = match state
         .http_client
         .post("https://discord.com/api/oauth2/token")
         .form(&[
@@ -229,68 +411,81 @@ pub async fn callback(
         ])
         .send()
         .await
-        .map_err(|err| {
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            warn!(status = %r.status(), "Discord OAuth2 token exchange rejected");
+            return (
+                plain_jar,
+                signed_jar,
+                Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+            );
+        }
+        Err(err) => {
             error!(error = %err, "Failed to contact Discord OAuth2 token endpoint");
-            ApiError::new(StatusCode::BAD_GATEWAY, "Failed to contact Discord OAuth2.")
-        })?;
+            return (
+                plain_jar,
+                signed_jar,
+                Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+            );
+        }
+    };
 
-    if !token_resp.status().is_success() {
-        let body = token_resp.text().await.unwrap_or_default();
-        warn!(body = %body, "Discord OAuth2 token exchange rejected");
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "Discord OAuth2 token exchange failed.",
-        ));
-    }
+    let Ok(token_data) = token_resp.json::<DiscordTokenResponse>().await else {
+        return (
+            plain_jar,
+            signed_jar,
+            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+        );
+    };
 
-    let token_data: DiscordTokenResponse = token_resp.json().await.map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "Invalid token response from Discord.",
-        )
-    })?;
-
-    let user_resp = state
+    let user_resp = match state
         .http_client
         .get("https://discord.com/api/users/@me")
         .bearer_auth(&token_data.access_token)
         .send()
         .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "Failed to fetch Discord user profile.",
-            )
-        })?;
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            return (
+                plain_jar,
+                signed_jar,
+                Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+            );
+        }
+    };
 
-    if !user_resp.status().is_success() {
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "Could not verify Discord identity.",
-        ));
-    }
+    let Ok(user) = user_resp.json::<DiscordUser>().await else {
+        return (
+            plain_jar,
+            signed_jar,
+            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+        );
+    };
 
-    let user: DiscordUser = user_resp.json().await.map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "Invalid user profile response from Discord.",
-        )
-    })?;
+    let Ok(user_id_nz) = parse_snowflake(&user.id) else {
+        return (
+            plain_jar,
+            signed_jar,
+            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+        );
+    };
+    let user_id_u64 = user_id_nz.get();
 
-    let user_id_u64 = user
-        .id
-        .parse::<u64>()
-        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "Invalid Discord user ID."))?;
+    let (caps, member_nick) =
+        verify_staff_capabilities(&state, user_id_u64, &token_data.access_token).await;
 
-    let (is_authorized, member_nick) =
-        verify_staff_authorization(&state, user_id_u64, &token_data.access_token).await;
-
-    if !is_authorized {
+    if !caps.has_any_staff_access() {
         warn!(user_id = user_id_u64, username = %user.username, "Denied dashboard login: user lacks staff role");
-        return Ok((
-            jar,
+        // Revoke any pre-existing sessions for this user and unconditionally clear any stale session cookie.
+        let _ = db::sessions::revoke_all_user_sessions(&state.pool, user_id_u64).await;
+        let cleared = plain_jar.add(removal_cookie(SESSION_COOKIE_NAME, secure_cookie));
+        return (
+            cleared,
+            signed_jar,
             Redirect::temporary(&format!("{frontend_redirect}?auth_error=unauthorized")),
-        ));
+        );
     }
 
     let display_name = member_nick
@@ -303,76 +498,276 @@ pub async fn callback(
         )
     });
 
-    let session = StaffSession {
-        user_id: user.id.clone(),
-        username: user.username.clone(),
-        display_name,
-        avatar_url,
-        exp: (Utc::now() + Duration::days(SESSION_TTL_DAYS)).timestamp(),
-    };
+    let session_id = random_hex_token(32);
+    let expires_at = Utc::now() + Duration::days(SESSION_TTL_DAYS);
 
-    let serialized = serde_json::to_string(&session).map_err(|_| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to encode session.",
-        )
-    })?;
+    if let Err(err) = db::sessions::create_session(
+        &state.pool,
+        &NewSession {
+            id: &session_id,
+            user_id: user_id_u64,
+            username: &user.username,
+            display_name: &display_name,
+            avatar_url: avatar_url.as_deref(),
+            is_admin: caps.is_admin,
+            is_moderator: caps.is_moderator,
+            is_welcome_wagon: caps.is_welcome_wagon,
+            expires_at,
+        },
+    )
+    .await
+    {
+        error!(error = %err, "Failed to persist new dashboard session");
+        return (
+            plain_jar,
+            signed_jar,
+            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
+        );
+    }
 
-    let secure_cookie = redirect_uri.starts_with("https://");
-    let mut session_cookie = Cookie::new(SESSION_COOKIE_NAME, serialized);
+    // Best-effort garbage collection of expired or revoked sessions.
+    let _ = db::sessions::prune_stale_sessions(&state.pool).await;
+
+    let mut session_cookie = Cookie::new(SESSION_COOKIE_NAME, session_id);
     session_cookie.set_http_only(true);
     session_cookie.set_same_site(SameSite::Lax);
     session_cookie.set_path("/");
     session_cookie.set_secure(secure_cookie);
+    session_cookie.set_max_age(cookie::time::Duration::days(SESSION_TTL_DAYS));
 
-    info!(user_id = user_id_u64, username = %user.username, "Staff user signed into dashboard");
-    Ok((
-        jar.add(session_cookie),
+    info!(
+        user_id = user_id_u64,
+        username = %user.username,
+        admin = caps.is_admin,
+        moderator = caps.is_moderator,
+        welcome_wagon = caps.is_welcome_wagon,
+        "Staff user signed into dashboard"
+    );
+    (
+        plain_jar,
+        signed_jar.add(session_cookie),
         Redirect::temporary(&frontend_redirect),
-    ))
+    )
 }
 
-/// Return the currently signed-in staff session.
+/// Return the currently signed-in staff session and capability flags.
 pub async fn me(StaffAuth(session): StaffAuth) -> Json<StaffSession> {
     Json(session)
 }
 
-/// Clear the session cookie and log the staff member out.
-pub async fn logout(jar: SignedCookieJar) -> (SignedCookieJar, StatusCode) {
-    let mut removal = Cookie::from(SESSION_COOKIE_NAME);
-    removal.set_path("/");
-    (jar.remove(removal), StatusCode::NO_CONTENT)
+/// Revoke the server-side session row and unconditionally clear the session cookie.
+pub async fn logout(
+    State(state): State<AppState>,
+    signed_jar: SignedCookieJar,
+    plain_jar: CookieJar,
+) -> (CookieJar, StatusCode) {
+    if let Some(cookie) = signed_jar.get(SESSION_COOKIE_NAME) {
+        let _ = db::sessions::revoke_session(&state.pool, cookie.value()).await;
+    }
+    let secure_cookie = state
+        .config
+        .discord_redirect_uri
+        .as_deref()
+        .is_some_and(|u| u.starts_with("https://"));
+
+    (
+        plain_jar.add(removal_cookie(SESSION_COOKIE_NAME, secure_cookie)),
+        StatusCode::NO_CONTENT,
+    )
 }
 
-async fn verify_staff_authorization(
+/// Compute dashboard RBAC capabilities from a guild and member snapshot.
+pub fn capabilities_from_member(
+    guild: &serenity::model::guild::Guild,
+    member: &serenity::model::guild::Member,
+    config: &crate::config::AppConfig,
+) -> StaffCapabilities {
+    let uid = member.user.id;
+    if config.bot_owner_ids.contains(&uid.get()) {
+        return StaffCapabilities {
+            is_admin: true,
+            is_moderator: true,
+            is_welcome_wagon: true,
+        };
+    }
+
+    let is_admin = guild.owner_id == uid || guild.member_permissions(member).administrator();
+    let is_moderator = is_admin
+        || member
+            .roles
+            .iter()
+            .any(|r| config.flag_moderator_role_ids.contains(&r.get()));
+    let is_welcome_wagon = is_admin
+        || config
+            .welcome_wagon_role_id
+            .is_some_and(|ww| member.roles.contains(&RoleId::new(ww)));
+    StaffCapabilities {
+        is_admin,
+        is_moderator,
+        is_welcome_wagon,
+    }
+}
+
+/// Derive live RBAC capabilities from Serenity cache (or Discord REST on cache miss) when the bot is connected.
+///
+/// Returns `Some(StaffCapabilities::default())` when Discord confirms the user is no longer in the
+/// guild (`404 Not Found`), ensuring kicked, banned, or departed staff lose access immediately.
+/// Returns `None` only when the bot is offline or Discord REST suffers a transient error.
+async fn lookup_live_capabilities(state: &AppState, user_id: u64) -> Option<StaffCapabilities> {
+    if state.config.bot_owner_ids.contains(&user_id) {
+        return Some(StaffCapabilities {
+            is_admin: true,
+            is_moderator: true,
+            is_welcome_wagon: true,
+        });
+    }
+
+    let gid = state.config.guild_id?;
+    let handle = state.discord.read().await.clone()?;
+    let uid = std::num::NonZeroU64::new(user_id).map(UserId::from)?;
+    let guild_id = GuildId::new(gid);
+
+    // 1. Fast path: check Serenity's in-memory guild member cache (never hold CacheRef across .await).
+    let cached = handle.cache.guild(guild_id).and_then(|guild| {
+        let member = guild.members.get(&uid)?;
+        Some(capabilities_from_member(&guild, member, &state.config))
+    });
+    if cached.is_some() {
+        return cached;
+    }
+
+    // 2. Cache miss (e.g., member was kicked/banned/left or not yet chunked): verify via Discord REST.
+    match handle.http.get_member(guild_id, uid).await {
+        Ok(member) => {
+            let cached_admin = handle.cache.guild(guild_id).map(|guild| {
+                guild.owner_id == uid || guild.member_permissions(&member).administrator()
+            });
+
+            let is_admin = match cached_admin {
+                Some(v) => v,
+                None => match handle.http.get_guild(guild_id).await {
+                    Ok(partial) => {
+                        partial.owner_id == uid
+                            || member.roles.iter().any(|r| {
+                                partial.roles.get(r).is_some_and(|role| {
+                                    role.permissions.contains(Permissions::ADMINISTRATOR)
+                                })
+                            })
+                    }
+                    Err(err) => {
+                        warn!(user_id, error = %err, "Failed to fetch guild metadata for live admin check");
+                        return None;
+                    }
+                },
+            };
+
+            let is_moderator = is_admin
+                || member
+                    .roles
+                    .iter()
+                    .any(|r| state.config.flag_moderator_role_ids.contains(&r.get()));
+            let is_welcome_wagon = is_admin
+                || state
+                    .config
+                    .welcome_wagon_role_id
+                    .is_some_and(|ww| member.roles.contains(&RoleId::new(ww)));
+
+            Some(StaffCapabilities {
+                is_admin,
+                is_moderator,
+                is_welcome_wagon,
+            })
+        }
+        Err(serenity::Error::Http(http_err))
+            if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            // User is confirmed absent from the guild; revoke all staff capabilities.
+            Some(StaffCapabilities::default())
+        }
+        Err(err) => {
+            warn!(user_id, error = %err, "Transient error checking live guild membership");
+            None
+        }
+    }
+}
+
+async fn verify_staff_capabilities(
     state: &AppState,
     user_id: u64,
     oauth_access_token: &str,
-) -> (bool, Option<String>) {
+) -> (StaffCapabilities, Option<String>) {
     if state.config.bot_owner_ids.contains(&user_id) {
-        return (true, None);
+        return (
+            StaffCapabilities {
+                is_admin: true,
+                is_moderator: true,
+                is_welcome_wagon: true,
+            },
+            None,
+        );
     }
 
     let Some(guild_id_raw) = state.config.guild_id else {
-        return (false, None);
+        return (StaffCapabilities::default(), None);
     };
 
-    if let Some(handle) = state.discord.read().await.clone() {
-        let guild_id = GuildId::new(guild_id_raw);
-        let cached_check = handle.cache.guild(guild_id).and_then(|guild| {
-            let member = guild.members.get(&UserId::new(user_id))?;
-            let is_owner_or_admin =
-                guild.owner_id.get() == user_id || guild.member_permissions(member).administrator();
-            let has_staff_role = member
-                .roles
-                .iter()
-                .any(|r| state.config.dashboard_staff_role_ids.contains(&r.get()));
-            Some((is_owner_or_admin || has_staff_role, member.nick.clone()))
-        });
-        if let Some(result) = cached_check {
+    // 1. Check live Serenity cache if available
+    if let Some(handle) = state.discord.read().await.clone()
+        && let Some(uid_nz) = std::num::NonZeroU64::new(user_id)
+    {
+        let uid = UserId::from(uid_nz);
+        let cached = handle
+            .cache
+            .guild(GuildId::new(guild_id_raw))
+            .and_then(|guild| {
+                let member = guild.members.get(&uid)?;
+                let is_admin =
+                    guild.owner_id == uid || guild.member_permissions(member).administrator();
+                let is_moderator = is_admin
+                    || member
+                        .roles
+                        .iter()
+                        .any(|r| state.config.flag_moderator_role_ids.contains(&r.get()));
+                let is_welcome_wagon = is_admin
+                    || state.config.welcome_wagon_role_id.is_some_and(|ww| {
+                        member.roles.contains(&serenity::model::id::RoleId::new(ww))
+                    });
+                Some((
+                    StaffCapabilities {
+                        is_admin,
+                        is_moderator,
+                        is_welcome_wagon,
+                    },
+                    member.nick.clone(),
+                ))
+            });
+        if let Some(result) = cached {
             return result;
         }
     }
+
+    // 2. Fallback: query Discord OAuth2 `/users/@me/guilds` (for owner/Administrator bit 0x8)
+    //    AND `/users/@me/guilds/{id}/member` (for configured role IDs).
+    let mut is_admin = false;
+    let guild_id_str = guild_id_raw.to_string();
+    if let Ok(resp) = state
+        .http_client
+        .get("https://discord.com/api/users/@me/guilds")
+        .bearer_auth(oauth_access_token)
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(guilds) = resp.json::<Vec<DiscordUserGuild>>().await
+        && let Some(g) = guilds.into_iter().find(|g| g.id == guild_id_str)
+    {
+        let perms = g.permissions.parse::<u64>().unwrap_or(0);
+        const DISCORD_ADMIN_BIT: u64 = 0x8;
+        is_admin = g.owner || (perms & DISCORD_ADMIN_BIT) != 0;
+    }
+
+    let mut is_moderator = is_admin;
+    let mut is_welcome_wagon = is_admin;
+    let mut nick = None;
 
     let member_url = format!("https://discord.com/api/users/@me/guilds/{guild_id_raw}/member");
     if let Ok(resp) = state
@@ -384,29 +779,118 @@ async fn verify_staff_authorization(
         && resp.status().is_success()
         && let Ok(member) = resp.json::<DiscordGuildMember>().await
     {
-        let has_staff_role = member.roles.iter().any(|r| {
-            r.parse::<u64>()
-                .is_ok_and(|id| state.config.dashboard_staff_role_ids.contains(&id))
-        });
-        return (has_staff_role, member.nick);
+        nick = member.nick;
+        for role_str in &member.roles {
+            if let Ok(role_id) = role_str.parse::<u64>() {
+                if state.config.flag_moderator_role_ids.contains(&role_id) {
+                    is_moderator = true;
+                }
+                if state.config.welcome_wagon_role_id == Some(role_id) {
+                    is_welcome_wagon = true;
+                }
+            }
+        }
     }
 
-    (false, None)
+    (
+        StaffCapabilities {
+            is_admin,
+            is_moderator,
+            is_welcome_wagon,
+        },
+        nick,
+    )
+}
+
+fn verify_state_cookie(cookie_val: Option<&str>, returned_nonce: &str) -> bool {
+    let Some(raw) = cookie_val else {
+        return false;
+    };
+    let Some((stored_nonce, exp_str)) = raw.split_once(':') else {
+        return false;
+    };
+    let Ok(exp) = exp_str.parse::<i64>() else {
+        return false;
+    };
+    stored_nonce == returned_nonce && exp > Utc::now().timestamp()
+}
+
+fn removal_cookie(name: &'static str, secure: bool) -> Cookie<'static> {
+    let mut c = Cookie::new(name, "");
+    c.set_path("/");
+    c.set_http_only(true);
+    c.set_same_site(SameSite::Lax);
+    c.set_secure(secure);
+    c.make_removal();
+    c
+}
+
+fn has_proxy_headers(parts: &Parts) -> bool {
+    for header_name in [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+        "cf-connecting-ip",
+        "x-real-ip",
+        "via",
+    ] {
+        if parts.headers.contains_key(header_name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_loopback_or_absent_host(parts: &Parts) -> bool {
+    let Some(host_hdr) = parts.headers.get(axum::http::header::HOST) else {
+        return true;
+    };
+    let Ok(host_str) = host_hdr.to_str() else {
+        return false;
+    };
+    is_loopback_host_header(host_str)
+}
+
+fn is_loopback_host_header(host_str: &str) -> bool {
+    let trimmed = host_str.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let valid_port = after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok());
+        return ipv6 == "::1" && valid_port;
+    }
+
+    let (host_only, valid_port) = match trimmed.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().is_ok()),
+        None => (trimmed, true),
+    };
+    valid_port
+        && matches!(
+            host_only.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1"
+        )
 }
 
 fn primary_frontend_url(state: &AppState) -> String {
-    if state.config.static_frontend_dir.is_some() {
-        "/".to_string()
-    } else {
-        state
-            .config
-            .dashboard_origin
-            .split(',')
-            .next()
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "http://localhost:5173".to_string())
+    if let Some(dir) = &state.config.static_frontend_dir {
+        let dir_path = Path::new(dir);
+        if dir_path.is_dir() && dir_path.join("index.html").is_file() {
+            return "/".to_string();
+        }
     }
+    state
+        .config
+        .dashboard_origin
+        .split(',')
+        .next()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://localhost:5173".to_string())
 }
 
 fn random_hex_token(bytes_len: usize) -> String {
@@ -417,4 +901,62 @@ fn random_hex_token(bytes_len: usize) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_cookie_verification_checks_nonce_and_expiry() {
+        let future = (Utc::now() + Duration::seconds(60)).timestamp();
+        let past = (Utc::now() - Duration::seconds(10)).timestamp();
+        assert!(verify_state_cookie(
+            Some(&format!("abc123:{future}")),
+            "abc123"
+        ));
+        assert!(!verify_state_cookie(
+            Some(&format!("abc123:{future}")),
+            "wrong"
+        ));
+        assert!(!verify_state_cookie(
+            Some(&format!("abc123:{past}")),
+            "abc123"
+        ));
+        assert!(!verify_state_cookie(None, "abc123"));
+    }
+
+    #[test]
+    fn loopback_host_parser_rejects_spoofed_ipv6_and_domains() {
+        for ok in [
+            "localhost",
+            "LOCALHOST:3000",
+            "localhost:8080",
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "[::1]",
+            "[::1]:8080",
+        ] {
+            assert!(is_loopback_host_header(ok), "expected loopback host: {ok}");
+        }
+
+        for bad in [
+            "",
+            "[::1]evil.com",
+            "[::1]:notaport",
+            "[::1]:99999",
+            "[::2]:8080",
+            "[::1",
+            "localhost.evil.com",
+            "localhost:abc",
+            "127.0.0.1.evil.com",
+            "127.0.0.2",
+            "bot.example.com:8080",
+        ] {
+            assert!(
+                !is_loopback_host_header(bad),
+                "expected non-loopback host to be rejected: {bad}"
+            );
+        }
+    }
 }

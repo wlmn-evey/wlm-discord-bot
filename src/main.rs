@@ -34,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let pool = db::init_pool(&config.database_url).await?;
+    let _ = db::sessions::prune_stale_sessions(&pool).await;
     info!(database_url = %config.database_url, "SQLite database initialized and migrated");
 
     let shutdown = CancellationToken::new();
@@ -84,7 +85,12 @@ fn init_tracing(log_dir: &str) -> anyhow::Result<tracing_appender::non_blocking:
     fs::create_dir_all(log_dir)
         .with_context(|| format!("failed to create log directory {log_dir}"))?;
 
-    let file_appender = tracing_appender::rolling::daily(log_dir, "bot.log");
+    let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("bot.log")
+        .max_log_files(14)
+        .build(log_dir)
+        .with_context(|| format!("failed to create rolling log appender in {log_dir}"))?;
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     let env_filter = EnvFilter::try_from_default_env()

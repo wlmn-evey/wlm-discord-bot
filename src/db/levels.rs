@@ -1,0 +1,320 @@
+use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
+use sqlx::SqlitePool;
+
+use crate::serde_snowflake;
+
+pub const XP_COOLDOWN_SECONDS: i64 = 60;
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct UserProfileRow {
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub user_id: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub guild_id: i64,
+    pub xp: i64,
+    pub level: i64,
+    pub is_approved: bool,
+    pub notes: String,
+    pub last_xp_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XpAwardOutcome {
+    pub awarded: bool,
+    pub xp_gained: i64,
+    pub total_xp: i64,
+    pub old_level: i64,
+    pub new_level: i64,
+}
+
+impl XpAwardOutcome {
+    pub fn leveled_up(&self) -> bool {
+        self.awarded && self.new_level > self.old_level
+    }
+}
+
+/// Cumulative XP required to reach `level` (level 1 starts at 0 XP).
+/// Smooth quadratic curve: XP needed from level L to L+1 is `5*L^2 + 50*L + 100`.
+pub fn xp_needed_for_next_level(level: i64) -> i64 {
+    let l = level.max(1);
+    5 * l * l + 50 * l + 100
+}
+
+/// Cumulative total XP threshold where `level` begins.
+pub fn cumulative_xp_for_level(level: i64) -> i64 {
+    let target = level.max(1);
+    let mut total = 0;
+    for l in 1..target {
+        total += xp_needed_for_next_level(l);
+    }
+    total
+}
+
+/// Derive level (1-based) from cumulative total XP.
+pub fn level_for_total_xp(total_xp: i64) -> i64 {
+    let mut level = 1;
+    let mut remaining = total_xp.max(0);
+    loop {
+        let needed = xp_needed_for_next_level(level);
+        if remaining < needed {
+            return level;
+        }
+        remaining -= needed;
+        level += 1;
+    }
+}
+
+/// Progress within the current level: `(xp_into_level, xp_required_for_level)`.
+pub fn level_progress(total_xp: i64) -> (i64, i64, i64) {
+    let level = level_for_total_xp(total_xp);
+    let floor = cumulative_xp_for_level(level);
+    let needed = xp_needed_for_next_level(level);
+    (level, (total_xp - floor).max(0), needed)
+}
+
+async fn ensure_user_row(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    user_id: u64,
+    guild_id: u64,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO users (user_id, guild_id) VALUES (?, ?)")
+        .bind(user_id as i64)
+        .bind(guild_id as i64)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
+/// Atomically award `xp_gain` if the user's 60-second cooldown has elapsed.
+pub async fn award_message_xp(
+    pool: &SqlitePool,
+    user_id: u64,
+    guild_id: u64,
+    xp_gain: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<XpAwardOutcome> {
+    let mut tx = pool.begin().await?;
+    ensure_user_row(&mut *tx, user_id, guild_id).await?;
+
+    let (current_xp, current_level, last_xp_at): (i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT xp, level, last_xp_at FROM users WHERE user_id = ? AND guild_id = ?",
+    )
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if let Some(last_str) = last_xp_at
+        && let Ok(last_dt) = DateTime::parse_from_rfc3339(&last_str)
+        && now.signed_duration_since(last_dt.with_timezone(&Utc))
+            < Duration::seconds(XP_COOLDOWN_SECONDS)
+    {
+        tx.commit().await?;
+        return Ok(XpAwardOutcome {
+            awarded: false,
+            xp_gained: 0,
+            total_xp: current_xp,
+            old_level: current_level,
+            new_level: current_level,
+        });
+    }
+
+    let new_xp = current_xp + xp_gain.max(0);
+    let new_level = level_for_total_xp(new_xp);
+    let now_str = now.to_rfc3339();
+
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET xp = ?,
+            level = ?,
+            last_xp_at = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE user_id = ? AND guild_id = ?
+        "#,
+    )
+    .bind(new_xp)
+    .bind(new_level)
+    .bind(now_str)
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(XpAwardOutcome {
+        awarded: true,
+        xp_gained: xp_gain,
+        total_xp: new_xp,
+        old_level: current_level,
+        new_level,
+    })
+}
+
+/// Read-only lookup of a user profile (does not insert rows for unranked members/bots).
+pub async fn get_user(
+    pool: &SqlitePool,
+    user_id: u64,
+    guild_id: u64,
+) -> sqlx::Result<Option<UserProfileRow>> {
+    sqlx::query_as(
+        r#"
+        SELECT
+            user_id, guild_id, xp, level,
+            CAST(is_approved AS BOOLEAN) AS is_approved,
+            notes, last_xp_at
+        FROM users
+        WHERE user_id = ? AND guild_id = ?
+        "#,
+    )
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn get_or_create_user(
+    pool: &SqlitePool,
+    user_id: u64,
+    guild_id: u64,
+) -> sqlx::Result<UserProfileRow> {
+    ensure_user_row(pool, user_id, guild_id).await?;
+    get_user(pool, user_id, guild_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// 1-based rank of a user within the guild ordered by XP descending (returns `None` if user has 0 XP).
+pub async fn get_user_rank(
+    pool: &SqlitePool,
+    user_id: u64,
+    guild_id: u64,
+) -> sqlx::Result<Option<i64>> {
+    let Some(profile) = get_user(pool, user_id, guild_id).await? else {
+        return Ok(None);
+    };
+    if profile.xp <= 0 {
+        return Ok(None);
+    }
+
+    let (higher_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM users WHERE guild_id = ? AND xp > 0 AND (xp > ? OR (xp = ? AND user_id < ?))",
+    )
+    .bind(guild_id as i64)
+    .bind(profile.xp)
+    .bind(profile.xp)
+    .bind(user_id as i64)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(Some(higher_count + 1))
+}
+
+pub async fn get_xp_leaderboard(
+    pool: &SqlitePool,
+    guild_id: u64,
+    limit: i64,
+    offset: i64,
+) -> sqlx::Result<Vec<UserProfileRow>> {
+    sqlx::query_as(
+        r#"
+        SELECT
+            user_id, guild_id, xp, level,
+            CAST(is_approved AS BOOLEAN) AS is_approved,
+            notes, last_xp_at
+        FROM users
+        WHERE guild_id = ? AND xp > 0
+        ORDER BY xp DESC, user_id ASC
+        LIMIT ? OFFSET ?
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn set_user_approved(
+    pool: &SqlitePool,
+    user_id: u64,
+    guild_id: u64,
+    approved: bool,
+) -> sqlx::Result<()> {
+    ensure_user_row(pool, user_id, guild_id).await?;
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET is_approved = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE user_id = ? AND guild_id = ?
+        "#,
+    )
+    .bind(approved)
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn append_user_note(
+    pool: &SqlitePool,
+    user_id: u64,
+    guild_id: u64,
+    moderator_tag: &str,
+    note: &str,
+) -> sqlx::Result<String> {
+    let mut tx = pool.begin().await?;
+    ensure_user_row(&mut *tx, user_id, guild_id).await?;
+
+    let (existing,): (String,) =
+        sqlx::query_as("SELECT notes FROM users WHERE user_id = ? AND guild_id = ?")
+            .bind(user_id as i64)
+            .bind(guild_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let timestamp = Utc::now().format("%Y-%m-%d %H:%M UTC");
+    let entry = format!("[{timestamp}] ({moderator_tag}): {}", note.trim());
+    let updated = if existing.trim().is_empty() {
+        entry
+    } else {
+        format!("{existing}\n{entry}")
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET notes = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE user_id = ? AND guild_id = ?
+        "#,
+    )
+    .bind(&updated)
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn level_curve_is_monotonic_and_consistent() {
+        assert_eq!(level_for_total_xp(0), 1);
+        assert_eq!(xp_needed_for_next_level(1), 155);
+        assert_eq!(level_for_total_xp(154), 1);
+        assert_eq!(level_for_total_xp(155), 2);
+        let (lvl, into, needed) = level_progress(200);
+        assert_eq!(lvl, 2);
+        assert_eq!(into, 45);
+        assert_eq!(needed, xp_needed_for_next_level(2));
+    }
+}

@@ -1,0 +1,14 @@
+.git
+.github
+target
+data
+.env
+.env.*
+!.env.example
+dashboard/frontend/node_modules
+dashboard/frontend/dist
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+**/.DS_Store

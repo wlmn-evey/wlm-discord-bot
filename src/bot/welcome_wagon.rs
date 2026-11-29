@@ -1,16 +1,26 @@
 use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
-use serenity::{ChannelId, Color, CreateEmbed, CreateMessage, GuildId, Member, Message, RoleId};
+use serenity::{
+    ChannelId, Color, CreateAllowedMentions, CreateEmbed, CreateMessage, GuildId, Member, Message,
+    RoleId, UserId,
+};
 use tracing::{error, info, warn};
 
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
-/// Track message activity for all non-bot guild messages.
+/// Track message activity for all non-bot messages in the configured guild.
 pub async fn on_message(message: &Message, state: &AppState) {
-    if message.author.bot || message.guild_id.is_none() {
+    if message.author.bot {
+        return;
+    }
+    let Some(guild_id) = message.guild_id else {
+        return;
+    };
+    if state.config.guild_id != Some(guild_id.get()) {
         return;
     }
 
@@ -32,7 +42,7 @@ async fn has_welcome_wagon_permission(ctx: BotContext<'_>) -> bool {
     let is_admin = ctx
         .cache()
         .guild(guild_id)
-        .map(|g| g.member_permissions(&member).administrator())
+        .map(|g| g.owner_id == member.user.id || g.member_permissions(&member).administrator())
         .unwrap_or(false);
     if is_admin {
         return true;
@@ -112,8 +122,13 @@ pub async fn newmembers(ctx: BotContext<'_>) -> Result<(), BotError> {
             .title(title)
             .description(chunk)
             .color(Color::DARK_GREEN);
-        ctx.send(poise::CreateReply::default().embed(embed).ephemeral(true))
-            .await?;
+        ctx.send(
+            poise::CreateReply::default()
+                .embed(embed)
+                .ephemeral(true)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await?;
     }
 
     Ok(())
@@ -153,11 +168,14 @@ pub async fn graduate(
                     "{} is not currently in the \"New In Town\" program.",
                     member.display_name()
                 ))
-                .ephemeral(true),
+                .ephemeral(true)
+                .allowed_mentions(CreateAllowedMentions::new()),
         )
         .await?;
         return Ok(());
     }
+
+    ctx.defer().await?;
 
     if let Err(err) = ctx
         .http()
@@ -179,15 +197,30 @@ pub async fn graduate(
         return Ok(());
     }
 
+    let _ = db::moderation::record_action(
+        &ctx.data().pool,
+        member.guild_id.get(),
+        "graduate",
+        Some(member.user.id.get()),
+        Some(ctx.channel_id().get()),
+        ctx.author().id.get(),
+        "Graduated via /graduate command",
+    )
+    .await;
+
     info!(
         graduated = %member.display_name(),
         by = %ctx.author().name,
         "Member graduated via slash command"
     );
-    ctx.say(format!(
-        "🎓 **{}** has been successfully graduated!",
-        member.display_name()
-    ))
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!(
+                "🎓 **{}** has been successfully graduated!",
+                member.display_name()
+            ))
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
     .await?;
     Ok(())
 }
@@ -230,12 +263,19 @@ async fn run_suggest_graduates_once(ctx: &serenity::Context, state: &AppState) {
         .and_then(|s| s.welcome_graduation_threshold)
         .unwrap_or(state.config.welcome_graduation_threshold);
 
-    let report_channel_id = settings
+    let report_channel = settings
         .as_ref()
-        .and_then(|s| s.welcome_wagon_report_channel_id.map(|id| id as u64))
-        .or(state.config.welcome_wagon_report_channel_id);
+        .and_then(|s| s.welcome_wagon_report_channel_id)
+        .and_then(from_db_id)
+        .or_else(|| {
+            state
+                .config
+                .welcome_wagon_report_channel_id
+                .and_then(std::num::NonZeroU64::new)
+        })
+        .map(ChannelId::from);
 
-    let Some(report_channel_id) = report_channel_id else {
+    let Some(report_channel) = report_channel else {
         info!("Skipping daily graduation suggestions: WELCOME_WAGON_REPORT_CHANNEL_ID is not set.");
         return;
     };
@@ -273,7 +313,6 @@ async fn run_suggest_graduates_once(ctx: &serenity::Context, state: &AppState) {
         return;
     }
 
-    // Safely chunk to max 25 fields per Discord embed.
     for (idx, chunk) in suggestions.chunks(25).enumerate() {
         let title = if idx == 0 {
             "🎓 Graduation Suggestions".to_string()
@@ -291,16 +330,22 @@ async fn run_suggest_graduates_once(ctx: &serenity::Context, state: &AppState) {
             embed = embed.field(name, format!("{count} messages"), false);
         }
 
-        if let Err(err) = ChannelId::new(report_channel_id)
-            .send_message(&ctx.http, CreateMessage::new().embed(embed))
+        if let Err(err) = report_channel
+            .send_message(
+                &ctx.http,
+                CreateMessage::new()
+                    .embed(embed)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
             .await
         {
-            error!(channel_id = report_channel_id, error = %err, "Failed to post graduation suggestions");
+            error!(channel_id = report_channel.get(), error = %err, "Failed to post graduation suggestions");
         }
     }
 }
 
-/// Fallback queue poller (handles any graduations queued while the bot was temporarily offline).
+/// Fallback queue poller (handles graduations queued while the bot was temporarily offline).
+/// Rows are deleted ONLY after Discord confirms role removal (or reports permanent 404).
 pub fn spawn_graduation_queue_task(ctx: serenity::Context, state: AppState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -326,11 +371,11 @@ async fn process_graduation_queue_once(ctx: &serenity::Context, state: &AppState
         return;
     };
 
-    let queued = match db::graduations::drain_graduation_queue(&state.pool).await {
-        Ok(ids) if !ids.is_empty() => ids,
+    let pending = match db::graduations::list_pending_graduations(&state.pool).await {
+        Ok(rows) if !rows.is_empty() => rows,
         Ok(_) => return,
         Err(err) => {
-            error!(error = %err, "Failed to drain graduation queue");
+            error!(error = %err, "Failed to read graduation queue");
             return;
         }
     };
@@ -338,20 +383,58 @@ async fn process_graduation_queue_once(ctx: &serenity::Context, state: &AppState
     let guild_id = GuildId::new(guild_id_raw);
     let role_id = RoleId::new(new_in_town_raw);
 
-    for user_id in queued {
-        if let Err(err) = ctx
+    for item in pending {
+        let Some(uid_nz) = from_db_id(item.user_id) else {
+            warn!(
+                raw_user_id = item.user_id,
+                "Removing invalid user_id from graduation queue"
+            );
+            let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+            continue;
+        };
+        let uid = uid_nz.get();
+
+        match ctx
             .http
             .remove_member_role(
                 guild_id,
-                serenity::UserId::new(user_id),
+                UserId::from(uid_nz),
                 role_id,
                 Some("Graduated via Web Dashboard queue."),
             )
             .await
         {
-            warn!(user_id, error = %err, "Failed to graduate queued user");
-        } else {
-            info!(user_id, "Graduated queued user via dashboard");
+            Ok(()) => {
+                let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+                let mod_id = item
+                    .requested_by
+                    .and_then(from_db_id)
+                    .map(|n| n.get())
+                    .unwrap_or(0);
+                let _ = db::moderation::record_action(
+                    &state.pool,
+                    guild_id_raw,
+                    "graduate",
+                    Some(uid),
+                    None,
+                    mod_id,
+                    "Graduated via Web Dashboard queue",
+                )
+                .await;
+                info!(user_id = uid, "Graduated queued user via dashboard");
+            }
+            Err(serenity::Error::Http(http_err))
+                if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                warn!(
+                    user_id = uid,
+                    "Queued graduation target not found in guild; removing from queue"
+                );
+                let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+            }
+            Err(err) => {
+                warn!(user_id = uid, error = %err, "Transient error graduating queued user; will retry next tick");
+            }
         }
     }
 }
