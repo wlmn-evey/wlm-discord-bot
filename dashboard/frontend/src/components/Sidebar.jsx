@@ -11,19 +11,36 @@ import {
 } from '@heroicons/react/24/outline';
 
 const navigation = [
-  { name: 'Dashboard', href: '/', icon: ChartBarIcon },
-  { name: 'Welcome Wagon', href: '/welcome-wagon', icon: UsersIcon },
-  { name: 'Flags & Moderation', href: '/moderation', icon: FlagIcon },
-  { name: 'SAM Reports', href: '/sam-reports', icon: ShieldCheckIcon },
-  { name: 'Community & Games', href: '/community', icon: TrophyIcon },
-  { name: 'Configuration', href: '/configuration', icon: CogIcon },
+  { name: 'Dashboard', href: '/', icon: ChartBarIcon, allowed: () => true },
+  {
+    name: 'Welcome Wagon',
+    href: '/welcome-wagon',
+    icon: UsersIcon,
+    allowed: (c) => !c || c.is_admin || c.is_welcome_wagon,
+  },
+  {
+    name: 'Flags & Moderation',
+    href: '/moderation',
+    icon: FlagIcon,
+    allowed: (c) => !c || c.is_admin || c.is_moderator,
+  },
+  { name: 'SAM Reports', href: '/sam-reports', icon: ShieldCheckIcon, allowed: () => true },
+  { name: 'Community & Games', href: '/community', icon: TrophyIcon, allowed: () => true },
+  {
+    name: 'Configuration',
+    href: '/configuration',
+    icon: CogIcon,
+    allowed: (c) => !c || c.is_admin,
+  },
 ];
 
 function classNames(...classes) {
   return classes.filter(Boolean).join(' ');
 }
 
-function SidebarContent({ onNavigate }) {
+function SidebarContent({ user, onNavigate }) {
+  const caps = user?.capabilities;
+  const visibleNav = navigation.filter((item) => item.allowed(caps));
   return (
     <div className="flex flex-col h-full bg-gray-900 border-r border-gray-800 text-gray-300 w-64 p-4">
       <div className="flex items-center justify-between mb-8 px-2">
@@ -43,7 +60,7 @@ function SidebarContent({ onNavigate }) {
       </div>
       <nav className="flex-1">
         <ul role="list" className="space-y-1.5">
-          {navigation.map((item) => (
+          {visibleNav.map((item) => (
             <li key={item.name}>
               <NavLink
                 to={item.href}
@@ -72,11 +89,11 @@ function SidebarContent({ onNavigate }) {
   );
 }
 
-function Sidebar({ mobileOpen, onClose }) {
+function Sidebar({ user, mobileOpen, onClose }) {
   return (
     <>
       <div className="hidden md:flex md:shrink-0">
-        <SidebarContent />
+        <SidebarContent user={user} />
       </div>
       {mobileOpen && (
         <div className="fixed inset-0 z-40 flex md:hidden">
@@ -86,7 +103,7 @@ function Sidebar({ mobileOpen, onClose }) {
             aria-hidden="true"
           />
           <div className="relative z-50 flex">
-            <SidebarContent onNavigate={onClose} />
+            <SidebarContent user={user} onNavigate={onClose} />
           </div>
         </div>
       )}

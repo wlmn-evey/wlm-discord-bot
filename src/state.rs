@@ -1,10 +1,9 @@
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum_extra::extract::cookie::Key;
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use serde::Serialize;
 use serenity::cache::Cache;
 use serenity::http::Http;
@@ -44,7 +43,7 @@ pub struct DiscordHandle {
     pub cache: Arc<Cache>,
 }
 
-pub type CachedSheetsClient = Option<(String, Arc<GoogleSheetsClient>)>;
+pub type CachedSheetsClient = Option<(String, Option<SystemTime>, Arc<GoogleSheetsClient>)>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -58,8 +57,10 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     /// Prevents overlapping SAM channel appraisals & Google Sheets write races.
     pub sam_lock: Arc<Mutex<()>>,
+    /// Prevents concurrent admin SQLite VACUUM INTO backups.
+    pub backup_lock: Arc<Mutex<()>>,
     /// Deduplicates concurrent member approvals triggered by button + `GUILD_MEMBER_UPDATE`.
-    pub approvals_in_flight: Arc<Mutex<HashSet<u64>>>,
+    pub approvals_in_flight: Arc<DashSet<u64>>,
     /// Fast-path in-memory cooldowns to avoid unnecessary SQLite write locks on message spam.
     pub xp_cooldowns: Arc<DashMap<u64, Instant>>,
     pub tomato_msg_cooldowns: Arc<DashMap<u64, Instant>>,
@@ -91,11 +92,17 @@ impl AppState {
             cookie_key,
             shutdown,
             sam_lock: Arc::new(Mutex::new(())),
-            approvals_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            backup_lock: Arc::new(Mutex::new(())),
+            approvals_in_flight: Arc::new(DashSet::new()),
             xp_cooldowns: Arc::new(DashMap::new()),
             tomato_msg_cooldowns: Arc::new(DashMap::new()),
             sheets_client: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Clone the active Discord handle while dropping the `RwLockReadGuard` immediately.
+    pub async fn discord_handle(&self) -> Option<DiscordHandle> {
+        self.discord.read().await.clone()
     }
 
     pub async fn mark_bot_ready(&self, bot_tag: String, bot_id: u64, handle: DiscordHandle) {
@@ -118,6 +125,15 @@ impl AppState {
         let mut status = self.runtime.write().await;
         status.logged_in = false;
         status.last_error = Some(err.into());
+    }
+
+    pub async fn mark_bot_offline(&self) {
+        {
+            let mut discord = self.discord.write().await;
+            *discord = None;
+        }
+        let mut status = self.runtime.write().await;
+        status.logged_in = false;
     }
 }
 

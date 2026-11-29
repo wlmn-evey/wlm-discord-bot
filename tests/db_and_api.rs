@@ -37,10 +37,12 @@ async fn create_signed_session_cookie(
     is_moderator: bool,
     is_welcome_wagon: bool,
 ) -> String {
+    let public_id = format!("pub-slot-{user_id}-{}", session_id.len());
     db::sessions::create_session(
         &state.pool,
         &NewSession {
             id: session_id,
+            public_id: &public_id,
             user_id,
             username: "tester",
             display_name: "Tester",
@@ -48,6 +50,7 @@ async fn create_signed_session_cookie(
             is_admin,
             is_moderator,
             is_welcome_wagon,
+            user_agent: Some("test-agent"),
             expires_at: Utc::now() + Duration::days(1),
         },
     )
@@ -426,6 +429,7 @@ async fn warnings_sam_reports_and_guild_settings_persist() {
             mod_log_channel_id: Some(888),
             level_up_channel_id: Some(777),
             level_up_announcements: false,
+            ..Default::default()
         },
     )
     .await
@@ -865,6 +869,7 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
         &pool,
         &NewSession {
             id: "sess-active",
+            public_id: "pub-active",
             user_id: 2001,
             username: "staffer",
             display_name: "Staffer",
@@ -872,6 +877,7 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
             is_admin: false,
             is_moderator: true,
             is_welcome_wagon: false,
+            user_agent: Some("test-browser"),
             expires_at: now + Duration::hours(2),
         },
     )
@@ -883,6 +889,7 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
         &pool,
         &NewSession {
             id: "sess-expired",
+            public_id: "pub-expired",
             user_id: 2002,
             username: "old",
             display_name: "Old",
@@ -890,6 +897,7 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
             is_admin: false,
             is_moderator: true,
             is_welcome_wagon: false,
+            user_agent: None,
             expires_at: now - Duration::minutes(5),
         },
     )
@@ -901,6 +909,7 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
         &pool,
         &NewSession {
             id: "sess-revoked",
+            public_id: "pub-revoked",
             user_id: 2003,
             username: "revoked",
             display_name: "Revoked",
@@ -908,6 +917,7 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
             is_admin: true,
             is_moderator: true,
             is_welcome_wagon: true,
+            user_agent: None,
             expires_at: now + Duration::hours(2),
         },
     )
@@ -1113,4 +1123,989 @@ async fn spa_fallback_receives_security_headers_and_csp() {
         resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
         "nosniff"
     );
+}
+
+#[tokio::test]
+async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
+    let pool = test_pool().await;
+    let guild_id = 555_000_111_222u64;
+    let user_id = 777_000_111_222u64;
+
+    // 1. Member notes CRUD
+    let n1 = db::notes::add_note(&pool, guild_id, user_id, 9001, "ModA", "Friendly newcomer")
+        .await
+        .unwrap();
+    let n2 = db::notes::add_note(&pool, guild_id, user_id, 9002, "ModB", "Helped in #support")
+        .await
+        .unwrap();
+    assert_eq!(
+        db::notes::count_notes(&pool, guild_id, user_id)
+            .await
+            .unwrap(),
+        2
+    );
+    let listed = db::notes::list_notes(&pool, guild_id, user_id, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, n2.id);
+    assert_eq!(
+        db::notes::get_note_by_id(&pool, guild_id, n1.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+        "Friendly newcomer"
+    );
+    assert!(
+        db::notes::delete_note(&pool, guild_id, n1.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db::notes::delete_note(&pool, guild_id, n1.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db::notes::count_notes(&pool, guild_id, user_id)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // 2. Persistent scheduled job runs
+    assert!(
+        db::jobs::is_due(&pool, "daily_sam", Duration::hours(24))
+            .await
+            .unwrap()
+    );
+    db::jobs::record_run(&pool, "daily_sam").await.unwrap();
+    assert!(
+        db::jobs::get_last_run(&pool, "daily_sam")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !db::jobs::is_due(&pool, "daily_sam", Duration::hours(24))
+            .await
+            .unwrap()
+    );
+
+    // 3. Prior onboarding history check
+    assert!(
+        !db::moderation::has_prior_onboarding_history(&pool, guild_id, user_id)
+            .await
+            .unwrap()
+    );
+    db::moderation::record_action(
+        &pool,
+        guild_id,
+        "approve",
+        Some(user_id),
+        None,
+        9001,
+        "Approved via waiting room",
+    )
+    .await
+    .unwrap();
+    assert!(
+        db::moderation::has_prior_onboarding_history(&pool, guild_id, user_id)
+            .await
+            .unwrap()
+    );
+
+    // 4. Bulk lootbox purchase atomicity + pagination
+    db::tomato::increment_stat(&pool, user_id, TomatoStatField::Coins, 250)
+        .await
+        .unwrap();
+    let failed_bulk = db::tomato::purchase_lootboxes_bulk(
+        &pool,
+        user_id,
+        300,
+        &[("Regular Tomato", 2), ("Golden Tomato", 1)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        failed_bulk,
+        LootboxPurchaseResult::InsufficientFunds {
+            current_balance: 250
+        }
+    );
+    assert!(
+        db::tomato::get_inventory(&pool, user_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let ok_bulk = db::tomato::purchase_lootboxes_bulk(
+        &pool,
+        user_id,
+        200,
+        &[("Regular Tomato", 1), ("Golden Tomato", 1)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ok_bulk,
+        LootboxPurchaseResult::Purchased { new_balance: 50 }
+    );
+    assert_eq!(
+        db::tomato::count_leaderboard_players(&pool, TomatoStatField::Coins)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // 5. Online SQLite VACUUM INTO backup (uses a real WAL file-backed DB, since
+    // sqlx opens sqlite::memory: with SQLITE_OPEN_MEMORY which makes VACUUM INTO in-memory)
+    let file_db_path = std::env::temp_dir().join(format!(
+        "wlm-test-src-{}-{:x}.db",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let file_pool = db::init_pool(&format!("sqlite://{}", file_db_path.display()))
+        .await
+        .unwrap();
+    db::notes::add_note(
+        &file_pool,
+        guild_id,
+        user_id,
+        9001,
+        "ModA",
+        "Persisted note",
+    )
+    .await
+    .unwrap();
+    let backup_path = std::env::temp_dir().join(format!(
+        "wlm-test-backup-{}-{:x}.db",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    db::create_online_backup(&file_pool, &backup_path)
+        .await
+        .unwrap();
+    let raw = std::fs::read(&backup_path).unwrap();
+    file_pool.close().await;
+    let _ = std::fs::remove_file(&backup_path);
+    let _ = std::fs::remove_file(&file_db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", file_db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", file_db_path.display()));
+    assert!(raw.starts_with(b"SQLite format 3\0"));
+}
+
+#[tokio::test]
+async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
+    let pool = test_pool().await;
+    let guild_id: u64 = 1_382_491_029_384_756_289;
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert(
+        "WELCOME_WAGON_REPORT_CHANNEL_ID".into(),
+        "111222333444".into(),
+    );
+    env.insert("MOD_LOG_CHANNEL_ID".into(), "222333444555".into());
+    env.insert("FLAG_ALERT_CHANNEL_ID".into(), "333444555666".into());
+    env.insert(
+        "GSHEET_SPREADSHEET_ID".into(),
+        "1AbCdEfGhIjKlMnOpQrStUvWxYz".into(),
+    );
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-cfg-admin", 3001, true, true, true).await;
+    let router = api::build_router(state);
+
+    // Initial GET reflects .env defaults
+    let initial = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), StatusCode::OK);
+    let initial_json: serde_json::Value =
+        serde_json::from_slice(&initial.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(initial_json["mod_log_channel_id"], "222333444555");
+    assert_eq!(
+        initial_json["gsheet_spreadsheet_id"],
+        "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+    );
+
+    // Partial PUT omitting `flag_alert_channel_id` & `gsheet_spreadsheet_id` MUST preserve
+    // their `.env` fallbacks instead of wiping them into `cleared_fields`!
+    let partial_body = serde_json::json!({
+        "welcome_graduation_threshold": 55,
+        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+        "gsheet_worksheet_name": "Health Scores",
+        "level_up_announcements": true
+    });
+    let partial_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(partial_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial_resp.status(), StatusCode::OK);
+    let partial_json: serde_json::Value =
+        serde_json::from_slice(&partial_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(partial_json["welcome_graduation_threshold"], 55);
+    assert_eq!(partial_json["flag_alert_channel_id"], "333444555666");
+    assert_eq!(partial_json["mod_log_channel_id"], "222333444555");
+    assert_eq!(
+        partial_json["gsheet_spreadsheet_id"],
+        "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+    );
+
+    // Explicit PUT clearing optional .env-backed fields -> MUST stay null on subsequent GET (no snap-back!)
+    let update_body = serde_json::json!({
+        "welcome_graduation_threshold": 60,
+        "welcome_wagon_report_channel_id": "",
+        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+        "pronoun_format_hint": "Name (they/them)",
+        "gsheet_spreadsheet_id": null,
+        "gsheet_worksheet_name": "Health Scores",
+        "mod_log_channel_id": null,
+        "flag_alert_channel_id": "",
+        "level_up_channel_id": null,
+        "level_up_announcements": false,
+        "sam_excluded_channel_ids": ["999888777666"],
+        "sam_excluded_category_ids": ["888777666555"]
+    });
+    let put_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(update_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_json: serde_json::Value =
+        serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(put_json["mod_log_channel_id"].is_null());
+    assert!(put_json["gsheet_spreadsheet_id"].is_null());
+    assert!(put_json["welcome_wagon_report_channel_id"].is_null());
+    assert!(put_json["flag_alert_channel_id"].is_null());
+    assert_eq!(put_json["pronoun_format_hint"], "Name (they/them)");
+    assert_eq!(put_json["sam_excluded_channel_ids"][0], "999888777666");
+
+    // Audit log recorded config_updated
+    let (logs, total) = db::moderation::list_actions_filtered(
+        &pool,
+        guild_id,
+        &db::moderation::ModerationLogFilter {
+            action: Some("config_updated"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(total, 2);
+    assert_eq!(logs[0].moderator_id, 3001);
+
+    // Pre-save pronoun regex tester: valid + invalid patterns
+    let valid_test = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/test-pronoun-regex")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "pattern": r"\([^()]*\/[^()]*\)",
+                        "sample_nicknames": ["Alex (they/them)", "NoPronouns"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_test.status(), StatusCode::OK);
+    let vt_json: serde_json::Value =
+        serde_json::from_slice(&valid_test.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(vt_json["valid"], true);
+    assert_eq!(vt_json["sample_results"][0]["matches"], true);
+    assert_eq!(vt_json["sample_results"][1]["matches"], false);
+
+    let invalid_test = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/test-pronoun-regex")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "pattern": "[unclosed(" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_test.status(), StatusCode::OK);
+    let it_json: serde_json::Value =
+        serde_json::from_slice(&invalid_test.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(it_json["valid"], false);
+    assert!(it_json["error"].as_str().unwrap().contains("Invalid regex"));
+}
+
+#[tokio::test]
+async fn flags_warnings_crud_filtering_dossier_and_notes_api() {
+    let pool = test_pool().await;
+    let guild_id: u64 = 1_382_491_029_384_756_289;
+    let target_uid: u64 = 999_888_777_666;
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let mod_cookie =
+        create_signed_session_cookie(&state, "sess-crud-mod", 4001, false, true, false).await;
+    let ww_cookie =
+        create_signed_session_cookie(&state, "sess-crud-ww", 4002, false, false, true).await;
+    let router = api::build_router(state);
+
+    // Welcome Wagon is forbidden on moderation CRUD & dossier
+    for (method, uri) in [
+        ("POST", "/api/warnings"),
+        ("GET", "/api/members/999888777666"),
+        ("POST", "/api/members/999888777666/notes"),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::COOKIE, &ww_cookie)
+                    .header("x-requested-with", "fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Self-warning via API is rejected with 403
+    let self_warn = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/warnings")
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "user_id": "4001",
+                        "severity": "yellow",
+                        "reason": "Testing self warn",
+                        "dm_user": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_warn.status(), StatusCode::FORBIDDEN);
+
+    // Create warning via POST /api/warnings
+    let create_warn = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/warnings")
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "user_id": target_uid.to_string(),
+                        "severity": "red",
+                        "reason": "Repeated spam links",
+                        "dm_user": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_warn.status(), StatusCode::OK);
+    let cw_json: serde_json::Value =
+        serde_json::from_slice(&create_warn.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let warn_id = cw_json["id"].as_i64().unwrap();
+    assert_eq!(cw_json["active_user_warnings"], 1);
+
+    // Resolve with resolution_note -> 200; resolving again -> 409 Conflict
+    let resolve_ok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/flags/{warn_id}/resolve"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "resolution_note": "Member acknowledged rules" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolve_ok.status(), StatusCode::OK);
+
+    let resolve_dup = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/flags/{warn_id}/resolve"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolve_dup.status(), StatusCode::CONFLICT);
+
+    // Filter resolved flags with search query
+    let filtered = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/flags?status=resolved&severity=red&scope=user&q=spam")
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.status(), StatusCode::OK);
+    let fl_json: serde_json::Value =
+        serde_json::from_slice(&filtered.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(fl_json["total_count"], 1);
+    assert_eq!(
+        fl_json["warnings"][0]["resolution_note"],
+        "Member acknowledged rules"
+    );
+
+    // Add + list via dossier + delete staff note
+    let add_note = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/members/{target_uid}/notes"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "content": "Checked in via DM, all good now" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_note.status(), StatusCode::CREATED);
+    let note_json: serde_json::Value =
+        serde_json::from_slice(&add_note.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let note_id = note_json["id"].as_i64().unwrap();
+
+    let dossier = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/members/{target_uid}"))
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dossier.status(), StatusCode::OK);
+    let dos_json: serde_json::Value =
+        serde_json::from_slice(&dossier.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dos_json["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(dos_json["notes"].as_array().unwrap().len(), 1);
+    assert!(!dos_json["recent_mod_logs"].as_array().unwrap().is_empty());
+
+    // Wrong user_id on note delete -> 404; right user_id -> 200
+    let wrong_del = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/members/123456789/notes/{note_id}"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_del.status(), StatusCode::NOT_FOUND);
+
+    let ok_del_note = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/members/{target_uid}/notes/{note_id}"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_del_note.status(), StatusCode::OK);
+
+    // Soft-delete warning -> 200, second delete -> 404
+    let del_warn = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/flags/{warn_id}"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_warn.status(), StatusCode::OK);
+
+    let del_warn_again = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/flags/{warn_id}"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_warn_again.status(), StatusCode::NOT_FOUND);
+
+    // Filtered moderation logs expose available_actions & total_count
+    let mod_logs = router
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/moderation/logs?target_user_id={target_uid}&action=warn_red"
+                ))
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mod_logs.status(), StatusCode::OK);
+    let ml_json: serde_json::Value =
+        serde_json::from_slice(&mod_logs.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ml_json["total_count"], 1);
+    assert!(
+        ml_json["available_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "warn_red")
+    );
+}
+
+#[tokio::test]
+async fn sessions_sam_csv_welcome_wagon_and_online_backup_api() {
+    let file_db_path = std::env::temp_dir().join(format!(
+        "wlm-api-backup-src-{}-{:x}.db",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let pool = db::init_pool(&format!("sqlite://{}", file_db_path.display()))
+        .await
+        .unwrap();
+    let guild_id: u64 = 1_382_491_029_384_756_289;
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "444444444444".into());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+
+    let admin_cookie_1 =
+        create_signed_session_cookie(&state, "secret-token-admin-1", 5001, true, true, true).await;
+    let admin_cookie_2 =
+        create_signed_session_cookie(&state, "secret-token-admin-second", 5001, true, true, true)
+            .await;
+    let mod_cookie =
+        create_signed_session_cookie(&state, "secret-token-mod-1", 5002, false, true, false).await;
+
+    // Seed SAM report with leading-whitespace formula-injection channel name to test CSV escaping
+    db::sam::upsert_report(
+        &pool,
+        &UpsertSamReport {
+            channel_id: 987_654_321_012_345_678,
+            guild_id,
+            channel_name: "  =cmd|' /C calc'!A0".into(),
+            category_name: "+Malicious".into(),
+            has_topic: true,
+            has_pinned_messages: false,
+            naming_convention_ok: true,
+            permissions_ok: true,
+            last_message_at: None,
+            message_count_14d: 12,
+            is_underutilized: true,
+            moderation_actions_14d: 0,
+            health_score: 55,
+            updated_at: Utc::now().to_rfc3339(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Seed graduation queue entry for offline Welcome Wagon testing
+    db::graduations::enqueue_graduation(&pool, 666_777_888, Some(5001))
+        .await
+        .unwrap();
+
+    let router = api::build_router(state);
+
+    // Verify pre-migration session rows with NULL public_id get opaque backfilled IDs (never raw token prefix!)
+    sqlx::query(
+        r#"
+        INSERT INTO sessions (id, public_id, user_id, username, display_name, is_admin, is_moderator, is_welcome_wagon, expires_at)
+        VALUES ('super-secret-legacy-cookie-value', NULL, 5001, 'legacy', 'Legacy', 1, 1, 1, ?)
+        "#,
+    )
+    .bind((Utc::now() + Duration::days(1)).to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let listed_with_legacy = db::sessions::list_user_sessions(&pool, 5001, None)
+        .await
+        .unwrap();
+    let legacy_dto = listed_with_legacy
+        .iter()
+        .find(|s| s.username == "legacy")
+        .expect("legacy session should be listed");
+    assert!(!legacy_dto.session_id.is_empty());
+    assert!(!legacy_dto.session_id.contains("super-se"));
+    assert!(
+        db::sessions::revoke_session_by_public_id(&pool, 5001, &legacy_dto.session_id)
+            .await
+            .unwrap()
+    );
+
+    // 1. Sessions endpoint never leaks raw secret session token
+    let my_sessions = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/sessions")
+                .header(header::COOKIE, &admin_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(my_sessions.status(), StatusCode::OK);
+    let sess_bytes = my_sessions.into_body().collect().await.unwrap().to_bytes();
+    let sess_text = std::str::from_utf8(&sess_bytes).unwrap();
+    assert!(!sess_text.contains("secret-token-admin-1"));
+    assert!(!sess_text.contains("secret-token-admin-second"));
+    let sess_json: serde_json::Value = serde_json::from_str(sess_text).unwrap();
+    assert_eq!(sess_json["sessions"].as_array().unwrap().len(), 2);
+
+    // Revoking another user's session via self endpoint -> 404
+    let revoke_other = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/auth/sessions/pub-slot-5002-18")
+                .header(header::COOKIE, &admin_cookie_1)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_other.status(), StatusCode::NOT_FOUND);
+
+    // Revoking own second session -> 200, and second cookie is immediately rejected
+    let revoke_own = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/auth/sessions/pub-slot-5001-25")
+                .header(header::COOKIE, &admin_cookie_1)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_own.status(), StatusCode::OK);
+
+    let revoked_check = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/sessions")
+                .header(header::COOKIE, &admin_cookie_2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_check.status(), StatusCode::UNAUTHORIZED);
+
+    // Admin force-revokes mod's sessions (mod itself gets 403 on admin endpoint)
+    let mod_on_admin = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/sessions")
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mod_on_admin.status(), StatusCode::FORBIDDEN);
+
+    let force_revoke = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/admin/sessions/user/5002")
+                .header(header::COOKIE, &admin_cookie_1)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(force_revoke.status(), StatusCode::OK);
+
+    // 2. SAM CSV export includes UTF-8 BOM, Cache-Control: no-store, + leading-whitespace formula escaping
+    let csv_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/sam/reports.csv")
+                .header(header::COOKIE, &admin_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csv_resp.status(), StatusCode::OK);
+    assert_eq!(
+        csv_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let csv_body = csv_resp.into_body().collect().await.unwrap().to_bytes();
+    let csv_str = std::str::from_utf8(&csv_body).unwrap();
+    assert!(csv_str.starts_with('\u{feff}'));
+    assert!(csv_str.contains("\"'  =cmd|' /C calc'!A0\""));
+    assert!(csv_str.contains("\"'+Malicious\""));
+
+    // 3. Offline Welcome Wagon queue visibility + cancellation + Guild Metadata
+    let ww_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/welcome-wagon/new-members")
+                .header(header::COOKIE, &admin_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ww_resp.status(), StatusCode::OK);
+    let ww_json: serde_json::Value =
+        serde_json::from_slice(&ww_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ww_json["bot_connected"], false);
+    assert_eq!(ww_json["queued_count"], 1);
+    assert_eq!(ww_json["pending_queue"][0]["user_id"], "666777888");
+
+    let cancel_q = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/welcome-wagon/queue/666777888")
+                .header(header::COOKIE, &admin_cookie_1)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_q.status(), StatusCode::OK);
+
+    let meta_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/guild/metadata")
+                .header(header::COOKIE, &admin_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_resp.status(), StatusCode::OK);
+
+    // 4. Online SQLite backup endpoint (admin only, POST + CSRF, live sessions scrubbed!)
+    let backup_no_csrf = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/backup")
+                .header(header::COOKIE, &admin_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(backup_no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let backup_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/backup")
+                .header(header::COOKIE, &admin_cookie_1)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(backup_resp.status(), StatusCode::OK);
+    assert_eq!(
+        backup_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/vnd.sqlite3"
+    );
+    assert_eq!(
+        backup_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let backup_bytes = backup_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(backup_bytes.starts_with(b"SQLite format 3\0"));
+    // Verify live auth session tokens were scrubbed from the downloaded backup!
+    assert!(
+        !backup_bytes
+            .windows("secret-token-admin-1".len())
+            .any(|w| w == b"secret-token-admin-1")
+    );
+
+    // 5. Logout-all revokes current session too
+    let logout_all = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout-all")
+                .header(header::COOKIE, &admin_cookie_1)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_all.status(), StatusCode::OK);
+
+    let after_logout = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/sessions")
+                .header(header::COOKIE, &admin_cookie_1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+    pool.close().await;
+    let _ = std::fs::remove_file(&file_db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", file_db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", file_db_path.display()));
 }

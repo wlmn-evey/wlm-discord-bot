@@ -87,6 +87,18 @@ pub fn normalize_reason(input: &str, max_chars: usize) -> String {
     }
 }
 
+/// Convert an ISO-8601 / RFC 3339 timestamp string into a Discord dynamic relative timestamp (`<t:UNIX:R>`),
+/// falling back gracefully to inline code if parsing fails.
+pub fn format_discord_timestamp(iso: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso) {
+        return format!("<t:{}:R>", dt.timestamp());
+    }
+    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(iso, "%Y-%m-%d %H:%M:%S") {
+        return format!("<t:{}:R>", naive.and_utc().timestamp());
+    }
+    format!("`{iso}`")
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Serialize;

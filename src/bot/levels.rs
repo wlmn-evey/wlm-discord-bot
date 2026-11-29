@@ -5,13 +5,12 @@ use poise::serenity_prelude as serenity;
 use rand::Rng;
 use serenity::{
     ChannelId, Color, CreateAllowedMentions, CreateEmbed, CreateEmbedFooter, CreateMessage, Member,
-    Message,
+    Message, MessageType,
 };
 use tracing::warn;
 
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 fn roll_xp() -> i64 {
@@ -29,9 +28,15 @@ pub fn render_progress_bar(current: i64, total: i64, width: usize) -> String {
     format!("`{}{}` {pct}%", "█".repeat(filled), "░".repeat(empty))
 }
 
-/// Award XP on non-bot messages in the configured guild (60-second per-user cooldown).
+/// Award XP on non-bot regular messages outside `#waiting-room` (60-second per-user cooldown).
 pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppState) {
     if message.author.bot {
+        return;
+    }
+    if !matches!(
+        message.kind,
+        MessageType::Regular | MessageType::InlineReply
+    ) {
         return;
     }
     let Some(guild_id) = message.guild_id else {
@@ -40,15 +45,25 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     if state.config.guild_id != Some(guild_id.get()) {
         return;
     }
+    if state.config.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+        return;
+    }
 
     let uid = message.author.id.get();
     let now_inst = Instant::now();
-    // Fast-path in-memory cooldown check avoids acquiring a SQLite write lock on message bursts.
+    let cooldown_dur = Duration::from_secs(db::levels::XP_COOLDOWN_SECONDS as u64);
+
     if let Some(last) = state.xp_cooldowns.get(&uid)
-        && now_inst.duration_since(*last)
-            < Duration::from_secs(db::levels::XP_COOLDOWN_SECONDS as u64)
+        && now_inst.duration_since(*last) < cooldown_dur
     {
         return;
+    }
+
+    // Periodically evict stale cooldown entries to bound memory over long uptimes.
+    if state.xp_cooldowns.len() > 1000 {
+        state
+            .xp_cooldowns
+            .retain(|_, ts| now_inst.duration_since(*ts) < cooldown_dur);
     }
 
     let xp_gain = roll_xp();
@@ -82,32 +97,62 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
-    let target_channel = settings
-        .and_then(|s| s.level_up_channel_id)
-        .and_then(from_db_id)
-        .map(ChannelId::from)
-        .unwrap_or(message.channel_id);
+    let configured_channel = settings
+        .as_ref()
+        .and_then(|s| s.resolve_opt_u64(s.level_up_channel_id, "level_up_channel_id", None))
+        .and_then(std::num::NonZeroU64::new)
+        .map(ChannelId::from);
+    let target_channel = configured_channel.unwrap_or(message.channel_id);
+
+    // Prefer guild nickname (which includes pronouns) & server avatar.
+    let (display_name, avatar_url) = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|g| {
+            g.members
+                .get(&message.author.id)
+                .map(|m| (m.display_name().to_string(), m.face()))
+        })
+        .unwrap_or_else(|| {
+            (
+                message.author.display_name().to_string(),
+                message.author.face(),
+            )
+        });
 
     let embed = CreateEmbed::new()
         .title("✨ Level Up!")
+        .thumbnail(avatar_url)
         .description(format!(
-            "Congratulations **{}**! You reached **Level {}** (`{} total XP`).",
-            message.author.display_name(),
-            outcome.new_level,
-            outcome.total_xp
+            "Congratulations **{display_name}**! You reached **Level {}** (`{} total XP`).",
+            outcome.new_level, outcome.total_xp
         ))
         .color(Color::GOLD);
 
-    if let Err(err) = target_channel
-        .send_message(
-            &ctx.http,
-            CreateMessage::new()
-                .embed(embed)
-                .allowed_mentions(CreateAllowedMentions::new()),
-        )
-        .await
-    {
-        warn!(channel_id = target_channel.get(), error = %err, "Could not send level-up announcement");
+    let is_dedicated_channel = configured_channel.is_some() && target_channel != message.channel_id;
+    let mut msg = CreateMessage::new().embed(embed.clone());
+    if is_dedicated_channel {
+        msg = msg
+            .content(format!("🎉 <@{uid}>"))
+            .allowed_mentions(CreateAllowedMentions::new().users([message.author.id]));
+    } else {
+        msg = msg.allowed_mentions(CreateAllowedMentions::new());
+    }
+
+    if let Err(err) = target_channel.send_message(&ctx.http, msg).await {
+        warn!(channel_id = target_channel.get(), error = %err, "Could not send level-up announcement to target channel");
+        // Fall back to the channel where the member leveled up if the dedicated channel failed.
+        if is_dedicated_channel {
+            let _ = message
+                .channel_id
+                .send_message(
+                    &ctx.http,
+                    CreateMessage::new()
+                        .embed(embed)
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await;
+        }
     }
 }
 
@@ -123,16 +168,30 @@ pub async fn rank(
         return Ok(());
     };
 
+    if let Some(ref m) = member
+        && m.user.bot
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Bots don't earn XP or levels!")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let (target_id, display_name, avatar_url) = match &member {
         Some(m) => (m.user.id.get(), m.display_name().to_string(), m.face()),
-        None => (
-            ctx.author().id.get(),
-            ctx.author().display_name().to_string(),
-            ctx.author().face(),
-        ),
+        None => match ctx.author_member().await {
+            Some(m) => (m.user.id.get(), m.display_name().to_string(), m.face()),
+            None => (
+                ctx.author().id.get(),
+                ctx.author().display_name().to_string(),
+                ctx.author().face(),
+            ),
+        },
     };
 
-    // Read-only lookup: inspecting a bot or lurker never pollutes the `users` table.
     let xp = db::levels::get_user(&ctx.data().pool, target_id, guild_id.get())
         .await?
         .map(|p| p.xp)
@@ -185,14 +244,29 @@ pub async fn leaderboard(
     let per_page = 10i64;
     let offset = page_num.saturating_sub(1).saturating_mul(per_page);
 
+    let total_ranked = db::levels::count_ranked_users(&ctx.data().pool, guild_id.get()).await?;
+    let total_pages = ((total_ranked + per_page - 1) / per_page).max(1);
     let entries =
         db::levels::get_xp_leaderboard(&ctx.data().pool, guild_id.get(), per_page, offset).await?;
+    let caller_rank =
+        db::levels::get_user_rank(&ctx.data().pool, ctx.author().id.get(), guild_id.get()).await?;
+
+    let member_names: std::collections::HashMap<i64, String> = ctx
+        .cache()
+        .guild(guild_id)
+        .map(|g| {
+            g.members
+                .iter()
+                .map(|(uid, m)| (uid.get() as i64, m.display_name().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let description = if entries.is_empty() {
         if page_num == 1 {
             "No XP has been earned yet—start chatting to climb the leaderboard!".to_string()
         } else {
-            format!("No entries found on page {page_num}.")
+            format!("No entries found on page {page_num} (total pages: {total_pages}).")
         }
     } else {
         entries
@@ -200,20 +274,35 @@ pub async fn leaderboard(
             .enumerate()
             .map(|(i, row)| {
                 let rank_pos = offset.saturating_add(i as i64).saturating_add(1);
+                let medal = match rank_pos {
+                    1 => "🥇",
+                    2 => "🥈",
+                    3 => "🥉",
+                    _ => "",
+                };
+                let label = member_names
+                    .get(&row.user_id)
+                    .map(|name| format!("**{name}**"))
+                    .unwrap_or_else(|| format!("<@{}>", row.user_id));
                 format!(
-                    "**#{rank_pos}** <@{}> — Level **{}** (`{} XP`)",
-                    row.user_id, row.level, row.xp
+                    "{medal}**#{rank_pos}** {label} — Level **{}** (`{} XP`)",
+                    row.level, row.xp
                 )
             })
             .collect::<Vec<_>>()
             .join("\n")
     };
 
+    let footer_text = match caller_rank {
+        Some(r) => format!("Page {page_num} of {total_pages} · Your Rank: #{r}"),
+        None => format!("Page {page_num} of {total_pages} · {total_ranked} ranked members"),
+    };
+
     let embed = CreateEmbed::new()
         .title("🏆 Server XP Leaderboard")
         .description(description)
         .color(Color::GOLD)
-        .footer(CreateEmbedFooter::new(format!("Page {page_num}")));
+        .footer(CreateEmbedFooter::new(footer_text));
 
     ctx.send(
         poise::CreateReply::default()

@@ -7,7 +7,7 @@ use axum::extract::{FromRef, Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use axum_extra::extract::cookie::Key;
 use serde::Serialize;
@@ -81,24 +81,81 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/callback", get(auth::callback))
         .route("/auth/me", get(auth::me))
         .route("/auth/logout", post(auth::logout))
+        .route("/auth/logout-all", post(auth::logout_all))
+        .route("/auth/sessions", get(auth::list_my_sessions))
+        .route(
+            "/auth/sessions/{public_id}",
+            delete(auth::revoke_my_session),
+        )
         // Staff-authenticated dashboard endpoints (tiered RBAC enforced per route)
         .route("/overview", get(routes::get_overview))
+        .route("/guild/metadata", get(routes::get_guild_metadata))
+        // Welcome Wagon workflows
         .route("/welcome-wagon/new-members", get(routes::get_new_members))
         .route(
             "/welcome-wagon/graduate/{user_id}",
             post(routes::graduate_member),
         )
+        .route(
+            "/welcome-wagon/graduate/batch",
+            post(routes::graduate_members_batch),
+        )
+        .route(
+            "/welcome-wagon/queue/{user_id}",
+            delete(routes::cancel_queued_graduation),
+        )
+        .route(
+            "/welcome-wagon/history",
+            get(routes::get_graduation_history),
+        )
+        .route(
+            "/welcome-wagon/waiting-room",
+            get(routes::get_waiting_room_members),
+        )
+        .route(
+            "/welcome-wagon/send-report",
+            post(routes::send_graduation_report),
+        )
+        // Flags, Warnings, Member Dossier & Moderation Logs
         .route("/flags", get(routes::get_flags))
+        .route("/flags/{id}", delete(routes::delete_flag))
         .route("/flags/{id}/resolve", post(routes::resolve_flag))
         .route("/flags/{id}/reopen", post(routes::reopen_flag))
+        .route("/warnings", post(routes::create_warning))
         .route("/moderation/logs", get(routes::get_moderation_logs))
+        .route("/members", get(routes::search_members))
+        .route("/members/{user_id}", get(routes::get_member_dossier))
+        .route("/members/{user_id}/notes", post(routes::add_member_note))
+        .route(
+            "/members/{user_id}/notes/{note_id}",
+            delete(routes::delete_member_note),
+        )
+        // Community & SAM
         .route("/community/stats", get(routes::get_community_stats))
         .route("/sam/reports", get(routes::get_sam_reports))
+        .route("/sam/reports.csv", get(routes::export_sam_reports_csv))
         .route("/sam/refresh", post(routes::refresh_sam_reports))
+        // Configuration, Pre-Save Testers & Admin Operations
         .route(
             "/config",
             get(routes::get_config).put(routes::update_config),
         )
+        .route(
+            "/config/test-pronoun-regex",
+            post(routes::test_pronoun_regex),
+        )
+        .route("/config/test-sheets", post(routes::test_sheets_connection))
+        .route(
+            "/actions/setup-waiting-room",
+            post(routes::action_setup_waiting_room),
+        )
+        .route("/actions/sync-commands", post(routes::action_sync_commands))
+        .route("/admin/sessions", get(auth::list_admin_sessions))
+        .route(
+            "/admin/sessions/user/{user_id}",
+            delete(auth::revoke_admin_user_sessions),
+        )
+        .route("/admin/backup", post(routes::download_sqlite_backup))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_protection_middleware,
@@ -235,6 +292,7 @@ fn is_allowed_origin(
 
 /// Apply standard HTTP security headers to all API and static SPA responses.
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
 
@@ -253,6 +311,9 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
             "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
         ),
     );
+    if is_api && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
 
     resp
 }

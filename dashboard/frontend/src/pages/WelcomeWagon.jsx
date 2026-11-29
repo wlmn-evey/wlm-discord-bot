@@ -3,6 +3,8 @@ import { apiFetch } from '../api';
 
 function WelcomeWagon() {
   const [newMembers, setNewMembers] = useState([]);
+  const [pendingQueue, setPendingQueue] = useState([]);
+  const [botConnected, setBotConnected] = useState(true);
   const [threshold, setThreshold] = useState(50);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
@@ -16,7 +18,9 @@ function WelcomeWagon() {
       setLoading(true);
       setLoadError(null);
       const data = await apiFetch('/api/welcome-wagon/new-members');
+      setBotConnected(data.bot_connected !== false);
       setNewMembers(data.members || []);
+      setPendingQueue(data.pending_queue || []);
       setThreshold(data.graduation_threshold || 50);
     } catch (e) {
       setLoadError(e.message);
@@ -89,6 +93,13 @@ function WelcomeWagon() {
         </div>
       )}
 
+      {!loading && !loadError && !botConnected && (
+        <div className="bg-yellow-900/50 border border-yellow-600 text-yellow-200 px-4 py-3 rounded text-sm">
+          Bot is currently disconnected from Discord — live New In Town members cannot be listed until it reconnects.
+          {pendingQueue.length > 0 && ` (${pendingQueue.length} graduation(s) queued to run automatically on reconnect.)`}
+        </div>
+      )}
+
       <div className="bg-gray-800 border border-gray-700 p-6 rounded-lg shadow-lg">
         {loading && <p className="text-white">Loading new members...</p>}
         {loadError && <p className="text-red-400">Error: {loadError}</p>}
@@ -153,7 +164,9 @@ function WelcomeWagon() {
                 ) : (
                   <tr>
                     <td colSpan="4" className="text-center py-6 text-gray-400">
-                      No members are currently in the Welcome Wagon.
+                      {botConnected
+                        ? 'No members are currently in the Welcome Wagon.'
+                        : 'Waiting for Discord bot connection to load New In Town members.'}
                     </td>
                   </tr>
                 )}

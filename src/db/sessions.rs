@@ -1,9 +1,13 @@
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use sqlx::SqlitePool;
+
+use crate::serde_snowflake;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SessionRow {
     pub id: String,
+    pub public_id: Option<String>,
     pub user_id: i64,
     pub username: String,
     pub display_name: String,
@@ -11,12 +15,34 @@ pub struct SessionRow {
     pub is_admin: bool,
     pub is_moderator: bool,
     pub is_welcome_wagon: bool,
+    pub created_at: String,
+    pub last_seen_at: Option<String>,
+    pub user_agent: Option<String>,
     pub expires_at: String,
     pub revoked_at: Option<String>,
 }
 
+/// Safe public session representation (NEVER exposes the raw cookie token `id`).
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicSessionDto {
+    pub session_id: String,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub user_id: i64,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+    pub is_moderator: bool,
+    pub is_welcome_wagon: bool,
+    pub created_at: String,
+    pub last_seen_at: Option<String>,
+    pub expires_at: String,
+    pub user_agent: Option<String>,
+    pub is_current: bool,
+}
+
 pub struct NewSession<'a> {
     pub id: &'a str,
+    pub public_id: &'a str,
     pub user_id: u64,
     pub username: &'a str,
     pub display_name: &'a str,
@@ -24,20 +50,23 @@ pub struct NewSession<'a> {
     pub is_admin: bool,
     pub is_moderator: bool,
     pub is_welcome_wagon: bool,
+    pub user_agent: Option<&'a str>,
     pub expires_at: DateTime<Utc>,
 }
 
 pub async fn create_session(pool: &SqlitePool, session: &NewSession<'_>) -> sqlx::Result<()> {
+    let now_str = Utc::now().to_rfc3339();
     sqlx::query(
         r#"
         INSERT INTO sessions (
-            id, user_id, username, display_name, avatar_url,
-            is_admin, is_moderator, is_welcome_wagon, expires_at
+            id, public_id, user_id, username, display_name, avatar_url,
+            is_admin, is_moderator, is_welcome_wagon, last_seen_at, user_agent, expires_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(session.id)
+    .bind(session.public_id)
     .bind(session.user_id as i64)
     .bind(session.username)
     .bind(session.display_name)
@@ -45,6 +74,8 @@ pub async fn create_session(pool: &SqlitePool, session: &NewSession<'_>) -> sqlx
     .bind(session.is_admin)
     .bind(session.is_moderator)
     .bind(session.is_welcome_wagon)
+    .bind(now_str)
+    .bind(session.user_agent)
     .bind(session.expires_at.to_rfc3339())
     .execute(pool)
     .await?;
@@ -60,11 +91,11 @@ pub async fn get_active_session(
     let row: Option<SessionRow> = sqlx::query_as(
         r#"
         SELECT
-            id, user_id, username, display_name, avatar_url,
+            id, public_id, user_id, username, display_name, avatar_url,
             CAST(is_admin AS BOOLEAN) AS is_admin,
             CAST(is_moderator AS BOOLEAN) AS is_moderator,
             CAST(is_welcome_wagon AS BOOLEAN) AS is_welcome_wagon,
-            expires_at, revoked_at
+            created_at, last_seen_at, user_agent, expires_at, revoked_at
         FROM sessions
         WHERE id = ? AND revoked_at IS NULL
         "#,
@@ -89,6 +120,180 @@ pub async fn get_active_session(
     Ok(Some(row))
 }
 
+/// Update `last_seen_at` if stale (>5 minutes) to avoid excessive writes.
+pub async fn touch_session_last_seen(
+    pool: &SqlitePool,
+    session_id: &str,
+    previous: Option<&str>,
+) -> sqlx::Result<()> {
+    let should_touch = match previous.and_then(|s| DateTime::parse_from_rfc3339(s).ok()) {
+        Some(prev) => {
+            Utc::now()
+                .signed_duration_since(prev.with_timezone(&Utc))
+                .num_seconds()
+                >= 300
+        }
+        None => true,
+    };
+    if !should_touch {
+        return Ok(());
+    }
+    let now_str = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE sessions SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL")
+        .bind(now_str)
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+fn generate_opaque_public_id() -> String {
+    let bytes: [u8; 16] = rand::random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Ensure a session row has a non-empty opaque `public_id` (lazily backfilling legacy rows).
+async fn ensure_public_id(
+    pool: &SqlitePool,
+    raw_session_id: &str,
+    existing: Option<String>,
+) -> sqlx::Result<String> {
+    if let Some(pid) = existing.filter(|s| !s.trim().is_empty()) {
+        return Ok(pid);
+    }
+    let fresh = generate_opaque_public_id();
+    sqlx::query(
+        "UPDATE sessions SET public_id = ? WHERE id = ? AND (public_id IS NULL OR public_id = '')",
+    )
+    .bind(&fresh)
+    .bind(raw_session_id)
+    .execute(pool)
+    .await?;
+    let stored: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT public_id FROM sessions WHERE id = ?")
+            .bind(raw_session_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(stored
+        .and_then(|(p,)| p)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fresh))
+}
+
+pub async fn list_user_sessions(
+    pool: &SqlitePool,
+    user_id: u64,
+    current_session_id: Option<&str>,
+) -> sqlx::Result<Vec<PublicSessionDto>> {
+    let now_str = Utc::now().to_rfc3339();
+    let rows: Vec<SessionRow> = sqlx::query_as(
+        r#"
+        SELECT
+            id, public_id, user_id, username, display_name, avatar_url,
+            CAST(is_admin AS BOOLEAN) AS is_admin,
+            CAST(is_moderator AS BOOLEAN) AS is_moderator,
+            CAST(is_welcome_wagon AS BOOLEAN) AS is_welcome_wagon,
+            created_at, last_seen_at, user_agent, expires_at, revoked_at
+        FROM sessions
+        WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+        ORDER BY COALESCE(last_seen_at, created_at) DESC
+        "#,
+    )
+    .bind(user_id as i64)
+    .bind(now_str)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let is_current = current_session_id.is_some_and(|cid| cid == r.id);
+        let session_id = ensure_public_id(pool, &r.id, r.public_id).await?;
+        out.push(PublicSessionDto {
+            session_id,
+            user_id: r.user_id,
+            username: r.username,
+            display_name: r.display_name,
+            is_admin: r.is_admin,
+            is_moderator: r.is_moderator,
+            is_welcome_wagon: r.is_welcome_wagon,
+            created_at: r.created_at,
+            last_seen_at: r.last_seen_at,
+            expires_at: r.expires_at,
+            user_agent: r.user_agent,
+            is_current,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn list_all_active_sessions(
+    pool: &SqlitePool,
+    current_session_id: Option<&str>,
+) -> sqlx::Result<Vec<PublicSessionDto>> {
+    let now_str = Utc::now().to_rfc3339();
+    let rows: Vec<SessionRow> = sqlx::query_as(
+        r#"
+        SELECT
+            id, public_id, user_id, username, display_name, avatar_url,
+            CAST(is_admin AS BOOLEAN) AS is_admin,
+            CAST(is_moderator AS BOOLEAN) AS is_moderator,
+            CAST(is_welcome_wagon AS BOOLEAN) AS is_welcome_wagon,
+            created_at, last_seen_at, user_agent, expires_at, revoked_at
+        FROM sessions
+        WHERE revoked_at IS NULL AND expires_at > ?
+        ORDER BY COALESCE(last_seen_at, created_at) DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(now_str)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let is_current = current_session_id.is_some_and(|cid| cid == r.id);
+        let session_id = ensure_public_id(pool, &r.id, r.public_id).await?;
+        out.push(PublicSessionDto {
+            session_id,
+            user_id: r.user_id,
+            username: r.username,
+            display_name: r.display_name,
+            is_admin: r.is_admin,
+            is_moderator: r.is_moderator,
+            is_welcome_wagon: r.is_welcome_wagon,
+            created_at: r.created_at,
+            last_seen_at: r.last_seen_at,
+            expires_at: r.expires_at,
+            user_agent: r.user_agent,
+            is_current,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn revoke_session_by_public_id(
+    pool: &SqlitePool,
+    user_id: u64,
+    public_id: &str,
+) -> sqlx::Result<bool> {
+    let trimmed = public_id.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let res = sqlx::query(
+        r#"
+        UPDATE sessions
+        SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE user_id = ? AND public_id = ? AND revoked_at IS NULL
+        "#,
+    )
+    .bind(user_id as i64)
+    .bind(trimmed)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 pub async fn revoke_session(pool: &SqlitePool, session_id: &str) -> sqlx::Result<()> {
     sqlx::query(
         r#"
@@ -103,8 +308,8 @@ pub async fn revoke_session(pool: &SqlitePool, session_id: &str) -> sqlx::Result
     Ok(())
 }
 
-pub async fn revoke_all_user_sessions(pool: &SqlitePool, user_id: u64) -> sqlx::Result<()> {
-    sqlx::query(
+pub async fn revoke_all_user_sessions(pool: &SqlitePool, user_id: u64) -> sqlx::Result<u64> {
+    let res = sqlx::query(
         r#"
         UPDATE sessions
         SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
@@ -114,7 +319,7 @@ pub async fn revoke_all_user_sessions(pool: &SqlitePool, user_id: u64) -> sqlx::
     .bind(user_id as i64)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(res.rows_affected())
 }
 
 /// Persist live Discord capability changes (e.g. partial demotion) across all active sessions for a user.

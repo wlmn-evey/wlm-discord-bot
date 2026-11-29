@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use regex::Regex;
 
 pub const PLACEHOLDER_ID: u64 = 1_234_567_890;
-pub const DEFAULT_PRONOUN_REGEX: &str = r"\(.*\/.*\)";
+pub const DEFAULT_PRONOUN_REGEX: &str = r"\([^()]*\/[^()]*\)";
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -26,9 +26,11 @@ pub struct AppConfig {
     pub welcome_wagon_report_channel_id: Option<u64>,
     pub welcome_graduation_threshold: i64,
 
-    // Flag Moderation
+    // Flag Moderation & Logging
     pub flag_moderator_role_ids: HashSet<u64>,
     pub flag_notify_user_ids: Vec<u64>,
+    pub mod_log_channel_id: Option<u64>,
+    pub flag_alert_channel_id: Option<u64>,
 
     // Database & Logging
     pub database_url: String,
@@ -113,8 +115,9 @@ impl AppConfig {
         let approval_unapproved_role_id =
             parse_valid_id(get("APPROVAL_UNAPPROVED_ROLE_ID").as_deref());
         let approval_member_role_id = parse_valid_id(get("APPROVAL_MEMBER_ROLE_ID").as_deref());
-        let pronoun_regex =
-            get("PRONOUN_REGEX").unwrap_or_else(|| DEFAULT_PRONOUN_REGEX.to_string());
+        let pronoun_regex = get("PRONOUN_REGEX")
+            .or_else(|| get("APPROVAL_PRONOUN_REGEX"))
+            .unwrap_or_else(|| DEFAULT_PRONOUN_REGEX.to_string());
 
         let welcome_wagon_role_id = parse_valid_id(get("WELCOME_WAGON_ROLE_ID").as_deref());
         let welcome_new_in_town_role_id =
@@ -131,6 +134,8 @@ impl AppConfig {
                 .into_iter()
                 .collect();
         let flag_notify_user_ids = parse_id_list(get("FLAG_NOTIFY_USER_IDS").as_deref());
+        let mod_log_channel_id = parse_valid_id(get("MOD_LOG_CHANNEL_ID").as_deref());
+        let flag_alert_channel_id = parse_valid_id(get("FLAG_ALERT_CHANNEL_ID").as_deref());
 
         let database_url =
             get("DATABASE_URL").unwrap_or_else(|| "sqlite://data/bot.db?mode=rwc".to_string());
@@ -172,6 +177,8 @@ impl AppConfig {
             welcome_graduation_threshold,
             flag_moderator_role_ids,
             flag_notify_user_ids,
+            mod_log_channel_id,
+            flag_alert_channel_id,
             database_url,
             log_dir,
             api_bind_addr,

@@ -1,7 +1,9 @@
 pub mod activity;
 pub mod graduations;
+pub mod jobs;
 pub mod levels;
 pub mod moderation;
+pub mod notes;
 pub mod sam;
 pub mod sessions;
 pub mod settings;
@@ -53,6 +55,48 @@ pub async fn init_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
         .context("failed to run SQLite database migrations")?;
 
     Ok(pool)
+}
+
+/// Safely create a consistent, sanitized standalone SQLite snapshot (works cleanly under WAL mode).
+/// Live authentication `sessions` rows are securely purged from the snapshot so raw session tokens
+/// never leave the server inside downloaded backups.
+pub async fn create_online_backup(pool: &SqlitePool, dest_path: &Path) -> anyhow::Result<()> {
+    let path_str = dest_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Backup destination path is not valid UTF-8"))?;
+    sqlx::query("VACUUM INTO ?")
+        .persistent(false)
+        .bind(path_str)
+        .execute(pool)
+        .await
+        .context("SQLite VACUUM INTO backup failed")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600)).await;
+    }
+
+    // Open the generated snapshot and securely scrub live auth sessions so tokens cannot leak.
+    let snap_opts = SqliteConnectOptions::new()
+        .filename(dest_path)
+        .create_if_missing(false);
+    let snap_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(snap_opts)
+        .await
+        .context("failed to open SQLite backup snapshot for sanitization")?;
+    sqlx::query("PRAGMA secure_delete = ON")
+        .execute(&snap_pool)
+        .await
+        .context("failed to enable secure_delete on backup snapshot")?;
+    sqlx::query("DELETE FROM sessions")
+        .execute(&snap_pool)
+        .await
+        .context("failed to scrub sessions table from backup snapshot")?;
+    snap_pool.close().await;
+
+    Ok(())
 }
 
 fn extract_sqlite_file_path(url: &str) -> Option<&str> {

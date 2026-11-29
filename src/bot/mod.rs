@@ -8,9 +8,12 @@ pub mod tomato_game;
 pub mod welcome_wagon;
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
-use serenity::{ActivityData, ChunkGuildFilter, FullEvent, GatewayIntents, GuildId, UserId};
+use serenity::{
+    ActivityData, ChunkGuildFilter, FullEvent, GatewayIntents, GuildId, Interaction, UserId,
+};
 use tracing::{error, info, warn};
 
 use crate::state::{AppState, DiscordHandle};
@@ -18,8 +21,8 @@ use crate::state::{AppState, DiscordHandle};
 pub type BotError = anyhow::Error;
 pub type BotContext<'a> = poise::Context<'a, AppState, BotError>;
 
-/// Start the Discord bot client and run until shutdown is requested or a fatal error occurs.
-/// Errors are recorded in `AppState` rather than crashing the Dashboard API server.
+/// Start the Discord bot client with automatic exponential-backoff retry on transient failures,
+/// running cleanly until `state.shutdown` is cancelled.
 pub async fn run_bot(state: AppState) {
     let Some(token) = state.config.discord_bot_token.clone() else {
         state
@@ -36,134 +39,172 @@ pub async fn run_bot(state: AppState) {
         return;
     }
 
-    let owners: HashSet<UserId> = state
-        .config
-        .bot_owner_ids
-        .iter()
-        .copied()
-        .map(UserId::new)
-        .collect();
+    let mut backoff_secs = 5u64;
+    let mut background_tasks_spawned = false;
 
-    let setup_state = state.clone();
-    let framework = poise::Framework::builder()
-        .options(poise::FrameworkOptions {
-            commands: all_commands(),
-            owners,
-            on_error: |err| Box::pin(handle_framework_error(err)),
-            event_handler: |framework, event| {
-                Box::pin(handle_event(
-                    framework.serenity_context,
-                    event,
-                    framework.user_data,
-                ))
-            },
-            ..Default::default()
-        })
-        .setup(move |ctx, ready, framework| {
-            let state = setup_state.clone();
-            Box::pin(async move {
-                info!(
-                    bot_tag = %ready.user.tag(),
-                    bot_id = ready.user.id.get(),
-                    "Logged into Discord"
-                );
+    loop {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
 
-                if let Some(guild_id) = state.config.guild_id {
-                    if let Err(err) = poise::builtins::register_in_guild(
-                        ctx,
-                        &framework.options().commands,
-                        GuildId::new(guild_id),
-                    )
-                    .await
+        let owners: HashSet<UserId> = state
+            .config
+            .bot_owner_ids
+            .iter()
+            .copied()
+            .map(UserId::new)
+            .collect();
+
+        let setup_state = state.clone();
+        let spawn_bg = !background_tasks_spawned;
+        let framework = poise::Framework::builder()
+            .options(poise::FrameworkOptions {
+                commands: all_commands(),
+                owners,
+                on_error: |err| Box::pin(handle_framework_error(err)),
+                event_handler: |framework, event| {
+                    Box::pin(handle_event(
+                        framework.serenity_context,
+                        event,
+                        framework.user_data,
+                    ))
+                },
+                ..Default::default()
+            })
+            .setup(move |ctx, ready, framework| {
+                let state = setup_state.clone();
+                Box::pin(async move {
+                    info!(
+                        bot_tag = %ready.user.tag(),
+                        bot_id = ready.user.id.get(),
+                        "Logged into Discord"
+                    );
+
+                    if let Some(guild_id) = state.config.guild_id {
+                        if let Err(err) = poise::builtins::register_in_guild(
+                            ctx,
+                            &framework.options().commands,
+                            GuildId::new(guild_id),
+                        )
+                        .await
+                        {
+                            state
+                                .mark_bot_error(format!(
+                                    "Failed to register guild slash commands: {err}"
+                                ))
+                                .await;
+                            return Err(err.into());
+                        }
+                        info!(
+                            guild_id,
+                            commands = framework.options().commands.len(),
+                            "Registered guild slash commands"
+                        );
+                    } else if let Err(err) =
+                        poise::builtins::register_globally(ctx, &framework.options().commands).await
                     {
                         state
                             .mark_bot_error(format!(
-                                "Failed to register guild slash commands: {err}"
+                                "Failed to register global slash commands: {err}"
                             ))
                             .await;
                         return Err(err.into());
+                    } else {
+                        info!("Registered global slash commands");
                     }
-                    info!(
-                        guild_id,
-                        commands = framework.options().commands.len(),
-                        "Registered guild slash commands"
-                    );
-                } else if let Err(err) =
-                    poise::builtins::register_globally(ctx, &framework.options().commands).await
-                {
+
+                    ctx.set_activity(Some(ActivityData::watching("for /help")));
+
                     state
-                        .mark_bot_error(format!("Failed to register global slash commands: {err}"))
+                        .mark_bot_ready(
+                            ready.user.tag(),
+                            ready.user.id.get(),
+                            DiscordHandle {
+                                http: ctx.http.clone(),
+                                cache: ctx.cache.clone(),
+                            },
+                        )
                         .await;
-                    return Err(err.into());
-                } else {
-                    info!("Registered global slash commands");
-                }
 
-                ctx.set_activity(Some(ActivityData::watching("for /help")));
+                    if spawn_bg {
+                        approval::spawn_enforce_pronouns_task(state.clone());
+                        welcome_wagon::spawn_suggest_graduates_task(state.clone());
+                        welcome_wagon::spawn_graduation_queue_task(state.clone());
+                        sam::spawn_daily_appraisal_task(state.clone());
+                    }
 
-                state
-                    .mark_bot_ready(
-                        ready.user.tag(),
-                        ready.user.id.get(),
-                        DiscordHandle {
-                            http: ctx.http.clone(),
-                            cache: ctx.cache.clone(),
-                        },
-                    )
-                    .await;
-
-                // Spawn background tasks governed by the shared CancellationToken
-                approval::spawn_enforce_pronouns_task(ctx.clone(), state.clone());
-                welcome_wagon::spawn_suggest_graduates_task(ctx.clone(), state.clone());
-                welcome_wagon::spawn_graduation_queue_task(ctx.clone(), state.clone());
-                sam::spawn_daily_appraisal_task(ctx.clone(), state.clone());
-
-                Ok(state)
+                    Ok(state)
+                })
             })
-        })
-        .build();
+            .build();
 
-    let intents = GatewayIntents::GUILDS
-        | GatewayIntents::GUILD_MEMBERS
-        | GatewayIntents::GUILD_MESSAGES
-        | GatewayIntents::MESSAGE_CONTENT
-        | GatewayIntents::GUILD_PRESENCES;
+        let intents = GatewayIntents::GUILDS
+            | GatewayIntents::GUILD_MEMBERS
+            | GatewayIntents::GUILD_MODERATION
+            | GatewayIntents::GUILD_PRESENCES
+            | GatewayIntents::GUILD_MESSAGES
+            | GatewayIntents::DIRECT_MESSAGES
+            | GatewayIntents::MESSAGE_CONTENT;
 
-    let mut client = match serenity::ClientBuilder::new(token, intents)
-        .framework(framework)
-        .await
-    {
-        Ok(client) => client,
-        Err(err) => {
-            error!(error = %err, "Failed to initialize Discord client");
-            state
-                .mark_bot_error(format!("Failed to initialize Discord client: {err}"))
-                .await;
-            return;
+        let mut client = match serenity::ClientBuilder::new(&token, intents)
+            .framework(framework)
+            .await
+        {
+            Ok(client) => client,
+            Err(err) => {
+                error!(error = %err, "Failed to initialize Serenity client");
+                state
+                    .mark_bot_error(format!("Discord client initialization failed: {err}"))
+                    .await;
+                break;
+            }
+        };
+
+        let shard_manager = client.shard_manager.clone();
+        let shutdown_signal = state.shutdown.clone();
+        let shutdown_watcher = tokio::spawn(async move {
+            shutdown_signal.cancelled().await;
+            info!("Shutdown signal received; disconnecting Discord gateway shards");
+            shard_manager.shutdown_all().await;
+        });
+
+        let start_result = client.start().await;
+        shutdown_watcher.abort();
+
+        if state.runtime.read().await.logged_in {
+            background_tasks_spawned = true;
+            backoff_secs = 5;
         }
-    };
 
-    let shard_manager = client.shard_manager.clone();
-    let shutdown = state.shutdown.clone();
-    let shutdown_watcher = tokio::spawn(async move {
-        shutdown.cancelled().await;
-        info!("Shutting down Discord shards...");
-        shard_manager.shutdown_all().await;
-    });
+        if state.shutdown.is_cancelled() {
+            state.mark_bot_offline().await;
+            break;
+        }
 
-    if let Err(err) = client.start().await {
-        error!(error = %err, "Discord client terminated with error");
-        state
-            .mark_bot_error(format!("Discord client error: {err}"))
-            .await;
+        match start_result {
+            Ok(()) => {
+                warn!("Discord client exited unexpectedly without shutdown signal; retrying");
+                state.mark_bot_offline().await;
+            }
+            Err(err) => {
+                error!(error = %err, backoff_secs, "Discord client stopped with error; retrying after backoff");
+                state
+                    .mark_bot_error(format!("Discord gateway error: {err}"))
+                    .await;
+            }
+        }
+
+        tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+        }
+        backoff_secs = (backoff_secs * 2).min(60);
     }
-
-    shutdown_watcher.abort();
 }
 
 pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
     vec![
-        // Core
+        // Core & Help
         core::help(),
         core::ping(),
         core::about(),
@@ -172,27 +213,36 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         core::shutdown(),
         // Approval & Pronouns
         approval::pronouns(),
+        approval::approve(),
         approval::setup_waiting_room(),
         // Welcome Wagon
         welcome_wagon::newmembers(),
         welcome_wagon::graduate(),
-        // Moderation & Flags
+        welcome_wagon::ungraduate(),
+        // Channel Flags & Full Moderation
         flag::yellow(),
         flag::red(),
         moderation::warn(),
         moderation::warnings(),
         moderation::flags(),
         moderation::resolve_flag(),
+        moderation::reopen_flag(),
+        moderation::delwarn(),
         moderation::timeout(),
+        moderation::untimeout(),
         moderation::kick(),
         moderation::ban(),
+        moderation::unban(),
         moderation::note(),
         moderation::notes(),
+        moderation::delnote(),
+        moderation::modlogs(),
         // Levels & XP
         levels::rank(),
         levels::leaderboard(),
-        // SAM
+        // SAM Appraisal
         sam::sam_update(),
+        sam::sam_report(),
         // Tomato Game
         tomato_game::claim(),
         tomato_game::daily(),
@@ -200,6 +250,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         tomato_game::lootbox(),
         tomato_game::inventory(),
         tomato_game::tomato(),
+        tomato_game::tomato_info(),
         tomato_game::tomatostats(),
         tomato_game::give(),
         tomato_game::tomatoleaderboard(),
@@ -213,10 +264,11 @@ async fn handle_event(
 ) -> Result<(), BotError> {
     match event {
         FullEvent::GuildCreate { guild, .. } => {
-            // Hydrate offline members for guilds >= 250 members so Welcome Wagon, Pronouns & OAuth cache stay complete.
             if state.config.guild_id == Some(guild.id.get()) {
                 info!(
                     guild_id = guild.id.get(),
+                    cached_members = guild.members.len(),
+                    total_members = guild.member_count,
                     "Requesting full guild member chunk"
                 );
                 ctx.shard
@@ -230,6 +282,9 @@ async fn handle_event(
             if state.config.guild_id == Some(guild_id.get()) {
                 let _ =
                     crate::db::sessions::revoke_all_user_sessions(&state.pool, user.id.get()).await;
+                let _ =
+                    crate::db::graduations::remove_from_queue(&state.pool, user.id.get() as i64)
+                        .await;
             }
         }
         FullEvent::GuildBanAddition {
@@ -241,6 +296,11 @@ async fn handle_event(
                 let _ = crate::db::sessions::revoke_all_user_sessions(
                     &state.pool,
                     banned_user.id.get(),
+                )
+                .await;
+                let _ = crate::db::graduations::remove_from_queue(
+                    &state.pool,
+                    banned_user.id.get() as i64,
                 )
                 .await;
             }
@@ -274,7 +334,16 @@ async fn handle_event(
             approval::on_member_update(ctx, old_if_available.as_ref(), after, state).await;
         }
         FullEvent::InteractionCreate { interaction } => {
-            approval::on_interaction_create(ctx, interaction, state).await;
+            if let Interaction::Component(component) = interaction
+                && component
+                    .data
+                    .custom_id
+                    .starts_with(moderation::BTN_RESOLVE_FLAG_PREFIX)
+            {
+                moderation::handle_resolve_flag_button(ctx, component, state).await;
+            } else {
+                approval::on_interaction_create(ctx, interaction, state).await;
+            }
         }
         FullEvent::Message { new_message } => {
             welcome_wagon::on_message(new_message, state).await;
@@ -290,14 +359,10 @@ async fn handle_event(
 async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotError>) {
     match error {
         poise::FrameworkError::Setup { error, .. } => {
-            error!(error = %error, "Poise framework setup failed");
+            error!(error = %error, "Failed to start bot framework");
         }
         poise::FrameworkError::Command { error, ctx, .. } => {
-            error!(
-                command = %ctx.command().qualified_name,
-                error = %error,
-                "Command execution error"
-            );
+            error!(command = %ctx.command().name, error = %error, "Error executing command");
             let _ = ctx
                 .send(
                     poise::CreateReply::default()
@@ -313,17 +378,61 @@ async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotEr
         } => {
             let msg = match missing_permissions {
                 Some(perms) => format!("You are missing required permissions: `{perms}`."),
-                None => "You do not have permission to use this command.".to_string(),
+                None => "You do not have permission to run this command.".to_string(),
             };
             let _ = ctx
                 .send(poise::CreateReply::default().content(msg).ephemeral(true))
+                .await;
+        }
+        poise::FrameworkError::MissingBotPermissions {
+            missing_permissions,
+            ctx,
+            ..
+        } => {
+            let _ = ctx
+                .send(
+                    poise::CreateReply::default()
+                        .content(format!(
+                            "I'm missing required Discord permissions to run that command: `{missing_permissions}`."
+                        ))
+                        .ephemeral(true),
+                )
+                .await;
+        }
+        poise::FrameworkError::CooldownHit {
+            remaining_cooldown,
+            ctx,
+            ..
+        } => {
+            let secs = remaining_cooldown.as_secs().max(1);
+            let _ = ctx
+                .send(
+                    poise::CreateReply::default()
+                        .content(format!(
+                            "⏳ Slow down! You can use `/{}` again in **{secs}s**.",
+                            ctx.command().name
+                        ))
+                        .ephemeral(true),
+                )
+                .await;
+        }
+        poise::FrameworkError::ArgumentParse {
+            error, input, ctx, ..
+        } => {
+            let bad = input.map(|v| format!(" (`{v}`)")).unwrap_or_default();
+            let _ = ctx
+                .send(
+                    poise::CreateReply::default()
+                        .content(format!("Invalid argument{bad}: {error}"))
+                        .ephemeral(true),
+                )
                 .await;
         }
         poise::FrameworkError::NotAnOwner { ctx, .. } => {
             let _ = ctx
                 .send(
                     poise::CreateReply::default()
-                        .content("This command is restricted to bot owners.")
+                        .content("This command can only be used by the bot owner.")
                         .ephemeral(true),
                 )
                 .await;
@@ -332,14 +441,14 @@ async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotEr
             let _ = ctx
                 .send(
                     poise::CreateReply::default()
-                        .content("This command can only be used inside a server.")
+                        .content("This command can only be used inside a Discord server.")
                         .ephemeral(true),
                 )
                 .await;
         }
         other => {
             if let Err(err) = poise::builtins::on_error(other).await {
-                error!(error = %err, "Failed to report Poise framework error");
+                error!(error = %err, "Failed to handle poise framework error");
             }
         }
     }

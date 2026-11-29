@@ -2,11 +2,16 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { apiFetch } from '../api';
 
-function Dashboard() {
+function Dashboard({ user }) {
   const [overview, setOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [busyFlagId, setBusyFlagId] = useState(null);
   const [error, setError] = useState(null);
+  const [actionError, setActionError] = useState(null);
+
+  const canModerate = !user?.capabilities || user.capabilities.is_admin || user.capabilities.is_moderator;
+  const canManageWelcomeWagon =
+    !user?.capabilities || user.capabilities.is_admin || user.capabilities.is_welcome_wagon;
 
   const load = useCallback(async () => {
     try {
@@ -28,10 +33,14 @@ function Dashboard() {
   const handleResolveFlag = async (flagId) => {
     try {
       setBusyFlagId(flagId);
+      setActionError(null);
       await apiFetch(`/api/flags/${flagId}/resolve`, { method: 'POST' });
       await load();
     } catch (e) {
-      setError(e.message);
+      setActionError(e.message);
+      if (e.status === 409) {
+        await load();
+      }
     } finally {
       setBusyFlagId(null);
     }
@@ -67,6 +76,17 @@ function Dashboard() {
         </button>
       </div>
 
+      {overview?.bot_error && (
+        <div className="bg-yellow-900/50 border border-yellow-600 text-yellow-200 px-4 py-3 rounded text-sm">
+          Bot connection notice: {overview.bot_error}
+        </div>
+      )}
+      {actionError && (
+        <div className="bg-red-900/50 border border-red-600 text-red-200 px-4 py-3 rounded text-sm">
+          Action failed: {actionError}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
         <div className="bg-gray-800 border border-gray-700 p-6 rounded-lg shadow-lg">
           <h2 className="text-sm font-medium text-gray-400">Total Members</h2>
@@ -74,23 +94,39 @@ function Dashboard() {
           <p className="text-xs text-gray-400 mt-1">{overview?.online_members ?? 0} currently online</p>
         </div>
 
-        <Link
-          to="/welcome-wagon"
-          className="bg-gray-800 border border-gray-700 hover:border-blue-500/60 p-6 rounded-lg shadow-lg transition"
-        >
-          <h2 className="text-sm font-medium text-gray-400">New In Town</h2>
-          <p className="text-4xl font-bold text-blue-400 mt-2">{overview?.new_in_town_count ?? 0}</p>
-          <p className="text-xs text-gray-400 mt-1">Manage in Welcome Wagon →</p>
-        </Link>
+        {canManageWelcomeWagon ? (
+          <Link
+            to="/welcome-wagon"
+            className="bg-gray-800 border border-gray-700 hover:border-blue-500/60 p-6 rounded-lg shadow-lg transition"
+          >
+            <h2 className="text-sm font-medium text-gray-400">New In Town</h2>
+            <p className="text-4xl font-bold text-blue-400 mt-2">{overview?.new_in_town_count ?? 0}</p>
+            <p className="text-xs text-gray-400 mt-1">Manage in Welcome Wagon →</p>
+          </Link>
+        ) : (
+          <div className="bg-gray-800 border border-gray-700 p-6 rounded-lg shadow-lg">
+            <h2 className="text-sm font-medium text-gray-400">New In Town</h2>
+            <p className="text-4xl font-bold text-blue-400 mt-2">{overview?.new_in_town_count ?? 0}</p>
+            <p className="text-xs text-gray-400 mt-1">Welcome Wagon access required</p>
+          </div>
+        )}
 
-        <Link
-          to="/moderation"
-          className="bg-gray-800 border border-gray-700 hover:border-red-500/60 p-6 rounded-lg shadow-lg transition"
-        >
-          <h2 className="text-sm font-medium text-gray-400">Open Flags & Warnings</h2>
-          <p className="text-4xl font-bold text-red-400 mt-2">{overview?.open_flags_count ?? 0}</p>
-          <p className="text-xs text-gray-400 mt-1">Triage in Moderation →</p>
-        </Link>
+        {canModerate ? (
+          <Link
+            to="/moderation"
+            className="bg-gray-800 border border-gray-700 hover:border-red-500/60 p-6 rounded-lg shadow-lg transition"
+          >
+            <h2 className="text-sm font-medium text-gray-400">Open Flags & Warnings</h2>
+            <p className="text-4xl font-bold text-red-400 mt-2">{overview?.open_flags_count ?? 0}</p>
+            <p className="text-xs text-gray-400 mt-1">Triage in Moderation →</p>
+          </Link>
+        ) : (
+          <div className="bg-gray-800 border border-gray-700 p-6 rounded-lg shadow-lg">
+            <h2 className="text-sm font-medium text-gray-400">Open Flags & Warnings</h2>
+            <p className="text-4xl font-bold text-red-400 mt-2">{overview?.open_flags_count ?? 0}</p>
+            <p className="text-xs text-gray-400 mt-1">Moderator access required</p>
+          </div>
+        )}
 
         <Link
           to="/sam-reports"
@@ -111,9 +147,11 @@ function Dashboard() {
       <section className="bg-gray-800 border border-gray-700 rounded-lg shadow-lg p-6">
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-xl font-semibold text-white">Recent Moderation Flags</h2>
-          <Link to="/moderation" className="text-sm text-indigo-400 hover:text-indigo-300">
-            View all →
-          </Link>
+          {canModerate && (
+            <Link to="/moderation" className="text-sm text-indigo-400 hover:text-indigo-300">
+              View all →
+            </Link>
+          )}
         </div>
         {overview?.recent_flags?.length ? (
           <div className="overflow-x-auto">
@@ -142,11 +180,11 @@ function Dashboard() {
                         {flag.warning_type}
                       </span>
                     </td>
-                    <td className="py-3 pr-4 font-mono text-xs text-gray-300">
+                    <td className="py-3 pr-4 text-xs text-gray-300">
                       {flag.user_id
-                        ? `User ${flag.user_id}`
+                        ? `${flag.user_name || `User ${flag.user_id}`}${flag.channel_name ? ` (${flag.channel_name})` : ''}`
                         : flag.channel_id
-                        ? `Channel ${flag.channel_id}`
+                        ? flag.channel_name || `Channel ${flag.channel_id}`
                         : 'Server'}
                     </td>
                     <td className="py-3 pr-4">{flag.reason}</td>
@@ -175,7 +213,11 @@ function Dashboard() {
             </table>
           </div>
         ) : (
-          <p className="text-gray-400 text-sm">No moderation flags have been recorded yet.</p>
+          <p className="text-gray-400 text-sm">
+            {canModerate
+              ? 'No moderation flags have been recorded yet.'
+              : 'Detailed flag entries are visible to Moderators and Administrators.'}
+          </p>
         )}
       </section>
     </main>

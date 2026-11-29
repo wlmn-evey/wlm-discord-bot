@@ -5,10 +5,12 @@ function Configuration() {
   const [form, setForm] = useState({
     welcome_graduation_threshold: 50,
     welcome_wagon_report_channel_id: '',
-    pronoun_regex: '\\(.*\\/.*\\)',
+    pronoun_regex: '\\([^()]*\\/[^()]*\\)',
+    pronoun_format_hint: '',
     gsheet_spreadsheet_id: '',
     gsheet_worksheet_name: 'Channel Scores',
     mod_log_channel_id: '',
+    flag_alert_channel_id: '',
     level_up_channel_id: '',
     level_up_announcements: true,
   });
@@ -29,10 +31,12 @@ function Configuration() {
         setForm({
           welcome_graduation_threshold: cfg.welcome_graduation_threshold ?? 50,
           welcome_wagon_report_channel_id: cfg.welcome_wagon_report_channel_id ?? '',
-          pronoun_regex: cfg.pronoun_regex ?? '\\(.*\\/.*\\)',
+          pronoun_regex: cfg.pronoun_regex ?? '\\([^()]*\\/[^()]*\\)',
+          pronoun_format_hint: cfg.pronoun_format_hint ?? '',
           gsheet_spreadsheet_id: cfg.gsheet_spreadsheet_id ?? '',
           gsheet_worksheet_name: cfg.gsheet_worksheet_name ?? 'Channel Scores',
           mod_log_channel_id: cfg.mod_log_channel_id ?? '',
+          flag_alert_channel_id: cfg.flag_alert_channel_id ?? '',
           level_up_channel_id: cfg.level_up_channel_id ?? '',
           level_up_announcements: cfg.level_up_announcements ?? true,
         });
@@ -60,9 +64,11 @@ function Configuration() {
           welcome_graduation_threshold: Number(form.welcome_graduation_threshold),
           welcome_wagon_report_channel_id: form.welcome_wagon_report_channel_id.trim() || null,
           pronoun_regex: form.pronoun_regex.trim(),
+          pronoun_format_hint: form.pronoun_format_hint.trim() || null,
           gsheet_spreadsheet_id: form.gsheet_spreadsheet_id.trim() || null,
           gsheet_worksheet_name: form.gsheet_worksheet_name.trim(),
           mod_log_channel_id: form.mod_log_channel_id.trim() || null,
+          flag_alert_channel_id: form.flag_alert_channel_id.trim() || null,
           level_up_channel_id: form.level_up_channel_id.trim() || null,
           level_up_announcements: Boolean(form.level_up_announcements),
         }),
@@ -71,10 +77,12 @@ function Configuration() {
       setForm({
         welcome_graduation_threshold: updated.welcome_graduation_threshold ?? 50,
         welcome_wagon_report_channel_id: updated.welcome_wagon_report_channel_id ?? '',
-        pronoun_regex: updated.pronoun_regex ?? '\\(.*\\/.*\\)',
+        pronoun_regex: updated.pronoun_regex ?? '\\([^()]*\\/[^()]*\\)',
+        pronoun_format_hint: updated.pronoun_format_hint ?? '',
         gsheet_spreadsheet_id: updated.gsheet_spreadsheet_id ?? '',
         gsheet_worksheet_name: updated.gsheet_worksheet_name ?? 'Channel Scores',
         mod_log_channel_id: updated.mod_log_channel_id ?? '',
+        flag_alert_channel_id: updated.flag_alert_channel_id ?? '',
         level_up_channel_id: updated.level_up_channel_id ?? '',
         level_up_announcements: updated.level_up_announcements ?? true,
       });
@@ -206,6 +214,38 @@ function Configuration() {
           />
           Enable XP level-up announcements in Discord
         </label>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-sm text-gray-300 mb-1">
+              Red Flag Alert Channel ID (optional)
+            </label>
+            <input
+              type="text"
+              value={form.flag_alert_channel_id}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, flag_alert_channel_id: e.target.value }))
+              }
+              placeholder="Dedicated channel for urgent /red role-ping alerts"
+              className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white font-mono"
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm text-gray-300 mb-1">
+              Pronoun Format Hint (optional)
+            </label>
+            <input
+              type="text"
+              value={form.pronoun_format_hint}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, pronoun_format_hint: e.target.value }))
+              }
+              placeholder="e.g. Name (they/them)"
+              className="w-full bg-gray-900 border border-gray-700 rounded px-3 py-2 text-white"
+            />
+          </div>
+        </div>
 
         <div>
           <label className="block text-sm text-gray-300 mb-1">Pronoun Validation Regex</label>

@@ -19,6 +19,17 @@ pub struct ModerationLogRow {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ModerationLogFilter<'a> {
+    pub action: Option<&'a str>,
+    pub target_user_id: Option<u64>,
+    pub moderator_id: Option<u64>,
+    pub channel_id: Option<u64>,
+    pub search: Option<&'a str>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
 pub async fn record_action(
     pool: &SqlitePool,
     guild_id: u64,
@@ -47,22 +58,120 @@ pub async fn record_action(
     Ok(row.0)
 }
 
+pub async fn list_actions_filtered(
+    pool: &SqlitePool,
+    guild_id: u64,
+    filter: &ModerationLogFilter<'_>,
+) -> sqlx::Result<(Vec<ModerationLogRow>, i64)> {
+    let action_clean = filter.action.map(str::trim).filter(|s| !s.is_empty());
+    let search_clean = filter.search.map(str::trim).filter(|s| !s.is_empty());
+    let limit = filter.limit.clamp(1, 200);
+    let offset = filter.offset.max(0);
+
+    let (total_count,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM moderation_logs
+        WHERE guild_id = ?
+          AND (? IS NULL OR action = ?)
+          AND (? IS NULL OR target_user_id = ?)
+          AND (? IS NULL OR moderator_id = ?)
+          AND (? IS NULL OR channel_id = ?)
+          AND (? IS NULL OR LOWER(reason) LIKE '%' || LOWER(?) || '%' OR LOWER(action) LIKE '%' || LOWER(?) || '%')
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(action_clean)
+    .bind(action_clean)
+    .bind(filter.target_user_id.map(|id| id as i64))
+    .bind(filter.target_user_id.map(|id| id as i64))
+    .bind(filter.moderator_id.map(|id| id as i64))
+    .bind(filter.moderator_id.map(|id| id as i64))
+    .bind(filter.channel_id.map(|id| id as i64))
+    .bind(filter.channel_id.map(|id| id as i64))
+    .bind(search_clean)
+    .bind(search_clean)
+    .bind(search_clean)
+    .fetch_one(pool)
+    .await?;
+
+    let rows: Vec<ModerationLogRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, action, target_user_id, channel_id, moderator_id, reason, created_at
+        FROM moderation_logs
+        WHERE guild_id = ?
+          AND (? IS NULL OR action = ?)
+          AND (? IS NULL OR target_user_id = ?)
+          AND (? IS NULL OR moderator_id = ?)
+          AND (? IS NULL OR channel_id = ?)
+          AND (? IS NULL OR LOWER(reason) LIKE '%' || LOWER(?) || '%' OR LOWER(action) LIKE '%' || LOWER(?) || '%')
+        ORDER BY created_at DESC, id DESC
+        LIMIT ? OFFSET ?
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(action_clean)
+    .bind(action_clean)
+    .bind(filter.target_user_id.map(|id| id as i64))
+    .bind(filter.target_user_id.map(|id| id as i64))
+    .bind(filter.moderator_id.map(|id| id as i64))
+    .bind(filter.moderator_id.map(|id| id as i64))
+    .bind(filter.channel_id.map(|id| id as i64))
+    .bind(filter.channel_id.map(|id| id as i64))
+    .bind(search_clean)
+    .bind(search_clean)
+    .bind(search_clean)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total_count))
+}
+
+pub async fn list_distinct_actions(pool: &SqlitePool, guild_id: u64) -> sqlx::Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT action FROM moderation_logs WHERE guild_id = ? ORDER BY action ASC",
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(a,)| a).collect())
+}
+
 pub async fn list_recent_actions(
     pool: &SqlitePool,
     guild_id: u64,
     limit: i64,
 ) -> sqlx::Result<Vec<ModerationLogRow>> {
-    sqlx::query_as(
+    let (rows, _) = list_actions_filtered(
+        pool,
+        guild_id,
+        &ModerationLogFilter {
+            limit,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(rows)
+}
+
+/// Check whether a user already has an approval or graduation history in this guild
+/// (used so re-approving a veteran after a pronoun revert/rejoin doesn't re-enroll them in New In Town).
+pub async fn has_prior_onboarding_history(
+    pool: &SqlitePool,
+    guild_id: u64,
+    user_id: u64,
+) -> sqlx::Result<bool> {
+    let (count,): (i64,) = sqlx::query_as(
         r#"
-        SELECT id, guild_id, action, target_user_id, channel_id, moderator_id, reason, created_at
-        FROM moderation_logs
-        WHERE guild_id = ?
-        ORDER BY created_at DESC, id DESC
-        LIMIT ?
+        SELECT COUNT(*) FROM moderation_logs
+        WHERE guild_id = ? AND target_user_id = ? AND action IN ('approve', 'graduate', 'pronoun_revert')
         "#,
     )
     .bind(guild_id as i64)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
+    .bind(user_id as i64)
+    .fetch_one(pool)
+    .await?;
+    Ok(count > 0)
 }

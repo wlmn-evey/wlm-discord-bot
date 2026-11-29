@@ -4,6 +4,7 @@ use sqlx::SqlitePool;
 pub struct QueuedGraduation {
     pub user_id: i64,
     pub requested_by: Option<i64>,
+    pub added_at: String,
 }
 
 /// Add a user to the fallback graduation queue. Returns `true` if newly inserted.
@@ -29,17 +30,18 @@ pub async fn enqueue_graduation(
 /// List all pending graduations without deleting them (call `remove_from_queue` only after Discord succeeds).
 pub async fn list_pending_graduations(pool: &SqlitePool) -> sqlx::Result<Vec<QueuedGraduation>> {
     sqlx::query_as(
-        "SELECT user_id, requested_by FROM graduation_queue ORDER BY added_at ASC, user_id ASC",
+        "SELECT user_id, requested_by, added_at FROM graduation_queue ORDER BY added_at ASC, user_id ASC",
     )
     .fetch_all(pool)
     .await
 }
 
 /// Remove a single user row from the graduation queue once processed (accepts raw `i64` to clean invalid rows too).
-pub async fn remove_from_queue(pool: &SqlitePool, user_id: i64) -> sqlx::Result<()> {
-    sqlx::query("DELETE FROM graduation_queue WHERE user_id = ?")
+/// Returns `true` if a row was actually removed.
+pub async fn remove_from_queue(pool: &SqlitePool, user_id: i64) -> sqlx::Result<bool> {
+    let res = sqlx::query("DELETE FROM graduation_queue WHERE user_id = ?")
         .bind(user_id)
         .execute(pool)
         .await?;
-    Ok(())
+    Ok(res.rows_affected() > 0)
 }

@@ -80,28 +80,51 @@ impl TomatoStatField {
     fn leaderboard_sql(&self) -> &'static str {
         match self {
             TomatoStatField::TomatoesThrown => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE tomatoes_thrown > 0 ORDER BY tomatoes_thrown DESC, user_id ASC LIMIT ?"
+                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE tomatoes_thrown > 0 ORDER BY tomatoes_thrown DESC, user_id ASC LIMIT ? OFFSET ?"
             }
             TomatoStatField::TomatoesLanded => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE tomatoes_landed > 0 ORDER BY tomatoes_landed DESC, user_id ASC LIMIT ?"
+                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE tomatoes_landed > 0 ORDER BY tomatoes_landed DESC, user_id ASC LIMIT ? OFFSET ?"
             }
             TomatoStatField::TomatoesDodged => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE tomatoes_dodged > 0 ORDER BY tomatoes_dodged DESC, user_id ASC LIMIT ?"
+                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE tomatoes_dodged > 0 ORDER BY tomatoes_dodged DESC, user_id ASC LIMIT ? OFFSET ?"
             }
             TomatoStatField::TimesHit => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE times_hit > 0 ORDER BY times_hit DESC, user_id ASC LIMIT ?"
+                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE times_hit > 0 ORDER BY times_hit DESC, user_id ASC LIMIT ? OFFSET ?"
             }
             TomatoStatField::Coins => {
-                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE coins > 0 ORDER BY coins DESC, user_id ASC LIMIT ?"
+                "SELECT user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, CAST(claimed_starter AS BOOLEAN) AS claimed_starter, coins, last_daily_claim, message_count, next_milestone FROM tomato_stats WHERE coins > 0 ORDER BY coins DESC, user_id ASC LIMIT ? OFFSET ?"
             }
+        }
+    }
+
+    fn leaderboard_count_sql(&self) -> &'static str {
+        match self {
+            TomatoStatField::TomatoesThrown => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE tomatoes_thrown > 0"
+            }
+            TomatoStatField::TomatoesLanded => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE tomatoes_landed > 0"
+            }
+            TomatoStatField::TomatoesDodged => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE tomatoes_dodged > 0"
+            }
+            TomatoStatField::TimesHit => "SELECT COUNT(*) FROM tomato_stats WHERE times_hit > 0",
+            TomatoStatField::Coins => "SELECT COUNT(*) FROM tomato_stats WHERE coins > 0",
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DailyClaimResult {
-    Claimed { reward: i64, new_balance: i64 },
-    OnCooldown { hours: i64, minutes: i64 },
+    Claimed {
+        reward: i64,
+        new_balance: i64,
+    },
+    OnCooldown {
+        hours: i64,
+        minutes: i64,
+        next_available_unix: i64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,8 +228,13 @@ pub async fn process_daily_claim(
             let total_minutes = remaining.num_minutes().max(0);
             let hours = total_minutes / 60;
             let minutes = total_minutes % 60;
+            let next_available_unix = (last_dt.with_timezone(&Utc) + cooldown).timestamp();
             tx.commit().await?;
-            return Ok(DailyClaimResult::OnCooldown { hours, minutes });
+            return Ok(DailyClaimResult::OnCooldown {
+                hours,
+                minutes,
+                next_available_unix,
+            });
         }
     }
 
@@ -242,7 +270,17 @@ pub async fn purchase_lootbox(
     cost: i64,
     chosen_item: &str,
 ) -> sqlx::Result<LootboxPurchaseResult> {
-    if cost <= 0 {
+    purchase_lootboxes_bulk(pool, user_id, cost, &[(chosen_item, 1)]).await
+}
+
+/// Atomically deduct `total_cost` coins and add multiple rolled items in one transaction.
+pub async fn purchase_lootboxes_bulk(
+    pool: &SqlitePool,
+    user_id: u64,
+    total_cost: i64,
+    items: &[(&str, i64)],
+) -> sqlx::Result<LootboxPurchaseResult> {
+    if total_cost <= 0 {
         return Err(sqlx::Error::Protocol(
             "lootbox cost must be positive".into(),
         ));
@@ -258,9 +296,9 @@ pub async fn purchase_lootbox(
         WHERE user_id = ? AND coins >= ?
         "#,
     )
-    .bind(cost)
+    .bind(total_cost)
     .bind(user_id as i64)
-    .bind(cost)
+    .bind(total_cost)
     .execute(&mut *tx)
     .await?;
 
@@ -276,7 +314,11 @@ pub async fn purchase_lootbox(
         });
     }
 
-    add_to_inventory_tx(&mut tx, user_id, chosen_item, 1).await?;
+    for (item_name, qty) in items {
+        if *qty > 0 {
+            add_to_inventory_tx(&mut tx, user_id, item_name, *qty).await?;
+        }
+    }
     tx.commit().await?;
     Ok(LootboxPurchaseResult::Purchased {
         new_balance: balance,
@@ -357,10 +399,30 @@ pub async fn get_leaderboard(
     field: TomatoStatField,
     limit: i64,
 ) -> sqlx::Result<Vec<TomatoStats>> {
+    get_leaderboard_page(pool, field, limit, 0).await
+}
+
+pub async fn get_leaderboard_page(
+    pool: &SqlitePool,
+    field: TomatoStatField,
+    limit: i64,
+    offset: i64,
+) -> sqlx::Result<Vec<TomatoStats>> {
     sqlx::query_as(field.leaderboard_sql())
-        .bind(limit)
+        .bind(limit.clamp(1, 100))
+        .bind(offset.max(0))
         .fetch_all(pool)
         .await
+}
+
+pub async fn count_leaderboard_players(
+    pool: &SqlitePool,
+    field: TomatoStatField,
+) -> sqlx::Result<i64> {
+    let (count,): (i64,) = sqlx::query_as(field.leaderboard_count_sql())
+        .fetch_one(pool)
+        .await?;
+    Ok(count)
 }
 
 pub async fn get_inventory(

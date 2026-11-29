@@ -19,7 +19,19 @@ function App() {
   const [error, setError] = useState(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const authErrorParam = new URLSearchParams(window.location.search).get('auth_error');
+  const [authErrorParam] = useState(() =>
+    new URLSearchParams(window.location.search).get('auth_error')
+  );
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('auth_error')) {
+      params.delete('auth_error');
+      const next = params.toString();
+      const cleanUrl = `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+  }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -42,8 +54,11 @@ function App() {
           setUser(me);
           setSessionExpired(false);
         } catch (authErr) {
-          if (authErr.status === 401) {
+          if (authErr.status === 401 || authErr.status === 403) {
             setUser(null);
+            if (authErr.status === 403 || authErr.message?.toLowerCase().includes('revoked')) {
+              setSessionExpired(true);
+            }
           } else {
             throw authErr;
           }
@@ -129,6 +144,11 @@ function App() {
               Discord authentication failed or expired. Please try signing in again.
             </div>
           )}
+          {authErrorParam === 'discord_unavailable' && (
+            <div className="mb-4 p-3 rounded bg-yellow-900/50 border border-yellow-600 text-yellow-200 text-sm">
+              Discord&apos;s API was temporarily unavailable while verifying your roles. Please try again.
+            </div>
+          )}
 
           {status.oauth_configured ? (
             <a
@@ -154,9 +174,14 @@ function App() {
     );
   }
 
+  const caps = user?.capabilities;
+  const canManageWelcomeWagon = !caps || caps.is_admin || caps.is_welcome_wagon;
+  const canModerate = !caps || caps.is_admin || caps.is_moderator;
+  const isAdmin = !caps || caps.is_admin;
+
   return (
     <div className="flex h-screen bg-gray-900 text-white overflow-hidden">
-      <Sidebar mobileOpen={mobileMenuOpen} onClose={() => setMobileMenuOpen(false)} />
+      <Sidebar user={user} mobileOpen={mobileMenuOpen} onClose={() => setMobileMenuOpen(false)} />
       <div className="flex flex-col flex-1 min-w-0">
         <Header
           status={status}
@@ -167,17 +192,25 @@ function App() {
         {status && !status.logged_in && (
           <div className="bg-yellow-900/60 border-b border-yellow-700 px-6 py-2 text-sm text-yellow-200">
             Bot is currently disconnected from Discord.
-            {status.last_error ? ` Last error: ${status.last_error}` : ''}
           </div>
         )}
         <div className="flex-1 overflow-y-auto">
           <Routes>
-            <Route path="/" element={<Dashboard />} />
-            <Route path="/welcome-wagon" element={<WelcomeWagon />} />
-            <Route path="/moderation" element={<Moderation />} />
-            <Route path="/sam-reports" element={<SamReports />} />
+            <Route path="/" element={<Dashboard user={user} />} />
+            <Route
+              path="/welcome-wagon"
+              element={canManageWelcomeWagon ? <WelcomeWagon /> : <Navigate to="/" replace />}
+            />
+            <Route
+              path="/moderation"
+              element={canModerate ? <Moderation /> : <Navigate to="/" replace />}
+            />
+            <Route path="/sam-reports" element={<SamReports user={user} />} />
             <Route path="/community" element={<Community />} />
-            <Route path="/configuration" element={<Configuration />} />
+            <Route
+              path="/configuration"
+              element={isAdmin ? <Configuration /> : <Navigate to="/" replace />}
+            />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </div>

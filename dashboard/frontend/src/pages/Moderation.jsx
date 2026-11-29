@@ -40,6 +40,9 @@ function Moderation() {
       await loadData();
     } catch (e) {
       setError(e.message);
+      if (e.status === 409) {
+        await loadData();
+      }
     } finally {
       setBusyId(null);
     }
@@ -117,11 +120,11 @@ function Moderation() {
                         {w.warning_type}
                       </span>
                     </td>
-                    <td className="py-3 pr-4 font-mono text-xs text-gray-300">
+                    <td className="py-3 pr-4 text-xs text-gray-300">
                       {w.user_id
-                        ? `User ${w.user_id}`
+                        ? `${w.user_name || `User ${w.user_id}`}${w.channel_name ? ` (${w.channel_name})` : ''}`
                         : w.channel_id
-                        ? `Channel ${w.channel_id}`
+                        ? w.channel_name || `Channel ${w.channel_id}`
                         : 'Server'}
                     </td>
                     <td className="py-3 pr-4 max-w-md">{w.reason}</td>
@@ -173,7 +176,7 @@ function Moderation() {
                 <tr>
                   <th className="py-3 pr-4">Action</th>
                   <th className="py-3 pr-4">Target / Channel</th>
-                  <th className="py-3 pr-4">Moderator ID</th>
+                  <th className="py-3 pr-4">Moderator</th>
                   <th className="py-3 pr-4">Reason</th>
                   <th className="py-3">Timestamp (UTC)</th>
                 </tr>
@@ -186,15 +189,15 @@ function Moderation() {
                         {entry.action}
                       </span>
                     </td>
-                    <td className="py-3 pr-4 font-mono text-xs text-gray-300">
+                    <td className="py-3 pr-4 text-xs text-gray-300">
                       {entry.target_user_id
-                        ? `User ${entry.target_user_id}`
+                        ? `${entry.target_user_name || `User ${entry.target_user_id}`}${entry.channel_name ? ` (${entry.channel_name})` : ''}`
                         : entry.channel_id
-                        ? `Channel ${entry.channel_id}`
+                        ? entry.channel_name || `Channel ${entry.channel_id}`
                         : '—'}
                     </td>
-                    <td className="py-3 pr-4 font-mono text-xs text-gray-400">
-                      {entry.moderator_id}
+                    <td className="py-3 pr-4 text-xs text-gray-300">
+                      {entry.moderator_name || entry.moderator_id}
                     </td>
                     <td className="py-3 pr-4">{entry.reason || '—'}</td>
                     <td className="py-3 text-xs text-gray-400">{entry.created_at}</td>

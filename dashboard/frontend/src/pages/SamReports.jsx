@@ -1,31 +1,22 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { apiFetch } from '../api';
+import { apiFetch, apiUrl } from '../api';
 
-function escapeCsvCell(value) {
-  let str = String(value ?? '');
-  // Prevent CSV/spreadsheet formula injection (=, +, -, @, tab, CR)
-  if (/^[\t\r ]*[=+\-@]|^[\t\r]/.test(str)) {
-    str = `'${str}`;
-  }
-  if (/[,"\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-function SamReports() {
+function SamReports({ user }) {
   const [data, setData] = useState({
     reports: [],
     avg_score: null,
     underutilized_count: 0,
     sheets_configured: false,
+    appraisal_in_progress: false,
   });
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState(null);
+  const [warning, setWarning] = useState(null);
   const [filter, setFilter] = useState('');
   const [sortBy, setSortBy] = useState('score_asc');
+  const isAdmin = !user?.capabilities || user.capabilities.is_admin;
 
   const loadReports = useCallback(async () => {
     try {
@@ -49,11 +40,12 @@ function SamReports() {
       setRefreshing(true);
       setError(null);
       setNotice(null);
+      setWarning(null);
       const res = await apiFetch('/api/sam/refresh', { method: 'POST' });
       await loadReports();
       if (res.sheets_error) {
-        setNotice(
-          `Appraised ${res.reports.length} channels (Google Sheets sync warning: ${res.sheets_error}).`
+        setWarning(
+          `Appraised ${res.reports.length} channels, but Google Sheets sync had a warning: ${res.sheets_error}`
         );
       } else if (res.sheets_synced) {
         setNotice(`Appraised ${res.reports.length} channels and synced to Google Sheets.`);
@@ -61,53 +53,18 @@ function SamReports() {
         setNotice(`Appraised ${res.reports.length} channels and saved to dashboard.`);
       }
     } catch (e) {
-      setError(e.message);
+      if (e.status === 409) {
+        setWarning('A SAM appraisal is already in progress—please refresh in a moment.');
+      } else {
+        setError(e.message);
+      }
     } finally {
       setRefreshing(false);
     }
   };
 
   const handleExportCsv = () => {
-    const header = [
-      'Channel ID',
-      'Channel Name',
-      'Category',
-      'Health Score',
-      'Messages (14d)',
-      'Flags (14d)',
-      'Has Topic',
-      'Has Pins',
-      'Naming OK',
-      'Permissions OK',
-      'Under-utilized',
-      'Last Message At',
-      'Updated At',
-    ];
-    const rows = (data.reports || []).map((r) => [
-      r.channel_id,
-      r.channel_name,
-      r.category_name,
-      r.health_score,
-      r.message_count_14d,
-      r.moderation_actions_14d,
-      r.has_topic ? 'Yes' : 'No',
-      r.has_pinned_messages ? 'Yes' : 'No',
-      r.naming_convention_ok ? 'Yes' : 'No',
-      r.permissions_ok ? 'Yes' : 'No',
-      r.is_underutilized ? 'Yes' : 'No',
-      r.last_message_at || 'N/A',
-      r.updated_at,
-    ]);
-    const csv = [header, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `sam-channel-health-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    window.location.assign(apiUrl('/api/sam/reports.csv'));
   };
 
   const scoreBadge = (score) => {
@@ -167,19 +124,26 @@ function SamReports() {
           >
             Export CSV
           </button>
-          <button
-            onClick={handleRefresh}
-            disabled={refreshing}
-            className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-semibold px-4 py-2 rounded"
-          >
-            {refreshing ? 'Running Appraisal...' : 'Run Appraisal Now'}
-          </button>
+          {isAdmin && (
+            <button
+              onClick={handleRefresh}
+              disabled={refreshing || data.appraisal_in_progress}
+              className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-sm font-semibold px-4 py-2 rounded"
+            >
+              {refreshing || data.appraisal_in_progress ? 'Running Appraisal...' : 'Run Appraisal Now'}
+            </button>
+          )}
         </div>
       </div>
 
       {notice && (
         <div className="bg-green-900/50 border border-green-600 text-green-200 px-4 py-3 rounded text-sm">
           {notice}
+        </div>
+      )}
+      {warning && (
+        <div className="bg-yellow-900/50 border border-yellow-600 text-yellow-200 px-4 py-3 rounded text-sm">
+          {warning}
         </div>
       )}
       {error && (

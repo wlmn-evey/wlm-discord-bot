@@ -211,6 +211,15 @@ pub async fn get_user_rank(
     Ok(Some(higher_count + 1))
 }
 
+pub async fn count_ranked_users(pool: &SqlitePool, guild_id: u64) -> sqlx::Result<i64> {
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM users WHERE guild_id = ? AND xp > 0")
+            .bind(guild_id as i64)
+            .fetch_one(pool)
+            .await?;
+    Ok(count)
+}
+
 pub async fn get_xp_leaderboard(
     pool: &SqlitePool,
     guild_id: u64,
