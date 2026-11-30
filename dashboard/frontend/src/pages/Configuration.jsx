@@ -39,6 +39,9 @@ function formFromConfig(cfg) {
     sam_excluded_category_ids: cfg.sam_excluded_category_ids || [],
     sam_report_channel_id: cfg.sam_report_channel_id || '',
     sam_digest_cadence: cfg.sam_digest_cadence || 'off',
+    tomato_splatted_role_id: cfg.tomato_splatted_role_disabled
+      ? '__disabled__'
+      : cfg.tomato_splatted_role_id || 'auto',
   };
 }
 
@@ -131,6 +134,10 @@ function Configuration({ user, onDirtyChange }) {
         sam_excluded_category_ids: form.sam_excluded_category_ids,
         sam_report_channel_id: form.sam_report_channel_id || null,
         sam_digest_cadence: form.sam_digest_cadence || 'off',
+        tomato_splatted_role_id:
+          form.tomato_splatted_role_id === '__disabled__'
+            ? null
+            : form.tomato_splatted_role_id || 'auto',
       };
       const updated = await apiFetch('/api/config', {
         method: 'PUT',

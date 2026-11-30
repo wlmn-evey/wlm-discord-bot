@@ -12,6 +12,7 @@ mod lootbox;
 mod player_stats;
 mod rally;
 mod shop;
+mod splatted;
 mod stats;
 mod throw;
 
@@ -38,6 +39,10 @@ pub use gifting::give;
 pub use lootbox::{lootbox, tomato_info};
 pub use player_stats::tomatostats;
 pub use shop::tomato_shop;
+pub use splatted::{
+    spawn_old_splatted_role_cleanup, spawn_splatted_cleanup_task, splatted,
+    validate_cosmetic_splatted_role,
+};
 pub use stats::{
     basil_board, caprese_board, catches, coins, dodged, duels, hit, landed, reflex, streaks,
     thrown, tomatoleaderboard,

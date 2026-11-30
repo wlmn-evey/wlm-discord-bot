@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, Color, ComponentInteraction, CreateAllowedMentions, CreateButton, CreateComponent,
@@ -9,10 +10,13 @@ use serenity::{
 use crate::bot::BotContext;
 use crate::bot::ui::unicode_emoji;
 use crate::db;
-use crate::db::tomato::CapreseComboResult;
+use crate::db::tomato::{
+    BASIL_BUFF_BONUS_COINS, BASIL_BUFF_MAX_CHARGES, BasilGarnishResult, CapreseComboResult,
+};
 use crate::state::AppState;
 
 use super::cards::{action_card, update_or_edit_v2};
+use super::splatted::clear_splatted_role_or_queue_retry;
 use super::throw::spawn_ephemeral_notice;
 
 pub(super) const CAPRESE_TARGET_COOLDOWN_SECS: u64 = 180;
@@ -56,11 +60,20 @@ fn build_mozzarella_stage_card<'a>(
     mozz_chef_name: &str,
     target_name: &str,
     tb_button: Option<CreateButton<'a>>,
+    wipe_btn_id: Option<&str>,
     basil_btn_id: &str,
 ) -> Vec<CreateComponent<'a>> {
     let mut btns = Vec::new();
     if let Some(tb) = tb_button {
         btns.push(tb);
+    }
+    if let Some(wid) = wipe_btn_id {
+        btns.push(
+            CreateButton::new(wid.to_string())
+                .label("Wipe Clean!")
+                .emoji(unicode_emoji("🧼"))
+                .style(ButtonStyle::Secondary),
+        );
     }
     btns.push(
         CreateButton::new(basil_btn_id.to_string())
@@ -116,21 +129,149 @@ pub(super) async fn handle_caprese_combo_click(
     defender: &(UserId, String),
     base_text: &str,
     tb_id: Option<&str>,
+    wipe_id: Option<&str>,
     caprese_ids: Option<(&str, &str)>,
     mozz_chef: &mut Option<(UserId, String)>,
 ) -> Result<CapreseClickOutcome, Box<ComponentInteraction>> {
-    let Some((mozz_id, basil_id)) = caprese_ids else {
-        return Err(Box::new(comp));
-    };
     let cid = comp.data.custom_id.as_str();
-    let is_mozz = mozz_id == cid;
-    let is_basil = basil_id == cid;
-    if !is_mozz && !is_basil {
+    let is_wipe = wipe_id == Some(cid);
+    let (is_mozz, is_basil, basil_id_opt) = match caprese_ids {
+        Some((m, b)) => (m == cid, b == cid, Some(b)),
+        None => (false, false, None),
+    };
+    if !is_wipe && !is_mozz && !is_basil {
         return Err(Box::new(comp));
     }
 
     let state = ctx.data();
     let pool = &state.pool;
+
+    if is_wipe {
+        if comp.user.id == defender.0 {
+            spawn_ephemeral_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "You can't wipe yourself off! Ask a friend to wipe you with `/basil`, or tap Throw Back!"
+                    .to_string(),
+            );
+            return Ok(CapreseClickOutcome::Handled {
+                extend_deadline: false,
+            });
+        }
+        if db::tomato::get_stats(pool, comp.user.id.get())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.opted_out)
+        {
+            spawn_ephemeral_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "You're opted out of the Tomato Game. Run `/tomato-optout` to jump in!".to_string(),
+            );
+            return Ok(CapreseClickOutcome::Handled {
+                extend_deadline: false,
+            });
+        }
+        let helper_name = comp
+            .member
+            .as_ref()
+            .and_then(|m| m.nick.as_deref())
+            .unwrap_or_else(|| comp.user.display_name())
+            .to_string();
+        match db::tomato::record_basil_garnish(
+            pool,
+            comp.user.id.get(),
+            defender.0.get(),
+            Utc::now(),
+        )
+        .await
+        {
+            Ok(BasilGarnishResult::NoBasil) => {
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "You need **🌿 Fresh Basil** to wipe them clean! Claim `/daily` (1 free sprig every day) or visit `/tomato-shop`."
+                        .to_string(),
+                );
+                return Ok(CapreseClickOutcome::Handled {
+                    extend_deadline: false,
+                });
+            }
+            Ok(BasilGarnishResult::Garnished {
+                target_buff_charges,
+                buff_capped,
+                target_coins_added,
+                sender_coins_added,
+                wiped_splat,
+                ..
+            }) => {
+                state.tomato_target_cooldowns.remove(&defender.0.get());
+                let hero_tag = if wiped_splat {
+                    " *(incl. +5c cleanup hero bonus!)*"
+                } else {
+                    ""
+                };
+                let buff_line = if buff_capped {
+                    format!(
+                        "✨ **{}**'s Fresh Basil Buff is full (**{target_buff_charges}/{BASIL_BUFF_MAX_CHARGES}**)",
+                        defender.1
+                    )
+                } else {
+                    format!(
+                        "✨ **{}** gained **🌿 Fresh Basil Buff ({target_buff_charges}/{BASIL_BUFF_MAX_CHARGES})** *(+{BASIL_BUFF_BONUS_COINS}c on next hit, dodge, or `/caprese`)*",
+                        defender.1
+                    )
+                };
+                let cleaned_card = action_card(
+                    Color::from_rgb(34, 197, 94),
+                    format!(
+                        "{base_text}\n\n\
+                         ### 🧼 SPLATTED WIPED CLEAN!\n\
+                         **{helper_name}** rushed in with **🌿 Fresh Basil** and wiped **{}** spotless!\n\
+                         💰 **{}** earned **+{target_coins_added} coins** · **{helper_name}** earned **+{sender_coins_added} coins**{hero_tag}\n\
+                         {buff_line}",
+                        defender.1, defender.1
+                    ),
+                    None,
+                    vec![],
+                );
+                update_or_edit_v2(
+                    ctx.http(),
+                    &comp,
+                    msg,
+                    cleaned_card,
+                    CreateAllowedMentions::new(),
+                )
+                .await;
+                if let Some(gid) = ctx.guild_id() {
+                    clear_splatted_role_or_queue_retry(
+                        ctx.http(),
+                        ctx.cache(),
+                        &state,
+                        gid,
+                        defender.0,
+                    )
+                    .await;
+                }
+                return Ok(CapreseClickOutcome::Plated);
+            }
+            Err(_) => {
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "Couldn't wipe that splat right now. Try `/basil` in a moment!".to_string(),
+                );
+                return Ok(CapreseClickOutcome::Handled {
+                    extend_deadline: false,
+                });
+            }
+        }
+    }
+
+    let Some(basil_id) = basil_id_opt else {
+        return Err(Box::new(comp));
+    };
 
     if is_mozz {
         if mozz_chef.is_some() {
@@ -195,8 +336,14 @@ pub(super) async fn handle_caprese_combo_click(
                 .emoji(unicode_emoji("🍅"))
                 .style(ButtonStyle::Danger)
         });
-        let stage_card =
-            build_mozzarella_stage_card(base_text, &chef_name, &defender.1, tb_btn, basil_id);
+        let stage_card = build_mozzarella_stage_card(
+            base_text,
+            &chef_name,
+            &defender.1,
+            tb_btn,
+            wipe_id,
+            basil_id,
+        );
         update_or_edit_v2(
             ctx.http(),
             &comp,
@@ -295,6 +442,16 @@ pub(super) async fn handle_caprese_combo_click(
             state.tomato_target_cooldowns.remove(&defender.0.get());
             let plated = build_caprese_plated_card(base_text, &chef_names, &defender.1, &res);
             update_or_edit_v2(ctx.http(), &comp, msg, plated, CreateAllowedMentions::new()).await;
+            if let Some(gid) = ctx.guild_id() {
+                clear_splatted_role_or_queue_retry(
+                    ctx.http(),
+                    ctx.cache(),
+                    &state,
+                    gid,
+                    defender.0,
+                )
+                .await;
+            }
             Ok(CapreseClickOutcome::Plated)
         }
         Err(_) => {

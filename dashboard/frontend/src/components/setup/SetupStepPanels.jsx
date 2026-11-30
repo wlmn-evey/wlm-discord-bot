@@ -12,6 +12,7 @@ import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { pluralize } from '../../utils/format';
 import ChannelPicker from './ChannelPicker';
+import SplattedRolePicker from './SplattedRolePicker';
 import { PRONOUN_PRESETS } from './setupSteps';
 
 export function OnboardingStepPanel({
@@ -383,6 +384,12 @@ export function LevelingStepPanel({ form, updateField, onFocusStep }) {
           helperText="Leave on the default option to celebrate inline, or choose a dedicated #bot-commands or #level-ups channel."
         />
       )}
+
+      <SplattedRolePicker
+        value={form.tomato_splatted_role_id}
+        onChange={(v) => updateField('tomato_splatted_role_id', v)}
+        onFocus={onFocusStep}
+      />
     </div>
   );
 }

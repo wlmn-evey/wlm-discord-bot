@@ -19,6 +19,7 @@ use super::flavor::{
     MysteryOutcome, dodge_line, mystery_outcome_line, perfect_catch_line, roll_mystery_from_unit,
     splat_line, umbrella_block_line, windup_line,
 };
+use super::splatted::apply_splatted_status;
 use super::throw::spawn_ephemeral_notice;
 use super::{
     CLUTCH_DODGE_REMAINING_MS, DODGE_COINS, MAX_RALLY_VOLLEYS, PERFECT_CATCH_WINDOW_MS,
@@ -30,6 +31,7 @@ pub(super) struct RoundResult {
     pub final_text: String,
     pub final_color: Color,
     pub caught_kind: Option<TomatoKind>,
+    pub was_splat: bool,
     pub offered_caprese: bool,
 }
 
@@ -42,6 +44,7 @@ pub(super) async fn execute_single_throw(
     kind: TomatoKind,
     target_lock: UserSetGuard,
     throw_back_id: Option<&str>,
+    wipe_btn_id: Option<&str>,
     caprese_mozz_id: Option<&str>,
 ) -> Result<Option<RoundResult>, BotError> {
     let state = ctx.data();
@@ -167,8 +170,16 @@ pub(super) async fn execute_single_throw(
 
     // Keep `target_lock` held across outcome resolution so anti-dogpile cooldown is active before
     // releasing `tomato_targets_in_flight`.
-    let resolved =
-        resolve_throw_outcome(&state, attacker, defender, kind, dodge_secs, dodged_elapsed).await;
+    let resolved = resolve_throw_outcome(
+        ctx,
+        &state,
+        attacker,
+        defender,
+        kind,
+        dodge_secs,
+        dodged_elapsed,
+    )
+    .await;
     drop(target_lock);
 
     let (final_text, final_color, caught_kind, was_splat) = match resolved {
@@ -223,14 +234,28 @@ pub(super) async fn execute_single_throw(
                     .emoji(unicode_emoji(emoji_str))
                     .style(ButtonStyle::Danger),
             ];
+            if was_splat && let Some(wipe_id) = wipe_btn_id {
+                btns.push(
+                    CreateButton::new(wipe_id)
+                        .label("Wipe Clean!")
+                        .emoji(unicode_emoji("🌿"))
+                        .style(ButtonStyle::Success),
+                );
+            }
             let foot = if let Some(mozz_id) = caprese_mozz_id.filter(|_| was_splat) {
                 btns.push(
                     CreateButton::new(mozz_id)
                         .label("Add Mozzarella!")
                         .emoji(unicode_emoji("🧀"))
-                        .style(ButtonStyle::Success),
+                        .style(ButtonStyle::Primary),
                 );
-                Some("20s to fire back · Anyone else can tap Add Mozzarella to start a Caprese!")
+                Some(
+                    "20s to fire back · Friends can Wipe Clean with Fresh Basil or Add Mozzarella for a Caprese!",
+                )
+            } else if was_splat && wipe_btn_id.is_some() {
+                Some(
+                    "20s to fire back · Friends can tap Wipe Clean with Fresh Basil for a +5c hero bonus!",
+                )
             } else {
                 Some("20s to fire back!")
             };
@@ -270,6 +295,7 @@ pub(super) async fn execute_single_throw(
         final_text,
         final_color,
         caught_kind,
+        was_splat,
         offered_caprese: offer_caprese,
     }))
 }
@@ -309,6 +335,7 @@ fn format_hit_scoreboard(
 }
 
 async fn resolve_throw_outcome(
+    ctx: BotContext<'_>,
     state: &AppState,
     attacker: &(UserId, String),
     defender: &(UserId, String),
@@ -422,8 +449,21 @@ async fn resolve_throw_outcome(
                 )
                 .await?;
                 set_target_grace_cooldown(state, defender.0.get());
+                let splat_until = if let Some(gid) = ctx.guild_id() {
+                    apply_splatted_status(ctx.http(), ctx.cache(), state, gid, defender.0).await
+                } else {
+                    None
+                };
+                let splat_tag = splat_until
+                    .map(|until| {
+                        format!(
+                            "\n🍅 **{}** is now **SPLATTED** *(fades <t:{until}:R> · wipe clean with `/basil`!)*",
+                            defender.1
+                        )
+                    })
+                    .unwrap_or_default();
                 let line = format!(
-                    "{}\n{}",
+                    "{}\n{}{splat_tag}",
                     mystery_outcome_line(
                         &attacker.1,
                         &defender.1,
@@ -432,7 +472,7 @@ async fn resolve_throw_outcome(
                     ),
                     format_hit_scoreboard(&attacker.1, &defender.1, &hit_res),
                 );
-                (line, accent, true)
+                (line, accent, splat_until.is_some())
             }
             MysteryOutcome::CoinPinata => {
                 db::tomato::record_mystery_pinata(pool, attacker.0.get(), defender.0.get(), 25)
@@ -446,8 +486,22 @@ async fn resolve_throw_outcome(
             }
             MysteryOutcome::Boomerang => {
                 db::tomato::record_boomerang(pool, attacker.0.get()).await?;
+                let splat_tag = if let Some(gid) = ctx.guild_id()
+                    && let Some(until) =
+                        apply_splatted_status(ctx.http(), ctx.cache(), state, gid, attacker.0).await
+                {
+                    format!(
+                        "\n🍅 **{}** is now **SPLATTED** *(fades <t:{until}:R> · wipe clean with `/basil`!)*",
+                        attacker.1
+                    )
+                } else {
+                    String::new()
+                };
                 (
-                    mystery_outcome_line(&attacker.1, &defender.1, outcome, 0),
+                    format!(
+                        "{}{splat_tag}",
+                        mystery_outcome_line(&attacker.1, &defender.1, outcome, 0)
+                    ),
                     Color::ORANGE,
                     false,
                 )
@@ -483,13 +537,26 @@ async fn resolve_throw_outcome(
         db::tomato::record_throw_hit(pool, attacker.0.get(), defender.0.get(), base_coins, true)
             .await?;
     set_target_grace_cooldown(state, defender.0.get());
+    let splat_until = if let Some(gid) = ctx.guild_id() {
+        apply_splatted_status(ctx.http(), ctx.cache(), state, gid, defender.0).await
+    } else {
+        None
+    };
+    let splat_tag = splat_until
+        .map(|until| {
+            format!(
+                "\n🍅 **{}** is now **SPLATTED** *(fades <t:{until}:R> · wipe clean with `/basil`!)*",
+                defender.1
+            )
+        })
+        .unwrap_or_default();
 
     let text = format!(
-        "{}\n{}",
+        "{}\n{}{splat_tag}",
         splat_line(&attacker.1, &defender.1, kind),
         format_hit_scoreboard(&attacker.1, &defender.1, &hit_res),
     );
-    Ok((text, kind.embed_color(), None, true))
+    Ok((text, kind.embed_color(), None, splat_until.is_some()))
 }
 
 fn set_target_grace_cooldown(state: &AppState, target_id: u64) {

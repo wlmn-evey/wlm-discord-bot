@@ -1,10 +1,10 @@
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use wlm_discord_bot::bot::all_commands;
 use wlm_discord_bot::db;
 use wlm_discord_bot::db::tomato::{
     BASIL_BUFF_BONUS_COINS, BASIL_BUFF_MAX_CHARGES, BASIL_SENDER_COINS, BASIL_TARGET_COINS,
-    BasilGarnishResult, CAPRESE_CHEF_COINS, CAPRESE_SALAD_COINS, ITEM_FRESH_BASIL, TomatoPlayMode,
-    TomatoStatField,
+    BASIL_WIPE_BONUS_COINS, BasilGarnishResult, CAPRESE_CHEF_COINS, CAPRESE_SALAD_COINS,
+    ITEM_FRESH_BASIL, TomatoPlayMode, TomatoStatField,
 };
 
 async fn test_pool() -> sqlx::SqlitePool {
@@ -74,9 +74,10 @@ async fn basil_garnish_buff_stacking_and_consumption_on_hit_and_dodge() {
         3
     );
 
+    let now = Utc::now();
     // Self-garnish is rejected without consuming basil.
     assert_eq!(
-        db::tomato::record_basil_garnish(&pool, alice, alice)
+        db::tomato::record_basil_garnish(&pool, alice, alice, now)
             .await
             .unwrap(),
         BasilGarnishResult::NoBasil
@@ -93,7 +94,7 @@ async fn basil_garnish_buff_stacking_and_consumption_on_hit_and_dodge() {
         .await
         .unwrap();
     for expected_charges in 1..=BASIL_BUFF_MAX_CHARGES {
-        let res = db::tomato::record_basil_garnish(&pool, alice, bob)
+        let res = db::tomato::record_basil_garnish(&pool, alice, bob, now)
             .await
             .unwrap();
         assert!(matches!(
@@ -103,13 +104,14 @@ async fn basil_garnish_buff_stacking_and_consumption_on_hit_and_dodge() {
                 buff_capped: false,
                 target_coins_added,
                 sender_coins_added,
+                wiped_splat: false,
                 ..
             } if target_buff_charges == expected_charges
                 && target_coins_added == BASIL_TARGET_COINS
                 && sender_coins_added == BASIL_SENDER_COINS
         ));
     }
-    let capped = db::tomato::record_basil_garnish(&pool, alice, bob)
+    let capped = db::tomato::record_basil_garnish(&pool, alice, bob, now)
         .await
         .unwrap();
     assert!(matches!(
@@ -118,12 +120,13 @@ async fn basil_garnish_buff_stacking_and_consumption_on_hit_and_dodge() {
             sender_remaining: 0,
             target_buff_charges: BASIL_BUFF_MAX_CHARGES,
             buff_capped: true,
+            wiped_splat: false,
             ..
         }
     ));
     // Now Alice is out of Fresh Basil.
     assert_eq!(
-        db::tomato::record_basil_garnish(&pool, alice, bob)
+        db::tomato::record_basil_garnish(&pool, alice, bob, now)
             .await
             .unwrap(),
         BasilGarnishResult::NoBasil
@@ -162,7 +165,7 @@ async fn caprese_combo_rush_payouts_and_leaderboards_work() {
     db::tomato::add_to_inventory(&pool, sam, ITEM_FRESH_BASIL, 1)
         .await
         .unwrap();
-    db::tomato::record_basil_garnish(&pool, sam, alice)
+    db::tomato::record_basil_garnish(&pool, sam, alice, Utc::now())
         .await
         .unwrap();
 
@@ -245,11 +248,171 @@ async fn caprese_combo_rush_payouts_and_leaderboards_work() {
     );
 }
 
+#[tokio::test]
+async fn splatted_status_basil_wipe_hero_bonus_expiry_and_role_setting_work() {
+    let pool = test_pool().await;
+    let alice = 54_001;
+    let bob = 54_002;
+    let sam = 54_003;
+    let now = Utc::now();
+    let future_iso = (now + Duration::minutes(30))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let past_iso = (now - Duration::minutes(5))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    // Mark Bob actively splatted and Sam expired-splatted
+    assert!(
+        db::tomato::mark_user_splatted(&pool, bob, &future_iso)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db::tomato::mark_user_splatted(&pool, sam, &past_iso)
+            .await
+            .unwrap()
+    );
+
+    let active = db::tomato::list_active_splatted_users(&pool, &now_iso)
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].0, bob);
+
+    let expired = db::tomato::list_expired_splatted_users(&pool, &now_iso)
+        .await
+        .unwrap();
+    assert_eq!(expired, vec![sam]);
+
+    // `clear_expired_user_splatted` refuses to clear Bob's active future splat, but clears Sam's.
+    assert!(
+        !db::tomato::has_expired_splat(&pool, bob, &now_iso)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db::tomato::clear_expired_user_splatted(&pool, bob, &now_iso)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db::tomato::has_expired_splat(&pool, sam, &now_iso)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db::tomato::clear_expired_user_splatted(&pool, sam, &now_iso)
+            .await
+            .unwrap()
+    );
+
+    // Expired-but-unswept splat still sets `had_splat_record: true` without awarding hero bonus.
+    assert!(
+        db::tomato::mark_user_splatted(&pool, sam, &past_iso)
+            .await
+            .unwrap()
+    );
+    db::tomato::add_to_inventory(&pool, alice, ITEM_FRESH_BASIL, 2)
+        .await
+        .unwrap();
+    let stale_wipe = db::tomato::record_basil_garnish(&pool, alice, sam, now)
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale_wipe,
+        BasilGarnishResult::Garnished {
+            wiped_splat: false,
+            had_splat_record: true,
+            sender_coins_added,
+            ..
+        } if sender_coins_added == BASIL_SENDER_COINS
+    ));
+
+    // Retry-pending sentinel appears in expired list (so sweeper retries) but NOT active list.
+    db::tomato::mark_splatted_retry_pending(&pool, sam)
+        .await
+        .unwrap();
+    assert!(
+        db::tomato::list_active_splatted_users(&pool, &now_iso)
+            .await
+            .unwrap()
+            .iter()
+            .all(|(uid, _)| *uid != sam)
+    );
+    assert!(
+        db::tomato::list_expired_splatted_users(&pool, &now_iso)
+            .await
+            .unwrap()
+            .contains(&sam)
+    );
+    assert!(db::tomato::clear_user_splatted(&pool, sam).await.unwrap());
+
+    // Alice wipes Bob with Fresh Basil -> wiped_splat = true, +5c hero bonus (10c total to Alice)
+    let wipe = db::tomato::record_basil_garnish(&pool, alice, bob, now)
+        .await
+        .unwrap();
+    assert!(matches!(
+        wipe,
+        BasilGarnishResult::Garnished {
+            wiped_splat: true,
+            had_splat_record: true,
+            sender_coins_added,
+            target_coins_added,
+            ..
+        } if sender_coins_added == BASIL_SENDER_COINS + BASIL_WIPE_BONUS_COINS
+            && target_coins_added == BASIL_TARGET_COINS
+    ));
+
+    let bob_after = db::tomato::get_stats(&pool, bob).await.unwrap().unwrap();
+    assert!(bob_after.active_splatted_until_unix(now).is_none());
+
+    // Switching to BasilOnly while splatted clears splatted_until AND blocks new splats.
+    assert!(
+        db::tomato::mark_user_splatted(&pool, bob, &future_iso)
+            .await
+            .unwrap()
+    );
+    db::tomato::set_play_mode(&pool, bob, TomatoPlayMode::BasilOnly)
+        .await
+        .unwrap();
+    let bob_cozy = db::tomato::get_stats(&pool, bob).await.unwrap().unwrap();
+    assert!(bob_cozy.splatted_until.is_none());
+    assert!(
+        !db::tomato::mark_user_splatted(&pool, bob, &future_iso)
+            .await
+            .unwrap()
+    );
+
+    // Guild settings persist and clear `tomato_splatted_role_id`
+    db::settings::set_tomato_splatted_role_id(&pool, 888, Some(999_123), false)
+        .await
+        .unwrap();
+    let gs = db::settings::get_guild_settings(&pool, 888)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gs.tomato_splatted_role_id, Some(999_123));
+    assert!(!gs.is_field_cleared("tomato_splatted_role_id"));
+
+    db::settings::set_tomato_splatted_role_id(&pool, 888, None, true)
+        .await
+        .unwrap();
+    let gs_disabled = db::settings::get_guild_settings(&pool, 888)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(gs_disabled.tomato_splatted_role_id.is_none());
+    assert!(gs_disabled.is_field_cleared("tomato_splatted_role_id"));
+}
+
 #[test]
 fn command_registry_includes_basil_and_caprese_within_discord_limits() {
     let cmds = all_commands();
     let names: Vec<&str> = cmds.iter().map(|c| &*c.name).collect();
     assert!(names.contains(&"basil"), "missing /basil command");
+    assert!(names.contains(&"splatted"), "missing /splatted command");
     assert!(names.contains(&"caprese"), "missing /caprese command");
     assert!(names.contains(&"tomato-optout"));
     assert!(cmds.len() <= 100);

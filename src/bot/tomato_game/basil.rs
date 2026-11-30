@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use chrono::Utc;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
@@ -15,10 +16,12 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::{
-    BASIL_BUFF_BONUS_COINS, BASIL_BUFF_MAX_CHARGES, BasilGarnishResult, TomatoPlayMode,
+    BASIL_BUFF_BONUS_COINS, BASIL_BUFF_MAX_CHARGES, BASIL_WIPE_BONUS_COINS, BasilGarnishResult,
+    TomatoPlayMode,
 };
 use crate::serde_snowflake::truncate_chars;
 
+use super::splatted::clear_splatted_role_or_queue_retry;
 use super::{ensure_configured_guild, reject_with_cooldown_refund};
 
 const MODE_PICKER_IDLE_SECS: u64 = 120;
@@ -97,7 +100,9 @@ pub async fn basil(
         .await;
     }
 
-    match db::tomato::record_basil_garnish(pool, sender.id.get(), target.user.id.get()).await? {
+    match db::tomato::record_basil_garnish(pool, sender.id.get(), target.user.id.get(), Utc::now())
+        .await?
+    {
         BasilGarnishResult::NoBasil => {
             return reject_with_cooldown_refund(
                 ctx,
@@ -111,8 +116,10 @@ pub async fn basil(
             buff_capped,
             target_coins_added,
             sender_coins_added,
+            wiped_splat,
+            had_splat_record,
         } => {
-            let cleared_splat = state
+            let cleared_cd = state
                 .tomato_target_cooldowns
                 .remove(&target.user.id.get())
                 .is_some();
@@ -125,15 +132,28 @@ pub async fn basil(
                 .filter(|s| !s.is_empty())
                 .map(|s| truncate_chars(&s, 120));
 
-            let mut lines = vec![format!(
-                "### 🌿 Fresh Basil Garnish!\n**{sender_name}** tossed a fresh sprig of basil to <@{}>!",
-                target.user.id.get()
-            )];
+            let header = if wiped_splat {
+                format!(
+                    "### 🧼 SPLATTED WIPED CLEAN!\n**{sender_name}** rushed in with **🌿 Fresh Basil** and wiped the tomato sauce right off <@{}>!",
+                    target.user.id.get()
+                )
+            } else {
+                format!(
+                    "### 🌿 Fresh Basil Garnish!\n**{sender_name}** tossed a fresh sprig of basil to <@{}>!",
+                    target.user.id.get()
+                )
+            };
+            let mut lines = vec![header];
             if let Some(msg) = cleaned_note {
                 lines.push(format!("> *\"{msg}\"*"));
             }
+            let hero_note = if wiped_splat {
+                format!(" *(incl. +{BASIL_WIPE_BONUS_COINS}c cleanup hero bonus!)*")
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "💰 **{target_name}** earned **+{target_coins_added} coins** · **{sender_name}** earned **+{sender_coins_added} coins**"
+                "💰 **{target_name}** earned **+{target_coins_added} coins** · **{sender_name}** earned **+{sender_coins_added} coins**{hero_note}"
             ));
             if buff_capped {
                 lines.push(format!(
@@ -144,7 +164,7 @@ pub async fn basil(
                     "✨ **{target_name}** gained **🌿 Fresh Basil Buff ({target_buff_charges}/{BASIL_BUFF_MAX_CHARGES})** *(+{BASIL_BUFF_BONUS_COINS} bonus coins on their next hit, dodge, or `/caprese` rush!)*"
                 ));
             }
-            if cleared_splat {
+            if !wiped_splat && cleared_cd {
                 lines.push(format!(
                     "🧼 **{target_name}**'s tomato splat was wiped clean!"
                 ));
@@ -171,6 +191,16 @@ pub async fn basil(
                 CreateAllowedMentions::new().users(vec![target.user.id]),
             )
             .await?;
+            if had_splat_record && let Some(gid) = ctx.guild_id() {
+                clear_splatted_role_or_queue_retry(
+                    ctx.http(),
+                    ctx.cache(),
+                    &state,
+                    gid,
+                    target.user.id,
+                )
+                .await;
+            }
         }
     }
 
@@ -279,6 +309,18 @@ pub async fn tomato_optout(
         let updated = db::tomato::set_play_mode(&state.pool, uid, choice.into()).await?;
         let card = render_play_mode_card(updated, Some("✅ Play mode updated!"), None);
         send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        if updated != TomatoPlayMode::Full
+            && let Some(gid) = ctx.guild_id()
+        {
+            clear_splatted_role_or_queue_retry(
+                ctx.http(),
+                ctx.cache(),
+                &state,
+                gid,
+                ctx.author().id,
+            )
+            .await;
+        }
         return Ok(());
     }
 
@@ -343,6 +385,18 @@ pub async fn tomato_optout(
                 let _ =
                     update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
                         .await;
+                if saved != TomatoPlayMode::Full
+                    && let Some(gid) = ctx.guild_id()
+                {
+                    clear_splatted_role_or_queue_retry(
+                        ctx.http(),
+                        ctx.cache(),
+                        &state,
+                        gid,
+                        ctx.author().id,
+                    )
+                    .await;
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to save tomato play mode");

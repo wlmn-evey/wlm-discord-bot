@@ -10,8 +10,10 @@ use crate::serde_snowflake;
 
 pub use basil_caprese::{
     BasilGarnishResult, CapreseComboResult, CapreseRushChefPayout, TomatoPlayMode,
-    record_basil_garnish, record_caprese_combo, record_caprese_rush_payouts, set_play_mode,
-    toggle_opt_out,
+    clear_expired_user_splatted, clear_user_splatted, has_expired_splat,
+    list_active_splatted_users, list_expired_splatted_users, mark_splatted_retry_pending,
+    mark_user_splatted, record_basil_garnish, record_caprese_combo, record_caprese_rush_payouts,
+    set_play_mode, toggle_opt_out,
 };
 pub use economy::{
     ActivityMilestoneProgress, CoinTransferResult, DailyClaimResult, claim_starter_tomatoes,
@@ -44,6 +46,8 @@ pub const BASIL_BUFF_BONUS_COINS: i64 = 10;
 pub const BASIL_BUFF_MAX_CHARGES: i64 = 3;
 pub const BASIL_TARGET_COINS: i64 = 10;
 pub const BASIL_SENDER_COINS: i64 = 5;
+pub const BASIL_WIPE_BONUS_COINS: i64 = 5;
+pub const SPLATTED_DURATION_SECS: i64 = 1_800;
 pub const CAPRESE_CHEF_COINS: i64 = 25;
 pub const CAPRESE_SALAD_COINS: i64 = 20;
 
@@ -96,11 +100,22 @@ pub struct TomatoStats {
     pub basil_received: i64,
     pub basil_buff_charges: i64,
     pub caprese_plated: i64,
+    pub splatted_until: Option<String>,
 }
 
 impl TomatoStats {
     pub fn play_mode(&self) -> TomatoPlayMode {
         TomatoPlayMode::from_flags(self.opted_out, self.basil_only)
+    }
+
+    /// Returns the Unix timestamp when the member's visible `🍅 SPLATTED` status expires,
+    /// or `None` if they are clean (or their timer has already passed).
+    pub fn active_splatted_until_unix(&self, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+        let raw = self.splatted_until.as_deref()?;
+        let until = chrono::DateTime::parse_from_rfc3339(raw)
+            .ok()?
+            .with_timezone(&chrono::Utc);
+        (until > now).then(|| until.timestamp())
     }
 
     /// Returns the active daily streak if `last_daily_claim` is still within the 48-hour grace
@@ -169,7 +184,7 @@ macro_rules! stats_select_cols {
          perfect_catches, fastest_dodge_ms, duels_won, duels_lost, \
          CAST(opted_out AS BOOLEAN) AS opted_out, \
          CAST(basil_only AS BOOLEAN) AS basil_only, \
-         basil_given, basil_received, basil_buff_charges, caprese_plated"
+         basil_given, basil_received, basil_buff_charges, caprese_plated, splatted_until"
     };
 }
 

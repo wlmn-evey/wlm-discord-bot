@@ -336,14 +336,20 @@ async fn run_throw_rally(
             return Ok(());
         }
 
-        // Subscribe to Throw Back! & Caprese combo buttons BEFORE rendering the result card.
+        // Subscribe to Throw Back!, Wipe Clean!, & Caprese combo buttons BEFORE rendering the result card.
         let tb_id = (round < MAX_RALLY_VOLLEYS).then(|| format!("tomato_tb_{}_{round}", ctx.id()));
+        let wipe_id = tb_id
+            .is_some()
+            .then(|| format!("tomato_wipe_{}_{round}", ctx.id()));
         let caprese_ok =
             tb_id.is_some() && !is_target_on_caprese_cooldown(&state, defender.0.get());
         let mozz_id = caprese_ok.then(|| format!("cap_mozz_{}_{round}", ctx.id()));
         let basil_id = caprese_ok.then(|| format!("cap_basil_{}_{round}", ctx.id()));
         let mut tb_stream = tb_id.as_ref().map(|id| {
             let mut ids = vec![id.clone()];
+            if let Some(ref w) = wipe_id {
+                ids.push(w.clone());
+            }
             if let Some(ref m) = mozz_id {
                 ids.push(m.clone());
             }
@@ -366,6 +372,7 @@ async fn run_throw_rally(
             kind,
             target_lock,
             tb_id.as_deref(),
+            wipe_id.as_deref(),
             mozz_id.as_deref(),
         )
         .await?
@@ -393,7 +400,11 @@ async fn run_throw_rally(
             if comp.guild_id != ctx.guild_id() {
                 continue;
             }
-            let comp = if outcome.offered_caprese {
+            let comp = if outcome.was_splat {
+                let caprese_pair = outcome
+                    .offered_caprese
+                    .then(|| mozz_id.as_deref().zip(basil_id.as_deref()))
+                    .flatten();
                 match handle_caprese_combo_click(
                     ctx,
                     comp,
@@ -402,7 +413,8 @@ async fn run_throw_rally(
                     &defender,
                     &outcome.final_text,
                     tb_id.as_deref(),
-                    mozz_id.as_deref().zip(basil_id.as_deref()),
+                    wipe_id.as_deref(),
+                    caprese_pair,
                     &mut mozz_chef,
                 )
                 .await

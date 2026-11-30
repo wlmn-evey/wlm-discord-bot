@@ -252,7 +252,8 @@ fn render_help_hub<'a>(
              • `/daily` · Claim daily coins + 1 Fresh Basil (every 22h) & a free bonus box every 7 days\n\
              • `/inventory` · Check your bag, open lootboxes, or jump to `/tomato-shop`\n\
              • `/tomato @member` · Toss a tomato (watch for Perfect Catches, Throw Backs & Caprese combos!)\n\
-             • `/basil @member` · Garnish a friend with Fresh Basil to share coins, clear splats & grant a +10c buff\n\
+             • `/basil @member` · Garnish a friend (or wipe off a 🍅 SPLATTED member for a +5c hero bonus!)\n\
+             • `/splatted` · See who's currently wearing the temporary 🍅 Splatted badge and needs wiping off\n\
              • `/caprese` · Start a 45-second co-op Caprese Kitchen Rush in chat for coins & Fresh Basil\n\
              • `/tomato-duel @member [wager]` · Challenge someone to a High-Noon Quick-Draw\n\
              • `/tomato-optout` · Switch between Full Game, Cozy Basil-Only mode, or Opted Out\n\

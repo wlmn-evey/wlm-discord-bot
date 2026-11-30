@@ -30,6 +30,8 @@ pub struct GuildSettingsRow {
     pub sam_digest_cadence: String,
     pub xp_excluded_channel_ids: Option<String>,
     pub xp_excluded_category_ids: Option<String>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub tomato_splatted_role_id: Option<i64>,
     pub cleared_fields: Option<String>,
     pub updated_at: Option<String>,
 }
@@ -115,6 +117,7 @@ pub struct UpdateGuildSettings {
     pub sam_digest_cadence: Option<String>,
     pub xp_excluded_channel_ids: Option<Vec<String>>,
     pub xp_excluded_category_ids: Option<Vec<String>>,
+    pub tomato_splatted_role_id: Option<u64>,
     pub cleared_fields: Vec<String>,
 }
 
@@ -150,6 +153,7 @@ pub async fn get_guild_settings(
             COALESCE(sam_digest_cadence, 'off') AS sam_digest_cadence,
             xp_excluded_channel_ids,
             xp_excluded_category_ids,
+            tomato_splatted_role_id,
             cleared_fields,
             updated_at
         FROM guild_settings
@@ -207,10 +211,11 @@ pub async fn upsert_guild_settings(
             sam_digest_cadence,
             xp_excluded_channel_ids,
             xp_excluded_category_ids,
+            tomato_splatted_role_id,
             cleared_fields,
             updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'off'), ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'off'), ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
         ON CONFLICT(guild_id) DO UPDATE SET
             welcome_graduation_threshold = excluded.welcome_graduation_threshold,
             welcome_wagon_report_channel_id = excluded.welcome_wagon_report_channel_id,
@@ -227,6 +232,7 @@ pub async fn upsert_guild_settings(
             sam_digest_cadence = COALESCE(?, guild_settings.sam_digest_cadence),
             xp_excluded_channel_ids = COALESCE(excluded.xp_excluded_channel_ids, guild_settings.xp_excluded_channel_ids),
             xp_excluded_category_ids = COALESCE(excluded.xp_excluded_category_ids, guild_settings.xp_excluded_category_ids),
+            tomato_splatted_role_id = excluded.tomato_splatted_role_id,
             cleared_fields = excluded.cleared_fields,
             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
         "#,
@@ -247,6 +253,7 @@ pub async fn upsert_guild_settings(
     .bind(sam_cadence)
     .bind(&xp_excl_ch)
     .bind(&xp_excl_cat)
+    .bind(update.tomato_splatted_role_id.map(|id| id as i64))
     .bind(&cleared_json)
     .bind(sam_cadence)
     .execute(pool)
@@ -255,6 +262,61 @@ pub async fn upsert_guild_settings(
     get_guild_settings(pool, guild_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// Persist the auto-created or admin-selected `🍅 Splatted` role ID without disturbing other fields.
+pub async fn set_tomato_splatted_role_id(
+    pool: &SqlitePool,
+    guild_id: u64,
+    role_id: Option<u64>,
+    mark_cleared: bool,
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let (raw_cleared,): (Option<String>,) =
+        sqlx::query_as("SELECT cleared_fields FROM guild_settings WHERE guild_id = ?")
+            .bind(guild_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut cleared: BTreeSet<String> = raw_cleared
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if role_id.is_some() {
+        cleared.remove("tomato_splatted_role_id");
+    } else if mark_cleared {
+        cleared.insert("tomato_splatted_role_id".to_string());
+    }
+    let cleared_vec: Vec<String> = cleared.into_iter().collect();
+    let cleared_json = serde_json::to_string(&cleared_vec).ok();
+
+    sqlx::query(
+        r#"
+        UPDATE guild_settings
+        SET tomato_splatted_role_id = ?,
+            cleared_fields = ?,
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE guild_id = ?
+        "#,
+    )
+    .bind(role_id.map(|id| id as i64))
+    .bind(&cleared_json)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Atomically update only the level-up announcement toggle and channel (preserving other settings).

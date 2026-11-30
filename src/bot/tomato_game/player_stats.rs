@@ -143,6 +143,9 @@ pub async fn tomatostats(
 
     let is_self = uid == ctx.author().id.get();
     let is_basil_only = stats_opt.as_ref().is_some_and(|s| s.basil_only);
+    let splatted_until_unix = stats_opt
+        .as_ref()
+        .and_then(|s| s.active_splatted_until_unix(chrono::Utc::now()));
     let milestone_str = match next_ms {
         Some(target) if target > msg_count => {
             let left = target - msg_count;
@@ -162,13 +165,18 @@ pub async fn tomatostats(
     } else {
         "Bag Items"
     };
+    let splat_banner = splatted_until_unix
+        .map(|until| {
+            format!("\n🍅 **SPLATTED!** *(fades <t:{until}:R> · wipe clean with `/basil`!)*")
+        })
+        .unwrap_or_default();
     let card = container(
         Color::RED,
         vec![
             section_thumb(
                 vec![
                     format!("## 🍅 {display_name}'s Tomato Stats"),
-                    format!("**{title_badge}**\n{daily_line}"),
+                    format!("**{title_badge}**\n{daily_line}{splat_banner}"),
                     format!(
                         "💰 **{} {coin_word}** · 🎒 **{} {item_word}** · 🤠 Duels **{duels_w}W–{duels_l}L**",
                         format_with_commas(coins),

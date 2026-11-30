@@ -325,6 +325,7 @@ mod tests {
             basil_received: 0,
             basil_buff_charges: 0,
             caprese_plated: 0,
+            splatted_until: None,
         }
     }
 

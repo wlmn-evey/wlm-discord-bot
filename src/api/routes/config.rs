@@ -4,10 +4,11 @@ use axum::http::StatusCode;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serenity::model::channel::ChannelType;
-use serenity::model::id::{ChannelId, GuildId};
+use serenity::model::id::{ChannelId, GuildId, RoleId};
 use tracing::info;
 
 use crate::api::auth::{AdminAuth, ApiError};
+use crate::bot::tomato_game::{spawn_old_splatted_role_cleanup, validate_cosmetic_splatted_role};
 use crate::db;
 use crate::db::settings::UpdateGuildSettings;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
@@ -33,6 +34,8 @@ pub struct ConfigResponse {
     pub sam_digest_cadence: String,
     pub xp_excluded_channel_ids: Vec<String>,
     pub xp_excluded_category_ids: Vec<String>,
+    pub tomato_splatted_role_id: Option<String>,
+    pub tomato_splatted_role_disabled: bool,
     pub oauth_configured: bool,
     pub session_secret_ephemeral: bool,
     pub updated_at: Option<String>,
@@ -94,6 +97,8 @@ pub struct ConfigUpdateRequest {
     pub xp_excluded_channel_ids: Option<Vec<String>>,
     #[serde(default)]
     pub xp_excluded_category_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub tomato_splatted_role_id: PatchField<String>,
 }
 
 fn sorted_id_strings(ids: impl IntoIterator<Item = u64>) -> Vec<String> {
@@ -204,6 +209,14 @@ pub async fn get_config(
         .map(|s| s.sam_digest_cadence_str().to_string())
         .unwrap_or_else(|| "off".to_string());
 
+    let tomato_splatted_role_disabled = db_settings
+        .as_ref()
+        .is_some_and(|s| s.is_field_cleared("tomato_splatted_role_id"));
+    let tomato_splatted_role_id = db_settings
+        .as_ref()
+        .and_then(|s| s.resolve_opt_u64(s.tomato_splatted_role_id, "tomato_splatted_role_id", None))
+        .map(|id| id.to_string());
+
     let flag_mod_roles = sorted_id_strings(state.config.flag_moderator_role_ids.iter().copied());
 
     Ok(Json(ConfigResponse {
@@ -223,6 +236,8 @@ pub async fn get_config(
         sam_digest_cadence,
         xp_excluded_channel_ids,
         xp_excluded_category_ids,
+        tomato_splatted_role_id,
+        tomato_splatted_role_disabled,
         oauth_configured: state.config.oauth_configured(),
         session_secret_ephemeral: state
             .config
@@ -362,6 +377,51 @@ pub async fn update_config(
         "SAM digest channel ID",
         existing.as_ref().and_then(|s| s.sam_report_channel_id),
     )?;
+    // Special 3-way semantics for `tomato_splatted_role_id`:
+    // Missing -> preserve, Value("auto" | "") -> auto-create mode (cleared flag removed),
+    // Null -> explicitly disabled (cleared flag set), Value("<id>") -> specific cosmetic role.
+    let prev_splatted_role_id = existing
+        .as_ref()
+        .and_then(|s| s.tomato_splatted_role_id)
+        .and_then(from_db_id)
+        .map(|n| n.get());
+    let explicit_splatted_role_requested = matches!(
+        &payload.tomato_splatted_role_id,
+        PatchField::Value(raw)
+            if !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("auto")
+    );
+    let tomato_splatted_role_id = match &payload.tomato_splatted_role_id {
+        PatchField::Missing => prev_splatted_role_id,
+        PatchField::Null => {
+            cleared_set.insert("tomato_splatted_role_id".to_string());
+            None
+        }
+        PatchField::Value(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                cleared_set.remove("tomato_splatted_role_id");
+                None
+            } else {
+                let parsed = parse_optional_snowflake(Some(trimmed), "Tomato Splatted role ID")?;
+                cleared_set.remove("tomato_splatted_role_id");
+                parsed
+            }
+        }
+    };
+    if let Some(rid) = tomato_splatted_role_id {
+        let reserved = rid == gid
+            || state.config.approval_member_role_id == Some(rid)
+            || state.config.approval_unapproved_role_id == Some(rid)
+            || state.config.welcome_wagon_role_id == Some(rid)
+            || state.config.welcome_new_in_town_role_id == Some(rid)
+            || state.config.flag_moderator_role_ids.contains(&rid);
+        if reserved {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Pick a separate cosmetic server role (not @everyone or a staff/onboarding role).",
+            ));
+        }
+    }
     let sam_digest_cadence = match payload.sam_digest_cadence.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(val @ ("off" | "daily" | "weekly" | "alerts_only")) => Some(val.to_string()),
@@ -383,8 +443,9 @@ pub async fn update_config(
         ));
     }
 
-    // Validate submitted text channels against live Serenity guild cache when connected.
+    // Validate submitted text channels and cosmetic roles against live guild cache when connected.
     let handle = state.discord_handle().await;
+    let mut validated_splatted_role = false;
     if let Some(handle) = handle
         && let Some(guild) = handle.cache.guild(GuildId::new(gid))
     {
@@ -419,6 +480,31 @@ pub async fn update_config(
                 }
             }
         }
+        if let Some(rid) = tomato_splatted_role_id {
+            let bot_id = handle.cache.current_user().id;
+            let Some(role) = guild.roles.get(&RoleId::new(rid)) else {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("Tomato Splatted role (`{rid}`) was not found in this Discord server."),
+                ));
+            };
+            if let Err(reason) =
+                validate_cosmetic_splatted_role(&guild, bot_id, role, &state.config)
+            {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, reason));
+            }
+            validated_splatted_role = true;
+        }
+    }
+    if explicit_splatted_role_requested
+        && tomato_splatted_role_id.is_some()
+        && tomato_splatted_role_id != prev_splatted_role_id
+        && !validated_splatted_role
+    {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Cannot verify that Discord role while the bot is offline. Try again once the bot is connected.",
+        ));
     }
 
     let sam_excluded_channel_ids = match &payload.sam_excluded_channel_ids {
@@ -475,11 +561,18 @@ pub async fn update_config(
             sam_digest_cadence,
             xp_excluded_channel_ids,
             xp_excluded_category_ids,
+            tomato_splatted_role_id,
             cleared_fields,
         },
     )
     .await
     .map_err(|err| internal_db_error("upsert_guild_settings", err))?;
+
+    if let Some(old_rid) = prev_splatted_role_id
+        && Some(old_rid) != tomato_splatted_role_id
+    {
+        spawn_old_splatted_role_cleanup(state.clone(), GuildId::new(gid), RoleId::new(old_rid));
+    }
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let _ = db::moderation::record_action(

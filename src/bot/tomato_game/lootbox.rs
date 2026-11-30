@@ -100,10 +100,11 @@ fn render_tomato_info_card<'a>(
         ),
         InfoTab::BasilCaprese => (
             Color::from_rgb(34, 197, 94),
-            "🌿 Basil Mode & 🥗 Caprese Modes",
-            "• **`/basil @friend`:** Toss **🌿 Fresh Basil** to a friend! They get **+10 coins**, a **Fresh Basil Buff** (+10 bonus coins on their next hit, dodge, or `/caprese` rush, stacks up to 3), and any tomato splat is wiped clean. You earn **+5 coins**!\n\
+            "🌿 Basil Mode, 🍅 Splatted & 🥗 Caprese Modes",
+            "• **🍅 Temporary Splatted Role:** Getting hit marks you **🍅 SPLATTED** with a temporary 30-minute role and `/tomatostats` badge. Check `/splatted` anytime to see who needs wiping off!\n\
+             • **`/basil @friend` (or tap `🌿 Wipe Clean!` on a splat card):** Toss **🌿 Fresh Basil** to a friend! They get **+10 coins** and a **Fresh Basil Buff** (+10 bonus coins on their next hit, dodge, or `/caprese` rush, up to 3 stacks). You earn **+5 coins** — or **+10 coins** (+5c cleanup hero bonus!) if you wipe off someone who is **🍅 SPLATTED**!\n\
              • **🌿 Cozy Basil-Only Mode (`/tomato-optout`):** Don't want to get splatted or dueled? Pick **Basil Only** to stay cozy while still playing `/basil`, `/caprese`, `/give`, and earning chat coins & Fresh Basil!\n\
-             • **🥗 Splat-to-Caprese Combo:** Whenever someone gets splatted by a tomato, anyone else in chat can tap **🧀 Add Mozzarella!**, then a second chef taps **🌿 Finish with Basil!** All chefs earn **+25 coins & +1 Caprese Plated**, and the salad target gets **+20 coins** (for being delicious!) plus their splat wiped!\n\
+             • **🥗 Splat-to-Caprese Combo:** After a splat, anyone else can tap **🧀 Add Mozzarella!**, then a second chef taps **🌿 Finish with Basil!** All chefs earn **+25 coins & +1 Caprese Plated**, and the salad target gets **+20 coins** plus their splat wiped clean!\n\
              • **👨‍🍳 `/caprese` Kitchen Rush:** A 45-second co-op channel mini-game! Team up to tap recipe ingredients in order (**🍅 → 🧀 → 🌿 → 🍶**). Each chef earns coins & Caprese Plated for plates they help finish, 2+ chefs get a **+10c teamwork bonus**, and the MVP wins a **🌿 Fresh Basil** when a team serves 3+ plates!"
                 .to_string(),
         ),
