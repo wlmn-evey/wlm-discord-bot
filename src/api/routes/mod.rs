@@ -9,6 +9,7 @@ mod member_approval;
 mod members;
 mod moderation;
 mod overview;
+mod roles;
 mod sam;
 mod warnings;
 mod welcome_wagon;
@@ -56,6 +57,13 @@ pub use moderation::{
 pub use overview::{
     GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse,
     ScheduledJobStatusDto, get_guild_metadata, get_overview,
+};
+pub use roles::{
+    ChannelRoleAccessDto, MatrixChannelDto, MatrixRoleDto, RoleMatrixResponse, RolePositionUpdate,
+    UpdateChannelOverwriteRequest, UpdateChannelOverwriteResponse, UpdateRolePositionsRequest,
+    UpdateRolePositionsResponse, compute_role_channel_access, delete_channel_role_overwrite,
+    get_roles_matrix, update_channel_role_overwrite, update_role_positions,
+    validate_channel_overwrite_bits, validate_role_position_updates,
 };
 pub use sam::{
     SamChannelHistoryResponse, SamChannelReportDto, SamHistoryQuery, SamHistoryResponse,

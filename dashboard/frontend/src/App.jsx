@@ -7,6 +7,7 @@ import WelcomeWagon from './pages/WelcomeWagon';
 import Moderation from './pages/Moderation';
 import SamReports from './pages/SamReports';
 import Community from './pages/Community';
+import RolesPermissions from './pages/RolesPermissions';
 import Configuration from './pages/Configuration';
 import ConfigError from './components/ConfigError';
 import ConfirmDialog from './components/ConfirmDialog';
@@ -22,12 +23,14 @@ const PAGE_TITLES = {
   '/moderation': 'Flags & Moderation',
   '/sam-reports': 'Channel Health',
   '/community': 'Community & Games',
+  '/roles-permissions': 'Roles & Permissions',
   '/configuration': 'Setup & Settings',
 };
 
 function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [hasUnsavedConfig, setHasUnsavedConfig] = useState(false);
+  const [hasUnsavedRoles, setHasUnsavedRoles] = useState(false);
   const [pendingHref, setPendingHref] = useState(null);
   const { guildName } = useGuildMetadata();
   const location = useLocation();
@@ -39,10 +42,21 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
     if (location.pathname !== '/configuration') {
       setHasUnsavedConfig(false);
     }
+    if (location.pathname !== '/roles-permissions') {
+      setHasUnsavedRoles(false);
+    }
   }, [location.pathname]);
 
   const handleGuardedNavigate = (href) => {
     if (hasUnsavedConfig && location.pathname === '/configuration' && href !== '/configuration') {
+      setPendingHref(href);
+      return false;
+    }
+    if (
+      hasUnsavedRoles &&
+      location.pathname === '/roles-permissions' &&
+      href !== '/roles-permissions'
+    ) {
       setPendingHref(href);
       return false;
     }
@@ -90,6 +104,10 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
             <Route path="/sam-reports" element={<SamReports user={user} />} />
             <Route path="/community" element={<Community user={user} />} />
             <Route
+              path="/roles-permissions"
+              element={<RolesPermissions user={user} onDirtyChange={setHasUnsavedRoles} />}
+            />
+            <Route
               path="/configuration"
               element={
                 isAdmin ? (
@@ -107,14 +125,19 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
       <ConfirmDialog
         open={Boolean(pendingHref)}
         variant="warning"
-        title="Leave without saving settings?"
-        description="You have unsaved changes in Setup & Settings. If you leave now, those edits will be discarded."
+        title="Leave without saving changes?"
+        description={
+          location.pathname === '/roles-permissions'
+            ? 'You have unsaved role priority changes. If you leave now, those changes will be discarded.'
+            : 'You have unsaved changes in Setup & Settings. If you leave now, those edits will be discarded.'
+        }
         confirmLabel="Discard Changes"
         cancelLabel="Stay Here"
         onConfirm={() => {
           const dest = pendingHref;
           setPendingHref(null);
           setHasUnsavedConfig(false);
+          setHasUnsavedRoles(false);
           setMobileMenuOpen(false);
           if (dest) navigate(dest);
         }}

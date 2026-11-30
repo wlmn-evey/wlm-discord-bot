@@ -99,6 +99,25 @@ export const PAGE_GUIDES = {
       { cmd: '/tomatoleaderboard', desc: 'View Tomato Game rankings in Discord' },
     ],
   },
+  'roles-permissions': {
+    title: 'How Roles & Permissions Work',
+    tagline: 'See every role priority, color override order, and channel access rule in one bird’s-eye chart.',
+    whatYouCanDo: [
+      'Scan the Channel Access Matrix to spot which roles can chat, read-only, or cannot see each channel across every category.',
+      'Click any cell in the matrix to inspect how Discord calculated that access and (for Admins) adjust Allow / Inherit / Deny overwrites.',
+      'Switch to Role Priority & Hierarchy to drag or nudge roles above or below each other so cosmetic colors like 🍅 Splatted behave as expected.',
+    ],
+    safetyNotes: [
+      'Discord always prevents the bot from moving roles at or above the bot’s own highest role (shown by the Bot Hierarchy Ceiling line).',
+      'Keep temporary cosmetic roles like 🍅 Splatted below Moderator and Welcome Wagon roles so staff moderation hierarchy is never affected.',
+      'Every role priority or channel permission change made here is recorded in the bot’s moderation audit log.',
+    ],
+    discordCommands: [
+      { cmd: '/splatted', desc: 'See who currently wears the temporary 🍅 Splatted role' },
+      { cmd: '/lock & /unlock', desc: 'Temporarily lock or restore a channel in Discord' },
+      { cmd: '/xp rewards', desc: 'Review milestone level reward roles' },
+    ],
+  },
   configuration: {
     title: 'Guided Setup Configurator',
     tagline: 'Configure every part of the bot step by step with live Discord previews and permission checks.',

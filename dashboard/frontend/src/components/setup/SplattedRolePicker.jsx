@@ -1,4 +1,5 @@
 import React from 'react';
+import { Link } from 'react-router-dom';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 
 export default function SplattedRolePicker({ value, onChange, onFocus }) {
@@ -86,8 +87,11 @@ export default function SplattedRolePicker({ value, onChange, onFocus }) {
         <p className="text-xs text-amber-300/90">
           @{savedRoleEligibleMeta.name} currently sits below {higherColoredCosmeticRoles.length}{' '}
           higher colored cosmetic {higherColoredCosmeticRoles.length === 1 ? 'role' : 'roles'}{' '}
-          (e.g. @{higherColoredCosmeticRoles[0].name}). Move it higher in Discord Server Settings →
-          Roles (still below the bot &amp; staff) if you want its color to briefly override them.
+          (e.g. @{higherColoredCosmeticRoles[0].name}). Move it higher in{' '}
+          <Link to="/roles-permissions" className="underline text-amber-200 hover:text-white">
+            Roles &amp; Permissions
+          </Link>{' '}
+          (still below the bot &amp; staff) if you want its color to briefly override them.
         </p>
       )}
       {!botConnected && (

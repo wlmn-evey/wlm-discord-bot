@@ -7,7 +7,7 @@ use axum::extract::{FromRef, Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use axum_extra::extract::cookie::Key;
 use serde::Serialize;
@@ -91,6 +91,14 @@ pub fn build_router(state: AppState) -> Router {
         // Staff-authenticated dashboard endpoints (tiered RBAC enforced per route)
         .route("/overview", get(routes::get_overview))
         .route("/guild/metadata", get(routes::get_guild_metadata))
+        // Roles, Priority Hierarchy & Channel Permissions Matrix
+        .route("/roles/matrix", get(routes::get_roles_matrix))
+        .route("/roles/positions", put(routes::update_role_positions))
+        .route(
+            "/roles/channels/{channel_id}/overwrites/{role_id}",
+            put(routes::update_channel_role_overwrite)
+                .delete(routes::delete_channel_role_overwrite),
+        )
         // Welcome Wagon workflows
         .route("/welcome-wagon/new-members", get(routes::get_new_members))
         .route(

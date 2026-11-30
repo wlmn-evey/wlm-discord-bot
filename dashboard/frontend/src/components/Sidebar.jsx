@@ -7,6 +7,7 @@ import {
   ShieldCheckIcon,
   FlagIcon,
   TrophyIcon,
+  TableCellsIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 
@@ -26,6 +27,12 @@ const navigation = [
   },
   { name: 'Channel Health', href: '/sam-reports', icon: ShieldCheckIcon, allowed: () => true },
   { name: 'Community & Games', href: '/community', icon: TrophyIcon, allowed: () => true },
+  {
+    name: 'Roles & Permissions',
+    href: '/roles-permissions',
+    icon: TableCellsIcon,
+    allowed: () => true,
+  },
   {
     name: 'Setup & Settings',
     href: '/configuration',
