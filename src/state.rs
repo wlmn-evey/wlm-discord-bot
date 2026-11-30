@@ -67,6 +67,12 @@ pub struct AppState {
     pub tomato_target_cooldowns: Arc<DashMap<u64, Instant>>,
     /// Prevents a player from participating in multiple simultaneous `/tomato-duel` matches.
     pub tomato_active_duels: Arc<DashSet<u64>>,
+    /// Per-target cooldown preventing back-to-back Caprese splat combos on the same member.
+    pub caprese_target_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Ensures at most one `/caprese` Kitchen Rush runs per channel at a time.
+    pub caprese_active_channels: Arc<DashSet<u64>>,
+    /// Per-channel cooldown between `/caprese` Kitchen Rush rounds.
+    pub caprese_channel_cooldowns: Arc<DashMap<u64, Instant>>,
     /// Tracks recent bot-initiated bans/unbans `(guild_id, user_id, is_ban)` so native audit-log
     /// listeners never duplicate `/ban` or `/unban` entries.
     pub recent_bot_ban_events: Arc<DashMap<(u64, u64, bool), Instant>>,
@@ -108,6 +114,9 @@ impl AppState {
             tomato_targets_in_flight: Arc::new(DashSet::new()),
             tomato_target_cooldowns: Arc::new(DashMap::new()),
             tomato_active_duels: Arc::new(DashSet::new()),
+            caprese_target_cooldowns: Arc::new(DashMap::new()),
+            caprese_active_channels: Arc::new(DashSet::new()),
+            caprese_channel_cooldowns: Arc::new(DashMap::new()),
             recent_bot_ban_events: Arc::new(DashMap::new()),
             waiting_room_greetings: Arc::new(DashMap::new()),
             pronoun_warning_cooldowns: Arc::new(DashMap::new()),

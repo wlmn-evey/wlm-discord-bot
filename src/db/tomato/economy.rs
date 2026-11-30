@@ -3,8 +3,9 @@ use sqlx::SqlitePool;
 
 use super::inventory::add_to_inventory_tx;
 use super::{
-    DAILY_COOLDOWN_HOURS, DAILY_STREAK_GRACE_HOURS, SELECT_STATS_BY_USER_SQL, STARTER_COINS,
-    TomatoEconomySummary, TomatoStatField, TomatoStats, ensure_stats_row, roll_lootbox_with_pity,
+    DAILY_COOLDOWN_HOURS, DAILY_STREAK_GRACE_HOURS, ITEM_FRESH_BASIL, SELECT_STATS_BY_USER_SQL,
+    STARTER_COINS, TomatoEconomySummary, TomatoStatField, TomatoStats, ensure_stats_row,
+    roll_lootbox_with_pity,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub enum DailyClaimResult {
 pub struct ActivityMilestoneProgress {
     pub message_count: i64,
     pub reached_milestone: bool,
+    pub basil_only: bool,
 }
 
 /// Read-only lookup of a user's `tomato_stats` row (returns `None` if user hasn't played yet).
@@ -82,6 +84,7 @@ pub async fn claim_starter_tomatoes(pool: &SqlitePool, user_id: u64) -> sqlx::Re
     }
 
     add_to_inventory_tx(&mut tx, user_id, "Regular Tomato", 5).await?;
+    add_to_inventory_tx(&mut tx, user_id, ITEM_FRESH_BASIL, 2).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -163,6 +166,8 @@ pub async fn process_daily_claim_with_bonus(
         (None, prev_pity)
     };
 
+    add_to_inventory_tx(&mut tx, user_id, ITEM_FRESH_BASIL, 1).await?;
+
     sqlx::query(
         r#"
         UPDATE tomato_stats
@@ -230,8 +235,8 @@ pub async fn record_activity_message(
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
 
-    let (opted_out, prev_count): (bool, i64) = sqlx::query_as(
-        "SELECT CAST(opted_out AS BOOLEAN), message_count FROM tomato_stats WHERE user_id = ?",
+    let (opted_out, basil_only, prev_count): (bool, bool, i64) = sqlx::query_as(
+        "SELECT CAST(opted_out AS BOOLEAN), CAST(basil_only AS BOOLEAN), message_count FROM tomato_stats WHERE user_id = ?",
     )
     .bind(user_id as i64)
     .fetch_one(&mut *tx)
@@ -242,6 +247,7 @@ pub async fn record_activity_message(
         return Ok(ActivityMilestoneProgress {
             message_count: prev_count,
             reached_milestone: false,
+            basil_only,
         });
     }
 
@@ -282,6 +288,7 @@ pub async fn record_activity_message(
     Ok(ActivityMilestoneProgress {
         message_count: count,
         reached_milestone,
+        basil_only,
     })
 }
 

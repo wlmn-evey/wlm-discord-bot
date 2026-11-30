@@ -90,11 +90,28 @@ pub async fn tomato_duel(
         )
         .await;
     }
+    if c_stats.as_ref().is_some_and(|s| s.basil_only) {
+        return reject_with_cooldown_refund(
+            ctx,
+            "🌿 You're in **Basil-Only** cozy mode! Switch to Full Game in `/tomato-optout` to duel, or start a cozy `/caprese` Kitchen Rush.",
+        )
+        .await;
+    }
     if o_stats.as_ref().is_some_and(|s| s.opted_out) {
         return reject_with_cooldown_refund(
             ctx,
             format!(
                 "🛡️ **{}** has opted out of the Tomato Game.",
+                opponent.display_name()
+            ),
+        )
+        .await;
+    }
+    if o_stats.as_ref().is_some_and(|s| s.basil_only) {
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🌿 **{}** is in **Basil-Only** cozy mode (no duels)! Team up with them in `/caprese` or send `/basil` instead.",
                 opponent.display_name()
             ),
         )

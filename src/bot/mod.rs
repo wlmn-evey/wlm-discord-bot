@@ -244,6 +244,8 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         tomato_game::tomato_shop(),
         tomato_game::inventory(),
         tomato_game::tomato(),
+        tomato_game::basil(),
+        tomato_game::caprese(),
         tomato_game::tomato_duel(),
         tomato_game::tomato_optout(),
         tomato_game::tomato_info(),

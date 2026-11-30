@@ -1,3 +1,4 @@
+mod basil_caprese;
 mod economy;
 mod inventory;
 mod outcomes;
@@ -7,6 +8,11 @@ use serde::Serialize;
 
 use crate::serde_snowflake;
 
+pub use basil_caprese::{
+    BasilGarnishResult, CapreseComboResult, CapreseRushChefPayout, TomatoPlayMode,
+    record_basil_garnish, record_caprese_combo, record_caprese_rush_payouts, set_play_mode,
+    toggle_opt_out,
+};
 pub use economy::{
     ActivityMilestoneProgress, CoinTransferResult, DailyClaimResult, claim_starter_tomatoes,
     count_leaderboard_players, get_economy_summary, get_leaderboard, get_leaderboard_page,
@@ -21,7 +27,7 @@ pub use outcomes::{
     DodgeOutcome, DuelSettlement, PerfectCatchOutcome, ThrowHitOutcome, escrow_duel_wager,
     record_backfire, record_boomerang, record_confetti_dud, record_duel_result,
     record_mystery_pinata, record_perfect_catch, record_throw_dodge, record_throw_hit,
-    record_umbrella_block, refund_duel_wager, settle_escrowed_duel, toggle_opt_out,
+    record_umbrella_block, refund_duel_wager, settle_escrowed_duel,
 };
 pub use shop::{
     LootboxPurchaseResult, LootboxRollResult, ShopPurchaseResult, purchase_lootbox,
@@ -33,6 +39,13 @@ pub const DAILY_STREAK_GRACE_HOURS: i64 = 48;
 pub const GOLDEN_PITY_THRESHOLD: i64 = 15;
 pub const STARTER_COINS: i64 = 50;
 pub const ITEM_TOMATO_UMBRELLA: &str = "Tomato Umbrella";
+pub const ITEM_FRESH_BASIL: &str = "Fresh Basil";
+pub const BASIL_BUFF_BONUS_COINS: i64 = 10;
+pub const BASIL_BUFF_MAX_CHARGES: i64 = 3;
+pub const BASIL_TARGET_COINS: i64 = 10;
+pub const BASIL_SENDER_COINS: i64 = 5;
+pub const CAPRESE_CHEF_COINS: i64 = 25;
+pub const CAPRESE_SALAD_COINS: i64 = 20;
 
 /// Deterministic lootbox roller with 15-box Golden pity guarantee:
 /// 55% Regular, 22% Rotten, 11% Spicy, 7% Mystery, 5% Golden (guaranteed on box 15).
@@ -78,9 +91,18 @@ pub struct TomatoStats {
     pub duels_won: i64,
     pub duels_lost: i64,
     pub opted_out: bool,
+    pub basil_only: bool,
+    pub basil_given: i64,
+    pub basil_received: i64,
+    pub basil_buff_charges: i64,
+    pub caprese_plated: i64,
 }
 
 impl TomatoStats {
+    pub fn play_mode(&self) -> TomatoPlayMode {
+        TomatoPlayMode::from_flags(self.opted_out, self.basil_only)
+    }
+
     /// Returns the active daily streak if `last_daily_claim` is still within the 48-hour grace
     /// window, or `0` once the streak has expired.
     pub fn effective_daily_streak(&self, now: chrono::DateTime<chrono::Utc>) -> i64 {
@@ -133,6 +155,8 @@ pub enum TomatoStatField {
     BestHitStreak,
     DuelsWon,
     FastestReflex,
+    BasilGiven,
+    CapresePlated,
 }
 
 macro_rules! stats_select_cols {
@@ -143,7 +167,9 @@ macro_rules! stats_select_cols {
          daily_streak, best_daily_streak, lootbox_pity, \
          current_hit_streak, best_hit_streak, current_dodge_streak, best_dodge_streak, \
          perfect_catches, fastest_dodge_ms, duels_won, duels_lost, \
-         CAST(opted_out AS BOOLEAN) AS opted_out"
+         CAST(opted_out AS BOOLEAN) AS opted_out, \
+         CAST(basil_only AS BOOLEAN) AS basil_only, \
+         basil_given, basil_received, basil_buff_charges, caprese_plated"
     };
 }
 
@@ -197,6 +223,12 @@ impl TomatoStatField {
             TomatoStatField::FastestReflex => {
                 "UPDATE tomato_stats SET fastest_dodge_ms = MIN(COALESCE(fastest_dodge_ms, 9223372036854775807), ?), updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
             }
+            TomatoStatField::BasilGiven => {
+                "UPDATE tomato_stats SET basil_given = basil_given + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
+            }
+            TomatoStatField::CapresePlated => {
+                "UPDATE tomato_stats SET caprese_plated = caprese_plated + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = ?"
+            }
         }
     }
 
@@ -215,6 +247,8 @@ impl TomatoStatField {
                 stats_select_cols!(),
                 " FROM tomato_stats WHERE fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0 ORDER BY fastest_dodge_ms ASC, user_id ASC LIMIT ? OFFSET ?"
             ),
+            TomatoStatField::BasilGiven => leaderboard_query!("basil_given"),
+            TomatoStatField::CapresePlated => leaderboard_query!("caprese_plated"),
         }
     }
 
@@ -241,6 +275,12 @@ impl TomatoStatField {
             TomatoStatField::FastestReflex => {
                 "SELECT COUNT(*) FROM tomato_stats WHERE fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0"
             }
+            TomatoStatField::BasilGiven => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE basil_given > 0"
+            }
+            TomatoStatField::CapresePlated => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE caprese_plated > 0"
+            }
         }
     }
 
@@ -266,6 +306,10 @@ impl TomatoStatField {
             TomatoStatField::DuelsWon => "SELECT duels_won FROM tomato_stats WHERE user_id = ?",
             TomatoStatField::FastestReflex => {
                 "SELECT fastest_dodge_ms FROM tomato_stats WHERE user_id = ?"
+            }
+            TomatoStatField::BasilGiven => "SELECT basil_given FROM tomato_stats WHERE user_id = ?",
+            TomatoStatField::CapresePlated => {
+                "SELECT caprese_plated FROM tomato_stats WHERE user_id = ?"
             }
         }
     }
@@ -299,6 +343,12 @@ impl TomatoStatField {
             TomatoStatField::FastestReflex => {
                 "SELECT COUNT(*) + 1 FROM tomato_stats WHERE fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0 AND (fastest_dodge_ms < ? OR (fastest_dodge_ms = ? AND user_id < ?))"
             }
+            TomatoStatField::BasilGiven => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE basil_given > ? OR (basil_given = ? AND user_id < ?)"
+            }
+            TomatoStatField::CapresePlated => {
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE caprese_plated > ? OR (caprese_plated = ? AND user_id < ?)"
+            }
         }
     }
 
@@ -313,6 +363,8 @@ impl TomatoStatField {
             TomatoStatField::BestHitStreak => stats.best_hit_streak,
             TomatoStatField::DuelsWon => stats.duels_won,
             TomatoStatField::FastestReflex => stats.fastest_dodge_ms.unwrap_or(0),
+            TomatoStatField::BasilGiven => stats.basil_given,
+            TomatoStatField::CapresePlated => stats.caprese_plated,
         }
     }
 }

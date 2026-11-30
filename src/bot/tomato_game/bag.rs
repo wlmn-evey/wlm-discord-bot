@@ -18,8 +18,8 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::{
-    DAILY_COOLDOWN_HOURS, DailyClaimResult, GOLDEN_PITY_THRESHOLD, ITEM_TOMATO_UMBRELLA,
-    LootboxRollResult, STARTER_COINS,
+    BASIL_BUFF_MAX_CHARGES, DAILY_COOLDOWN_HOURS, DailyClaimResult, GOLDEN_PITY_THRESHOLD,
+    ITEM_FRESH_BASIL, ITEM_TOMATO_UMBRELLA, LootboxRollResult, STARTER_COINS,
 };
 
 use super::shop::{ShopButtonIds, execute_shop_action, render_shop_card};
@@ -75,6 +75,8 @@ pub(super) async fn render_bag_card<'a>(
         } else {
             let emoji = if item.item_name == ITEM_TOMATO_UMBRELLA {
                 "☂️"
+            } else if item.item_name == ITEM_FRESH_BASIL {
+                "🌿"
             } else {
                 "🛡️"
             };
@@ -91,7 +93,7 @@ pub(super) async fn render_bag_card<'a>(
             "Empty! Open a lootbox or browse the shop below to restock.".to_string()
         } else {
             format!(
-                "Empty! Hit **Claim Free Starter** below for **5 Regular Tomatoes + {STARTER_COINS} coins**."
+                "Empty! Hit **Claim Free Starter** below for **5 Regular Tomatoes + 2 Fresh Basil + {STARTER_COINS} coins**."
             )
         }
     } else {
@@ -103,15 +105,22 @@ pub(super) async fn render_bag_card<'a>(
     };
 
     let gear_text = if gear.is_empty() {
-        "None yet. Grab a **☂️ Tomato Umbrella** in the shop!".to_string()
+        "None yet. Claim `/daily` for **🌿 Fresh Basil** or grab a **☂️ Tomato Umbrella** in the shop!".to_string()
     } else {
         gear.join("\n")
     };
 
+    let buff_charges = stats.as_ref().map(|s| s.basil_buff_charges).unwrap_or(0);
+    let buff_tag = if buff_charges > 0 {
+        format!(" · 🌿 Buff **{buff_charges}/{BASIL_BUFF_MAX_CHARGES}**")
+    } else {
+        String::new()
+    };
+    let coin_word = if coins == 1 { "Coin" } else { "Coins" };
     let mut header_lines = vec![
         format!("## 🎒 {display_name}'s Tomato Bag"),
         format!(
-            "💰 **{} Coins** · ✨ Pity **{pity}/{GOLDEN_PITY_THRESHOLD}** · 🔥 Streak **Day {streak}**",
+            "💰 **{} {coin_word}** · ✨ Pity **{pity}/{GOLDEN_PITY_THRESHOLD}** · 🔥 Streak **Day {streak}**{buff_tag}",
             format_with_commas(coins)
         ),
     ];
@@ -123,7 +132,7 @@ pub(super) async fn render_bag_card<'a>(
         section_thumb(header_lines, avatar_url, Some("Player avatar".into())),
         divider(),
         text(format!("**🍅 Throwables**\n{throwable_text}")),
-        text(format!("**🛡️ Gear**\n{gear_text}")),
+        text(format!("**🌿 Herbs & Gear**\n{gear_text}")),
     ];
 
     if let Some(btns) = buttons {
@@ -199,6 +208,7 @@ pub(super) async fn run_bag_or_shop_hub(
         buy_pack: format!("thub_s_pack_{inv_id}"),
         buy_spicy: format!("thub_s_spi_{inv_id}"),
         buy_mystery: format!("thub_s_mys_{inv_id}"),
+        buy_basil: format!("thub_s_bas_{inv_id}"),
         buy_crate: format!("thub_s_crt_{inv_id}"),
         buy_lootbox: format!("thub_s_box_{inv_id}"),
         view_bag: Some(format!("thub_bag_{inv_id}")),
@@ -233,6 +243,7 @@ pub(super) async fn run_bag_or_shop_hub(
         shop_ids.buy_pack.clone(),
         shop_ids.buy_spicy.clone(),
         shop_ids.buy_mystery.clone(),
+        shop_ids.buy_basil.clone(),
         shop_ids.buy_crate.clone(),
         shop_ids.buy_lootbox.clone(),
         shop_ids.view_bag.clone().unwrap_or_default(),
@@ -288,9 +299,11 @@ pub(super) async fn run_bag_or_shop_hub(
                         ..
                     }) => match weekly_bonus_item {
                         Some(item) => format!(
-                            "☀️ Claimed **+{reward}c** (Day {streak}) + **7-Day Bonus {item}**!"
+                            "☀️ Claimed **+{reward}c** + **🌿 1× Fresh Basil** (Day {streak}) + **7-Day Bonus {item}**!"
                         ),
-                        None => format!("☀️ Claimed **+{reward}c** (Day {streak} streak)!"),
+                        None => format!(
+                            "☀️ Claimed **+{reward}c** + **🌿 1× Fresh Basil** (Day {streak} streak)!"
+                        ),
                     },
                     Ok(DailyClaimResult::OnCooldown {
                         next_available_unix,
@@ -306,7 +319,9 @@ pub(super) async fn run_bag_or_shop_hub(
             banner = Some(
                 match db::tomato::claim_starter_tomatoes(&state.pool, uid).await {
                     Ok(true) => {
-                        format!("🍅 Claimed **5 Regular Tomatoes + {STARTER_COINS} coins**!")
+                        format!(
+                            "🍅 Claimed **5 Regular Tomatoes + 2 Fresh Basil + {STARTER_COINS} coins**!"
+                        )
                     }
                     Ok(false) => "You already claimed your starter pack.".to_string(),
                     Err(err) => {

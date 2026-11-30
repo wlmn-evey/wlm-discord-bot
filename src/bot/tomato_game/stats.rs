@@ -35,6 +35,8 @@ fn board_meta(field: TomatoStatField) -> (&'static str, &'static str, &'static s
         TomatoStatField::BestHitStreak => ("streaks", "🔥 Longest Hit Streaks", "best streak"),
         TomatoStatField::DuelsWon => ("duels", "🤠 Most Duel Wins", "duel wins"),
         TomatoStatField::FastestReflex => ("reflex", "⚡ Fastest Reflex Catch", "fastest catch"),
+        TomatoStatField::BasilGiven => ("basil", "🌿 Most Fresh Basil Shared", "sprigs"),
+        TomatoStatField::CapresePlated => ("caprese", "🥗 Most Caprese Plated", "plates"),
     }
 }
 
@@ -45,6 +47,8 @@ fn unit_label_for(field: TomatoStatField, value: i64) -> &'static str {
         (TomatoStatField::Coins, true) => "coin",
         (TomatoStatField::PerfectCatches, true) => "catch",
         (TomatoStatField::DuelsWon, true) => "duel win",
+        (TomatoStatField::BasilGiven, true) => "sprig",
+        (TomatoStatField::CapresePlated, true) => "plate",
         _ => board_meta(field).2,
     }
 }
@@ -60,6 +64,8 @@ fn board_from_key(key: &str) -> TomatoStatField {
         "streaks" => TomatoStatField::BestHitStreak,
         "duels" => TomatoStatField::DuelsWon,
         "reflex" => TomatoStatField::FastestReflex,
+        "basil" => TomatoStatField::BasilGiven,
+        "caprese" => TomatoStatField::CapresePlated,
         _ => TomatoStatField::TomatoesLanded,
     }
 }
@@ -69,7 +75,17 @@ fn board_from_key(key: &str) -> TomatoStatField {
     slash_command,
     guild_only,
     subcommands(
-        "thrown", "landed", "hit", "dodged", "coins", "catches", "streaks", "duels", "reflex"
+        "thrown",
+        "landed",
+        "hit",
+        "dodged",
+        "coins",
+        "catches",
+        "streaks",
+        "duels",
+        "reflex",
+        "basil_board",
+        "caprese_board"
     ),
     subcommand_required
 )]
@@ -185,6 +201,30 @@ pub async fn reflex(
     send_leaderboard(ctx, TomatoStatField::FastestReflex, page.unwrap_or(1)).await
 }
 
+/// Most Fresh Basil shared with friends
+#[poise::command(slash_command, guild_only, rename = "basil")]
+pub async fn basil_board(
+    ctx: BotContext<'_>,
+    #[description = "Page number (10 per page)"]
+    #[min = 1]
+    #[max = 100]
+    page: Option<i64>,
+) -> Result<(), BotError> {
+    send_leaderboard(ctx, TomatoStatField::BasilGiven, page.unwrap_or(1)).await
+}
+
+/// Most Caprese salads plated
+#[poise::command(slash_command, guild_only, rename = "caprese")]
+pub async fn caprese_board(
+    ctx: BotContext<'_>,
+    #[description = "Page number (10 per page)"]
+    #[min = 1]
+    #[max = 100]
+    page: Option<i64>,
+) -> Result<(), BotError> {
+    send_leaderboard(ctx, TomatoStatField::CapresePlated, page.unwrap_or(1)).await
+}
+
 struct TomatoBoardView<'a> {
     components: Vec<CreateComponent<'a>>,
     current_page: i64,
@@ -215,7 +255,16 @@ async fn render_tomato_board<'a>(
 
     let body = if board.is_empty() {
         if current_page == 1 {
-            "The leaderboard is empty! Start throwing tomatoes!".to_string()
+            match field {
+                TomatoStatField::BasilGiven => {
+                    "The leaderboard is empty! Garnish a friend with `/basil`!".to_string()
+                }
+                TomatoStatField::CapresePlated => {
+                    "The leaderboard is empty! Start a `/caprese` Kitchen Rush or plate a splat combo!"
+                        .to_string()
+                }
+                _ => "The leaderboard is empty! Start throwing tomatoes!".to_string(),
+            }
         } else {
             format!("Nothing on page {current_page} (there are {total_pages} pages total).")
         }
@@ -276,6 +325,8 @@ async fn render_tomato_board<'a>(
             TomatoStatField::PerfectCatches,
             TomatoStatField::FastestReflex,
             TomatoStatField::DuelsWon,
+            TomatoStatField::CapresePlated,
+            TomatoStatField::BasilGiven,
             TomatoStatField::BestHitStreak,
             TomatoStatField::Coins,
             TomatoStatField::TomatoesThrown,

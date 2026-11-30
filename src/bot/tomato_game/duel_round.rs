@@ -40,17 +40,17 @@ pub(super) async fn run_duel_round(
     let c_id = c_uid.get();
     let o_id = o_uid.get();
 
-    // Re-verify opt-out status right before locking funds.
-    let c_opted_out = db::tomato::get_stats(pool, c_id)
+    // Re-verify play mode right before locking funds (catches mid-accept or mid-rematch changes).
+    let c_blocked = db::tomato::get_stats(pool, c_id)
         .await?
-        .is_some_and(|s| s.opted_out);
-    let o_opted_out = db::tomato::get_stats(pool, o_id)
+        .is_some_and(|s| s.opted_out || s.basil_only);
+    let o_blocked = db::tomato::get_stats(pool, o_id)
         .await?
-        .is_some_and(|s| s.opted_out);
-    if c_opted_out || o_opted_out {
+        .is_some_and(|s| s.opted_out || s.basil_only);
+    if c_blocked || o_blocked {
         let card = action_card(
             Color::DARK_GREY,
-            "🛡️ Duel cancelled because one of the duelists opted out of the Tomato Game.",
+            "🛡️ Duel cancelled because one of the duelists switched to Basil-Only mode or opted out.",
             None,
             vec![],
         );
@@ -165,15 +165,18 @@ pub(super) async fn run_duel_round(
                     return Err(err.into());
                 }
             };
-        let payout_str = if settlement.paid_amount > 0 {
+        let payout_line = if settlement.paid_amount > 0 {
             let word = if settlement.paid_amount == 1 {
                 "Coin"
             } else {
                 "Coins"
             };
-            format!(" and wins **{} Tomato {word}**!", settlement.paid_amount)
+            format!(
+                "\n💰 **{winner_name}** won **+{} Tomato {word}** from **{loser_name}** (+1 Duel Win)",
+                settlement.paid_amount
+            )
         } else {
-            "!".to_string()
+            "\n🤝 Friendly duel: **0 coins** exchanged, no W–L record change".to_string()
         };
         let _ = comp
             .create_response(ctx.http(), CreateInteractionResponse::Acknowledge)
@@ -190,7 +193,7 @@ pub(super) async fn run_duel_round(
         return Ok(RoundOutcome::Finished {
             color: Color::RED,
             text: format!(
-                "### 🚨 FALSE START!\n**{loser_name}** flinched and dropped their tomato! **{winner_name}** wins by default{payout_str}"
+                "### 🚨 FALSE START!\n**{loser_name}** flinched and dropped their tomato! **{winner_name}** wins by default!{payout_line}"
             ),
         });
     }
@@ -278,15 +281,18 @@ pub(super) async fn run_duel_round(
                     return Err(err.into());
                 }
             };
-        let payout_str = if settlement.paid_amount > 0 {
+        let payout_line = if settlement.paid_amount > 0 {
             let word = if settlement.paid_amount == 1 {
                 "Coin"
             } else {
                 "Coins"
             };
-            format!(" and claimed **{} Tomato {word}**!", settlement.paid_amount)
+            format!(
+                "\n💰 **{winner_name}** won **+{} Tomato {word}** from **{loser_name}** (+1 Duel Win)",
+                settlement.paid_amount
+            )
         } else {
-            "!".to_string()
+            "\n🤝 Friendly duel: **0 coins** exchanged, no W–L record change".to_string()
         };
         let _ = comp
             .create_response(ctx.http(), CreateInteractionResponse::Acknowledge)
@@ -304,7 +310,7 @@ pub(super) async fn run_duel_round(
         return Ok(RoundOutcome::Finished {
             color: Color::GOLD,
             text: format!(
-                "### 🏆 QUICKDRAW!\n**{winner_name}** splatted **{loser_name}** in **`{reaction_secs:.2}s`**{payout_str}"
+                "### 🏆 QUICKDRAW!\n**{winner_name}** splatted **{loser_name}** in **`{reaction_secs:.2}s`**!{payout_line}"
             ),
         });
     }

@@ -91,9 +91,11 @@ async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() 
     assert_eq!(stats.coins, db::tomato::STARTER_COINS);
 
     let inv = db::tomato::get_inventory(&pool, uid).await.unwrap();
-    assert_eq!(inv.len(), 1);
-    assert_eq!(inv[0].item_name, "Regular Tomato");
-    assert_eq!(inv[0].quantity, 5);
+    assert_eq!(inv.len(), 2);
+    assert_eq!(inv[0].item_name, "Fresh Basil");
+    assert_eq!(inv[0].quantity, 2);
+    assert_eq!(inv[1].item_name, "Regular Tomato");
+    assert_eq!(inv[1].quantity, 5);
 
     let now = Utc::now();
     assert_eq!(

@@ -5,6 +5,7 @@ use crate::bot::levels::format_with_commas;
 use crate::bot::ui::{container, divider, section_thumb, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::db::tomato::BASIL_BUFF_MAX_CHARGES;
 
 use super::ensure_configured_guild;
 use super::flavor::player_title;
@@ -61,35 +62,47 @@ pub async fn tomatostats(
         fastest_ms,
         duels_w,
         duels_l,
+        basil_given,
+        basil_received,
+        basil_buff,
+        caprese_plated,
         msg_count,
         next_ms,
     ) = match stats_opt {
-        Some(ref s) => (
-            player_title(s),
-            format!(
-                "🔥 Daily Streak: **Day {}** (Best: {}){}",
-                s.effective_daily_streak(chrono::Utc::now()),
-                s.best_daily_streak,
-                if s.opted_out {
-                    " · 🛡️ *Opted Out*"
-                } else {
-                    ""
-                }
-            ),
-            s.coins,
-            s.tomatoes_thrown,
-            s.tomatoes_landed,
-            s.tomatoes_dodged,
-            s.times_hit,
-            s.best_hit_streak,
-            s.best_dodge_streak,
-            s.perfect_catches,
-            s.fastest_dodge_ms,
-            s.duels_won,
-            s.duels_lost,
-            s.message_count,
-            s.next_milestone,
-        ),
+        Some(ref s) => {
+            let mode_badge = if s.opted_out {
+                " · 🛡️ *Opted Out*"
+            } else if s.basil_only {
+                " · 🌿 *Basil-Only Cozy Mode*"
+            } else {
+                ""
+            };
+            (
+                player_title(s),
+                format!(
+                    "🔥 Daily Streak: **Day {}** (Best: {}){mode_badge}",
+                    s.effective_daily_streak(chrono::Utc::now()),
+                    s.best_daily_streak,
+                ),
+                s.coins,
+                s.tomatoes_thrown,
+                s.tomatoes_landed,
+                s.tomatoes_dodged,
+                s.times_hit,
+                s.best_hit_streak,
+                s.best_dodge_streak,
+                s.perfect_catches,
+                s.fastest_dodge_ms,
+                s.duels_won,
+                s.duels_lost,
+                s.basil_given,
+                s.basil_received,
+                s.basil_buff_charges,
+                s.caprese_plated,
+                s.message_count,
+                s.next_milestone,
+            )
+        }
         None => (
             "🌱 Freshly Picked",
             "🔥 Daily Streak: **Day 0** (run `/daily` to start!)".to_string(),
@@ -102,6 +115,10 @@ pub async fn tomatostats(
             0,
             0,
             None,
+            0,
+            0,
+            0,
+            0,
             0,
             0,
             0,
@@ -125,6 +142,7 @@ pub async fn tomatostats(
         .unwrap_or_else(|| "—".to_string());
 
     let is_self = uid == ctx.author().id.get();
+    let is_basil_only = stats_opt.as_ref().is_some_and(|s| s.basil_only);
     let milestone_str = match next_ms {
         Some(target) if target > msg_count => {
             let left = target - msg_count;
@@ -132,9 +150,18 @@ pub async fn tomatostats(
             let owner_word = if is_self { "your" } else { "their" };
             format!("{left} chat {msg_word} until {owner_word} next bonus drop")
         }
-        _ => "Chat with 5+ words to earn random coin and lootbox drops!".to_string(),
+        _ if is_basil_only => {
+            "Chat with 5+ words to earn random coin and Fresh Basil drops!".to_string()
+        }
+        _ => "Chat with 5+ words to earn random coin, Fresh Basil, and lootbox drops!".to_string(),
     };
 
+    let coin_word = if coins == 1 { "Coin" } else { "Coins" };
+    let item_word = if total_items == 1 {
+        "Bag Item"
+    } else {
+        "Bag Items"
+    };
     let card = container(
         Color::RED,
         vec![
@@ -143,7 +170,7 @@ pub async fn tomatostats(
                     format!("## 🍅 {display_name}'s Tomato Stats"),
                     format!("**{title_badge}**\n{daily_line}"),
                     format!(
-                        "💰 **{} Coins** · 🎒 **{} Bag Items** · 🤠 Duels **{duels_w}W–{duels_l}L**",
+                        "💰 **{} {coin_word}** · 🎒 **{} {item_word}** · 🤠 Duels **{duels_w}W–{duels_l}L**",
                         format_with_commas(coins),
                         format_with_commas(total_items)
                     ),
@@ -156,11 +183,20 @@ pub async fn tomatostats(
                 "**🎯 Offense:** **{}** landed / **{}** thrown (**{accuracy}** accuracy)\n\
                  **🛡️ Defense:** **{}** dodged / **{}** hit (**{dodge_rate}** dodge rate)\n\
                  **🔥 Best Streaks:** **{best_hit}** hit · **{best_dodge}** dodge\n\
-                 **🧤 Perfect Catches:** **{catches}** · Fastest reflex PB: **{fastest_str}**",
+                 **🧤 Perfect Catches:** **{catches}** · Fastest reflex PB: **{fastest_str}**\n\
+                 **🌿 Basil & Caprese:** **{}** basil shared · **{}** received · **{}** Caprese plated{}",
                 format_with_commas(landed),
                 format_with_commas(thrown),
                 format_with_commas(dodged),
                 format_with_commas(times_hit),
+                format_with_commas(basil_given),
+                format_with_commas(basil_received),
+                format_with_commas(caprese_plated),
+                if basil_buff > 0 {
+                    format!(" · ✨ Buff **{basil_buff}/{BASIL_BUFF_MAX_CHARGES}**")
+                } else {
+                    String::new()
+                }
             )),
             divider(),
             text(format!("-# 💬 {milestone_str}")),

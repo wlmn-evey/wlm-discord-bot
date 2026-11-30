@@ -1,12 +1,13 @@
 use sqlx::SqlitePool;
 
 use super::inventory::{add_to_inventory_tx, remove_from_inventory_tx};
-use super::{ITEM_TOMATO_UMBRELLA, ensure_stats_row};
+use super::{BASIL_BUFF_BONUS_COINS, ITEM_TOMATO_UMBRELLA, ensure_stats_row};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThrowHitOutcome {
     pub hit_streak: i64,
     pub streak_bonus_coins: i64,
+    pub basil_bonus_coins: i64,
     pub total_coins_earned: i64,
 }
 
@@ -14,6 +15,8 @@ pub struct ThrowHitOutcome {
 pub struct DodgeOutcome {
     pub dodge_streak: i64,
     pub best_dodge_streak: i64,
+    pub basil_bonus_coins: i64,
+    pub total_coins_earned: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,11 +46,12 @@ pub async fn record_throw_hit(
     ensure_stats_row(&mut *tx, thrower_id).await?;
     ensure_stats_row(&mut *tx, target_id).await?;
 
-    let (prev_streak,): (i64,) =
-        sqlx::query_as("SELECT current_hit_streak FROM tomato_stats WHERE user_id = ?")
-            .bind(thrower_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (prev_streak, prev_buff): (i64, i64) = sqlx::query_as(
+        "SELECT current_hit_streak, basil_buff_charges FROM tomato_stats WHERE user_id = ?",
+    )
+    .bind(thrower_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let hit_streak = prev_streak.saturating_add(1);
     let streak_bonus_coins = if hit_streak >= 3 {
@@ -55,7 +59,15 @@ pub async fn record_throw_hit(
     } else {
         0
     };
-    let total_coins_earned = base_coins.max(0).saturating_add(streak_bonus_coins);
+    let (basil_bonus_coins, next_buff) = if prev_buff > 0 {
+        (BASIL_BUFF_BONUS_COINS, prev_buff - 1)
+    } else {
+        (0, 0)
+    };
+    let total_coins_earned = base_coins
+        .max(0)
+        .saturating_add(streak_bonus_coins)
+        .saturating_add(basil_bonus_coins);
 
     sqlx::query(
         r#"
@@ -65,6 +77,7 @@ pub async fn record_throw_hit(
             coins = coins + ?,
             current_hit_streak = ?,
             best_hit_streak = MAX(best_hit_streak, ?),
+            basil_buff_charges = ?,
             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
         WHERE user_id = ?
         "#,
@@ -72,6 +85,7 @@ pub async fn record_throw_hit(
     .bind(total_coins_earned)
     .bind(hit_streak)
     .bind(hit_streak)
+    .bind(next_buff)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -95,12 +109,13 @@ pub async fn record_throw_hit(
     Ok(ThrowHitOutcome {
         hit_streak,
         streak_bonus_coins,
+        basil_bonus_coins,
         total_coins_earned,
     })
 }
 
 /// Atomically record a standard dodge: increments thrower's `tomatoes_thrown` & resets their hit
-/// streak, awards `dodge_coins` to target, and advances target's dodge streak.
+/// streak, awards `dodge_coins` (+ Fresh Basil Buff if active) to target, and advances dodge streak.
 pub async fn record_throw_dodge(
     pool: &SqlitePool,
     thrower_id: u64,
@@ -111,6 +126,18 @@ pub async fn record_throw_dodge(
     ensure_stats_row(&mut *tx, thrower_id).await?;
     ensure_stats_row(&mut *tx, target_id).await?;
 
+    let (prev_buff,): (i64,) =
+        sqlx::query_as("SELECT basil_buff_charges FROM tomato_stats WHERE user_id = ?")
+            .bind(target_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+    let (basil_bonus_coins, next_buff) = if prev_buff > 0 {
+        (BASIL_BUFF_BONUS_COINS, prev_buff - 1)
+    } else {
+        (0, 0)
+    };
+    let total_coins_earned = dodge_coins.max(0).saturating_add(basil_bonus_coins);
+
     let (dodge_streak, best_dodge_streak): (i64, i64) = sqlx::query_as(
         r#"
         UPDATE tomato_stats
@@ -118,12 +145,14 @@ pub async fn record_throw_dodge(
             coins = coins + ?,
             current_dodge_streak = current_dodge_streak + 1,
             best_dodge_streak = MAX(best_dodge_streak, current_dodge_streak + 1),
+            basil_buff_charges = ?,
             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
         WHERE user_id = ?
         RETURNING current_dodge_streak, best_dodge_streak
         "#,
     )
-    .bind(dodge_coins.max(0))
+    .bind(total_coins_earned)
+    .bind(next_buff)
     .bind(target_id as i64)
     .fetch_one(&mut *tx)
     .await?;
@@ -145,6 +174,8 @@ pub async fn record_throw_dodge(
     Ok(DodgeOutcome {
         dodge_streak,
         best_dodge_streak,
+        basil_bonus_coins,
+        total_coins_earned,
     })
 }
 
@@ -558,26 +589,4 @@ pub async fn record_duel_result(
         paid_amount,
         winner_balance,
     })
-}
-
-/// Toggle a user's Tomato Game opt-out status and return the new state (`true` = opted out).
-pub async fn toggle_opt_out(pool: &SqlitePool, user_id: u64) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
-
-    let (opted_out,): (bool,) = sqlx::query_as(
-        r#"
-        UPDATE tomato_stats
-        SET opted_out = CASE WHEN opted_out = 0 THEN 1 ELSE 0 END,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ?
-        RETURNING CAST(opted_out AS BOOLEAN)
-        "#,
-    )
-    .bind(user_id as i64)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    Ok(opted_out)
 }

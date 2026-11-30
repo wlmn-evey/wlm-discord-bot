@@ -6,7 +6,8 @@ use crate::bot::ui::{button_row, container, divider, section_button, text, unico
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::{
-    GOLDEN_PITY_THRESHOLD, ITEM_TOMATO_UMBRELLA, LootboxRollResult, ShopPurchaseResult,
+    GOLDEN_PITY_THRESHOLD, ITEM_FRESH_BASIL, ITEM_TOMATO_UMBRELLA, LootboxRollResult,
+    ShopPurchaseResult,
 };
 
 use super::bag::run_bag_or_shop_hub;
@@ -17,6 +18,7 @@ pub(super) const SHOP_UMBRELLA_MAX: i64 = 3;
 pub(super) const SHOP_REGULAR_PACK_COST: i64 = 120;
 pub(super) const SHOP_SPICY_COST: i64 = 85;
 pub(super) const SHOP_MYSTERY_COST: i64 = 150;
+pub(super) const SHOP_BASIL_PACK_COST: i64 = 90;
 pub(super) const SHOP_GIFT_CRATE_COST: i64 = 150;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
@@ -29,6 +31,8 @@ pub enum ShopItemChoice {
     Spicy,
     #[name = "🎲 Mystery Tomato (150c) · 1 chaotic wildcard tomato"]
     Mystery,
+    #[name = "🌿 Fresh Basil 3-Pack (90c) · garnish friends with /basil"]
+    BasilPack,
     #[name = "🎁 Gift Crate (150c) · 2 lootbox drops with Golden pity"]
     GiftCrate,
 }
@@ -38,6 +42,7 @@ pub(super) struct ShopButtonIds {
     pub buy_pack: String,
     pub buy_spicy: String,
     pub buy_mystery: String,
+    pub buy_basil: String,
     pub buy_crate: String,
     pub buy_lootbox: String,
     pub view_bag: Option<String>,
@@ -65,9 +70,15 @@ pub(super) async fn render_shop_card<'a>(
     let regulars = count_of("Regular Tomato");
     let spicys = count_of("Spicy Tomato");
     let mysteries = count_of("Mystery Tomato");
+    let basils = count_of(ITEM_FRESH_BASIL);
 
+    let coin_word = if coins == 1 {
+        "Tomato Coin"
+    } else {
+        "Tomato Coins"
+    };
     let mut header = format!(
-        "## 🛒 Tomato Shop\nPick exact items or grab a discounted 2-pack crate · 💰 **{} Tomato Coins** · ✨ Pity **{pity}/{GOLDEN_PITY_THRESHOLD}**",
+        "## 🛒 Tomato Shop\nPick exact items or grab a discounted 2-pack crate · 💰 **{} {coin_word}** · ✨ Pity **{pity}/{GOLDEN_PITY_THRESHOLD}**",
         format_with_commas(coins)
     );
     if let Some(msg) = banner {
@@ -76,34 +87,27 @@ pub(super) async fn render_shop_card<'a>(
 
     let mut children = vec![text(header), divider()];
 
-    let umbrella_lines = vec![
-        format!("### ☂️ Tomato Umbrella *(owned: {umbrellas}/{SHOP_UMBRELLA_MAX})*"),
-        "Pops open automatically if you miss a dodge, blocking the splat and saving your streak."
-            .to_string(),
-    ];
-    let pack_lines = vec![
-        format!("### 🍅 Regular 3-Pack *(owned: {regulars})*"),
-        "Three Regular Tomatoes for 40c each, ready to throw.".to_string(),
-    ];
-    let spicy_lines = vec![
-        format!("### 🌶️ Spicy Tomato *(owned: {spicys})*"),
-        "Fast 4-second dodge window and +35 coins on hit.".to_string(),
-    ];
-    let mystery_lines = vec![
-        format!("### 🎲 Mystery Tomato *(owned: {mysteries})*"),
-        "Wildcard: Double Splat, Coin Piñata, Boomerang, Golden Jackpot, or Confetti Dud!"
-            .to_string(),
-    ];
-    let crate_lines = vec![
-        "### 🎁 Gift Crate *(2× Lootboxes)*".to_string(),
-        "Rolls 2 lootbox drops for 75c each and advances your Golden pity counter twice."
-            .to_string(),
-    ];
+    let umbrella_line = format!(
+        "### ☂️ Tomato Umbrella *(owned: {umbrellas}/{SHOP_UMBRELLA_MAX})*\nPops open automatically if you miss a dodge, blocking the splat and saving your streak."
+    );
+    let pack_line = format!(
+        "### 🍅 Regular 3-Pack *(owned: {regulars})*\nThree Regular Tomatoes for 40c each, ready to throw."
+    );
+    let spicy_line = format!(
+        "### 🌶️ Spicy Tomato *(owned: {spicys})*\nFast 4-second dodge window and +35 coins on hit."
+    );
+    let mystery_line = format!(
+        "### 🎲 Mystery Tomato *(owned: {mysteries})*\nWildcard: Double Splat, Coin Piñata, Boomerang, Golden Jackpot, or Confetti Dud!"
+    );
+    let basil_line = format!(
+        "### 🌿 Fresh Basil 3-Pack *(owned: {basils})*\nThree sprigs for `/basil` to share coins, clear splats, and grant a +10c Fresh Basil Buff!"
+    );
+    let crate_line = "### 🎁 Gift Crate *(2× Lootboxes)*\nRolls 2 lootbox drops for 75c each and advances your Golden pity counter twice.".to_string();
 
     if let Some(ids) = buttons {
         let can_umbrella = coins >= SHOP_UMBRELLA_COST && umbrellas < SHOP_UMBRELLA_MAX;
         children.push(section_button(
-            umbrella_lines,
+            vec![umbrella_line],
             CreateButton::new(ids.buy_umbrella.clone())
                 .label(if umbrellas >= SHOP_UMBRELLA_MAX {
                     format!("Max ({SHOP_UMBRELLA_MAX}/{SHOP_UMBRELLA_MAX})")
@@ -119,7 +123,7 @@ pub(super) async fn render_shop_card<'a>(
         ));
         children.push(divider());
         children.push(section_button(
-            pack_lines,
+            vec![pack_line],
             CreateButton::new(ids.buy_pack.clone())
                 .label(format!("Buy {SHOP_REGULAR_PACK_COST}c"))
                 .style(if coins >= SHOP_REGULAR_PACK_COST {
@@ -131,7 +135,7 @@ pub(super) async fn render_shop_card<'a>(
         ));
         children.push(divider());
         children.push(section_button(
-            spicy_lines,
+            vec![spicy_line],
             CreateButton::new(ids.buy_spicy.clone())
                 .label(format!("Buy {SHOP_SPICY_COST}c"))
                 .style(if coins >= SHOP_SPICY_COST {
@@ -143,7 +147,7 @@ pub(super) async fn render_shop_card<'a>(
         ));
         children.push(divider());
         children.push(section_button(
-            mystery_lines,
+            vec![mystery_line],
             CreateButton::new(ids.buy_mystery.clone())
                 .label(format!("Buy {SHOP_MYSTERY_COST}c"))
                 .style(if coins >= SHOP_MYSTERY_COST {
@@ -155,7 +159,19 @@ pub(super) async fn render_shop_card<'a>(
         ));
         children.push(divider());
         children.push(section_button(
-            crate_lines,
+            vec![basil_line],
+            CreateButton::new(ids.buy_basil.clone())
+                .label(format!("Buy {SHOP_BASIL_PACK_COST}c"))
+                .style(if coins >= SHOP_BASIL_PACK_COST {
+                    ButtonStyle::Success
+                } else {
+                    ButtonStyle::Secondary
+                })
+                .disabled(coins < SHOP_BASIL_PACK_COST),
+        ));
+        children.push(divider());
+        children.push(section_button(
+            vec![crate_line],
             CreateButton::new(ids.buy_crate.clone())
                 .label(format!("Open {SHOP_GIFT_CRATE_COST}c"))
                 .style(if coins >= SHOP_GIFT_CRATE_COST {
@@ -191,17 +207,7 @@ pub(super) async fn render_shop_card<'a>(
         ));
     } else {
         children.push(text(format!(
-            "{}\n{}\n\n{}\n{}\n\n{}\n{}\n\n{}\n{}\n\n{}\n{}",
-            umbrella_lines[0],
-            umbrella_lines[1],
-            pack_lines[0],
-            pack_lines[1],
-            spicy_lines[0],
-            spicy_lines[1],
-            mystery_lines[0],
-            mystery_lines[1],
-            crate_lines[0],
-            crate_lines[1]
+            "{umbrella_line}\n\n{pack_line}\n\n{spicy_line}\n\n{mystery_line}\n\n{basil_line}\n\n{crate_line}"
         )));
         children.push(text(
             "-# Shop closed · Run `/tomato-shop` anytime to open it again.",
@@ -279,6 +285,8 @@ pub(super) async fn execute_shop_action(
         (SHOP_SPICY_COST, "Spicy Tomato", 1, None, "🌶️")
     } else if cid == ids.buy_mystery {
         (SHOP_MYSTERY_COST, "Mystery Tomato", 1, None, "🎲")
+    } else if cid == ids.buy_basil {
+        (SHOP_BASIL_PACK_COST, ITEM_FRESH_BASIL, 3, None, "🌿")
     } else {
         return Ok(None);
     };
@@ -344,8 +352,9 @@ pub async fn tomato_shop(
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let bal_word = if new_balance == 1 { "coin" } else { "coins" };
                     ctx.say(format!(
-                        "🎁 Opened a **Gift Crate** for **{SHOP_GIFT_CRATE_COST} coins**: {pulled}! Balance: **{} coins** · Pity: **{new_pity}/{GOLDEN_PITY_THRESHOLD}**.",
+                        "🎁 Opened a **Gift Crate** for **{SHOP_GIFT_CRATE_COST} coins**: {pulled}! Balance: **{} {bal_word}** · Pity: **{new_pity}/{GOLDEN_PITY_THRESHOLD}**.",
                         format_with_commas(new_balance)
                     ))
                     .await?;
@@ -375,6 +384,7 @@ pub async fn tomato_shop(
             }
             ShopItemChoice::Spicy => (SHOP_SPICY_COST, "Spicy Tomato", 1, None, "🌶️"),
             ShopItemChoice::Mystery => (SHOP_MYSTERY_COST, "Mystery Tomato", 1, None, "🎲"),
+            ShopItemChoice::BasilPack => (SHOP_BASIL_PACK_COST, ITEM_FRESH_BASIL, 3, None, "🌿"),
             ShopItemChoice::GiftCrate => unreachable!(),
         };
 
@@ -383,8 +393,9 @@ pub async fn tomato_shop(
                 new_balance,
                 new_quantity,
             } => {
+                let bal_word = if new_balance == 1 { "coin" } else { "coins" };
                 ctx.say(format!(
-                    "🛒 Bought {emoji} **{qty}× {item_name}** for **{cost} coins**! You now have **{new_quantity}** and **{} coins** left.",
+                    "🛒 Bought {emoji} **{qty}× {item_name}** for **{cost} coins**! You now have **{new_quantity}** and **{} {bal_word}** left.",
                     format_with_commas(new_balance)
                 ))
                 .await?;
@@ -412,21 +423,4 @@ pub async fn tomato_shop(
     }
 
     run_bag_or_shop_hub(ctx, true, None).await
-}
-
-/// Opt out of (or back into) the Tomato Game
-#[poise::command(slash_command, guild_only, rename = "tomato-optout")]
-pub async fn tomato_optout(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
-        return Ok(());
-    }
-    ctx.defer_ephemeral().await?;
-    let opted_out = db::tomato::toggle_opt_out(&ctx.data().pool, ctx.author().id.get()).await?;
-    let msg = if opted_out {
-        "🛡️ You're **opted out** of the Tomato Game. Nobody can toss tomatoes at you, send you gifts, or duel you, and chat drops are off. Run `/tomato-optout` again whenever you want back in."
-    } else {
-        "🍅 Welcome back to the food fight! You're **opted back into** the Tomato Game."
-    };
-    ctx.say(msg).await?;
-    Ok(())
 }

@@ -33,6 +33,7 @@ enum InfoTab {
     Basics,
     Lootboxes,
     Combat,
+    BasilCaprese,
 }
 
 impl InfoTab {
@@ -41,6 +42,7 @@ impl InfoTab {
             Self::Basics => "basics",
             Self::Lootboxes => "lootboxes",
             Self::Combat => "combat",
+            Self::BasilCaprese => "basil_caprese",
         }
     }
 
@@ -48,6 +50,7 @@ impl InfoTab {
         match key {
             "lootboxes" => Self::Lootboxes,
             "combat" => Self::Combat,
+            "basil_caprese" => Self::BasilCaprese,
             _ => Self::Basics,
         }
     }
@@ -61,11 +64,12 @@ fn render_tomato_info_card<'a>(
     let (accent, section_title, body) = match tab {
         InfoTab::Basics => (
             Color::RED,
-            "Getting Started & Earning Coins",
+            "Getting Started & Who Gets Points",
             format!(
-                "• `/claim`: Free starter pack (**5 Regular Tomatoes + {STARTER_COINS} coins**)\n\
-                 • `/daily`: **75–125 coins** every {DAILY_COOLDOWN_HOURS}h + **+10/day streak bonus** (up to +100, 48h grace) & a **free bonus lootbox every 7 days!**\n\
-                 • Chatting (5+ words, 45s cooldown) drops **15–35 coins** or a free lootbox every 15–30 messages.\n\
+                "• **Who gets coins on a throw?** The **thrower** earns coins when a tomato lands (15–75c + hot-hand streak bonus). The **target** earns **+{DODGE_COINS}c** when they dodge, or **keeps the tomato** (0c) on a Perfect Catch!\n\
+                 • `/claim`: Free starter pack (**5 Regular Tomatoes + 2 Fresh Basil + {STARTER_COINS} coins**)\n\
+                 • `/daily`: **75–125 coins** + **1× Fresh Basil** every {DAILY_COOLDOWN_HOURS}h + **+10/day streak bonus** (up to +100, 48h grace) & a **free bonus box every 7 days!**\n\
+                 • Chatting (5+ words, 45s cooldown) drops **15–35 coins**, Fresh Basil, or a free lootbox every 15–30 messages.\n\
                  • Check `/inventory`, `/balance`, `/tomatostats`, `/give`, `/tomatoleaderboard`, or `/tomato-optout` anytime."
             ),
         ),
@@ -74,31 +78,40 @@ fn render_tomato_info_card<'a>(
             "Lootboxes & Rarity Odds",
             format!(
                 "Open boxes with `/lootbox` (**{LOOTBOX_COST} coins** each, Golden guaranteed every **{GOLDEN_PITY_THRESHOLD}** boxes!):\n\
-                 • **55%** 🍅 Regular Tomato (8s dodge · +15 coins on hit)\n\
-                 • **22%** 🤢 Rotten Tomato (5s dodge · 10% backfire · +25 coins)\n\
-                 • **11%** 🌶️ Spicy Tomato (4s dodge · +35 coins)\n\
+                 • **55%** 🍅 Regular Tomato (8s dodge · +15c to thrower on hit)\n\
+                 • **22%** 🤢 Rotten Tomato (5s dodge · 10% backfire · +25c to thrower on hit)\n\
+                 • **11%** 🌶️ Spicy Tomato (4s dodge · +35c to thrower on hit)\n\
                  • **7%** 🎲 Mystery Tomato (7s dodge · 5 chaotic wildcard outcomes!)\n\
-                 • **5%** ✨ Golden Tomato (8s dodge · +75 coins)"
+                 • **5%** ✨ Golden Tomato (8s dodge · +75c to thrower on hit)"
             ),
         ),
         InfoTab::Combat => (
             Color::ORANGE,
             "Reflexes, Streaks, Shop & Duels",
             format!(
-                "• **⚡ Perfect Catch (≤1.75s):** Snatch an incoming tomato out of mid-air and **keep it in your bag**!\n\
-                 • **💨 Dodge:** Earn **+{DODGE_COINS} coins** and build your Dodge Streak.\n\
-                 • **🔥 Hot-Hand Streak:** 3+ hits in a row earn **+5 to +25 bonus coins**!\n\
+                "• **⚡ Perfect Catch (≤1.75s):** Target snatches the tomato out of mid-air and **keeps it** (0 coins, +1 Perfect Catch).\n\
+                 • **💨 Dodge:** Target earns **+{DODGE_COINS} coins** (+10c extra with Fresh Basil Buff!) and builds a Dodge Streak.\n\
+                 • **🔥 Hot-Hand Streak:** Thrower's 3+ hits in a row earn **+5 to +25 bonus coins**!\n\
                  • **🍅 Throw Back!:** Tap the button after any throw to kick off a live food-fight rally.\n\
-                 • **☂️ `/tomato-shop`:** Grab **Tomato Umbrellas** (120c), **Regular 3-Packs** (120c), **Spicy Tomatoes** (85c), **Mystery Tomatoes** (150c), or **Gift Crates** (2× boxes for 150c).\n\
-                 • **🎁 `/give`:** Gift Tomato Coins, tomatoes, or umbrellas to friends.\n\
+                 • **☂️ `/tomato-shop`:** Grab **Tomato Umbrellas** (120c), **Regular 3-Packs** (120c), **Spicy Tomatoes** (85c), **Fresh Basil 3-Packs** (90c), **Mystery Tomatoes** (150c), or **Gift Crates** (150c).\n\
+                 • **🎁 `/give`:** Gift Tomato Coins, tomatoes, Fresh Basil, or umbrellas to friends.\n\
                  • **🤠 `/tomato-duel`:** High-Noon quick-draw showdown with optional coin wagers and instant rematches!"
             ),
+        ),
+        InfoTab::BasilCaprese => (
+            Color::from_rgb(34, 197, 94),
+            "🌿 Basil Mode & 🥗 Caprese Modes",
+            "• **`/basil @friend`:** Toss **🌿 Fresh Basil** to a friend! They get **+10 coins**, a **Fresh Basil Buff** (+10 bonus coins on their next hit, dodge, or `/caprese` rush, stacks up to 3), and any tomato splat is wiped clean. You earn **+5 coins**!\n\
+             • **🌿 Cozy Basil-Only Mode (`/tomato-optout`):** Don't want to get splatted or dueled? Pick **Basil Only** to stay cozy while still playing `/basil`, `/caprese`, `/give`, and earning chat coins & Fresh Basil!\n\
+             • **🥗 Splat-to-Caprese Combo:** Whenever someone gets splatted by a tomato, anyone else in chat can tap **🧀 Add Mozzarella!**, then a second chef taps **🌿 Finish with Basil!** All chefs earn **+25 coins & +1 Caprese Plated**, and the salad target gets **+20 coins** (for being delicious!) plus their splat wiped!\n\
+             • **👨‍🍳 `/caprese` Kitchen Rush:** A 45-second co-op channel mini-game! Team up to tap recipe ingredients in order (**🍅 → 🧀 → 🌿 → 🍶**). Each chef earns coins & Caprese Plated for plates they help finish, 2+ chefs get a **+10c teamwork bonus**, and the MVP wins a **🌿 Fresh Basil** when a team serves 3+ plates!"
+                .to_string(),
         ),
     };
 
     let mut children = vec![
         text(
-            "## 🍅 Tomato Game Guide\nToss tomatoes at friends, pull off **Perfect Catches**, spark **Throw Back!** rallies, and face off in **High-Noon Duels**!",
+            "## 🍅 Tomato Game Guide\nToss tomatoes, share **🌿 Fresh Basil**, plate **🥗 Caprese** combos & Kitchen Rushes, and face off in **High-Noon Duels**!",
         ),
         divider(),
         text(format!("**{section_title}**\n{body}")),
@@ -112,8 +125,10 @@ fn render_tomato_info_card<'a>(
                 select_id.to_string(),
                 CreateSelectMenuKind::String {
                     options: vec![
-                        CreateSelectMenuOption::new("🌱 Basics & Earning", "basics")
+                        CreateSelectMenuOption::new("🌱 Basics & Points", "basics")
                             .default_selection(cur == "basics"),
+                        CreateSelectMenuOption::new("🌿 Basil & Caprese Modes", "basil_caprese")
+                            .default_selection(cur == "basil_caprese"),
                         CreateSelectMenuOption::new("🎁 Lootboxes & Odds", "lootboxes")
                             .default_selection(cur == "lootboxes"),
                         CreateSelectMenuOption::new("⚡ Reflexes, Shop & Duels", "combat")
@@ -210,7 +225,7 @@ pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
                     starter_claimed = true;
                     (
                         format!(
-                            "🍅 Claimed **5 Regular Tomatoes** and **{STARTER_COINS} Tomato Coins**! Check `/inventory` or toss one with `/tomato`."
+                            "🍅 Claimed **5 Regular Tomatoes**, **2 Fresh Basil**, and **{STARTER_COINS} Tomato Coins**! Check `/inventory`, garnish with `/basil`, or toss one with `/tomato`."
                         ),
                         true,
                     )

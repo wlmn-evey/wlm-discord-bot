@@ -30,8 +30,10 @@ pub(super) struct RoundResult {
     pub final_text: String,
     pub final_color: Color,
     pub caught_kind: Option<TomatoKind>,
+    pub offered_caprese: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_single_throw(
     ctx: BotContext<'_>,
     round: usize,
@@ -40,6 +42,7 @@ pub(super) async fn execute_single_throw(
     kind: TomatoKind,
     target_lock: UserSetGuard,
     throw_back_id: Option<&str>,
+    caprese_mozz_id: Option<&str>,
 ) -> Result<Option<RoundResult>, BotError> {
     let state = ctx.data();
     let pool = &state.pool;
@@ -168,7 +171,7 @@ pub(super) async fn execute_single_throw(
         resolve_throw_outcome(&state, attacker, defender, kind, dodge_secs, dodged_elapsed).await;
     drop(target_lock);
 
-    let (final_text, final_color, caught_kind) = match resolved {
+    let (final_text, final_color, caught_kind, was_splat) = match resolved {
         Ok(res) => res,
         Err(err) => {
             let err_card = action_card(
@@ -199,6 +202,7 @@ pub(super) async fn execute_single_throw(
         }
     };
 
+    let offer_caprese = was_splat && caprese_mozz_id.is_some();
     let (card_text, footer, buttons) = match throw_back_id {
         Some(tb_id) => {
             let next_kind = match caught_kind {
@@ -213,16 +217,24 @@ pub(super) async fn execute_single_throw(
                 Some(k) => (format!("Throw Back ({})!", k.short_name()), k.emoji()),
                 None => ("Throw Back!".to_string(), "🍅"),
             };
-            (
-                final_text.clone(),
-                Some("20s to fire back!"),
-                vec![
-                    CreateButton::new(tb_id)
-                        .label(label)
-                        .emoji(unicode_emoji(emoji_str))
-                        .style(ButtonStyle::Danger),
-                ],
-            )
+            let mut btns = vec![
+                CreateButton::new(tb_id)
+                    .label(label)
+                    .emoji(unicode_emoji(emoji_str))
+                    .style(ButtonStyle::Danger),
+            ];
+            let foot = if let Some(mozz_id) = caprese_mozz_id.filter(|_| was_splat) {
+                btns.push(
+                    CreateButton::new(mozz_id)
+                        .label("Add Mozzarella!")
+                        .emoji(unicode_emoji("🧀"))
+                        .style(ButtonStyle::Success),
+                );
+                Some("20s to fire back · Anyone else can tap Add Mozzarella to start a Caprese!")
+            } else {
+                Some("20s to fire back!")
+            };
+            (final_text.clone(), foot, btns)
         }
         None => (
             format!(
@@ -258,7 +270,42 @@ pub(super) async fn execute_single_throw(
         final_text,
         final_color,
         caught_kind,
+        offered_caprese: offer_caprese,
     }))
+}
+
+fn format_hit_scoreboard(
+    thrower: &str,
+    target: &str,
+    hit_res: &db::tomato::ThrowHitOutcome,
+) -> String {
+    let mut extras = Vec::new();
+    if hit_res.hit_streak >= 3 {
+        extras.push(format!(
+            "🔥 {}× Hit Streak +{}",
+            hit_res.hit_streak, hit_res.streak_bonus_coins
+        ));
+    }
+    if hit_res.basil_bonus_coins > 0 {
+        extras.push(format!(
+            "🌿 Fresh Basil Buff +{}",
+            hit_res.basil_bonus_coins
+        ));
+    }
+    let extra_note = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" *({})*", extras.join(" · "))
+    };
+    let coin_word = if hit_res.total_coins_earned == 1 {
+        "coin"
+    } else {
+        "coins"
+    };
+    format!(
+        "💰 **{thrower}** earned **+{} {coin_word}**{extra_note} · **{target}** got splatted",
+        hit_res.total_coins_earned
+    )
 }
 
 async fn resolve_throw_outcome(
@@ -268,7 +315,7 @@ async fn resolve_throw_outcome(
     kind: TomatoKind,
     dodge_secs: u64,
     dodged_elapsed: Option<Duration>,
-) -> Result<(String, Color, Option<TomatoKind>), BotError> {
+) -> Result<(String, Color, Option<TomatoKind>, bool), BotError> {
     let pool = &state.pool;
     let item_name = kind.as_str();
 
@@ -283,20 +330,24 @@ async fn resolve_throw_outcome(
                 elapsed_ms as i64,
             )
             .await?;
-            let mut text = perfect_catch_line(
-                &attacker.1,
-                &defender.1,
-                kind,
-                elapsed_ms as i64,
-                catch_res.is_new_pb,
+            let streak_note = if catch_res.dodge_streak >= 3 {
+                format!(" · 🔥 {}× Dodge Streak", catch_res.dodge_streak)
+            } else {
+                String::new()
+            };
+            let text = format!(
+                "{}\n🧤 **{}** kept **{}**'s **{item_name}** (+1 Perfect Catch, 0 coins){streak_note}",
+                perfect_catch_line(
+                    &attacker.1,
+                    &defender.1,
+                    kind,
+                    elapsed_ms as i64,
+                    catch_res.is_new_pb,
+                ),
+                defender.1,
+                attacker.1,
             );
-            if catch_res.dodge_streak >= 3 {
-                text.push_str(&format!(
-                    "\n🔥 **{}× Dodge Streak!**",
-                    catch_res.dodge_streak
-                ));
-            }
-            return Ok((text, Color::GOLD, Some(kind)));
+            return Ok((text, Color::GOLD, Some(kind), false));
         }
 
         let dodge_res =
@@ -304,17 +355,34 @@ async fn resolve_throw_outcome(
                 .await?;
         let window_ms = (dodge_secs as u128) * 1000;
         let clutch = window_ms.saturating_sub(elapsed_ms) <= CLUTCH_DODGE_REMAINING_MS;
-        let mut text = format!(
-            "{} *(+{DODGE_COINS} coins)*",
-            dodge_line(&attacker.1, &defender.1, kind, clutch)
-        );
+        let mut extras = Vec::new();
         if dodge_res.dodge_streak >= 3 {
-            text.push_str(&format!(
-                "\n🔥 **{}× Dodge Streak!**",
-                dodge_res.dodge_streak
+            extras.push(format!("🔥 {}× Dodge Streak", dodge_res.dodge_streak));
+        }
+        if dodge_res.basil_bonus_coins > 0 {
+            extras.push(format!(
+                "🌿 Fresh Basil Buff +{}",
+                dodge_res.basil_bonus_coins
             ));
         }
-        return Ok((text, Color::TEAL, None));
+        let extra_note = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" *({})*", extras.join(" · "))
+        };
+        let coin_word = if dodge_res.total_coins_earned == 1 {
+            "coin"
+        } else {
+            "coins"
+        };
+        let text = format!(
+            "{}\n💰 **{}** earned **+{} {coin_word}**{extra_note} · **{}** missed",
+            dodge_line(&attacker.1, &defender.1, kind, clutch),
+            defender.1,
+            dodge_res.total_coins_earned,
+            attacker.1,
+        );
+        return Ok((text, Color::TEAL, None, false));
     }
 
     if matches!(kind, TomatoKind::Mystery) {
@@ -326,13 +394,19 @@ async fn resolve_throw_outcome(
         ) && db::tomato::record_umbrella_block(pool, attacker.0.get(), defender.0.get()).await?
         {
             return Ok((
-                umbrella_block_line(&attacker.1, &defender.1, kind),
+                format!(
+                    "{}\n☂️ **{}** stayed spotless (1 Umbrella used, 0 coins) · **{}**'s hit streak reset",
+                    umbrella_block_line(&attacker.1, &defender.1, kind),
+                    defender.1,
+                    attacker.1,
+                ),
                 Color::BLUE,
                 None,
+                false,
             ));
         }
 
-        let (text, color) = match outcome {
+        let (text, color, splatted) = match outcome {
             MysteryOutcome::DoubleSplat | MysteryOutcome::GoldenJackpot => {
                 let (base, accent) = if matches!(outcome, MysteryOutcome::GoldenJackpot) {
                     (60, Color::GOLD)
@@ -348,19 +422,17 @@ async fn resolve_throw_outcome(
                 )
                 .await?;
                 set_target_grace_cooldown(state, defender.0.get());
-                let mut line = mystery_outcome_line(
-                    &attacker.1,
-                    &defender.1,
-                    outcome,
-                    hit_res.total_coins_earned,
+                let line = format!(
+                    "{}\n{}",
+                    mystery_outcome_line(
+                        &attacker.1,
+                        &defender.1,
+                        outcome,
+                        hit_res.total_coins_earned
+                    ),
+                    format_hit_scoreboard(&attacker.1, &defender.1, &hit_res),
                 );
-                if hit_res.hit_streak >= 3 {
-                    line.push_str(&format!(
-                        "\n🔥 **{}× Hit Streak!** *(+{} hot-hand bonus included)*",
-                        hit_res.hit_streak, hit_res.streak_bonus_coins
-                    ));
-                }
-                (line, accent)
+                (line, accent, true)
             }
             MysteryOutcome::CoinPinata => {
                 db::tomato::record_mystery_pinata(pool, attacker.0.get(), defender.0.get(), 25)
@@ -369,6 +441,7 @@ async fn resolve_throw_outcome(
                 (
                     mystery_outcome_line(&attacker.1, &defender.1, outcome, 25),
                     Color::GOLD,
+                    false,
                 )
             }
             MysteryOutcome::Boomerang => {
@@ -376,6 +449,7 @@ async fn resolve_throw_outcome(
                 (
                     mystery_outcome_line(&attacker.1, &defender.1, outcome, 0),
                     Color::ORANGE,
+                    false,
                 )
             }
             MysteryOutcome::ConfettiDud => {
@@ -383,17 +457,24 @@ async fn resolve_throw_outcome(
                 (
                     mystery_outcome_line(&attacker.1, &defender.1, outcome, 5),
                     Color::PURPLE,
+                    false,
                 )
             }
         };
-        return Ok((text, color, None));
+        return Ok((text, color, None, splatted));
     }
 
     if db::tomato::record_umbrella_block(pool, attacker.0.get(), defender.0.get()).await? {
         return Ok((
-            umbrella_block_line(&attacker.1, &defender.1, kind),
+            format!(
+                "{}\n☂️ **{}** stayed spotless (1 Umbrella used, 0 coins) · **{}**'s hit streak reset",
+                umbrella_block_line(&attacker.1, &defender.1, kind),
+                defender.1,
+                attacker.1,
+            ),
             Color::BLUE,
             None,
+            false,
         ));
     }
 
@@ -403,18 +484,12 @@ async fn resolve_throw_outcome(
             .await?;
     set_target_grace_cooldown(state, defender.0.get());
 
-    let mut text = format!(
-        "{} *(+{} coins)*",
+    let text = format!(
+        "{}\n{}",
         splat_line(&attacker.1, &defender.1, kind),
-        hit_res.total_coins_earned
+        format_hit_scoreboard(&attacker.1, &defender.1, &hit_res),
     );
-    if hit_res.hit_streak >= 3 {
-        text.push_str(&format!(
-            "\n🔥 **{}× Hit Streak!** *(+{} hot-hand bonus included)*",
-            hit_res.hit_streak, hit_res.streak_bonus_coins
-        ));
-    }
-    Ok((text, kind.embed_color(), None))
+    Ok((text, kind.embed_color(), None, true))
 }
 
 fn set_target_grace_cooldown(state: &AppState, target_id: u64) {

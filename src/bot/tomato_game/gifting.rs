@@ -6,7 +6,9 @@ use crate::bot::moderation::invoker_display_name;
 use crate::bot::ui::{container, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::tomato::{CoinTransferResult, ITEM_TOMATO_UMBRELLA, ItemTransferResult};
+use crate::db::tomato::{
+    CoinTransferResult, ITEM_FRESH_BASIL, ITEM_TOMATO_UMBRELLA, ItemTransferResult,
+};
 
 use super::shop::SHOP_UMBRELLA_MAX;
 use super::{TomatoKind, ensure_configured_guild, reject_with_cooldown_refund};
@@ -45,6 +47,8 @@ async fn autocomplete_gift_items<'a>(
         }
         let emoji = if item.item_name == ITEM_TOMATO_UMBRELLA {
             "☂️"
+        } else if item.item_name == ITEM_FRESH_BASIL {
+            "🌿"
         } else {
             TomatoKind::from_item_name(&item.item_name)
                 .map(|k| k.emoji())
@@ -62,6 +66,7 @@ async fn autocomplete_gift_items<'a>(
 enum GiftAsset {
     Coins,
     Tomato(TomatoKind),
+    Basil,
     Umbrella,
 }
 
@@ -76,13 +81,16 @@ fn parse_gift_asset(raw: Option<&str>) -> Option<GiftAsset> {
     ) {
         return Some(GiftAsset::Coins);
     }
+    if lower == "basil" || lower == "fresh basil" {
+        return Some(GiftAsset::Basil);
+    }
     if lower == "umbrella" || lower == "tomato umbrella" {
         return Some(GiftAsset::Umbrella);
     }
     TomatoKind::from_item_name(s).map(GiftAsset::Tomato)
 }
 
-/// Gift Tomato Coins, tomatoes, or Tomato Umbrellas to another member.
+/// Gift Tomato Coins, tomatoes, Fresh Basil, or Tomato Umbrellas to another member.
 #[poise::command(slash_command, guild_only, user_cooldown = 5)]
 pub async fn give(
     ctx: BotContext<'_>,
@@ -91,7 +99,7 @@ pub async fn give(
     #[min = 1]
     #[max = 1_000_000]
     amount: i64,
-    #[description = "What to gift (defaults to Tomato Coins, or pick a tomato/umbrella from your bag)"]
+    #[description = "What to gift (defaults to Tomato Coins, or pick an item from your bag)"]
     #[autocomplete = "autocomplete_gift_items"]
     item: Option<String>,
 ) -> Result<(), BotError> {
@@ -101,7 +109,7 @@ pub async fn give(
     let Some(asset) = parse_gift_asset(item.as_deref()) else {
         return reject_with_cooldown_refund(
             ctx,
-            "I don't recognize that gift! Leave `item` blank for Tomato Coins, or pick a tomato or Tomato Umbrella from your bag.",
+            "I don't recognize that gift! Leave `item` blank for Tomato Coins, or pick a tomato, Fresh Basil, or Tomato Umbrella from your bag.",
         )
         .await;
     };
@@ -227,6 +235,52 @@ pub async fn give(
                         format!(
                             "Not enough in your bag! You have **{sender_owned}× {}** right now.",
                             kind.as_str()
+                        ),
+                    )
+                    .await;
+                }
+                ItemTransferResult::RecipientCapReached { .. } => {}
+            }
+        }
+        GiftAsset::Basil => {
+            if amount > 100 {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    "You can gift up to **100** sprigs of Fresh Basil at a time.",
+                )
+                .await;
+            }
+            match db::tomato::transfer_item(
+                pool,
+                ctx.author().id.get(),
+                recipient.user.id.get(),
+                ITEM_FRESH_BASIL,
+                amount,
+                None,
+            )
+            .await?
+            {
+                ItemTransferResult::Transferred { .. } => {
+                    ctx.defer().await?;
+                    let card = vec![container(
+                        Color::from_rgb(34, 197, 94),
+                        vec![text(format!(
+                            "### 🌿 Fresh Basil Gift!\n**{sender_name}** gifted **🌿 {amount}× Fresh Basil** to <@{}>!",
+                            recipient.user.id.get()
+                        ))],
+                    )];
+                    send_v2_deferred(
+                        ctx,
+                        card,
+                        CreateAllowedMentions::new().users(vec![recipient.user.id]),
+                    )
+                    .await?;
+                }
+                ItemTransferResult::InsufficientItems { sender_owned } => {
+                    return reject_with_cooldown_refund(
+                        ctx,
+                        format!(
+                            "Not enough in your bag! You have **{sender_owned}× Fresh Basil** right now."
                         ),
                     )
                     .await;

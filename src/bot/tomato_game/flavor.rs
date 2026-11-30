@@ -236,24 +236,24 @@ pub fn mystery_outcome_line(
 ) -> String {
     match outcome {
         MysteryOutcome::DoubleSplat => format!(
-            "🎲 **DOUBLE SPLAT!!** **{thrower}**'s **Mystery Tomato** split in two mid-air and drenched **{target}**! (**+{coins_earned} coins** to {thrower})"
+            "🎲 **DOUBLE SPLAT!!** **{thrower}**'s **Mystery Tomato** split in two mid-air and drenched **{target}**!"
         ),
         MysteryOutcome::CoinPinata => format!(
-            "🎲 **COIN PIÑATA!!** **{thrower}**'s **Mystery Tomato** burst into candy and coins all over **{target}**! (**+{coins_earned} coins** to BOTH players!)"
+            "🎲 **COIN PIÑATA!!** **{thrower}**'s **Mystery Tomato** burst into candy and coins all over **{target}**!\n💰 **{thrower}** earned **+{coins_earned} coins** · **{target}** earned **+{coins_earned} coins**"
         ),
         MysteryOutcome::Boomerang => format!(
-            "🎲 **BOOMERANG!!** **{thrower}**'s **Mystery Tomato** pulled a U-turn mid-air and splatted **{thrower}** right in the face!"
+            "🎲 **BOOMERANG!!** **{thrower}**'s **Mystery Tomato** pulled a U-turn mid-air and splatted **{thrower}** right in the face!\n💥 **{thrower}** splatted themselves (0 coins, hit streak reset)"
         ),
         MysteryOutcome::GoldenJackpot => format!(
-            "🎲✨ **GOLDEN JACKPOT!!** **{thrower}**'s **Mystery Tomato** transmuted into pure gold on impact with **{target}**! (**+{coins_earned} coins** to {thrower})"
+            "🎲✨ **GOLDEN JACKPOT!!** **{thrower}**'s **Mystery Tomato** transmuted into pure gold on impact with **{target}**!"
         ),
         MysteryOutcome::ConfettiDud => format!(
-            "🎲 **CONFETTI DUD!** **{thrower}**'s **Mystery Tomato** popped into harmless party glitter on **{target}**! (+{coins_earned} consolation coins)"
+            "🎲 **CONFETTI DUD!** **{thrower}**'s **Mystery Tomato** popped into harmless party glitter on **{target}**!\n💰 **{thrower}** got **+{coins_earned} consolation coins** · **{target}** stayed clean"
         ),
     }
 }
 
-/// Pure player title resolver for `/tomatostats` (no extra DB columns needed).
+/// Pure player title resolver for `/tomatostats`.
 pub fn player_title(stats: &TomatoStats) -> &'static str {
     let accuracy = if stats.tomatoes_thrown > 0 {
         stats.tomatoes_landed as f64 / stats.tomatoes_thrown as f64
@@ -273,6 +273,10 @@ pub fn player_title(stats: &TomatoStats) -> &'static str {
         "🧤 Quickdraw Legend"
     } else if stats.duels_won >= 10 {
         "🤠 High-Noon Champion"
+    } else if stats.caprese_plated >= 15 {
+        "🥗 Caprese Maestro"
+    } else if stats.basil_given >= 15 {
+        "🌿 Herb Gardener"
     } else if stats.tomatoes_thrown >= 20 && accuracy >= 0.75 {
         "🎯 Deadeye Sniper"
     } else if stats.tomatoes_dodged >= 20 && dodge_rate >= 0.70 {
@@ -316,6 +320,11 @@ mod tests {
             duels_won: 0,
             duels_lost: 0,
             opted_out: false,
+            basil_only: false,
+            basil_given: 0,
+            basil_received: 0,
+            basil_buff_charges: 0,
+            caprese_plated: 0,
         }
     }
 

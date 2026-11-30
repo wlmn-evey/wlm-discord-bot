@@ -1,4 +1,7 @@
 mod bag;
+mod basil;
+mod caprese;
+mod caprese_combo;
 mod cards;
 mod duel;
 mod duel_round;
@@ -23,18 +26,21 @@ use tracing::{info, warn};
 
 use crate::bot::BotContext;
 use crate::db;
-use crate::db::tomato::{TomatoStatField, roll_lootbox_with_pity};
+use crate::db::tomato::{ITEM_FRESH_BASIL, TomatoStatField, roll_lootbox_with_pity};
 use crate::state::AppState;
 
 pub use bag::inventory;
+pub use basil::{basil, tomato_optout};
+pub use caprese::caprese;
 pub use duel::tomato_duel;
 pub use economy::{balance, claim, daily};
 pub use gifting::give;
 pub use lootbox::{lootbox, tomato_info};
 pub use player_stats::tomatostats;
-pub use shop::{tomato_optout, tomato_shop};
+pub use shop::tomato_shop;
 pub use stats::{
-    catches, coins, dodged, duels, hit, landed, reflex, streaks, thrown, tomatoleaderboard,
+    basil_board, caprese_board, catches, coins, dodged, duels, hit, landed, reflex, streaks,
+    thrown, tomatoleaderboard,
 };
 pub(crate) use throw::execute_tomato_throw;
 pub use throw::tomato;
@@ -359,6 +365,20 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         (
             format!(
                 "🎉 **{display_name}** picked up **{reward_amount} Tomato Coins** for chatting!"
+            ),
+            25u64,
+        )
+    } else if progress.basil_only || roll_chance(0.15) {
+        if let Err(err) =
+            db::tomato::add_to_inventory(&state.pool, user_id, ITEM_FRESH_BASIL, 1).await
+        {
+            warn!(user_id, error = %err, "Failed to award milestone Fresh Basil");
+            return;
+        }
+        info!(user_id, "Granted tomato activity Fresh Basil milestone");
+        (
+            format!(
+                "🌿 **{display_name}** picked up a fresh sprig of **Fresh Basil** while chatting!"
             ),
             25u64,
         )

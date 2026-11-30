@@ -12,6 +12,9 @@ use crate::bot::ui::{send_v2_deferred, v2_channel_message};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 
+use super::caprese_combo::{
+    CapreseClickOutcome, handle_caprese_combo_click, is_target_on_caprese_cooldown,
+};
 use super::cards::{action_card, edit_v2_message, update_or_edit_v2};
 use super::flavor::backfire_line;
 use super::rally::execute_single_throw;
@@ -163,24 +166,37 @@ pub(crate) async fn execute_tomato_throw(
     }
 
     let pool = &ctx.data().pool;
-    if db::tomato::get_stats(pool, thrower.id.get())
-        .await?
-        .is_some_and(|s| s.opted_out)
-    {
+    let thrower_stats = db::tomato::get_stats(pool, thrower.id.get()).await?;
+    if thrower_stats.as_ref().is_some_and(|s| s.opted_out) {
         return reject_with_cooldown_refund(
             ctx,
             "You're opted out of the Tomato Game. Run `/tomato-optout` to jump back in!",
         )
         .await;
     }
-    if db::tomato::get_stats(pool, target.user.id.get())
-        .await?
-        .is_some_and(|s| s.opted_out)
-    {
+    if thrower_stats.as_ref().is_some_and(|s| s.basil_only) {
+        return reject_with_cooldown_refund(
+            ctx,
+            "🌿 You're in **Basil-Only** cozy mode! Send `/basil` garnishes, join `/caprese`, or switch to Full Game in `/tomato-optout` to toss tomatoes.",
+        )
+        .await;
+    }
+    let target_stats = db::tomato::get_stats(pool, target.user.id.get()).await?;
+    if target_stats.as_ref().is_some_and(|s| s.opted_out) {
         return reject_with_cooldown_refund(
             ctx,
             format!(
                 "🛡️ **{}** has opted out of the Tomato Game.",
+                target.display_name()
+            ),
+        )
+        .await;
+    }
+    if target_stats.as_ref().is_some_and(|s| s.basil_only) {
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🌿 **{}** is in **Basil-Only** cozy mode (no tomato splats)! Send them a `/basil` garnish or team up in `/caprese` instead.",
                 target.display_name()
             ),
         )
@@ -295,7 +311,16 @@ async fn run_throw_rally(
         if matches!(kind, TomatoKind::Rotten) && roll_chance(0.10) {
             drop(target_lock);
             db::tomato::record_backfire(pool, attacker.0.get()).await?;
-            let card = action_card(Color::DARK_GREEN, backfire_line(&attacker.1), None, vec![]);
+            let card = action_card(
+                Color::DARK_GREEN,
+                format!(
+                    "{}\n💥 **{}** lost the Rotten Tomato (0 coins, hit streak reset)",
+                    backfire_line(&attacker.1),
+                    attacker.1
+                ),
+                None,
+                vec![],
+            );
             if round == 1 {
                 ctx.defer().await?;
                 send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
@@ -311,14 +336,24 @@ async fn run_throw_rally(
             return Ok(());
         }
 
-        // Subscribe to Throw Back! BEFORE rendering the result card so both land in ONE single edit.
+        // Subscribe to Throw Back! & Caprese combo buttons BEFORE rendering the result card.
         let tb_id = (round < MAX_RALLY_VOLLEYS).then(|| format!("tomato_tb_{}_{round}", ctx.id()));
+        let caprese_ok =
+            tb_id.is_some() && !is_target_on_caprese_cooldown(&state, defender.0.get());
+        let mozz_id = caprese_ok.then(|| format!("cap_mozz_{}_{round}", ctx.id()));
+        let basil_id = caprese_ok.then(|| format!("cap_basil_{}_{round}", ctx.id()));
         let mut tb_stream = tb_id.as_ref().map(|id| {
-            let tb_filter = id.clone();
+            let mut ids = vec![id.clone()];
+            if let Some(ref m) = mozz_id {
+                ids.push(m.clone());
+            }
+            if let Some(ref b) = basil_id {
+                ids.push(b.clone());
+            }
             ComponentInteractionCollector::new(ctx.serenity_context())
-                .filter(move |i| i.data.custom_id.as_str() == tb_filter)
+                .filter(move |i| ids.iter().any(|x| x == i.data.custom_id.as_str()))
                 .timeout(Duration::from_secs(
-                    kind.dodge_window_secs() + THROW_BACK_WINDOW_SECS + 10,
+                    kind.dodge_window_secs() + THROW_BACK_WINDOW_SECS * 2 + 12,
                 ))
                 .stream()
         });
@@ -331,6 +366,7 @@ async fn run_throw_rally(
             kind,
             target_lock,
             tb_id.as_deref(),
+            mozz_id.as_deref(),
         )
         .await?
         else {
@@ -341,8 +377,9 @@ async fn run_throw_rally(
             return Ok(());
         };
         let mut msg = outcome.final_message;
-
-        let tb_deadline = tokio::time::Instant::now() + Duration::from_secs(THROW_BACK_WINDOW_SECS);
+        let mut mozz_chef: Option<(UserId, String)> = None;
+        let mut tb_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(THROW_BACK_WINDOW_SECS);
         let mut next_volley: Option<(TomatoKind, UserSetGuard)> = None;
 
         loop {
@@ -356,6 +393,34 @@ async fn run_throw_rally(
             if comp.guild_id != ctx.guild_id() {
                 continue;
             }
+            let comp = if outcome.offered_caprese {
+                match handle_caprese_combo_click(
+                    ctx,
+                    comp,
+                    &mut msg,
+                    &attacker,
+                    &defender,
+                    &outcome.final_text,
+                    tb_id.as_deref(),
+                    mozz_id.as_deref().zip(basil_id.as_deref()),
+                    &mut mozz_chef,
+                )
+                .await
+                {
+                    Ok(CapreseClickOutcome::Plated) => return Ok(()),
+                    Ok(CapreseClickOutcome::Handled { extend_deadline }) => {
+                        if extend_deadline {
+                            tb_deadline = tokio::time::Instant::now()
+                                + Duration::from_secs(THROW_BACK_WINDOW_SECS);
+                        }
+                        continue;
+                    }
+                    Err(other_comp) => *other_comp,
+                }
+            } else {
+                comp
+            };
+
             if comp.user.id != defender.0 {
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),
@@ -364,30 +429,37 @@ async fn run_throw_rally(
                 );
                 continue;
             }
-            if db::tomato::get_stats(pool, defender.0.get())
+            let def_stats = db::tomato::get_stats(pool, defender.0.get())
                 .await
                 .ok()
-                .flatten()
-                .is_some_and(|s| s.opted_out)
+                .flatten();
+            if def_stats
+                .as_ref()
+                .is_some_and(|s| s.opted_out || s.basil_only)
             {
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    "You're opted out of the Tomato Game. Run `/tomato-optout` to jump back in!"
+                    "Your play mode doesn't allow tomato throws right now. Check `/tomato-optout`!"
                         .to_string(),
                 );
                 continue;
             }
-            if db::tomato::get_stats(pool, attacker.0.get())
+            let att_stats = db::tomato::get_stats(pool, attacker.0.get())
                 .await
                 .ok()
-                .flatten()
-                .is_some_and(|s| s.opted_out)
+                .flatten();
+            if att_stats
+                .as_ref()
+                .is_some_and(|s| s.opted_out || s.basil_only)
             {
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
-                    format!("🛡️ **{}** has opted out of the Tomato Game.", attacker.1),
+                    format!(
+                        "🛡️ **{}** isn't taking tomato throws right now.",
+                        attacker.1
+                    ),
                 );
                 break;
             }

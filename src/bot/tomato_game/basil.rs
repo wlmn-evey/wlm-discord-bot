@@ -1,0 +1,361 @@
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use poise::serenity_prelude as serenity;
+use serenity::{
+    ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
+    CreateComponent, Member,
+};
+
+use crate::bot::moderation::invoker_display_name;
+use crate::bot::ui::{
+    V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, send_v2_deferred,
+    spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component,
+};
+use crate::bot::{BotContext, BotError};
+use crate::db;
+use crate::db::tomato::{
+    BASIL_BUFF_BONUS_COINS, BASIL_BUFF_MAX_CHARGES, BasilGarnishResult, TomatoPlayMode,
+};
+use crate::serde_snowflake::truncate_chars;
+
+use super::{ensure_configured_guild, reject_with_cooldown_refund};
+
+const MODE_PICKER_IDLE_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum PlayModeChoice {
+    #[name = "🍅 Full Tomato Game (splats, duels, basil & caprese)"]
+    Full,
+    #[name = "🌿 Basil Only (cozy mode: no splats/duels, yes basil, caprese & gifts)"]
+    BasilOnly,
+    #[name = "🛡️ Opted Out (completely paused)"]
+    OptedOut,
+}
+
+impl From<PlayModeChoice> for TomatoPlayMode {
+    fn from(choice: PlayModeChoice) -> Self {
+        match choice {
+            PlayModeChoice::Full => Self::Full,
+            PlayModeChoice::BasilOnly => Self::BasilOnly,
+            PlayModeChoice::OptedOut => Self::OptedOut,
+        }
+    }
+}
+
+/// Garnish a friend with Fresh Basil to share coins, clear splats, and grant a bonus buff
+#[poise::command(slash_command, guild_only, user_cooldown = 10)]
+pub async fn basil(
+    ctx: BotContext<'_>,
+    #[description = "Who do you want to garnish with Fresh Basil?"] target: Member,
+    #[description = "Optional wholesome note to include (up to 120 characters)"]
+    #[max_length = 120]
+    note: Option<String>,
+) -> Result<(), BotError> {
+    if !ensure_configured_guild(ctx).await? {
+        return Ok(());
+    }
+    let sender = ctx.author();
+    if target.user.id == sender.id {
+        return reject_with_cooldown_refund(
+            ctx,
+            "You can't garnish yourself! Share your Fresh Basil with a friend instead.",
+        )
+        .await;
+    }
+    if target.user.bot() {
+        return reject_with_cooldown_refund(
+            ctx,
+            "Bots don't need seasoning! Pick a member to garnish instead.",
+        )
+        .await;
+    }
+
+    let state = ctx.data();
+    let pool = &state.pool;
+    if db::tomato::get_stats(pool, sender.id.get())
+        .await?
+        .is_some_and(|s| s.opted_out)
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            "You're opted out of the Tomato Game. Run `/tomato-optout` to pick Full Game or Cozy Basil-Only mode!",
+        )
+        .await;
+    }
+    if db::tomato::get_stats(pool, target.user.id.get())
+        .await?
+        .is_some_and(|s| s.opted_out)
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** has opted out of the Tomato Game.",
+                target.display_name()
+            ),
+        )
+        .await;
+    }
+
+    match db::tomato::record_basil_garnish(pool, sender.id.get(), target.user.id.get()).await? {
+        BasilGarnishResult::NoBasil => {
+            return reject_with_cooldown_refund(
+                ctx,
+                "You don't have any **🌿 Fresh Basil** right now! Claim `/daily` for a free sprig every day, or grab a 3-Pack in `/tomato-shop`.",
+            )
+            .await;
+        }
+        BasilGarnishResult::Garnished {
+            sender_remaining,
+            target_buff_charges,
+            buff_capped,
+            target_coins_added,
+            sender_coins_added,
+        } => {
+            let cleared_splat = state
+                .tomato_target_cooldowns
+                .remove(&target.user.id.get())
+                .is_some();
+            let sender_name = invoker_display_name(ctx).await;
+            let target_name = target.display_name().to_string();
+
+            let cleaned_note = note
+                .as_deref()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(&s, 120));
+
+            let mut lines = vec![format!(
+                "### 🌿 Fresh Basil Garnish!\n**{sender_name}** tossed a fresh sprig of basil to <@{}>!",
+                target.user.id.get()
+            )];
+            if let Some(msg) = cleaned_note {
+                lines.push(format!("> *\"{msg}\"*"));
+            }
+            lines.push(format!(
+                "💰 **{target_name}** earned **+{target_coins_added} coins** · **{sender_name}** earned **+{sender_coins_added} coins**"
+            ));
+            if buff_capped {
+                lines.push(format!(
+                    "✨ **{target_name}**'s Fresh Basil Buff is already full (**{target_buff_charges}/{BASIL_BUFF_MAX_CHARGES}**)"
+                ));
+            } else {
+                lines.push(format!(
+                    "✨ **{target_name}** gained **🌿 Fresh Basil Buff ({target_buff_charges}/{BASIL_BUFF_MAX_CHARGES})** *(+{BASIL_BUFF_BONUS_COINS} bonus coins on their next hit, dodge, or `/caprese` rush!)*"
+                ));
+            }
+            if cleared_splat {
+                lines.push(format!(
+                    "🧼 **{target_name}**'s tomato splat was wiped clean!"
+                ));
+            }
+
+            let sprig_word = if sender_remaining == 1 {
+                "sprig"
+            } else {
+                "sprigs"
+            };
+            let card = vec![container(
+                Color::from_rgb(34, 197, 94),
+                vec![
+                    text(lines.join("\n")),
+                    text(format!(
+                        "-# {sender_name} has {sender_remaining} Fresh Basil {sprig_word} left · Claim /daily for a free sprig every day."
+                    )),
+                ],
+            )];
+            ctx.defer().await?;
+            send_v2_deferred(
+                ctx,
+                card,
+                CreateAllowedMentions::new().users(vec![target.user.id]),
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn mode_description(mode: TomatoPlayMode) -> &'static str {
+    match mode {
+        TomatoPlayMode::Full => {
+            "You're in **🍅 Full Tomato Game** mode! You can throw & dodge tomatoes, duel, share `/basil`, join `/caprese`, and earn chat drops."
+        }
+        TomatoPlayMode::BasilOnly => {
+            "You're in **🌿 Basil Only (Cozy Mode)**! Nobody can splat or duel you, while you can still send & receive `/basil`, join `/caprese` Kitchen Rush, send `/give` gifts, and earn coins & Fresh Basil from chatting."
+        }
+        TomatoPlayMode::OptedOut => {
+            "You're **🛡️ Opted Out**. Nobody can toss tomatoes, send basil, gift items, or duel you, and chat drops are paused."
+        }
+    }
+}
+
+fn render_play_mode_card<'a>(
+    mode: TomatoPlayMode,
+    banner: Option<&str>,
+    ids: Option<(&str, &str, &str)>,
+) -> Vec<CreateComponent<'a>> {
+    let accent = match mode {
+        TomatoPlayMode::Full => Color::RED,
+        TomatoPlayMode::BasilOnly => Color::from_rgb(34, 197, 94),
+        TomatoPlayMode::OptedOut => Color::DARK_GREY,
+    };
+    let mut header = format!(
+        "## 🍅 Tomato Game Mode\n**Current setting:** {}",
+        mode.label()
+    );
+    if let Some(note) = banner {
+        header.push_str(&format!("\n> {note}"));
+    }
+    let mut children = vec![
+        text(header),
+        divider(),
+        text(format!(
+            "{}\n\n\
+             • **🍅 Full Game:** Tomatoes, dodges, duels, `/basil`, `/caprese`, and drops\n\
+             • **🌿 Basil Only (Cozy):** No splats or duels · Yes `/basil`, `/caprese`, `/give`, and cozy drops\n\
+             • **🛡️ Opted Out:** Everything completely paused",
+            mode_description(mode)
+        )),
+    ];
+
+    if let Some((full_id, basil_id, out_id)) = ids {
+        children.push(divider());
+        children.push(button_row(vec![
+            CreateButton::new(full_id.to_string())
+                .label("Full Game")
+                .emoji(unicode_emoji("🍅"))
+                .style(if mode == TomatoPlayMode::Full {
+                    ButtonStyle::Primary
+                } else {
+                    ButtonStyle::Secondary
+                })
+                .disabled(mode == TomatoPlayMode::Full),
+            CreateButton::new(basil_id.to_string())
+                .label("Basil Only (Cozy)")
+                .emoji(unicode_emoji("🌿"))
+                .style(if mode == TomatoPlayMode::BasilOnly {
+                    ButtonStyle::Success
+                } else {
+                    ButtonStyle::Secondary
+                })
+                .disabled(mode == TomatoPlayMode::BasilOnly),
+            CreateButton::new(out_id.to_string())
+                .label("Opt Out")
+                .emoji(unicode_emoji("🛡️"))
+                .style(if mode == TomatoPlayMode::OptedOut {
+                    ButtonStyle::Danger
+                } else {
+                    ButtonStyle::Secondary
+                })
+                .disabled(mode == TomatoPlayMode::OptedOut),
+        ]));
+        children.push(text(
+            "-# Buttons expire after 2m · Switch anytime with `/tomato-optout`.",
+        ));
+    } else {
+        children.push(text("-# Run `/tomato-optout` anytime to change your mode."));
+    }
+
+    vec![container(accent, children)]
+}
+
+/// Choose your Tomato Game mode: Full Game, Cozy Basil-Only, or Opted Out
+#[poise::command(slash_command, guild_only, rename = "tomato-optout")]
+pub async fn tomato_optout(
+    ctx: BotContext<'_>,
+    #[description = "Pick a play mode right away (or leave blank to choose with buttons)"]
+    mode: Option<PlayModeChoice>,
+) -> Result<(), BotError> {
+    if !ensure_configured_guild(ctx).await? {
+        return Ok(());
+    }
+    ctx.defer_ephemeral().await?;
+    let uid = ctx.author().id.get();
+    let state = ctx.data();
+
+    if let Some(choice) = mode {
+        let updated = db::tomato::set_play_mode(&state.pool, uid, choice.into()).await?;
+        let card = render_play_mode_card(updated, Some("✅ Play mode updated!"), None);
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
+    let mut current_mode = db::tomato::get_stats(&state.pool, uid)
+        .await?
+        .map(|s| s.play_mode())
+        .unwrap_or(TomatoPlayMode::Full);
+
+    let inv_id = ctx.id();
+    let full_id = format!("tmode_full_{inv_id}");
+    let basil_id = format!("tmode_basil_{inv_id}");
+    let out_id = format!("tmode_out_{inv_id}");
+
+    let card = render_play_mode_card(current_mode, None, Some((&full_id, &basil_id, &out_id)));
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+
+    let caller_id = ctx.author().id;
+    let (f_f, b_f, o_f) = (full_id.clone(), basil_id.clone(), out_id.clone());
+    let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .filter(move |i| {
+            let cid = i.data.custom_id.as_str();
+            cid == f_f || cid == b_f || cid == o_f
+        })
+        .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
+        .stream();
+
+    loop {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(MODE_PICKER_IDLE_SECS);
+        let click = tokio::select! {
+            _ = state.shutdown.cancelled() => None,
+            res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+        };
+        let Some(comp) = click else {
+            break;
+        };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
+        }
+        if comp.user.id != caller_id {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "Run `/tomato-optout` to manage your own play mode!",
+            );
+            continue;
+        }
+        let next_mode = if comp.data.custom_id == basil_id {
+            TomatoPlayMode::BasilOnly
+        } else if comp.data.custom_id == out_id {
+            TomatoPlayMode::OptedOut
+        } else {
+            TomatoPlayMode::Full
+        };
+        match db::tomato::set_play_mode(&state.pool, uid, next_mode).await {
+            Ok(saved) => {
+                current_mode = saved;
+                let updated = render_play_mode_card(
+                    current_mode,
+                    Some("✅ Play mode saved!"),
+                    Some((&full_id, &basil_id, &out_id)),
+                );
+                let _ =
+                    update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
+                        .await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to save tomato play mode");
+                spawn_ephemeral_click_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "Couldn't update your play mode right now. Try again in a moment!",
+                );
+            }
+        }
+    }
+
+    let final_card = render_play_mode_card(current_mode, None, None);
+    edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
+    Ok(())
+}

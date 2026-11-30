@@ -47,7 +47,7 @@ fn render_weekly_streak_bar(streak: i64) -> String {
     parts.join("")
 }
 
-/// Claim your starter pack of 5 Regular Tomatoes + 50 Tomato Coins.
+/// Claim your starter pack of 5 Regular Tomatoes + 2 Fresh Basil + 50 Tomato Coins.
 #[poise::command(slash_command, guild_only)]
 pub async fn claim(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !ensure_configured_guild(ctx).await? {
@@ -58,7 +58,7 @@ pub async fn claim(ctx: BotContext<'_>) -> Result<(), BotError> {
         db::tomato::claim_starter_tomatoes(&ctx.data().pool, ctx.author().id.get()).await?;
     let banner = if claimed {
         format!(
-            "🍅 Starter Pack Claimed! You got **5× Regular Tomatoes** and **{STARTER_COINS} Tomato Coins**!"
+            "🍅 Starter Pack Claimed! You got **5× Regular Tomatoes**, **2× 🌿 Fresh Basil**, and **{STARTER_COINS} Tomato Coins**!"
         )
     } else {
         "You already claimed your starter pack! Check your bag or hop into the shop below."
@@ -118,7 +118,7 @@ pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
             };
             let bal_word = if new_balance == 1 { "coin" } else { "coins" };
             let summary = format!(
-                "## ☀️ Daily Reward Claimed!\nYou picked up **{reward} Tomato Coins**{bonus_note}!\n\n\
+                "## ☀️ Daily Reward Claimed!\nYou picked up **{reward} Tomato Coins**{bonus_note} + **🌿 1× Fresh Basil**!\n\n\
                  🔥 **Daily Streak:** Day **{streak}** *(Best: {best_streak})*\n\
                  {weekly_line}\n\
                  💰 **Balance:** **{} {bal_word}**",
@@ -345,6 +345,7 @@ async fn run_wallet_hub(
             buy_pack: format!("bal_s_pack_{inv_id}"),
             buy_spicy: format!("bal_s_spi_{inv_id}"),
             buy_mystery: format!("bal_s_mys_{inv_id}"),
+            buy_basil: format!("bal_s_bas_{inv_id}"),
             buy_crate: format!("bal_s_crt_{inv_id}"),
             buy_lootbox: format!("bal_s_box_{inv_id}"),
             view_bag: Some(format!("bal_bag_{inv_id}")),
@@ -376,6 +377,7 @@ async fn run_wallet_hub(
         w.shop_ids.buy_pack.clone(),
         w.shop_ids.buy_spicy.clone(),
         w.shop_ids.buy_mystery.clone(),
+        w.shop_ids.buy_basil.clone(),
         w.shop_ids.buy_crate.clone(),
         w.shop_ids.buy_lootbox.clone(),
     ];
@@ -413,7 +415,9 @@ async fn run_wallet_hub(
             screen = HubScreen::Shop(None);
         } else if cid == w.bag_btns.claim_starter {
             let note = match db::tomato::claim_starter_tomatoes(&state.pool, uid).await {
-                Ok(true) => format!("🍅 Claimed **5 Regular Tomatoes + {STARTER_COINS} coins**!"),
+                Ok(true) => format!(
+                    "🍅 Claimed **5 Regular Tomatoes + 2 Fresh Basil + {STARTER_COINS} coins**!"
+                ),
                 Ok(false) => "You already claimed your starter pack.".to_string(),
                 Err(_) => "⚠️ Couldn't claim your starter pack right now.".to_string(),
             };
@@ -435,9 +439,11 @@ async fn run_wallet_hub(
                     ..
                 }) => match weekly_bonus_item {
                     Some(item) => format!(
-                        "☀️ Claimed **{reward} coins** (Day {streak}) + **7-Day Bonus {item}**!"
+                        "☀️ Claimed **{reward} coins** + **🌿 1× Fresh Basil** (Day {streak}) + **7-Day Bonus {item}**!"
                     ),
-                    None => format!("☀️ Claimed **{reward} coins** (Day {streak} streak)!"),
+                    None => format!(
+                        "☀️ Claimed **{reward} coins** + **🌿 1× Fresh Basil** (Day {streak} streak)!"
+                    ),
                 },
                 Ok(DailyClaimResult::OnCooldown {
                     next_available_unix,

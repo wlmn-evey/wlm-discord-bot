@@ -248,14 +248,15 @@ fn render_help_hub<'a>(
         "tomato" => (
             Color::RED,
             "## 🍅 Tomato Game",
-            "• `/claim` · Grab your free starter pack (5 Regular Tomatoes + 50 coins)\n\
-             • `/daily` · Claim daily coins (every 22h) + a free bonus box every 7 days\n\
-             • `/inventory` · Check your tomato bag, open lootboxes, or jump to the shop\n\
-             • `/tomato-shop` · Buy Tomato Umbrellas, Regular 3-Packs, and Mystery Tomatoes\n\
-             • `/lootbox [count]` · Open 1–25 lootboxes (guaranteed Golden every 15!)\n\
-             • `/tomato @member` · Toss a tomato at someone (watch for Perfect Catches & Throw Backs!)\n\
+            "• `/claim` · Grab your free starter pack (5 Regular Tomatoes + 2 Fresh Basil + 50 coins)\n\
+             • `/daily` · Claim daily coins + 1 Fresh Basil (every 22h) & a free bonus box every 7 days\n\
+             • `/inventory` · Check your bag, open lootboxes, or jump to `/tomato-shop`\n\
+             • `/tomato @member` · Toss a tomato (watch for Perfect Catches, Throw Backs & Caprese combos!)\n\
+             • `/basil @member` · Garnish a friend with Fresh Basil to share coins, clear splats & grant a +10c buff\n\
+             • `/caprese` · Start a 45-second co-op Caprese Kitchen Rush in chat for coins & Fresh Basil\n\
              • `/tomato-duel @member [wager]` · Challenge someone to a High-Noon Quick-Draw\n\
-             • Also: `/tomatostats` · `/tomatoleaderboard` · `/balance` · `/give` · `/tomato-info` · `/tomato-optout`"
+             • `/tomato-optout` · Switch between Full Game, Cozy Basil-Only mode, or Opted Out\n\
+             • Also: `/lootbox` · `/tomatostats` · `/tomatoleaderboard` · `/balance` · `/give` · `/tomato-info`"
                 .to_string(),
         ),
         "welcome" => (
@@ -328,7 +329,7 @@ fn render_help_hub<'a>(
             let mut sections: Vec<String> = vec![
                 "**🧭 Core & Profile:** `/pronouns` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
                 "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
-                "**🍅 Tomato Game:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/lootbox` · `/tomato` · `/tomato-duel` · `/tomatostats` · `/tomatoleaderboard`".into(),
+                "**🍅 Tomato Game:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/tomatostats` · `/tomatoleaderboard`".into(),
             ];
             if perms.is_ww {
                 sections.push(
