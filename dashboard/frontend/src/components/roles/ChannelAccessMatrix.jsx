@@ -66,6 +66,7 @@ function accessCellVisual(cell, channelKind) {
 export default function ChannelAccessMatrix({
   roles,
   channels,
+  conflicts = [],
   focusedRoleId,
   onClearFocusedRole,
   onSelectRoleHeader,
@@ -77,6 +78,21 @@ export default function ChannelAccessMatrix({
   const [onlyOverwrites, setOnlyOverwrites] = useState(false);
   const [onlyRestricted, setOnlyRestricted] = useState(false);
   const [collapsedCategories, setCollapsedCategories] = useState(() => new Set());
+
+  const cellConflictMap = useMemo(() => {
+    const map = new Map();
+    for (const c of conflicts) {
+      if (!c.channel_id || c.severity === 'info') continue;
+      for (const rid of c.role_ids || []) {
+        const key = `${c.channel_id}:${rid}`;
+        const prev = map.get(key);
+        if (!prev || (prev.severity !== 'error' && c.severity === 'error')) {
+          map.set(key, c);
+        }
+      }
+    }
+    return map;
+  }, [conflicts]);
 
   const visibleRoles = useMemo(() => {
     if (focusedRoleId) {
@@ -301,6 +317,12 @@ export default function ChannelAccessMatrix({
             <span className="w-2 h-2 rounded-full bg-indigo-400 inline-block" />
             Explicit channel overwrite
           </span>
+          {cellConflictMap.size > 0 && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-red-400 inline-block" />
+              Permission conflict
+            </span>
+          )}
         </div>
         <span className="text-gray-400">
           Click any cell to inspect or edit channel overwrites · Roles ordered highest → lowest
@@ -464,6 +486,7 @@ export default function ChannelAccessMatrix({
                             {visibleRoles.map((role) => {
                               const cell = ch.access?.[role.id];
                               const vis = accessCellVisual(cell, ch.kind);
+                              const cellConflict = cellConflictMap.get(`${ch.id}:${role.id}`);
                               return (
                                 <td
                                   key={role.id}
@@ -474,10 +497,26 @@ export default function ChannelAccessMatrix({
                                     onClick={() => onSelectCell(ch, role, cell)}
                                     title={`#${ch.name} · ${role.name}: ${vis.title}${
                                       cell?.has_explicit_overwrite ? ' (explicit overwrite)' : ''
+                                    }${cellConflict ? ` · ⚠ ${cellConflict.title}` : ''}`}
+                                    className={`relative w-full px-2 py-1 rounded-md border text-[11px] font-medium transition ${vis.cls} ${
+                                      cellConflict?.severity === 'error'
+                                        ? 'ring-1 ring-red-400/70'
+                                        : cellConflict
+                                        ? 'ring-1 ring-amber-400/60'
+                                        : ''
                                     }`}
-                                    className={`relative w-full px-2 py-1 rounded-md border text-[11px] font-medium transition ${vis.cls}`}
                                   >
                                     {vis.text}
+                                    {cellConflict && (
+                                      <span
+                                        className={`absolute top-1 left-1 w-1.5 h-1.5 rounded-full ${
+                                          cellConflict.severity === 'error'
+                                            ? 'bg-red-400'
+                                            : 'bg-amber-400'
+                                        }`}
+                                        aria-label="Permission conflict"
+                                      />
+                                    )}
                                     {cell?.has_explicit_overwrite && (
                                       <span
                                         className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-indigo-400"

@@ -101,15 +101,18 @@ export const PAGE_GUIDES = {
   },
   'roles-permissions': {
     title: 'How Roles & Permissions Work',
-    tagline: 'See every role priority, color override order, and channel access rule in one bird’s-eye chart.',
+    tagline: 'Audit permission conflicts, simulate multi-role cascades, and manage role priorities and channel overwrites in one place.',
     whatYouCanDo: [
       'Scan the Channel Access Matrix to spot which roles can chat, read-only, or cannot see each channel across every category.',
-      'Click any cell in the matrix to inspect how Discord calculated that access and (for Admins) adjust Allow / Inherit / Deny overwrites.',
-      'Switch to Role Priority & Hierarchy to drag or nudge roles above or below each other so cosmetic colors like 🍅 Splatted behave as expected.',
+      'Open Conflict Check to catch Allow-vs-Deny role clashes, Waiting Room leaks, exposed staff log channels, missing prerequisites, and hierarchy issues — with one-click fix guidance.',
+      'Use the Rules Cascade Visualizer to test any combination of roles (or real server member mixes) against a channel and verify whether the mix achieves your desired outcome.',
+      'Open User Debugger to search any individual member, spot conflicting roles, direct per-member channel overwrites, or active timeouts, and preview what-if role changes safely.',
+      'Switch to Role Priority & Hierarchy to drag or nudge roles above or below each other so cosmetic colors like 🍅 Splatted and moderation rank behave as expected.',
     ],
     safetyNotes: [
+      'In Discord, role hierarchy order controls username color and moderation rank — it does NOT control channel permissions. For channel overwrites, an explicit Allow on any role always overrides an explicit Deny on another role.',
       'Discord always prevents the bot from moving roles at or above the bot’s own highest role (shown by the Bot Hierarchy Ceiling line).',
-      'Keep temporary cosmetic roles like 🍅 Splatted below Moderator and Welcome Wagon roles so staff moderation hierarchy is never affected.',
+      'Testing role mixes in the Rules Cascade Visualizer is 100% read-only. Changes only go to Discord when you explicitly click Save in the overwrite modal or priority manager.',
       'Every role priority or channel permission change made here is recorded in the bot’s moderation audit log.',
     ],
     discordCommands: [

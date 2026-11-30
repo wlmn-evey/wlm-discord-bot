@@ -10,6 +10,8 @@ mod members;
 mod moderation;
 mod overview;
 mod roles;
+mod roles_audit;
+mod roles_member;
 mod sam;
 mod warnings;
 mod welcome_wagon;
@@ -64,6 +66,17 @@ pub use roles::{
     UpdateRolePositionsResponse, compute_role_channel_access, delete_channel_role_overwrite,
     get_roles_matrix, update_channel_role_overwrite, update_role_positions,
     validate_channel_overwrite_bits, validate_role_position_updates,
+};
+pub use roles_audit::{
+    AuditContext, ConflictFixDto, MultiRoleCascadeResult, PermissionConflictDto, RoleComboDto,
+    audit_roles_and_permissions, compute_multi_role_channel_cascade, summarize_member_role_combos,
+};
+pub use roles_member::{
+    MemberAuditContext, MemberAuditReport, MemberChannelAuditInput, MemberChannelCascadeResult,
+    MemberChannelPermissionDto, MemberPermissionsProfileDto, MemberPermissionsResponse,
+    RoleMemberLookupDto, RoleMemberSearchQuery, RoleMemberSearchResponse,
+    compute_member_channel_cascade, evaluate_and_audit_member, get_member_permissions,
+    search_roles_members, timeout_stripped_permissions,
 };
 pub use sam::{
     SamChannelHistoryResponse, SamChannelReportDto, SamHistoryQuery, SamHistoryResponse,

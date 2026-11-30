@@ -1,29 +1,61 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   ArrowPathIcon,
+  ArrowsRightLeftIcon,
   BarsArrowUpIcon,
   ExclamationTriangleIcon,
+  ShieldExclamationIcon,
   TableCellsIcon,
+  UserCircleIcon,
 } from '@heroicons/react/24/outline';
 import PageGuideLayout from '../components/PageGuideLayout';
 import ChannelAccessMatrix from '../components/roles/ChannelAccessMatrix';
 import ChannelOverwriteModal from '../components/roles/ChannelOverwriteModal';
+import PermissionConflictChecker from '../components/roles/PermissionConflictChecker';
 import RolePriorityManager from '../components/roles/RolePriorityManager';
+import RulesCascadeVisualizer from '../components/roles/RulesCascadeVisualizer';
+import UserPermissionsVisualizer from '../components/roles/UserPermissionsVisualizer';
+import { TEXT_OVERWRITE_PERMS, VOICE_OVERWRITE_PERMS } from '../components/roles/permissionDefs';
+import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch } from '../api';
 
-export default function RolesPermissions({ onDirtyChange }) {
+const PERM_LABEL_TO_KEY = new Map(
+  [...TEXT_OVERWRITE_PERMS, ...VOICE_OVERWRITE_PERMS].map((p) => [p.label.toLowerCase(), p.key])
+);
+
+export default function RolesPermissions({ user, onDirtyChange }) {
   const toast = useToast();
   const { refreshMetadata } = useGuildMetadata();
+  const { openDossier } = useDossier();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlUserId = searchParams.get('user');
+
+  const canOpenDossier =
+    !user?.capabilities || user.capabilities.is_admin || user.capabilities.is_moderator;
 
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
-  const [activeTab, setActiveTab] = useState('matrix');
+  const [activeTab, setActiveTab] = useState(() => (urlUserId ? 'user' : 'matrix'));
   const [focusedRoleId, setFocusedRoleId] = useState(null);
   const [selectedCell, setSelectedCell] = useState(null);
+  const [debugUserId, setDebugUserId] = useState(urlUserId || null);
+  const [cascadeSeed, setCascadeSeed] = useState({
+    channelId: null,
+    roleIds: null,
+    permKey: null,
+  });
+
+  useEffect(() => {
+    if (urlUserId) {
+      setDebugUserId(urlUserId);
+      setActiveTab('user');
+    }
+  }, [urlUserId]);
 
   const loadMatrix = useCallback(async ({ silent = false } = {}) => {
     try {
@@ -46,6 +78,8 @@ export default function RolesPermissions({ onDirtyChange }) {
 
   const roles = useMemo(() => data?.roles || [], [data]);
   const channels = useMemo(() => data?.channels || [], [data]);
+  const conflicts = useMemo(() => data?.conflicts || [], [data]);
+  const roleCombos = useMemo(() => data?.role_combos || [], [data]);
 
   const stats = useMemo(() => {
     const contentChannels = channels.filter((c) => c.kind !== 'category');
@@ -58,6 +92,14 @@ export default function RolesPermissions({ onDirtyChange }) {
       const count = Object.values(ch.access || {}).filter((a) => a.has_explicit_overwrite).length;
       return acc + count;
     }, 0);
+    let conflictErrors = 0;
+    let conflictWarnings = 0;
+    let conflictInfo = 0;
+    for (const c of conflicts) {
+      if (c.severity === 'error') conflictErrors += 1;
+      else if (c.severity === 'warning') conflictWarnings += 1;
+      else conflictInfo += 1;
+    }
     return {
       totalRoles: roles.length,
       staffRoles,
@@ -65,8 +107,12 @@ export default function RolesPermissions({ onDirtyChange }) {
       contentChannels: contentChannels.length,
       categories: categories.length,
       customOverwrites,
+      conflictErrors,
+      conflictWarnings,
+      conflictInfo,
+      actionableConflicts: conflictErrors + conflictWarnings,
     };
-  }, [roles, channels]);
+  }, [roles, channels, conflicts]);
 
   const handleSavePositions = async (positions) => {
     try {
@@ -120,13 +166,68 @@ export default function RolesPermissions({ onDirtyChange }) {
     }
   };
 
+  const handleSwitchTab = (tab) => {
+    setActiveTab(tab);
+    if (tab !== 'user' && searchParams.has('user')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('user');
+      setSearchParams(next, { replace: true });
+    }
+  };
+
   const handleInspectRoleInMatrix = (roleId) => {
     setFocusedRoleId(roleId);
-    setActiveTab('matrix');
+    handleSwitchTab('matrix');
   };
 
   const handleToggleRoleHeader = (roleId) => {
     setFocusedRoleId((prev) => (prev === roleId ? null : roleId));
+  };
+
+  const handleInspectInCascade = ({ channelId, roleIds, permName, permKey }) => {
+    const resolvedPermKey =
+      permKey || (permName ? PERM_LABEL_TO_KEY.get(permName.toLowerCase()) || null : null);
+    setCascadeSeed({
+      channelId: channelId || null,
+      roleIds: roleIds && roleIds.length > 0 ? roleIds : null,
+      permKey: resolvedPermKey,
+    });
+    handleSwitchTab('cascade');
+  };
+
+  const handleApplyFixAction = (fix) => {
+    if (!fix) return;
+    if (fix.action_kind === 'open_priorities') {
+      handleSwitchTab('priorities');
+      return;
+    }
+    if (fix.action_kind === 'open_cascade') {
+      handleInspectInCascade({ channelId: fix.channel_id });
+      return;
+    }
+    if (fix.action_kind === 'open_overwrite' && fix.channel_id && fix.role_id) {
+      const ch = channels.find((c) => c.id === fix.channel_id);
+      const role = roles.find((r) => r.id === fix.role_id);
+      const access = ch?.access?.[fix.role_id];
+      if (!ch || !role || !access) {
+        toast.error('Could not find that channel or role in the current matrix snapshot.');
+        return;
+      }
+      setSelectedCell({
+        channel: ch,
+        role,
+        access,
+        suggestedFix:
+          fix.suggested_allow != null && fix.suggested_deny != null
+            ? {
+                label: fix.label,
+                detail: fix.detail,
+                allow: fix.suggested_allow,
+                deny: fix.suggested_deny,
+              }
+            : null,
+      });
+    }
   };
 
   const botTopRole = roles.find((r) => r.id === data?.bot_top_role_id) || null;
@@ -135,7 +236,7 @@ export default function RolesPermissions({ onDirtyChange }) {
     <PageGuideLayout
       pageKey="roles-permissions"
       title="Roles & Permissions"
-      subtitle="Bird's-eye view of every role's priority, color hierarchy, and channel access across your Discord server."
+      subtitle="Bird's-eye view of role priorities, channel access, automated conflict checks, and Discord's permission cascade."
       actions={
         <button
           type="button"
@@ -176,7 +277,7 @@ export default function RolesPermissions({ onDirtyChange }) {
       ) : (
         <div className="space-y-5">
           {/* Summary KPI Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4">
               <div className="text-xs text-gray-400">Server Roles</div>
               <div className="text-2xl font-bold text-white mt-1">{stats.totalRoles}</div>
@@ -196,12 +297,43 @@ export default function RolesPermissions({ onDirtyChange }) {
             </div>
             <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4">
               <div className="text-xs text-gray-400">Channel Overwrites</div>
-              <div className="text-2xl font-bold text-indigo-300 mt-1">{stats.customOverwrites}</div>
+              <div className="text-2xl font-bold text-indigo-300 mt-1">
+                {stats.customOverwrites}
+              </div>
               <div className="text-[11px] text-gray-400 mt-1">
                 Explicit role overrides active
               </div>
             </div>
-            <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4">
+            <button
+              type="button"
+              onClick={() => setActiveTab('conflicts')}
+              className={`text-left rounded-xl p-4 border transition ${
+                stats.conflictErrors > 0
+                  ? 'bg-red-950/35 border-red-600/50 hover:border-red-500'
+                  : stats.conflictWarnings > 0
+                  ? 'bg-amber-950/30 border-amber-600/50 hover:border-amber-500'
+                  : 'bg-gray-800/80 border-gray-700 hover:border-emerald-500/50'
+              }`}
+            >
+              <div className="text-xs text-gray-400">Conflict Check</div>
+              <div
+                className={`text-2xl font-bold mt-1 ${
+                  stats.conflictErrors > 0
+                    ? 'text-red-300'
+                    : stats.conflictWarnings > 0
+                    ? 'text-amber-300'
+                    : 'text-emerald-300'
+                }`}
+              >
+                {stats.actionableConflicts === 0 ? 'Clear' : stats.actionableConflicts}
+              </div>
+              <div className="text-[11px] text-gray-300 mt-1">
+                {stats.conflictErrors} {stats.conflictErrors === 1 ? 'error' : 'errors'} ·{' '}
+                {stats.conflictWarnings} {stats.conflictWarnings === 1 ? 'warning' : 'warnings'}
+                {stats.conflictInfo > 0 ? ` · ${stats.conflictInfo} hygiene` : ''}
+              </div>
+            </button>
+            <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4 col-span-2 lg:col-span-1">
               <div className="text-xs text-gray-400">Bot Hierarchy Ceiling</div>
               <div className="text-sm font-bold text-white mt-1.5 truncate">
                 {botTopRole ? `@${botTopRole.name}` : 'Unknown'}
@@ -232,7 +364,7 @@ export default function RolesPermissions({ onDirtyChange }) {
           <div className="flex flex-wrap items-center gap-2 border-b border-gray-800 pb-3">
             <button
               type="button"
-              onClick={() => setActiveTab('matrix')}
+              onClick={() => handleSwitchTab('matrix')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'matrix'
                   ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
@@ -244,7 +376,58 @@ export default function RolesPermissions({ onDirtyChange }) {
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('priorities')}
+              onClick={() => handleSwitchTab('conflicts')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
+                activeTab === 'conflicts'
+                  ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
+                  : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
+              }`}
+            >
+              <ShieldExclamationIcon className="h-4 w-4" />
+              Conflict Check
+              {stats.actionableConflicts > 0 ? (
+                <span
+                  className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                    stats.conflictErrors > 0
+                      ? 'bg-red-500/25 text-red-200 border-red-500/45'
+                      : 'bg-amber-500/25 text-amber-200 border-amber-500/45'
+                  }`}
+                >
+                  {stats.actionableConflicts}
+                </span>
+              ) : (
+                <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-500/40">
+                  ✓
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchTab('cascade')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
+                activeTab === 'cascade'
+                  ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
+                  : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
+              }`}
+            >
+              <ArrowsRightLeftIcon className="h-4 w-4" />
+              Rules Cascade Visualizer
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchTab('user')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
+                activeTab === 'user'
+                  ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
+                  : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
+              }`}
+            >
+              <UserCircleIcon className="h-4 w-4" />
+              User Debugger
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchTab('priorities')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'priorities'
                   ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
@@ -261,16 +444,63 @@ export default function RolesPermissions({ onDirtyChange }) {
             </button>
           </div>
 
-          {activeTab === 'matrix' ? (
+          {activeTab === 'matrix' && (
             <ChannelAccessMatrix
               roles={roles}
               channels={channels}
+              conflicts={conflicts}
               focusedRoleId={focusedRoleId}
               onClearFocusedRole={() => setFocusedRoleId(null)}
               onSelectRoleHeader={handleToggleRoleHeader}
-              onSelectCell={(channel, role, access) => setSelectedCell({ channel, role, access })}
+              onSelectCell={(channel, role, access) =>
+                setSelectedCell({ channel, role, access, suggestedFix: null })
+              }
             />
-          ) : (
+          )}
+
+          {activeTab === 'conflicts' && (
+            <PermissionConflictChecker
+              conflicts={conflicts}
+              roles={roles}
+              actorCanEdit={Boolean(data.actor_can_edit)}
+              onApplyFixAction={handleApplyFixAction}
+              onInspectInCascade={handleInspectInCascade}
+              onOpenPriorities={() => setActiveTab('priorities')}
+            />
+          )}
+
+          {activeTab === 'cascade' && (
+            <RulesCascadeVisualizer
+              roles={roles}
+              channels={channels}
+              roleCombos={roleCombos}
+              botTopPosition={data.bot_top_position}
+              botCanManageRoles={data.bot_can_manage_roles}
+              initialChannelId={cascadeSeed.channelId}
+              initialRoleIds={cascadeSeed.roleIds}
+              initialPermKey={cascadeSeed.permKey}
+              onApplyFixAction={handleApplyFixAction}
+              onOpenPriorities={() => handleSwitchTab('priorities')}
+            />
+          )}
+
+          {activeTab === 'user' && (
+            <UserPermissionsVisualizer
+              roles={roles}
+              channels={channels}
+              botTopPosition={data.bot_top_position}
+              botCanManageRoles={data.bot_can_manage_roles}
+              actorCanEdit={Boolean(data.actor_can_edit)}
+              canOpenDossier={canOpenDossier}
+              initialUserId={debugUserId}
+              onOpenDossier={(uid, name) => openDossier(uid, name)}
+              onApplyFixAction={handleApplyFixAction}
+              onInspectInCascade={handleInspectInCascade}
+              onOpenPriorities={() => handleSwitchTab('priorities')}
+            />
+          )}
+
+          {activeTab === 'priorities' && (
             <RolePriorityManager
               roles={roles}
               totalContentChannels={stats.contentChannels}
@@ -291,11 +521,14 @@ export default function RolesPermissions({ onDirtyChange }) {
         open={Boolean(selectedCell)}
         channel={selectedCell?.channel}
         role={selectedCell?.role}
+        roles={roles}
         access={selectedCell?.access}
+        suggestedFix={selectedCell?.suggestedFix || null}
         canEdit={Boolean(data?.actor_can_edit)}
         onClose={() => setSelectedCell(null)}
         onSave={handleSaveOverwrite}
         onReset={handleResetOverwrite}
+        onInspectCascade={handleInspectInCascade}
       />
     </PageGuideLayout>
   );

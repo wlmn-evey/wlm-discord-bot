@@ -11,6 +11,10 @@ use serenity::model::permissions::Permissions;
 use tracing::{info, warn};
 
 use crate::api::auth::{AdminAuth, ApiError, StaffAuth, StaffSession};
+use crate::api::routes::roles_audit::{
+    AuditContext, PermissionConflictDto, RoleComboDto, audit_roles_and_permissions,
+    summarize_member_role_combos,
+};
 use crate::bot::tomato_game::{GuildRoleRankInfo, compute_target_splatted_role_position};
 use crate::db;
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
@@ -248,6 +252,8 @@ pub struct RoleMatrixResponse {
     pub hidden_channel_count: usize,
     pub roles: Vec<MatrixRoleDto>,
     pub channels: Vec<MatrixChannelDto>,
+    pub conflicts: Vec<PermissionConflictDto>,
+    pub role_combos: Vec<RoleComboDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -478,12 +484,34 @@ pub async fn get_roles_matrix(
                 .map(|(pos, rev, _)| (pos, rev))
         };
 
-        // Count cached members per role.
+        // Count cached members per role, pairwise overlaps, and real multi-role stacks.
         let mut role_member_counts: HashMap<RoleId, usize> = HashMap::new();
+        let mut role_pair_counts: HashMap<(String, String), usize> = HashMap::new();
+        let mut member_role_sets: Vec<Vec<String>> = Vec::new();
         let total_cached_members = guild.members.len();
         for member in guild.members.iter() {
             for rid in &member.roles {
                 *role_member_counts.entry(*rid).or_insert(0) += 1;
+            }
+            if !member.user.bot() && member.roles.len() >= 2 {
+                let mut ids: Vec<String> = member
+                    .roles
+                    .iter()
+                    .filter(|rid| **rid != everyone_role_id)
+                    .map(|rid| rid.get().to_string())
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                if ids.len() >= 2 {
+                    for i in 0..ids.len() {
+                        for j in (i + 1)..ids.len() {
+                            *role_pair_counts
+                                .entry((ids[i].clone(), ids[j].clone()))
+                                .or_insert(0) += 1;
+                        }
+                    }
+                    member_role_sets.push(ids);
+                }
             }
         }
 
@@ -719,21 +747,68 @@ pub async fn get_roles_matrix(
             })
             .collect();
 
+        let bot_top_role_id_str = bot_top_role_id.map(|r| r.get().to_string());
+        let bot_top_pos_opt = bot_top.map(|(pos, _, _)| pos);
+        let splatted_role_id_str = splatted_role_id_u64.map(|id| id.to_string());
+        let waiting_room_role_id_str = state
+            .config
+            .approval_unapproved_role_id
+            .map(|id| id.to_string());
+        let waiting_room_channel_id_str = state
+            .config
+            .approval_waiting_room_channel_id
+            .map(|id| id.to_string());
+        let member_role_id_str = state
+            .config
+            .approval_member_role_id
+            .map(|id| id.to_string());
+
+        let mut sensitive_channel_ids = Vec::new();
+        if let Some(cid) = state.config.mod_log_channel_id {
+            sensitive_channel_ids.push((cid.to_string(), "Mod Log channel".to_string()));
+        }
+        if let Some(cid) = state.config.flag_alert_channel_id {
+            sensitive_channel_ids.push((cid.to_string(), "Flag Alert channel".to_string()));
+        }
+        if let Some(cid) = state.config.welcome_wagon_report_channel_id {
+            sensitive_channel_ids
+                .push((cid.to_string(), "Welcome Wagon Report channel".to_string()));
+        }
+
+        let audit_ctx = AuditContext {
+            roles: &roles_out,
+            channels: &channels_out,
+            bot_top_role_id: bot_top_role_id_str.as_deref(),
+            bot_top_position: bot_top_pos_opt,
+            bot_can_manage_roles,
+            splatted_role_id: splatted_role_id_str.as_deref(),
+            recommended_splatted_position,
+            waiting_room_role_id: waiting_room_role_id_str.as_deref(),
+            waiting_room_channel_id: waiting_room_channel_id_str.as_deref(),
+            member_role_id: member_role_id_str.as_deref(),
+            sensitive_channel_ids,
+            role_pair_counts: &role_pair_counts,
+        };
+        let conflicts = audit_roles_and_permissions(&audit_ctx);
+        let role_combos = summarize_member_role_combos(&member_role_sets, 10);
+
         RoleMatrixResponse {
             bot_connected: true,
             guild_id: Some(gid.to_string()),
             guild_name: Some(guild.name.to_string()),
-            bot_top_role_id: bot_top_role_id.map(|r| r.get().to_string()),
-            bot_top_position: bot_top.map(|(pos, _, _)| pos),
+            bot_top_role_id: bot_top_role_id_str,
+            bot_top_position: bot_top_pos_opt,
             bot_can_manage_roles,
             bot_can_manage_channels,
             actor_can_edit,
             actor_top_position: actor_top_rank.map(|(pos, _)| pos),
-            splatted_role_id: splatted_role_id_u64.map(|id| id.to_string()),
+            splatted_role_id: splatted_role_id_str,
             recommended_splatted_position,
             hidden_channel_count: guild.obfuscated_channels.len(),
             roles: roles_out,
             channels: channels_out,
+            conflicts,
+            role_combos,
         }
     });
 
@@ -756,6 +831,8 @@ fn offline_matrix_response(guild_id: Option<u64>, actor_can_edit: bool) -> RoleM
         hidden_channel_count: 0,
         roles: vec![],
         channels: vec![],
+        conflicts: vec![],
+        role_combos: vec![],
     }
 }
 
