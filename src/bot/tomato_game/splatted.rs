@@ -2,12 +2,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use poise::serenity_prelude as serenity;
-use serenity::{
-    Color, CreateAllowedMentions, EditRole, Guild, GuildId, Permissions, Role, RoleId, UserId,
-};
+use serenity::{Color, EditRole, Guild, GuildId, Permissions, Role, RoleId, UserId};
 use tracing::{info, warn};
 
-use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
+use crate::bot::busy::send_ephemeral_with_share;
+use crate::bot::ui::{button_row, container, divider, safe_v2_text, text};
 use crate::bot::{BotContext, BotError};
 use crate::config::AppConfig;
 use crate::db;
@@ -500,7 +499,7 @@ pub async fn splatted(ctx: BotContext<'_>) -> Result<(), BotError> {
     if !ensure_configured_guild(ctx).await? {
         return Ok(());
     }
-    ctx.defer().await?;
+    ctx.defer_ephemeral().await?;
 
     let now = Utc::now();
     let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -547,15 +546,22 @@ pub async fn splatted(ctx: BotContext<'_>) -> Result<(), BotError> {
         format!("## 🍅 Currently Splatted ({count} {member_word})")
     };
 
-    let card = vec![container(
-        accent,
-        vec![
-            text(heading),
+    send_ephemeral_with_share(ctx, "Share List", |share_btn, shared_by| {
+        let mut children = vec![
+            text(heading.clone()),
             divider(),
-            text(body),
+            text(body.clone()),
             text("-# Use `/basil @member` to wipe someone clean for a +5 coin cleanup hero bonus!"),
-        ],
-    )];
-    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        ];
+        if let Some(footer) = shared_by {
+            children.push(text(footer.to_string()));
+        }
+        if let Some(btn) = share_btn {
+            children.push(divider());
+            children.push(button_row(vec![btn]));
+        }
+        vec![container(accent, children)]
+    })
+    .await?;
     Ok(())
 }

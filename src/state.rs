@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,14 @@ pub struct AppState {
     pub waiting_room_greetings: Arc<DashMap<u64, (u64, u64, Instant)>>,
     /// Rate-limits proactive grace-window DMs when an approved member removes their pronouns.
     pub pronoun_warning_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Rolling 60-second human message window `(timestamp, author_id)` per channel for busy-awareness.
+    pub channel_activity: Arc<DashMap<u64, VecDeque<(Instant, u64)>>>,
+    /// Per-channel cooldown throttling passive 1-line celebrations in busy channels.
+    pub busy_notice_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Per-channel breather between `/tomato` throws while a channel is very busy.
+    pub busy_tomato_channel_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Per-user cooldown for clicking `📢 Share in Chat` from private info cards.
+    pub share_cooldowns: Arc<DashMap<u64, Instant>>,
 }
 
 impl AppState {
@@ -123,6 +132,10 @@ impl AppState {
             recent_bot_ban_events: Arc::new(DashMap::new()),
             waiting_room_greetings: Arc::new(DashMap::new()),
             pronoun_warning_cooldowns: Arc::new(DashMap::new()),
+            channel_activity: Arc::new(DashMap::new()),
+            busy_notice_cooldowns: Arc::new(DashMap::new()),
+            busy_tomato_channel_cooldowns: Arc::new(DashMap::new()),
+            share_cooldowns: Arc::new(DashMap::new()),
         }
     }
 

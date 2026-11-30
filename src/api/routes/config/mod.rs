@@ -1,8 +1,9 @@
+mod types;
+
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use regex::RegexBuilder;
-use serde::{Deserialize, Serialize};
 use serenity::model::channel::ChannelType;
 use serenity::model::id::{ChannelId, GuildId, RoleId};
 use tracing::info;
@@ -14,92 +15,8 @@ use crate::db::settings::UpdateGuildSettings;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 use crate::state::AppState;
 
-use super::{default_true, internal_db_error, parse_optional_snowflake, validate_snowflake_vec};
-
-#[derive(Debug, Serialize)]
-pub struct ConfigResponse {
-    pub guild_id: Option<String>,
-    pub welcome_graduation_threshold: i64,
-    pub welcome_wagon_report_channel_id: Option<String>,
-    pub welcome_celebration_channel_id: Option<String>,
-    pub pronoun_regex: String,
-    pub pronoun_format_hint: Option<String>,
-    pub mod_log_channel_id: Option<String>,
-    pub flag_alert_channel_id: Option<String>,
-    pub level_up_channel_id: Option<String>,
-    pub level_up_announcements: bool,
-    pub sam_excluded_channel_ids: Vec<String>,
-    pub sam_excluded_category_ids: Vec<String>,
-    pub sam_report_channel_id: Option<String>,
-    pub sam_digest_cadence: String,
-    pub xp_excluded_channel_ids: Vec<String>,
-    pub xp_excluded_category_ids: Vec<String>,
-    pub tomato_splatted_role_id: Option<String>,
-    pub tomato_splatted_role_disabled: bool,
-    pub oauth_configured: bool,
-    pub session_secret_ephemeral: bool,
-    pub updated_at: Option<String>,
-    pub approval_waiting_room_channel_id: Option<String>,
-    pub approval_unapproved_role_id: Option<String>,
-    pub approval_member_role_id: Option<String>,
-    pub welcome_wagon_role_id: Option<String>,
-    pub welcome_new_in_town_role_id: Option<String>,
-    pub flag_moderator_role_ids: Vec<String>,
-    pub flag_notify_user_ids: Vec<String>,
-}
-
-/// 3-state JSON patch field that distinguishes an omitted key (`Missing`),
-/// an explicit `null` (`Null`), and a provided value (`Value`).
-#[derive(Debug, Default)]
-pub enum PatchField<T> {
-    #[default]
-    Missing,
-    Null,
-    Value(T),
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Option::<T>::deserialize(deserializer).map(|opt| match opt {
-            Some(v) => PatchField::Value(v),
-            None => PatchField::Null,
-        })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ConfigUpdateRequest {
-    pub welcome_graduation_threshold: i64,
-    #[serde(default)]
-    pub welcome_wagon_report_channel_id: PatchField<String>,
-    #[serde(default)]
-    pub welcome_celebration_channel_id: PatchField<String>,
-    pub pronoun_regex: String,
-    #[serde(default)]
-    pub pronoun_format_hint: PatchField<String>,
-    #[serde(default)]
-    pub mod_log_channel_id: PatchField<String>,
-    #[serde(default)]
-    pub flag_alert_channel_id: PatchField<String>,
-    #[serde(default)]
-    pub level_up_channel_id: PatchField<String>,
-    #[serde(default = "default_true")]
-    pub level_up_announcements: bool,
-    #[serde(default)]
-    pub sam_excluded_channel_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub sam_excluded_category_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub sam_report_channel_id: PatchField<String>,
-    #[serde(default)]
-    pub sam_digest_cadence: Option<String>,
-    #[serde(default)]
-    pub xp_excluded_channel_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub xp_excluded_category_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub tomato_splatted_role_id: PatchField<String>,
-}
+use super::{internal_db_error, parse_optional_snowflake, validate_snowflake_vec};
+pub use types::{ConfigResponse, ConfigUpdateRequest, PatchField};
 
 fn sorted_id_strings(ids: impl IntoIterator<Item = u64>) -> Vec<String> {
     let mut v: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
@@ -181,6 +98,10 @@ pub async fn get_config(
         .as_ref()
         .map(|s| s.level_up_announcements)
         .unwrap_or(true);
+    let level_up_overflow_only = db_settings
+        .as_ref()
+        .map(|s| s.level_up_overflow_only)
+        .unwrap_or(false);
 
     let sam_excluded_channel_ids = db_settings
         .as_ref()
@@ -198,6 +119,14 @@ pub async fn get_config(
         .as_ref()
         .map(|s| sorted_id_strings(s.excluded_xp_categories()))
         .unwrap_or_default();
+    let busy_exempt_channel_ids = db_settings
+        .as_ref()
+        .map(|s| sorted_id_strings(s.busy_exempt_channels()))
+        .unwrap_or_default();
+    let busy_exempt_category_ids = db_settings
+        .as_ref()
+        .map(|s| sorted_id_strings(s.busy_exempt_categories()))
+        .unwrap_or_default();
 
     let sam_report_channel_id = db_settings
         .as_ref()
@@ -208,6 +137,10 @@ pub async fn get_config(
         .as_ref()
         .map(|s| s.sam_digest_cadence_str().to_string())
         .unwrap_or_else(|| "off".to_string());
+    let busy_mode = db_settings
+        .as_ref()
+        .map(|s| s.busy_mode_str().to_string())
+        .unwrap_or_else(|| "balanced".to_string());
 
     let tomato_splatted_role_disabled = db_settings
         .as_ref()
@@ -230,6 +163,7 @@ pub async fn get_config(
         flag_alert_channel_id,
         level_up_channel_id,
         level_up_announcements,
+        level_up_overflow_only,
         sam_excluded_channel_ids,
         sam_excluded_category_ids,
         sam_report_channel_id,
@@ -238,6 +172,9 @@ pub async fn get_config(
         xp_excluded_category_ids,
         tomato_splatted_role_id,
         tomato_splatted_role_disabled,
+        busy_mode,
+        busy_exempt_channel_ids,
+        busy_exempt_category_ids,
         oauth_configured: state.config.oauth_configured(),
         session_secret_ephemeral: state
             .config
@@ -377,6 +314,7 @@ pub async fn update_config(
         "SAM digest channel ID",
         existing.as_ref().and_then(|s| s.sam_report_channel_id),
     )?;
+
     // Special 3-way semantics for `tomato_splatted_role_id`:
     // Missing -> preserve, Value("auto" | "") -> auto-create mode (cleared flag removed),
     // Null -> explicitly disabled (cleared flag set), Value("<id>") -> specific cosmetic role.
@@ -422,6 +360,7 @@ pub async fn update_config(
             ));
         }
     }
+
     let sam_digest_cadence = match payload.sam_digest_cadence.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(val @ ("off" | "daily" | "weekly" | "alerts_only")) => Some(val.to_string()),
@@ -442,6 +381,17 @@ pub async fn update_config(
             "Choose a SAM digest channel before enabling a scheduled SAM digest cadence.",
         ));
     }
+
+    let busy_mode = match payload.busy_mode.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(val @ ("off" | "gentle" | "balanced" | "strict")) => Some(val.to_string()),
+        Some(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Busy-awareness mode must be 'off', 'gentle', 'balanced', or 'strict'.",
+            ));
+        }
+    };
 
     // Validate submitted text channels and cosmetic roles against live guild cache when connected.
     let handle = state.discord_handle().await;
@@ -523,6 +473,14 @@ pub async fn update_config(
         Some(list) => Some(validate_snowflake_vec(list, "XP excluded categories")?),
         None => None,
     };
+    let busy_exempt_channel_ids = match &payload.busy_exempt_channel_ids {
+        Some(list) => Some(validate_snowflake_vec(list, "Busy-exempt channels")?),
+        None => None,
+    };
+    let busy_exempt_category_ids = match &payload.busy_exempt_category_ids {
+        Some(list) => Some(validate_snowflake_vec(list, "Busy-exempt categories")?),
+        None => None,
+    };
 
     let format_hint = match &payload.pronoun_format_hint {
         PatchField::Missing => existing
@@ -555,6 +513,7 @@ pub async fn update_config(
             flag_alert_channel_id,
             level_up_channel_id,
             level_up_announcements: payload.level_up_announcements,
+            level_up_overflow_only: payload.level_up_overflow_only,
             sam_excluded_channel_ids,
             sam_excluded_category_ids,
             sam_report_channel_id,
@@ -562,6 +521,9 @@ pub async fn update_config(
             xp_excluded_channel_ids,
             xp_excluded_category_ids,
             tomato_splatted_role_id,
+            busy_mode,
+            busy_exempt_channel_ids,
+            busy_exempt_category_ids,
             cleared_fields,
         },
     )

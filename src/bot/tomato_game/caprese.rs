@@ -9,6 +9,7 @@ use serenity::{
     CreateComponent,
 };
 
+use crate::bot::busy::{ChannelBusyLevel, channel_busy_level};
 use crate::bot::ui::{
     button_row, container, divider, safe_v2_text, send_v2_deferred, text, unicode_emoji,
 };
@@ -204,6 +205,17 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
         return reject_with_cooldown_refund(
             ctx,
             "You're opted out of the Tomato Game. Run `/tomato-optout` to pick Full Game or Cozy Basil-Only mode!",
+        )
+        .await;
+    }
+
+    if let Some(guild_id) = ctx.guild_id()
+        && channel_busy_level(&state, ctx.cache(), guild_id, ctx.channel_id()).await
+            == ChannelBusyLevel::VeryBusy
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            "🍳 This channel is hopping right now! Try starting a `/caprese` Kitchen Rush once chat settles down, or hop into a quieter channel.",
         )
         .await;
     }

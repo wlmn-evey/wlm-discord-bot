@@ -5,10 +5,12 @@ use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
-    CreateComponent, GuildId,
+    CreateComponent, CreateInteractionResponse, CreateInteractionResponseFollowup, GuildId,
 };
 use tracing::warn;
 
+use crate::bot::busy::{handle_paginated_share_click, make_share_button, make_shared_done_button};
+use crate::bot::moderation::invoker_display_name;
 use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, safe_v2_text,
     send_v2_deferred, spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component,
@@ -25,13 +27,23 @@ struct XpBoardState<'a> {
     caller_rank: Option<i64>,
 }
 
+struct XpBoardControls<'a> {
+    prev_id: &'a str,
+    ind_id: &'a str,
+    next_id: &'a str,
+    my_rank_id: &'a str,
+    share_id: &'a str,
+    shared: bool,
+}
+
 async fn render_xp_leaderboard<'a>(
     pool: &sqlx::SqlitePool,
     guild_id: GuildId,
     caller_uid: u64,
     member_names: &HashMap<i64, String>,
     page: i64,
-    controls: Option<(&str, &str, &str, &str)>,
+    controls: Option<XpBoardControls<'a>>,
+    shared_by: Option<&str>,
 ) -> Result<XpBoardState<'a>, BotError> {
     let per_page = 10i64;
     let total_ranked = db::levels::count_ranked_users(pool, guild_id.get()).await?;
@@ -64,7 +76,7 @@ async fn render_xp_leaderboard<'a>(
                     .get(&row.user_id)
                     .map(|name| format!("**{name}**"))
                     .unwrap_or_else(|| format!("<@{}>", row.user_id));
-                let you_tag = if row.user_id == caller_uid as i64 {
+                let you_tag = if shared_by.is_none() && row.user_id == caller_uid as i64 {
                     " *(you)*"
                 } else {
                     ""
@@ -86,11 +98,11 @@ async fn render_xp_leaderboard<'a>(
         "members"
     };
     let subtitle = match caller_rank {
-        Some(r) => format!(
+        Some(r) if shared_by.is_none() => format!(
             "Your Rank: **#{r}** of {}",
             format_with_commas(total_ranked)
         ),
-        None => format!("{} ranked {member_word}", format_with_commas(total_ranked)),
+        _ => format!("{} ranked {member_word}", format_with_commas(total_ranked)),
     };
 
     let mut children = vec![
@@ -99,37 +111,58 @@ async fn render_xp_leaderboard<'a>(
         text(body),
     ];
 
-    if let Some((prev_id, ind_id, next_id, my_rank_id)) = controls
-        && total_pages > 1
-    {
-        let caller_page = caller_rank.map(|r| ((r - 1) / per_page) + 1);
-        let mut btns = vec![
-            CreateButton::new(prev_id.to_string())
-                .label("◀ Prev")
-                .style(ButtonStyle::Secondary)
-                .disabled(current_page <= 1),
-            CreateButton::new(ind_id.to_string())
-                .label(format!("Page {current_page} / {total_pages}"))
-                .style(ButtonStyle::Secondary)
-                .disabled(true),
-            CreateButton::new(next_id.to_string())
-                .label("Next ▶")
-                .style(ButtonStyle::Secondary)
-                .disabled(current_page >= total_pages),
-        ];
-        if let Some(target_p) = caller_page {
+    if let Some(ctrl) = controls {
+        let mut btns = Vec::new();
+        if total_pages > 1 {
+            let caller_page = caller_rank.map(|r| ((r - 1) / per_page) + 1);
             btns.push(
-                CreateButton::new(my_rank_id.to_string())
-                    .label("My Rank")
-                    .emoji(unicode_emoji("🎯"))
-                    .style(ButtonStyle::Primary)
-                    .disabled(target_p == current_page),
+                CreateButton::new(ctrl.prev_id.to_string())
+                    .label("◀ Prev")
+                    .style(ButtonStyle::Secondary)
+                    .disabled(current_page <= 1),
             );
+            btns.push(
+                CreateButton::new(ctrl.ind_id.to_string())
+                    .label(format!("Page {current_page} / {total_pages}"))
+                    .style(ButtonStyle::Secondary)
+                    .disabled(true),
+            );
+            btns.push(
+                CreateButton::new(ctrl.next_id.to_string())
+                    .label("Next ▶")
+                    .style(ButtonStyle::Secondary)
+                    .disabled(current_page >= total_pages),
+            );
+            if let Some(target_p) = caller_page {
+                btns.push(
+                    CreateButton::new(ctrl.my_rank_id.to_string())
+                        .label("My Rank")
+                        .emoji(unicode_emoji("🎯"))
+                        .style(ButtonStyle::Primary)
+                        .disabled(target_p == current_page),
+                );
+            }
         }
+        btns.push(if ctrl.shared {
+            make_shared_done_button(ctrl.share_id)
+        } else {
+            make_share_button(
+                ctrl.share_id,
+                if total_pages > 1 {
+                    "Share Page"
+                } else {
+                    "Share in Chat"
+                },
+            )
+        });
         children.push(divider());
         children.push(button_row(btns));
     } else {
-        children.push(text(format!("-# Page {current_page} of {total_pages}")));
+        let mut footer = format!("-# Page {current_page} of {total_pages}");
+        if let Some(who) = shared_by {
+            footer.push_str(&format!(" · Shared by {who}"));
+        }
+        children.push(text(footer));
     }
 
     Ok(XpBoardState {
@@ -140,7 +173,7 @@ async fn render_xp_leaderboard<'a>(
     })
 }
 
-/// See the server XP leaderboard
+/// See the server XP leaderboard (private to you, with an option to share a page to chat)
 #[poise::command(slash_command, guild_only)]
 pub async fn leaderboard(
     ctx: BotContext<'_>,
@@ -152,7 +185,7 @@ pub async fn leaderboard(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    ctx.defer().await?;
+    ctx.defer_ephemeral().await?;
 
     let member_names: HashMap<i64, String> = ctx
         .cache()
@@ -170,16 +203,26 @@ pub async fn leaderboard(
     let ind_id = format!("xplb_ind_{inv_id}");
     let next_id = format!("xplb_next_{inv_id}");
     let my_rank_id = format!("xplb_me_{inv_id}");
+    let share_id = format!("xplb_share_{inv_id}");
 
     let state = ctx.data();
     let caller_id = ctx.author().id;
+    let mut shared = false;
     let initial = render_xp_leaderboard(
         &state.pool,
         guild_id,
         caller_id.get(),
         &member_names,
         page.unwrap_or(1).clamp(1, 10_000),
-        Some((&prev_id, &ind_id, &next_id, &my_rank_id)),
+        Some(XpBoardControls {
+            prev_id: &prev_id,
+            ind_id: &ind_id,
+            next_id: &next_id,
+            my_rank_id: &my_rank_id,
+            share_id: &share_id,
+            shared,
+        }),
+        None,
     )
     .await?;
 
@@ -187,17 +230,15 @@ pub async fn leaderboard(
     let mut total_pages = initial.total_pages;
     let mut caller_rank = initial.caller_rank;
     send_v2_deferred(ctx, initial.components, CreateAllowedMentions::new()).await?;
-    if total_pages <= 1 {
-        return Ok(());
-    }
 
     let p_f = prev_id.clone();
     let n_f = next_id.clone();
     let m_f = my_rank_id.clone();
+    let s_f = share_id.clone();
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
         .filter(move |i| {
             let cid = i.data.custom_id.as_str();
-            cid == p_f || cid == n_f || cid == m_f
+            cid == p_f || cid == n_f || cid == m_f || cid == s_f
         })
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
@@ -211,6 +252,9 @@ pub async fn leaderboard(
         let Some(comp) = click else {
             break;
         };
+        if comp.guild_id != ctx.guild_id() {
+            continue;
+        }
         if comp.user.id != caller_id {
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
@@ -220,14 +264,78 @@ pub async fn leaderboard(
             continue;
         }
         let cid = comp.data.custom_id.as_str();
+        if cid == share_id {
+            let _ = comp
+                .create_response(ctx.http(), CreateInteractionResponse::Acknowledge)
+                .await;
+            let sharer = invoker_display_name(ctx).await;
+            match (
+                render_xp_leaderboard(
+                    &state.pool,
+                    guild_id,
+                    caller_id.get(),
+                    &member_names,
+                    current_page,
+                    None,
+                    Some(&sharer),
+                )
+                .await,
+                render_xp_leaderboard(
+                    &state.pool,
+                    guild_id,
+                    caller_id.get(),
+                    &member_names,
+                    current_page,
+                    Some(XpBoardControls {
+                        prev_id: &prev_id,
+                        ind_id: &ind_id,
+                        next_id: &next_id,
+                        my_rank_id: &my_rank_id,
+                        share_id: &share_id,
+                        shared: true,
+                    }),
+                    None,
+                )
+                .await,
+            ) {
+                (Ok(pub_board), Ok(eph_board)) => {
+                    if handle_paginated_share_click(
+                        ctx,
+                        &comp,
+                        pub_board.components,
+                        eph_board.components,
+                    )
+                    .await
+                    {
+                        shared = true;
+                    }
+                }
+                _ => {
+                    let _ = comp
+                        .create_followup(
+                            ctx.http(),
+                            CreateInteractionResponseFollowup::new()
+                                .content(
+                                    "Couldn't load that page to share right now. Try again in a moment!",
+                                )
+                                .ephemeral(true),
+                        )
+                        .await;
+                }
+            }
+            continue;
+        }
         if cid == prev_id {
             current_page = (current_page - 1).max(1);
+            shared = false;
         } else if cid == next_id {
             current_page = (current_page + 1).min(total_pages);
+            shared = false;
         } else if cid == my_rank_id
             && let Some(r) = caller_rank
         {
             current_page = (((r - 1) / 10) + 1).clamp(1, total_pages);
+            shared = false;
         }
         match render_xp_leaderboard(
             &state.pool,
@@ -235,7 +343,15 @@ pub async fn leaderboard(
             caller_id.get(),
             &member_names,
             current_page,
-            Some((&prev_id, &ind_id, &next_id, &my_rank_id)),
+            Some(XpBoardControls {
+                prev_id: &prev_id,
+                ind_id: &ind_id,
+                next_id: &next_id,
+                my_rank_id: &my_rank_id,
+                share_id: &share_id,
+                shared,
+            }),
+            None,
         )
         .await
         {
@@ -268,6 +384,7 @@ pub async fn leaderboard(
         caller_id.get(),
         &member_names,
         current_page,
+        None,
         None,
     )
     .await

@@ -35,6 +35,7 @@ function formFromConfig(cfg) {
     flag_alert_channel_id: cfg.flag_alert_channel_id || '',
     level_up_channel_id: cfg.level_up_channel_id || '',
     level_up_announcements: Boolean(cfg.level_up_announcements),
+    level_up_overflow_only: Boolean(cfg.level_up_overflow_only),
     sam_excluded_channel_ids: cfg.sam_excluded_channel_ids || [],
     sam_excluded_category_ids: cfg.sam_excluded_category_ids || [],
     sam_report_channel_id: cfg.sam_report_channel_id || '',
@@ -42,6 +43,9 @@ function formFromConfig(cfg) {
     tomato_splatted_role_id: cfg.tomato_splatted_role_disabled
       ? '__disabled__'
       : cfg.tomato_splatted_role_id || 'auto',
+    busy_mode: cfg.busy_mode || 'balanced',
+    busy_exempt_channel_ids: cfg.busy_exempt_channel_ids || [],
+    busy_exempt_category_ids: cfg.busy_exempt_category_ids || [],
   };
 }
 
@@ -130,6 +134,7 @@ function Configuration({ user, onDirtyChange }) {
         flag_alert_channel_id: form.flag_alert_channel_id || null,
         level_up_channel_id: form.level_up_channel_id || null,
         level_up_announcements: Boolean(form.level_up_announcements),
+        level_up_overflow_only: Boolean(form.level_up_overflow_only),
         sam_excluded_channel_ids: form.sam_excluded_channel_ids,
         sam_excluded_category_ids: form.sam_excluded_category_ids,
         sam_report_channel_id: form.sam_report_channel_id || null,
@@ -138,6 +143,9 @@ function Configuration({ user, onDirtyChange }) {
           form.tomato_splatted_role_id === '__disabled__'
             ? null
             : form.tomato_splatted_role_id || 'auto',
+        busy_mode: form.busy_mode || 'balanced',
+        busy_exempt_channel_ids: form.busy_exempt_channel_ids || [],
+        busy_exempt_category_ids: form.busy_exempt_category_ids || [],
       };
       const updated = await apiFetch('/api/config', {
         method: 'PUT',

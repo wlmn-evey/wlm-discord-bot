@@ -59,13 +59,13 @@ export const SETUP_STEPS = [
   {
     id: 'leveling',
     number: 4,
-    shortTitle: 'Leveling',
-    title: 'Leveling & XP Announcements',
-    subtitle: 'Control whether the bot celebrates level-ups and which channel receives those messages.',
+    shortTitle: 'Leveling & Flow',
+    title: 'Leveling, Games & Busy-Awareness',
+    subtitle: 'Control level-ups, the temporary Splatted role, and how the bot adapts when channels get busy.',
     whatItDoes:
-      'Members earn XP as they chat. When they reach a new level, the bot can celebrate in the channel where they chatted, or keep all celebrations tidy in one dedicated channel.',
+      'Members earn XP and play the Tomato Game as they chat. Solo menus like /rank and leaderboards open privately with a Share button, and Busy-Awareness automatically shrinks or reacts to passive notifications when conversations speed up.',
     safetyNote:
-      'Turning off announcements keeps XP and leaderboards running quietly in the background with zero extra messages in chat.',
+      'Busy-Awareness never hides moderation flags, channel locks, or onboarding checks. Exempt game channels stay in Full Mode at all times.',
   },
   {
     id: 'sam',

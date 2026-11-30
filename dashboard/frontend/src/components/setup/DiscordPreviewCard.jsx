@@ -204,33 +204,58 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
           )}
 
           {step.id === 'leveling' && (
-            <DiscordFrame
-              channelName={
-                form.level_up_announcements
-                  ? channelLabel(form.level_up_channel_id, 'general (where they chatted)')
-                  : 'announcements paused'
-              }
-              accentColor={form.level_up_announcements ? '#6366f1' : '#6b7280'}
-            >
-              {form.level_up_announcements ? (
-                <>
-                  <p className="text-sm font-bold text-white">✨ Level Up!</p>
-                  <p className="text-gray-200">
-                    Way to go, <span className="text-indigo-300 font-medium">@Sam (they/them)</span>!
-                    You just reached <strong className="text-white">Level 5</strong>!
+            <div className="space-y-2.5">
+              <DiscordFrame
+                channelName={
+                  form.level_up_announcements
+                    ? form.level_up_channel_id &&
+                      !(form.level_up_overflow_only && form.busy_mode !== 'off')
+                      ? channelLabel(form.level_up_channel_id, 'level-ups')
+                      : 'general (when calm)'
+                    : 'announcements paused'
+                }
+                accentColor={form.level_up_announcements ? '#6366f1' : '#6b7280'}
+              >
+                {form.level_up_announcements ? (
+                  <>
+                    <p className="text-sm font-bold text-white">✨ Level Up!</p>
+                    <p className="text-gray-200">
+                      Way to go, <span className="text-indigo-300 font-medium">@Sam (they/them)</span>!
+                      You just reached <strong className="text-white">Level 5</strong>!
+                    </p>
+                    <p className="text-[11px] text-gray-400">
+                      {form.level_up_channel_id &&
+                      form.level_up_overflow_only &&
+                      form.busy_mode !== 'off'
+                        ? `Celebrates inline when calm; overflows to #${channelLabel(form.level_up_channel_id, 'level-ups')} when chat is roaring.`
+                        : form.level_up_channel_id
+                          ? `All celebrations go to #${channelLabel(form.level_up_channel_id, 'level-ups')}.`
+                          : 'Posted right in the channel where the member leveled up.'}
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-gray-400 italic">
+                    Level-up announcements are turned off. Members still earn XP and can check /rank anytime.
                   </p>
-                  <p className="text-[11px] text-gray-400">
-                    {form.level_up_channel_id
-                      ? `All celebrations go to #${channelLabel(form.level_up_channel_id, 'level-ups')}.`
-                      : 'Posted right in the channel where the member leveled up.'}
-                  </p>
-                </>
-              ) : (
-                <p className="text-gray-400 italic">
-                  Level-up announcements are turned off. Members still earn XP and can check /rank anytime.
+                )}
+              </DiscordFrame>
+              <div className="rounded-lg bg-gray-900/80 border border-gray-700 p-3 text-[11px] text-gray-300 space-y-1">
+                <p className="font-semibold text-white">
+                  🌊 Busy-Awareness: <span className="capitalize text-indigo-300">{form.busy_mode || 'balanced'}</span>
                 </p>
-              )}
-            </DiscordFrame>
+                {form.busy_mode === 'off' ? (
+                  <p className="text-gray-400">
+                    Full cards post regardless of channel speed. Solo screens (/rank, leaderboards) still open privately with a Share button.
+                  </p>
+                ) : (
+                  <>
+                    <p>• <strong className="text-emerald-300">Quiet:</strong> Full cards right where people chat</p>
+                    <p>• <strong className="text-amber-300">Busy:</strong> Sleek 1-line auto-tidying toasts &amp; compact game recaps</p>
+                    <p>• <strong className="text-rose-300">Very Busy:</strong> Silent 🎉 / 🪙 reactions on messages{form.level_up_channel_id && form.level_up_overflow_only ? ' + level-up overflow' : ''}</p>
+                  </>
+                )}
+              </div>
+            </div>
           )}
 
           {step.id === 'sam' && (

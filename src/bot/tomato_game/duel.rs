@@ -7,6 +7,7 @@ use serenity::{
     CreateInteractionResponse, Member, Permissions, UserId,
 };
 
+use crate::bot::busy::{ChannelBusyLevel, channel_busy_level};
 use crate::bot::moderation::invoker_display_name;
 use crate::bot::ui::{send_v2_deferred, unicode_emoji};
 use crate::bot::{BotContext, BotError};
@@ -77,6 +78,16 @@ pub async fn tomato_duel(
     }
 
     let state = ctx.data();
+    if let Some(guild_id) = ctx.guild_id()
+        && channel_busy_level(&state, ctx.cache(), guild_id, ctx.channel_id()).await
+            == ChannelBusyLevel::VeryBusy
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            "🤠 This channel is moving super fast right now! Challenge them to a duel once chat settles down, or hop into a quieter channel.",
+        )
+        .await;
+    }
     let pool = &state.pool;
     let c_id = challenger.id.get();
     let o_id = opponent.user.id.get();

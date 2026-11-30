@@ -1,8 +1,9 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, Member};
+use serenity::{Color, Member};
 
+use crate::bot::busy::send_ephemeral_with_share;
 use crate::bot::levels::format_with_commas;
-use crate::bot::ui::{container, divider, section_thumb, send_v2_deferred, text};
+use crate::bot::ui::{button_row, container, divider, section_thumb, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::BASIL_BUFF_MAX_CHARGES;
@@ -30,7 +31,7 @@ pub async fn tomatostats(
         .await?;
         return Ok(());
     }
-    ctx.defer().await?;
+    ctx.defer_ephemeral().await?;
 
     let (uid, display_name, avatar) = match &member {
         Some(m) => (m.user.id.get(), m.display_name().to_string(), m.face()),
@@ -170,47 +171,57 @@ pub async fn tomatostats(
             format!("\n🍅 **SPLATTED!** *(fades <t:{until}:R> · wipe clean with `/basil`!)*")
         })
         .unwrap_or_default();
-    let card = container(
-        Color::RED,
-        vec![
+    let header_lines = vec![
+        format!("## 🍅 {display_name}'s Tomato Stats"),
+        format!("**{title_badge}**\n{daily_line}{splat_banner}"),
+        format!(
+            "💰 **{} {coin_word}** · 🎒 **{} {item_word}** · 🤠 Duels **{duels_w}W–{duels_l}L**",
+            format_with_commas(coins),
+            format_with_commas(total_items)
+        ),
+    ];
+    let stats_body = format!(
+        "**🎯 Offense:** **{}** landed / **{}** thrown (**{accuracy}** accuracy)\n\
+         **🛡️ Defense:** **{}** dodged / **{}** hit (**{dodge_rate}** dodge rate)\n\
+         **🔥 Best Streaks:** **{best_hit}** hit · **{best_dodge}** dodge\n\
+         **🧤 Perfect Catches:** **{catches}** · Fastest reflex PB: **{fastest_str}**\n\
+         **🌿 Basil & Caprese:** **{}** basil shared · **{}** received · **{}** Caprese plated{}",
+        format_with_commas(landed),
+        format_with_commas(thrown),
+        format_with_commas(dodged),
+        format_with_commas(times_hit),
+        format_with_commas(basil_given),
+        format_with_commas(basil_received),
+        format_with_commas(caprese_plated),
+        if basil_buff > 0 {
+            format!(" · ✨ Buff **{basil_buff}/{BASIL_BUFF_MAX_CHARGES}**")
+        } else {
+            String::new()
+        }
+    );
+    let base_footer = format!("-# 💬 {milestone_str}");
+
+    send_ephemeral_with_share(ctx, "Share in Chat", |share_btn, shared_by| {
+        let mut children = vec![
             section_thumb(
-                vec![
-                    format!("## 🍅 {display_name}'s Tomato Stats"),
-                    format!("**{title_badge}**\n{daily_line}{splat_banner}"),
-                    format!(
-                        "💰 **{} {coin_word}** · 🎒 **{} {item_word}** · 🤠 Duels **{duels_w}W–{duels_l}L**",
-                        format_with_commas(coins),
-                        format_with_commas(total_items)
-                    ),
-                ],
-                avatar,
+                header_lines.clone(),
+                avatar.clone(),
                 Some("Player avatar".into()),
             ),
             divider(),
-            text(format!(
-                "**🎯 Offense:** **{}** landed / **{}** thrown (**{accuracy}** accuracy)\n\
-                 **🛡️ Defense:** **{}** dodged / **{}** hit (**{dodge_rate}** dodge rate)\n\
-                 **🔥 Best Streaks:** **{best_hit}** hit · **{best_dodge}** dodge\n\
-                 **🧤 Perfect Catches:** **{catches}** · Fastest reflex PB: **{fastest_str}**\n\
-                 **🌿 Basil & Caprese:** **{}** basil shared · **{}** received · **{}** Caprese plated{}",
-                format_with_commas(landed),
-                format_with_commas(thrown),
-                format_with_commas(dodged),
-                format_with_commas(times_hit),
-                format_with_commas(basil_given),
-                format_with_commas(basil_received),
-                format_with_commas(caprese_plated),
-                if basil_buff > 0 {
-                    format!(" · ✨ Buff **{basil_buff}/{BASIL_BUFF_MAX_CHARGES}**")
-                } else {
-                    String::new()
-                }
-            )),
+            text(stats_body.clone()),
             divider(),
-            text(format!("-# 💬 {milestone_str}")),
-        ],
-    );
-
-    send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+            text(match shared_by {
+                Some(who) => format!("{base_footer}\n{who}"),
+                None => base_footer.clone(),
+            }),
+        ];
+        if let Some(btn) = share_btn {
+            children.push(divider());
+            children.push(button_row(vec![btn]));
+        }
+        vec![container(Color::RED, children)]
+    })
+    .await?;
     Ok(())
 }

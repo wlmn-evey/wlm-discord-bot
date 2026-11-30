@@ -12,11 +12,17 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
 use rand::Rng;
-use serenity::{ChannelId, Color, CreateAllowedMentions, GuildId, Member, Message, MessageType};
+use serenity::{
+    ChannelId, Color, CreateAllowedMentions, CreateMessage, GuildId, Member, Message, MessageType,
+};
 use tracing::warn;
 
+use crate::bot::busy::{
+    BusyMode, ChannelBusyLevel, channel_busy_level_from_settings, react_emoji_silent,
+    send_ephemeral_with_share, spawn_auto_delete, try_claim_busy_notice_slot,
+};
 use crate::bot::ui::{
-    container, divider, section_thumb, send_v2_deferred, text, v2_channel_message,
+    button_row, container, divider, section_thumb, send_v2_deferred, text, v2_channel_message,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
@@ -131,7 +137,22 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         .and_then(|s| s.resolve_opt_u64(s.level_up_channel_id, "level_up_channel_id", None))
         .and_then(std::num::NonZeroU64::new)
         .map(|nz| ChannelId::new(nz.get()).widen());
-    let target_channel = configured_channel.unwrap_or(message.channel_id);
+    let overflow_only = settings
+        .as_ref()
+        .map(|s| s.level_up_overflow_only)
+        .unwrap_or(false);
+    let busy_mode = settings
+        .as_ref()
+        .map(|s| BusyMode::from_str_lossy(s.busy_mode_str()))
+        .unwrap_or(BusyMode::Balanced);
+    let effective_overflow_only = overflow_only && busy_mode != BusyMode::Off;
+    let busy_level = channel_busy_level_from_settings(
+        state,
+        &ctx.cache,
+        guild_id,
+        message.channel_id,
+        settings.as_ref(),
+    );
 
     // Prefer guild nickname (which includes pronouns) & server avatar.
     let (display_name, avatar_url) = ctx
@@ -149,7 +170,6 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             )
         });
 
-    let is_dedicated_channel = configured_channel.is_some() && target_channel != message.channel_id;
     let total_xp_str = format_with_commas(outcome.total_xp);
     let build_card = |with_ping: bool| {
         let heading = if with_ping {
@@ -175,23 +195,131 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         vec![container(Color::GOLD, children)]
     };
 
-    let primary_mentions = if is_dedicated_channel {
-        CreateAllowedMentions::new().users(vec![message.author.id])
-    } else {
-        CreateAllowedMentions::new()
+    let has_rewards = !unlocked_rewards.is_empty();
+    let compact_toast = || {
+        let reward_tail = if has_rewards {
+            format!(" · {}", unlocked_rewards.join(" · "))
+        } else {
+            String::new()
+        };
+        format!(
+            "✨ **{display_name}** just hit **Level {}**!{reward_tail}",
+            outcome.new_level
+        )
     };
-    let msg = v2_channel_message(build_card(is_dedicated_channel), primary_mentions);
 
-    if let Err(err) = target_channel.send_message(&ctx.http, msg).await {
-        warn!(channel_id = target_channel.get(), error = %err, "Could not send level-up announcement to target channel");
-        if is_dedicated_channel {
-            let _ = message
+    // Dedicated level-up channel mode (when Adaptive Overflow is off or Busy-Awareness is off).
+    if let Some(dest) = configured_channel
+        && !effective_overflow_only
+    {
+        let same_channel = dest == message.channel_id;
+        let mentions = if same_channel {
+            CreateAllowedMentions::new()
+        } else {
+            CreateAllowedMentions::new().users(vec![message.author.id])
+        };
+        let msg = v2_channel_message(build_card(!same_channel), mentions);
+        match dest.send_message(&ctx.http, msg).await {
+            Ok(_) => return,
+            Err(err) => {
+                warn!(channel_id = dest.get(), error = %err, "Could not send level-up announcement to dedicated channel");
+                if same_channel {
+                    return;
+                }
+                // Fall through to busy-aware handling in `message.channel_id`.
+            }
+        }
+    }
+
+    match busy_level {
+        ChannelBusyLevel::Quiet => {
+            if let Err(err) = message
                 .channel_id
                 .send_message(
                     &ctx.http,
                     v2_channel_message(build_card(false), CreateAllowedMentions::new()),
                 )
-                .await;
+                .await
+            {
+                warn!(channel_id = message.channel_id.get(), error = %err, "Could not send level-up announcement");
+            }
+        }
+        ChannelBusyLevel::Busy => {
+            if has_rewards || try_claim_busy_notice_slot(state, message.channel_id.get()) {
+                let ttl = if has_rewards || outcome.new_level % 5 == 0 {
+                    60
+                } else {
+                    30
+                };
+                if let Ok(sent) = message
+                    .channel_id
+                    .send_message(
+                        &ctx.http,
+                        CreateMessage::new()
+                            .content(compact_toast())
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await
+                {
+                    spawn_auto_delete(ctx.http.clone(), state.shutdown.clone(), sent, ttl);
+                }
+            } else {
+                react_emoji_silent(&ctx.http, message, "🎉").await;
+            }
+            if effective_overflow_only
+                && has_rewards
+                && let Some(dest) = configured_channel
+                && dest != message.channel_id
+                && let Err(err) = dest
+                    .send_message(
+                        &ctx.http,
+                        v2_channel_message(
+                            build_card(true),
+                            CreateAllowedMentions::new().users(vec![message.author.id]),
+                        ),
+                    )
+                    .await
+            {
+                warn!(channel_id = dest.get(), error = %err, "Could not send level-up reward overflow card");
+            }
+        }
+        ChannelBusyLevel::VeryBusy => {
+            react_emoji_silent(&ctx.http, message, "🎉").await;
+            let mut overflow_sent = false;
+            if effective_overflow_only
+                && let Some(dest) = configured_channel
+                && dest != message.channel_id
+            {
+                match dest
+                    .send_message(
+                        &ctx.http,
+                        v2_channel_message(
+                            build_card(true),
+                            CreateAllowedMentions::new().users(vec![message.author.id]),
+                        ),
+                    )
+                    .await
+                {
+                    Ok(_) => overflow_sent = true,
+                    Err(err) => {
+                        warn!(channel_id = dest.get(), error = %err, "Could not send VeryBusy level-up overflow card");
+                    }
+                }
+            }
+            if !overflow_sent
+                && has_rewards
+                && let Ok(sent) = message
+                    .channel_id
+                    .send_message(
+                        &ctx.http,
+                        CreateMessage::new()
+                            .content(compact_toast())
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await
+            {
+                spawn_auto_delete(ctx.http.clone(), state.shutdown.clone(), sent, 30);
+            }
         }
     }
 }
@@ -273,42 +401,32 @@ pub(crate) async fn show_rank_for_member(
     };
 
     let next_reward = rewards.into_iter().find(|r| r.level > level);
-    let mut children = vec![
-        section_thumb(
-            vec![
-                format!("## ✨ {display_name}'s Rank"),
-                format!(
-                    "🏆 **Rank {rank_str}** · **Level {level}** · `{} Total XP`{gap_note}",
-                    format_with_commas(xp)
-                ),
-            ],
-            avatar_url,
-            Some("Member avatar".into()),
+    let header_lines = vec![
+        format!("## ✨ {display_name}'s Rank"),
+        format!(
+            "🏆 **Rank {rank_str}** · **Level {level}** · `{} Total XP`{gap_note}",
+            format_with_commas(xp)
         ),
-        divider(),
-        text(format!(
-            "**Progress to Level {}**\n{bar}\n`{} / {} XP` *({} XP to go)*",
-            level + 1,
-            format_with_commas(into_level),
-            format_with_commas(needed),
-            format_with_commas(remaining)
-        )),
     ];
-
-    if let Some(nr) = next_reward {
+    let progress_line = format!(
+        "**Progress to Level {}**\n{bar}\n`{} / {} XP` *({} XP to go)*",
+        level + 1,
+        format_with_commas(into_level),
+        format_with_commas(needed),
+        format_with_commas(remaining)
+    );
+    let milestone_line = next_reward.map(|nr| {
         let bonus = if nr.bonus_coins > 0 {
             format!(" + **{}c**", format_with_commas(nr.bonus_coins))
         } else {
             String::new()
         };
-        children.push(text(format!(
+        format!(
             "🎁 **Next Milestone:** Level **{}** unlocks <@&{}>{bonus}",
             nr.level, nr.role_id
-        )));
-    }
-
-    children.push(divider());
-    children.push(text(format!(
+        )
+    });
+    let base_footer = format!(
         "-# 💬 {} {} · Earn 15–25 XP a minute just by chatting",
         format_with_commas(msg_count),
         if msg_count == 1 {
@@ -316,24 +434,61 @@ pub(crate) async fn show_rank_for_member(
         } else {
             "messages"
         }
-    )));
+    );
 
-    let card = container(Color::from_rgb(99, 102, 241), children);
-    send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+    if ephemeral {
+        send_ephemeral_with_share(ctx, "Share in Chat", |share_btn, shared_by| {
+            let mut children = vec![
+                section_thumb(
+                    header_lines.clone(),
+                    avatar_url.clone(),
+                    Some("Member avatar".into()),
+                ),
+                divider(),
+                text(progress_line.clone()),
+            ];
+            if let Some(ref line) = milestone_line {
+                children.push(text(line.clone()));
+            }
+            children.push(divider());
+            children.push(text(match shared_by {
+                Some(who) => format!("{base_footer}\n{who}"),
+                None => base_footer.clone(),
+            }));
+            if let Some(btn) = share_btn {
+                children.push(divider());
+                children.push(button_row(vec![btn]));
+            }
+            vec![container(Color::from_rgb(99, 102, 241), children)]
+        })
+        .await?;
+    } else {
+        let mut children = vec![
+            section_thumb(header_lines, avatar_url, Some("Member avatar".into())),
+            divider(),
+            text(progress_line),
+        ];
+        if let Some(line) = milestone_line {
+            children.push(text(line));
+        }
+        children.push(divider());
+        children.push(text(base_footer));
+        let card = container(Color::from_rgb(99, 102, 241), children);
+        send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+    }
     Ok(())
 }
 
-/// Check your (or someone else's) level, rank, and XP
+/// Check your (or someone else's) level, rank, and XP (private to you, with a Share button)
 #[poise::command(slash_command, guild_only)]
 pub async fn rank(
     ctx: BotContext<'_>,
     #[description = "Member to check (leave blank for yourself)"] member: Option<Member>,
-    #[description = "Only show the card to you? (off by default)"] private: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    show_rank_for_member(ctx, guild_id, member, private.unwrap_or(false)).await
+    show_rank_for_member(ctx, guild_id, member, true).await
 }
 
 #[cfg(test)]

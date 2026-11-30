@@ -5,6 +5,8 @@ use serenity::{
 };
 use tracing::warn;
 
+use crate::bot::BotContext;
+use crate::bot::busy::{ChannelBusyLevel, channel_busy_level};
 use crate::bot::ui::{button_row, container, divider, text, update_v2_component};
 
 /// Build a compact Components V2 Tomato Game action/result card with an accent color,
@@ -60,4 +62,31 @@ pub(super) async fn update_or_edit_v2<'a>(
         warn!(error = %err, "Failed to update Tomato V2 interaction; falling back to edit");
         let _ = edit_v2_message(http, msg, components, allowed_mentions).await;
     }
+}
+
+/// Build the settled (buttonless) Tomato throw result card, compacting to a single recap line
+/// when the channel is currently busy so completed throws never clog lively chats.
+pub(super) async fn settled_throw_card(
+    ctx: BotContext<'_>,
+    color: Color,
+    full_text: &str,
+) -> Vec<CreateComponent<'static>> {
+    let is_busy = match ctx.guild_id() {
+        Some(gid) => {
+            channel_busy_level(&ctx.data(), ctx.cache(), gid, ctx.channel_id()).await
+                != ChannelBusyLevel::Quiet
+        }
+        None => false,
+    };
+    let body = if is_busy {
+        let lines: Vec<&str> = full_text.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.len() >= 2 {
+            lines[1..].join(" · ")
+        } else {
+            full_text.to_string()
+        }
+    } else {
+        full_text.to_string()
+    };
+    action_card(color, body, None, vec![])
 }

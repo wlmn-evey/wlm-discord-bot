@@ -7,6 +7,10 @@ use serenity::{
     CreateInteractionResponse, CreateInteractionResponseMessage, Member, Permissions, UserId,
 };
 
+use crate::bot::busy::{
+    ChannelBusyLevel, channel_busy_level, try_claim_very_busy_tomato_slot,
+    very_busy_tomato_remaining,
+};
 use crate::bot::moderation::invoker_display_name;
 use crate::bot::ui::{send_v2_deferred, v2_channel_message};
 use crate::bot::{BotContext, BotError};
@@ -15,7 +19,7 @@ use crate::db;
 use super::caprese_combo::{
     CapreseClickOutcome, handle_caprese_combo_click, is_target_on_caprese_cooldown,
 };
-use super::cards::{action_card, edit_v2_message, update_or_edit_v2};
+use super::cards::{action_card, edit_v2_message, settled_throw_card, update_or_edit_v2};
 use super::flavor::backfire_line;
 use super::rally::execute_single_throw;
 use super::{
@@ -250,6 +254,25 @@ pub(crate) async fn execute_tomato_throw(
     let thrower_name = invoker_display_name(ctx).await;
     let target_name = target.display_name().to_string();
 
+    let is_very_busy = match ctx.guild_id() {
+        Some(guild_id) => {
+            channel_busy_level(&ctx.data(), ctx.cache(), guild_id, ctx.channel_id()).await
+                == ChannelBusyLevel::VeryBusy
+        }
+        None => false,
+    };
+    if is_very_busy
+        && let Some(rem) = very_busy_tomato_remaining(&ctx.data(), ctx.channel_id().get())
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🍅 This channel is super lively right now—give chat a quick {rem}s breather, or toss tomatoes in a quieter channel!"
+            ),
+        )
+        .await;
+    }
+
     let Some(first_lock) =
         UserSetGuard::try_acquire_one(&ctx.data().tomato_targets_in_flight, target.user.id.get())
     else {
@@ -282,6 +305,22 @@ pub(crate) async fn execute_tomato_throw(
         return reject_with_cooldown_refund(
             ctx,
             format!("You don't have any **{item_name}**! {hint}"),
+        )
+        .await;
+    }
+
+    // Claim the VeryBusy channel breather ONLY after target lock & inventory deduction succeed,
+    // preventing empty-bag DoS while still closing any 1ms race via immediate refund.
+    if is_very_busy
+        && let Some(rem) = try_claim_very_busy_tomato_slot(&ctx.data(), ctx.channel_id().get())
+    {
+        drop(first_lock);
+        let _ = db::tomato::add_to_inventory(pool, thrower.id.get(), item_name, 1).await;
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🍅 This channel is super lively right now—give chat a quick {rem}s breather, or toss tomatoes in a quieter channel!"
+            ),
         )
         .await;
     }
@@ -530,7 +569,7 @@ async fn run_throw_rally(
                 continue;
             }
 
-            let cleared = action_card(outcome.final_color, &outcome.final_text, None, vec![]);
+            let cleared = settled_throw_card(ctx, outcome.final_color, &outcome.final_text).await;
             update_or_edit_v2(
                 ctx.http(),
                 &comp,
@@ -549,7 +588,7 @@ async fn run_throw_rally(
             kind = retal_kind;
             target_lock = next_lock;
         } else {
-            let cleared = action_card(outcome.final_color, &outcome.final_text, None, vec![]);
+            let cleared = settled_throw_card(ctx, outcome.final_color, &outcome.final_text).await;
             let _ =
                 edit_v2_message(ctx.http(), &mut msg, cleared, CreateAllowedMentions::new()).await;
             return Ok(());

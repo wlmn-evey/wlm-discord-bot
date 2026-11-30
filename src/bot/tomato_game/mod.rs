@@ -14,6 +14,7 @@ mod rally;
 mod shop;
 mod splatted;
 mod stats;
+mod stats_render;
 mod throw;
 
 use std::sync::Arc;
@@ -26,6 +27,10 @@ use serenity::{Color, CreateAllowedMentions, CreateMessage, Message, MessageType
 use tracing::{info, warn};
 
 use crate::bot::BotContext;
+use crate::bot::busy::{
+    ChannelBusyLevel, channel_busy_level, react_emoji_silent, spawn_auto_delete,
+    try_claim_busy_notice_slot,
+};
 use crate::db;
 use crate::db::tomato::{ITEM_FRESH_BASIL, TomatoStatField, roll_lootbox_with_pity};
 use crate::state::AppState;
@@ -354,7 +359,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         })
         .unwrap_or_else(|| message.author.display_name().to_string());
 
-    let (notification, delete_after_secs) = if roll_chance(0.80) {
+    let (notification, delete_after_secs, reaction_emoji, is_golden) = if roll_chance(0.80) {
         let reward_amount = roll_range(15, 35);
         if let Err(err) =
             db::tomato::increment_stat(&state.pool, user_id, TomatoStatField::Coins, reward_amount)
@@ -372,6 +377,8 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                 "🎉 **{display_name}** picked up **{reward_amount} Tomato Coins** for chatting!"
             ),
             25u64,
+            "🪙",
+            false,
         )
     } else if progress.basil_only || roll_chance(0.15) {
         if let Err(err) =
@@ -386,6 +393,8 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                 "🌿 **{display_name}** picked up a fresh sprig of **Fresh Basil** while chatting!"
             ),
             25u64,
+            "🌿",
+            false,
         )
     } else {
         let chosen_item = roll_lootbox_item();
@@ -400,17 +409,35 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             user_id,
             chosen_item, "Granted tomato activity lootbox milestone"
         );
-        let ttl = if chosen_item == "Golden Tomato" {
-            60
-        } else {
-            25
-        };
+        let golden = chosen_item == "Golden Tomato";
+        let ttl = if golden { 60 } else { 25 };
         (
             format!(
                 "🎁 **{display_name}** found a bonus lootbox while chatting and pulled {emoji} **{chosen_item}**!"
             ),
             ttl,
+            if golden { "✨" } else { "🎁" },
+            golden,
         )
+    };
+
+    let busy_level = channel_busy_level(state, &ctx.cache, guild_id, message.channel_id).await;
+    let final_ttl = match busy_level {
+        ChannelBusyLevel::Quiet => delete_after_secs,
+        ChannelBusyLevel::Busy => {
+            if is_golden {
+                25
+            } else if try_claim_busy_notice_slot(state, message.channel_id.get()) {
+                15
+            } else {
+                react_emoji_silent(&ctx.http, message, reaction_emoji).await;
+                return;
+            }
+        }
+        ChannelBusyLevel::VeryBusy => {
+            react_emoji_silent(&ctx.http, message, reaction_emoji).await;
+            return;
+        }
     };
 
     match message
@@ -424,15 +451,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         .await
     {
         Ok(sent) => {
-            let http = ctx.http.clone();
-            let shutdown = state.shutdown.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(delete_after_secs)) => {}
-                    _ = shutdown.cancelled() => {}
-                }
-                let _ = sent.delete(&http, None).await;
-            });
+            spawn_auto_delete(ctx.http.clone(), state.shutdown.clone(), sent, final_ttl);
         }
         Err(err) => {
             warn!(channel_id = message.channel_id.get(), error = %err, "Could not send activity reward notice");

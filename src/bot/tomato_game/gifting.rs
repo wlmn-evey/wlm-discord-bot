@@ -1,6 +1,7 @@
 use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, Member};
 
+use crate::bot::busy::{ChannelBusyLevel, channel_busy_level, spawn_auto_delete};
 use crate::bot::levels::format_with_commas;
 use crate::bot::moderation::invoker_display_name;
 use crate::bot::ui::{container, send_v2_deferred, text};
@@ -90,6 +91,42 @@ fn parse_gift_asset(raw: Option<&str>) -> Option<GiftAsset> {
     TomatoKind::from_item_name(s).map(GiftAsset::Tomato)
 }
 
+async fn send_gift_receipt(
+    ctx: BotContext<'_>,
+    accent: Color,
+    heading: &str,
+    line: String,
+    recipient_id: serenity::UserId,
+) -> Result<(), BotError> {
+    ctx.defer().await?;
+    let state = ctx.data();
+    let busy_level = match ctx.guild_id() {
+        Some(gid) => channel_busy_level(&state, ctx.cache(), gid, ctx.channel_id()).await,
+        None => ChannelBusyLevel::Quiet,
+    };
+    let body = if busy_level == ChannelBusyLevel::Quiet {
+        format!("### {heading}\n{line}")
+    } else {
+        line
+    };
+    let card = vec![container(accent, vec![text(body)])];
+    let sent = send_v2_deferred(
+        ctx,
+        card,
+        CreateAllowedMentions::new().users(vec![recipient_id]),
+    )
+    .await?;
+    if busy_level == ChannelBusyLevel::VeryBusy {
+        spawn_auto_delete(
+            ctx.serenity_context().http.clone(),
+            state.shutdown.clone(),
+            sent,
+            30,
+        );
+    }
+    Ok(())
+}
+
 /// Gift Tomato Coins, tomatoes, Fresh Basil, or Tomato Umbrellas to another member.
 #[poise::command(slash_command, guild_only, user_cooldown = 5)]
 pub async fn give(
@@ -159,20 +196,17 @@ pub async fn give(
             .await?
             {
                 CoinTransferResult::Transferred { .. } => {
-                    ctx.defer().await?;
                     let coin_word = if amount == 1 { "Coin" } else { "Coins" };
-                    let card = vec![container(
+                    send_gift_receipt(
+                        ctx,
                         Color::GOLD,
-                        vec![text(format!(
-                            "### 💸 Coin Gift!\n**{sender_name}** sent **{} Tomato {coin_word}** to <@{}>!",
+                        "💸 Coin Gift!",
+                        format!(
+                            "💸 **{sender_name}** sent **{} Tomato {coin_word}** to <@{}>!",
                             format_with_commas(amount),
                             recipient.user.id.get()
-                        ))],
-                    )];
-                    send_v2_deferred(
-                        ctx,
-                        card,
-                        CreateAllowedMentions::new().users(vec![recipient.user.id]),
+                        ),
+                        recipient.user.id,
                     )
                     .await?;
                 }
@@ -212,20 +246,17 @@ pub async fn give(
             .await?
             {
                 ItemTransferResult::Transferred { .. } => {
-                    ctx.defer().await?;
-                    let card = vec![container(
+                    send_gift_receipt(
+                        ctx,
                         kind.embed_color(),
-                        vec![text(format!(
-                            "### 🎁 Tomato Gift!\n**{sender_name}** gifted {} **{amount}× {}** to <@{}>!",
+                        "🎁 Tomato Gift!",
+                        format!(
+                            "🎁 **{sender_name}** gifted {} **{amount}× {}** to <@{}>!",
                             kind.emoji(),
                             kind.as_str(),
                             recipient.user.id.get()
-                        ))],
-                    )];
-                    send_v2_deferred(
-                        ctx,
-                        card,
-                        CreateAllowedMentions::new().users(vec![recipient.user.id]),
+                        ),
+                        recipient.user.id,
                     )
                     .await?;
                 }
@@ -261,18 +292,15 @@ pub async fn give(
             .await?
             {
                 ItemTransferResult::Transferred { .. } => {
-                    ctx.defer().await?;
-                    let card = vec![container(
-                        Color::from_rgb(34, 197, 94),
-                        vec![text(format!(
-                            "### 🌿 Fresh Basil Gift!\n**{sender_name}** gifted **🌿 {amount}× Fresh Basil** to <@{}>!",
-                            recipient.user.id.get()
-                        ))],
-                    )];
-                    send_v2_deferred(
+                    send_gift_receipt(
                         ctx,
-                        card,
-                        CreateAllowedMentions::new().users(vec![recipient.user.id]),
+                        Color::from_rgb(34, 197, 94),
+                        "🌿 Fresh Basil Gift!",
+                        format!(
+                            "🌿 **{sender_name}** gifted **🌿 {amount}× Fresh Basil** to <@{}>!",
+                            recipient.user.id.get()
+                        ),
+                        recipient.user.id,
                     )
                     .await?;
                 }
@@ -307,23 +335,20 @@ pub async fn give(
             .await?
             {
                 ItemTransferResult::Transferred { .. } => {
-                    ctx.defer().await?;
                     let word = if amount == 1 {
                         "Tomato Umbrella"
                     } else {
                         "Tomato Umbrellas"
                     };
-                    let card = vec![container(
-                        Color::TEAL,
-                        vec![text(format!(
-                            "### ☂️ Umbrella Gift!\n**{sender_name}** gifted **☂️ {amount}× {word}** to <@{}>!",
-                            recipient.user.id.get()
-                        ))],
-                    )];
-                    send_v2_deferred(
+                    send_gift_receipt(
                         ctx,
-                        card,
-                        CreateAllowedMentions::new().users(vec![recipient.user.id]),
+                        Color::TEAL,
+                        "☂️ Umbrella Gift!",
+                        format!(
+                            "☂️ **{sender_name}** gifted **☂️ {amount}× {word}** to <@{}>!",
+                            recipient.user.id.get()
+                        ),
+                        recipient.user.id,
                     )
                     .await?;
                 }

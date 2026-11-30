@@ -11,6 +11,7 @@ import { apiFetch } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { pluralize } from '../../utils/format';
+import BusyAwarenessPanel from './BusyAwarenessPanel';
 import ChannelPicker from './ChannelPicker';
 import SplattedRolePicker from './SplattedRolePicker';
 import { PRONOUN_PRESETS } from './setupSteps';
@@ -384,6 +385,8 @@ export function LevelingStepPanel({ form, updateField, onFocusStep }) {
           helperText="Leave on the default option to celebrate inline, or choose a dedicated #bot-commands or #level-ups channel."
         />
       )}
+
+      <BusyAwarenessPanel form={form} updateField={updateField} onFocus={onFocusStep} />
 
       <SplattedRolePicker
         value={form.tomato_splatted_role_id}

@@ -2,7 +2,10 @@ use chrono::Utc;
 use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, GuildId, OnlineStatus};
 
-use crate::bot::ui::{container, divider, safe_v2_text, section_thumb, send_v2_deferred, text};
+use crate::bot::busy::send_ephemeral_with_share;
+use crate::bot::ui::{
+    button_row, container, divider, safe_v2_text, section_thumb, send_v2_deferred, text,
+};
 use crate::bot::{BotContext, BotError};
 
 pub use crate::bot::help::help;
@@ -62,14 +65,15 @@ pub async fn ping(ctx: BotContext<'_>) -> Result<(), BotError> {
         Some(latency) if latency.is_zero() => "🏓 Pong! Latency: <1ms".to_string(),
         Some(latency) => format!("🏓 Pong! Latency: {}ms", latency.as_millis()),
     };
-    ctx.say(msg).await?;
+    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+        .await?;
     Ok(())
 }
 
 /// See bot version, uptime, and what's running
 #[poise::command(slash_command)]
 pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
-    ctx.defer().await?;
+    ctx.defer_ephemeral().await?;
 
     let state = ctx.data();
     let started_at = state.runtime.read().await.started_at;
@@ -233,7 +237,7 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
 
-    ctx.defer().await?;
+    ctx.defer_ephemeral().await?;
 
     let day_word = if days_old == 1 { "day" } else { "days" };
     let header_lines = vec![
@@ -244,42 +248,52 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
             owner_id.get()
         ),
     ];
-    let mut children = vec![match icon_url {
-        Some(url) => section_thumb(header_lines, url, Some("Server icon".into())),
-        None => text(header_lines.join("\n")),
-    }];
-    children.push(divider());
-    children.push(text(format!(
+    let online_line = format!(
         "**Online Status**\n🟢 {online} online · 🟠 {idle} idle · 🔴 {dnd} DND · ⚪ {offline} offline"
-    )));
-    children.push(text(format!(
+    );
+    let channels_line = format!(
         "**Channels**\n📝 {text_channels} text · 🎙️ {voice_channels} voice · 💬 {forum_channels} forums · 🧵 {active_threads} threads · 📂 {categories} categories"
-    )));
-
+    );
     let tier_num = match premium_tier {
         serenity::PremiumTier::Tier1 => 1u8,
         serenity::PremiumTier::Tier2 => 2,
         serenity::PremiumTier::Tier3 => 3,
         _ => 0,
     };
-    if tier_num > 0 {
+    let boost_line = (tier_num > 0).then(|| {
         let boost_word = if boost_count == 1 { "boost" } else { "boosts" };
-        children.push(text(format!(
-            "**Server Boost**\n🚀 Level {tier_num} with {boost_count} {boost_word}"
-        )));
-    }
-    if !features.is_empty() {
-        children.push(text(format!(
-            "**Features**\n{}",
-            safe_v2_text(&features.join(", "), 900)
-        )));
-    }
+        format!("**Server Boost**\n🚀 Level {tier_num} with {boost_count} {boost_word}")
+    });
+    let features_line = (!features.is_empty())
+        .then(|| format!("**Features**\n{}", safe_v2_text(&features.join(", "), 900)));
 
-    send_v2_deferred(
-        ctx,
-        vec![container(Color::BLUE, children)],
-        CreateAllowedMentions::new(),
-    )
+    send_ephemeral_with_share(ctx, "Share in Chat", |share_btn, shared_by| {
+        let mut children = vec![match &icon_url {
+            Some(url) => section_thumb(
+                header_lines.clone(),
+                url.clone(),
+                Some("Server icon".into()),
+            ),
+            None => text(header_lines.join("\n")),
+        }];
+        children.push(divider());
+        children.push(text(online_line.clone()));
+        children.push(text(channels_line.clone()));
+        if let Some(ref line) = boost_line {
+            children.push(text(line.clone()));
+        }
+        if let Some(ref line) = features_line {
+            children.push(text(line.clone()));
+        }
+        if let Some(footer) = shared_by {
+            children.push(text(footer.to_string()));
+        }
+        if let Some(btn) = share_btn {
+            children.push(divider());
+            children.push(button_row(vec![btn]));
+        }
+        vec![container(Color::BLUE, children)]
+    })
     .await?;
     Ok(())
 }

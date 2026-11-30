@@ -8,6 +8,7 @@ use serenity::{
     CreateComponent, Member,
 };
 
+use crate::bot::busy::{ChannelBusyLevel, channel_busy_level};
 use crate::bot::moderation::invoker_display_name;
 use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, send_v2_deferred,
@@ -119,6 +120,7 @@ pub async fn basil(
             wiped_splat,
             had_splat_record,
         } => {
+            ctx.defer().await?;
             let cleared_cd = state
                 .tomato_target_cooldowns
                 .remove(&target.user.id.get())
@@ -132,59 +134,80 @@ pub async fn basil(
                 .filter(|s| !s.is_empty())
                 .map(|s| truncate_chars(&s, 120));
 
-            let header = if wiped_splat {
-                format!(
-                    "### 🧼 SPLATTED WIPED CLEAN!\n**{sender_name}** rushed in with **🌿 Fresh Basil** and wiped the tomato sauce right off <@{}>!",
-                    target.user.id.get()
-                )
-            } else {
-                format!(
-                    "### 🌿 Fresh Basil Garnish!\n**{sender_name}** tossed a fresh sprig of basil to <@{}>!",
-                    target.user.id.get()
-                )
+            let busy_level = match ctx.guild_id() {
+                Some(gid) => channel_busy_level(&state, ctx.cache(), gid, ctx.channel_id()).await,
+                None => ChannelBusyLevel::Quiet,
             };
-            let mut lines = vec![header];
-            if let Some(msg) = cleaned_note {
-                lines.push(format!("> *\"{msg}\"*"));
-            }
-            let hero_note = if wiped_splat {
-                format!(" *(incl. +{BASIL_WIPE_BONUS_COINS}c cleanup hero bonus!)*")
-            } else {
-                String::new()
-            };
-            lines.push(format!(
-                "💰 **{target_name}** earned **+{target_coins_added} coins** · **{sender_name}** earned **+{sender_coins_added} coins**{hero_note}"
-            ));
-            if buff_capped {
-                lines.push(format!(
-                    "✨ **{target_name}**'s Fresh Basil Buff is already full (**{target_buff_charges}/{BASIL_BUFF_MAX_CHARGES}**)"
-                ));
-            } else {
-                lines.push(format!(
-                    "✨ **{target_name}** gained **🌿 Fresh Basil Buff ({target_buff_charges}/{BASIL_BUFF_MAX_CHARGES})** *(+{BASIL_BUFF_BONUS_COINS} bonus coins on their next hit, dodge, or `/caprese` rush!)*"
-                ));
-            }
-            if !wiped_splat && cleared_cd {
-                lines.push(format!(
-                    "🧼 **{target_name}**'s tomato splat was wiped clean!"
-                ));
-            }
-
             let sprig_word = if sender_remaining == 1 {
                 "sprig"
             } else {
                 "sprigs"
             };
-            let card = vec![container(
-                Color::from_rgb(34, 197, 94),
-                vec![
-                    text(lines.join("\n")),
-                    text(format!(
-                        "-# {sender_name} has {sender_remaining} Fresh Basil {sprig_word} left · Claim /daily for a free sprig every day."
-                    )),
-                ],
-            )];
-            ctx.defer().await?;
+            let card = if busy_level == ChannelBusyLevel::Quiet {
+                let header = if wiped_splat {
+                    format!(
+                        "### 🧼 SPLATTED WIPED CLEAN!\n**{sender_name}** rushed in with **🌿 Fresh Basil** and wiped the tomato sauce right off <@{}>!",
+                        target.user.id.get()
+                    )
+                } else {
+                    format!(
+                        "### 🌿 Fresh Basil Garnish!\n**{sender_name}** tossed a fresh sprig of basil to <@{}>!",
+                        target.user.id.get()
+                    )
+                };
+                let mut lines = vec![header];
+                if let Some(msg) = cleaned_note {
+                    lines.push(format!("> *\"{msg}\"*"));
+                }
+                let hero_note = if wiped_splat {
+                    format!(" *(incl. +{BASIL_WIPE_BONUS_COINS}c cleanup hero bonus!)*")
+                } else {
+                    String::new()
+                };
+                lines.push(format!(
+                    "💰 **{target_name}** earned **+{target_coins_added} coins** · **{sender_name}** earned **+{sender_coins_added} coins**{hero_note}"
+                ));
+                if buff_capped {
+                    lines.push(format!(
+                        "✨ **{target_name}**'s Fresh Basil Buff is already full (**{target_buff_charges}/{BASIL_BUFF_MAX_CHARGES}**)"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "✨ **{target_name}** gained **🌿 Fresh Basil Buff ({target_buff_charges}/{BASIL_BUFF_MAX_CHARGES})** *(+{BASIL_BUFF_BONUS_COINS} bonus coins on their next hit, dodge, or `/caprese` rush!)*"
+                    ));
+                }
+                if !wiped_splat && cleared_cd {
+                    lines.push(format!(
+                        "🧼 **{target_name}**'s tomato splat was wiped clean!"
+                    ));
+                }
+                vec![container(
+                    Color::from_rgb(34, 197, 94),
+                    vec![
+                        text(lines.join("\n")),
+                        text(format!(
+                            "-# {sender_name} has {sender_remaining} Fresh Basil {sprig_word} left · Claim /daily for a free sprig every day."
+                        )),
+                    ],
+                )]
+            } else {
+                let lead = if wiped_splat {
+                    format!(
+                        "🧼 **{sender_name}** wiped the tomato splat off <@{}> with **🌿 Fresh Basil**! (+{target_coins_added}c / +{sender_coins_added}c · ✨ Buff {target_buff_charges}/{BASIL_BUFF_MAX_CHARGES})",
+                        target.user.id.get()
+                    )
+                } else {
+                    format!(
+                        "🌿 **{sender_name}** garnished <@{}> with **Fresh Basil**! (+{target_coins_added}c / +{sender_coins_added}c · ✨ Buff {target_buff_charges}/{BASIL_BUFF_MAX_CHARGES})",
+                        target.user.id.get()
+                    )
+                };
+                let body = match cleaned_note {
+                    Some(msg) => format!("{lead}\n> *\"{msg}\"*"),
+                    None => lead,
+                };
+                vec![container(Color::from_rgb(34, 197, 94), vec![text(body)])]
+            };
             send_v2_deferred(
                 ctx,
                 card,

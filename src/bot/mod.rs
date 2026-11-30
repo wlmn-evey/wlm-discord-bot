@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod busy;
 pub mod context_menus;
 pub mod core;
 mod errors;
@@ -484,6 +485,7 @@ async fn handle_event(
             }
         }
         FullEvent::Message { new_message, .. } => {
+            busy::record_human_message(state, new_message);
             welcome_wagon::on_message(new_message, state).await;
             levels::on_message(ctx, new_message, state).await;
             tomato_game::on_message(ctx, new_message, state).await;
