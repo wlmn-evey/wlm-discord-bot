@@ -300,3 +300,219 @@ async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
     assert_eq!(it_json["valid"], false);
     assert!(it_json["error"].as_str().unwrap().contains("isn't valid"));
 }
+
+#[tokio::test]
+async fn splatted_role_config_api_handles_auto_disable_preserve_reserved_and_offline() {
+    let pool = test_pool().await;
+    let guild_id: u64 = 1_382_491_029_384_756_289;
+    let member_role_id: u64 = 1_400_000_000_000_000_001;
+    let mod_role_id: u64 = 1_400_000_000_000_000_002;
+    let saved_cosmetic_role_id: u64 = 1_400_000_000_000_000_055;
+    let other_cosmetic_role_id: u64 = 1_400_000_000_000_000_099;
+
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert("APPROVAL_MEMBER_ROLE_ID".into(), member_role_id.to_string());
+    env.insert("FLAG_MODERATOR_ROLE_IDS".into(), mod_role_id.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-splat-admin", 3002, true, true, true).await;
+    let router = api::build_router(state);
+
+    // 1. Default state is Auto-create (id = null, disabled = false).
+    let get_init = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_init.status(), StatusCode::OK);
+    let init_json: serde_json::Value =
+        serde_json::from_slice(&get_init.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(init_json["tomato_splatted_role_id"].is_null());
+    assert_eq!(init_json["tomato_splatted_role_disabled"], false);
+
+    // 2. Explicit `null` disables the cosmetic role (`tomato_splatted_role_disabled = true`).
+    let disable_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "welcome_graduation_threshold": 50,
+                        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+                        "tomato_splatted_role_id": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_resp.status(), StatusCode::OK);
+    let disable_json: serde_json::Value =
+        serde_json::from_slice(&disable_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(disable_json["tomato_splatted_role_id"].is_null());
+    assert_eq!(disable_json["tomato_splatted_role_disabled"], true);
+
+    // 3. Partial PUT omitting `tomato_splatted_role_id` preserves disabled state.
+    let omit_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "welcome_graduation_threshold": 55,
+                        "pronoun_regex": r"\([^()]*\/[^()]*\)"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(omit_resp.status(), StatusCode::OK);
+    let omit_json: serde_json::Value =
+        serde_json::from_slice(&omit_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(omit_json["tomato_splatted_role_disabled"], true);
+
+    // 4. Setting `"auto"` clears the disabled flag and returns to Auto-create mode.
+    let auto_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "welcome_graduation_threshold": 55,
+                        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+                        "tomato_splatted_role_id": "auto"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_resp.status(), StatusCode::OK);
+    let auto_json: serde_json::Value =
+        serde_json::from_slice(&auto_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(auto_json["tomato_splatted_role_id"].is_null());
+    assert_eq!(auto_json["tomato_splatted_role_disabled"], false);
+
+    // 5. Reserved roles (@everyone, onboarding, moderator) are rejected with 400.
+    for bad_id in [guild_id, member_role_id, mod_role_id] {
+        let bad_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/config")
+                    .header(header::COOKIE, &admin_cookie)
+                    .header("x-requested-with", "fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "welcome_graduation_threshold": 55,
+                            "pronoun_regex": r"\([^()]*\/[^()]*\)",
+                            "tomato_splatted_role_id": bad_id.to_string()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 6. Selecting a new explicit role while the bot is offline returns 503.
+    let offline_new = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "welcome_graduation_threshold": 55,
+                        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+                        "tomato_splatted_role_id": other_cosmetic_role_id.to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(offline_new.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 7. Keeping an already-saved role ID while editing other settings offline succeeds (200).
+    db::settings::set_tomato_splatted_role_id(&pool, guild_id, Some(saved_cosmetic_role_id), false)
+        .await
+        .unwrap();
+    let keep_saved = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "welcome_graduation_threshold": 65,
+                        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+                        "tomato_splatted_role_id": saved_cosmetic_role_id.to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(keep_saved.status(), StatusCode::OK);
+    let keep_json: serde_json::Value =
+        serde_json::from_slice(&keep_saved.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        keep_json["tomato_splatted_role_id"],
+        saved_cosmetic_role_id.to_string()
+    );
+    assert_eq!(keep_json["tomato_splatted_role_disabled"], false);
+    assert_eq!(keep_json["welcome_graduation_threshold"], 65);
+}

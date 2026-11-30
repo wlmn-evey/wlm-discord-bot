@@ -10,6 +10,7 @@ use serenity::model::user::OnlineStatus;
 use super::entities::{WarningDto, enrich_warning_rows};
 use super::{internal_db_error, resolve_graduation_threshold};
 use crate::api::auth::{ApiError, StaffAuth};
+use crate::bot::tomato_game::validate_cosmetic_splatted_role;
 use crate::db;
 use crate::state::AppState;
 
@@ -58,6 +59,8 @@ pub struct GuildRoleMeta {
     pub color: u32,
     pub position: i16,
     pub managed: bool,
+    pub cosmetic_eligible: bool,
+    pub cosmetic_ineligible_reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -314,12 +317,17 @@ pub async fn get_guild_metadata(
             .roles
             .iter()
             .filter(|r| r.id.get() != gid)
-            .map(|r| GuildRoleMeta {
-                id: r.id.get().to_string(),
-                name: r.name.to_string(),
-                color: r.colour.0,
-                position: r.position,
-                managed: r.managed(),
+            .map(|r| {
+                let eligibility = validate_cosmetic_splatted_role(&g, bot_uid, r, &state.config);
+                GuildRoleMeta {
+                    id: r.id.get().to_string(),
+                    name: r.name.to_string(),
+                    color: r.colour.0,
+                    position: r.position,
+                    managed: r.managed(),
+                    cosmetic_eligible: eligibility.is_ok(),
+                    cosmetic_ineligible_reason: eligibility.err().map(str::to_string),
+                }
             })
             .collect();
         roles.sort_by_key(|a| std::cmp::Reverse(a.position));

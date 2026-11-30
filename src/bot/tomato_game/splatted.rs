@@ -18,31 +18,19 @@ use super::ensure_configured_guild;
 
 pub const DEFAULT_SPLATTED_ROLE_NAME: &str = "🍅 Splatted";
 
-/// Verify a Discord role is safe to use as a temporary cosmetic `🍅 Splatted` badge:
-/// must not be `@everyone`, must not be managed/integration-owned, must not be a configured
-/// staff or onboarding role, must carry zero privileged permissions, and must sit strictly
-/// below the bot's highest role.
-pub fn validate_cosmetic_splatted_role(
-    guild: &Guild,
-    bot_id: UserId,
-    role: &Role,
-    config: &AppConfig,
-) -> Result<(), &'static str> {
-    let rid = role.id.get();
-    if rid == guild.id.get() || role.managed() {
-        return Err("Pick a regular cosmetic server role (not @everyone or an integration role).");
-    }
-    let reserved_role = config.approval_member_role_id == Some(rid)
-        || config.approval_unapproved_role_id == Some(rid)
-        || config.welcome_wagon_role_id == Some(rid)
-        || config.welcome_new_in_town_role_id == Some(rid)
-        || config.flag_moderator_role_ids.contains(&rid);
-    if reserved_role {
-        return Err(
-            "That role is used for server staff or onboarding access. Pick a separate cosmetic role for Splatted.",
-        );
-    }
-    let dangerous = Permissions::ADMINISTRATOR
+/// Check whether `role_id` is `@everyone` or one of the configured staff / onboarding roles
+/// that must never be used as a temporary cosmetic `🍅 Splatted` badge.
+pub fn is_reserved_splatted_role(guild_id: u64, role_id: u64, config: &AppConfig) -> bool {
+    role_id == guild_id
+        || config.approval_member_role_id == Some(role_id)
+        || config.approval_unapproved_role_id == Some(role_id)
+        || config.welcome_wagon_role_id == Some(role_id)
+        || config.welcome_new_in_town_role_id == Some(role_id)
+        || config.flag_moderator_role_ids.contains(&role_id)
+}
+
+fn dangerous_splatted_permissions() -> Permissions {
+    Permissions::ADMINISTRATOR
         | Permissions::MANAGE_GUILD
         | Permissions::MANAGE_ROLES
         | Permissions::MANAGE_CHANNELS
@@ -59,28 +47,38 @@ pub fn validate_cosmetic_splatted_role(
         | Permissions::DEAFEN_MEMBERS
         | Permissions::MOVE_MEMBERS
         | Permissions::MANAGE_EVENTS
-        | Permissions::MANAGE_GUILD_EXPRESSIONS;
-    if role.permissions.intersects(dangerous) {
+        | Permissions::MANAGE_GUILD_EXPRESSIONS
+}
+
+/// Pure cosmetic-role safety validator used by both live Discord checks and unit tests.
+pub fn validate_cosmetic_splatted_role_attrs(
+    guild_id: u64,
+    role_id: u64,
+    managed: bool,
+    permissions: Permissions,
+    role_position: i16,
+    bot_top_rank: Option<(i16, std::cmp::Reverse<u64>)>,
+    config: &AppConfig,
+) -> Result<(), &'static str> {
+    if role_id == guild_id || managed {
+        return Err("Pick a regular cosmetic server role (not @everyone or an integration role).");
+    }
+    if is_reserved_splatted_role(guild_id, role_id, config) {
+        return Err(
+            "That role is used for server staff or onboarding access. Pick a separate cosmetic role for Splatted.",
+        );
+    }
+    if permissions.intersects(dangerous_splatted_permissions()) {
         return Err(
             "For safety, the Splatted role can't have moderation, admin, or management permissions. Pick a cosmetic role with no special permissions.",
         );
     }
-    let bot_top = guild
-        .members
-        .get(&bot_id)
-        .and_then(|bm| {
-            bm.roles
-                .iter()
-                .filter_map(|r| {
-                    guild
-                        .roles
-                        .get(r)
-                        .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
-                })
-                .max()
-        })
-        .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
-    let target_rank = (role.position, std::cmp::Reverse(rid));
+    let Some(bot_top) = bot_top_rank else {
+        return Err(
+            "My highest role needs to sit above the Splatted role so I can add and remove it.",
+        );
+    };
+    let target_rank = (role_position, std::cmp::Reverse(role_id));
     if bot_top <= target_rank {
         return Err(
             "My highest role needs to sit above the Splatted role so I can add and remove it.",
@@ -89,9 +87,367 @@ pub fn validate_cosmetic_splatted_role(
     Ok(())
 }
 
+/// Verify a Discord role is safe to use as a temporary cosmetic `🍅 Splatted` badge:
+/// must not be `@everyone`, must not be managed/integration-owned, must not be a configured
+/// staff or onboarding role, must carry zero privileged permissions, and must sit strictly
+/// below the bot's highest role.
+pub fn validate_cosmetic_splatted_role(
+    guild: &Guild,
+    bot_id: UserId,
+    role: &Role,
+    config: &AppConfig,
+) -> Result<(), &'static str> {
+    let bot_top_rank = guild.members.get(&bot_id).and_then(|bm| {
+        bm.roles
+            .iter()
+            .filter_map(|r| {
+                guild
+                    .roles
+                    .get(r)
+                    .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
+            })
+            .max()
+    });
+    validate_cosmetic_splatted_role_attrs(
+        guild.id.get(),
+        role.id.get(),
+        role.managed(),
+        role.permissions,
+        role.position,
+        bot_top_rank,
+        config,
+    )
+}
+
+fn staff_hierarchy_ceiling_permissions() -> Permissions {
+    Permissions::ADMINISTRATOR
+        | Permissions::MANAGE_GUILD
+        | Permissions::MANAGE_ROLES
+        | Permissions::KICK_MEMBERS
+        | Permissions::BAN_MEMBERS
+        | Permissions::MODERATE_MEMBERS
+        | Permissions::MANAGE_NICKNAMES
+}
+
+/// Minimal guild role metadata needed to compute a safe Discord hierarchy position for `🍅 Splatted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuildRoleRankInfo {
+    pub id: u64,
+    pub position: i16,
+    pub permissions: Permissions,
+    pub color: u32,
+}
+
+/// Compute a higher safe Discord role position for the cosmetic `🍅 Splatted` role so its tomato-red
+/// color briefly overrides other cosmetic roles, while staying strictly below the bot's highest role
+/// and every staff/moderation hierarchy role.
+///
+/// Returns `Some(target_position)` only when moving the role strictly higher is safe and needed.
+/// When `only_if_shadowed_by_colored` is `true`, skips repositioning if `🍅 Splatted` already
+/// outranks every colored (`color != 0`) non-staff role below the staff/bot ceiling.
+pub fn compute_target_splatted_role_position(
+    guild_id: u64,
+    splatted_role_id: u64,
+    bot_top_pos: Option<i16>,
+    roles: &[GuildRoleRankInfo],
+    config: &AppConfig,
+    only_if_shadowed_by_colored: bool,
+) -> Option<i16> {
+    let bot_top_pos = bot_top_pos?;
+    let splatted = roles.iter().find(|r| r.id == splatted_role_id)?;
+
+    let staff_perms = staff_hierarchy_ceiling_permissions();
+    let mut ceiling_pos = bot_top_pos;
+    for r in roles {
+        if r.id == guild_id || r.id == splatted_role_id || r.position <= 0 {
+            continue;
+        }
+        let is_staff_ceiling = r.permissions.intersects(staff_perms)
+            || config.flag_moderator_role_ids.contains(&r.id)
+            || config.welcome_wagon_role_id == Some(r.id);
+        if is_staff_ceiling {
+            ceiling_pos = ceiling_pos.min(r.position);
+        }
+    }
+
+    let max_safe_pos = ceiling_pos.saturating_sub(1);
+    if max_safe_pos < 1 || splatted.position >= max_safe_pos {
+        return None;
+    }
+
+    let splatted_rank = (splatted.position, std::cmp::Reverse(splatted.id));
+    let highest_other_below_ceiling = roles
+        .iter()
+        .filter(|r| {
+            r.id != guild_id
+                && r.id != splatted_role_id
+                && r.position > 0
+                && r.position < ceiling_pos
+        })
+        .map(|r| (r.position, std::cmp::Reverse(r.id)))
+        .max()?;
+
+    if only_if_shadowed_by_colored {
+        let highest_colored_below_ceiling = roles
+            .iter()
+            .filter(|r| {
+                r.id != guild_id
+                    && r.id != splatted_role_id
+                    && r.position > 0
+                    && r.position < ceiling_pos
+                    && r.color != 0
+            })
+            .map(|r| (r.position, std::cmp::Reverse(r.id)))
+            .max()?;
+        if splatted_rank > highest_colored_below_ceiling {
+            return None;
+        }
+    } else if splatted_rank > highest_other_below_ceiling {
+        return None;
+    }
+
+    let target_pos = highest_other_below_ceiling
+        .0
+        .saturating_add(1)
+        .min(max_safe_pos);
+    if target_pos <= splatted.position {
+        return None;
+    }
+    Some(target_pos)
+}
+
+/// Caller MUST already hold `state.splatted_role_lock`.
+/// Raises the bot-managed `🍅 Splatted` role above other cosmetic roles (strictly below the bot and
+/// staff/moderation roles) so its color temporarily overrides other cosmetic roles.
+async fn ensure_splatted_role_priority_locked(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    role_id: RoleId,
+    only_if_shadowed_by_colored: bool,
+) {
+    let bot_id = cache.current_user().id;
+    let Some(bot_role_ids) = cache.guild(guild_id).and_then(|g| {
+        g.members
+            .get(&bot_id)
+            .map(|bm| bm.roles.iter().copied().collect::<Vec<_>>())
+    }) else {
+        return;
+    };
+
+    let live_roles = match guild_id.roles(http).await {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(
+                guild_id = guild_id.get(),
+                role_id = role_id.get(),
+                error = %err,
+                "Could not fetch guild roles to verify 🍅 Splatted role priority"
+            );
+            return;
+        }
+    };
+
+    let bot_top_rank = bot_role_ids
+        .iter()
+        .filter_map(|rid| {
+            live_roles
+                .get(rid)
+                .map(|r| (r.position, std::cmp::Reverse(r.id.get())))
+        })
+        .max();
+
+    let Some(role) = live_roles.get(&role_id) else {
+        return;
+    };
+    if !role.name.eq_ignore_ascii_case(DEFAULT_SPLATTED_ROLE_NAME) {
+        state.splatted_role_priority_checked.insert(role_id.get());
+        return;
+    }
+    if validate_cosmetic_splatted_role_attrs(
+        guild_id.get(),
+        role.id.get(),
+        role.managed(),
+        role.permissions,
+        role.position,
+        bot_top_rank,
+        &state.config,
+    )
+    .is_err()
+    {
+        state.splatted_role_priority_checked.insert(role_id.get());
+        return;
+    }
+
+    let rank_infos: Vec<GuildRoleRankInfo> = live_roles
+        .iter()
+        .map(|r| GuildRoleRankInfo {
+            id: r.id.get(),
+            position: r.position,
+            permissions: r.permissions,
+            color: r.colour.0,
+        })
+        .collect();
+
+    if let Some(target_pos) = compute_target_splatted_role_position(
+        guild_id.get(),
+        role_id.get(),
+        bot_top_rank.map(|(pos, _)| pos),
+        &rank_infos,
+        &state.config,
+        only_if_shadowed_by_colored,
+    ) {
+        let old_pos = role.position;
+        match guild_id
+            .edit_role_positions(
+                http,
+                [(role_id, target_pos)],
+                Some("Position temporary 🍅 Splatted cosmetic role above other cosmetic roles."),
+            )
+            .await
+        {
+            Ok(_) => {
+                info!(
+                    guild_id = guild_id.get(),
+                    role_id = role_id.get(),
+                    old_position = old_pos,
+                    new_position = target_pos,
+                    "Raised cosmetic 🍅 Splatted role priority above other cosmetic roles"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    guild_id = guild_id.get(),
+                    role_id = role_id.get(),
+                    old_position = old_pos,
+                    target_position = target_pos,
+                    error = %err,
+                    "Could not raise 🍅 Splatted role priority (check Manage Roles permission and role hierarchy)"
+                );
+            }
+        }
+    }
+
+    state.splatted_role_priority_checked.insert(role_id.get());
+}
+
+/// One-time check per boot for an already-saved default `🍅 Splatted` role so existing servers
+/// whose role was created at the bottom automatically lift it above other colored cosmetic roles.
+async fn ensure_saved_default_splatted_role_priority(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    role_id: RoleId,
+) {
+    if state
+        .splatted_role_priority_checked
+        .contains(&role_id.get())
+    {
+        return;
+    }
+    let bot_id = cache.current_user().id;
+    let cached_is_default = match cache.guild(guild_id) {
+        None => return,
+        Some(g) => {
+            if !g.members.contains_key(&bot_id) {
+                return;
+            }
+            match g.roles.get(&role_id) {
+                None => return,
+                Some(r) => r.name.eq_ignore_ascii_case(DEFAULT_SPLATTED_ROLE_NAME),
+            }
+        }
+    };
+    if !cached_is_default {
+        state.splatted_role_priority_checked.insert(role_id.get());
+        return;
+    }
+
+    let _guard = state.splatted_role_lock.lock().await;
+    if state
+        .splatted_role_priority_checked
+        .contains(&role_id.get())
+    {
+        return;
+    }
+    ensure_splatted_role_priority_locked(http, cache, state, guild_id, role_id, true).await;
+}
+
+enum SavedRoleState {
+    Valid(RoleId),
+    InvalidExisting(&'static str),
+    Deleted,
+    CacheNotReady,
+}
+
+enum DefaultRoleScan {
+    FoundSafe(RoleId),
+    FoundUnsafe {
+        role_id: RoleId,
+        reason: &'static str,
+    },
+    NotFound,
+    CacheNotReady,
+}
+
+fn inspect_saved_splatted_role(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    role_id: RoleId,
+    config: &AppConfig,
+) -> SavedRoleState {
+    let bot_id = cache.current_user().id;
+    let Some(guild) = cache.guild(guild_id) else {
+        return SavedRoleState::CacheNotReady;
+    };
+    if !guild.members.contains_key(&bot_id) {
+        return SavedRoleState::CacheNotReady;
+    }
+    match guild.roles.get(&role_id) {
+        None => SavedRoleState::Deleted,
+        Some(role) => match validate_cosmetic_splatted_role(&guild, bot_id, role, config) {
+            Ok(()) => SavedRoleState::Valid(role_id),
+            Err(reason) => SavedRoleState::InvalidExisting(reason),
+        },
+    }
+}
+
+fn inspect_default_named_splatted_role(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    config: &AppConfig,
+) -> DefaultRoleScan {
+    let bot_id = cache.current_user().id;
+    let Some(guild) = cache.guild(guild_id) else {
+        return DefaultRoleScan::CacheNotReady;
+    };
+    if !guild.members.contains_key(&bot_id) {
+        return DefaultRoleScan::CacheNotReady;
+    }
+    let mut first_unsafe: Option<(RoleId, &'static str)> = None;
+    for role in guild.roles.iter() {
+        if role.name.eq_ignore_ascii_case(DEFAULT_SPLATTED_ROLE_NAME) {
+            match validate_cosmetic_splatted_role(&guild, bot_id, role, config) {
+                Ok(()) => return DefaultRoleScan::FoundSafe(role.id),
+                Err(reason) => {
+                    first_unsafe.get_or_insert((role.id, reason));
+                }
+            }
+        }
+    }
+    match first_unsafe {
+        Some((role_id, reason)) => DefaultRoleScan::FoundUnsafe { role_id, reason },
+        None => DefaultRoleScan::NotFound,
+    }
+}
+
 /// Resolve the configured cosmetic `🍅 Splatted` role, or auto-find / auto-create it once if
-/// never configured (respecting explicit admin clearing in `cleared_fields`).
-/// Fails closed (returns `None`) on transient SQLite read errors so duplicates are never created.
+/// never configured or if a previously saved role was deleted in Discord (respecting explicit
+/// admin clearing in `cleared_fields`).
+/// Fails closed (returns `None`) on transient SQLite errors or an unready guild/bot cache so
+/// duplicate roles are never created.
 async fn resolve_or_create_splatted_role(
     http: &serenity::Http,
     cache: &serenity::Cache,
@@ -111,13 +467,28 @@ async fn resolve_or_create_splatted_role(
         }
         if let Some(raw) = s.tomato_splatted_role_id.and_then(from_db_id) {
             let rid = RoleId::new(raw.get());
-            let bot_id = cache.current_user().id;
-            let valid = cache.guild(guild_id).is_some_and(|g| {
-                g.roles.get(&rid).is_some_and(|r| {
-                    validate_cosmetic_splatted_role(&g, bot_id, r, &state.config).is_ok()
-                })
-            });
-            return valid.then_some(rid);
+            match inspect_saved_splatted_role(cache, guild_id, rid, &state.config) {
+                SavedRoleState::Valid(valid_id) => {
+                    ensure_saved_default_splatted_role_priority(
+                        http, cache, state, guild_id, valid_id,
+                    )
+                    .await;
+                    return Some(valid_id);
+                }
+                SavedRoleState::InvalidExisting(reason) => {
+                    warn!(
+                        guild_id = guild_id.get(),
+                        role_id = rid.get(),
+                        reason,
+                        "Configured 🍅 Splatted role is no longer assignable; skipping"
+                    );
+                    return None;
+                }
+                SavedRoleState::CacheNotReady => return None,
+                SavedRoleState::Deleted => {
+                    // Fall through under lock to cleanly recover by re-binding or recreating once.
+                }
+            }
         }
     }
 
@@ -125,7 +496,6 @@ async fn resolve_or_create_splatted_role(
     let _guard = state.splatted_role_lock.lock().await;
 
     // Re-check DB under lock in case another task just created and saved it.
-    let bot_id = cache.current_user().id;
     let fresh_settings = match db::settings::get_guild_settings(&state.pool, guild_id.get()).await {
         Ok(s) => s,
         Err(err) => {
@@ -139,34 +509,70 @@ async fn resolve_or_create_splatted_role(
         }
         if let Some(raw) = s.tomato_splatted_role_id.and_then(from_db_id) {
             let rid = RoleId::new(raw.get());
-            let valid = cache.guild(guild_id).is_some_and(|g| {
-                g.roles.get(&rid).is_some_and(|r| {
-                    validate_cosmetic_splatted_role(&g, bot_id, r, &state.config).is_ok()
-                })
-            });
-            return valid.then_some(rid);
+            match inspect_saved_splatted_role(cache, guild_id, rid, &state.config) {
+                SavedRoleState::Valid(valid_id) => {
+                    if !state
+                        .splatted_role_priority_checked
+                        .contains(&valid_id.get())
+                    {
+                        ensure_splatted_role_priority_locked(
+                            http, cache, state, guild_id, valid_id, true,
+                        )
+                        .await;
+                    }
+                    return Some(valid_id);
+                }
+                SavedRoleState::InvalidExisting(reason) => {
+                    warn!(
+                        guild_id = guild_id.get(),
+                        role_id = rid.get(),
+                        reason,
+                        "Configured 🍅 Splatted role is no longer assignable; skipping"
+                    );
+                    return None;
+                }
+                SavedRoleState::CacheNotReady => return None,
+                SavedRoleState::Deleted => {
+                    info!(
+                        guild_id = guild_id.get(),
+                        old_role_id = rid.get(),
+                        "Previously saved 🍅 Splatted role was deleted in Discord; recovering"
+                    );
+                }
+            }
         }
     }
 
-    // Check if a safe `🍅 Splatted` role already exists in the guild cache.
-    let existing_safe = cache.guild(guild_id).and_then(|g| {
-        g.roles
-            .iter()
-            .find(|r| {
-                r.name.eq_ignore_ascii_case(DEFAULT_SPLATTED_ROLE_NAME)
-                    && validate_cosmetic_splatted_role(&g, bot_id, r, &state.config).is_ok()
-            })
-            .map(|r| r.id)
-    });
-    if let Some(rid) = existing_safe {
-        let _ = db::settings::set_tomato_splatted_role_id(
-            &state.pool,
-            guild_id.get(),
-            Some(rid.get()),
-            false,
-        )
-        .await;
-        return Some(rid);
+    // Check if a `🍅 Splatted` role already exists in the guild cache (requiring bot member cached).
+    match inspect_default_named_splatted_role(cache, guild_id, &state.config) {
+        DefaultRoleScan::FoundSafe(rid) => {
+            let _ = db::settings::set_tomato_splatted_role_id(
+                &state.pool,
+                guild_id.get(),
+                Some(rid.get()),
+                false,
+            )
+            .await;
+            ensure_splatted_role_priority_locked(http, cache, state, guild_id, rid, false).await;
+            return Some(rid);
+        }
+        DefaultRoleScan::FoundUnsafe { role_id, reason } => {
+            warn!(
+                guild_id = guild_id.get(),
+                role_id = role_id.get(),
+                reason,
+                "Found existing 🍅 Splatted role but it is not safe/assignable; skipping auto-create to avoid duplicates"
+            );
+            return None;
+        }
+        DefaultRoleScan::CacheNotReady => {
+            warn!(
+                guild_id = guild_id.get(),
+                "Guild or bot member not cached yet; deferring 🍅 Splatted role lookup/creation"
+            );
+            return None;
+        }
+        DefaultRoleScan::NotFound => {}
     }
 
     // Otherwise auto-create a safe, non-hoisted cosmetic `🍅 Splatted` role once.
@@ -195,6 +601,8 @@ async fn resolve_or_create_splatted_role(
                 false,
             )
             .await;
+            ensure_splatted_role_priority_locked(http, cache, state, guild_id, role.id, false)
+                .await;
             Some(role.id)
         }
         Err(err) => {
@@ -439,11 +847,42 @@ pub fn spawn_splatted_cleanup_task(state: AppState) {
                     break;
                 }
                 _ = interval.tick() => {
+                    ensure_configured_splatted_role_priority_once(&state).await;
                     sweep_expired_splatted_once(&state).await;
                 }
             }
         }
     });
+}
+
+async fn ensure_configured_splatted_role_priority_once(state: &AppState) {
+    let Some(guild_id_raw) = state.config.guild_id else {
+        return;
+    };
+    let Ok(Some(settings)) = db::settings::get_guild_settings(&state.pool, guild_id_raw).await
+    else {
+        return;
+    };
+    if settings.is_field_cleared("tomato_splatted_role_id") {
+        return;
+    }
+    let Some(raw) = settings.tomato_splatted_role_id.and_then(from_db_id) else {
+        return;
+    };
+    if state.splatted_role_priority_checked.contains(&raw.get()) {
+        return;
+    }
+    let Some(handle) = state.discord_handle().await else {
+        return;
+    };
+    ensure_saved_default_splatted_role_priority(
+        &handle.http,
+        &handle.cache,
+        state,
+        GuildId::new(guild_id_raw),
+        RoleId::new(raw.get()),
+    )
+    .await;
 }
 
 async fn sweep_expired_splatted_once(state: &AppState) {

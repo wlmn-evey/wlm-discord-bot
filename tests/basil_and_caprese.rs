@@ -408,6 +408,402 @@ async fn splatted_status_basil_wipe_hero_bonus_expiry_and_role_setting_work() {
 }
 
 #[test]
+fn cosmetic_splatted_role_validator_enforces_safety_and_hierarchy() {
+    use serenity::model::permissions::Permissions;
+    use std::cmp::Reverse;
+    use std::collections::HashMap;
+    use wlm_discord_bot::bot::tomato_game::{
+        is_reserved_splatted_role, validate_cosmetic_splatted_role_attrs,
+    };
+    use wlm_discord_bot::config::AppConfig;
+
+    let guild_id = 1_000_000_000_000_000_001u64;
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert("APPROVAL_MEMBER_ROLE_ID".into(), "101".into());
+    env.insert("APPROVAL_UNAPPROVED_ROLE_ID".into(), "102".into());
+    env.insert("WELCOME_WAGON_ROLE_ID".into(), "103".into());
+    env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "104".into());
+    env.insert("FLAG_MODERATOR_ROLE_IDS".into(), "105,106".into());
+    let cfg = AppConfig::from_map(&env);
+
+    let bot_top = Some((10i16, Reverse(200u64)));
+    let cosmetic_role_id = 500u64;
+
+    // Regular cosmetic role below the bot with zero (or harmless) permissions passes.
+    assert!(
+        validate_cosmetic_splatted_role_attrs(
+            guild_id,
+            cosmetic_role_id,
+            false,
+            Permissions::empty(),
+            1,
+            bot_top,
+            &cfg,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_cosmetic_splatted_role_attrs(
+            guild_id,
+            cosmetic_role_id,
+            false,
+            Permissions::ADD_REACTIONS,
+            9,
+            bot_top,
+            &cfg,
+        )
+        .is_ok()
+    );
+
+    // @everyone and managed integration roles are rejected.
+    assert!(is_reserved_splatted_role(guild_id, guild_id, &cfg));
+    assert!(
+        validate_cosmetic_splatted_role_attrs(
+            guild_id,
+            guild_id,
+            false,
+            Permissions::empty(),
+            0,
+            bot_top,
+            &cfg,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_cosmetic_splatted_role_attrs(
+            guild_id,
+            cosmetic_role_id,
+            true,
+            Permissions::empty(),
+            1,
+            bot_top,
+            &cfg,
+        )
+        .is_err()
+    );
+
+    // Reserved staff and onboarding roles are rejected.
+    for reserved_id in [101u64, 102, 103, 104, 105, 106] {
+        assert!(is_reserved_splatted_role(guild_id, reserved_id, &cfg));
+        assert!(
+            validate_cosmetic_splatted_role_attrs(
+                guild_id,
+                reserved_id,
+                false,
+                Permissions::empty(),
+                1,
+                bot_top,
+                &cfg,
+            )
+            .is_err(),
+            "reserved role {reserved_id} should be rejected"
+        );
+    }
+
+    // Any privileged / moderation / management permission is rejected.
+    for perm in [
+        Permissions::ADMINISTRATOR,
+        Permissions::MANAGE_GUILD,
+        Permissions::MANAGE_ROLES,
+        Permissions::MANAGE_CHANNELS,
+        Permissions::KICK_MEMBERS,
+        Permissions::BAN_MEMBERS,
+        Permissions::MODERATE_MEMBERS,
+        Permissions::MANAGE_MESSAGES,
+        Permissions::MENTION_EVERYONE,
+        Permissions::VIEW_AUDIT_LOG,
+        Permissions::MANAGE_NICKNAMES,
+    ] {
+        assert!(
+            validate_cosmetic_splatted_role_attrs(
+                guild_id,
+                cosmetic_role_id,
+                false,
+                perm,
+                1,
+                bot_top,
+                &cfg,
+            )
+            .is_err(),
+            "dangerous permission {perm:?} should be rejected"
+        );
+    }
+
+    // Missing bot rank (cache not ready) or hierarchy equal/above bot is rejected.
+    assert!(
+        validate_cosmetic_splatted_role_attrs(
+            guild_id,
+            cosmetic_role_id,
+            false,
+            Permissions::empty(),
+            1,
+            None,
+            &cfg,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_cosmetic_splatted_role_attrs(
+            guild_id,
+            cosmetic_role_id,
+            false,
+            Permissions::empty(),
+            11,
+            bot_top,
+            &cfg,
+        )
+        .is_err()
+    );
+    // Equal position: smaller role ID sits higher in Discord's tie-breaker.
+    assert!(
+        validate_cosmetic_splatted_role_attrs(
+            guild_id,
+            199,
+            false,
+            Permissions::empty(),
+            10,
+            bot_top,
+            &cfg,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_cosmetic_splatted_role_attrs(
+            guild_id,
+            200,
+            false,
+            Permissions::empty(),
+            10,
+            bot_top,
+            &cfg,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_cosmetic_splatted_role_attrs(
+            guild_id,
+            201,
+            false,
+            Permissions::empty(),
+            10,
+            bot_top,
+            &cfg,
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn splatted_role_priority_overrides_cosmetic_roles_without_outranking_staff() {
+    use poise::serenity_prelude::Permissions;
+    use std::collections::HashMap;
+    use wlm_discord_bot::bot::tomato_game::{
+        GuildRoleRankInfo, compute_target_splatted_role_position,
+    };
+    use wlm_discord_bot::config::AppConfig;
+
+    let guild_id = 9_999_000_000_000_000_001u64;
+    let splatted_id = 500u64;
+    let mut env = HashMap::new();
+    env.insert("APPROVAL_MEMBER_ROLE_ID".into(), "101".into());
+    env.insert("APPROVAL_UNAPPROVED_ROLE_ID".into(), "102".into());
+    env.insert("WELCOME_WAGON_ROLE_ID".into(), "103".into());
+    env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "104".into());
+    env.insert("FLAG_MODERATOR_ROLE_IDS".into(), "105".into());
+    let cfg = AppConfig::from_map(&env);
+
+    let role = |id: u64, position: i16, permissions: Permissions, color: u32| GuildRoleRankInfo {
+        id,
+        position,
+        permissions,
+        color,
+    };
+
+    // 1. Typical layout: staff above bot (15), cosmetic & @Member roles below bot -> moves to 14.
+    let typical_roles = vec![
+        role(guild_id, 0, Permissions::empty(), 0),
+        role(splatted_id, 1, Permissions::empty(), 0xEF4444),
+        role(101, 5, Permissions::empty(), 0x22C55E), // @Member (colored)
+        role(301, 10, Permissions::empty(), 0x3B82F6), // @Color: Blue
+        role(302, 14, Permissions::empty(), 0xF59E0B), // @Level 50 Gold
+        role(200, 15, Permissions::MANAGE_ROLES, 0),  // @WLM Bot
+        role(103, 16, Permissions::empty(), 0x10B981), // @Welcome Wagon
+        role(105, 18, Permissions::MODERATE_MEMBERS, 0x8B5CF6), // @Moderator
+    ];
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            Some(15),
+            &typical_roles,
+            &cfg,
+            false,
+        ),
+        Some(14)
+    );
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            Some(15),
+            &typical_roles,
+            &cfg,
+            true,
+        ),
+        Some(14)
+    );
+
+    // 2. Bot positioned ABOVE staff roles: must stay strictly below Welcome Wagon (12) & Moderator (15),
+    //    while still overriding Level 50 (10), Booster (9), and @Member (5) -> moves to 11.
+    let bot_above_staff_roles = vec![
+        role(guild_id, 0, Permissions::empty(), 0),
+        role(splatted_id, 1, Permissions::empty(), 0xEF4444),
+        role(101, 5, Permissions::empty(), 0x22C55E), // @Member
+        role(301, 9, Permissions::empty(), 0xF47FFF), // @Nitro Booster
+        role(302, 10, Permissions::empty(), 0xF59E0B), // @Level 50 Gold
+        role(103, 12, Permissions::empty(), 0x10B981), // @Welcome Wagon (staff ceiling)
+        role(105, 15, Permissions::MODERATE_MEMBERS, 0x8B5CF6), // @Moderator (staff ceiling)
+        role(200, 18, Permissions::ADMINISTRATOR, 0), // @WLM Bot
+    ];
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            Some(18),
+            &bot_above_staff_roles,
+            &cfg,
+            false,
+        ),
+        Some(11)
+    );
+
+    // 3. Non-hierarchy helper permissions (e.g. MANAGE_EVENTS, MOVE_MEMBERS) do not trap Splatted at bottom.
+    let helper_perm_roles = vec![
+        role(guild_id, 0, Permissions::empty(), 0),
+        role(splatted_id, 1, Permissions::empty(), 0xEF4444),
+        role(
+            401,
+            2,
+            Permissions::MANAGE_EVENTS | Permissions::MOVE_MEMBERS,
+            0,
+        ),
+        role(302, 10, Permissions::empty(), 0xF59E0B),
+        role(200, 15, Permissions::MANAGE_ROLES, 0),
+    ];
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            Some(15),
+            &helper_perm_roles,
+            &cfg,
+            false,
+        ),
+        Some(11)
+    );
+
+    // 4. Already above all colored cosmetic roles (only an uncolored ping role sits higher):
+    //    `only_if_shadowed_by_colored = true` skips moving; `false` (fresh create) lifts to top.
+    let uncolored_above_roles = vec![
+        role(guild_id, 0, Permissions::empty(), 0),
+        role(301, 8, Permissions::empty(), 0x3B82F6), // @Color: Blue
+        role(splatted_id, 12, Permissions::empty(), 0xEF4444),
+        role(305, 14, Permissions::empty(), 0), // @Ping: Announcements (uncolored)
+        role(200, 15, Permissions::MANAGE_ROLES, 0), // @WLM Bot
+    ];
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            Some(15),
+            &uncolored_above_roles,
+            &cfg,
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            Some(15),
+            &uncolored_above_roles,
+            &cfg,
+            false,
+        ),
+        Some(14)
+    );
+
+    // 5. Already at top safe slot -> returns None (no redundant API call).
+    let already_top_roles = vec![
+        role(guild_id, 0, Permissions::empty(), 0),
+        role(301, 8, Permissions::empty(), 0x3B82F6),
+        role(splatted_id, 14, Permissions::empty(), 0xEF4444),
+        role(200, 15, Permissions::MANAGE_ROLES, 0),
+    ];
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            Some(15),
+            &already_top_roles,
+            &cfg,
+            false,
+        ),
+        None
+    );
+
+    // 6. Equal position tie-break at pos 1 (older colored role ID 100 beats newer splatted ID 500) -> moves to 2.
+    let tied_pos_one = vec![
+        role(guild_id, 0, Permissions::empty(), 0),
+        role(100, 1, Permissions::empty(), 0x3B82F6),
+        role(splatted_id, 1, Permissions::empty(), 0xEF4444),
+        role(200, 5, Permissions::MANAGE_ROLES, 0),
+    ];
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            Some(5),
+            &tied_pos_one,
+            &cfg,
+            true,
+        ),
+        Some(2)
+    );
+
+    // 7. No room below bot (bot at pos 1) or missing bot rank -> never targets pos 0.
+    let cramped_roles = vec![
+        role(guild_id, 0, Permissions::empty(), 0),
+        role(splatted_id, 1, Permissions::empty(), 0xEF4444),
+        role(200, 1, Permissions::MANAGE_ROLES, 0),
+    ];
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            Some(1),
+            &cramped_roles,
+            &cfg,
+            false,
+        ),
+        None
+    );
+    assert_eq!(
+        compute_target_splatted_role_position(
+            guild_id,
+            splatted_id,
+            None,
+            &typical_roles,
+            &cfg,
+            false,
+        ),
+        None
+    );
+}
+
+#[test]
 fn command_registry_includes_basil_and_caprese_within_discord_limits() {
     let cmds = all_commands();
     let names: Vec<&str> = cmds.iter().map(|c| &*c.name).collect();

@@ -9,7 +9,9 @@ use serenity::model::id::{ChannelId, GuildId, RoleId};
 use tracing::info;
 
 use crate::api::auth::{AdminAuth, ApiError};
-use crate::bot::tomato_game::{spawn_old_splatted_role_cleanup, validate_cosmetic_splatted_role};
+use crate::bot::tomato_game::{
+    is_reserved_splatted_role, spawn_old_splatted_role_cleanup, validate_cosmetic_splatted_role,
+};
 use crate::db;
 use crate::db::settings::UpdateGuildSettings;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
@@ -346,19 +348,13 @@ pub async fn update_config(
             }
         }
     };
-    if let Some(rid) = tomato_splatted_role_id {
-        let reserved = rid == gid
-            || state.config.approval_member_role_id == Some(rid)
-            || state.config.approval_unapproved_role_id == Some(rid)
-            || state.config.welcome_wagon_role_id == Some(rid)
-            || state.config.welcome_new_in_town_role_id == Some(rid)
-            || state.config.flag_moderator_role_ids.contains(&rid);
-        if reserved {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Pick a separate cosmetic server role (not @everyone or a staff/onboarding role).",
-            ));
-        }
+    if let Some(rid) = tomato_splatted_role_id
+        && is_reserved_splatted_role(gid, rid, &state.config)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Pick a separate cosmetic server role (not @everyone or a staff/onboarding role).",
+        ));
     }
 
     let sam_digest_cadence = match payload.sam_digest_cadence.as_deref().map(str::trim) {

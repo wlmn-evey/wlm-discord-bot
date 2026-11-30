@@ -57,8 +57,10 @@ pub struct AppState {
     pub sam_lock: Arc<Mutex<()>>,
     /// Prevents concurrent admin SQLite VACUUM INTO backups.
     pub backup_lock: Arc<Mutex<()>>,
-    /// Serializes one-time auto-creation of the cosmetic `🍅 Splatted` Discord role.
+    /// Serializes one-time auto-creation and positioning of the cosmetic `🍅 Splatted` Discord role.
     pub splatted_role_lock: Arc<Mutex<()>>,
+    /// Tracks `🍅 Splatted` role IDs whose hierarchy position has already been checked this run.
+    pub splatted_role_priority_checked: Arc<DashSet<u64>>,
     /// Deduplicates concurrent member approvals triggered by button + `GUILD_MEMBER_UPDATE`.
     pub approvals_in_flight: Arc<DashSet<u64>>,
     /// Fast-path in-memory cooldowns to avoid unnecessary SQLite write locks on message spam.
@@ -120,6 +122,7 @@ impl AppState {
             sam_lock: Arc::new(Mutex::new(())),
             backup_lock: Arc::new(Mutex::new(())),
             splatted_role_lock: Arc::new(Mutex::new(())),
+            splatted_role_priority_checked: Arc::new(DashSet::new()),
             approvals_in_flight: Arc::new(DashSet::new()),
             xp_cooldowns: Arc::new(DashMap::new()),
             tomato_msg_cooldowns: Arc::new(DashMap::new()),
