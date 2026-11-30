@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serenity::model::id::{GuildId, RoleId};
 
 use crate::api::auth::AdminAuth;
+use crate::bot::approval::matches_pronoun_policy;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -74,7 +75,8 @@ pub async fn test_pronoun_regex(
         vec![
             "Alex (they/them)".to_string(),
             "Evey (she/her)".to_string(),
-            "Sam (he/they)".to_string(),
+            "Kai (she/her, they/them)".to_string(),
+            "Riley (he/him) (they/them)".to_string(),
             "NoPronouns".to_string(),
         ]
     } else {
@@ -84,7 +86,7 @@ pub async fn test_pronoun_regex(
     let sample_results: Vec<SampleRegexCheck> = samples
         .into_iter()
         .map(|s| {
-            let matches = re.is_match(&s);
+            let matches = matches_pronoun_policy(&s, &re);
             SampleRegexCheck { input: s, matches }
         })
         .collect();
@@ -108,7 +110,7 @@ pub async fn test_pronoun_regex(
                 }
                 guild_checked += 1;
                 let effective = m.nick.as_deref().or(m.user.global_name.as_deref());
-                if !effective.is_some_and(|n| re.is_match(n)) {
+                if !effective.is_some_and(|n| matches_pronoun_policy(n, &re)) {
                     guild_would_fail_count += 1;
                     if sample_failing_members.len() < 10 {
                         sample_failing_members.push(m.display_name().to_string());

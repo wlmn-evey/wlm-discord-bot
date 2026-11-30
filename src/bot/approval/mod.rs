@@ -20,7 +20,8 @@ pub use commands::{approve, pronouns, setup_waiting_room};
 pub use enforcement::spawn_enforce_pronouns_task;
 pub use events::{on_interaction_create, on_member_join, on_member_update};
 pub use pronouns::{
-    build_pronoun_nickname, post_waiting_room_panel, pronoun_buttons_row, resolve_pronoun_config,
+    build_pronoun_nickname, matches_pronoun_policy, post_waiting_room_panel, pronoun_buttons_row,
+    resolve_pronoun_config,
 };
 pub use waiting_room::waitingroom;
 
@@ -30,6 +31,7 @@ pub const BTN_THEY_THEM: &str = "pronoun_they_them";
 pub const BTN_SHE_THEY: &str = "pronoun_she_they";
 pub const BTN_CUSTOM: &str = "pronoun_custom";
 pub const MODAL_CUSTOM: &str = "pronoun_custom_modal";
+pub const CHECKBOX_PRONOUNS: &str = "pronouns_checkboxes";
 pub const RADIO_PRONOUNS: &str = "pronouns_radio";
 pub const RADIO_PRONOUNS_CUSTOM: &str = "custom";
 pub const INPUT_PRONOUNS: &str = "pronouns_input";

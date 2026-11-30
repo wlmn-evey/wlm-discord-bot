@@ -11,7 +11,7 @@ use crate::bot::ui::{container, divider, text, v2_channel_message};
 use crate::db;
 use crate::state::AppState;
 
-use super::pronouns::{pronoun_buttons_row, resolve_pronoun_config};
+use super::pronouns::{matches_pronoun_policy, pronoun_buttons_row, resolve_pronoun_config};
 
 const JOB_ENFORCE_PRONOUNS: &str = "enforce_pronouns";
 
@@ -128,7 +128,7 @@ async fn run_pronoun_enforcement_once(
                 .nick
                 .as_deref()
                 .or(member.user.global_name.as_deref());
-            let has_pronouns = effective_name.is_some_and(|n| re.is_match(n));
+            let has_pronouns = effective_name.is_some_and(|n| matches_pronoun_policy(n, &re));
             if !has_pronouns {
                 let has_nit = new_in_town_role.is_some_and(|nit| member.roles.contains(&nit));
                 revert_targets.push((member.user.id, member.display_name().to_string(), has_nit));

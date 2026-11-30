@@ -278,6 +278,52 @@ async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
     assert_eq!(vt_json["sample_results"][1]["matches"], false);
     assert_eq!(vt_json["sample_results"][2]["matches"], false);
 
+    // Multi-set nicknames pass the tester even when evaluating a single-set legacy preset regex
+    let multi_set_test = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/test-pronoun-regex")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "pattern": r"[(\[][a-zA-Z]{1,10}(?:\s*/\s*[a-zA-Z]{1,10})+[)\]]",
+                        "sample_nicknames": [
+                            "Kai (she/her, they/them)",
+                            "Sam (he/him & they/them)",
+                            "Riley (she/her) (they/them)",
+                            "Alex [she/her | they/them]",
+                            "Alex (she/her, notpronouns)",
+                            "NoPronouns"
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(multi_set_test.status(), StatusCode::OK);
+    let ms_json: serde_json::Value = serde_json::from_slice(
+        &multi_set_test
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(ms_json["valid"], true);
+    assert_eq!(ms_json["sample_results"][0]["matches"], true);
+    assert_eq!(ms_json["sample_results"][1]["matches"], true);
+    assert_eq!(ms_json["sample_results"][2]["matches"], true);
+    assert_eq!(ms_json["sample_results"][3]["matches"], true);
+    assert_eq!(ms_json["sample_results"][4]["matches"], false);
+    assert_eq!(ms_json["sample_results"][5]["matches"], false);
+
     let invalid_test = router
         .oneshot(
             Request::builder()

@@ -135,9 +135,7 @@ pub fn compute_role_channel_access(
         effective.remove(deny);
         effective.insert(allow);
     }
-    if !is_everyone
-        && let Some((allow, deny)) = role_ow
-    {
+    if !is_everyone && let Some((allow, deny)) = role_ow {
         effective.remove(deny);
         effective.insert(allow);
     }
@@ -469,8 +467,8 @@ pub async fn get_roles_matrix(
             .map(|bm| bm.roles.iter().copied().collect())
             .unwrap_or_default();
 
-        let actor_unrestricted = actor_is_bot_owner
-            || actor_uid.is_some_and(|uid| UserId::new(uid) == guild.owner_id);
+        let actor_unrestricted =
+            actor_is_bot_owner || actor_uid.is_some_and(|uid| UserId::new(uid) == guild.owner_id);
         let actor_top_rank = if actor_unrestricted {
             None
         } else {
@@ -506,7 +504,10 @@ pub async fn get_roles_matrix(
             let cat_key = if is_category {
                 (1u8, ch.position, ch.id.get())
             } else if let Some(pid) = ch.parent_id {
-                let (p_pos, p_id) = category_pos.get(&pid).copied().unwrap_or((u16::MAX, pid.get()));
+                let (p_pos, p_id) = category_pos
+                    .get(&pid)
+                    .copied()
+                    .unwrap_or((u16::MAX, pid.get()));
                 (1u8, p_pos, p_id)
             } else {
                 // Uncategorized channels sit at the top in Discord.
@@ -531,9 +532,8 @@ pub async fn get_roles_matrix(
                 .parent_id
                 .and_then(|pid| guild.viewable_channels.get(&pid));
             let parent_name = parent_ch.map(|p| p.base.name.to_string());
-            let synced_with_parent = parent_ch.map(|p| {
-                overwrites_match(&ch.permission_overwrites, &p.permission_overwrites)
-            });
+            let synced_with_parent = parent_ch
+                .map(|p| overwrites_match(&ch.permission_overwrites, &p.permission_overwrites));
 
             let bot_can_manage = bot_member.is_some_and(|bm| {
                 let perms = guild.user_permissions_in(*ch, bm);
@@ -686,9 +686,7 @@ pub async fn get_roles_matrix(
                     Some("Grant Manage Roles to the bot in Discord first".to_string())
                 } else if bot_top_rank.is_none_or(|b| b <= role_rank) {
                     Some("At or above the bot's highest role".to_string())
-                } else if !actor_unrestricted
-                    && actor_top_rank.is_none_or(|a| a <= role_rank)
-                {
+                } else if !actor_unrestricted && actor_top_rank.is_none_or(|a| a <= role_rank) {
                     Some("At or above your highest Discord role".to_string())
                 } else {
                     None
@@ -766,9 +764,10 @@ pub async fn update_role_positions(
     State(state): State<AppState>,
     Json(payload): Json<UpdateRolePositionsRequest>,
 ) -> Result<Json<UpdateRolePositionsResponse>, ApiError> {
-    let gid = state.config.guild_id.ok_or_else(|| {
-        ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured.")
-    })?;
+    let gid = state
+        .config
+        .guild_id
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured."))?;
     let mut parsed_updates = Vec::with_capacity(payload.positions.len());
     for item in &payload.positions {
         let rid = parse_snowflake(&item.id)
@@ -809,8 +808,8 @@ pub async fn update_role_positions(
             let b_roles: Vec<RoleId> = bot_member
                 .map(|bm| bm.roles.iter().copied().collect())
                 .unwrap_or_default();
-            let unrestricted = actor_is_bot_owner
-                || actor_uid.is_some_and(|uid| UserId::new(uid) == g.owner_id);
+            let unrestricted =
+                actor_is_bot_owner || actor_uid.is_some_and(|uid| UserId::new(uid) == g.owner_id);
             let a_roles: Vec<RoleId> = if unrestricted {
                 vec![]
             } else {
@@ -882,8 +881,14 @@ pub async fn update_role_positions(
         )
     };
 
-    validate_role_position_updates(gid, &parsed_updates, &roles_by_id, bot_top_rank, actor_top_rank)
-        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
+    validate_role_position_updates(
+        gid,
+        &parsed_updates,
+        &roles_by_id,
+        bot_top_rank,
+        actor_top_rank,
+    )
+    .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
 
     let audit_reason = format!(
         "Role priorities updated from Staff Dashboard by {}.",
@@ -951,9 +956,10 @@ pub async fn update_channel_role_overwrite(
     Path((channel_id_raw, role_id_raw)): Path<(String, String)>,
     Json(payload): Json<UpdateChannelOverwriteRequest>,
 ) -> Result<Json<UpdateChannelOverwriteResponse>, ApiError> {
-    let gid = state.config.guild_id.ok_or_else(|| {
-        ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured.")
-    })?;
+    let gid = state
+        .config
+        .guild_id
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured."))?;
     let channel_id = ChannelId::new(
         parse_snowflake(&channel_id_raw)
             .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Channel ID: {msg}")))?
@@ -1065,9 +1071,10 @@ pub async fn delete_channel_role_overwrite(
     State(state): State<AppState>,
     Path((channel_id_raw, role_id_raw)): Path<(String, String)>,
 ) -> Result<Json<UpdateChannelOverwriteResponse>, ApiError> {
-    let gid = state.config.guild_id.ok_or_else(|| {
-        ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured.")
-    })?;
+    let gid = state
+        .config
+        .guild_id
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured."))?;
     let channel_id = ChannelId::new(
         parse_snowflake(&channel_id_raw)
             .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Channel ID: {msg}")))?
@@ -1159,7 +1166,10 @@ async fn verify_channel_overwrite_access(
                 )
             })?;
             let role = guild.roles.get(&role_id).ok_or_else(|| {
-                ApiError::new(StatusCode::NOT_FOUND, "Role not found in this Discord server.")
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "Role not found in this Discord server.",
+                )
             })?;
             let bot_can_manage = guild.members.get(&bot_uid).is_some_and(|bm| {
                 let perms = guild.user_permissions_in(ch, bm);
@@ -1167,7 +1177,11 @@ async fn verify_channel_overwrite_access(
                     || (perms.contains(Permissions::VIEW_CHANNEL)
                         && perms.contains(Permissions::MANAGE_ROLES))
             });
-            Ok((ch.base.name.to_string(), role.name.to_string(), bot_can_manage))
+            Ok((
+                ch.base.name.to_string(),
+                role.name.to_string(),
+                bot_can_manage,
+            ))
         })?;
 
     if !bot_can_manage {

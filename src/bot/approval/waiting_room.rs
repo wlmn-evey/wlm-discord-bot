@@ -22,7 +22,7 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError};
 use crate::serde_snowflake::truncate_chars;
 
-use super::pronouns::{build_pronoun_nickname, resolve_pronoun_config};
+use super::pronouns::{build_pronoun_nickname, matches_pronoun_policy, resolve_pronoun_config};
 use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked};
 
 const PER_PAGE: usize = 10;
@@ -67,7 +67,8 @@ async fn collect_waiting_members(
                         return None;
                     }
                     let effective = m.nick.as_deref().or(m.user.global_name.as_deref());
-                    let matches_pronouns = effective.is_some_and(|n| re.is_match(n));
+                    let matches_pronouns =
+                        effective.is_some_and(|n| matches_pronoun_policy(n, &re));
                     Some(WaitingMemberEntry {
                         user_id: m.user.id,
                         display_name: m.display_name().to_string(),
@@ -222,13 +223,13 @@ fn build_quick_approve_modal<'a>(
         )),
         modal_text_input(
             "Pronouns (optional)",
-            "e.g. she/her, he/him, they/them (updates their nickname before approving).",
+            "e.g. she/her, they/them, or multiple sets like she/her, they/them.",
             FIELD_WR_PRONOUNS,
             InputTextStyle::Short,
             Some("Leave blank to keep their current nickname".into()),
             None,
             false,
-            20,
+            28,
         ),
         modal_text_input(
             "Preferred Name (optional)",
@@ -528,7 +529,7 @@ async fn process_waiting_room_approve(
         .as_deref()
         .or(member.nick.as_deref())
         .or(member.user.global_name.as_deref());
-    let missing_pronouns_after = !effective_after.is_some_and(|n| re.is_match(n));
+    let missing_pronouns_after = !effective_after.is_some_and(|n| matches_pronoun_policy(n, &re));
 
     match approve_member_locked(
         ctx.serenity_context(),

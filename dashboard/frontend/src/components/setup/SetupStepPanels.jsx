@@ -33,7 +33,10 @@ export function OnboardingStepPanel({
   const [postingPanel, setPostingPanel] = useState(false);
 
   const waitingChannel = getChannel(config?.approval_waiting_room_channel_id);
-  const activePreset = PRONOUN_PRESETS.find((p) => p.regex === form.pronoun_regex)?.id || 'custom';
+  const activePreset =
+    PRONOUN_PRESETS.find(
+      (p) => p.regex === form.pronoun_regex || p.legacyRegex === form.pronoun_regex
+    )?.id || 'custom';
 
   const handleTestRegex = async () => {
     try {
@@ -41,7 +44,8 @@ export function OnboardingStepPanel({
       const samples = [
         sampleNick.trim() || 'Alex (she/her)',
         'Sam [they/them]',
-        'Jordan (he/they)',
+        'Kai (she/her, they/them)',
+        'Riley (he/him) (they/them)',
         'PlainNameWithoutPronouns',
       ];
       const res = await apiFetch('/api/config/test-pronoun-regex', {
@@ -137,6 +141,12 @@ export function OnboardingStepPanel({
             );
           })}
         </div>
+        <p className="text-xs text-gray-400">
+          Multiple pronoun sets (like <code className="text-gray-300">Alex (she/her, they/them)</code>,{' '}
+          <code className="text-gray-300">Sam (he/him &amp; they/them)</code>, or{' '}
+          <code className="text-gray-300">Riley (she/her) (they/them)</code>) are automatically
+          recognized as compliant.
+        </p>
       </div>
 
       <div className="space-y-1.5">
@@ -149,7 +159,7 @@ export function OnboardingStepPanel({
           maxLength={140}
           value={form.pronoun_format_hint}
           onChange={(e) => updateField('pronoun_format_hint', e.target.value)}
-          placeholder="Name (pronoun/pronoun) or Name [pronoun/pronoun]"
+          placeholder="Name (pronoun/pronoun) or Name (she/her, they/them)"
           className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
         />
         <p className="text-xs text-gray-400">

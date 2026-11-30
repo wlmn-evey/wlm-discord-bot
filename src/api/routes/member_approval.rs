@@ -11,7 +11,7 @@ use super::member_actions::{fetch_live_member, verify_member_action_authority};
 use crate::api::auth::{ApiError, ModeratorAuth};
 use crate::bot::approval::{
     ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked_handle, build_pronoun_nickname,
-    resolve_pronoun_config,
+    matches_pronoun_policy, resolve_pronoun_config,
 };
 use crate::serde_snowflake::parse_snowflake;
 use crate::state::AppState;
@@ -191,7 +191,7 @@ pub async fn approve_member_api(
     let pronoun_warning = if status == "approved"
         && !enforceable_name
             .as_deref()
-            .is_some_and(|name| re.is_match(name))
+            .is_some_and(|name| matches_pronoun_policy(name, &re))
     {
         Some(format!(
             "{final_display} does not match the server's pronoun format yet. Hourly pronoun checks may return them to Unapproved unless they add pronouns with /pronouns or a staff member updates their nickname."

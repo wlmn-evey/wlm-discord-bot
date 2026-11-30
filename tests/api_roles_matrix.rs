@@ -33,7 +33,10 @@ fn compute_role_channel_access_follows_discord_overwrite_precedence() {
         false,
         Permissions::ADMINISTRATOR,
         everyone_base,
-        Some((Permissions::empty(), Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)),
+        Some((
+            Permissions::empty(),
+            Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+        )),
         Some((Permissions::empty(), Permissions::VIEW_CHANNEL)),
         false,
     );
@@ -99,14 +102,8 @@ fn compute_role_channel_access_follows_discord_overwrite_precedence() {
     assert!(voice_listen_only.can_connect);
     assert!(!voice_listen_only.can_speak);
 
-    let voice_full = compute_role_channel_access(
-        false,
-        Permissions::empty(),
-        everyone_base,
-        None,
-        None,
-        true,
-    );
+    let voice_full =
+        compute_role_channel_access(false, Permissions::empty(), everyone_base, None, None, true);
     assert_eq!(voice_full.level, "read_write");
     assert!(voice_full.can_connect);
     assert!(voice_full.can_speak);
@@ -128,8 +125,14 @@ fn role_position_and_overwrite_validators_enforce_hierarchy_and_safety() {
 
     // Valid reorder strictly below both bot (12) and actor (10).
     assert!(
-        validate_role_position_updates(guild_id, &[(10, 8), (30, 1)], &roles_by_id, bot_top, actor_top)
-            .is_ok()
+        validate_role_position_updates(
+            guild_id,
+            &[(10, 8), (30, 1)],
+            &roles_by_id,
+            bot_top,
+            actor_top
+        )
+        .is_ok()
     );
 
     // Rejects empty, duplicates, @everyone, position <= 0, and unknown roles.
@@ -193,7 +196,10 @@ async fn roles_matrix_and_mutation_endpoints_enforce_rbac_validation_and_offline
     let guild_id = 1_382_491_029_384_756_289u64;
     let mut env = HashMap::new();
     env.insert("GUILD_ID".into(), guild_id.to_string());
-    env.insert("SESSION_SECRET".into(), "test-secret-roles-matrix-0123456789abcdef".into());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-roles-matrix-0123456789abcdef".into(),
+    );
     env.insert("API_BIND_ADDR".into(), "127.0.0.1:8080".into());
 
     let state = AppState::new(
@@ -202,8 +208,10 @@ async fn roles_matrix_and_mutation_endpoints_enforce_rbac_validation_and_offline
         vec![],
         CancellationToken::new(),
     );
-    let mod_cookie = create_signed_session_cookie(&state, "mod-sess-roles", 2001, false, true, false).await;
-    let admin_cookie = create_signed_session_cookie(&state, "adm-sess-roles", 2002, true, true, true).await;
+    let mod_cookie =
+        create_signed_session_cookie(&state, "mod-sess-roles", 2001, false, true, false).await;
+    let admin_cookie =
+        create_signed_session_cookie(&state, "adm-sess-roles", 2002, true, true, true).await;
     let router = api::build_router(state);
 
     // 1. Unauthenticated access to /api/roles/matrix is rejected (401).
@@ -247,7 +255,9 @@ async fn roles_matrix_and_mutation_endpoints_enforce_rbac_validation_and_offline
                 .header(header::COOKIE, &mod_cookie)
                 .header("x-requested-with", "fetch")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"positions":[{"id":"123456789012345678","position":2}]}"#))
+                .body(Body::from(
+                    r#"{"positions":[{"id":"123456789012345678","position":2}]}"#,
+                ))
                 .unwrap(),
         )
         .await
@@ -296,7 +306,9 @@ async fn roles_matrix_and_mutation_endpoints_enforce_rbac_validation_and_offline
                 .header(header::COOKIE, &admin_cookie)
                 .header("x-requested-with", "fetch")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"positions":[{"id":"123456789012345678","position":2}]}"#))
+                .body(Body::from(
+                    r#"{"positions":[{"id":"123456789012345678","position":2}]}"#,
+                ))
                 .unwrap(),
         )
         .await

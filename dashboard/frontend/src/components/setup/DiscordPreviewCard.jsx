@@ -9,6 +9,21 @@ import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { pluralize } from '../../utils/format';
 import { SETUP_STEPS, evaluateStepReadiness } from './setupSteps';
 
+const MULTI_SET_SEP_RE =
+  /\s*[,&|;+·•]\s*(?:(?:and|or)\b\s*)?|\s+[-–—]\s+|\s+(?:and|or)\s+/i;
+
+function splitPreviewPronounSets(interior) {
+  const trimmed = interior.trim();
+  if (!trimmed) return null;
+  if (MULTI_SET_SEP_RE.test(trimmed)) {
+    const parts = trimmed.split(MULTI_SET_SEP_RE).map((p) => p.trim());
+    return parts.length >= 2 && parts.every(Boolean) ? parts : null;
+  }
+  const normalizedSlashes = trimmed.replace(/\s*\/\s*/g, '/');
+  const wsParts = normalizedSlashes.split(/\s+/).filter(Boolean);
+  return wsParts.length >= 2 && wsParts.every((p) => p.includes('/')) ? wsParts : null;
+}
+
 function evaluateClientPatternPreview(pattern, sample) {
   if (!pattern?.trim()) return 'unknown';
   try {
@@ -18,7 +33,38 @@ function evaluateClientPatternPreview(pattern, sample) {
       source = source.slice(4);
       flags = 'i';
     }
-    return new RegExp(source, flags).test(sample) ? 'match' : 'fail';
+    const re = new RegExp(source, flags);
+    if (re.test(sample)) return 'match';
+
+    // Mirror backend multi-set compliance: check delimited (...) or [...] groups whose
+    // individual pronoun sets each satisfy the configured pattern.
+    const groupRe = /(\([^()]*\)|\[[^[\]]*\])/g;
+    let match;
+    while ((match = groupRe.exec(sample)) !== null) {
+      const full = match[0];
+      const open = full[0];
+      const close = full[full.length - 1];
+      const parts = splitPreviewPronounSets(full.slice(1, -1));
+      if (!parts) continue;
+      const prefix = sample.slice(0, match.index);
+      const suffix = sample.slice(match.index + full.length);
+      const globalRe = new RegExp(source, flags.includes('g') ? flags : `${flags}g`);
+      const allValid = parts.every((part) => {
+        const candidate = `${prefix}${open}${part}${close}${suffix}`;
+        const subStart = match.index;
+        const subEnd = subStart + open.length + part.length + close.length;
+        globalRe.lastIndex = 0;
+        let m;
+        while ((m = globalRe.exec(candidate)) !== null) {
+          const mEnd = m.index + m[0].length;
+          if (m.index < subEnd && mEnd > subStart) return true;
+          if (m[0].length === 0) globalRe.lastIndex += 1;
+        }
+        return false;
+      });
+      if (allValid) return 'match';
+    }
+    return 'fail';
   } catch {
     return 'unknown';
   }

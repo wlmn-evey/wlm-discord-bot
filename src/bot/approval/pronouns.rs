@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use poise::serenity_prelude as serenity;
 use regex::{Regex, RegexBuilder};
 use serenity::{
@@ -16,20 +18,410 @@ use super::{
     BTN_THEY_THEM, approve_member_locked,
 };
 
-/// Extract the existing pronoun tag from a display name when it already matches `pronoun_re`,
-/// stripping surrounding parentheses/brackets (e.g., `"Alex (they/them)"` -> `Some("they/them")`).
+/// Separators commonly used between multiple pronoun sets inside a single parenthetical/bracketed
+/// tag (e.g., `she/her, they/them`, `he/him & they/them`, `she/her | they/them`,
+/// `she/her; they/them`, `she/her + they/them`, `she/her - they/them`, `she/her and they/them`).
+static MULTI_SET_SEP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*[,&|;+·•]\s*(?:(?:and|or)\b\s*)?|\s+[-–—]\s+|\s+(?:and|or)\s+")
+        .expect("multi-set pronoun separator regex is valid")
+});
+
+/// Known pronoun tokens used to distinguish consecutive pronoun tags like `(she/her) (they/them)`
+/// from non-pronoun tags like `(Dev/Ops) (they/them)` when extracting existing pronouns for pre-fill.
+const KNOWN_PRONOUN_TOKENS: &[&str] = &[
+    "she", "her", "hers", "he", "him", "his", "they", "them", "theirs", "their", "it", "its", "ze",
+    "zir", "zirs", "hir", "hirs", "xe", "xem", "xyr", "xyrs", "fae", "faer", "faers", "ey", "em",
+    "eir", "eirs", "ve", "ver", "vis", "ne", "nem", "nir", "per", "pers", "any", "all", "ask",
+    "none", "other", "el", "ella", "elle", "ellx",
+];
+
+/// Find non-nested `(...)` and `[...]` spans in `text`, returning `(start, end, open, close)`.
+fn find_delimited_groups(text: &str) -> Vec<(usize, usize, char, char)> {
+    let mut groups = Vec::new();
+    let mut open_pos: Option<(usize, char, char)> = None;
+
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '(' => open_pos = Some((idx, '(', ')')),
+            '[' => open_pos = Some((idx, '[', ']')),
+            ')' | ']' => {
+                if let Some((start, open, close)) = open_pos
+                    && ch == close
+                {
+                    groups.push((start, idx + ch.len_utf8(), open, close));
+                    open_pos = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    groups
+}
+
+/// Split `interior` on whitespace boundaries that are NOT adjacent to `/`, so `"she / her  they / them"`
+/// splits into `["she / her", "they / them"]` while `"she / her"` stays a single item.
+/// Only returns `Some` when there are 2+ parts and every part contains `/`.
+fn split_whitespace_slash_sets(interior: &str) -> Option<Vec<&str>> {
+    let trimmed = interior.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let mut parts = Vec::new();
+    let mut part_start = 0usize;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if chars[i].1.is_whitespace() {
+            let ws_start_idx = i;
+            let ws_start_byte = chars[i].0;
+            while i < chars.len() && chars[i].1.is_whitespace() {
+                i += 1;
+            }
+            let prev_is_slash = ws_start_idx > 0 && chars[ws_start_idx - 1].1 == '/';
+            let next_is_slash = i < chars.len() && chars[i].1 == '/';
+            if !prev_is_slash && !next_is_slash {
+                let piece = trimmed[part_start..ws_start_byte].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                if i < chars.len() {
+                    part_start = chars[i].0;
+                } else {
+                    part_start = trimmed.len();
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if part_start < trimmed.len() {
+        let tail = trimmed[part_start..].trim();
+        if !tail.is_empty() {
+            parts.push(tail);
+        }
+    }
+
+    if parts.len() >= 2 && parts.iter().all(|p| p.contains('/')) {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+/// Split the interior of a delimited pronoun tag into 2+ pronoun sets when explicit separators
+/// (`,`, `&`, `|`, `;`, `+`, `·`, `•`, ` - `, `and`, `or`) or whitespace-separated slash-sets are present.
+/// Returns `None` for single-set strings or malformed empty segments like `"she/her, "`.
+pub(super) fn split_pronoun_sets(interior: &str) -> Option<Vec<&str>> {
+    let trimmed = interior.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if MULTI_SET_SEP_RE.is_match(trimmed) {
+        let parts: Vec<&str> = MULTI_SET_SEP_RE.split(trimmed).map(str::trim).collect();
+        if parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()) {
+            return Some(parts);
+        }
+        return None;
+    }
+
+    split_whitespace_slash_sets(trimmed)
+}
+
+/// Check whether a specific delimited group `display_name[start..end]` represents 2+ pronoun sets
+/// that each individually satisfy `pronoun_re` in place (supporting both unanchored and anchored regexes).
+fn span_matches_multi_set(
+    display_name: &str,
+    start: usize,
+    end: usize,
+    open: char,
+    close: char,
+    pronoun_re: &Regex,
+) -> bool {
+    let interior = &display_name[start + open.len_utf8()..end - close.len_utf8()];
+    let Some(parts) = split_pronoun_sets(interior) else {
+        return false;
+    };
+
+    let prefix = &display_name[..start];
+    let suffix = &display_name[end..];
+    parts.into_iter().all(|part| {
+        let mut candidate = String::with_capacity(prefix.len() + part.len() + suffix.len() + 2);
+        candidate.push_str(prefix);
+        candidate.push(open);
+        candidate.push_str(part);
+        candidate.push(close);
+        candidate.push_str(suffix);
+        let sub_end = start + open.len_utf8() + part.len() + close.len_utf8();
+        pronoun_re
+            .find_iter(&candidate)
+            .any(|m| m.start() < sub_end && m.end() > start)
+    })
+}
+
+/// Check whether a member's display name complies with the server's pronoun policy, recognizing both
+/// direct matches of `pronoun_re` AND multiple sets of pronouns (e.g., `Alex (she/her, they/them)`,
+/// `Alex (he/him & they/them)`, `Alex (she/her | they/them)`, `Alex [she/her, they/them]`, or
+/// `Alex (she/her) (they/them)`) even when the saved regex only describes a single pronoun set.
+pub fn matches_pronoun_policy(display_name: &str, pronoun_re: &Regex) -> bool {
+    if pronoun_re.is_match(display_name) {
+        return true;
+    }
+    find_delimited_groups(display_name)
+        .into_iter()
+        .any(|(start, end, open, close)| {
+            span_matches_multi_set(display_name, start, end, open, close, pronoun_re)
+        })
+}
+
+/// Find all byte spans in `display_name` that match `pronoun_re` directly or as a multi-set group.
+fn find_pronoun_spans(display_name: &str, pronoun_re: &Regex) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = pronoun_re
+        .find_iter(display_name)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+
+    for (start, end, open, close) in find_delimited_groups(display_name) {
+        let overlaps_existing = spans.iter().any(|&(s, e)| start < e && end > s);
+        if !overlaps_existing
+            && span_matches_multi_set(display_name, start, end, open, close, pronoun_re)
+        {
+            spans.push((start, end));
+        }
+    }
+
+    spans.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
+/// Heuristic check used only when deciding whether an earlier matching tag alongside a trailing
+/// pronoun tag (e.g., `(she/her) (they/them)` vs `(Dev/Ops) (they/them)`) is also pronouns.
+fn looks_like_pronoun_tag(cleaned: &str) -> bool {
+    let parts = split_pronoun_sets(cleaned).unwrap_or_else(|| vec![cleaned]);
+    !parts.is_empty()
+        && parts.into_iter().all(|part| {
+            let tokens: Vec<String> = part
+                .split('/')
+                .map(|t| t.trim().to_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            !tokens.is_empty()
+                && tokens
+                    .iter()
+                    .any(|t| KNOWN_PRONOUN_TOKENS.contains(&t.as_str()))
+        })
+}
+
+/// Select the relevant pronoun span(s) at the end of a display name, preserving consecutive
+/// multi-tag pronouns like `Alex (she/her) (they/them)` while skipping unrelated earlier tags
+/// like `Alex (Dev/Ops) (they/them)`.
+fn trailing_pronoun_interiors<'a>(display_name: &'a str, pronoun_re: &Regex) -> Vec<&'a str> {
+    let spans = find_pronoun_spans(display_name, pronoun_re);
+    let cleaned_spans: Vec<&str> = spans
+        .into_iter()
+        .map(|(s, e)| {
+            display_name[s..e]
+                .trim()
+                .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
+                .trim()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let Some(&last) = cleaned_spans.last() else {
+        return Vec::new();
+    };
+    let mut selected = vec![last];
+    for &prev in cleaned_spans[..cleaned_spans.len() - 1].iter().rev() {
+        if looks_like_pronoun_tag(prev) {
+            selected.push(prev);
+        } else {
+            break;
+        }
+    }
+    selected.reverse();
+    selected
+}
+
+/// Extract individual pronoun sets from a display name (for pre-filling multi-select UI).
+/// For example:
+/// - `"Alex (she/her, they/them)"` -> `["she/her", "they/them"]`
+/// - `"Alex (she/her) (they/them)"` -> `["she/her", "they/them"]`
+/// - `"Alex (Dev/Ops) (they/them)"` -> `["they/them"]`
+pub(super) fn extract_existing_pronoun_sets(display_name: &str, pronoun_re: &Regex) -> Vec<String> {
+    let mut sets = Vec::new();
+    for interior in trailing_pronoun_interiors(display_name, pronoun_re) {
+        if let Some(parts) = split_pronoun_sets(interior) {
+            for p in parts {
+                if !sets
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(p))
+                {
+                    sets.push(p.to_string());
+                }
+            }
+        } else if !sets
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(interior))
+        {
+            sets.push(interior.to_string());
+        }
+    }
+    sets
+}
+
+/// Extract the existing pronoun tag(s) from a display name when it already complies with `pronoun_re`,
+/// stripping surrounding parentheses/brackets (e.g., `"Alex (they/them)"` -> `Some("they/them")`,
+/// `"Alex (she/her) (they/them)"` -> `Some("she/her, they/them")`).
 pub(super) fn extract_existing_pronouns(display_name: &str, pronoun_re: &Regex) -> Option<String> {
-    let m = pronoun_re.find_iter(display_name).last()?;
-    let cleaned = m
-        .as_str()
-        .trim()
+    let interiors = trailing_pronoun_interiors(display_name, pronoun_re);
+    if interiors.is_empty() {
+        None
+    } else if interiors.len() == 1 {
+        Some(interiors[0].to_string())
+    } else {
+        Some(interiors.join(", "))
+    }
+}
+
+fn normalize_single_pronoun_set(raw: &str, is_default_regex: bool) -> Result<String, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(char::is_alphabetic) {
+        return Err(());
+    }
+
+    if trimmed.contains('/') {
+        let raw_segments: Vec<&str> = trimmed.split('/').map(str::trim).collect();
+        if raw_segments.len() < 2
+            || raw_segments
+                .iter()
+                .any(|s| s.is_empty() || !s.chars().any(char::is_alphabetic))
+        {
+            return Err(());
+        }
+        Ok(raw_segments.join("/"))
+    } else if is_default_regex {
+        Err(())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn normalize_separator(raw_sep: &str) -> String {
+    let compact: String = raw_sep.split_whitespace().collect::<Vec<_>>().join(" ");
+    match compact.as_str() {
+        "," => ", ".to_string(),
+        ";" => "; ".to_string(),
+        "&" => " & ".to_string(),
+        "|" => " | ".to_string(),
+        "+" => " + ".to_string(),
+        "·" => " · ".to_string(),
+        "•" => " • ".to_string(),
+        "-" | "–" | "—" => " - ".to_string(),
+        _ => {
+            let lower = compact.to_lowercase();
+            if let Some(rest) = lower.strip_prefix(',') {
+                let word = rest.trim();
+                if !word.is_empty() {
+                    return format!(", {word} ");
+                }
+            }
+            format!(" {compact} ")
+        }
+    }
+}
+
+fn normalize_pronoun_input(raw_input: &str, is_default_regex: bool) -> Result<String, ()> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err(());
+    }
+
+    // If the user typed multiple separate delimited tags like `(she/her) (they/them)` or
+    // `[she/her] [they/them]`, unwrap and combine them cleanly into `she/her, they/them`.
+    let groups = find_delimited_groups(trimmed);
+    if groups.len() >= 2 {
+        let mut cursor = 0usize;
+        let mut only_separators_between = true;
+        for &(start, end, _, _) in &groups {
+            let gap = trimmed[cursor..start].trim();
+            if !gap.is_empty()
+                && !matches!(
+                    gap.to_lowercase().as_str(),
+                    "," | "&" | "|" | ";" | "+" | "-" | "–" | "—" | "·" | "•" | "and" | "or"
+                )
+            {
+                only_separators_between = false;
+                break;
+            }
+            cursor = end;
+        }
+        if only_separators_between && trimmed[cursor..].trim().is_empty() {
+            let mut normalized_groups = Vec::with_capacity(groups.len());
+            for (start, end, open, close) in groups {
+                let inner = &trimmed[start + open.len_utf8()..end - close.len_utf8()];
+                normalized_groups.push(normalize_pronoun_input(inner, is_default_regex)?);
+            }
+            return Ok(normalized_groups.join(", "));
+        }
+    }
+
+    let stripped_outer = trimmed
         .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
         .trim();
-    (!cleaned.is_empty()).then(|| cleaned.to_string())
+    if stripped_outer.is_empty() || !stripped_outer.chars().any(char::is_alphabetic) {
+        return Err(());
+    }
+
+    if MULTI_SET_SEP_RE.is_match(stripped_outer) {
+        let mut out = String::new();
+        let mut cursor = 0usize;
+        let mut part_count = 0usize;
+        for m in MULTI_SET_SEP_RE.find_iter(stripped_outer) {
+            let piece = stripped_outer[cursor..m.start()].trim();
+            if piece.is_empty() {
+                return Err(());
+            }
+            out.push_str(&normalize_single_pronoun_set(piece, is_default_regex)?);
+            out.push_str(&normalize_separator(m.as_str()));
+            cursor = m.end();
+            part_count += 1;
+        }
+        let tail = stripped_outer[cursor..].trim();
+        if tail.is_empty() || part_count == 0 {
+            return Err(());
+        }
+        out.push_str(&normalize_single_pronoun_set(tail, is_default_regex)?);
+        return Ok(out);
+    }
+
+    if let Some(ws_parts) = split_whitespace_slash_sets(stripped_outer) {
+        let mut normalized = Vec::with_capacity(ws_parts.len());
+        for part in ws_parts {
+            normalized.push(normalize_single_pronoun_set(part, is_default_regex)?);
+        }
+        return Ok(normalized.join(" "));
+    }
+
+    normalize_single_pronoun_set(stripped_outer, is_default_regex)
 }
 
 /// Build a sanitized nickname with appended pronouns, stripping accidental outer parentheses/brackets,
-/// respecting optional preferred names and custom admin regexes, and staying within Discord's 32-char limit.
+/// supporting single or multiple pronoun sets, respecting optional preferred names and custom admin
+/// regexes, and staying within Discord's 32-char limit.
 pub fn build_pronoun_nickname(
     fallback_name: &str,
     current_nick: Option<&str>,
@@ -39,45 +431,26 @@ pub fn build_pronoun_nickname(
     format_hint: Option<&str>,
 ) -> Result<String, String> {
     let clean_pronouns: String = pronouns.chars().filter(|c| !c.is_control()).collect();
-    let stripped_outer = clean_pronouns
-        .trim()
-        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
-        .trim();
+    let trimmed_raw = clean_pronouns.trim();
 
-    if stripped_outer.is_empty() || !stripped_outer.chars().any(char::is_alphabetic) {
-        let hint = format_hint.unwrap_or("`pronoun/pronoun` (e.g., `she/her`, `ze/zir`)");
+    if trimmed_raw.is_empty() || !trimmed_raw.chars().any(char::is_alphabetic) {
+        let hint = format_hint
+            .unwrap_or("`pronoun/pronoun` (e.g., `she/her`, `ze/zir`, or `she/her, they/them`)");
         return Err(format!(
             "Those don't look like pronouns yet. Try something like {hint}."
         ));
     }
 
     let is_default_regex = pronoun_re.as_str() == DEFAULT_PRONOUN_REGEX;
-    let normalized_pronouns = if stripped_outer.contains('/') {
-        let segments: Vec<&str> = stripped_outer
-            .split('/')
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.chars().any(char::is_alphabetic))
-            .collect();
-        if segments.len() < 2 {
-            let hint = format_hint.unwrap_or("`pronoun/pronoun` (e.g., `she/her`, `ze/zir`)");
-            return Err(format!("Please format your pronouns like {hint}."));
-        }
-        segments.join("/")
-    } else if is_default_regex {
-        let hint = format_hint.unwrap_or("`pronoun/pronoun` (e.g., `she/her`, `ze/zir`)");
-        return Err(format!("Please format your pronouns like {hint}."));
-    } else {
-        stripped_outer.to_string()
-    };
+    let normalized_pronouns =
+        normalize_pronoun_input(trimmed_raw, is_default_regex).map_err(|_| {
+            let hint = format_hint.unwrap_or(
+                "`pronoun/pronoun` (e.g., `she/her`, `ze/zir`, or `she/her, they/them`)",
+            );
+            format!("Please format your pronouns like {hint}.")
+        })?;
 
-    let clean_fallback = {
-        let stripped = pronoun_re.replace_all(fallback_name, "").trim().to_string();
-        if stripped.is_empty() {
-            fallback_name.trim().to_string()
-        } else {
-            stripped
-        }
-    };
+    let clean_fallback = strip_existing_pronouns(fallback_name, pronoun_re);
 
     let clean_preferred = preferred_name.map(|s| {
         s.chars()
@@ -88,7 +461,7 @@ pub fn build_pronoun_nickname(
     });
     let custom_base = clean_preferred.as_deref().filter(|s| !s.is_empty());
     let base = if let Some(pref) = custom_base {
-        let stripped = pronoun_re.replace_all(pref, "").trim().to_string();
+        let stripped = strip_existing_pronouns(pref, pronoun_re);
         if stripped.is_empty() {
             clean_fallback
         } else {
@@ -97,7 +470,7 @@ pub fn build_pronoun_nickname(
     } else {
         match current_nick {
             Some(nick) => {
-                let stripped = pronoun_re.replace_all(nick, "").trim().to_string();
+                let stripped = strip_existing_pronouns(nick, pronoun_re);
                 if stripped.is_empty() {
                     clean_fallback
                 } else {
@@ -111,11 +484,11 @@ pub fn build_pronoun_nickname(
     // Prefer parentheses `Base (pronouns)` by default; if a custom regex rejects parentheses
     // (e.g., an admin configured `[pronouns]` brackets), try brackets automatically.
     let paren_candidate = format!("{base} ({normalized_pronouns})");
-    let candidate = if pronoun_re.is_match(&paren_candidate) {
+    let candidate = if matches_pronoun_policy(&paren_candidate, pronoun_re) {
         paren_candidate
     } else {
         let bracket_candidate = format!("{base} [{normalized_pronouns}]");
-        if pronoun_re.is_match(&bracket_candidate) {
+        if matches_pronoun_policy(&bracket_candidate, pronoun_re) {
             bracket_candidate
         } else {
             paren_candidate
@@ -124,12 +497,12 @@ pub fn build_pronoun_nickname(
 
     if candidate.chars().count() > 32 {
         return Err(
-            "That nickname is a little too long for Discord's 32-character limit. Hit **Choose / Custom** and add a shorter **Preferred Name** with your pronouns."
+            "That nickname is a little too long for Discord's 32-character limit. Hit **Choose / Custom** to add a shorter **Preferred Name** (or combine sets like `she/they`)."
                 .into(),
         );
     }
 
-    if !pronoun_re.is_match(&candidate) {
+    if !matches_pronoun_policy(&candidate, pronoun_re) {
         let hint_suffix = format_hint
             .map(|h| format!(" Try: {h}."))
             .unwrap_or_default();
@@ -165,13 +538,27 @@ pub fn pronoun_buttons_row<'a>() -> CreateActionRow<'a> {
     )
 }
 
-/// Strip existing pronoun segments from a member's current display name for modal pre-fill.
+/// Strip existing pronoun segments (including multi-set tags) from a member's current display name
+/// for modal pre-fill or nickname rebuilds.
 pub(super) fn strip_existing_pronouns(name: &str, pronoun_re: &Regex) -> String {
-    let stripped = pronoun_re.replace_all(name, "").trim().to_string();
-    if stripped.is_empty() {
+    let spans = find_pronoun_spans(name, pronoun_re);
+    if spans.is_empty() {
+        return name.trim().to_string();
+    }
+
+    let mut out = String::with_capacity(name.len());
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        out.push_str(&name[cursor..start]);
+        cursor = end;
+    }
+    out.push_str(&name[cursor..]);
+
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
         name.trim().to_string()
     } else {
-        stripped
+        collapsed
     }
 }
 
@@ -183,7 +570,8 @@ pub fn build_waiting_room_card<'a>(
     let format_line = format_hint
         .map(|h| format!("**Server format:** {h}"))
         .unwrap_or_else(|| {
-            "**Format:** `Name (pronoun/pronoun)` (for example, `Alex (they/them)`)".into()
+            "**Format:** `Name (pronoun/pronoun)` or multiple sets like `Alex (she/her, they/them)`"
+                .into()
         });
     container(
         Color::from_rgb(88, 101, 242),
@@ -195,7 +583,7 @@ pub fn build_waiting_room_card<'a>(
             )),
             divider(),
             text(
-                "Pick a quick preset below, or hit **✨ Choose / Custom** for more options and a preferred name:",
+                "Pick a quick preset below, or hit **✨ Choose / Custom** to select multiple sets, enter custom pronouns, or add a preferred name:",
             ),
             CreateContainerComponent::ActionRow(pronoun_buttons_row()),
             text(
@@ -296,6 +684,9 @@ const AUTOCOMPLETE_PRONOUNS: &[(&str, &str)] = &[
     ("they/them", "they/them"),
     ("she/they", "she/they"),
     ("he/they", "he/they"),
+    ("she/he/they", "she/he/they"),
+    ("she/her, they/them", "she/her, they/them"),
+    ("he/him, they/them", "he/him, they/them"),
     ("any/all", "any/all"),
     ("ze/zir", "ze/zir"),
     ("it/its", "it/its"),
@@ -377,7 +768,7 @@ pub(super) async fn apply_pronouns_and_approve(
                 .or(member.user.global_name.as_deref());
             if !already_approved
                 && let Some(existing) = current_display
-                && re.is_match(existing)
+                && matches_pronoun_policy(existing, &re)
             {
                 (existing.to_string(), true)
             } else {
@@ -486,6 +877,205 @@ mod tests {
         assert_eq!(
             extract_existing_pronouns("Sam [she/they]", &bracket_re).as_deref(),
             Some("she/they")
+        );
+    }
+
+    #[test]
+    fn recognizes_multiple_pronoun_sets_even_with_single_set_regexes() {
+        // Legacy dashboard presets saved in older guild configs only matched one slash-set.
+        let legacy_parens_or_brackets =
+            Regex::new(r"[(\[][a-zA-Z]{1,10}(?:\s*/\s*[a-zA-Z]{1,10})+[)\]]").unwrap();
+        let legacy_parens_only =
+            Regex::new(r"\([a-zA-Z]{1,10}(?:\s*/\s*[a-zA-Z]{1,10})+\)").unwrap();
+        let legacy_any_in_parens =
+            Regex::new(r"\([a-zA-Z]{2,15}(?:\s*/\s*[a-zA-Z]{1,15})*\)").unwrap();
+        let strict_allowlist = Regex::new(r"\((she/her|he/him|they/them|any)\)").unwrap();
+        let anchored_re = Regex::new(r"^.+ \((she/her|he/him|they/them)\)$").unwrap();
+
+        for valid in [
+            "Alex (she/her, they/them)",
+            "Alex (she/her & they/them)",
+            "Alex (she/her | they/them)",
+            "Alex (she/her; they/them)",
+            "Alex (she/her + they/them)",
+            "Alex (she/her - they/them)",
+            "Alex (she/her · they/them)",
+            "Alex (she/her and they/them)",
+            "Alex (she/her or they/them)",
+            "Alex (she/her, he/him, and they/them)",
+            "Alex (she/her they/them)",
+            "Alex (she / her  they / them)",
+            "Alex (she/her) (they/them)",
+            "Alex (Dev) (she/her, they/them)",
+            "Alex [she/her, they/them]",
+            "Alex [he/him & they/them]",
+            "Alex [she/her] [they/them]",
+        ] {
+            assert!(
+                matches_pronoun_policy(valid, &legacy_parens_or_brackets),
+                "expected `{valid}` to pass legacy parens_or_brackets"
+            );
+        }
+
+        // Respects delimiter choices: parens-only still rejects brackets.
+        assert!(matches_pronoun_policy(
+            "Alex (she/her, they/them)",
+            &legacy_parens_only
+        ));
+        assert!(!matches_pronoun_policy(
+            "Alex [she/her, they/them]",
+            &legacy_parens_only
+        ));
+
+        // Rejects non-pronouns, partial garbage, and trailing separators.
+        for invalid in [
+            "Alex",
+            "Alex (Dev)",
+            "Alex (Dev, Ops)",
+            "Alex (she/her, notpronouns)",
+            "Alex (she/her, )",
+            "Alex (, she/her)",
+            "Alex (she/her,, they/them)",
+        ] {
+            assert!(
+                !matches_pronoun_policy(invalid, &legacy_parens_or_brackets),
+                "expected `{invalid}` to fail compliance"
+            );
+        }
+
+        // Flexible `any` preset accepts multi-set mixes without falsely accepting `(Team Lead)`.
+        assert!(matches_pronoun_policy(
+            "Kai (she/her, any)",
+            &legacy_any_in_parens
+        ));
+        assert!(matches_pronoun_policy(
+            "Kai (she/her they/them)",
+            &legacy_any_in_parens
+        ));
+        assert!(!matches_pronoun_policy(
+            "Kai (Team Lead)",
+            &legacy_any_in_parens
+        ));
+
+        // Strict allowlists still enforce allowed tokens on EVERY set in a multi-set tag.
+        assert!(matches_pronoun_policy(
+            "Alex (she/her, they/them)",
+            &strict_allowlist
+        ));
+        assert!(matches_pronoun_policy(
+            "Alex (she/her, any)",
+            &strict_allowlist
+        ));
+        assert!(!matches_pronoun_policy(
+            "Alex (she/her, foo/bar)",
+            &strict_allowlist
+        ));
+
+        // Anchored regexes work across multi-set interiors too.
+        assert!(matches_pronoun_policy(
+            "Alex (she/her, they/them)",
+            &anchored_re
+        ));
+        assert!(!matches_pronoun_policy(
+            "Alex (she/her, ze/zir)",
+            &anchored_re
+        ));
+    }
+
+    #[test]
+    fn builds_extracts_and_replaces_multiple_pronoun_sets() {
+        let legacy_re = Regex::new(r"[(\[][a-zA-Z]{1,10}(?:\s*/\s*[a-zA-Z]{1,10})+[)\]]").unwrap();
+        let default_re = Regex::new(DEFAULT_PRONOUN_REGEX).unwrap();
+        let bracket_re = Regex::new(r"\[[^\[\]]*\/[^\[\]]*\]").unwrap();
+
+        // Building multi-set nicknames works under both default and legacy single-set regexes.
+        assert_eq!(
+            build_pronoun_nickname("Alex", None, None, "she/her, they/them", &legacy_re, None)
+                .unwrap(),
+            "Alex (she/her, they/them)"
+        );
+        assert_eq!(
+            build_pronoun_nickname("Alex", None, None, "he/him & they/them", &legacy_re, None)
+                .unwrap(),
+            "Alex (he/him & they/them)"
+        );
+        assert_eq!(
+            build_pronoun_nickname("Alex", None, None, "she/her | they/them", &legacy_re, None)
+                .unwrap(),
+            "Alex (she/her | they/them)"
+        );
+        assert_eq!(
+            build_pronoun_nickname(
+                "Alex",
+                None,
+                None,
+                "(she/her) (they/them)",
+                &legacy_re,
+                None
+            )
+            .unwrap(),
+            "Alex (she/her, they/them)"
+        );
+        assert_eq!(
+            build_pronoun_nickname("Alex", None, None, "she/her, they/them", &bracket_re, None)
+                .unwrap(),
+            "Alex [she/her, they/them]"
+        );
+
+        // Replacing an existing multi-set nickname strips the old tag(s) cleanly without duplicating.
+        assert_eq!(
+            build_pronoun_nickname(
+                "alex",
+                Some("Alex (Dev) (she/her, they/them)"),
+                None,
+                "he/him",
+                &legacy_re,
+                None
+            )
+            .unwrap(),
+            "Alex (Dev) (he/him)"
+        );
+        assert_eq!(
+            build_pronoun_nickname(
+                "alex",
+                Some("Alex (she/her) (they/them)"),
+                None,
+                "he/him, they/them",
+                &legacy_re,
+                None
+            )
+            .unwrap(),
+            "Alex (he/him, they/them)"
+        );
+
+        // Malformed multi-set inputs are rejected.
+        assert!(
+            build_pronoun_nickname("Alex", None, None, "she/her, ", &default_re, None).is_err()
+        );
+        assert!(
+            build_pronoun_nickname("Alex", None, None, "she/her, ///", &default_re, None).is_err()
+        );
+
+        // Extraction handles comma/symbol multi-sets AND consecutive pronoun tags without pulling `(Dev/Ops)`.
+        assert_eq!(
+            extract_existing_pronoun_sets("Alex (she/her, they/them)", &legacy_re),
+            vec!["she/her", "they/them"]
+        );
+        assert_eq!(
+            extract_existing_pronoun_sets("Alex (she/her) (they/them)", &default_re),
+            vec!["she/her", "they/them"]
+        );
+        assert_eq!(
+            extract_existing_pronouns("Alex (she/her) (they/them)", &default_re).as_deref(),
+            Some("she/her, they/them")
+        );
+        assert_eq!(
+            extract_existing_pronoun_sets("Alex (Dev/Ops) (they/them)", &default_re),
+            vec!["they/them"]
+        );
+        assert_eq!(
+            extract_existing_pronoun_sets("Alex (she/her, fae/faer)", &legacy_re),
+            vec!["she/her", "fae/faer"]
         );
     }
 }

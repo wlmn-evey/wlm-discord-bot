@@ -12,8 +12,8 @@ use crate::bot::{BotContext, BotError};
 use super::events::build_custom_pronoun_modal;
 use super::pronouns::{
     apply_pronouns_and_approve, autocomplete_pronoun_presets, build_pronoun_nickname,
-    extract_existing_pronouns, format_pronoun_reply, post_waiting_room_panel, pronoun_buttons_row,
-    resolve_pronoun_config,
+    extract_existing_pronouns, format_pronoun_reply, matches_pronoun_policy,
+    post_waiting_room_panel, pronoun_buttons_row, resolve_pronoun_config,
 };
 use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked};
 
@@ -21,9 +21,9 @@ use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked};
 #[poise::command(slash_command, guild_only)]
 pub async fn pronouns(
     ctx: BotContext<'_>,
-    #[description = "Pronouns to set right away (like she/her or they/them)"]
+    #[description = "Pronouns to set (e.g. she/her, they/them, or she/her, they/them)"]
     #[autocomplete = "autocomplete_pronoun_presets"]
-    #[max_length = 20]
+    #[max_length = 28]
     pronouns: Option<String>,
     #[description = "Shorter preferred name to use in your nickname"]
     #[max_length = 24]
@@ -97,7 +97,10 @@ pub async fn pronouns(
     let hint_line = format_hint
         .as_deref()
         .map(|h| format!("**Server format:** {h}"))
-        .unwrap_or_else(|| "**Format:** `Name (pronoun/pronoun)`".into());
+        .unwrap_or_else(|| {
+            "**Format:** `Name (pronoun/pronoun)` or multiple sets like `Alex (she/her, they/them)`"
+                .into()
+        });
 
     let card = container(
         Color::from_rgb(88, 101, 242),
@@ -109,7 +112,7 @@ pub async fn pronouns(
             )),
             divider(),
             text(
-                "Pick a quick preset below, or hit **✨ Choose / Custom** for more pronouns or a preferred name:",
+                "Pick a quick preset below, or hit **✨ Choose / Custom** to select multiple sets, enter custom pronouns, or add a preferred name:",
             ),
             CreateContainerComponent::ActionRow(pronoun_buttons_row()),
         ],
@@ -124,9 +127,9 @@ pub async fn pronouns(
 pub async fn approve(
     ctx: BotContext<'_>,
     #[description = "Member to approve"] member: Member,
-    #[description = "Pronouns to add to their nickname before approving"]
+    #[description = "Pronouns to add to their nickname before approving (supports multiple sets)"]
     #[autocomplete = "autocomplete_pronoun_presets"]
-    #[max_length = 20]
+    #[max_length = 28]
     pronouns: Option<String>,
     #[description = "Shorter preferred name if their nickname is too long"]
     #[max_length = 24]
@@ -181,7 +184,7 @@ pub async fn approve(
         .nick
         .as_deref()
         .or(member.user.global_name.as_deref())
-        .is_some_and(|n| re.is_match(n));
+        .is_some_and(|n| matches_pronoun_policy(n, &re));
 
     // Enforce role hierarchy before modifying another member's nickname.
     // If they already have valid pronouns in their display name, skip the nickname edit and
@@ -261,7 +264,7 @@ pub async fn approve(
         .as_deref()
         .or(member.nick.as_deref())
         .or(member.user.global_name.as_deref());
-    let missing_pronouns_after = !effective_after.is_some_and(|n| re.is_match(n));
+    let missing_pronouns_after = !effective_after.is_some_and(|n| matches_pronoun_policy(n, &re));
 
     let warn_prefix = nick_warning.unwrap_or_default();
     let reply_text = match approve_member_locked(

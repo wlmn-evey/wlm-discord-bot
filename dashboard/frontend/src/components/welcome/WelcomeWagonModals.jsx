@@ -118,10 +118,10 @@ export function QuickApproveModal({ open, member, busy, onConfirm, onCancel }) {
           <input
             id="approve-pronouns"
             type="text"
-            maxLength={20}
+            maxLength={28}
             value={pronouns}
             onChange={(e) => setPronouns(e.target.value)}
-            placeholder="e.g. she/her, he/him, they/them"
+            placeholder="e.g. she/her, they/them, or she/her, they/them"
             className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
           />
         </div>

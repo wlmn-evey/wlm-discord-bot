@@ -1,15 +1,15 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelId, Color, ComponentInteraction, CreateAllowedMentions, CreateContainerComponent,
-    CreateInteractionResponse, CreateInteractionResponseMessage, CreateModal,
-    CreateRadioGroupOption, EditInteractionResponse, InputTextStyle, Interaction, Member,
-    ModalInteraction, RoleId,
+    ChannelId, Color, ComponentInteraction, CreateAllowedMentions, CreateCheckboxGroupOption,
+    CreateContainerComponent, CreateInteractionResponse, CreateInteractionResponseMessage,
+    CreateModal, EditInteractionResponse, InputTextStyle, Interaction, Member, ModalInteraction,
+    RoleId,
 };
 use tracing::{error, info, warn};
 
 use crate::bot::ui::{
-    ModalValues, container, divider, modal_note, modal_radio, modal_text_input, section_thumb,
-    text, v2_channel_message,
+    ModalValues, container, divider, modal_checkbox_group, modal_note, modal_text_input,
+    section_thumb, text, v2_channel_message,
 };
 use crate::db;
 use crate::state::AppState;
@@ -24,12 +24,14 @@ const PRONOUN_PRESETS: &[&str] = &[
 ];
 
 use super::pronouns::{
-    apply_pronouns_and_approve, format_pronoun_reply, pronoun_buttons_row, resolve_pronoun_config,
+    apply_pronouns_and_approve, extract_existing_pronoun_sets, format_pronoun_reply,
+    matches_pronoun_policy, pronoun_buttons_row, resolve_pronoun_config, split_pronoun_sets,
     strip_existing_pronouns,
 };
 use super::{
-    BTN_CUSTOM, BTN_HE_HIM, BTN_SHE_HER, BTN_SHE_THEY, BTN_THEY_THEM, INPUT_PREFERRED_NAME,
-    INPUT_PRONOUNS, MODAL_CUSTOM, RADIO_PRONOUNS, RADIO_PRONOUNS_CUSTOM, approve_member,
+    BTN_CUSTOM, BTN_HE_HIM, BTN_SHE_HER, BTN_SHE_THEY, BTN_THEY_THEM, CHECKBOX_PRONOUNS,
+    INPUT_PREFERRED_NAME, INPUT_PRONOUNS, MODAL_CUSTOM, RADIO_PRONOUNS, RADIO_PRONOUNS_CUSTOM,
+    approve_member,
 };
 
 /// Assign the unapproved role and greet the member in the waiting room with persistent buttons.
@@ -72,7 +74,10 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
     let hint_line = format_hint
         .as_deref()
         .map(|h| format!("**Server format:** {h}"))
-        .unwrap_or_else(|| "**Format:** `Name (pronoun/pronoun)`".into());
+        .unwrap_or_else(|| {
+            "**Format:** `Name (pronoun/pronoun)` or multiple sets like `Alex (she/her, they/them)`"
+                .into()
+        });
 
     let card = container(
         Color::from_rgb(88, 101, 242),
@@ -92,7 +97,7 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
             ),
             divider(),
             text(
-                "Pick a quick button below, or hit **✨ Choose / Custom** to enter your own pronouns or preferred name. Once you're set, the rest of the server unlocks right away!",
+                "Pick a quick button below, or hit **✨ Choose / Custom** to select multiple sets, enter custom pronouns, or add a preferred name. Once you're set, the rest of the server unlocks right away!",
             ),
             CreateContainerComponent::ActionRow(pronoun_buttons_row()),
         ],
@@ -201,8 +206,8 @@ pub async fn on_member_update(
                 let (re, format_hint) = resolve_pronoun_config(state, after.guild_id).await;
                 let before_name = prev.nick.as_deref().or(prev.user.global_name.as_deref());
                 let after_name = after.nick.as_deref().or(after.user.global_name.as_deref());
-                if before_name.is_some_and(|n| re.is_match(n))
-                    && !after_name.is_some_and(|n| re.is_match(n))
+                if before_name.is_some_and(|n| matches_pronoun_policy(n, &re))
+                    && !after_name.is_some_and(|n| matches_pronoun_policy(n, &re))
                 {
                     let now_inst = std::time::Instant::now();
                     let cooldown = std::time::Duration::from_secs(6 * 3600);
@@ -274,7 +279,7 @@ pub async fn on_member_update(
     let (re, _) = resolve_pronoun_config(state, after.guild_id).await;
     let display = after.nick.as_deref().or(after.user.global_name.as_deref());
     if let Some(name) = display
-        && re.is_match(name)
+        && matches_pronoun_policy(name, &re)
     {
         info!(user = %after.display_name(), "Member nickname matches pronouns; approving");
         if let Err(err) = approve_member(
@@ -298,15 +303,21 @@ pub(super) fn build_custom_pronoun_modal<'a>(
     format_hint: Option<&str>,
     preferred_override: Option<&str>,
 ) -> CreateModal<'a> {
-    let existing_pronouns = super::pronouns::extract_existing_pronouns(current_display, re);
-    let existing_lower = existing_pronouns.as_deref().map(str::to_lowercase);
-    let matched_preset = existing_lower
-        .as_deref()
-        .filter(|p| PRONOUN_PRESETS.contains(p));
-    let custom_prefill = match (&existing_pronouns, matched_preset) {
-        (Some(p), None) => Some(p.chars().take(20).collect::<String>()),
-        _ => None,
-    };
+    let existing_sets = extract_existing_pronoun_sets(current_display, re);
+    let mut matched_presets: Vec<&'static str> = Vec::new();
+    let mut custom_sets: Vec<String> = Vec::new();
+    for set in existing_sets {
+        let lower = set.to_lowercase();
+        if let Some(&preset) = PRONOUN_PRESETS.iter().find(|&&p| p == lower) {
+            if !matched_presets.contains(&preset) {
+                matched_presets.push(preset);
+            }
+        } else {
+            custom_sets.push(set);
+        }
+    }
+    let custom_prefill = (!custom_sets.is_empty())
+        .then(|| custom_sets.join(", ").chars().take(28).collect::<String>());
 
     let prefill_name = preferred_override
         .map(str::trim)
@@ -325,48 +336,46 @@ pub(super) fn build_custom_pronoun_modal<'a>(
 
     let guide_text = format_hint
         .map(|h| {
-            format!("**Format:** {h}\nPick a preset below, or choose **Custom** and type your own.")
+            format!(
+                "**Format:** {h}\nCheck one or more sets below, type custom pronouns, or combine both!"
+            )
         })
         .unwrap_or_else(|| {
-            "**Example:** `Alex (they/them)`\nPick a preset below, or choose **Custom** and type your own."
+            "**Example:** `Alex (they/them)` or `Alex (she/her, they/them)`\nCheck one or more sets below, type custom pronouns, or combine both!"
                 .to_string()
         });
 
-    let mut radio_opts: Vec<CreateRadioGroupOption<'a>> = PRONOUN_PRESETS
+    let checkbox_opts: Vec<CreateCheckboxGroupOption<'a>> = PRONOUN_PRESETS
         .iter()
         .map(|&preset| {
-            let mut opt = CreateRadioGroupOption::new(preset, preset);
-            if matched_preset == Some(preset) {
+            let mut opt = CreateCheckboxGroupOption::new(preset, preset);
+            if matched_presets.contains(&preset) {
                 opt = opt.default_selection(true);
             }
             opt
         })
         .collect();
-    let mut custom_opt = CreateRadioGroupOption::new("Custom (type below)", RADIO_PRONOUNS_CUSTOM)
-        .description("Enter your own pronouns in the box below");
-    if custom_prefill.is_some() {
-        custom_opt = custom_opt.default_selection(true);
-    }
-    radio_opts.push(custom_opt);
 
     CreateModal::new(MODAL_CUSTOM, "Pronouns & Preferred Name").components(vec![
         modal_note(guide_text),
-        modal_radio(
-            "Pronouns",
-            "Pick a preset, or choose Custom to type your own below.",
-            RADIO_PRONOUNS,
-            radio_opts,
-            true,
+        modal_checkbox_group(
+            "Pronouns (pick one or more)",
+            "Check any sets that fit you, or leave unchecked to type custom pronouns below.",
+            CHECKBOX_PRONOUNS,
+            checkbox_opts,
+            None,
+            Some(PRONOUN_PRESETS.len() as u8),
+            false,
         ),
         modal_text_input(
-            "Custom Pronouns",
-            "Only needed if you picked Custom (e.g. ze/zir, fae/faer, it/its)",
+            "Custom / Additional Pronouns",
+            "Optional: enter custom pronouns (e.g. ze/zir) or extra sets to combine with boxes above.",
             INPUT_PRONOUNS,
             InputTextStyle::Short,
-            Some("e.g. ze/zir, fae/faer".into()),
+            Some("e.g. ze/zir, fae/faer, or she/her, they/them".into()),
             custom_prefill,
             false,
-            20,
+            28,
         ),
         modal_text_input(
             "Preferred Name (optional)",
@@ -379,6 +388,58 @@ pub(super) fn build_custom_pronoun_modal<'a>(
             24,
         ),
     ])
+}
+
+/// Resolve the combined pronoun string from a V2 custom-pronoun modal submission.
+/// Supports the multi-select `CheckboxGroup` + optional custom input, as well as a fallback for
+/// legacy `RadioGroup` modals that may have been open across a bot restart.
+fn resolve_modal_pronouns(vals: &ModalValues) -> Result<String, &'static str> {
+    let checked_presets: Vec<&str> = vals
+        .checkbox_group(CHECKBOX_PRONOUNS)
+        .iter()
+        .map(String::as_str)
+        .filter(|val| PRONOUN_PRESETS.contains(val))
+        .collect();
+    let custom_pronouns = vals.text(INPUT_PRONOUNS);
+
+    if !checked_presets.is_empty() {
+        let mut combined: Vec<String> = checked_presets.iter().map(|s| (*s).to_string()).collect();
+        if let Some(raw_custom) = custom_pronouns {
+            let extra_parts: Vec<&str> =
+                split_pronoun_sets(raw_custom).unwrap_or_else(|| vec![raw_custom.trim()]);
+            for part in extra_parts {
+                let cleaned = part
+                    .trim()
+                    .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']'))
+                    .trim();
+                if !cleaned.is_empty()
+                    && !combined
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(cleaned))
+                {
+                    combined.push(cleaned.to_string());
+                }
+            }
+        }
+        return Ok(combined.join(", "));
+    }
+
+    // Legacy fallback if a user submits an older radio-group modal still open from before restart.
+    match vals.radio(RADIO_PRONOUNS) {
+        Some(preset) if PRONOUN_PRESETS.contains(&preset) => return Ok(preset.to_string()),
+        Some(RADIO_PRONOUNS_CUSTOM) | None => {}
+        Some(_) => {
+            return Err("Something went wrong with that selection. Please try again!");
+        }
+    }
+
+    if let Some(custom) = custom_pronouns {
+        Ok(custom.to_string())
+    } else {
+        Err(
+            "Pick at least one pronoun option above, or type your own in the Custom Pronouns box (like `ze/zir` or `she/her, they/them`).",
+        )
+    }
 }
 
 /// Handle persistent pronoun buttons and custom pronoun modal submissions.
@@ -518,37 +579,16 @@ async fn handle_pronoun_modal(ctx: &serenity::Context, modal: &ModalInteraction,
     };
 
     let vals = ModalValues::extract(&modal.data.components);
-    let selected_radio = vals.radio(RADIO_PRONOUNS);
-    let custom_pronouns = vals.text(INPUT_PRONOUNS);
     let preferred_name = vals.text(INPUT_PREFERRED_NAME);
 
-    // Respect the selected radio option first so switching from pre-filled custom pronouns back
-    // to a preset honors the preset instead of keeping stale text in the Custom Pronouns field.
-    let pronouns = match selected_radio {
-        Some(preset) if PRONOUN_PRESETS.contains(&preset) => preset.to_string(),
-        Some(RADIO_PRONOUNS_CUSTOM) | None => {
-            if let Some(custom) = custom_pronouns {
-                custom.to_string()
-            } else {
-                let _ = modal
-                    .edit_response(
-                        &ctx.http,
-                        EditInteractionResponse::new()
-                            .content(
-                                "You picked **Custom**, so type your pronouns into the Custom Pronouns box (like `ze/zir`).",
-                            )
-                            .allowed_mentions(CreateAllowedMentions::new()),
-                    )
-                    .await;
-                return;
-            }
-        }
-        Some(_) => {
+    let pronouns = match resolve_modal_pronouns(&vals) {
+        Ok(p) => p,
+        Err(msg) => {
             let _ = modal
                 .edit_response(
                     &ctx.http,
                     EditInteractionResponse::new()
-                        .content("Something went wrong with that selection. Please try again!")
+                        .content(msg)
                         .allowed_mentions(CreateAllowedMentions::new()),
                 )
                 .await;
@@ -576,5 +616,136 @@ async fn handle_pronoun_modal(ctx: &serenity::Context, modal: &ModalInteraction,
         .await
     {
         warn!(error = %err, "Failed to edit deferred pronoun modal response");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::serenity::ModalComponent;
+    use super::*;
+
+    fn assert_no_nulls(val: &serde_json::Value) {
+        match val {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    assert!(!v.is_null(), "Modal serialized null field `{k}`: {val}");
+                    assert_no_nulls(v);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for v in arr {
+                    assert_no_nulls(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn custom_pronoun_modal_prefills_multiple_presets_and_custom_sets() {
+        let re = regex::Regex::new(r"[(\[][a-zA-Z]{1,10}(?:\s*/\s*[a-zA-Z]{1,10})+[)\]]").unwrap();
+        let modal =
+            build_custom_pronoun_modal("Alex (she/her, they/them, fae/faer)", &re, None, None);
+        let json = serde_json::to_value(&modal).expect("pronoun modal serializes");
+        assert_no_nulls(&json);
+
+        let comps = json["components"].as_array().unwrap();
+        assert_eq!(comps.len(), 4);
+        assert_eq!(comps[1]["component"]["type"], 22); // CheckboxGroup
+
+        let opts = comps[1]["component"]["options"].as_array().unwrap();
+        let defaults: Vec<&str> = opts
+            .iter()
+            .filter(|o| o.get("default").and_then(|d| d.as_bool()) == Some(true))
+            .filter_map(|o| o.get("value").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(defaults, vec!["she/her", "they/them"]);
+
+        assert_eq!(comps[2]["component"]["value"], "fae/faer");
+        assert_eq!(comps[3]["component"]["value"], "Alex");
+    }
+
+    #[test]
+    fn resolve_modal_pronouns_combines_checkboxes_and_custom_inputs() {
+        let raw = serde_json::json!([
+            {
+                "type": 18,
+                "label": "Pronouns",
+                "component": {
+                    "type": 22,
+                    "custom_id": CHECKBOX_PRONOUNS,
+                    "values": ["she/her", "they/them"]
+                }
+            },
+            {
+                "type": 18,
+                "label": "Custom",
+                "component": {
+                    "type": 4,
+                    "custom_id": INPUT_PRONOUNS,
+                    "value": "she/her, fae/faer"
+                }
+            }
+        ]);
+        let parsed: Vec<ModalComponent> = serde_json::from_str(&raw.to_string()).unwrap();
+        let vals = ModalValues::extract(&parsed);
+        assert_eq!(
+            resolve_modal_pronouns(&vals).unwrap(),
+            "she/her, they/them, fae/faer"
+        );
+
+        // Custom-only preserves the user's separator.
+        let custom_only = serde_json::json!([
+            {
+                "type": 18,
+                "label": "Pronouns",
+                "component": {
+                    "type": 22,
+                    "custom_id": CHECKBOX_PRONOUNS,
+                    "values": []
+                }
+            },
+            {
+                "type": 18,
+                "label": "Custom",
+                "component": {
+                    "type": 4,
+                    "custom_id": INPUT_PRONOUNS,
+                    "value": "he/him & they/them"
+                }
+            }
+        ]);
+        let parsed_custom: Vec<ModalComponent> =
+            serde_json::from_str(&custom_only.to_string()).unwrap();
+        let vals_custom = ModalValues::extract(&parsed_custom);
+        assert_eq!(
+            resolve_modal_pronouns(&vals_custom).unwrap(),
+            "he/him & they/them"
+        );
+
+        // Empty selection returns a clear guidance error.
+        let empty = serde_json::json!([
+            {
+                "type": 18,
+                "label": "Pronouns",
+                "component": {
+                    "type": 22,
+                    "custom_id": CHECKBOX_PRONOUNS,
+                    "values": []
+                }
+            },
+            {
+                "type": 18,
+                "label": "Custom",
+                "component": {
+                    "type": 4,
+                    "custom_id": INPUT_PRONOUNS,
+                    "value": "   "
+                }
+            }
+        ]);
+        let parsed_empty: Vec<ModalComponent> = serde_json::from_str(&empty.to_string()).unwrap();
+        let vals_empty = ModalValues::extract(&parsed_empty);
+        assert!(resolve_modal_pronouns(&vals_empty).is_err());
     }
 }
