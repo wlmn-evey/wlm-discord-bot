@@ -148,6 +148,16 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::unlock_channel),
         )
         .route("/members", get(routes::search_members))
+        .route("/members/directory", get(routes::get_member_directory))
+        .route(
+            "/members/directory.csv",
+            get(routes::export_member_directory_csv),
+        )
+        .route("/members/stats", get(routes::get_member_stats))
+        .route(
+            "/members/bulk/roles",
+            post(routes::bulk_update_member_roles),
+        )
         .route("/members/{user_id}", get(routes::get_member_dossier))
         .route(
             "/members/{user_id}/timeout",

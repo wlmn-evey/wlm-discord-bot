@@ -1,0 +1,577 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import {
+  AcademicCapIcon,
+  ArrowDownTrayIcon,
+  ArrowPathIcon,
+  PlusIcon,
+  TagIcon,
+  XMarkIcon,
+} from '@heroicons/react/24/outline';
+import { apiDownload, apiFetch } from '../api';
+import { useDossier } from '../context/DossierContext';
+import { useGuildMetadata } from '../context/GuildMetadataContext';
+import { useToast } from '../context/ToastContext';
+import PageGuideLayout from '../components/PageGuideLayout';
+import MemberStatsSection from '../components/members/MemberStatsSection';
+import MemberFilterBar from '../components/members/MemberFilterBar';
+import MemberTable from '../components/members/MemberTable';
+import BulkRoleModal from '../components/members/BulkRoleModal';
+import { GraduateConfirmModal, QuickApproveModal } from '../components/welcome/WelcomeWagonModals';
+import { IssueWarningModal } from '../components/moderation/ModerationModals';
+
+function defaultDirForSort(sortKey) {
+  return sortKey === 'display_name' ? 'asc' : 'desc';
+}
+
+function Members({ user }) {
+  const toast = useToast();
+  const { openDossier, refreshTick, notifyMutation } = useDossier();
+  const { roles, getRole } = useGuildMetadata();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const caps = user?.capabilities;
+  const canModerate = !caps || caps.is_admin || caps.is_moderator;
+  const canManageWelcomeWagon = !caps || caps.is_admin || caps.is_welcome_wagon;
+
+  // Query & filter state (initialized from URL search params for deep-linking)
+  const [search, setSearch] = useState(() => searchParams.get('q') || '');
+  const [status, setStatus] = useState(() => searchParams.get('status') || 'all');
+  const [roleId, setRoleId] = useState(() => searchParams.get('role_id') || '');
+  const [presence, setPresence] = useState(() => searchParams.get('presence') || 'all');
+  const [includeBots, setIncludeBots] = useState(
+    () => searchParams.get('include_bots') === 'true'
+  );
+  const [sort, setSort] = useState(() => searchParams.get('sort') || 'display_name');
+  const [dir, setDir] = useState(
+    () => searchParams.get('dir') || defaultDirForSort(searchParams.get('sort') || 'display_name')
+  );
+  const [pageSize, setPageSize] = useState(25);
+  const [offset, setOffset] = useState(0);
+
+  // Server data
+  const [stats, setStats] = useState(null);
+  const [directory, setDirectory] = useState(null);
+  const [loadingDir, setLoadingDir] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  // Selection & modal state
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [selectedCache, setSelectedCache] = useState({});
+  const [bulkRoleOpen, setBulkRoleOpen] = useState(false);
+  const [gradModalMembers, setGradModalMembers] = useState([]);
+  const [approveTarget, setApproveTarget] = useState(null);
+  const [issueWarnOpen, setIssueWarnOpen] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+
+  const buildFilterParams = useCallback(
+    (includePagination = true) => {
+      const params = new URLSearchParams();
+      if (search.trim()) params.set('q', search.trim());
+      if (status && status !== 'all') params.set('status', status);
+      if (roleId) params.set('role_id', roleId);
+      if (presence && presence !== 'all') params.set('presence', presence);
+      if (includeBots) params.set('include_bots', 'true');
+      if (sort) params.set('sort', sort);
+      if (dir) params.set('dir', dir);
+      if (includePagination) {
+        params.set('limit', String(pageSize));
+        params.set('offset', String(offset));
+      }
+      return params;
+    },
+    [search, status, roleId, presence, includeBots, sort, dir, pageSize, offset]
+  );
+
+  // Keep URL search params tidy for shareable filtered views
+  useEffect(() => {
+    const next = new URLSearchParams();
+    if (search.trim()) next.set('q', search.trim());
+    if (status !== 'all') next.set('status', status);
+    if (roleId) next.set('role_id', roleId);
+    if (presence !== 'all') next.set('presence', presence);
+    if (includeBots) next.set('include_bots', 'true');
+    if (sort !== 'display_name') next.set('sort', sort);
+    if (dir !== defaultDirForSort(sort)) next.set('dir', dir);
+    setSearchParams(next, { replace: true });
+  }, [search, status, roleId, presence, includeBots, sort, dir, setSearchParams]);
+
+  const loadStats = useCallback(async (isCancelled = () => false) => {
+    const data = await apiFetch('/api/members/stats');
+    if (!isCancelled()) setStats(data);
+  }, []);
+
+  const loadDirectory = useCallback(
+    async (isCancelled = () => false) => {
+      try {
+        setLoadingDir(true);
+        const params = buildFilterParams(true);
+        const data = await apiFetch(`/api/members/directory?${params.toString()}`);
+        if (!isCancelled()) {
+          setDirectory(data);
+          // Cache loaded member summaries so bulk actions know onboarding state across pages
+          setSelectedCache((prev) => {
+            const next = { ...prev };
+            for (const m of data.members || []) {
+              next[m.id] = m;
+            }
+            return next;
+          });
+        }
+      } finally {
+        if (!isCancelled()) setLoadingDir(false);
+      }
+    },
+    [buildFilterParams]
+  );
+
+  // Load stats on mount & after mutations
+  useEffect(() => {
+    let cancelled = false;
+    loadStats(() => cancelled).catch((err) => {
+      if (!cancelled) toast.error(`Couldn't load member stats: ${err.message}`);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadStats, refreshTick, toast]);
+
+  // Load directory whenever filters/pagination/mutations change (debounced for search typing)
+  useEffect(() => {
+    let cancelled = false;
+    const delay = search.trim() ? 220 : 0;
+    const timer = window.setTimeout(() => {
+      loadDirectory(() => cancelled).catch((err) => {
+        if (!cancelled) toast.error(err.message);
+      });
+    }, delay);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [loadDirectory, search, refreshTick, toast]);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      setRefreshing(true);
+      await Promise.all([loadStats(), loadDirectory()]);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [loadStats, loadDirectory, toast]);
+
+  const hasActiveFilters =
+    Boolean(search.trim()) ||
+    status !== 'all' ||
+    Boolean(roleId) ||
+    presence !== 'all' ||
+    includeBots ||
+    sort !== 'display_name' ||
+    dir !== 'asc';
+
+  const handleResetFilters = () => {
+    setSearch('');
+    setStatus('all');
+    setRoleId('');
+    setPresence('all');
+    setIncludeBots(false);
+    setSort('display_name');
+    setDir('asc');
+    setOffset(0);
+  };
+
+  const handleSortChange = (nextSort) => {
+    setSort(nextSort);
+    setDir(defaultDirForSort(nextSort));
+    setOffset(0);
+  };
+
+  const handleQuickFilter = (nextStatus) => {
+    setStatus(nextStatus);
+    setOffset(0);
+  };
+
+  const handleSelectRole = (nextRoleId) => {
+    setRoleId(nextRoleId);
+    setOffset(0);
+  };
+
+  const handleToggleSelect = (id) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleToggleSelectPage = (pageIds) => {
+    const allChecked = pageIds.length > 0 && pageIds.every((id) => selectedIds.includes(id));
+    if (allChecked) {
+      setSelectedIds((prev) => prev.filter((id) => !pageIds.includes(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...pageIds])));
+    }
+  };
+
+  const selectedNewInTownMembers = useMemo(
+    () =>
+      selectedIds
+        .map((id) => selectedCache[id])
+        .filter(
+          (m) =>
+            m &&
+            (m.onboarding_status === 'new_in_town' || m.onboarding_status === 'ready_to_graduate')
+        ),
+    [selectedIds, selectedCache]
+  );
+
+  const handleCopyId = async (id, name) => {
+    try {
+      await navigator.clipboard.writeText(id);
+      toast.info(`Copied Discord ID for ${name} (${id}).`);
+    } catch {
+      toast.info(`Discord ID: ${id}`);
+    }
+  };
+
+  const handleExportCsv = async () => {
+    try {
+      setExporting(true);
+      const params = buildFilterParams(false);
+      const filename = await apiDownload(`/api/members/directory.csv?${params.toString()}`, {
+        filenameFallback: 'wlm-members-directory.csv',
+      });
+      toast.success(`Downloaded ${filename}.`);
+    } catch (err) {
+      toast.error(`CSV export failed: ${err.message}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleConfirmBulkRole = async ({ role_id, mode, reason }) => {
+    try {
+      setActionBusy(true);
+      const res = await apiFetch('/api/members/bulk/roles', {
+        method: 'POST',
+        body: JSON.stringify({
+          user_ids: selectedIds,
+          role_id,
+          mode,
+          reason,
+        }),
+      });
+      const parts = [];
+      if (res.updated.length) parts.push(`${res.updated.length} updated`);
+      if (res.skipped.length) parts.push(`${res.skipped.length} unchanged`);
+      if (res.failed.length) parts.push(`${res.failed.length} failed`);
+
+      const summary = `@${res.role_name}: ${parts.join(', ') || 'no changes'}.`;
+      if (res.updated.length === 0 && res.failed.length > 0) {
+        toast.error(`Bulk role update failed — ${summary}`);
+      } else if (res.failed.length > 0) {
+        toast.warning(`Bulk role update finished with issues — ${summary}`);
+      } else {
+        toast.success(`Bulk role update complete — ${summary}`);
+      }
+      setBulkRoleOpen(false);
+      setSelectedIds([]);
+      notifyMutation();
+      await refreshAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleConfirmGraduate = async ({ announce, channelId }) => {
+    if (!gradModalMembers.length) return;
+    try {
+      setActionBusy(true);
+      if (gradModalMembers.length === 1) {
+        const m = gradModalMembers[0];
+        const res = await apiFetch(`/api/welcome-wagon/graduate/${encodeURIComponent(m.id)}`, {
+          method: 'POST',
+          body: JSON.stringify({ announce, channel_id: channelId }),
+        });
+        toast.success(
+          res.status === 'graduated'
+            ? `Graduated ${m.display_name}${res.announced ? ' and posted celebration card!' : '!'}`
+            : `Queued graduation for ${m.display_name} until the bot reconnects.`
+        );
+      } else {
+        const res = await apiFetch('/api/welcome-wagon/graduate/batch', {
+          method: 'POST',
+          body: JSON.stringify({
+            user_ids: gradModalMembers.map((m) => m.id),
+            announce,
+            channel_id: channelId,
+          }),
+        });
+        const parts = [];
+        if (res.graduated.length) parts.push(`${res.graduated.length} graduated`);
+        if (res.queued.length) parts.push(`${res.queued.length} queued`);
+        if (res.skipped.length) parts.push(`${res.skipped.length} skipped`);
+        if (res.failed.length) parts.push(`${res.failed.length} failed`);
+        if (res.announced) parts.push('celebration posted');
+        if (res.graduated.length === 0 && res.queued.length === 0 && res.failed.length > 0) {
+          toast.error(`Batch graduation could not complete: ${parts.join(', ')}.`);
+        } else if (res.failed.length > 0) {
+          toast.warning(`Batch graduation finished with issues: ${parts.join(', ')}.`);
+        } else {
+          toast.success(`Batch graduation complete: ${parts.join(', ')}.`);
+        }
+        setSelectedIds([]);
+      }
+      setGradModalMembers([]);
+      notifyMutation();
+      await refreshAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleConfirmApprove = async (payload) => {
+    if (!approveTarget) return;
+    try {
+      setActionBusy(true);
+      const res = await apiFetch(`/api/members/${encodeURIComponent(approveTarget.id)}/approve`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 'already_approved') {
+        toast.info(`${res.display_name} is already approved.`);
+      } else if (res.pronoun_warning) {
+        toast.warning(`Approved ${res.display_name}. ${res.pronoun_warning}`);
+      } else {
+        toast.success(
+          `Approved ${res.display_name}${res.granted_new_in_town ? ' and welcomed them to New In Town!' : '!'}`
+        );
+      }
+      setApproveTarget(null);
+      notifyMutation();
+      await refreshAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleIssueWarning = async (payload) => {
+    try {
+      setActionBusy(true);
+      const res = await apiFetch('/api/warnings', {
+        method: 'POST',
+        body: JSON.stringify({
+          user_id: payload.user_id,
+          severity: payload.severity,
+          reason: payload.reason,
+          dm_user: payload.dm_user,
+        }),
+      });
+      toast.success(
+        `Issued ${payload.severity === 'red' ? 'Red' : 'Yellow'} warning to ${payload.display_name} (${
+          res.dm_sent ? 'DM sent' : 'no DM sent'
+        }).`
+      );
+      setIssueWarnOpen(false);
+      notifyMutation();
+      await refreshAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  return (
+    <PageGuideLayout
+      pageKey="members"
+      title="Member Directory & Insights"
+      subtitle="Search, filter, and manage everyone in the server alongside live community health statistics."
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          {canModerate && (
+            <button
+              type="button"
+              onClick={() => setIssueWarnOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white"
+            >
+              <PlusIcon className="h-4 w-4" />
+              Issue Warning
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={exporting || !directory?.bot_connected}
+            onClick={handleExportCsv}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
+          >
+            <ArrowDownTrayIcon className="h-4 w-4" />
+            {exporting ? 'Exporting...' : 'Export CSV'}
+          </button>
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={refreshAll}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
+          >
+            <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-5">
+        <MemberStatsSection
+          stats={stats}
+          activeStatus={status}
+          activeRoleId={roleId}
+          onQuickFilter={handleQuickFilter}
+          onSelectRole={handleSelectRole}
+        />
+
+        <MemberFilterBar
+          search={search}
+          onSearchChange={(val) => {
+            setSearch(val);
+            setOffset(0);
+          }}
+          status={status}
+          onStatusChange={handleQuickFilter}
+          roleId={roleId}
+          onRoleIdChange={handleSelectRole}
+          presence={presence}
+          onPresenceChange={(val) => {
+            setPresence(val);
+            setOffset(0);
+          }}
+          includeBots={includeBots}
+          onIncludeBotsChange={(val) => {
+            setIncludeBots(val);
+            setOffset(0);
+          }}
+          sort={sort}
+          onSortChange={handleSortChange}
+          dir={dir}
+          onToggleDir={() => {
+            setDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+            setOffset(0);
+          }}
+          roles={roles}
+          stats={stats}
+          canModerate={canModerate}
+          hasActiveFilters={hasActiveFilters}
+          onReset={handleResetFilters}
+        />
+
+        {/* Bulk Action Toolbar */}
+        {selectedIds.length > 0 && (
+          <div className="rounded-xl bg-indigo-950/70 border border-indigo-500/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-sm text-indigo-100">
+              <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-xs font-bold tabular-nums">
+                {selectedIds.length}
+              </span>
+              <span className="font-medium">
+                member{selectedIds.length === 1 ? '' : 's'} selected
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {canModerate && (
+                <button
+                  type="button"
+                  onClick={() => setBulkRoleOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
+                >
+                  <TagIcon className="h-3.5 w-3.5" />
+                  Add / Remove Role
+                </button>
+              )}
+              {canManageWelcomeWagon && selectedNewInTownMembers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setGradModalMembers(selectedNewInTownMembers)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-teal-600 hover:bg-teal-500 text-white"
+                >
+                  <AcademicCapIcon className="h-3.5 w-3.5" />
+                  Graduate New In Town ({selectedNewInTownMembers.length})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
+              >
+                <XMarkIcon className="h-3.5 w-3.5" />
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
+
+        <MemberTable
+          data={directory}
+          loading={loadingDir}
+          selectedIds={selectedIds}
+          onToggleSelect={handleToggleSelect}
+          onToggleSelectPage={handleToggleSelectPage}
+          getRole={getRole}
+          onFilterRole={handleSelectRole}
+          onOpenDossier={openDossier}
+          onQuickGraduate={(member) => setGradModalMembers([member])}
+          onQuickApprove={(member) => setApproveTarget(member)}
+          onCopyId={handleCopyId}
+          pageSize={pageSize}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setOffset(0);
+          }}
+          offset={offset}
+          onOffsetChange={setOffset}
+          canModerate={canModerate}
+          canManageWelcomeWagon={canManageWelcomeWagon}
+        />
+      </div>
+
+      <BulkRoleModal
+        open={bulkRoleOpen}
+        selectedCount={selectedIds.length}
+        roles={roles}
+        busy={actionBusy}
+        onConfirm={handleConfirmBulkRole}
+        onCancel={() => setBulkRoleOpen(false)}
+      />
+
+      <GraduateConfirmModal
+        open={gradModalMembers.length > 0}
+        members={gradModalMembers}
+        threshold={directory?.graduation_threshold || stats?.graduation_threshold || 50}
+        busy={actionBusy}
+        onConfirm={handleConfirmGraduate}
+        onCancel={() => setGradModalMembers([])}
+      />
+
+      <QuickApproveModal
+        open={Boolean(approveTarget)}
+        member={approveTarget}
+        busy={actionBusy}
+        onConfirm={handleConfirmApprove}
+        onCancel={() => setApproveTarget(null)}
+      />
+
+      {canModerate && (
+        <IssueWarningModal
+          open={issueWarnOpen}
+          busy={actionBusy}
+          onSubmit={handleIssueWarning}
+          onCancel={() => setIssueWarnOpen(false)}
+        />
+      )}
+    </PageGuideLayout>
+  );
+}
+
+export default Members;

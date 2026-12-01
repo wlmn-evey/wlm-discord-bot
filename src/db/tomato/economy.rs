@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
 
@@ -526,4 +528,54 @@ pub async fn admin_reset_daily(
 
     tx.commit().await?;
     Ok((next_streak, next_best))
+}
+
+#[derive(Debug, Clone)]
+pub struct MemberTomatoBrief {
+    pub coins: i64,
+    pub tomatoes_thrown: i64,
+    pub opted_out: bool,
+    pub basil_only: bool,
+    pub splatted_until: Option<String>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct MemberTomatoBriefRow {
+    user_id: i64,
+    coins: i64,
+    tomatoes_thrown: i64,
+    opted_out: bool,
+    basil_only: bool,
+    splatted_until: Option<String>,
+}
+
+/// Bulk-load lightweight Tomato Game summary fields per user for the member directory.
+pub async fn get_all_member_tomato_briefs(
+    pool: &PgPool,
+) -> sqlx::Result<HashMap<u64, MemberTomatoBrief>> {
+    let rows: Vec<MemberTomatoBriefRow> = sqlx::query_as(
+        r#"
+        SELECT user_id, coins, tomatoes_thrown, opted_out, basil_only, splatted_until
+        FROM tomato_stats
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let uid = crate::serde_snowflake::from_db_id(r.user_id)?.get();
+            Some((
+                uid,
+                MemberTomatoBrief {
+                    coins: r.coins,
+                    tomatoes_thrown: r.tomatoes_thrown,
+                    opted_out: r.opted_out,
+                    basil_only: r.basil_only,
+                    splatted_until: r.splatted_until,
+                },
+            ))
+        })
+        .collect())
 }

@@ -25,6 +25,27 @@ export const PAGE_GUIDES = {
       { cmd: '/setup-qa-panel', desc: 'Post the permanent Q&A Hub button panel (Admins)' },
     ],
   },
+  members: {
+    title: 'How Member Directory & Insights Work',
+    tagline: 'One place to search everyone in the server, track community health, and take quick or bulk actions safely.',
+    whatYouCanDo: [
+      'Search across the entire server by display name, @username, server nickname, Discord user ID, or even role name.',
+      'Click any KPI pill, Quick View chip, or Top Server Role bar to jump straight to that slice of the community (like Ready to Graduate, Missing Pronouns, New Accounts <14d, or Inactive 30d+).',
+      'Click any member to open their full Staff Dossier for notes, warnings, roles, promotions, Tomato Game inventory, XP, timeouts, or removals.',
+      'Select multiple members to add/remove a community role or batch-graduate New In Town members, or export the filtered table as an Excel-safe CSV.',
+    ],
+    safetyNotes: [
+      'Searching, sorting, viewing charts, and exporting CSVs are 100% read-only and never notify anyone in Discord.',
+      'Confidential warning and staff-note counts are automatically hidden from Welcome Wagon volunteers and only visible to Moderators and Admins.',
+      'Bulk role updates enforce the same Discord role hierarchy and privileged-role guardrails on every single member and log a summary to your mod-log channel.',
+    ],
+    discordCommands: [
+      { cmd: '/dossier @member', desc: 'Open a member profile with quick actions in Discord' },
+      { cmd: '/serverinfo', desc: 'View live server population and online status breakdown' },
+      { cmd: '/newmembers', desc: 'List New In Town members and message progress' },
+      { cmd: '/warn @member', desc: 'Issue a Yellow or Red warning to a member' },
+    ],
+  },
   dashboard: {
     title: 'How the Overview Works',
     tagline: 'A quick pulse check on your community, waiting room, moderation queue, and background tasks.',

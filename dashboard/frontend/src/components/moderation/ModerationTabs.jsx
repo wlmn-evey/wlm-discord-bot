@@ -1,4 +1,5 @@
 import React from 'react';
+import { Link } from 'react-router-dom';
 import { LockOpenIcon, MagnifyingGlassIcon } from '@heroicons/react/24/outline';
 import { actionBadgeClasses, formatNumber, humanizeAction } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
@@ -14,6 +15,17 @@ export function MemberLookupTab({
 }) {
   return (
     <div className="space-y-4">
+      <div className="rounded-xl bg-indigo-950/40 border border-indigo-500/35 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <p className="text-indigo-100">
+          Looking for full server search, community statistics, bulk role actions, or CSV exports?
+        </p>
+        <Link
+          to="/members"
+          className="font-semibold text-indigo-300 hover:text-indigo-200 hover:underline shrink-0"
+        >
+          Open Member Directory →
+        </Link>
+      </div>
       <div className="flex flex-wrap gap-2.5 bg-gray-800 border border-gray-700 rounded-xl p-3.5">
         <div className="relative flex-1 min-w-[220px]">
           <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-2.5" />

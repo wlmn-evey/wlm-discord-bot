@@ -3,6 +3,7 @@ import { NavLink } from 'react-router-dom';
 import {
   ChatBubbleLeftRightIcon,
   Cog6ToothIcon,
+  UserGroupIcon,
   UsersIcon,
   ChartBarIcon,
   ShieldCheckIcon,
@@ -14,6 +15,7 @@ import {
 
 const navigation = [
   { name: 'Overview', href: '/', icon: ChartBarIcon, allowed: () => true },
+  { name: 'Members', href: '/members', icon: UserGroupIcon, allowed: () => true },
   {
     name: 'Welcome Wagon',
     href: '/welcome-wagon',
