@@ -151,7 +151,7 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
         1
     );
 
-    // 2. Persistent scheduled job runs
+    // 2. Persistent scheduled job runs (including onboarding_reconcile downtime watermark)
     assert!(
         db::jobs::is_due(&pool, "daily_sam", Duration::hours(24))
             .await
@@ -168,6 +168,30 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
         !db::jobs::is_due(&pool, "daily_sam", Duration::hours(24))
             .await
             .unwrap()
+    );
+    assert!(
+        db::jobs::get_last_run(
+            &pool,
+            wlm_discord_bot::bot::approval::JOB_ONBOARDING_RECONCILE
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    db::jobs::record_run(
+        &pool,
+        wlm_discord_bot::bot::approval::JOB_ONBOARDING_RECONCILE,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db::jobs::get_last_run(
+            &pool,
+            wlm_discord_bot::bot::approval::JOB_ONBOARDING_RECONCILE
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
 
     // 3. Prior onboarding history check

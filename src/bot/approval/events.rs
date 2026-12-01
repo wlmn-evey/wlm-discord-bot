@@ -2,8 +2,8 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, Color, ComponentInteraction, CreateAllowedMentions, CreateCheckboxGroupOption,
     CreateContainerComponent, CreateInteractionResponse, CreateInteractionResponseMessage,
-    CreateModal, EditInteractionResponse, InputTextStyle, Interaction, Member, ModalInteraction,
-    RoleId,
+    CreateModal, EditInteractionResponse, GuildMemberFlags, InputTextStyle, Interaction, Member,
+    ModalInteraction, RoleId,
 };
 use tracing::{error, info, warn};
 
@@ -29,44 +29,98 @@ use super::pronouns::{
     strip_existing_pronouns,
 };
 use super::{
-    BTN_CUSTOM, BTN_HE_HIM, BTN_SHE_HER, BTN_SHE_THEY, BTN_THEY_THEM, CHECKBOX_PRONOUNS,
-    INPUT_PREFERRED_NAME, INPUT_PRONOUNS, MODAL_CUSTOM, RADIO_PRONOUNS, RADIO_PRONOUNS_CUSTOM,
-    approve_member,
+    ApprovalInFlightGuard, BTN_CUSTOM, BTN_HE_HIM, BTN_SHE_HER, BTN_SHE_THEY, BTN_THEY_THEM,
+    CHECKBOX_PRONOUNS, INPUT_PREFERRED_NAME, INPUT_PRONOUNS, MODAL_CUSTOM, RADIO_PRONOUNS,
+    RADIO_PRONOUNS_CUSTOM, approve_member,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnboardOutcome {
+    Applied,
+    Skipped,
+    Failed,
+}
 
 /// Assign the unapproved role and greet the member in the waiting room with persistent buttons.
 pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &AppState) {
-    if member.user.bot() || member.pending() {
-        return;
+    let _ = onboard_unapproved_member(
+        &ctx.http,
+        &ctx.cache,
+        member,
+        state,
+        "New member, awaiting pronoun approval.",
+    )
+    .await;
+}
+
+/// Shared, race-safe onboarding routine used by both live `GUILD_MEMBER_ADD` / screening
+/// completion events and offline/downtime join reconciliation sweeps.
+pub(super) async fn onboard_unapproved_member(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    member: &Member,
+    state: &AppState,
+    audit_reason: &str,
+) -> OnboardOutcome {
+    if member.user.bot() || member.pending() || member.flags.contains(GuildMemberFlags::IS_GUEST) {
+        return OnboardOutcome::Skipped;
     }
     if state.config.guild_id != Some(member.guild_id.get()) {
-        return;
+        return OnboardOutcome::Skipped;
     }
 
-    let (Some(waiting_room_id), Some(unapproved_role_id)) = (
-        state.config.approval_waiting_room_channel_id,
-        state.config.approval_unapproved_role_id,
-    ) else {
-        error!("Approval waiting room or unapproved role ID not configured.");
-        return;
+    let Some(unapproved_role_id) = state.config.approval_unapproved_role_id else {
+        error!("Approval unapproved role ID not configured.");
+        return OnboardOutcome::Skipped;
     };
 
-    if let Err(err) = ctx
-        .http
+    let unapproved_role = RoleId::new(unapproved_role_id);
+    let member_role = state.config.approval_member_role_id.map(RoleId::new);
+    if member.roles.contains(&unapproved_role)
+        || member_role.is_some_and(|mr| member.roles.contains(&mr))
+    {
+        return OnboardOutcome::Skipped;
+    }
+
+    let uid = member.user.id.get();
+    if state.approvals_in_flight.contains(&uid) {
+        return OnboardOutcome::Skipped;
+    }
+    let Some(_guard) = ApprovalInFlightGuard::try_acquire(&state.onboarding_in_flight, uid) else {
+        return OnboardOutcome::Skipped;
+    };
+
+    if let Err(err) = http
         .add_member_role(
             member.guild_id,
             member.user.id,
-            RoleId::new(unapproved_role_id),
-            Some("New member, awaiting pronoun approval."),
+            unapproved_role,
+            Some(audit_reason),
         )
         .await
     {
-        error!(user_id = member.user.id.get(), error = %err, "Failed to assign unapproved role");
-        return;
+        if let serenity::Error::Http(ref http_err) = err
+            && http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND)
+        {
+            info!(
+                user_id = uid,
+                "Member left guild before unapproved role could be assigned"
+            );
+            return OnboardOutcome::Skipped;
+        }
+        error!(user_id = uid, error = %err, "Failed to assign unapproved role");
+        return OnboardOutcome::Failed;
     }
 
-    let guild_name = ctx
-        .cache
+    let Some(waiting_room_id) = state.config.approval_waiting_room_channel_id else {
+        warn!(
+            user_id = uid,
+            "Assigned unapproved role, but approval waiting room channel ID is not configured."
+        );
+        return OnboardOutcome::Applied;
+    };
+
+    let guild_name = cache
         .guild(member.guild_id)
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
@@ -84,10 +138,7 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
         vec![
             section_thumb(
                 vec![
-                    format!(
-                        "## 👋 Welcome to {guild_name}, <@{}>!",
-                        member.user.id.get()
-                    ),
+                    format!("## 👋 Welcome to {guild_name}, <@{uid}>!"),
                     format!(
                         "Everyone here puts their pronouns in their server nickname so folks know how to refer to you.\n{hint_line}"
                     ),
@@ -110,17 +161,15 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
 
     match ChannelId::new(waiting_room_id)
         .widen()
-        .send_message(&ctx.http, msg)
+        .send_message(http, msg)
         .await
     {
         Ok(sent) => {
-            if let Some((_, (old_ch, old_msg, _))) =
-                state.waiting_room_greetings.remove(&member.user.id.get())
-            {
+            if let Some((_, (old_ch, old_msg, _))) = state.waiting_room_greetings.remove(&uid) {
                 let _ = ChannelId::new(old_ch)
                     .widen()
                     .delete_message(
-                        &ctx.http,
+                        http,
                         serenity::MessageId::new(old_msg),
                         Some("Replacing older waiting room greeting."),
                     )
@@ -132,15 +181,17 @@ pub async fn on_member_join(ctx: &serenity::Context, member: &Member, state: &Ap
                 });
             }
             state.waiting_room_greetings.insert(
-                member.user.id.get(),
+                uid,
                 (waiting_room_id, sent.id.get(), std::time::Instant::now()),
             );
-            info!(user = %member.user.name, "Assigned unapproved role and greeted new member");
+            info!(user = %member.user.name, user_id = uid, "Assigned unapproved role and greeted new member");
         }
         Err(err) => {
-            error!(channel_id = waiting_room_id, error = %err, "Failed to send waiting room greeting");
+            error!(channel_id = waiting_room_id, user_id = uid, error = %err, "Failed to send waiting room greeting");
         }
     }
+
+    OnboardOutcome::Applied
 }
 
 /// Handle Membership Screening completion and manual pronoun nickname updates.
@@ -156,7 +207,9 @@ pub async fn on_member_update(
 
     // If a member just completed Discord Membership Screening (`pending` true -> false, or
     // cache-miss where `before` is `None` and the member is roleless & no longer pending)
-    // and has neither Member nor Unapproved role yet, greet & place them in waiting room.
+    // and has neither Member nor Unapproved role yet, greet & place them in waiting room —
+    // unless they already set a compliant server nickname (in which case fall through to
+    // auto-approval below).
     let completed_screening = before.is_some_and(|prev| prev.pending() && !after.pending())
         || (before.is_none() && !after.pending() && after.roles.is_empty());
     if completed_screening
@@ -167,8 +220,16 @@ pub async fn on_member_update(
         && !after.roles.contains(&RoleId::new(unapproved_id))
         && !after.roles.contains(&RoleId::new(member_id))
     {
-        on_member_join(ctx, after, state).await;
-        return;
+        let already_set_compliant_nick = if let Some(nick) = after.nick.as_deref() {
+            let (re, _) = resolve_pronoun_config(state, after.guild_id).await;
+            matches_pronoun_policy(nick, &re)
+        } else {
+            false
+        };
+        if !already_set_compliant_nick {
+            on_member_join(ctx, after, state).await;
+            return;
+        }
     }
 
     let Some(member_role_id) = state.config.approval_member_role_id else {
