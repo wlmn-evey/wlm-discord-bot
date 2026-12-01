@@ -77,6 +77,8 @@ pub async fn test_pronoun_regex(
             "Evey (she/her)".to_string(),
             "Kai (she/her, they/them)".to_string(),
             "Riley (he/him) (they/them)".to_string(),
+            "Sam (any)".to_string(),
+            "Jo (none)".to_string(),
             "NoPronouns".to_string(),
         ]
     } else {

@@ -296,6 +296,8 @@ async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
                             "Sam (he/him & they/them)",
                             "Riley (she/her) (they/them)",
                             "Alex [she/her | they/them]",
+                            "Morgan (any)",
+                            "Jo (none)",
                             "Alex (she/her, notpronouns)",
                             "NoPronouns"
                         ]
@@ -321,8 +323,10 @@ async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
     assert_eq!(ms_json["sample_results"][1]["matches"], true);
     assert_eq!(ms_json["sample_results"][2]["matches"], true);
     assert_eq!(ms_json["sample_results"][3]["matches"], true);
-    assert_eq!(ms_json["sample_results"][4]["matches"], false);
-    assert_eq!(ms_json["sample_results"][5]["matches"], false);
+    assert_eq!(ms_json["sample_results"][4]["matches"], true);
+    assert_eq!(ms_json["sample_results"][5]["matches"], true);
+    assert_eq!(ms_json["sample_results"][6]["matches"], false);
+    assert_eq!(ms_json["sample_results"][7]["matches"], false);
 
     let invalid_test = router
         .oneshot(
