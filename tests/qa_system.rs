@@ -1276,3 +1276,171 @@ async fn qa_forum_direct_replies_multi_message_edit_delete_and_moderation() {
     .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn qa_response_moderation_delete_warning_context_and_rbac() {
+    use wlm_discord_bot::db::warnings::FlagType;
+
+    let pool = common::test_pool().await;
+    let state = make_state(pool.clone());
+    let app = api::build_router(state.clone());
+
+    let ww_cookie =
+        common::create_signed_session_cookie(&state, "qa-rmod-ww", WW_ID, false, false, true).await;
+    let mod_cookie =
+        common::create_signed_session_cookie(&state, "qa-rmod-mod", MOD_ID, false, true, false)
+            .await;
+
+    let cat = qa::create_category(&pool, GUILD_ID, "Mod Test", None, 0, None, ADMIN_ID)
+        .await
+        .unwrap();
+    let q = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        cat.id,
+        "How do community guidelines apply in Q&A?",
+        "Checking response moderation, deletion, and warning badges.",
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    qa::moderate_question(&pool, GUILD_ID, q.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+
+    let reply = qa::record_forum_reply(
+        &pool,
+        GUILD_ID,
+        q.id,
+        ANSWERER_ID,
+        950_001,
+        "An offending Forum reply that needs moderator action.",
+        Some("2026-12-01T12:00:00Z"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    qa::accept_answer(&pool, GUILD_ID, q.id, reply.id, AUTHOR_ID)
+        .await
+        .unwrap();
+    qa::cast_vote(
+        &pool,
+        GUILD_ID,
+        MOD_ID,
+        VoteTarget::Answer,
+        reply.id,
+        1,
+        || true,
+    )
+    .await
+    .unwrap();
+
+    // Seed an active warning on ANSWERER_ID so question detail exposes warning context
+    db::warnings::add_user_warning(
+        &pool,
+        GUILD_ID,
+        ANSWERER_ID,
+        None,
+        MOD_ID,
+        "Prior warning for tone",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+
+    let (st, detail) = send_json(
+        &app,
+        "GET",
+        &format!("/api/qa/questions/{}", q.id),
+        &mod_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ans_json = &detail["answers"][0];
+    assert_eq!(ans_json["author_active_warnings"], 1);
+    assert_eq!(ans_json["author_in_guild"], false);
+    assert!(ans_json["author_timed_out_until"].is_null());
+
+    // Welcome Wagon cannot delete Q&A responses
+    let (st, _) = send_json(
+        &app,
+        "DELETE",
+        &format!("/api/qa/answers/{}", reply.id),
+        &ww_cookie,
+        Some(serde_json::json!({ "reason": "Unauthorized attempt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Over-long reason returns 400 Bad Request
+    let (st, _) = send_json(
+        &app,
+        "DELETE",
+        &format!("/api/qa/answers/{}", reply.id),
+        &mod_cookie,
+        Some(serde_json::json!({ "reason": "x".repeat(501) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Moderator deletes the response cleanly
+    let (st, del_resp) = send_json(
+        &app,
+        "DELETE",
+        &format!("/api/qa/answers/{}", reply.id),
+        &mod_cookie,
+        Some(serde_json::json!({
+            "reason": "Violated community guidelines",
+            "delete_discord_message": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_resp["deleted"], true);
+    assert_eq!(del_resp["answer_id"], reply.id);
+    assert_eq!(del_resp["question_id"], q.id);
+
+    // Answer is gone, accepted_answer_id cleared, answer_count decremented, audit logged
+    assert!(
+        qa::get_answer(&pool, GUILD_ID, reply.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let refreshed_q = qa::get_question(&pool, GUILD_ID, q.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed_q.accepted_answer_id, None);
+    assert_eq!(refreshed_q.answer_count, 0);
+
+    let (logs, _) = db::moderation::list_actions_filtered(
+        &pool,
+        GUILD_ID,
+        &db::moderation::ModerationLogFilter {
+            action: Some("qa_delete_answer"),
+            target_user_id: Some(ANSWERER_ID),
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].reason.contains("Violated community guidelines"));
+
+    // Deleting a second time returns 404 Not Found
+    let (st, _) = send_json(
+        &app,
+        "DELETE",
+        &format!("/api/qa/answers/{}", reply.id),
+        &mod_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
