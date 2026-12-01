@@ -121,6 +121,7 @@ export default function UserPermissionsVisualizer({
   roles = [],
   channels = [],
   botTopPosition,
+  botTopRoleId = null,
   botCanManageRoles,
   actorCanEdit = false,
   canOpenDossier = false,
@@ -250,6 +251,7 @@ export default function UserPermissionsVisualizer({
         isGuildOwner: profile.is_guild_owner,
         isTimedOut: activeTimedOut,
         botTopPosition,
+        botTopRoleId,
         botCanManageRoles,
       });
       return { dto: chDto, cascade };
@@ -262,6 +264,7 @@ export default function UserPermissionsVisualizer({
     activeRoleIds,
     activeTimedOut,
     botTopPosition,
+    botTopRoleId,
     botCanManageRoles,
   ]);
 

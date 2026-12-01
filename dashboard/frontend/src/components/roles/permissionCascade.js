@@ -46,6 +46,7 @@ export function evaluateChannelCascade({
   isGuildOwner = false,
   isTimedOut = false,
   botTopPosition = null,
+  botTopRoleId = null,
   botCanManageRoles = true,
 }) {
   const everyoneRole = roles.find((r) => r.is_everyone) || null;
@@ -438,7 +439,17 @@ export function evaluateChannelCascade({
   const topRole = selectedRoles[0] || everyoneRole;
   const unmanageableRoles =
     botTopPosition != null
-      ? selectedRoles.filter((r) => !botCanManageRoles || r.position >= botTopPosition)
+      ? selectedRoles.filter((r) => {
+          if (!botCanManageRoles) return true;
+          if (r.position !== botTopPosition) return r.position > botTopPosition;
+          if (!botTopRoleId) return true;
+          try {
+            // Discord tie-breaks equal positions by giving higher precedence to the smaller snowflake ID
+            return BigInt(r.id) <= BigInt(botTopRoleId);
+          } catch {
+            return true;
+          }
+        })
       : [];
 
   return {
