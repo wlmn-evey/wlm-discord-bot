@@ -21,7 +21,7 @@ use super::{ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked};
 #[poise::command(slash_command, guild_only)]
 pub async fn pronouns(
     ctx: BotContext<'_>,
-    #[description = "Pronouns to set (e.g. she/her, they/them, or she/her, they/them)"]
+    #[description = "Pronouns to set (e.g. she/her, they/them, any, none, or multiple sets)"]
     #[autocomplete = "autocomplete_pronoun_presets"]
     #[max_length = 28]
     pronouns: Option<String>,
@@ -98,7 +98,7 @@ pub async fn pronouns(
         .as_deref()
         .map(|h| format!("**Server format:** {h}"))
         .unwrap_or_else(|| {
-            "**Format:** `Name (pronoun/pronoun)` or multiple sets like `Alex (she/her, they/them)`"
+            "**Format:** `Name (pronoun/pronoun)`, `Name (any)` / `Name (none)`, or multiple sets like `Alex (she/her, they/them)`"
                 .into()
         });
 
@@ -127,7 +127,7 @@ pub async fn pronouns(
 pub async fn approve(
     ctx: BotContext<'_>,
     #[description = "Member to approve"] member: Member,
-    #[description = "Pronouns to add to their nickname before approving (supports multiple sets)"]
+    #[description = "Pronouns to add to their nickname (e.g. she/her, any, none, or multiple sets)"]
     #[autocomplete = "autocomplete_pronoun_presets"]
     #[max_length = 28]
     pronouns: Option<String>,

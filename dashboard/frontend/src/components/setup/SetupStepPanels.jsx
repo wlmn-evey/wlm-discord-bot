@@ -46,6 +46,8 @@ export function OnboardingStepPanel({
         'Sam [they/them]',
         'Kai (she/her, they/them)',
         'Riley (he/him) (they/them)',
+        'Morgan (any)',
+        'Jo (none)',
         'PlainNameWithoutPronouns',
       ];
       const res = await apiFetch('/api/config/test-pronoun-regex', {
@@ -144,8 +146,9 @@ export function OnboardingStepPanel({
         <p className="text-xs text-gray-400">
           Multiple pronoun sets (like <code className="text-gray-300">Alex (she/her, they/them)</code>,{' '}
           <code className="text-gray-300">Sam (he/him &amp; they/them)</code>, or{' '}
-          <code className="text-gray-300">Riley (she/her) (they/them)</code>) are automatically
-          recognized as compliant.
+          <code className="text-gray-300">Riley (she/her) (they/them)</code>) as well as{' '}
+          <code className="text-gray-300">(any)</code> and{' '}
+          <code className="text-gray-300">(none)</code> are automatically recognized as compliant.
         </p>
       </div>
 

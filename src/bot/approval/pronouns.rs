@@ -26,6 +26,18 @@ static MULTI_SET_SEP_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("multi-set pronoun separator regex is valid")
 });
 
+/// Standalone single-word pronoun tags recognized alongside slash-formatted pronouns:
+/// - `any`: member uses any pronouns
+/// - `none`: member uses no pronouns (refer to them by name)
+const STANDALONE_PRONOUN_KEYWORDS: &[&str] = &["any", "none"];
+
+fn is_standalone_pronoun_keyword(part: &str) -> bool {
+    let trimmed = part.trim();
+    STANDALONE_PRONOUN_KEYWORDS
+        .iter()
+        .any(|kw| trimmed.eq_ignore_ascii_case(kw))
+}
+
 /// Known pronoun tokens used to distinguish consecutive pronoun tags like `(she/her) (they/them)`
 /// from non-pronoun tags like `(Dev/Ops) (they/them)` when extracting existing pronouns for pre-fill.
 const KNOWN_PRONOUN_TOKENS: &[&str] = &[
@@ -131,9 +143,57 @@ pub(super) fn split_pronoun_sets(interior: &str) -> Option<Vec<&str>> {
     split_whitespace_slash_sets(trimmed)
 }
 
-/// Check whether a specific delimited group `display_name[start..end]` represents 2+ pronoun sets
-/// that each individually satisfy `pronoun_re` in place (supporting both unanchored and anchored regexes).
-fn span_matches_multi_set(
+fn raw_part_matches_at_span(
+    prefix: &str,
+    suffix: &str,
+    start: usize,
+    open: char,
+    close: char,
+    part: &str,
+    pronoun_re: &Regex,
+) -> bool {
+    let mut candidate = String::with_capacity(prefix.len() + part.len() + suffix.len() + 2);
+    candidate.push_str(prefix);
+    candidate.push(open);
+    candidate.push_str(part);
+    candidate.push(close);
+    candidate.push_str(suffix);
+    let sub_end = start + open.len_utf8() + part.len() + close.len_utf8();
+    pronoun_re
+        .find_iter(&candidate)
+        .any(|m| m.start() < sub_end && m.end() > start)
+}
+
+fn part_matches_at_span(
+    prefix: &str,
+    suffix: &str,
+    start: usize,
+    open: char,
+    close: char,
+    part: &str,
+    pronoun_re: &Regex,
+) -> bool {
+    if raw_part_matches_at_span(prefix, suffix, start, open, close, part, pronoun_re) {
+        return true;
+    }
+
+    // Accept standalone `any` and `none` tags whenever the server's pattern accepts either:
+    // 1. `(any)` / `[any]` at this position (e.g., an explicit allowlist containing `any`), or
+    // 2. general slash-formatted pronouns with the same delimiters (probed with a synthetic
+    //    non-pronoun slash pair `zzz/qqq` so strict allowlists without `any` stay enforced).
+    if is_standalone_pronoun_keyword(part) {
+        return raw_part_matches_at_span(prefix, suffix, start, open, close, "any", pronoun_re)
+            || raw_part_matches_at_span(prefix, suffix, start, open, close, "Any", pronoun_re)
+            || raw_part_matches_at_span(prefix, suffix, start, open, close, "zzz/qqq", pronoun_re);
+    }
+
+    false
+}
+
+/// Check whether a specific delimited group `display_name[start..end]` represents either:
+/// - a standalone `any`/`none` pronoun tag compatible with `pronoun_re`, OR
+/// - 2+ pronoun sets that each individually satisfy `pronoun_re` (or standalone `any`/`none`) in place.
+fn span_matches_policy_group(
     display_name: &str,
     start: usize,
     end: usize,
@@ -141,31 +201,31 @@ fn span_matches_multi_set(
     close: char,
     pronoun_re: &Regex,
 ) -> bool {
-    let interior = &display_name[start + open.len_utf8()..end - close.len_utf8()];
-    let Some(parts) = split_pronoun_sets(interior) else {
+    let interior = display_name[start + open.len_utf8()..end - close.len_utf8()].trim();
+    if interior.is_empty() {
         return false;
-    };
+    }
 
     let prefix = &display_name[..start];
     let suffix = &display_name[end..];
-    parts.into_iter().all(|part| {
-        let mut candidate = String::with_capacity(prefix.len() + part.len() + suffix.len() + 2);
-        candidate.push_str(prefix);
-        candidate.push(open);
-        candidate.push_str(part);
-        candidate.push(close);
-        candidate.push_str(suffix);
-        let sub_end = start + open.len_utf8() + part.len() + close.len_utf8();
-        pronoun_re
-            .find_iter(&candidate)
-            .any(|m| m.start() < sub_end && m.end() > start)
-    })
+    if let Some(parts) = split_pronoun_sets(interior) {
+        return parts.into_iter().all(|part| {
+            part_matches_at_span(prefix, suffix, start, open, close, part, pronoun_re)
+        });
+    }
+
+    if is_standalone_pronoun_keyword(interior) {
+        return part_matches_at_span(prefix, suffix, start, open, close, interior, pronoun_re);
+    }
+
+    false
 }
 
-/// Check whether a member's display name complies with the server's pronoun policy, recognizing both
-/// direct matches of `pronoun_re` AND multiple sets of pronouns (e.g., `Alex (she/her, they/them)`,
-/// `Alex (he/him & they/them)`, `Alex (she/her | they/them)`, `Alex [she/her, they/them]`, or
-/// `Alex (she/her) (they/them)`) even when the saved regex only describes a single pronoun set.
+/// Check whether a member's display name complies with the server's pronoun policy, recognizing
+/// direct matches of `pronoun_re`, standalone `(any)` / `(none)` tags, AND multiple sets of pronouns
+/// (e.g., `Alex (she/her, they/them)`, `Alex (he/him & they/them)`, `Alex (she/her | they/them)`,
+/// `Alex [she/her, they/them]`, or `Alex (she/her) (they/them)`) even when the saved regex only
+/// describes a single slash-formatted pronoun set.
 pub fn matches_pronoun_policy(display_name: &str, pronoun_re: &Regex) -> bool {
     if pronoun_re.is_match(display_name) {
         return true;
@@ -173,11 +233,12 @@ pub fn matches_pronoun_policy(display_name: &str, pronoun_re: &Regex) -> bool {
     find_delimited_groups(display_name)
         .into_iter()
         .any(|(start, end, open, close)| {
-            span_matches_multi_set(display_name, start, end, open, close, pronoun_re)
+            span_matches_policy_group(display_name, start, end, open, close, pronoun_re)
         })
 }
 
-/// Find all byte spans in `display_name` that match `pronoun_re` directly or as a multi-set group.
+/// Find all byte spans in `display_name` that match `pronoun_re` directly, as standalone `any`/`none`,
+/// or as a multi-set group.
 fn find_pronoun_spans(display_name: &str, pronoun_re: &Regex) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = pronoun_re
         .find_iter(display_name)
@@ -187,7 +248,7 @@ fn find_pronoun_spans(display_name: &str, pronoun_re: &Regex) -> Vec<(usize, usi
     for (start, end, open, close) in find_delimited_groups(display_name) {
         let overlaps_existing = spans.iter().any(|&(s, e)| start < e && end > s);
         if !overlaps_existing
-            && span_matches_multi_set(display_name, start, end, open, close, pronoun_re)
+            && span_matches_policy_group(display_name, start, end, open, close, pronoun_re)
         {
             spans.push((start, end));
         }
@@ -313,6 +374,8 @@ fn normalize_single_pronoun_set(raw: &str, is_default_regex: bool) -> Result<Str
             return Err(());
         }
         Ok(raw_segments.join("/"))
+    } else if is_standalone_pronoun_keyword(trimmed) {
+        Ok(trimmed.to_string())
     } else if is_default_regex {
         Err(())
     } else {
@@ -434,8 +497,9 @@ pub fn build_pronoun_nickname(
     let trimmed_raw = clean_pronouns.trim();
 
     if trimmed_raw.is_empty() || !trimmed_raw.chars().any(char::is_alphabetic) {
-        let hint = format_hint
-            .unwrap_or("`pronoun/pronoun` (e.g., `she/her`, `ze/zir`, or `she/her, they/them`)");
+        let hint = format_hint.unwrap_or(
+            "`pronoun/pronoun` (e.g., `she/her`, `ze/zir`, `any`, `none`, or `she/her, they/them`)",
+        );
         return Err(format!(
             "Those don't look like pronouns yet. Try something like {hint}."
         ));
@@ -445,7 +509,7 @@ pub fn build_pronoun_nickname(
     let normalized_pronouns =
         normalize_pronoun_input(trimmed_raw, is_default_regex).map_err(|_| {
             let hint = format_hint.unwrap_or(
-                "`pronoun/pronoun` (e.g., `she/her`, `ze/zir`, or `she/her, they/them`)",
+                "`pronoun/pronoun` (e.g., `she/her`, `ze/zir`, `any`, `none`, or `she/her, they/them`)",
             );
             format!("Please format your pronouns like {hint}.")
         })?;
@@ -570,7 +634,7 @@ pub fn build_waiting_room_card<'a>(
     let format_line = format_hint
         .map(|h| format!("**Server format:** {h}"))
         .unwrap_or_else(|| {
-            "**Format:** `Name (pronoun/pronoun)` or multiple sets like `Alex (she/her, they/them)`"
+            "**Format:** `Name (pronoun/pronoun)`, `Name (any)` / `Name (none)`, or multiple sets like `Alex (she/her, they/them)`"
                 .into()
         });
     container(
@@ -688,6 +752,8 @@ const AUTOCOMPLETE_PRONOUNS: &[(&str, &str)] = &[
     ("she/her, they/them", "she/her, they/them"),
     ("he/him, they/them", "he/him, they/them"),
     ("any/all", "any/all"),
+    ("any", "any"),
+    ("none (no pronouns)", "none"),
     ("ze/zir", "ze/zir"),
     ("it/its", "it/its"),
 ];
@@ -1076,6 +1142,133 @@ mod tests {
         assert_eq!(
             extract_existing_pronoun_sets("Alex (she/her, fae/faer)", &legacy_re),
             vec!["she/her", "fae/faer"]
+        );
+    }
+
+    #[test]
+    fn accepts_none_pronouns_in_the_same_way_as_any() {
+        let default_re = Regex::new(DEFAULT_PRONOUN_REGEX).unwrap();
+        let legacy_parens_or_brackets =
+            Regex::new(r"[(\[][a-zA-Z]{1,10}(?:\s*/\s*[a-zA-Z]{1,10})+[)\]]").unwrap();
+        let legacy_parens_only =
+            Regex::new(r"\([a-zA-Z]{1,10}(?:\s*/\s*[a-zA-Z]{1,10})+\)").unwrap();
+        let legacy_any_in_parens =
+            Regex::new(r"\([a-zA-Z]{2,15}(?:\s*/\s*[a-zA-Z]{1,15})*\)").unwrap();
+        let bracket_re = Regex::new(r"\[[^\[\]]*\/[^\[\]]*\]").unwrap();
+        let strict_with_any = Regex::new(r"\((she/her|he/him|they/them|any)\)").unwrap();
+        let strict_without_any = Regex::new(r"^.+ \((she/her|he/him|they/them)\)$").unwrap();
+        let anchored_general = Regex::new(r"^.+ \([a-zA-Z]+/[a-zA-Z]+\)$").unwrap();
+
+        // Default regex accepts (none) and (any) case-insensitively while rejecting brackets and non-pronouns.
+        for valid in [
+            "Jo (none)",
+            "Jo (None)",
+            "Jo (NONE)",
+            "Jo ( none )",
+            "Jo (any)",
+            "Jo (Any)",
+            "Jo (Dev) (none)",
+            "Jo (she/her, any)",
+            "Jo (she/her, none)",
+        ] {
+            assert!(
+                matches_pronoun_policy(valid, &default_re),
+                "expected `{valid}` to pass DEFAULT_PRONOUN_REGEX"
+            );
+        }
+        assert!(!matches_pronoun_policy("Jo [none]", &default_re));
+        assert!(!matches_pronoun_policy("Jo [any]", &default_re));
+        assert!(!matches_pronoun_policy("Jo (Dev)", &default_re));
+        assert!(!matches_pronoun_policy("Jo none", &default_re));
+
+        // Delimiter preferences are preserved for both (none) and (any).
+        assert!(matches_pronoun_policy(
+            "Jo (none)",
+            &legacy_parens_or_brackets
+        ));
+        assert!(matches_pronoun_policy(
+            "Jo [none]",
+            &legacy_parens_or_brackets
+        ));
+        assert!(matches_pronoun_policy("Jo (none)", &legacy_parens_only));
+        assert!(!matches_pronoun_policy("Jo [none]", &legacy_parens_only));
+        assert!(matches_pronoun_policy("Jo (none)", &legacy_any_in_parens));
+        assert!(matches_pronoun_policy("Jo [none]", &bracket_re));
+        assert!(!matches_pronoun_policy("Jo (none)", &bracket_re));
+
+        // Strict allowlists that allow (any) also accept (none), while allowlists without (any) still reject both.
+        assert!(matches_pronoun_policy("Jo (any)", &strict_with_any));
+        assert!(matches_pronoun_policy("Jo (none)", &strict_with_any));
+        assert!(matches_pronoun_policy("Jo (None)", &strict_with_any));
+        assert!(matches_pronoun_policy(
+            "Jo (she/her, none)",
+            &strict_with_any
+        ));
+        assert!(!matches_pronoun_policy("Jo (foo/bar)", &strict_with_any));
+
+        assert!(!matches_pronoun_policy("Jo (any)", &strict_without_any));
+        assert!(!matches_pronoun_policy("Jo (none)", &strict_without_any));
+
+        // Anchored general patterns enforce anchor position for (none) and (any) too.
+        assert!(matches_pronoun_policy("Jo (none)", &anchored_general));
+        assert!(matches_pronoun_policy("Jo (any)", &anchored_general));
+        assert!(!matches_pronoun_policy("(none) Jo", &anchored_general));
+
+        // Nickname building, replacement, and extraction work seamlessly for none and any.
+        assert_eq!(
+            build_pronoun_nickname("Jo", None, None, "none", &default_re, None).unwrap(),
+            "Jo (none)"
+        );
+        assert_eq!(
+            build_pronoun_nickname("Jo", None, None, "(none)", &default_re, None).unwrap(),
+            "Jo (none)"
+        );
+        assert_eq!(
+            build_pronoun_nickname("Jo", None, None, "any", &default_re, None).unwrap(),
+            "Jo (any)"
+        );
+        assert_eq!(
+            build_pronoun_nickname("Jo", None, None, "none", &bracket_re, None).unwrap(),
+            "Jo [none]"
+        );
+        assert_eq!(
+            build_pronoun_nickname("Jo", None, None, "none", &strict_with_any, None).unwrap(),
+            "Jo (none)"
+        );
+        assert!(
+            build_pronoun_nickname("Jo", None, None, "none", &strict_without_any, None).is_err()
+        );
+        assert_eq!(
+            build_pronoun_nickname(
+                "jo",
+                Some("Jo (Dev) (she/her)"),
+                None,
+                "none",
+                &default_re,
+                None
+            )
+            .unwrap(),
+            "Jo (Dev) (none)"
+        );
+        assert_eq!(
+            build_pronoun_nickname(
+                "jo",
+                Some("Jo (Dev) (none)"),
+                None,
+                "they/them",
+                &default_re,
+                None
+            )
+            .unwrap(),
+            "Jo (Dev) (they/them)"
+        );
+        assert_eq!(
+            extract_existing_pronouns("Jo (Dev) (none)", &default_re).as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            extract_existing_pronoun_sets("Jo (none)", &legacy_parens_or_brackets),
+            vec!["none"]
         );
     }
 }

@@ -2,29 +2,29 @@ export const PRONOUN_PRESETS = [
   {
     id: 'parens_or_brackets',
     label: 'Parentheses or brackets (Recommended)',
-    example: 'Alex (she/her), Sam [they/them], or Kai (she/her, they/them)',
+    example: 'Alex (she/her), Sam [they/them], Kai (she/her, they/them), or Jo (none)',
     regex:
       '(?i)[(\\[]\\s*[a-zA-Z]{1,10}(?:\\s*/\\s*[a-zA-Z]{1,10})+(?:(?:\\s*(?:[,&|;+·•](?:\\s*\\b(?:and|or)\\b)?|[-–—]|\\b(?:and|or)\\b)\\s*|\\s+)[a-zA-Z]{1,10}(?:\\s*/\\s*[a-zA-Z]{1,10})+)*\\s*[)\\]]',
     legacyRegex: '[(\\[][a-zA-Z]{1,10}(?:\\s*/\\s*[a-zA-Z]{1,10})+[)\\]]',
-    hint: 'Name (pronoun/pronoun) or Name (she/her, they/them) — brackets [ ] also work',
+    hint: 'Name (pronoun/pronoun), Name (any) / Name (none), or Name (she/her, they/them) — brackets [ ] also work',
   },
   {
     id: 'parens_only',
     label: 'Parentheses only',
-    example: 'Alex (she/her), Jordan (he/they), Kai (she/her, they/them)',
+    example: 'Alex (she/her), Jordan (he/they), Kai (she/her, they/them), or Jo (none)',
     regex:
       '(?i)\\(\\s*[a-zA-Z]{1,10}(?:\\s*/\\s*[a-zA-Z]{1,10})+(?:(?:\\s*(?:[,&|;+·•](?:\\s*\\b(?:and|or)\\b)?|[-–—]|\\b(?:and|or)\\b)\\s*|\\s+)[a-zA-Z]{1,10}(?:\\s*/\\s*[a-zA-Z]{1,10})+)*\\s*\\)',
     legacyRegex: '\\([a-zA-Z]{1,10}(?:\\s*/\\s*[a-zA-Z]{1,10})+\\)',
-    hint: 'Name (pronoun/pronoun) or Name (she/her, they/them)',
+    hint: 'Name (pronoun/pronoun), Name (any) / Name (none), or Name (she/her, they/them)',
   },
   {
     id: 'any_in_parens',
-    label: 'Flexible pronouns in parentheses (allows "any")',
-    example: 'Alex (she/her), Kai (any), Riley (she/her, any)',
+    label: 'Flexible pronouns in parentheses (allows "any" & "none")',
+    example: 'Alex (she/her), Kai (any), Jo (none), Riley (she/her, any)',
     regex:
       '(?i)\\(\\s*[a-zA-Z]{2,15}(?:\\s*/\\s*[a-zA-Z]{1,15})*(?:\\s*(?:[,&|;+·•](?:\\s*\\b(?:and|or)\\b)?|[-–—]|\\b(?:and|or)\\b)\\s*[a-zA-Z]{2,15}(?:\\s*/\\s*[a-zA-Z]{1,15})*)*\\s*\\)',
     legacyRegex: '\\([a-zA-Z]{2,15}(?:\\s*/\\s*[a-zA-Z]{1,15})*\\)',
-    hint: 'Name (she/her), Name (any), or Name (she/her, they/them)',
+    hint: 'Name (she/her), Name (any), Name (none), or Name (she/her, they/them)',
   },
 ];
 

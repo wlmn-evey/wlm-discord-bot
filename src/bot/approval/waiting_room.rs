@@ -223,7 +223,7 @@ fn build_quick_approve_modal<'a>(
         )),
         modal_text_input(
             "Pronouns (optional)",
-            "e.g. she/her, they/them, or multiple sets like she/her, they/them.",
+            "e.g. she/her, they/them, any, none, or multiple sets like she/her, they/them.",
             FIELD_WR_PRONOUNS,
             InputTextStyle::Short,
             Some("Leave blank to keep their current nickname".into()),

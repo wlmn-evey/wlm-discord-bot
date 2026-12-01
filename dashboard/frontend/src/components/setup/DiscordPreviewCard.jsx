@@ -12,6 +12,12 @@ import { SETUP_STEPS, evaluateStepReadiness } from './setupSteps';
 const MULTI_SET_SEP_RE =
   /\s*[,&|;+·•]\s*(?:(?:and|or)\b\s*)?|\s+[-–—]\s+|\s+(?:and|or)\s+/i;
 
+const STANDALONE_PRONOUN_KEYWORDS = new Set(['any', 'none']);
+
+function isStandalonePronounKeyword(part) {
+  return STANDALONE_PRONOUN_KEYWORDS.has(part.trim().toLowerCase());
+}
+
 function splitPreviewPronounSets(interior) {
   const trimmed = interior.trim();
   if (!trimmed) return null;
@@ -22,6 +28,34 @@ function splitPreviewPronounSets(interior) {
   const normalizedSlashes = trimmed.replace(/\s*\/\s*/g, '/');
   const wsParts = normalizedSlashes.split(/\s+/).filter(Boolean);
   return wsParts.length >= 2 && wsParts.every((p) => p.includes('/')) ? wsParts : null;
+}
+
+function rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, part, source, flags) {
+  const globalRe = new RegExp(source, flags.includes('g') ? flags : `${flags}g`);
+  const candidate = `${prefix}${open}${part}${close}${suffix}`;
+  const subEnd = subStart + open.length + part.length + close.length;
+  globalRe.lastIndex = 0;
+  let m;
+  while ((m = globalRe.exec(candidate)) !== null) {
+    const mEnd = m.index + m[0].length;
+    if (m.index < subEnd && mEnd > subStart) return true;
+    if (m[0].length === 0) globalRe.lastIndex += 1;
+  }
+  return false;
+}
+
+function partMatchesAtSpan(prefix, suffix, subStart, open, close, part, source, flags) {
+  if (rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, part, source, flags)) {
+    return true;
+  }
+  if (isStandalonePronounKeyword(part)) {
+    return (
+      rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, 'any', source, flags) ||
+      rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, 'Any', source, flags) ||
+      rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, 'zzz/qqq', source, flags)
+    );
+  }
+  return false;
 }
 
 function evaluateClientPatternPreview(pattern, sample) {
@@ -36,33 +70,33 @@ function evaluateClientPatternPreview(pattern, sample) {
     const re = new RegExp(source, flags);
     if (re.test(sample)) return 'match';
 
-    // Mirror backend multi-set compliance: check delimited (...) or [...] groups whose
-    // individual pronoun sets each satisfy the configured pattern.
+    // Mirror backend policy compliance: check delimited (...) or [...] groups for standalone
+    // `any`/`none` tags or multiple pronoun sets whose individual items satisfy the pattern.
     const groupRe = /(\([^()]*\)|\[[^[\]]*\])/g;
     let match;
     while ((match = groupRe.exec(sample)) !== null) {
       const full = match[0];
       const open = full[0];
       const close = full[full.length - 1];
-      const parts = splitPreviewPronounSets(full.slice(1, -1));
-      if (!parts) continue;
+      const interior = full.slice(1, -1).trim();
+      if (!interior) continue;
       const prefix = sample.slice(0, match.index);
       const suffix = sample.slice(match.index + full.length);
-      const globalRe = new RegExp(source, flags.includes('g') ? flags : `${flags}g`);
-      const allValid = parts.every((part) => {
-        const candidate = `${prefix}${open}${part}${close}${suffix}`;
-        const subStart = match.index;
-        const subEnd = subStart + open.length + part.length + close.length;
-        globalRe.lastIndex = 0;
-        let m;
-        while ((m = globalRe.exec(candidate)) !== null) {
-          const mEnd = m.index + m[0].length;
-          if (m.index < subEnd && mEnd > subStart) return true;
-          if (m[0].length === 0) globalRe.lastIndex += 1;
+      const parts = splitPreviewPronounSets(interior);
+      if (parts) {
+        if (
+          parts.every((part) =>
+            partMatchesAtSpan(prefix, suffix, match.index, open, close, part, source, flags)
+          )
+        ) {
+          return 'match';
         }
-        return false;
-      });
-      if (allValid) return 'match';
+      } else if (
+        isStandalonePronounKeyword(interior) &&
+        partMatchesAtSpan(prefix, suffix, match.index, open, close, interior, source, flags)
+      ) {
+        return 'match';
+      }
     }
     return 'fail';
   } catch {

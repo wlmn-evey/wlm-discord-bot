@@ -344,7 +344,7 @@ export function DossierActionPanels({
             aria-label="Member pronouns"
             value={pronouns}
             onChange={(e) => setPronouns(e.target.value)}
-            placeholder="Pronouns (optional, e.g. she/her or she/her, they/them)"
+            placeholder="Pronouns (optional, e.g. she/her, none, or she/her, they/them)"
             className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
           />
           <input
