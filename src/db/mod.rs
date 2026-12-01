@@ -5,6 +5,7 @@ pub mod jobs;
 pub mod levels;
 pub mod moderation;
 pub mod notes;
+pub mod qa;
 pub mod sam;
 pub mod sessions;
 pub mod settings;

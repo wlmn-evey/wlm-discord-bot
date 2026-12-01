@@ -3,6 +3,28 @@
  * Kept warm, jargon-free, and focused on what actually happens in Discord.
  */
 export const PAGE_GUIDES = {
+  qa: {
+    title: 'How Community Q&A Works',
+    tagline: 'A safe, moderated space for community questions — anonymous by default with instant Discord review.',
+    whatYouCanDo: [
+      'Review pending questions and answers in the Moderation Queue (or right inside your configured Discord staff alert channel).',
+      'Inspect any question to add or update up to 5 tags, view all answers, or close answered threads with a public reason.',
+      'Manage Categories & Tags, post the permanent Discord Q&A Hub panel, and configure optional XP rewards or stale-question helper alerts.',
+    ],
+    safetyNotes: [
+      'Questions and answers stay anonymous publicly unless the author explicitly opts in to show their name.',
+      'Self-review is blocked: staff members cannot approve or reject their own submissions.',
+      'Approving or rejecting sends a polite best-effort DM to the author (and rejected questions can be edited and resubmitted via /qa mine).',
+      'Categories with existing questions cannot be deleted — disable them instead so historical Q&A stays intact.',
+    ],
+    discordCommands: [
+      { cmd: '/qa ask', desc: 'Open the private one-form Q&A submission modal' },
+      { cmd: '/qa browse', desc: 'Browse approved questions by category' },
+      { cmd: '/qa search', desc: 'Full-text search approved questions' },
+      { cmd: '/qa mine', desc: 'Check your own submissions, edit, or toggle name visibility' },
+      { cmd: '/setup-qa-panel', desc: 'Post the permanent Q&A Hub button panel (Admins)' },
+    ],
+  },
   dashboard: {
     title: 'How the Overview Works',
     tagline: 'A quick pulse check on your community, waiting room, moderation queue, and background tasks.',

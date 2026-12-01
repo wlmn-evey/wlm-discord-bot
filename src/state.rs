@@ -43,6 +43,8 @@ pub struct DiscordHandle {
     pub cache: Arc<Cache>,
 }
 
+pub type QaVoteFlipKey = (u64, &'static str, i64);
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
@@ -94,6 +96,8 @@ pub struct AppState {
     pub busy_tomato_channel_cooldowns: Arc<DashMap<u64, Instant>>,
     /// Per-user cooldown for clicking `📢 Share in Chat` from private info cards.
     pub share_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Sliding 1-hour window of Q&A vote direction flips per `(voter_id, target_type, target_id)`.
+    pub qa_vote_flips: Arc<DashMap<QaVoteFlipKey, VecDeque<Instant>>>,
 }
 
 impl AppState {
@@ -139,7 +143,42 @@ impl AppState {
             busy_notice_cooldowns: Arc::new(DashMap::new()),
             busy_tomato_channel_cooldowns: Arc::new(DashMap::new()),
             share_cooldowns: Arc::new(DashMap::new()),
+            qa_vote_flips: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Enforce the Q&A vote direction-flip rate limit (max `VOTE_FLIPS_PER_HOUR` flips per
+    /// `(voter, target)` within a rolling 1-hour window). Records the flip when allowed.
+    pub fn check_qa_vote_flip_allowed(
+        &self,
+        voter_id: u64,
+        target_type: &'static str,
+        target_id: i64,
+    ) -> bool {
+        let now = Instant::now();
+        let window = Duration::from_secs(3600);
+        if self.qa_vote_flips.len() > 2_000 {
+            self.qa_vote_flips.retain(|_, q| {
+                q.back()
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) < window)
+            });
+        }
+        let mut entry = self
+            .qa_vote_flips
+            .entry((voter_id, target_type, target_id))
+            .or_default();
+        while let Some(front) = entry.front() {
+            if now.saturating_duration_since(*front) >= window {
+                entry.pop_front();
+            } else {
+                break;
+            }
+        }
+        if entry.len() >= crate::db::qa::VOTE_FLIPS_PER_HOUR {
+            return false;
+        }
+        entry.push_back(now);
+        true
     }
 
     /// Clone the active Discord handle while dropping the `RwLockReadGuard` immediately.

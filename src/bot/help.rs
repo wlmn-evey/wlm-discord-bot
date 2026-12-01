@@ -37,7 +37,13 @@ const STAFF_MOD_COMMANDS: &[&str] = &[
     "sam-channel",
     "sam-history",
 ];
-const ADMIN_COMMANDS: &[&str] = &["sam-update", "sam-exclude", "sam-digest", "xp"];
+const ADMIN_COMMANDS: &[&str] = &[
+    "sam-update",
+    "sam-exclude",
+    "sam-digest",
+    "xp",
+    "setup-qa-panel",
+];
 const OWNER_ONLY_COMMANDS: &[&str] = &["sync", "shutdown"];
 
 struct CallerPerms {

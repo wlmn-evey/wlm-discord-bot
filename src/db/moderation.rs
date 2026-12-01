@@ -87,7 +87,7 @@ pub async fn list_actions_filtered(
              OR (? = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
              OR (? = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR (? = 'notes' AND action IN ('note', 'note_deleted'))
-             OR (? = 'onboarding_admin' AND action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked'))
+             OR (? = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') OR action LIKE 'qa_%'))
           ))
           AND (? IS NULL OR target_user_id = ?)
           AND (? IS NULL OR moderator_id = ?)
@@ -95,7 +95,7 @@ pub async fn list_actions_filtered(
           AND (? IS NULL OR LOWER(reason) LIKE '%' || LOWER(?) || '%' OR LOWER(action) LIKE '%' || LOWER(?) || '%')
           AND (? IS NULL OR created_at >= ?)
           AND (? IS NULL OR created_at <= ?)
-          AND (? = 0 OR action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked'))
+          AND (? = 0 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') AND action NOT LIKE 'qa_%'))
         "#,
     )
     .bind(guild_id as i64)
@@ -135,7 +135,7 @@ pub async fn list_actions_filtered(
              OR (? = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
              OR (? = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR (? = 'notes' AND action IN ('note', 'note_deleted'))
-             OR (? = 'onboarding_admin' AND action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked'))
+             OR (? = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') OR action LIKE 'qa_%'))
           ))
           AND (? IS NULL OR target_user_id = ?)
           AND (? IS NULL OR moderator_id = ?)
@@ -143,7 +143,7 @@ pub async fn list_actions_filtered(
           AND (? IS NULL OR LOWER(reason) LIKE '%' || LOWER(?) || '%' OR LOWER(action) LIKE '%' || LOWER(?) || '%')
           AND (? IS NULL OR created_at >= ?)
           AND (? IS NULL OR created_at <= ?)
-          AND (? = 0 OR action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked'))
+          AND (? = 0 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') AND action NOT LIKE 'qa_%'))
         ORDER BY created_at DESC, id DESC
         LIMIT ? OFFSET ?
         "#,

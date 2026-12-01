@@ -1,0 +1,1339 @@
+use poise::serenity_prelude as serenity;
+use serenity::{
+    Color, ComponentInteraction, ComponentInteractionDataKind, CreateAllowedMentions,
+    CreateComponent, CreateInteractionResponse, CreateInteractionResponseMessage,
+    EditInteractionResponse, GuildId, Interaction, MessageFlags, ModalInteraction,
+};
+use tracing::warn;
+
+use crate::bot::moderation::member_is_staff_moderator;
+use crate::bot::ui::{ModalValues, update_v2_component};
+use crate::db;
+use crate::db::qa::{self, DISCORD_MODAL_BODY_MAX_LEN, QuestionFilter, VoteTarget};
+use crate::state::AppState;
+
+use super::cards::{
+    ACCEPT_PICK_PREFIX, ANSWER_BTN_PREFIX, ASK_CAT_PICK, ATTR_A_PREFIX, ATTR_Q_PREFIX,
+    AnswerRenderItem, BROWSE_CAT_SELECT, BROWSE_PAGE_PREFIX, EDIT_BTN_PREFIX, HUB_BTN_ASK,
+    HUB_BTN_BROWSE, HUB_BTN_MINE, LIST_PAGE_SIZE, MINE_PAGE_PREFIX, MOD_A_PREFIX, MOD_Q_PREFIX,
+    OPEN_QUESTION_SELECT, SEARCH_PAGE_PREFIX, VOTE_ANS_PICK_PREFIX, VOTE_Q_PREFIX,
+    build_answer_submitted_card, build_ask_category_picker_card, build_browse_card,
+    build_info_card, build_mine_card, build_question_detail_card, build_question_submitted_card,
+    build_search_card,
+};
+use super::modals::{
+    FIELD_BODY, FIELD_CATEGORY, FIELD_REJECT_REASON, FIELD_SHOW_NAME, FIELD_TAGS, FIELD_TITLE,
+    MAX_DISCORD_SELECT_OPTIONS, MODAL_ANSWER_PREFIX, MODAL_ASK, MODAL_ASK_CAT_PREFIX,
+    MODAL_EDIT_PREFIX, MODAL_REJECT_A_PREFIX, MODAL_REJECT_Q_PREFIX, build_answer_modal,
+    build_ask_modal, build_ask_step2_modal, build_edit_modal, build_reject_modal,
+};
+use super::{
+    QA_CUSTOM_ID_PREFIX, notify_author_answer_accepted, notify_author_answer_moderated,
+    notify_author_question_moderated, post_answer_mod_alert, post_question_mod_alert,
+    resolve_public_author_label, sync_answer_mod_alert, sync_question_mod_alert,
+};
+
+/// Global persistent dispatcher for all `qa:*` component and modal interactions.
+/// Returns `true` if the interaction was claimed and handled.
+pub async fn handle_qa_interaction(
+    ctx: &serenity::Context,
+    interaction: &Interaction,
+    state: &AppState,
+) -> bool {
+    match interaction {
+        Interaction::Component(comp) if comp.data.custom_id.starts_with(QA_CUSTOM_ID_PREFIX) => {
+            handle_component(ctx, comp, state).await;
+            true
+        }
+        Interaction::Modal(modal) if modal.data.custom_id.starts_with(QA_CUSTOM_ID_PREFIX) => {
+            handle_modal(ctx, modal, state).await;
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn reply_comp_ephemeral<'a>(
+    http: &serenity::Http,
+    comp: &ComponentInteraction,
+    components: Vec<CreateComponent<'a>>,
+) {
+    let _ = comp
+        .create_response(
+            http,
+            CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .flags(MessageFlags::IS_COMPONENTS_V2 | MessageFlags::EPHEMERAL)
+                    .components(components)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            ),
+        )
+        .await;
+}
+
+async fn edit_comp_deferred<'a>(
+    http: &serenity::Http,
+    comp: &ComponentInteraction,
+    components: Vec<CreateComponent<'a>>,
+) {
+    if let Err(err) = comp
+        .edit_response(
+            http,
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(components)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await
+    {
+        warn!(custom_id = %comp.data.custom_id, error = %err, "Failed to edit Q&A component response");
+    }
+}
+
+async fn edit_modal_deferred<'a>(
+    http: &serenity::Http,
+    modal: &ModalInteraction,
+    components: Vec<CreateComponent<'a>>,
+) {
+    if let Err(err) = modal
+        .edit_response(
+            http,
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(components)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await
+    {
+        warn!(custom_id = %modal.data.custom_id, error = %err, "Failed to edit Q&A modal response");
+    }
+}
+
+fn selected_string_value(comp: &ComponentInteraction) -> Option<&str> {
+    match &comp.data.kind {
+        ComponentInteractionDataKind::StringSelect { values } => values.first().map(|s| s.as_str()),
+        _ => None,
+    }
+}
+
+async fn render_question_detail(
+    ctx: &serenity::Context,
+    state: &AppState,
+    guild_id: u64,
+    question_id: i64,
+    viewer_id: u64,
+    count_view: bool,
+    flash_notice: Option<&str>,
+) -> Vec<CreateComponent<'static>> {
+    let Ok(Some(mut question)) = qa::get_question(&state.pool, guild_id, question_id).await else {
+        return build_info_card(
+            Color::GOLD,
+            "Question Not Found",
+            "That Q&A question could not be found.",
+        );
+    };
+
+    let is_author = question.author_id == viewer_id as i64;
+    if question.status != "approved" && question.status != "closed" && !is_author {
+        return build_info_card(
+            Color::GOLD,
+            "Question Not Available",
+            "This question is not publicly visible right now.",
+        );
+    }
+
+    if count_view
+        && question.status == "approved"
+        && qa::increment_view_count_if_approved(&state.pool, guild_id, question_id)
+            .await
+            .unwrap_or(false)
+    {
+        question.view_count += 1;
+    }
+
+    let tags = qa::list_tags_for_question(&state.pool, guild_id, question_id)
+        .await
+        .unwrap_or_default();
+    let viewer_q_vote =
+        qa::get_user_vote(&state.pool, viewer_id, VoteTarget::Question, question_id)
+            .await
+            .ok()
+            .flatten();
+
+    let (raw_answers, total_answers) =
+        qa::list_answers(&state.pool, guild_id, question_id, true, 10, 0)
+            .await
+            .unwrap_or_default();
+
+    let mut rendered_answers = Vec::with_capacity(raw_answers.len());
+    for ans in raw_answers {
+        let label = resolve_public_author_label(
+            Some(&ctx.cache),
+            guild_id,
+            ans.author_id,
+            ans.show_author_name,
+        );
+        let v = qa::get_user_vote(&state.pool, viewer_id, VoteTarget::Answer, ans.id)
+            .await
+            .ok()
+            .flatten();
+        rendered_answers.push(AnswerRenderItem {
+            answer: ans,
+            author_label: label,
+            viewer_vote: v,
+        });
+    }
+
+    let q_author_label = resolve_public_author_label(
+        Some(&ctx.cache),
+        guild_id,
+        question.author_id,
+        question.show_author_name,
+    );
+
+    build_question_detail_card(
+        &question,
+        &tags,
+        &q_author_label,
+        viewer_id,
+        viewer_q_vote,
+        &rendered_answers,
+        total_answers,
+        flash_notice,
+    )
+}
+
+async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, state: &AppState) {
+    let Some(guild_id) = comp.guild_id else {
+        reply_comp_ephemeral(
+            &ctx.http,
+            comp,
+            build_info_card(
+                Color::GOLD,
+                "Server Only",
+                "Community Q&A can only be used inside the server.",
+            ),
+        )
+        .await;
+        return;
+    };
+    let gid = guild_id.get();
+    let uid = comp.user.id.get();
+    let cid = comp.data.custom_id.as_str();
+
+    // Staff moderation buttons live in the staff channel and work even if public Q&A is paused.
+    if cid.starts_with(MOD_Q_PREFIX) || cid.starts_with(MOD_A_PREFIX) {
+        handle_staff_mod_button(ctx, comp, state, guild_id).await;
+        return;
+    }
+
+    if cid.starts_with("qa:noop:") {
+        let _ = comp.defer(&ctx.http).await;
+        return;
+    }
+
+    // Check Q&A enabled flag for all member interactions.
+    let Ok(cfg) = qa::get_settings(&state.pool, gid).await else {
+        reply_comp_ephemeral(
+            &ctx.http,
+            comp,
+            build_info_card(Color::RED, "Temporary Error", "Couldn't load Q&A settings."),
+        )
+        .await;
+        return;
+    };
+    if !cfg.enabled {
+        reply_comp_ephemeral(
+            &ctx.http,
+            comp,
+            build_info_card(
+                Color::DARK_GREY,
+                "Q&A Unavailable",
+                "The Q&A system is currently paused by server staff.",
+            ),
+        )
+        .await;
+        return;
+    }
+
+    // 1. Modal-opening interactions MUST NOT defer before create_response(Modal).
+    if cid == HUB_BTN_ASK {
+        let categories = qa::list_categories(&state.pool, gid, true)
+            .await
+            .unwrap_or_default();
+        if categories.is_empty() {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(
+                    Color::GOLD,
+                    "Q&A Isn't Set Up Yet",
+                    "Server admins haven't added any active Q&A categories yet. Please check back soon!",
+                ),
+            )
+            .await;
+            return;
+        }
+        if categories.len() <= MAX_DISCORD_SELECT_OPTIONS {
+            let tags = qa::list_tags(&state.pool, gid).await.unwrap_or_default();
+            let modal = build_ask_modal(&categories, &tags);
+            let _ = comp
+                .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                .await;
+        } else {
+            reply_comp_ephemeral(&ctx.http, comp, build_ask_category_picker_card(&categories))
+                .await;
+        }
+        return;
+    }
+
+    if cid == ASK_CAT_PICK {
+        let Some(cat_id) = selected_string_value(comp).and_then(|v| v.parse::<i64>().ok()) else {
+            return;
+        };
+        if let Ok(Some(cat)) = qa::get_category(&state.pool, gid, cat_id).await
+            && cat.enabled
+        {
+            let tags = qa::list_tags(&state.pool, gid).await.unwrap_or_default();
+            let modal = build_ask_step2_modal(&cat, &tags);
+            let _ = comp
+                .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                .await;
+        } else {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(
+                    Color::GOLD,
+                    "Category Unavailable",
+                    "That category is no longer active. Please pick another.",
+                ),
+            )
+            .await;
+        }
+        return;
+    }
+
+    if let Some(qid_str) = cid.strip_prefix(ANSWER_BTN_PREFIX) {
+        let Ok(qid) = qid_str.parse::<i64>() else {
+            return;
+        };
+        match qa::get_question(&state.pool, gid, qid).await {
+            Ok(Some(q)) if q.status == "approved" => {
+                let modal = build_answer_modal(&q);
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                    .await;
+            }
+            Ok(Some(q)) if q.status == "closed" => {
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    comp,
+                    build_info_card(
+                        Color::DARK_GREY,
+                        "Question Closed",
+                        "This question is closed and no longer accepting new answers.",
+                    ),
+                )
+                .await;
+            }
+            _ => {
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    comp,
+                    build_info_card(
+                        Color::GOLD,
+                        "Cannot Answer",
+                        "Only approved, open questions can be answered.",
+                    ),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    if let Some(qid_str) = cid.strip_prefix(EDIT_BTN_PREFIX) {
+        let Ok(qid) = qid_str.parse::<i64>() else {
+            return;
+        };
+        match qa::get_question(&state.pool, gid, qid).await {
+            Ok(Some(q)) if q.author_id == uid as i64 => {
+                if q.status == "closed" {
+                    reply_comp_ephemeral(
+                        &ctx.http,
+                        comp,
+                        build_info_card(
+                            Color::DARK_GREY,
+                            "Question Closed",
+                            "Closed questions cannot be edited.",
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+                if q.body.chars().count() > DISCORD_MODAL_BODY_MAX_LEN {
+                    reply_comp_ephemeral(
+                        &ctx.http,
+                        comp,
+                        build_info_card(
+                            Color::GOLD,
+                            "Too Long for Discord Form",
+                            "This question's text exceeds Discord's 4,000-character form limit, so it cannot be edited inside Discord.",
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+                let all_tags = qa::list_tags(&state.pool, gid).await.unwrap_or_default();
+                let current_tags = qa::list_tags_for_question(&state.pool, gid, qid)
+                    .await
+                    .unwrap_or_default();
+                let modal = build_edit_modal(&q, &all_tags, &current_tags);
+                let _ = comp
+                    .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                    .await;
+            }
+            _ => {
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    comp,
+                    build_info_card(
+                        Color::RED,
+                        "Not Allowed",
+                        "Only the question author can edit this question.",
+                    ),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // 2. Hub Browse / Mine buttons: if clicked on a public hub panel, send ephemeral reply;
+    //    if clicked inside an already-ephemeral card, update in place!
+    let is_ephemeral_msg = comp
+        .message
+        .flags
+        .is_some_and(|f| f.contains(MessageFlags::EPHEMERAL));
+
+    if cid == HUB_BTN_BROWSE {
+        if is_ephemeral_msg {
+            let _ = comp.defer(&ctx.http).await;
+        } else {
+            let _ = comp.defer_ephemeral(&ctx.http).await;
+        }
+        let categories = qa::list_categories(&state.pool, gid, true)
+            .await
+            .unwrap_or_default();
+        let (questions, total) = qa::list_questions(
+            &state.pool,
+            gid,
+            &QuestionFilter {
+                status: Some("approved"),
+                limit: LIST_PAGE_SIZE,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let qids: Vec<i64> = questions.iter().map(|q| q.id).collect();
+        let tags_by_q = qa::list_tags_for_questions(&state.pool, gid, &qids)
+            .await
+            .unwrap_or_default();
+        let card = build_browse_card(&categories, None, &questions, &tags_by_q, 1, total);
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if cid == HUB_BTN_MINE {
+        if is_ephemeral_msg {
+            let _ = comp.defer(&ctx.http).await;
+        } else {
+            let _ = comp.defer_ephemeral(&ctx.http).await;
+        }
+        let (questions, total) = qa::list_questions(
+            &state.pool,
+            gid,
+            &QuestionFilter {
+                author_id: Some(uid),
+                limit: LIST_PAGE_SIZE,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let qids: Vec<i64> = questions.iter().map(|q| q.id).collect();
+        let tags_by_q = qa::list_tags_for_questions(&state.pool, gid, &qids)
+            .await
+            .unwrap_or_default();
+        let card = build_mine_card(&questions, &tags_by_q, 1, total);
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    // 3. In-place updating views (filter, paging, opening question, voting, accepting, attribution).
+    if cid == BROWSE_CAT_SELECT {
+        let Some(raw) = selected_string_value(comp) else {
+            return;
+        };
+        let selected_cat = if raw == "all" {
+            None
+        } else {
+            raw.parse::<i64>().ok()
+        };
+        let _ = comp.defer(&ctx.http).await;
+        let categories = qa::list_categories(&state.pool, gid, true)
+            .await
+            .unwrap_or_default();
+        let (questions, total) = qa::list_questions(
+            &state.pool,
+            gid,
+            &QuestionFilter {
+                status: Some("approved"),
+                category_id: selected_cat,
+                limit: LIST_PAGE_SIZE,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let qids: Vec<i64> = questions.iter().map(|q| q.id).collect();
+        let tags_by_q = qa::list_tags_for_questions(&state.pool, gid, &qids)
+            .await
+            .unwrap_or_default();
+        let card = build_browse_card(&categories, selected_cat, &questions, &tags_by_q, 1, total);
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if let Some(rest) = cid.strip_prefix(BROWSE_PAGE_PREFIX) {
+        let Some((cat_tok, page_str)) = rest.split_once(':') else {
+            return;
+        };
+        let selected_cat = if cat_tok == "all" {
+            None
+        } else {
+            cat_tok.parse::<i64>().ok()
+        };
+        let page = page_str.parse::<i64>().unwrap_or(1).max(1);
+        let _ = comp.defer(&ctx.http).await;
+        let categories = qa::list_categories(&state.pool, gid, true)
+            .await
+            .unwrap_or_default();
+        let offset = (page - 1) * LIST_PAGE_SIZE;
+        let (questions, total) = qa::list_questions(
+            &state.pool,
+            gid,
+            &QuestionFilter {
+                status: Some("approved"),
+                category_id: selected_cat,
+                limit: LIST_PAGE_SIZE,
+                offset,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let qids: Vec<i64> = questions.iter().map(|q| q.id).collect();
+        let tags_by_q = qa::list_tags_for_questions(&state.pool, gid, &qids)
+            .await
+            .unwrap_or_default();
+        let card = build_browse_card(
+            &categories,
+            selected_cat,
+            &questions,
+            &tags_by_q,
+            page,
+            total,
+        );
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if let Some(rest) = cid.strip_prefix(SEARCH_PAGE_PREFIX) {
+        let Some((page_str, query)) = rest.split_once(':') else {
+            return;
+        };
+        let page = page_str.parse::<i64>().unwrap_or(1).max(1);
+        let _ = comp.defer(&ctx.http).await;
+        let offset = (page - 1) * LIST_PAGE_SIZE;
+        let (questions, total) = qa::search_questions(
+            &state.pool,
+            gid,
+            query,
+            Some("approved"),
+            None,
+            LIST_PAGE_SIZE,
+            offset,
+        )
+        .await
+        .unwrap_or_default();
+        let qids: Vec<i64> = questions.iter().map(|q| q.id).collect();
+        let tags_by_q = qa::list_tags_for_questions(&state.pool, gid, &qids)
+            .await
+            .unwrap_or_default();
+        let card = build_search_card(query, &questions, &tags_by_q, page, total);
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if let Some(page_str) = cid.strip_prefix(MINE_PAGE_PREFIX) {
+        let page = page_str.parse::<i64>().unwrap_or(1).max(1);
+        let _ = comp.defer(&ctx.http).await;
+        let offset = (page - 1) * LIST_PAGE_SIZE;
+        let (questions, total) = qa::list_questions(
+            &state.pool,
+            gid,
+            &QuestionFilter {
+                author_id: Some(uid),
+                limit: LIST_PAGE_SIZE,
+                offset,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let qids: Vec<i64> = questions.iter().map(|q| q.id).collect();
+        let tags_by_q = qa::list_tags_for_questions(&state.pool, gid, &qids)
+            .await
+            .unwrap_or_default();
+        let card = build_mine_card(&questions, &tags_by_q, page, total);
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if cid == OPEN_QUESTION_SELECT {
+        let Some(qid) = selected_string_value(comp).and_then(|v| v.parse::<i64>().ok()) else {
+            return;
+        };
+        let _ = comp.defer_ephemeral(&ctx.http).await;
+        let card = render_question_detail(ctx, state, gid, qid, uid, true, None).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if let Some(rest) = cid.strip_prefix(VOTE_Q_PREFIX) {
+        let Some((qid_str, dir)) = rest.split_once(':') else {
+            return;
+        };
+        let Ok(qid) = qid_str.parse::<i64>() else {
+            return;
+        };
+        let value = match dir {
+            "up" => 1,
+            "down" => -1,
+            _ => return,
+        };
+        let _ = comp.defer(&ctx.http).await;
+        let notice = match qa::cast_vote(
+            &state.pool,
+            gid,
+            uid,
+            VoteTarget::Question,
+            qid,
+            value,
+            || state.check_qa_vote_flip_allowed(uid, "question", qid),
+        )
+        .await
+        {
+            Ok(outcome) => match outcome.current_vote {
+                Some(1) => format!("👍 Upvoted! Score is now **{}**.", outcome.new_score),
+                Some(-1) => format!("👎 Downvoted. Score is now **{}**.", outcome.new_score),
+                _ => format!("Vote removed. Score is now **{}**.", outcome.new_score),
+            },
+            Err(err) => format!("⚠️ {err}"),
+        };
+        let card = render_question_detail(ctx, state, gid, qid, uid, false, Some(&notice)).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if let Some(qid_str) = cid.strip_prefix(VOTE_ANS_PICK_PREFIX) {
+        let Ok(qid) = qid_str.parse::<i64>() else {
+            return;
+        };
+        let Some(raw) = selected_string_value(comp) else {
+            return;
+        };
+        let Some((aid_str, dir)) = raw.split_once(':') else {
+            return;
+        };
+        let Ok(aid) = aid_str.parse::<i64>() else {
+            return;
+        };
+        let value = match dir {
+            "up" => 1,
+            "down" => -1,
+            _ => return,
+        };
+        let _ = comp.defer(&ctx.http).await;
+        let notice = match qa::cast_vote(
+            &state.pool,
+            gid,
+            uid,
+            VoteTarget::Answer,
+            aid,
+            value,
+            || state.check_qa_vote_flip_allowed(uid, "answer", aid),
+        )
+        .await
+        {
+            Ok(outcome) => match outcome.current_vote {
+                Some(1) => format!(
+                    "👍 Upvoted Answer #{aid}! Score is now **{}**.",
+                    outcome.new_score
+                ),
+                Some(-1) => format!(
+                    "👎 Downvoted Answer #{aid}. Score is now **{}**.",
+                    outcome.new_score
+                ),
+                _ => format!(
+                    "Removed vote on Answer #{aid}. Score is now **{}**.",
+                    outcome.new_score
+                ),
+            },
+            Err(err) => format!("⚠️ {err}"),
+        };
+        let card = render_question_detail(ctx, state, gid, qid, uid, false, Some(&notice)).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if let Some(qid_str) = cid.strip_prefix(ACCEPT_PICK_PREFIX) {
+        let Ok(qid) = qid_str.parse::<i64>() else {
+            return;
+        };
+        let Some(aid) = selected_string_value(comp).and_then(|v| v.parse::<i64>().ok()) else {
+            return;
+        };
+        let _ = comp.defer(&ctx.http).await;
+        let notice = match qa::accept_answer(&state.pool, gid, qid, aid, uid).await {
+            Ok(answer) => {
+                if let Ok(Some(q)) = qa::get_question(&state.pool, gid, qid).await {
+                    notify_author_answer_accepted(&ctx.http, &q, &answer).await;
+                }
+                format!("✅ Marked Answer #{aid} as the accepted solution!")
+            }
+            Err(err) => format!("⚠️ {err}"),
+        };
+        let card = render_question_detail(ctx, state, gid, qid, uid, false, Some(&notice)).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if let Some(rest) = cid.strip_prefix(ATTR_Q_PREFIX) {
+        let Some((qid_str, flag_str)) = rest.split_once(':') else {
+            return;
+        };
+        let Ok(qid) = qid_str.parse::<i64>() else {
+            return;
+        };
+        let show_name = flag_str == "1";
+        let _ = comp.defer(&ctx.http).await;
+        let notice = match qa::set_question_attribution(&state.pool, gid, qid, uid, show_name).await
+        {
+            Ok(_) => {
+                if show_name {
+                    "👤 Your display name is now shown on this question.".to_string()
+                } else {
+                    "🕶️ Your question is now anonymous publicly.".to_string()
+                }
+            }
+            Err(err) => format!("⚠️ {err}"),
+        };
+        let card = render_question_detail(ctx, state, gid, qid, uid, false, Some(&notice)).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    if let Some(rest) = cid.strip_prefix(ATTR_A_PREFIX) {
+        let Some((aid_str, flag_str)) = rest.split_once(':') else {
+            return;
+        };
+        let Ok(aid) = aid_str.parse::<i64>() else {
+            return;
+        };
+        let show_name = flag_str == "1";
+        let _ = comp.defer(&ctx.http).await;
+        match qa::set_answer_attribution(&state.pool, gid, aid, uid, show_name).await {
+            Ok(ans) => {
+                if let Ok(Some(q)) = qa::get_question(&state.pool, gid, ans.question_id).await {
+                    let card = build_answer_submitted_card(&q, &ans);
+                    edit_comp_deferred(&ctx.http, comp, card).await;
+                }
+            }
+            Err(err) => {
+                edit_comp_deferred(
+                    &ctx.http,
+                    comp,
+                    build_info_card(Color::GOLD, "Couldn't Update Visibility", err.to_string()),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn handle_staff_mod_button(
+    ctx: &serenity::Context,
+    comp: &ComponentInteraction,
+    state: &AppState,
+    guild_id: GuildId,
+) {
+    let gid = guild_id.get();
+    let actor_id = comp.user.id;
+    let member = match guild_id.member(&ctx.http, actor_id).await {
+        Ok(m) => Some(m),
+        Err(_) => comp.member.as_deref().cloned(),
+    };
+    let is_mod = member
+        .as_ref()
+        .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, m, state));
+
+    if !is_mod {
+        reply_comp_ephemeral(
+            &ctx.http,
+            comp,
+            build_info_card(
+                Color::RED,
+                "Staff Permission Required",
+                "Only server moderators or administrators can moderate Q&A submissions.",
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let cid = comp.data.custom_id.as_str();
+    let actor_label = member
+        .as_ref()
+        .map(|m| format!("{} (<@{}>)", m.display_name(), actor_id.get()))
+        .unwrap_or_else(|| format!("<@{}>", actor_id.get()));
+
+    if let Some(rest) = cid.strip_prefix(MOD_Q_PREFIX) {
+        let Some((qid_str, action)) = rest.split_once(':') else {
+            return;
+        };
+        let Ok(qid) = qid_str.parse::<i64>() else {
+            return;
+        };
+        let Ok(Some(existing)) = qa::get_question(&state.pool, gid, qid).await else {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(Color::GOLD, "Not Found", "That question no longer exists."),
+            )
+            .await;
+            return;
+        };
+        if existing.author_id == actor_id.get() as i64 {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(
+                    Color::RED,
+                    "Self-Review Blocked",
+                    "You cannot moderate your own question. Another staff member must review it.",
+                ),
+            )
+            .await;
+            return;
+        }
+        if existing.status != "pending" {
+            let tags = qa::list_tags_for_question(&state.pool, gid, qid)
+                .await
+                .unwrap_or_default();
+            let author_lbl =
+                super::resolve_staff_author_label(Some(&ctx.cache), gid, existing.author_id);
+            let resolved_card = super::cards::build_mod_alert_question_resolved(
+                &existing,
+                &tags,
+                &author_lbl,
+                "Already reviewed",
+            );
+            let _ =
+                update_v2_component(&ctx.http, comp, resolved_card, CreateAllowedMentions::new())
+                    .await;
+            return;
+        }
+
+        if action == "reject" {
+            let modal = build_reject_modal(true, qid, &existing.title);
+            let _ = comp
+                .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                .await;
+            return;
+        }
+
+        if action == "approve" {
+            match qa::moderate_question(&state.pool, gid, qid, actor_id.get(), "approved", None)
+                .await
+            {
+                Ok(updated) => {
+                    let _ = db::moderation::record_action(
+                        &state.pool,
+                        gid,
+                        "qa_approve_question",
+                        Some(updated.author_id as u64),
+                        Some(comp.channel_id.get()),
+                        actor_id.get(),
+                        &format!("Approved Q&A question #{qid}: {}", updated.title),
+                    )
+                    .await;
+                    let tags = qa::list_tags_for_question(&state.pool, gid, qid)
+                        .await
+                        .unwrap_or_default();
+                    let author_lbl =
+                        super::resolve_staff_author_label(Some(&ctx.cache), gid, updated.author_id);
+                    let resolved = super::cards::build_mod_alert_question_resolved(
+                        &updated,
+                        &tags,
+                        &author_lbl,
+                        &actor_label,
+                    );
+                    let _ = update_v2_component(
+                        &ctx.http,
+                        comp,
+                        resolved,
+                        CreateAllowedMentions::new(),
+                    )
+                    .await;
+                    notify_author_question_moderated(&ctx.http, &updated, "approved", None).await;
+                }
+                Err(err) => {
+                    reply_comp_ephemeral(
+                        &ctx.http,
+                        comp,
+                        build_info_card(Color::RED, "Moderation Error", err.to_string()),
+                    )
+                    .await;
+                }
+            }
+        }
+        return;
+    }
+
+    if let Some(rest) = cid.strip_prefix(MOD_A_PREFIX) {
+        let Some((aid_str, action)) = rest.split_once(':') else {
+            return;
+        };
+        let Ok(aid) = aid_str.parse::<i64>() else {
+            return;
+        };
+        let Ok(Some(existing)) = qa::get_answer(&state.pool, gid, aid).await else {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(Color::GOLD, "Not Found", "That answer no longer exists."),
+            )
+            .await;
+            return;
+        };
+        if existing.author_id == actor_id.get() as i64 {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(
+                    Color::RED,
+                    "Self-Review Blocked",
+                    "You cannot moderate your own answer. Another staff member must review it.",
+                ),
+            )
+            .await;
+            return;
+        }
+        let Ok(Some(parent_q)) = qa::get_question(&state.pool, gid, existing.question_id).await
+        else {
+            return;
+        };
+        if existing.status != "pending" {
+            let author_lbl =
+                super::resolve_staff_author_label(Some(&ctx.cache), gid, existing.author_id);
+            let resolved = super::cards::build_mod_alert_answer_resolved(
+                &parent_q,
+                &existing,
+                &author_lbl,
+                "Already reviewed",
+            );
+            let _ =
+                update_v2_component(&ctx.http, comp, resolved, CreateAllowedMentions::new()).await;
+            return;
+        }
+
+        if action == "reject" {
+            let modal = build_reject_modal(false, aid, &existing.body);
+            let _ = comp
+                .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                .await;
+            return;
+        }
+
+        if action == "approve" {
+            match qa::moderate_answer(&state.pool, gid, aid, actor_id.get(), "approved", None).await
+            {
+                Ok(updated) => {
+                    let _ = db::moderation::record_action(
+                        &state.pool,
+                        gid,
+                        "qa_approve_answer",
+                        Some(updated.author_id as u64),
+                        Some(comp.channel_id.get()),
+                        actor_id.get(),
+                        &format!(
+                            "Approved Q&A answer #{aid} on question #{}",
+                            updated.question_id
+                        ),
+                    )
+                    .await;
+                    let author_lbl =
+                        super::resolve_staff_author_label(Some(&ctx.cache), gid, updated.author_id);
+                    let resolved = super::cards::build_mod_alert_answer_resolved(
+                        &parent_q,
+                        &updated,
+                        &author_lbl,
+                        &actor_label,
+                    );
+                    let _ = update_v2_component(
+                        &ctx.http,
+                        comp,
+                        resolved,
+                        CreateAllowedMentions::new(),
+                    )
+                    .await;
+                    notify_author_answer_moderated(
+                        &ctx.http, &parent_q, &updated, "approved", None,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    reply_comp_ephemeral(
+                        &ctx.http,
+                        comp,
+                        build_info_card(Color::RED, "Moderation Error", err.to_string()),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: &AppState) {
+    let Some(guild_id) = modal.guild_id else {
+        return;
+    };
+    let gid = guild_id.get();
+    let uid = modal.user.id.get();
+    let cid = modal.data.custom_id.as_str();
+    let values = ModalValues::extract(&modal.data.components);
+
+    let _ = modal.defer_ephemeral(&ctx.http).await;
+
+    // 1. Ask Question submit (one-form or step-2).
+    if cid == MODAL_ASK || cid.starts_with(MODAL_ASK_CAT_PREFIX) {
+        let cat_id_opt = if let Some(raw_cat) = cid.strip_prefix(MODAL_ASK_CAT_PREFIX) {
+            raw_cat.parse::<i64>().ok()
+        } else {
+            values
+                .select_values(FIELD_CATEGORY)
+                .first()
+                .and_then(|s| s.parse::<i64>().ok())
+        };
+        let Some(cat_id) = cat_id_opt else {
+            edit_modal_deferred(
+                &ctx.http,
+                modal,
+                build_info_card(Color::GOLD, "Missing Category", "Please select a category."),
+            )
+            .await;
+            return;
+        };
+        let title = values.text(FIELD_TITLE).unwrap_or("");
+        let body = values.text(FIELD_BODY).unwrap_or("");
+        let tag_ids: Vec<i64> = values
+            .select_values(FIELD_TAGS)
+            .iter()
+            .filter_map(|s| s.parse::<i64>().ok())
+            .collect();
+        let show_name = values.checkbox(FIELD_SHOW_NAME).unwrap_or(false);
+
+        match qa::ask_question(
+            &state.pool,
+            gid,
+            uid,
+            cat_id,
+            title,
+            body,
+            &tag_ids,
+            show_name,
+        )
+        .await
+        {
+            Ok(question) => {
+                let tags = qa::list_tags_for_question(&state.pool, gid, question.id)
+                    .await
+                    .unwrap_or_default();
+                post_question_mod_alert(
+                    &ctx.http,
+                    Some(&ctx.cache),
+                    state,
+                    gid,
+                    &question,
+                    &tags,
+                    false,
+                )
+                .await;
+                let card = build_question_submitted_card(&question, &tags, false);
+                edit_modal_deferred(&ctx.http, modal, card).await;
+            }
+            Err(err) => {
+                let card = build_info_card(
+                    Color::GOLD,
+                    "Couldn't Submit Question",
+                    format!(
+                        "{err}\n\n-# Your text wasn't saved — please fix the issue and try again."
+                    ),
+                );
+                edit_modal_deferred(&ctx.http, modal, card).await;
+            }
+        }
+        return;
+    }
+
+    // 2. Answer submit.
+    if let Some(qid_str) = cid.strip_prefix(MODAL_ANSWER_PREFIX) {
+        let Ok(qid) = qid_str.parse::<i64>() else {
+            return;
+        };
+        let body = values.text(FIELD_BODY).unwrap_or("");
+        let show_name = values.checkbox(FIELD_SHOW_NAME).unwrap_or(false);
+
+        match qa::submit_answer(&state.pool, gid, qid, uid, body, show_name).await {
+            Ok(answer) => {
+                if let Ok(Some(question)) = qa::get_question(&state.pool, gid, qid).await {
+                    post_answer_mod_alert(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        state,
+                        gid,
+                        &question,
+                        &answer,
+                    )
+                    .await;
+                    let card = build_answer_submitted_card(&question, &answer);
+                    edit_modal_deferred(&ctx.http, modal, card).await;
+                }
+            }
+            Err(err) => {
+                edit_modal_deferred(
+                    &ctx.http,
+                    modal,
+                    build_info_card(Color::GOLD, "Couldn't Submit Answer", err.to_string()),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // 3. Edit question submit.
+    if let Some(qid_str) = cid.strip_prefix(MODAL_EDIT_PREFIX) {
+        let Ok(qid) = qid_str.parse::<i64>() else {
+            return;
+        };
+        let title = values.text(FIELD_TITLE).unwrap_or("");
+        let body = values.text(FIELD_BODY).unwrap_or("");
+        let has_tag_field = modal.data.components.iter().any(|c| {
+            matches!(
+                c,
+                serenity::ModalComponent::Label(l)
+                    if matches!(&l.component, serenity::LabelComponent::SelectMenu(sm) if sm.custom_id.as_str() == FIELD_TAGS)
+            )
+        });
+        let parsed_tags: Vec<i64> = values
+            .select_values(FIELD_TAGS)
+            .iter()
+            .filter_map(|s| s.parse::<i64>().ok())
+            .collect();
+        let tag_opt = has_tag_field.then_some(parsed_tags.as_slice());
+
+        match qa::edit_question(&state.pool, gid, qid, uid, title, body, tag_opt).await {
+            Ok((updated, returned_to_pending)) => {
+                let tags = qa::list_tags_for_question(&state.pool, gid, updated.id)
+                    .await
+                    .unwrap_or_default();
+                if returned_to_pending {
+                    post_question_mod_alert(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        state,
+                        gid,
+                        &updated,
+                        &tags,
+                        true,
+                    )
+                    .await;
+                }
+                let card = build_question_submitted_card(&updated, &tags, true);
+                edit_modal_deferred(&ctx.http, modal, card).await;
+            }
+            Err(err) => {
+                edit_modal_deferred(
+                    &ctx.http,
+                    modal,
+                    build_info_card(Color::GOLD, "Couldn't Update Question", err.to_string()),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // 4. Staff reject question / answer modals.
+    if cid.starts_with(MODAL_REJECT_Q_PREFIX) || cid.starts_with(MODAL_REJECT_A_PREFIX) {
+        let member = match guild_id.member(&ctx.http, modal.user.id).await {
+            Ok(m) => Some(m),
+            Err(_) => modal.member.as_deref().cloned(),
+        };
+        let is_mod = member
+            .as_ref()
+            .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, m, state));
+        if !is_mod {
+            edit_modal_deferred(
+                &ctx.http,
+                modal,
+                build_info_card(
+                    Color::RED,
+                    "Staff Permission Required",
+                    "Only moderators or administrators can reject Q&A submissions.",
+                ),
+            )
+            .await;
+            return;
+        }
+        let reason = values.text(FIELD_REJECT_REASON);
+        let actor_label = member
+            .as_ref()
+            .map(|m| format!("{} (<@{}>)", m.display_name(), uid))
+            .unwrap_or_else(|| format!("<@{uid}>"));
+
+        if let Some(qid_str) = cid.strip_prefix(MODAL_REJECT_Q_PREFIX) {
+            let Ok(qid) = qid_str.parse::<i64>() else {
+                return;
+            };
+            match qa::moderate_question(&state.pool, gid, qid, uid, "rejected", reason).await {
+                Ok(updated) => {
+                    let _ = db::moderation::record_action(
+                        &state.pool,
+                        gid,
+                        "qa_reject_question",
+                        Some(updated.author_id as u64),
+                        Some(modal.channel_id.get()),
+                        uid,
+                        &format!(
+                            "Rejected Q&A question #{qid}{}",
+                            reason.map(|r| format!(": {r}")).unwrap_or_default()
+                        ),
+                    )
+                    .await;
+                    let tags = qa::list_tags_for_question(&state.pool, gid, qid)
+                        .await
+                        .unwrap_or_default();
+                    sync_question_mod_alert(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        gid,
+                        &updated,
+                        &tags,
+                        &actor_label,
+                    )
+                    .await;
+                    notify_author_question_moderated(&ctx.http, &updated, "rejected", reason).await;
+                    edit_modal_deferred(
+                        &ctx.http,
+                        modal,
+                        build_info_card(
+                            Color::DARK_GREEN,
+                            "Question Rejected",
+                            format!(
+                                "Question **#{qid}** has been rejected and the author has been notified via DM (if their DMs are open)."
+                            ),
+                        ),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    edit_modal_deferred(
+                        &ctx.http,
+                        modal,
+                        build_info_card(Color::RED, "Rejection Failed", err.to_string()),
+                    )
+                    .await;
+                }
+            }
+        } else if let Some(aid_str) = cid.strip_prefix(MODAL_REJECT_A_PREFIX) {
+            let Ok(aid) = aid_str.parse::<i64>() else {
+                return;
+            };
+            match qa::moderate_answer(&state.pool, gid, aid, uid, "rejected", reason).await {
+                Ok(updated) => {
+                    let _ = db::moderation::record_action(
+                        &state.pool,
+                        gid,
+                        "qa_reject_answer",
+                        Some(updated.author_id as u64),
+                        Some(modal.channel_id.get()),
+                        uid,
+                        &format!(
+                            "Rejected Q&A answer #{aid} on question #{}{}",
+                            updated.question_id,
+                            reason.map(|r| format!(": {r}")).unwrap_or_default()
+                        ),
+                    )
+                    .await;
+                    if let Ok(Some(parent_q)) =
+                        qa::get_question(&state.pool, gid, updated.question_id).await
+                    {
+                        sync_answer_mod_alert(
+                            &ctx.http,
+                            Some(&ctx.cache),
+                            gid,
+                            &parent_q,
+                            &updated,
+                            &actor_label,
+                        )
+                        .await;
+                        notify_author_answer_moderated(
+                            &ctx.http, &parent_q, &updated, "rejected", reason,
+                        )
+                        .await;
+                    }
+                    edit_modal_deferred(
+                        &ctx.http,
+                        modal,
+                        build_info_card(
+                            Color::DARK_GREEN,
+                            "Answer Rejected",
+                            format!(
+                                "Answer **#{aid}** has been rejected and the author has been notified via DM (if their DMs are open)."
+                            ),
+                        ),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    edit_modal_deferred(
+                        &ctx.http,
+                        modal,
+                        build_info_card(Color::RED, "Rejection Failed", err.to_string()),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}

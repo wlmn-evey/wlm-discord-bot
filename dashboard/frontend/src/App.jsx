@@ -7,6 +7,7 @@ import WelcomeWagon from './pages/WelcomeWagon';
 import Moderation from './pages/Moderation';
 import SamReports from './pages/SamReports';
 import Community from './pages/Community';
+import CommunityQa from './pages/CommunityQa';
 import RolesPermissions from './pages/RolesPermissions';
 import Configuration from './pages/Configuration';
 import ConfigError from './components/ConfigError';
@@ -23,6 +24,7 @@ const PAGE_TITLES = {
   '/moderation': 'Flags & Moderation',
   '/sam-reports': 'Channel Health',
   '/community': 'Community & Games',
+  '/qa': 'Community Q&A',
   '/roles-permissions': 'Roles & Permissions',
   '/configuration': 'Setup & Settings',
 };
@@ -103,6 +105,7 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
             />
             <Route path="/sam-reports" element={<SamReports user={user} />} />
             <Route path="/community" element={<Community user={user} />} />
+            <Route path="/qa" element={<CommunityQa user={user} />} />
             <Route
               path="/roles-permissions"
               element={<RolesPermissions user={user} onDirtyChange={setHasUnsavedRoles} />}

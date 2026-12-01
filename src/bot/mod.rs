@@ -7,6 +7,7 @@ pub mod flag;
 pub mod help;
 pub mod levels;
 pub mod moderation;
+pub mod qa;
 pub mod sam;
 pub mod status;
 pub mod tomato_game;
@@ -231,6 +232,9 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         levels::rank(),
         levels::leaderboard(),
         levels::xp(),
+        // Community Q&A
+        qa::qa(),
+        qa::setup_qa_panel(),
         // SAM Appraisal
         sam::sam_update(),
         sam::sam_report(),
@@ -354,6 +358,9 @@ async fn handle_event(
                 sam::spawn_daily_appraisal_task(state.clone());
                 moderation::spawn_auto_unlock_task(state.clone());
                 tomato_game::spawn_splatted_cleanup_task(state.clone());
+                qa::spawn_qa_xp_award_task(state.clone());
+                qa::spawn_qa_stale_escalation_task(state.clone());
+                qa::spawn_qa_counter_reconciliation_task(state.clone());
             }
 
             if !commands_registered.swap(true, Ordering::SeqCst) {
@@ -458,7 +465,9 @@ async fn handle_event(
             approval::on_member_update(ctx, old_if_available.as_ref(), after, state).await;
         }
         FullEvent::InteractionCreate { interaction, .. } => {
-            if let Interaction::Component(component) = interaction
+            if qa::handle_qa_interaction(ctx, interaction, state).await {
+                // Handled by persistent Q&A component/modal dispatcher.
+            } else if let Interaction::Component(component) = interaction
                 && component
                     .data
                     .custom_id

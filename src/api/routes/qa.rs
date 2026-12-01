@@ -1,0 +1,888 @@
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use serenity::model::channel::ChannelType;
+use serenity::model::id::{ChannelId, GuildId, UserId};
+use tracing::{info, warn};
+
+use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, StaffAuth, StaffSession};
+use crate::bot::qa::{
+    notify_author_answer_moderated, notify_author_question_moderated, post_qa_hub_panel,
+    sync_answer_mod_alert, sync_question_mod_alert,
+};
+use crate::db;
+use crate::db::qa::{
+    self, QaAnswerRow, QaCategoryRow, QaError, QaEscalationLogRow, QaPendingAnswerRow,
+    QaPendingCounts, QaQuestionRow, QaSettingsRow, QaSettingsUpdate, QaTagRow, QuestionFilter,
+};
+use crate::serde_snowflake::from_db_id;
+use crate::state::AppState;
+
+use super::{ActionResultResponse, parse_optional_snowflake};
+
+fn map_qa_error(err: QaError) -> ApiError {
+    match err {
+        QaError::Validation(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),
+        QaError::NotFound(msg) => ApiError::new(StatusCode::NOT_FOUND, msg),
+        QaError::Forbidden(msg) => ApiError::new(StatusCode::FORBIDDEN, msg),
+        QaError::Conflict(msg) => ApiError::new(StatusCode::CONFLICT, msg),
+        QaError::RateLimited(msg) => ApiError::new(StatusCode::TOO_MANY_REQUESTS, msg),
+        QaError::Database(msg) => super::internal_db_error("qa", msg),
+    }
+}
+
+fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
+    state.config.guild_id.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GUILD_ID is not configured.",
+        )
+    })
+}
+
+fn staff_actor_id(staff: &StaffSession) -> u64 {
+    staff.user_id.parse::<u64>().unwrap_or(0)
+}
+
+async fn resolve_member_display_name(state: &AppState, guild_id: u64, user_id: i64) -> String {
+    let Some(uid) = from_db_id(user_id) else {
+        return "Unknown".to_string();
+    };
+    if let Some(handle) = state.discord_handle().await
+        && let Some(guild) = handle.cache.guild(GuildId::new(guild_id))
+        && let Some(member) = guild.members.get(&UserId::new(uid.get()))
+    {
+        return member.display_name().to_string();
+    }
+    format!("User {}", uid.get())
+}
+
+// ── DTOs ────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Serialize)]
+pub struct StaffQuestionDto {
+    #[serde(flatten)]
+    pub question: QaQuestionRow,
+    pub author_name: String,
+    pub tags: Vec<QaTagRow>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StaffAnswerDto {
+    #[serde(flatten)]
+    pub answer: QaAnswerRow,
+    pub author_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StaffPendingAnswerDto {
+    #[serde(flatten)]
+    pub answer: QaPendingAnswerRow,
+    pub author_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QaPendingResponse {
+    pub counts: QaPendingCounts,
+    pub questions: Vec<StaffQuestionDto>,
+    pub questions_total: i64,
+    pub answers: Vec<StaffPendingAnswerDto>,
+    pub answers_total: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QaQuestionsListResponse {
+    pub questions: Vec<StaffQuestionDto>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QaQuestionDetailResponse {
+    pub question: StaffQuestionDto,
+    pub answers: Vec<StaffAnswerDto>,
+    pub answers_total: i64,
+    pub escalation_logs: Vec<QaEscalationLogRow>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QaCategoriesResponse {
+    pub categories: Vec<QaCategoryRow>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QaTagsResponse {
+    pub tags: Vec<QaTagRow>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct QaListQuery {
+    pub status: Option<String>,
+    pub category_id: Option<i64>,
+    pub tag_id: Option<i64>,
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct QaPendingQuery {
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModerateQaRequest {
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CloseQuestionRequest {
+    pub reason: String,
+    pub internal_note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateQuestionTagsRequest {
+    pub tag_ids: Vec<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateCategoryRequest {
+    pub name: String,
+    pub description: Option<String>,
+    pub display_order: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateCategoryRequest {
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+    pub display_order: Option<i64>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTagRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateQaSettingsRequest {
+    pub enabled: bool,
+    pub mod_alert_channel_id: Option<String>,
+    pub helper_channel_id: Option<String>,
+    pub helper_role_id: Option<String>,
+    pub escalation_enabled: bool,
+    pub xp_awards_enabled: bool,
+    pub xp_accepted_answer: i64,
+    pub xp_highly_voted_question: i64,
+    pub xp_highly_voted_answer: i64,
+    pub highly_voted_question_threshold: i64,
+    pub highly_voted_answer_threshold: i64,
+    pub questions_per_day: i64,
+    pub answers_per_day: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetupQaPanelRequest {
+    pub channel_id: String,
+}
+
+async fn enrich_questions(
+    state: &AppState,
+    guild_id: u64,
+    rows: Vec<QaQuestionRow>,
+) -> Result<Vec<StaffQuestionDto>, ApiError> {
+    let qids: Vec<i64> = rows.iter().map(|q| q.id).collect();
+    let mut tags_map: HashMap<i64, Vec<QaTagRow>> =
+        qa::list_tags_for_questions(&state.pool, guild_id, &qids)
+            .await
+            .map_err(map_qa_error)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for q in rows {
+        let author_name = resolve_member_display_name(state, guild_id, q.author_id).await;
+        let tags = tags_map.remove(&q.id).unwrap_or_default();
+        out.push(StaffQuestionDto {
+            question: q,
+            author_name,
+            tags,
+        });
+    }
+    Ok(out)
+}
+
+// ── Settings & Panel Action ─────────────────────────────────────────────────
+
+pub async fn get_qa_settings(
+    StaffAuth(_staff): StaffAuth,
+    State(state): State<AppState>,
+) -> Result<Json<QaSettingsRow>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let row = qa::get_settings(&state.pool, guild_id)
+        .await
+        .map_err(map_qa_error)?;
+    Ok(Json(row))
+}
+
+pub async fn update_qa_settings(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Json(payload): Json<UpdateQaSettingsRequest>,
+) -> Result<Json<QaSettingsRow>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let mod_alert_channel_id = parse_optional_snowflake(
+        payload.mod_alert_channel_id.as_deref(),
+        "mod_alert_channel_id",
+    )?;
+    let helper_channel_id =
+        parse_optional_snowflake(payload.helper_channel_id.as_deref(), "helper_channel_id")?;
+    let helper_role_id =
+        parse_optional_snowflake(payload.helper_role_id.as_deref(), "helper_role_id")?;
+
+    let update = QaSettingsUpdate {
+        enabled: payload.enabled,
+        mod_alert_channel_id,
+        helper_channel_id,
+        helper_role_id,
+        escalation_enabled: payload.escalation_enabled,
+        xp_awards_enabled: payload.xp_awards_enabled,
+        xp_accepted_answer: payload.xp_accepted_answer,
+        xp_highly_voted_question: payload.xp_highly_voted_question,
+        xp_highly_voted_answer: payload.xp_highly_voted_answer,
+        highly_voted_question_threshold: payload.highly_voted_question_threshold,
+        highly_voted_answer_threshold: payload.highly_voted_answer_threshold,
+        questions_per_day: payload.questions_per_day,
+        answers_per_day: payload.answers_per_day,
+    };
+
+    let saved = qa::upsert_settings(&state.pool, guild_id, &update)
+        .await
+        .map_err(map_qa_error)?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_settings_updated",
+        None,
+        mod_alert_channel_id,
+        staff_actor_id(&staff),
+        "Updated Community Q&A settings via dashboard",
+    )
+    .await;
+
+    Ok(Json(saved))
+}
+
+pub async fn action_setup_qa_panel(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Json(payload): Json<SetupQaPanelRequest>,
+) -> Result<Json<ActionResultResponse>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let Some(handle) = state.discord_handle().await else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Bot is not connected to Discord yet.",
+        ));
+    };
+
+    let target_cid = parse_optional_snowflake(Some(&payload.channel_id), "channel_id")?
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Please select a target channel."))?;
+
+    let channel_label = if let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) {
+        let cid = ChannelId::new(target_cid);
+        let Some(ch) = guild.viewable_channels.get(&cid) else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "That channel was not found or the bot cannot view it.",
+            ));
+        };
+        if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Channel #{} must be a text or announcement channel.",
+                    ch.base.name
+                ),
+            ));
+        }
+        format!("#{}", ch.base.name)
+    } else {
+        format!("<#{target_cid}>")
+    };
+
+    post_qa_hub_panel(&handle.http, &state, guild_id, ChannelId::new(target_cid))
+        .await
+        .map_err(|err| {
+            warn!(channel_id = target_cid, error = %err, "Failed to post Q&A Hub panel via API");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "Discord rejected posting to that channel. Check Send Messages permissions.",
+            )
+        })?;
+
+    info!(by = %staff.username, channel_id = target_cid, "Posted Q&A Hub panel via dashboard");
+    Ok(Json(ActionResultResponse {
+        ok: true,
+        message: format!("Posted the permanent Q&A Hub panel in {channel_label}."),
+    }))
+}
+
+// ── Moderation Queue & Questions / Answers ──────────────────────────────────
+
+pub async fn get_qa_pending(
+    ModeratorAuth(_staff): ModeratorAuth,
+    State(state): State<AppState>,
+    Query(query): Query<QaPendingQuery>,
+) -> Result<Json<QaPendingResponse>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let offset = query.offset.unwrap_or(0).max(0);
+
+    let counts = qa::count_pending_items(&state.pool, guild_id)
+        .await
+        .map_err(map_qa_error)?;
+    let (raw_questions, questions_total) = qa::list_questions(
+        &state.pool,
+        guild_id,
+        &QuestionFilter {
+            status: Some("pending"),
+            limit,
+            offset,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(map_qa_error)?;
+    let questions = enrich_questions(&state, guild_id, raw_questions).await?;
+
+    let (raw_answers, answers_total) =
+        qa::list_pending_answers(&state.pool, guild_id, limit, offset)
+            .await
+            .map_err(map_qa_error)?;
+    let mut answers = Vec::with_capacity(raw_answers.len());
+    for a in raw_answers {
+        let author_name = resolve_member_display_name(&state, guild_id, a.author_id).await;
+        answers.push(StaffPendingAnswerDto {
+            answer: a,
+            author_name,
+        });
+    }
+
+    Ok(Json(QaPendingResponse {
+        counts,
+        questions,
+        questions_total,
+        answers,
+        answers_total,
+    }))
+}
+
+pub async fn list_qa_questions(
+    StaffAuth(_staff): StaffAuth,
+    State(state): State<AppState>,
+    Query(query): Query<QaListQuery>,
+) -> Result<Json<QaQuestionsListResponse>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let limit = query.limit.unwrap_or(30).clamp(1, 100);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (rows, total) = if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        qa::search_questions(
+            &state.pool,
+            guild_id,
+            q,
+            status,
+            query.category_id,
+            limit,
+            offset,
+        )
+        .await
+        .map_err(map_qa_error)?
+    } else {
+        qa::list_questions(
+            &state.pool,
+            guild_id,
+            &QuestionFilter {
+                status,
+                category_id: query.category_id,
+                tag_id: query.tag_id,
+                author_id: None,
+                limit,
+                offset,
+            },
+        )
+        .await
+        .map_err(map_qa_error)?
+    };
+
+    let questions = enrich_questions(&state, guild_id, rows).await?;
+    Ok(Json(QaQuestionsListResponse {
+        questions,
+        total,
+        limit,
+        offset,
+    }))
+}
+
+pub async fn get_qa_question_detail(
+    StaffAuth(_staff): StaffAuth,
+    State(state): State<AppState>,
+    Path(question_id): Path<i64>,
+) -> Result<Json<QaQuestionDetailResponse>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let row = qa::get_question(&state.pool, guild_id, question_id)
+        .await
+        .map_err(map_qa_error)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Question not found."))?;
+
+    let mut enriched = enrich_questions(&state, guild_id, vec![row]).await?;
+    let question = enriched
+        .pop()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Question not found."))?;
+
+    let (raw_answers, answers_total) =
+        qa::list_answers(&state.pool, guild_id, question_id, false, 100, 0)
+            .await
+            .map_err(map_qa_error)?;
+    let mut answers = Vec::with_capacity(raw_answers.len());
+    for a in raw_answers {
+        let author_name = resolve_member_display_name(&state, guild_id, a.author_id).await;
+        answers.push(StaffAnswerDto {
+            answer: a,
+            author_name,
+        });
+    }
+
+    let escalation_logs = qa::list_escalation_logs(&state.pool, guild_id, question_id)
+        .await
+        .map_err(map_qa_error)?;
+
+    Ok(Json(QaQuestionDetailResponse {
+        question,
+        answers,
+        answers_total,
+        escalation_logs,
+    }))
+}
+
+pub async fn moderate_qa_question(
+    ModeratorAuth(staff): ModeratorAuth,
+    State(state): State<AppState>,
+    Path(question_id): Path<i64>,
+    Json(payload): Json<ModerateQaRequest>,
+) -> Result<Json<StaffQuestionDto>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let actor_id = staff_actor_id(&staff);
+    let updated = qa::moderate_question(
+        &state.pool,
+        guild_id,
+        question_id,
+        actor_id,
+        payload.status.trim(),
+        payload.reason.as_deref(),
+    )
+    .await
+    .map_err(map_qa_error)?;
+
+    let action = if updated.status == "approved" {
+        "qa_approve_question"
+    } else {
+        "qa_reject_question"
+    };
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        action,
+        Some(updated.author_id as u64),
+        None,
+        actor_id,
+        &format!(
+            "{} Q&A question #{question_id}{}",
+            updated.status,
+            payload
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default()
+        ),
+    )
+    .await;
+
+    let tags = qa::list_tags_for_question(&state.pool, guild_id, question_id)
+        .await
+        .unwrap_or_default();
+
+    if let Some(handle) = state.discord_handle().await {
+        let mod_label = format!("{} (Dashboard)", staff.display_name);
+        sync_question_mod_alert(
+            &handle.http,
+            Some(&handle.cache),
+            guild_id,
+            &updated,
+            &tags,
+            &mod_label,
+        )
+        .await;
+        notify_author_question_moderated(
+            &handle.http,
+            &updated,
+            &updated.status,
+            payload.reason.as_deref(),
+        )
+        .await;
+    }
+
+    let author_name = resolve_member_display_name(&state, guild_id, updated.author_id).await;
+    Ok(Json(StaffQuestionDto {
+        question: updated,
+        author_name,
+        tags,
+    }))
+}
+
+pub async fn close_qa_question(
+    ModeratorAuth(staff): ModeratorAuth,
+    State(state): State<AppState>,
+    Path(question_id): Path<i64>,
+    Json(payload): Json<CloseQuestionRequest>,
+) -> Result<Json<StaffQuestionDto>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let actor_id = staff_actor_id(&staff);
+    let updated = qa::close_question(
+        &state.pool,
+        guild_id,
+        question_id,
+        actor_id,
+        &payload.reason,
+        payload.internal_note.as_deref(),
+    )
+    .await
+    .map_err(map_qa_error)?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_close_question",
+        Some(updated.author_id as u64),
+        None,
+        actor_id,
+        &format!(
+            "Closed Q&A question #{question_id}: {}",
+            payload.reason.trim()
+        ),
+    )
+    .await;
+
+    let tags = qa::list_tags_for_question(&state.pool, guild_id, question_id)
+        .await
+        .unwrap_or_default();
+
+    if let Some(handle) = state.discord_handle().await {
+        let mod_label = format!("{} (Dashboard)", staff.display_name);
+        sync_question_mod_alert(
+            &handle.http,
+            Some(&handle.cache),
+            guild_id,
+            &updated,
+            &tags,
+            &mod_label,
+        )
+        .await;
+        notify_author_question_moderated(
+            &handle.http,
+            &updated,
+            "closed",
+            Some(payload.reason.trim()),
+        )
+        .await;
+    }
+
+    let author_name = resolve_member_display_name(&state, guild_id, updated.author_id).await;
+    Ok(Json(StaffQuestionDto {
+        question: updated,
+        author_name,
+        tags,
+    }))
+}
+
+pub async fn update_qa_question_tags(
+    ModeratorAuth(staff): ModeratorAuth,
+    State(state): State<AppState>,
+    Path(question_id): Path<i64>,
+    Json(payload): Json<UpdateQuestionTagsRequest>,
+) -> Result<Json<QaTagsResponse>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let tags = qa::set_question_tags(&state.pool, guild_id, question_id, &payload.tag_ids)
+        .await
+        .map_err(map_qa_error)?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_update_tags",
+        None,
+        None,
+        staff_actor_id(&staff),
+        &format!(
+            "Updated tags on Q&A question #{question_id} ({} tags)",
+            tags.len()
+        ),
+    )
+    .await;
+
+    Ok(Json(QaTagsResponse { tags }))
+}
+
+pub async fn moderate_qa_answer(
+    ModeratorAuth(staff): ModeratorAuth,
+    State(state): State<AppState>,
+    Path(answer_id): Path<i64>,
+    Json(payload): Json<ModerateQaRequest>,
+) -> Result<Json<StaffAnswerDto>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let actor_id = staff_actor_id(&staff);
+    let updated = qa::moderate_answer(
+        &state.pool,
+        guild_id,
+        answer_id,
+        actor_id,
+        payload.status.trim(),
+        payload.reason.as_deref(),
+    )
+    .await
+    .map_err(map_qa_error)?;
+
+    let action = if updated.status == "approved" {
+        "qa_approve_answer"
+    } else {
+        "qa_reject_answer"
+    };
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        action,
+        Some(updated.author_id as u64),
+        None,
+        actor_id,
+        &format!(
+            "{} Q&A answer #{answer_id} on question #{}{}",
+            updated.status,
+            updated.question_id,
+            payload
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default()
+        ),
+    )
+    .await;
+
+    if let Some(handle) = state.discord_handle().await
+        && let Ok(Some(parent_q)) =
+            qa::get_question(&state.pool, guild_id, updated.question_id).await
+    {
+        let mod_label = format!("{} (Dashboard)", staff.display_name);
+        sync_answer_mod_alert(
+            &handle.http,
+            Some(&handle.cache),
+            guild_id,
+            &parent_q,
+            &updated,
+            &mod_label,
+        )
+        .await;
+        notify_author_answer_moderated(
+            &handle.http,
+            &parent_q,
+            &updated,
+            &updated.status,
+            payload.reason.as_deref(),
+        )
+        .await;
+    }
+
+    let author_name = resolve_member_display_name(&state, guild_id, updated.author_id).await;
+    Ok(Json(StaffAnswerDto {
+        answer: updated,
+        author_name,
+    }))
+}
+
+// ── Categories & Tags CRUD ──────────────────────────────────────────────────
+
+pub async fn list_qa_categories(
+    StaffAuth(_staff): StaffAuth,
+    State(state): State<AppState>,
+) -> Result<Json<QaCategoriesResponse>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let categories = qa::list_categories(&state.pool, guild_id, false)
+        .await
+        .map_err(map_qa_error)?;
+    Ok(Json(QaCategoriesResponse { categories }))
+}
+
+pub async fn create_qa_category(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Json(payload): Json<CreateCategoryRequest>,
+) -> Result<(StatusCode, Json<QaCategoryRow>), ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let created = qa::create_category(
+        &state.pool,
+        guild_id,
+        &payload.name,
+        payload.description.as_deref(),
+        payload.display_order.unwrap_or(0),
+        staff_actor_id(&staff),
+    )
+    .await
+    .map_err(map_qa_error)?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_category_created",
+        None,
+        None,
+        staff_actor_id(&staff),
+        &format!("Created Q&A category `{}`", created.name),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn update_qa_category(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Path(category_id): Path<i64>,
+    Json(payload): Json<UpdateCategoryRequest>,
+) -> Result<Json<QaCategoryRow>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let desc_ref = payload.description.as_ref().map(|inner| inner.as_deref());
+    let updated = qa::update_category(
+        &state.pool,
+        guild_id,
+        category_id,
+        payload.name.as_deref(),
+        desc_ref,
+        payload.display_order,
+        payload.enabled,
+    )
+    .await
+    .map_err(map_qa_error)?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_category_updated",
+        None,
+        None,
+        staff_actor_id(&staff),
+        &format!("Updated Q&A category #{category_id} (`{}`)", updated.name),
+    )
+    .await;
+
+    Ok(Json(updated))
+}
+
+pub async fn delete_qa_category(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Path(category_id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    qa::delete_category(&state.pool, guild_id, category_id)
+        .await
+        .map_err(map_qa_error)?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_category_deleted",
+        None,
+        None,
+        staff_actor_id(&staff),
+        &format!("Deleted Q&A category #{category_id}"),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_qa_tags(
+    StaffAuth(_staff): StaffAuth,
+    State(state): State<AppState>,
+) -> Result<Json<QaTagsResponse>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let tags = qa::list_tags(&state.pool, guild_id)
+        .await
+        .map_err(map_qa_error)?;
+    Ok(Json(QaTagsResponse { tags }))
+}
+
+pub async fn create_qa_tag(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Json(payload): Json<CreateTagRequest>,
+) -> Result<(StatusCode, Json<QaTagRow>), ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let created = qa::create_tag(&state.pool, guild_id, &payload.name)
+        .await
+        .map_err(map_qa_error)?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_tag_created",
+        None,
+        None,
+        staff_actor_id(&staff),
+        &format!("Created Q&A tag `{}`", created.name),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn delete_qa_tag(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Path(tag_id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    qa::delete_tag(&state.pool, guild_id, tag_id)
+        .await
+        .map_err(map_qa_error)?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_tag_deleted",
+        None,
+        None,
+        staff_actor_id(&staff),
+        &format!("Deleted Q&A tag #{tag_id}"),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
