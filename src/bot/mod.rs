@@ -31,6 +31,8 @@ use crate::state::{AppState, DiscordHandle};
 pub type BotError = anyhow::Error;
 pub type BotContext<'a> = poise::Context<'a, AppState, BotError>;
 
+const FULL_SYNC_CHUNK_NONCE: &str = "wlm_full_member_sync";
+
 struct BotEventHandler {
     spawn_background: Arc<AtomicBool>,
     commands_registered: Arc<AtomicBool>,
@@ -352,6 +354,7 @@ async fn handle_event(
                 .await;
 
             if spawn_background.swap(false, Ordering::SeqCst) {
+                approval::spawn_onboarding_reconcile_task(state.clone());
                 approval::spawn_enforce_pronouns_task(state.clone());
                 welcome_wagon::spawn_suggest_graduates_task(state.clone());
                 welcome_wagon::spawn_graduation_queue_task(state.clone());
@@ -384,7 +387,50 @@ async fn handle_event(
                     total_members = guild.member_count.get(),
                     "Requesting full guild member chunk"
                 );
-                ctx.chunk_guild(guild.id, None, false, ChunkGuildFilter::None, None);
+                ctx.chunk_guild(
+                    guild.id,
+                    None,
+                    false,
+                    ChunkGuildFilter::None,
+                    Some(FULL_SYNC_CHUNK_NONCE.to_string()),
+                );
+            }
+        }
+        FullEvent::GuildMembersChunk { chunk, .. } => {
+            if state.config.guild_id == Some(chunk.guild_id.get())
+                && chunk
+                    .nonce
+                    .as_deref()
+                    .is_none_or(|n| n == FULL_SYNC_CHUNK_NONCE)
+                && chunk.chunk_index.saturating_add(1) >= chunk.chunk_count
+            {
+                info!(
+                    guild_id = chunk.guild_id.get(),
+                    chunk_count = chunk.chunk_count,
+                    "Guild member chunk sync complete; reconciling any missed downtime joins"
+                );
+                approval::trigger_missed_join_reconciliation(
+                    ctx.http.clone(),
+                    ctx.cache.clone(),
+                    state.clone(),
+                    "guild_members_chunk",
+                );
+            }
+        }
+        FullEvent::Resume { .. } => {
+            info!("Discord gateway session resumed");
+            if let Some(gid) = state.config.guild_id {
+                info!(
+                    guild_id = gid,
+                    "Requesting full guild member chunk after gateway resume"
+                );
+                ctx.chunk_guild(
+                    GuildId::new(gid),
+                    None,
+                    false,
+                    ChunkGuildFilter::None,
+                    Some(FULL_SYNC_CHUNK_NONCE.to_string()),
+                );
             }
         }
         FullEvent::GuildMemberAddition { new_member, .. } => {

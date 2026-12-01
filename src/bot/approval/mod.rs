@@ -2,6 +2,7 @@ mod commands;
 mod enforcement;
 mod events;
 mod pronouns;
+mod reconcile;
 mod waiting_room;
 
 use std::sync::Arc;
@@ -22,6 +23,12 @@ pub use events::{on_interaction_create, on_member_join, on_member_update};
 pub use pronouns::{
     build_pronoun_nickname, matches_pronoun_policy, post_waiting_room_panel, pronoun_buttons_row,
     resolve_pronoun_config,
+};
+pub use reconcile::{
+    JOB_ONBOARDING_RECONCILE, MemberOnboardingInput, MissedJoinAction,
+    classify_member_for_reconciliation, is_member_at_or_above_bot, is_restricted_role_name,
+    is_staff_member, member_top_role_rank, reconcile_missed_joins_once,
+    spawn_onboarding_reconcile_task, trigger_missed_join_reconciliation,
 };
 pub use waiting_room::waitingroom;
 

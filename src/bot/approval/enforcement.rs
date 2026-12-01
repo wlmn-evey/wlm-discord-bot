@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
@@ -12,6 +13,9 @@ use crate::db;
 use crate::state::AppState;
 
 use super::pronouns::{matches_pronoun_policy, pronoun_buttons_row, resolve_pronoun_config};
+use super::reconcile::{
+    is_member_at_or_above_bot, member_top_role_rank, reconcile_missed_joins_once,
+};
 
 const JOB_ENFORCE_PRONOUNS: &str = "enforce_pronouns";
 
@@ -74,53 +78,40 @@ async fn run_pronoun_enforcement_once(
     let bot_user_id = cache.current_user().id;
     let (re, _) = resolve_pronoun_config(state, guild_id).await;
 
+    // Reconcile any missed downtime joins before checking approved members for missing pronouns.
+    let _ = reconcile_missed_joins_once(http, cache, state, "hourly_enforcement", false).await;
+
     struct EnforcementSweep {
         guild_name: String,
         revert_targets: Vec<(UserId, String, bool)>, // (uid, display_name, has_new_in_town)
-        roleless_targets: Vec<(UserId, String)>,
     }
 
-    let sweep: Option<EnforcementSweep> = cache.guild(guild_id).map(|guild| {
-        let top_rank = |roles: &[RoleId]| -> (i16, std::cmp::Reverse<u64>) {
-            roles
-                .iter()
-                .filter_map(|r| {
-                    guild
-                        .roles
-                        .get(r)
-                        .map(|role| (role.position, std::cmp::Reverse(role.id.get())))
-                })
-                .max()
-                .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
-        };
-
+    let sweep: Option<EnforcementSweep> = cache.guild(guild_id).and_then(|guild| {
+        let role_positions: HashMap<RoleId, i16> =
+            guild.roles.iter().map(|r| (r.id, r.position)).collect();
+        let bot_is_owner = bot_user_id == guild.owner_id;
         let bot_top_rank = guild
             .members
             .get(&bot_user_id)
-            .map(|bot_m| top_rank(&bot_m.roles))
-            .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
+            .and_then(|bot_m| member_top_role_rank(&bot_m.roles, &role_positions));
+
+        // Do not mark the hourly enforcement run complete before the bot's own member/roles load.
+        if !bot_is_owner && bot_top_rank.is_none() {
+            return None;
+        }
 
         let mut revert_targets = Vec::new();
-        let mut roleless_targets = Vec::new();
 
         for member in guild.members.iter() {
             if member.user.bot() || member.user.id == guild.owner_id || member.pending() {
                 continue;
             }
-            if top_rank(&member.roles) >= bot_top_rank {
+            let member_rank = member_top_role_rank(&member.roles, &role_positions);
+            if is_member_at_or_above_bot(member_rank, bot_top_rank, bot_is_owner) {
                 continue;
             }
 
-            let has_member = member.roles.contains(&member_role);
-
-            // Catch truly roleless members stranded after joining during bot downtime
-            // (never overwrite members holding other roles like Muted, VIP, or Staff).
-            if member.roles.is_empty() {
-                roleless_targets.push((member.user.id, member.display_name().to_string()));
-                continue;
-            }
-
-            if !has_member {
+            if !member.roles.contains(&member_role) {
                 continue;
             }
 
@@ -135,56 +126,15 @@ async fn run_pronoun_enforcement_once(
             }
         }
 
-        EnforcementSweep {
+        Some(EnforcementSweep {
             guild_name: guild.name.to_string(),
             revert_targets,
-            roleless_targets,
-        }
+        })
     });
 
     let Some(sweep) = sweep else {
         return false;
     };
-
-    // Sweep 1: Rescue truly roleless members who joined during bot downtime.
-    for (user_id, display_name) in sweep.roleless_targets {
-        if let Err(err) = http
-            .add_member_role(
-                guild_id,
-                user_id,
-                unapproved_role,
-                Some("Assigned unapproved role during onboarding sweep."),
-            )
-            .await
-        {
-            warn!(user = %display_name, error = %err, "Failed to assign unapproved role to roleless member");
-        } else {
-            info!(user = %display_name, "Assigned unapproved role to member missed during downtime");
-            if let Some(wr_id) = state.config.approval_waiting_room_channel_id {
-                let card = container(
-                    Color::from_rgb(88, 101, 242),
-                    vec![
-                        text(format!(
-                            "### 👋 Welcome, <@{}>!\nPick your pronouns below (or run `/pronouns`) to unlock the rest of the server.",
-                            user_id.get()
-                        )),
-                        divider(),
-                        CreateContainerComponent::ActionRow(pronoun_buttons_row()),
-                    ],
-                );
-                let _ = ChannelId::new(wr_id)
-                    .widen()
-                    .send_message(
-                        http,
-                        v2_channel_message(
-                            vec![card],
-                            CreateAllowedMentions::new().users(vec![user_id]),
-                        ),
-                    )
-                    .await;
-            }
-        }
-    }
 
     if !sweep.revert_targets.is_empty() {
         info!(
