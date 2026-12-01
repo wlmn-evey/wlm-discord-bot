@@ -610,10 +610,7 @@ fn is_recordable_forum_reply(
         return false;
     }
     let mid = msg.id.get();
-    if mid == thread_id || starter_message_id == Some(mid as i64) {
-        return false;
-    }
-    true
+    mid != thread_id && starter_message_id != Some(mid as i64)
 }
 
 fn message_timestamp_iso(msg: &Message) -> Option<String> {
