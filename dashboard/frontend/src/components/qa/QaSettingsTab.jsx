@@ -1,0 +1,307 @@
+import React, { useEffect, useState } from 'react';
+import { PaperAirplaneIcon } from '@heroicons/react/24/outline';
+
+export default function QaSettingsTab({
+  settings,
+  textChannels,
+  roles,
+  busy,
+  onSaveSettings,
+  onPostHubPanel,
+}) {
+  const [form, setForm] = useState(null);
+  const [panelChannelId, setPanelChannelId] = useState('');
+
+  useEffect(() => {
+    if (settings) {
+      setForm({
+        enabled: Boolean(settings.enabled),
+        mod_alert_channel_id: settings.mod_alert_channel_id || '',
+        helper_channel_id: settings.helper_channel_id || '',
+        helper_role_id: settings.helper_role_id || '',
+        escalation_enabled: Boolean(settings.escalation_enabled),
+        xp_awards_enabled: Boolean(settings.xp_awards_enabled),
+        xp_accepted_answer: settings.xp_accepted_answer ?? 25,
+        xp_highly_voted_question: settings.xp_highly_voted_question ?? 10,
+        xp_highly_voted_answer: settings.xp_highly_voted_answer ?? 15,
+        highly_voted_question_threshold: settings.highly_voted_question_threshold ?? 5,
+        highly_voted_answer_threshold: settings.highly_voted_answer_threshold ?? 3,
+        questions_per_day: settings.questions_per_day ?? 5,
+        answers_per_day: settings.answers_per_day ?? 20,
+      });
+    }
+  }, [settings]);
+
+  if (!form) {
+    return <p className="text-sm text-gray-400">Loading Q&A settings…</p>;
+  }
+
+  const update = (key, val) => setForm((prev) => ({ ...prev, [key]: val }));
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    onSaveSettings({
+      ...form,
+      mod_alert_channel_id: form.mod_alert_channel_id || null,
+      helper_channel_id: form.helper_channel_id || null,
+      helper_role_id: form.helper_role_id || null,
+      xp_accepted_answer: Number(form.xp_accepted_answer),
+      xp_highly_voted_question: Number(form.xp_highly_voted_question),
+      xp_highly_voted_answer: Number(form.xp_highly_voted_answer),
+      highly_voted_question_threshold: Number(form.highly_voted_question_threshold),
+      highly_voted_answer_threshold: Number(form.highly_voted_answer_threshold),
+      questions_per_day: Number(form.questions_per_day),
+      answers_per_day: Number(form.answers_per_day),
+    });
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Permanent Q&A Hub Panel launcher */}
+      <div className="bg-indigo-950/30 border border-indigo-500/40 rounded-xl p-5 space-y-3">
+        <div>
+          <h3 className="text-base font-semibold text-white">Post Permanent Q&A Hub Panel</h3>
+          <p className="text-xs text-gray-300 mt-0.5">
+            Posts one standing card in a Discord channel with persistent <strong>Ask a Question</strong>,{' '}
+            <strong>Browse Q&A</strong>, and <strong>My Questions</strong> buttons (just like the waiting-room pronoun panel).
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <select
+            value={panelChannelId}
+            onChange={(e) => setPanelChannelId(e.target.value)}
+            className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          >
+            <option value="">Choose a Discord channel…</option>
+            {(textChannels || []).map((ch) => (
+              <option key={ch.id} value={ch.id}>
+                #{ch.name}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={busy || !panelChannelId}
+            onClick={() => onPostHubPanel(panelChannelId)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+          >
+            <PaperAirplaneIcon className="h-4 w-4" /> Post Hub Panel
+          </button>
+        </div>
+      </div>
+
+      {/* Main Q&A Settings form */}
+      <form
+        onSubmit={handleSubmit}
+        className="bg-gray-800/60 border border-gray-700/80 rounded-xl p-5 space-y-6"
+      >
+        <div className="flex items-center justify-between gap-4 border-b border-gray-700 pb-4">
+          <div>
+            <h3 className="text-base font-semibold text-white">Q&A System Controls</h3>
+            <p className="text-xs text-gray-400">
+              Configure channels, daily limits, stale escalation, and optional XP awards.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2 text-sm font-medium text-gray-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={form.enabled}
+              onChange={(e) => update('enabled', e.target.checked)}
+              className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500"
+            />
+            Q&A Enabled
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-gray-300 mb-1">
+              Staff Moderation Alert Channel
+            </label>
+            <select
+              value={form.mod_alert_channel_id}
+              onChange={(e) => update('mod_alert_channel_id', e.target.value)}
+              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+            >
+              <option value="">None (Dashboard queue only)</option>
+              {(textChannels || []).map((ch) => (
+                <option key={ch.id} value={ch.id}>
+                  #{ch.name}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-gray-500 mt-1">
+              Posts Approve / Reject cards whenever new questions or answers arrive.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-gray-300 mb-1">
+              Stale Question Helper Channel
+            </label>
+            <select
+              value={form.helper_channel_id}
+              onChange={(e) => update('helper_channel_id', e.target.value)}
+              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+            >
+              <option value="">None</option>
+              {(textChannels || []).map((ch) => (
+                <option key={ch.id} value={ch.id}>
+                  #{ch.name}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-gray-500 mt-1">
+              Receives 24h / 48h / 72h alerts for unanswered approved questions.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-gray-300 mb-1">
+              Helper Role to Ping (optional)
+            </label>
+            <select
+              value={form.helper_role_id}
+              onChange={(e) => update('helper_role_id', e.target.value)}
+              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+            >
+              <option value="">No role ping</option>
+              {(roles || []).map((role) => (
+                <option key={role.id} value={role.id}>
+                  @{role.name}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-gray-500 mt-1">
+              Pinged at 24h and 72h escalation tiers.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-gray-700/70">
+          <div>
+            <label className="block text-xs font-medium text-gray-300 mb-1">
+              Max Questions per Member (24h)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              value={form.questions_per_day}
+              onChange={(e) => update('questions_per_day', e.target.value)}
+              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-gray-300 mb-1">
+              Max Answers per Member (24h)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={200}
+              value={form.answers_per_day}
+              onChange={(e) => update('answers_per_day', e.target.value)}
+              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+            />
+          </div>
+        </div>
+
+        <div className="space-y-3 pt-2 border-t border-gray-700/70">
+          <div className="flex flex-wrap gap-6">
+            <label className="inline-flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.escalation_enabled}
+                onChange={(e) => update('escalation_enabled', e.target.checked)}
+                className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500"
+              />
+              Enable Stale Question Escalation (24h / 48h / 72h)
+            </label>
+            <label className="inline-flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.xp_awards_enabled}
+                onChange={(e) => update('xp_awards_enabled', e.target.checked)}
+                className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500"
+              />
+              Enable Q&A XP Awards
+            </label>
+          </div>
+
+          <div
+            className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 transition ${
+              form.xp_awards_enabled ? 'opacity-100' : 'opacity-50'
+            }`}
+          >
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">Accepted Answer XP</label>
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                value={form.xp_accepted_answer}
+                onChange={(e) => update('xp_accepted_answer', e.target.value)}
+                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">Top Question XP</label>
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                value={form.xp_highly_voted_question}
+                onChange={(e) => update('xp_highly_voted_question', e.target.value)}
+                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">Question Vote Goal</label>
+              <input
+                type="number"
+                min={1}
+                max={500}
+                value={form.highly_voted_question_threshold}
+                onChange={(e) => update('highly_voted_question_threshold', e.target.value)}
+                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">Top Answer XP</label>
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                value={form.xp_highly_voted_answer}
+                onChange={(e) => update('xp_highly_voted_answer', e.target.value)}
+                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">Answer Vote Goal</label>
+              <input
+                type="number"
+                min={1}
+                max={500}
+                value={form.highly_voted_answer_threshold}
+                onChange={(e) => update('highly_voted_answer_threshold', e.target.value)}
+                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-sm text-white"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex justify-end pt-2">
+          <button
+            type="submit"
+            disabled={busy}
+            className="px-5 py-2 rounded-lg text-sm font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+          >
+            {busy ? 'Saving…' : 'Save Q&A Settings'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

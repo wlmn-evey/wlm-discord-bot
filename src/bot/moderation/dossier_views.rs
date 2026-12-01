@@ -42,7 +42,7 @@ impl DossierTab {
 }
 
 pub(super) async fn build_dossier_tab_body<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     user: &User,
     tab: DossierTab,

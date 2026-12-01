@@ -50,7 +50,7 @@ pub(super) struct ShopButtonIds {
 
 /// Render the Components V2 Tomato Shop storefront with inline per-item `Section` buy buttons.
 pub(super) async fn render_shop_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     uid: u64,
     banner: Option<&str>,
     buttons: Option<&ShopButtonIds>,
@@ -219,7 +219,7 @@ pub(super) async fn render_shop_card<'a>(
 
 /// Process a single shop button click and return the status banner text.
 pub(super) async fn execute_shop_action(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     uid: u64,
     cid: &str,
     ids: &ShopButtonIds,

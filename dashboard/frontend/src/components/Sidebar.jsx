@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { NavLink } from 'react-router-dom';
 import {
+  ChatBubbleLeftRightIcon,
   Cog6ToothIcon,
   UsersIcon,
   ChartBarIcon,
@@ -26,6 +27,7 @@ const navigation = [
     allowed: (c) => !c || c.is_admin || c.is_moderator,
   },
   { name: 'Channel Health', href: '/sam-reports', icon: ShieldCheckIcon, allowed: () => true },
+  { name: 'Community Q&A', href: '/qa', icon: ChatBubbleLeftRightIcon, allowed: () => true },
   { name: 'Community & Games', href: '/community', icon: TrophyIcon, allowed: () => true },
   {
     name: 'Roles & Permissions',

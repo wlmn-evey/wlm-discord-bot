@@ -149,7 +149,7 @@ struct NotesControls<'a> {
 }
 
 async fn render_notes_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     user: &User,
     target_name: &str,

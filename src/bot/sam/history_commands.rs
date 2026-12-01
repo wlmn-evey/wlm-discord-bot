@@ -56,7 +56,7 @@ async fn require_sam_staff_and_channel(
 /// Build the Components V2 body children and accent color for a single channel's SAM breakdown
 /// (reused by `/sam-channel` and `/sam-report`'s inline channel drill-down).
 pub(super) async fn build_sam_channel_sections<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     channel_id: u64,
 ) -> Result<Option<(Color, Vec<CreateContainerComponent<'a>>, String)>, BotError> {
@@ -174,7 +174,7 @@ pub(super) async fn build_sam_channel_sections<'a>(
 }
 
 async fn build_channel_history_sections<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     channel_id: u64,
     channel_name: &str,
@@ -222,7 +222,7 @@ async fn build_channel_history_sections<'a>(
 }
 
 async fn render_channel_toggle_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     channel_id: u64,
     fallback_name: &str,

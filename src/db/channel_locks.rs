@@ -1,4 +1,4 @@
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ChannelLockSnapshot {
@@ -35,7 +35,7 @@ pub struct NewChannelLockEntry {
 /// Atomically persist pre-lock role permission snapshots for a channel (or a single marker row
 /// for a locked thread). Returns `false` if the channel already has an active lock record.
 pub async fn save_lock_snapshots(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     channel_id: u64,
     locked_by: u64,
@@ -46,7 +46,7 @@ pub async fn save_lock_snapshots(
 
 /// Extended version of `save_lock_snapshots` supporting optional auto-unlock timestamp and thread locks.
 pub async fn save_lock_snapshots_ext(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     channel_id: u64,
     locked_by: u64,
@@ -55,12 +55,13 @@ pub async fn save_lock_snapshots_ext(
     is_thread: bool,
 ) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
-    let (existing,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM channel_locks WHERE guild_id = ? AND channel_id = ?")
-            .bind(guild_id as i64)
-            .bind(channel_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (existing,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM channel_locks WHERE guild_id = $1 AND channel_id = $2",
+    )
+    .bind(guild_id as i64)
+    .bind(channel_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     if existing > 0 {
         tx.commit().await?;
@@ -74,7 +75,7 @@ pub async fn save_lock_snapshots_ext(
                 guild_id, channel_id, role_id, had_overwrite, prev_allow, prev_deny,
                 locked_by, unlock_at, is_thread
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             "#,
         )
         .bind(guild_id as i64)
@@ -96,7 +97,7 @@ pub async fn save_lock_snapshots_ext(
 
 /// Load stored pre-lock overwrite snapshots for a channel or thread (empty if not locked via `/lock`).
 pub async fn get_lock_snapshots(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     channel_id: u64,
 ) -> sqlx::Result<Vec<ChannelLockSnapshot>> {
@@ -106,15 +107,15 @@ pub async fn get_lock_snapshots(
             guild_id,
             channel_id,
             role_id,
-            CAST(had_overwrite AS BOOLEAN) AS had_overwrite,
+            had_overwrite,
             prev_allow,
             prev_deny,
             locked_by,
             locked_at,
             unlock_at,
-            CAST(is_thread AS BOOLEAN) AS is_thread
+            is_thread
         FROM channel_locks
-        WHERE guild_id = ? AND channel_id = ?
+        WHERE guild_id = $1 AND channel_id = $2
         ORDER BY role_id ASC
         "#,
     )
@@ -127,11 +128,11 @@ pub async fn get_lock_snapshots(
 /// Delete stored lock snapshots for a channel (after successful `/unlock` or lock rollback).
 /// Returns `true` if at least one row was deleted (atomic claim preventing duplicate unlock logs).
 pub async fn delete_lock_snapshots(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     channel_id: u64,
 ) -> sqlx::Result<bool> {
-    let res = sqlx::query("DELETE FROM channel_locks WHERE guild_id = ? AND channel_id = ?")
+    let res = sqlx::query("DELETE FROM channel_locks WHERE guild_id = $1 AND channel_id = $2")
         .bind(guild_id as i64)
         .bind(channel_id as i64)
         .execute(pool)
@@ -141,7 +142,7 @@ pub async fn delete_lock_snapshots(
 
 /// List all channels and threads currently locked via `/lock` in a guild, ordered newest first.
 pub async fn list_locked_channels(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
 ) -> sqlx::Result<Vec<LockedChannelRow>> {
     sqlx::query_as(
@@ -151,10 +152,10 @@ pub async fn list_locked_channels(
             MIN(locked_by) AS locked_by,
             MIN(locked_at) AS locked_at,
             MIN(unlock_at) AS unlock_at,
-            CAST(MAX(is_thread) AS BOOLEAN) AS is_thread,
+            BOOL_OR(is_thread) AS is_thread,
             COUNT(*) AS role_count
         FROM channel_locks
-        WHERE guild_id = ?
+        WHERE guild_id = $1
         GROUP BY channel_id
         ORDER BY MIN(locked_at) DESC, channel_id ASC
         "#,
@@ -165,15 +166,12 @@ pub async fn list_locked_channels(
 }
 
 /// List distinct `(guild_id, channel_id)` locks whose scheduled `unlock_at` has elapsed.
-pub async fn list_due_auto_unlocks(
-    pool: &SqlitePool,
-    now_iso: &str,
-) -> sqlx::Result<Vec<(i64, i64)>> {
+pub async fn list_due_auto_unlocks(pool: &PgPool, now_iso: &str) -> sqlx::Result<Vec<(i64, i64)>> {
     sqlx::query_as(
         r#"
         SELECT guild_id, channel_id
         FROM channel_locks
-        WHERE unlock_at IS NOT NULL AND unlock_at <= ?
+        WHERE unlock_at IS NOT NULL AND unlock_at <= $1
         GROUP BY guild_id, channel_id
         ORDER BY MIN(unlock_at) ASC
         "#,
@@ -184,9 +182,9 @@ pub async fn list_due_auto_unlocks(
 }
 
 /// Count distinct channels currently locked via `/lock` in a guild.
-pub async fn count_locked_channels(pool: &SqlitePool, guild_id: u64) -> sqlx::Result<i64> {
+pub async fn count_locked_channels(pool: &PgPool, guild_id: u64) -> sqlx::Result<i64> {
     let (count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(DISTINCT channel_id) FROM channel_locks WHERE guild_id = ?")
+        sqlx::query_as("SELECT COUNT(DISTINCT channel_id) FROM channel_locks WHERE guild_id = $1")
             .bind(guild_id as i64)
             .fetch_one(pool)
             .await?;

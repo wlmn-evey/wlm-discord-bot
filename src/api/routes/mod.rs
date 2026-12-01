@@ -9,6 +9,7 @@ mod member_approval;
 mod members;
 mod moderation;
 mod overview;
+mod qa;
 mod roles;
 mod roles_audit;
 mod roles_member;
@@ -59,6 +60,16 @@ pub use moderation::{
 pub use overview::{
     GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse,
     ScheduledJobStatusDto, get_guild_metadata, get_overview,
+};
+pub use qa::{
+    CloseQuestionRequest, CreateCategoryRequest, CreateTagRequest, ModerateQaRequest,
+    QaCategoriesResponse, QaListQuery, QaPendingQuery, QaPendingResponse, QaQuestionDetailResponse,
+    QaQuestionsListResponse, QaTagsResponse, SetupQaPanelRequest, StaffAnswerDto,
+    StaffPendingAnswerDto, StaffQuestionDto, UpdateCategoryRequest, UpdateQaSettingsRequest,
+    UpdateQuestionTagsRequest, action_setup_qa_panel, close_qa_question, create_qa_category,
+    create_qa_tag, delete_qa_category, delete_qa_tag, get_qa_pending, get_qa_question_detail,
+    get_qa_settings, list_qa_categories, list_qa_questions, list_qa_tags, moderate_qa_answer,
+    moderate_qa_question, update_qa_category, update_qa_question_tags, update_qa_settings,
 };
 pub use roles::{
     ChannelRoleAccessDto, MatrixChannelDto, MatrixRoleDto, RoleMatrixResponse, RolePositionUpdate,

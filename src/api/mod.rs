@@ -161,9 +161,42 @@ pub fn build_router(state: AppState) -> Router {
             "/members/{user_id}/notes/{note_id}",
             delete(routes::delete_member_note),
         )
-        // Community & SAM
+        // Community, Q&A & SAM
         .route("/community/stats", get(routes::get_community_stats))
         .route("/community/xp/{user_id}", post(routes::adjust_member_xp))
+        .route(
+            "/qa/settings",
+            get(routes::get_qa_settings).put(routes::update_qa_settings),
+        )
+        .route("/qa/pending", get(routes::get_qa_pending))
+        .route("/qa/questions", get(routes::list_qa_questions))
+        .route("/qa/questions/{id}", get(routes::get_qa_question_detail))
+        .route(
+            "/qa/questions/{id}/moderate",
+            post(routes::moderate_qa_question),
+        )
+        .route("/qa/questions/{id}/close", post(routes::close_qa_question))
+        .route(
+            "/qa/questions/{id}/tags",
+            put(routes::update_qa_question_tags),
+        )
+        .route(
+            "/qa/answers/{id}/moderate",
+            post(routes::moderate_qa_answer),
+        )
+        .route(
+            "/qa/categories",
+            get(routes::list_qa_categories).post(routes::create_qa_category),
+        )
+        .route(
+            "/qa/categories/{id}",
+            put(routes::update_qa_category).delete(routes::delete_qa_category),
+        )
+        .route(
+            "/qa/tags",
+            get(routes::list_qa_tags).post(routes::create_qa_tag),
+        )
+        .route("/qa/tags/{id}", delete(routes::delete_qa_tag))
         .route("/sam/reports", get(routes::get_sam_reports))
         .route("/sam/reports.csv", get(routes::export_sam_reports_csv))
         .route("/sam/history", get(routes::get_sam_history))
@@ -184,6 +217,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/actions/setup-waiting-room",
             post(routes::action_setup_waiting_room),
+        )
+        .route(
+            "/actions/setup-qa-panel",
+            post(routes::action_setup_qa_panel),
         )
         .route("/actions/sync-commands", post(routes::action_sync_commands))
         .route("/admin/sessions", get(auth::list_admin_sessions))
@@ -355,7 +392,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 }
 
 async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
-    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1::bigint")
         .fetch_one(&state.pool)
         .await
         .is_ok();

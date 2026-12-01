@@ -363,7 +363,7 @@ pub(super) struct WarningsControls<'a> {
 }
 
 pub(super) async fn render_warnings_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     target: &WarningsTarget<'_>,
     view: WarningsView,

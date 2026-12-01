@@ -115,7 +115,7 @@ pub(super) fn format_category_summary(reports: &[SamChannelReport]) -> String {
 
 /// Build the Components V2 SAM Digest card posted to the configured staff report channel.
 pub(super) async fn build_sam_digest_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     reports: &[SamChannelReport],
     cadence_label: &str,

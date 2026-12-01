@@ -342,7 +342,7 @@ pub(super) fn render_lootbox_reveal_card<'a>(
 }
 
 pub(super) async fn roll_and_sort_lootboxes(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     user_id: u64,
     qty: i64,
 ) -> Result<LootboxRollResult, BotError> {

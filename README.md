@@ -1,6 +1,6 @@
 # WLM Network Discord Bot & Staff Dashboard
 
-A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn More Network**, powered by `poise` / `serenity`, `axum`, `sqlx` (async SQLite), and a React + Vite + Tailwind CSS v4 frontend.
+A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn More Network**, powered by `poise` / `serenity`, `axum`, `sqlx` (async PostgreSQL with Rustls TLS), and a React + Vite + Tailwind CSS v4 frontend.
 
 ## Features
 
@@ -9,9 +9,10 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
 - **Welcome Wagon**: Tracks non-bot server message activity, `/newmembers`, `/graduate`, daily graduation suggestions to a configured report channel, and one-click graduation from the staff dashboard
 - **Moderation & Two-Tier Flagging**:
   - Channel flags: `/yellow` (gentle de-escalation), `/red` (urgent alert + instant staff DMs), `/flags`, `/resolve-flag`
-  - Member moderation: `/warn`, `/warnings`, `/timeout`, `/kick`, `/ban`, `/note`, `/notes` — all hierarchy-checked and recorded in SQLite audit logs + optional `mod_log_channel_id`
+  - Member moderation: `/warn`, `/warnings`, `/timeout`, `/kick`, `/ban`, `/note`, `/notes` — all hierarchy-checked and recorded in PostgreSQL audit logs + optional `mod_log_channel_id`
 - **Levels & XP**: Spam-resistant per-minute message XP, quadratic leveling curve, optional level-up announcements, `/rank`, and `/leaderboard`
-- **SAM Channel Health Appraisal**: Daily channel health scoring (topic, pins, naming convention, announcement permissions, 14-day utilization, and moderation flags) persisted natively in SQLite with 180-day appraisal history, trend deltas, sortable dashboard view, CSV export, `/sam-report`, and `/sam-update`
+- **Community Q&A**: Interactive Components V2 & Modals V2 `/qa` (`ask`, `browse`, `search`, `mine`) with anonymous-by-default attribution, member-selected & staff-editable tags, PostgreSQL GIN full-text search, permanent `/setup-qa-panel` Hub message, Discord staff-channel Approve/Reject alert cards, best-effort author moderation DMs, optional XP rewards, and 24h/48h/72h stale-question helper escalation
+- **SAM Channel Health Appraisal**: Daily channel health scoring (topic, pins, naming convention, announcement permissions, 14-day utilization, and moderation flags) persisted natively in PostgreSQL with 180-day appraisal history, trend deltas, sortable dashboard view, CSV export, `/sam-report`, and `/sam-update`
 - **Tomato Throwing Game**: `/claim`, `/daily` (22-hour cooldown), `/balance`, `/lootbox` (atomic coin deduction), `/inventory`, `/tomato` (interactive 8-second `Dodge!` button + Rotten/Golden effects), `/tomatostats`, `/give` (atomic coin transfers), `/tomatoleaderboard`, and persistent chat activity milestones
 - **Authenticated Staff Dashboard**: Discord OAuth2 login verified against configured server staff roles (or Server Admin / Bot Owner), responsive mobile navigation, and 6 live views: **Overview**, **Welcome Wagon**, **Flags & Moderation**, **SAM Reports**, **Community & Games**, and **Configuration**
 
@@ -20,6 +21,7 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
 ## Prerequisites
 
 - **Rust** 1.94+ (`rustup` / `cargo`)
+- **PostgreSQL** 14+ (local server, Docker `postgres:17-alpine`, or a managed provider such as Neon/Supabase/RDS)
 - **Node.js** 22+ & `npm` (for the React dashboard)
 - A Discord application in the [Discord Developer Portal](https://discord.com/developers/applications) with:
   - **Bot** enabled and all three **Privileged Gateway Intents** turned ON:
@@ -43,7 +45,7 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
    ```bash
    cargo run
    ```
-   - SQLite migrations in `migrations/` run automatically on startup.
+   - PostgreSQL migrations in `migrations/` run automatically on startup.
    - If required `.env` keys are missing, the Discord client skips login while the Axum server stays online so the dashboard displays the `ConfigError` screen.
    - `GET /api/health` returns container/database liveness without exposing secrets.
 
@@ -65,19 +67,48 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
 
 ## Docker Deployment
 
+### Self-Hosted PostgreSQL 17 (Recommended Default)
+
 ```bash
 cp .env.example .env
-# Edit .env with your production credentials and OAuth2 settings
+# Set POSTGRES_PASSWORD (e.g. `openssl rand -hex 32`) plus Discord & OAuth2 credentials
+# Leave DATABASE_URL unset to connect automatically to the internal `postgres` service
 docker compose up -d --build
 ```
 
-The multi-stage image builds both the React bundle and the Rust release binary into a minimal `debian:bookworm-slim` container with a built-in `/api/health` `HEALTHCHECK`, serving the dashboard and API on port `8080` while persisting `bot.db` and logs in the named Docker volume `wlm-data` mounted at `/app/data`.
+`docker-compose.yml` runs a hardened `postgres:17-alpine` container (`scram-sha-256`, no public port, isolated on an air-gapped `db-internal` Docker network) alongside the minimal `debian:bookworm-slim` bot container. PostgreSQL data persists in the `wlm-pgdata` volume and runtime logs persist in `wlm-data`.
+
+### Managed Cloud PostgreSQL (Neon / Supabase / RDS)
+
+Set `DATABASE_URL=postgres://user:pass@host:5432/wlm_bot?sslmode=require` in `.env` (TLS is handled natively via Rustls) and run only the bot container:
+
+```bash
+docker compose up -d --no-deps --build wlm-bot
+```
+
+### One-Time Migration from Legacy SQLite (`bot.db`)
+
+To migrate an existing SQLite database into PostgreSQL without losing member history, XP, warnings, notes, Tomato Game data, SAM history, or Q&A records (active dashboard `sessions` are intentionally skipped so staff sign in cleanly):
+
+```bash
+# Inside the deployed Docker container (after PostgreSQL is healthy):
+docker compose exec wlm-bot /app/migrate_sqlite_to_pg /app/data/bot.db
+
+# Or locally via Cargo:
+DATABASE_URL=postgres://wlm:wlm@127.0.0.1:5432/wlm_bot \
+  cargo run --bin migrate_sqlite_to_pg -- data/bot.db
+```
+
+The importer runs all PostgreSQL migrations first, copies every table in foreign-key order with `ON CONFLICT DO NOTHING` (safe to re-run), converts SQLite `0`/`1` flags to native PostgreSQL booleans, and resets every `BIGSERIAL` sequence.
 
 ---
 
 ## Testing & Quality Checks
 
 ```bash
+# Point integration tests at a local PostgreSQL server (each test creates an isolated database)
+export TEST_DATABASE_URL="postgres://wlm:wlm@127.0.0.1:5432/postgres"
+
 # Rust formatting, lints, unit & integration tests
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings

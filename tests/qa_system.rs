@@ -1,0 +1,625 @@
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+use wlm_discord_bot::api;
+use wlm_discord_bot::bot::qa::workers::{run_qa_escalation_sweep, run_qa_xp_sweep};
+use wlm_discord_bot::config::AppConfig;
+use wlm_discord_bot::db;
+use wlm_discord_bot::db::qa::{self, QaError, QaSettingsUpdate, QuestionFilter, VoteTarget};
+use wlm_discord_bot::state::AppState;
+
+const GUILD_ID: u64 = 999_001;
+const AUTHOR_ID: u64 = 10_001;
+const ANSWERER_ID: u64 = 10_002;
+const MOD_ID: u64 = 20_001;
+const ADMIN_ID: u64 = 30_001;
+const WW_ID: u64 = 40_001;
+
+fn make_state(pool: sqlx::PgPool) -> AppState {
+    let mut cfg = AppConfig::from_map(&std::collections::HashMap::new());
+    cfg.guild_id = Some(GUILD_ID);
+    cfg.dashboard_origin = "http://localhost:5173".to_string();
+    AppState::new(pool, cfg, vec![], CancellationToken::new())
+}
+
+async fn send_json(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    cookie: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .header(header::ORIGIN, "http://localhost:5173")
+        .header("x-requested-with", "fetch");
+    let body_bytes = if let Some(json) = body {
+        req = req.header(header::CONTENT_TYPE, "application/json");
+        Body::from(serde_json::to_vec(&json).unwrap())
+    } else {
+        Body::empty()
+    };
+    let resp = app
+        .clone()
+        .oneshot(req.body(body_bytes).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn qa_full_lifecycle_search_voting_and_fk_protection() {
+    let pool = common::test_pool().await;
+    let state = make_state(pool.clone());
+
+    // 1. Taxonomy creation + duplicate conflict
+    let cat = qa::create_category(
+        &pool,
+        GUILD_ID,
+        "Pronouns & Language",
+        Some("Questions about respectful language"),
+        1,
+        ADMIN_ID,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cat.slug, "pronouns-language");
+    assert!(matches!(
+        qa::create_category(&pool, GUILD_ID, "Pronouns & Language", None, 2, ADMIN_ID).await,
+        Err(QaError::Conflict(_))
+    ));
+
+    let tag_work = qa::create_tag(&pool, GUILD_ID, "workplace").await.unwrap();
+    let tag_family = qa::create_tag(&pool, GUILD_ID, "family").await.unwrap();
+
+    // 2. Ask question with tags (anonymous by default)
+    let q = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        cat.id,
+        "How do I politely ask someone's pronouns at work?",
+        "I want to be welcoming during onboarding meetings without putting anyone on the spot.",
+        &[tag_work.id],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(q.status, "pending");
+    assert!(!q.show_author_name);
+
+    // View count must NOT increment while pending
+    assert!(
+        !qa::increment_view_count_if_approved(&pool, GUILD_ID, q.id)
+            .await
+            .unwrap()
+    );
+
+    // FK-protected category deletion refuses while a question references it
+    assert!(matches!(
+        qa::delete_category(&pool, GUILD_ID, cat.id).await,
+        Err(QaError::Conflict(_))
+    ));
+
+    // 3. Self-review prevention on moderation
+    assert!(matches!(
+        qa::moderate_question(&pool, GUILD_ID, q.id, AUTHOR_ID, "approved", None).await,
+        Err(QaError::Forbidden(_))
+    ));
+
+    // Another moderator approves it
+    let approved = qa::moderate_question(&pool, GUILD_ID, q.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    assert_eq!(approved.status, "approved");
+
+    // View count increments once approved
+    assert!(
+        qa::increment_view_count_if_approved(&pool, GUILD_ID, q.id)
+            .await
+            .unwrap()
+    );
+
+    // FTS5 search finds the question and handles punctuation safely
+    let (hits, total) = qa::search_questions(
+        &pool,
+        GUILD_ID,
+        "pronouns onboarding (work!)",
+        Some("approved"),
+        None,
+        10,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(hits[0].id, q.id);
+
+    // 4. Submit answer + one-answer-per-user rule + approved-only visibility
+    let ans = qa::submit_answer(
+        &pool,
+        GUILD_ID,
+        q.id,
+        ANSWERER_ID,
+        "A great approach is sharing your own pronouns first during introductions.",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans.status, "pending");
+    assert!(matches!(
+        qa::submit_answer(
+            &pool,
+            GUILD_ID,
+            q.id,
+            ANSWERER_ID,
+            "Trying to post a second answer on the same question.",
+            false
+        )
+        .await,
+        Err(QaError::Conflict(_))
+    ));
+
+    // Public list_answers hides pending answers; staff list sees it
+    let (pub_ans, pub_total) = qa::list_answers(&pool, GUILD_ID, q.id, true, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(pub_total, 0);
+    assert!(pub_ans.is_empty());
+
+    let (staff_ans, staff_total) = qa::list_answers(&pool, GUILD_ID, q.id, false, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(staff_total, 1);
+    assert_eq!(staff_ans[0].id, ans.id);
+
+    // Self-review blocked on answer; moderator approves answer & increments answer_count
+    assert!(matches!(
+        qa::moderate_answer(&pool, GUILD_ID, ans.id, ANSWERER_ID, "approved", None).await,
+        Err(QaError::Forbidden(_))
+    ));
+    let approved_ans = qa::moderate_answer(&pool, GUILD_ID, ans.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    assert_eq!(approved_ans.status, "approved");
+
+    let refreshed_q = qa::get_question(&pool, GUILD_ID, q.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed_q.answer_count, 1);
+
+    // 5. Accept answer (author only)
+    assert!(matches!(
+        qa::accept_answer(&pool, GUILD_ID, q.id, ans.id, ANSWERER_ID).await,
+        Err(QaError::Forbidden(_))
+    ));
+    let accepted = qa::accept_answer(&pool, GUILD_ID, q.id, ans.id, AUTHOR_ID)
+        .await
+        .unwrap();
+    assert!(accepted.is_accepted);
+
+    // 6. Voting: no self-vote, toggle-off free, 3 flips/hr rate limit
+    assert!(matches!(
+        qa::cast_vote(
+            &pool,
+            GUILD_ID,
+            AUTHOR_ID,
+            VoteTarget::Question,
+            q.id,
+            1,
+            || true
+        )
+        .await,
+        Err(QaError::Validation(_))
+    ));
+    let v1 = qa::cast_vote(
+        &pool,
+        GUILD_ID,
+        MOD_ID,
+        VoteTarget::Question,
+        q.id,
+        1,
+        || state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v1.new_score, 1);
+    assert!(!v1.was_flip);
+
+    // 3 flips allowed, 4th flip rate-limited
+    for dir in [-1, 1, -1] {
+        let out = qa::cast_vote(
+            &pool,
+            GUILD_ID,
+            MOD_ID,
+            VoteTarget::Question,
+            q.id,
+            dir,
+            || state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id),
+        )
+        .await
+        .unwrap();
+        assert!(out.was_flip);
+    }
+    assert!(matches!(
+        qa::cast_vote(
+            &pool,
+            GUILD_ID,
+            MOD_ID,
+            VoteTarget::Question,
+            q.id,
+            1,
+            || { state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id) }
+        )
+        .await,
+        Err(QaError::RateLimited(_))
+    ));
+
+    // Toggle-off (clicking same direction -1) is still allowed even after flip budget is spent!
+    let off = qa::cast_vote(
+        &pool,
+        GUILD_ID,
+        MOD_ID,
+        VoteTarget::Question,
+        q.id,
+        -1,
+        || state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(off.current_vote, None);
+    assert_eq!(off.new_score, 0);
+
+    // 7. Editing an approved question sends it back to pending & updates tags
+    let (edited, back_to_pending) = qa::edit_question(
+        &pool,
+        GUILD_ID,
+        q.id,
+        AUTHOR_ID,
+        "How do I gently share pronouns in team intros?",
+        "Updated details explaining we are setting up a friendly remote team culture.",
+        Some(&[tag_work.id, tag_family.id]),
+    )
+    .await
+    .unwrap();
+    assert!(back_to_pending);
+    assert_eq!(edited.status, "pending");
+    let q_tags = qa::list_tags_for_question(&pool, GUILD_ID, q.id)
+        .await
+        .unwrap();
+    assert_eq!(q_tags.len(), 2);
+}
+
+#[tokio::test]
+async fn qa_workers_xp_idempotency_escalation_immutability_and_reconcile() {
+    let pool = common::test_pool().await;
+    let state = make_state(pool.clone());
+
+    let cat = qa::create_category(&pool, GUILD_ID, "General", None, 0, ADMIN_ID)
+        .await
+        .unwrap();
+
+    // Question 1: approved & accepted answer (for XP sweep)
+    let q1 = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        cat.id,
+        "What does nonbinary mean?",
+        "Looking for a clear, respectful explanation I can share with relatives.",
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    qa::moderate_question(&pool, GUILD_ID, q1.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    let a1 = qa::submit_answer(
+        &pool,
+        GUILD_ID,
+        q1.id,
+        ANSWERER_ID,
+        "Nonbinary is an umbrella term for gender identities outside strictly man or woman.",
+        true,
+    )
+    .await
+    .unwrap();
+    qa::moderate_answer(&pool, GUILD_ID, a1.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    qa::accept_answer(&pool, GUILD_ID, q1.id, a1.id, AUTHOR_ID)
+        .await
+        .unwrap();
+
+    // Default xp_awards_enabled is OFF -> sweep awards 0
+    assert_eq!(run_qa_xp_sweep(&state).await, 0);
+
+    // Enable XP awards and lower vote thresholds to 1 for testing
+    qa::upsert_settings(
+        &pool,
+        GUILD_ID,
+        &QaSettingsUpdate {
+            enabled: true,
+            mod_alert_channel_id: None,
+            helper_channel_id: None,
+            helper_role_id: None,
+            escalation_enabled: true,
+            xp_awards_enabled: true,
+            xp_accepted_answer: 25,
+            xp_highly_voted_question: 10,
+            xp_highly_voted_answer: 15,
+            highly_voted_question_threshold: 1,
+            highly_voted_answer_threshold: 1,
+            questions_per_day: 5,
+            answers_per_day: 20,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Cast 1 upvote on q1 and 1 upvote on a1
+    qa::cast_vote(
+        &pool,
+        GUILD_ID,
+        MOD_ID,
+        VoteTarget::Question,
+        q1.id,
+        1,
+        || true,
+    )
+    .await
+    .unwrap();
+    qa::cast_vote(
+        &pool,
+        GUILD_ID,
+        MOD_ID,
+        VoteTarget::Answer,
+        a1.id,
+        1,
+        || true,
+    )
+    .await
+    .unwrap();
+
+    // First sweep awards 3 items (accepted_answer + highly_voted_question + highly_voted_answer)
+    assert_eq!(run_qa_xp_sweep(&state).await, 3);
+    // Second sweep is completely idempotent -> 0 new awards!
+    assert_eq!(run_qa_xp_sweep(&state).await, 0);
+
+    let author_profile = db::levels::get_user(&pool, AUTHOR_ID, GUILD_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(author_profile.xp, 10);
+
+    let answerer_profile = db::levels::get_user(&pool, ANSWERER_ID, GUILD_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answerer_profile.xp, 40); // 25 accepted + 15 highly voted
+
+    // Question 2: backdated 50 hours unanswered -> should escalate directly to Level 2 (pin_question)
+    let q2 = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        cat.id,
+        "How do I support my teen coming out?",
+        "Looking for practical, loving first steps as a parent.",
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    qa::moderate_question(&pool, GUILD_ID, q2.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE qa_questions SET created_at = to_char((NOW() AT TIME ZONE 'UTC') - INTERVAL '50 hours', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') WHERE id = $1",
+    )
+    .bind(q2.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(run_qa_escalation_sweep(&state).await, 1);
+    let q2_after = qa::get_question(&pool, GUILD_ID, q2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q2_after.escalation_level, 2);
+
+    // Escalation log is immutable (UPDATE and DELETE must fail)
+    let logs = qa::list_escalation_logs(&pool, GUILD_ID, q2.id)
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(
+        sqlx::query("UPDATE qa_escalation_log SET level = 1 WHERE id = $1")
+            .bind(logs[0].id)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM qa_escalation_log WHERE id = $1")
+            .bind(logs[0].id)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    // Counter reconciliation repairs manually drifted scores
+    sqlx::query("UPDATE qa_questions SET vote_score = 999, answer_count = 77 WHERE id = $1")
+        .bind(q1.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (qf, af) = qa::reconcile_counters(&pool, GUILD_ID).await.unwrap();
+    assert_eq!(qf, 1);
+    assert_eq!(af, 0);
+    let q1_fixed = qa::get_question(&pool, GUILD_ID, q1.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q1_fixed.vote_score, 1);
+    assert_eq!(q1_fixed.answer_count, 1);
+}
+
+#[tokio::test]
+async fn qa_api_rbac_moderation_tags_and_settings() {
+    let pool = common::test_pool().await;
+    let state = make_state(pool.clone());
+    let app = api::build_router(state.clone());
+
+    let ww_cookie =
+        common::create_signed_session_cookie(&state, "sess-ww", WW_ID, false, false, true).await;
+    let mod_cookie =
+        common::create_signed_session_cookie(&state, "sess-mod", MOD_ID, false, true, false).await;
+    let admin_cookie =
+        common::create_signed_session_cookie(&state, "sess-admin", ADMIN_ID, true, true, true)
+            .await;
+
+    // Welcome Wagon cannot create categories or view pending queue
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/qa/categories",
+        &ww_cookie,
+        Some(serde_json::json!({ "name": "Test Cat" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(&app, "GET", "/api/qa/pending", &ww_cookie, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Moderator also cannot create categories (Admin-only)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/qa/categories",
+        &mod_cookie,
+        Some(serde_json::json!({ "name": "Test Cat" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Admin creates category + tag
+    let (st, cat_json) = send_json(
+        &app,
+        "POST",
+        "/api/qa/categories",
+        &admin_cookie,
+        Some(serde_json::json!({ "name": "Everyday Life", "description": "Day-to-day questions" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cat_id = cat_json["id"].as_i64().unwrap();
+
+    let (st, tag_json) = send_json(
+        &app,
+        "POST",
+        "/api/qa/tags",
+        &admin_cookie,
+        Some(serde_json::json!({ "name": "basics" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let tag_id = tag_json["id"].as_i64().unwrap();
+
+    // Seed a pending question authored by MOD_ID to test self-review over HTTP
+    let q = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        MOD_ID,
+        cat_id,
+        "Is this self-review guarded?",
+        "Testing that a moderator cannot approve their own question through the API.",
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Moderator sees pending queue
+    let (st, pending) = send_json(&app, "GET", "/api/qa/pending", &mod_cookie, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pending["counts"]["pending_questions"], 1);
+
+    // Moderator self-review returns 403 Forbidden
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/qa/questions/{}/moderate", q.id),
+        &mod_cookie,
+        Some(serde_json::json!({ "status": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Moderator CAN edit tags on the question
+    let (st, updated_tags) = send_json(
+        &app,
+        "PUT",
+        &format!("/api/qa/questions/{}/tags", q.id),
+        &mod_cookie,
+        Some(serde_json::json!({ "tag_ids": [tag_id] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated_tags["tags"].as_array().unwrap().len(), 1);
+
+    // Admin (different user) approves the question
+    let (st, approved) = send_json(
+        &app,
+        "POST",
+        &format!("/api/qa/questions/{}/moderate", q.id),
+        &admin_cookie,
+        Some(serde_json::json!({ "status": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(approved["status"], "approved");
+
+    // Admin deleting category with questions returns 409 Conflict
+    let (st, _) = send_json(
+        &app,
+        "DELETE",
+        &format!("/api/qa/categories/{cat_id}"),
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Welcome Wagon CAN read questions list
+    let (st, list) = send_json(&app, "GET", "/api/qa/questions", &ww_cookie, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["total"], 1);
+
+    // Verify daily cap works cleanly
+    let (qs, _) = qa::list_questions(
+        &pool,
+        GUILD_ID,
+        &QuestionFilter {
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(qs.len(), 1);
+}

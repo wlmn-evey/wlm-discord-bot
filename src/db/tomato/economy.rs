@@ -1,5 +1,5 @@
 use chrono::{DateTime, Duration, Utc};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use super::inventory::add_to_inventory_tx;
 use super::{
@@ -44,7 +44,7 @@ pub struct ActivityMilestoneProgress {
 }
 
 /// Read-only lookup of a user's `tomato_stats` row (returns `None` if user hasn't played yet).
-pub async fn get_stats(pool: &SqlitePool, user_id: u64) -> sqlx::Result<Option<TomatoStats>> {
+pub async fn get_stats(pool: &PgPool, user_id: u64) -> sqlx::Result<Option<TomatoStats>> {
     sqlx::query_as(SELECT_STATS_BY_USER_SQL)
         .bind(user_id as i64)
         .fetch_optional(pool)
@@ -52,25 +52,25 @@ pub async fn get_stats(pool: &SqlitePool, user_id: u64) -> sqlx::Result<Option<T
 }
 
 /// Fetch or create a user's `tomato_stats` row.
-pub async fn get_or_create_stats(pool: &SqlitePool, user_id: u64) -> sqlx::Result<TomatoStats> {
+pub async fn get_or_create_stats(pool: &PgPool, user_id: u64) -> sqlx::Result<TomatoStats> {
     ensure_stats_row(pool, user_id).await?;
     get_stats(pool, user_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)
 }
 
-/// Atomically claim the starter pack (5 Regular Tomatoes + 50 Tomato Coins, once per user).
-pub async fn claim_starter_tomatoes(pool: &SqlitePool, user_id: u64) -> sqlx::Result<bool> {
+/// Atomically claim the starter pack (5 Regular Tomatoes + 2 Fresh Basil + 50 Coins, once per user).
+pub async fn claim_starter_tomatoes(pool: &PgPool, user_id: u64) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
 
     let updated = sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET claimed_starter = 1,
-            coins = coins + ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND claimed_starter = 0
+        SET claimed_starter = TRUE,
+            coins = coins + $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2 AND claimed_starter = FALSE
         "#,
     )
     .bind(STARTER_COINS)
@@ -91,7 +91,7 @@ pub async fn claim_starter_tomatoes(pool: &SqlitePool, user_id: u64) -> sqlx::Re
 
 /// Atomically check the 22-hour cooldown and grant base coins + daily streak bonus.
 pub async fn process_daily_claim(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     base_reward_coins: i64,
     now: DateTime<Utc>,
@@ -99,11 +99,8 @@ pub async fn process_daily_claim(
     process_daily_claim_with_bonus(pool, user_id, base_reward_coins, now, 0.25).await
 }
 
-/// Atomically check the 22-hour cooldown, advance/reset `daily_streak` (48h grace window),
-/// apply streak bonus (`+10 * min(streak - 1, 10)`), and award a free pity-aware bonus
-/// lootbox item on every 7th consecutive day.
 pub async fn process_daily_claim_with_bonus(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     base_reward_coins: i64,
     now: DateTime<Utc>,
@@ -119,7 +116,7 @@ pub async fn process_daily_claim_with_bonus(
         i64,
         i64,
     ) = sqlx::query_as(
-        "SELECT last_daily_claim, coins, daily_streak, best_daily_streak, lootbox_pity FROM tomato_stats WHERE user_id = ?",
+        "SELECT last_daily_claim, coins, daily_streak, best_daily_streak, lootbox_pity FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
     )
     .bind(user_id as i64)
     .fetch_one(&mut *tx)
@@ -171,13 +168,13 @@ pub async fn process_daily_claim_with_bonus(
     sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = ?,
-            last_daily_claim = ?,
-            daily_streak = ?,
-            best_daily_streak = ?,
-            lootbox_pity = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ?
+        SET coins = $1,
+            last_daily_claim = $2,
+            daily_streak = $3,
+            best_daily_streak = $4,
+            lootbox_pity = $5,
+            updated_at = utc_now_iso()
+        WHERE user_id = $6
         "#,
     )
     .bind(new_balance)
@@ -202,7 +199,7 @@ pub async fn process_daily_claim_with_bonus(
 
 /// Atomically increment one of the whitelisted numeric stat columns.
 pub async fn increment_stat(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     field: TomatoStatField,
     delta: i64,
@@ -226,9 +223,8 @@ pub async fn increment_stat(
 }
 
 /// Increment `message_count` and evaluate/update the persisted `next_milestone`.
-/// Short-circuits without incrementing or triggering drops if the user is opted out.
 pub async fn record_activity_message(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     next_gap: i64,
 ) -> sqlx::Result<ActivityMilestoneProgress> {
@@ -236,7 +232,7 @@ pub async fn record_activity_message(
     ensure_stats_row(&mut *tx, user_id).await?;
 
     let (opted_out, basil_only, prev_count): (bool, bool, i64) = sqlx::query_as(
-        "SELECT CAST(opted_out AS BOOLEAN), CAST(basil_only AS BOOLEAN), message_count FROM tomato_stats WHERE user_id = ?",
+        "SELECT opted_out, basil_only, message_count FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
     )
     .bind(user_id as i64)
     .fetch_one(&mut *tx)
@@ -255,8 +251,8 @@ pub async fn record_activity_message(
         r#"
         UPDATE tomato_stats
         SET message_count = message_count + 1,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ?
+            updated_at = utc_now_iso()
+        WHERE user_id = $1
         RETURNING message_count, next_milestone
         "#,
     )
@@ -266,7 +262,7 @@ pub async fn record_activity_message(
 
     let reached_milestone = match milestone {
         None => {
-            sqlx::query("UPDATE tomato_stats SET next_milestone = ? WHERE user_id = ?")
+            sqlx::query("UPDATE tomato_stats SET next_milestone = $1 WHERE user_id = $2")
                 .bind(count + next_gap)
                 .bind(user_id as i64)
                 .execute(&mut *tx)
@@ -274,7 +270,7 @@ pub async fn record_activity_message(
             false
         }
         Some(target) if count >= target => {
-            sqlx::query("UPDATE tomato_stats SET next_milestone = ? WHERE user_id = ?")
+            sqlx::query("UPDATE tomato_stats SET next_milestone = $1 WHERE user_id = $2")
                 .bind(count + next_gap)
                 .bind(user_id as i64)
                 .execute(&mut *tx)
@@ -293,7 +289,7 @@ pub async fn record_activity_message(
 }
 
 pub async fn get_leaderboard(
-    pool: &SqlitePool,
+    pool: &PgPool,
     field: TomatoStatField,
     limit: i64,
 ) -> sqlx::Result<Vec<TomatoStats>> {
@@ -301,7 +297,7 @@ pub async fn get_leaderboard(
 }
 
 pub async fn get_leaderboard_page(
-    pool: &SqlitePool,
+    pool: &PgPool,
     field: TomatoStatField,
     limit: i64,
     offset: i64,
@@ -313,17 +309,14 @@ pub async fn get_leaderboard_page(
         .await
 }
 
-pub async fn count_leaderboard_players(
-    pool: &SqlitePool,
-    field: TomatoStatField,
-) -> sqlx::Result<i64> {
+pub async fn count_leaderboard_players(pool: &PgPool, field: TomatoStatField) -> sqlx::Result<i64> {
     let (count,): (i64,) = sqlx::query_as(field.count_sql()).fetch_one(pool).await?;
     Ok(count)
 }
 
 /// 1-based leaderboard rank for a user on a given `TomatoStatField` (`None` if value is 0 or unranked).
 pub async fn get_user_rank(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     field: TomatoStatField,
 ) -> sqlx::Result<Option<i64>> {
@@ -339,7 +332,6 @@ pub async fn get_user_rank(
     }
     let (rank,): (i64,) = sqlx::query_as(field.rank_sql())
         .bind(val)
-        .bind(val)
         .bind(user_id as i64)
         .fetch_one(pool)
         .await?;
@@ -348,7 +340,7 @@ pub async fn get_user_rank(
 
 /// Atomically transfer Tomato Coins from `sender_id` to `recipient_id`.
 pub async fn transfer_coins(
-    pool: &SqlitePool,
+    pool: &PgPool,
     sender_id: u64,
     recipient_id: u64,
     amount: i64,
@@ -367,19 +359,18 @@ pub async fn transfer_coins(
     let updated = sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins - ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND coins >= ?
+        SET coins = coins - $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2 AND coins >= $1
         "#,
     )
     .bind(amount)
     .bind(sender_id as i64)
-    .bind(amount)
     .execute(&mut *tx)
     .await?;
 
     let (sender_balance,): (i64,) =
-        sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = ?")
+        sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1")
             .bind(sender_id as i64)
             .fetch_one(&mut *tx)
             .await?;
@@ -392,9 +383,9 @@ pub async fn transfer_coins(
     let (recipient_balance,): (i64,) = sqlx::query_as(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ?
+        SET coins = coins + $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2
         RETURNING coins
         "#,
     )
@@ -411,18 +402,18 @@ pub async fn transfer_coins(
 }
 
 /// Aggregate summary of the Tomato Game economy for the dashboard.
-pub async fn get_economy_summary(pool: &SqlitePool) -> sqlx::Result<TomatoEconomySummary> {
+pub async fn get_economy_summary(pool: &PgPool) -> sqlx::Result<TomatoEconomySummary> {
     sqlx::query_as(
         r#"
         SELECT
-            COUNT(*) AS total_players,
-            COALESCE(SUM(coins), 0) AS total_coins,
-            COALESCE(SUM(tomatoes_thrown), 0) AS total_thrown,
-            COALESCE(SUM(tomatoes_landed), 0) AS total_landed,
-            COALESCE(SUM(tomatoes_dodged), 0) AS total_dodged,
-            COALESCE(SUM(CASE WHEN opted_out != 0 THEN 1 ELSE 0 END), 0) AS opted_out_count,
-            COALESCE(SUM(perfect_catches), 0) AS total_perfect_catches,
-            COALESCE(SUM(duels_won), 0) AS total_duels
+            COUNT(*)::bigint AS total_players,
+            COALESCE(SUM(coins), 0)::bigint AS total_coins,
+            COALESCE(SUM(tomatoes_thrown), 0)::bigint AS total_thrown,
+            COALESCE(SUM(tomatoes_landed), 0)::bigint AS total_landed,
+            COALESCE(SUM(tomatoes_dodged), 0)::bigint AS total_dodged,
+            COALESCE(SUM(CASE WHEN opted_out THEN 1 ELSE 0 END), 0)::bigint AS opted_out_count,
+            COALESCE(SUM(perfect_catches), 0)::bigint AS total_perfect_catches,
+            COALESCE(SUM(duels_won), 0)::bigint AS total_duels
         FROM tomato_stats
         "#,
     )

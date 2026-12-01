@@ -35,7 +35,10 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = db::init_pool(&config.database_url).await?;
     let _ = db::sessions::prune_stale_sessions(&pool).await;
-    info!(database_url = %config.database_url, "SQLite database initialized and migrated");
+    info!(
+        database_url = %db::redact_database_url(&config.database_url),
+        "PostgreSQL database initialized and migrated"
+    );
 
     let shutdown = CancellationToken::new();
     let state = AppState::new(
