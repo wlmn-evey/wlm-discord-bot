@@ -185,6 +185,26 @@ async fn post_stale_escalation_alert(
         CreateAllowedMentions::new()
     };
 
+    let mut buttons = vec![
+        CreateButton::new(format!("{ANSWER_BTN_PREFIX}{}", q.id))
+            .label("Answer Question")
+            .emoji(unicode_emoji("💬"))
+            .style(ButtonStyle::Primary),
+    ];
+    if let Some(tid) = q.forum_thread_id.and_then(from_db_id) {
+        buttons.push(
+            CreateButton::new_link(super::forum::forum_thread_url(q.guild_id as u64, tid.get()))
+                .label("Jump to Forum Post")
+                .emoji(unicode_emoji("📌")),
+        );
+    }
+    buttons.push(
+        CreateButton::new(HUB_BTN_BROWSE)
+            .label("Browse Q&A")
+            .emoji(unicode_emoji("📚"))
+            .style(ButtonStyle::Secondary),
+    );
+
     let card = vec![container(
         accent,
         vec![
@@ -198,16 +218,7 @@ async fn post_stale_escalation_alert(
             divider(),
             text(truncate_chars(&q.body, 500)),
             divider(),
-            button_row(vec![
-                CreateButton::new(format!("{ANSWER_BTN_PREFIX}{}", q.id))
-                    .label("Answer Question")
-                    .emoji(unicode_emoji("💬"))
-                    .style(ButtonStyle::Primary),
-                CreateButton::new(HUB_BTN_BROWSE)
-                    .label("Browse Q&A")
-                    .emoji(unicode_emoji("📚"))
-                    .style(ButtonStyle::Secondary),
-            ]),
+            button_row(buttons),
         ],
     )];
 

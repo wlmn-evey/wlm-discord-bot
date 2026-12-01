@@ -14,12 +14,12 @@ use crate::state::AppState;
 
 use super::cards::{
     ACCEPT_PICK_PREFIX, ANSWER_BTN_PREFIX, ASK_CAT_PICK, ATTR_A_PREFIX, ATTR_Q_PREFIX,
-    AnswerRenderItem, BROWSE_CAT_SELECT, BROWSE_PAGE_PREFIX, EDIT_BTN_PREFIX, HUB_BTN_ASK,
-    HUB_BTN_BROWSE, HUB_BTN_MINE, LIST_PAGE_SIZE, MINE_PAGE_PREFIX, MOD_A_PREFIX, MOD_Q_PREFIX,
-    OPEN_QUESTION_SELECT, SEARCH_PAGE_PREFIX, VOTE_ANS_PICK_PREFIX, VOTE_Q_PREFIX,
-    build_answer_submitted_card, build_ask_category_picker_card, build_browse_card,
-    build_info_card, build_mine_card, build_question_detail_card, build_question_submitted_card,
-    build_search_card,
+    AnswerRenderItem, BROWSE_CAT_SELECT, BROWSE_PAGE_PREFIX, EDIT_BTN_PREFIX, FORUM_ACCEPT_PREFIX,
+    FORUM_VOTE_A_PREFIX, FORUM_VOTE_Q_PREFIX, HUB_BTN_ASK, HUB_BTN_BROWSE, HUB_BTN_MINE,
+    LIST_PAGE_SIZE, MINE_PAGE_PREFIX, MOD_A_PREFIX, MOD_Q_PREFIX, OPEN_QUESTION_SELECT,
+    SEARCH_PAGE_PREFIX, VOTE_ANS_PICK_PREFIX, VOTE_Q_PREFIX, build_answer_submitted_card,
+    build_ask_category_picker_card, build_browse_card, build_info_card, build_mine_card,
+    build_question_detail_card, build_question_submitted_card, build_search_card,
 };
 use super::modals::{
     FIELD_BODY, FIELD_CATEGORY, FIELD_REJECT_REASON, FIELD_SHOW_NAME, FIELD_TAGS, FIELD_TITLE,
@@ -30,7 +30,8 @@ use super::modals::{
 use super::{
     QA_CUSTOM_ID_PREFIX, notify_author_answer_accepted, notify_author_answer_moderated,
     notify_author_question_moderated, post_answer_mod_alert, post_question_mod_alert,
-    resolve_public_author_label, sync_answer_mod_alert, sync_question_mod_alert,
+    resolve_public_author_label, sync_answer_forum_message, sync_answer_mod_alert,
+    sync_question_and_answers_forum, sync_question_forum_post, sync_question_mod_alert,
 };
 
 /// Global persistent dispatcher for all `qa:*` component and modal interactions.
@@ -640,11 +641,16 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         )
         .await
         {
-            Ok(outcome) => match outcome.current_vote {
-                Some(1) => format!("👍 Upvoted! Score is now **{}**.", outcome.new_score),
-                Some(-1) => format!("👎 Downvoted. Score is now **{}**.", outcome.new_score),
-                _ => format!("Vote removed. Score is now **{}**.", outcome.new_score),
-            },
+            Ok(outcome) => {
+                let _ =
+                    sync_question_forum_post(&ctx.http, Some(&ctx.cache), &state.pool, gid, qid)
+                        .await;
+                match outcome.current_vote {
+                    Some(1) => format!("👍 Upvoted! Score is now **{}**.", outcome.new_score),
+                    Some(-1) => format!("👎 Downvoted. Score is now **{}**.", outcome.new_score),
+                    _ => format!("Vote removed. Score is now **{}**.", outcome.new_score),
+                }
+            }
             Err(err) => format!("⚠️ {err}"),
         };
         let card = render_question_detail(ctx, state, gid, qid, uid, false, Some(&notice)).await;
@@ -682,20 +688,25 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         )
         .await
         {
-            Ok(outcome) => match outcome.current_vote {
-                Some(1) => format!(
-                    "👍 Upvoted Answer #{aid}! Score is now **{}**.",
-                    outcome.new_score
-                ),
-                Some(-1) => format!(
-                    "👎 Downvoted Answer #{aid}. Score is now **{}**.",
-                    outcome.new_score
-                ),
-                _ => format!(
-                    "Removed vote on Answer #{aid}. Score is now **{}**.",
-                    outcome.new_score
-                ),
-            },
+            Ok(outcome) => {
+                let _ =
+                    sync_answer_forum_message(&ctx.http, Some(&ctx.cache), &state.pool, gid, aid)
+                        .await;
+                match outcome.current_vote {
+                    Some(1) => format!(
+                        "👍 Upvoted Answer #{aid}! Score is now **{}**.",
+                        outcome.new_score
+                    ),
+                    Some(-1) => format!(
+                        "👎 Downvoted Answer #{aid}. Score is now **{}**.",
+                        outcome.new_score
+                    ),
+                    _ => format!(
+                        "Removed vote on Answer #{aid}. Score is now **{}**.",
+                        outcome.new_score
+                    ),
+                }
+            }
             Err(err) => format!("⚠️ {err}"),
         };
         let card = render_question_detail(ctx, state, gid, qid, uid, false, Some(&notice)).await;
@@ -713,6 +724,14 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let _ = comp.defer(&ctx.http).await;
         let notice = match qa::accept_answer(&state.pool, gid, qid, aid, uid).await {
             Ok(answer) => {
+                let _ = sync_question_and_answers_forum(
+                    &ctx.http,
+                    Some(&ctx.cache),
+                    &state.pool,
+                    gid,
+                    qid,
+                )
+                .await;
                 if let Ok(Some(q)) = qa::get_question(&state.pool, gid, qid).await {
                     notify_author_answer_accepted(&ctx.http, &q, &answer).await;
                 }
@@ -737,6 +756,9 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let notice = match qa::set_question_attribution(&state.pool, gid, qid, uid, show_name).await
         {
             Ok(_) => {
+                let _ =
+                    sync_question_forum_post(&ctx.http, Some(&ctx.cache), &state.pool, gid, qid)
+                        .await;
                 if show_name {
                     "👤 Your display name is now shown on this question.".to_string()
                 } else {
@@ -761,6 +783,9 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let _ = comp.defer(&ctx.http).await;
         match qa::set_answer_attribution(&state.pool, gid, aid, uid, show_name).await {
             Ok(ans) => {
+                let _ =
+                    sync_answer_forum_message(&ctx.http, Some(&ctx.cache), &state.pool, gid, aid)
+                        .await;
                 if let Ok(Some(q)) = qa::get_question(&state.pool, gid, ans.question_id).await {
                     let card = build_answer_submitted_card(&q, &ans);
                     edit_comp_deferred(&ctx.http, comp, card).await;
@@ -775,6 +800,137 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 .await;
             }
         }
+        return;
+    }
+
+    // Public Discord Forum card buttons (vote on question/answer, accept answer)
+    if let Some(rest) = cid.strip_prefix(FORUM_VOTE_Q_PREFIX) {
+        let Some((qid_str, val_str)) = rest.split_once(':') else {
+            return;
+        };
+        let (Ok(qid), Ok(value)) = (qid_str.parse::<i64>(), val_str.parse::<i64>()) else {
+            return;
+        };
+        let _ = comp.defer_ephemeral(&ctx.http).await;
+        let (accent, title, msg) = match qa::cast_vote(
+            &state.pool,
+            gid,
+            uid,
+            VoteTarget::Question,
+            qid,
+            value,
+            || state.check_qa_vote_flip_allowed(uid, "question", qid),
+        )
+        .await
+        {
+            Ok(outcome) => {
+                let _ =
+                    sync_question_forum_post(&ctx.http, Some(&ctx.cache), &state.pool, gid, qid)
+                        .await;
+                let text = match outcome.current_vote {
+                    Some(1) => format!(
+                        "👍 Upvoted Question #{qid}! Score is now **{}**.",
+                        outcome.new_score
+                    ),
+                    Some(-1) => format!(
+                        "👎 Downvoted Question #{qid}. Score is now **{}**.",
+                        outcome.new_score
+                    ),
+                    _ => format!(
+                        "Removed your vote on Question #{qid}. Score is now **{}**.",
+                        outcome.new_score
+                    ),
+                };
+                (Color::DARK_GREEN, "Vote Recorded", text)
+            }
+            Err(err) => (Color::GOLD, "Couldn't Record Vote", err.to_string()),
+        };
+        edit_comp_deferred(&ctx.http, comp, build_info_card(accent, title, msg)).await;
+        return;
+    }
+
+    if let Some(rest) = cid.strip_prefix(FORUM_VOTE_A_PREFIX) {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 {
+            return;
+        }
+        let (Ok(_qid), Ok(aid), Ok(value)) = (
+            parts[0].parse::<i64>(),
+            parts[1].parse::<i64>(),
+            parts[2].parse::<i64>(),
+        ) else {
+            return;
+        };
+        let _ = comp.defer_ephemeral(&ctx.http).await;
+        let (accent, title, msg) = match qa::cast_vote(
+            &state.pool,
+            gid,
+            uid,
+            VoteTarget::Answer,
+            aid,
+            value,
+            || state.check_qa_vote_flip_allowed(uid, "answer", aid),
+        )
+        .await
+        {
+            Ok(outcome) => {
+                let _ =
+                    sync_answer_forum_message(&ctx.http, Some(&ctx.cache), &state.pool, gid, aid)
+                        .await;
+                let text = match outcome.current_vote {
+                    Some(1) => format!(
+                        "👍 Upvoted Answer #{aid}! Score is now **{}**.",
+                        outcome.new_score
+                    ),
+                    Some(-1) => format!(
+                        "👎 Downvoted Answer #{aid}. Score is now **{}**.",
+                        outcome.new_score
+                    ),
+                    _ => format!(
+                        "Removed your vote on Answer #{aid}. Score is now **{}**.",
+                        outcome.new_score
+                    ),
+                };
+                (Color::DARK_GREEN, "Vote Recorded", text)
+            }
+            Err(err) => (Color::GOLD, "Couldn't Record Vote", err.to_string()),
+        };
+        edit_comp_deferred(&ctx.http, comp, build_info_card(accent, title, msg)).await;
+        return;
+    }
+
+    if let Some(rest) = cid.strip_prefix(FORUM_ACCEPT_PREFIX) {
+        let Some((qid_str, aid_str)) = rest.split_once(':') else {
+            return;
+        };
+        let (Ok(qid), Ok(aid)) = (qid_str.parse::<i64>(), aid_str.parse::<i64>()) else {
+            return;
+        };
+        let _ = comp.defer_ephemeral(&ctx.http).await;
+        let (accent, title, msg) = match qa::accept_answer(&state.pool, gid, qid, aid, uid).await {
+            Ok(answer) => {
+                let _ = sync_question_and_answers_forum(
+                    &ctx.http,
+                    Some(&ctx.cache),
+                    &state.pool,
+                    gid,
+                    qid,
+                )
+                .await;
+                if let Ok(Some(q)) = qa::get_question(&state.pool, gid, qid).await {
+                    notify_author_answer_accepted(&ctx.http, &q, &answer).await;
+                }
+                (
+                    Color::DARK_GREEN,
+                    "Answer Accepted",
+                    format!(
+                        "✅ Marked Answer #{aid} as the accepted solution and updated this Forum post!"
+                    ),
+                )
+            }
+            Err(err) => (Color::GOLD, "Couldn't Accept Answer", err.to_string()),
+        };
+        edit_comp_deferred(&ctx.http, comp, build_info_card(accent, title, msg)).await;
     }
 }
 
@@ -902,7 +1058,20 @@ async fn handle_staff_mod_button(
                         CreateAllowedMentions::new(),
                     )
                     .await;
-                    notify_author_question_moderated(&ctx.http, &updated, "approved", None).await;
+                    let _ = sync_question_forum_post(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        &state.pool,
+                        gid,
+                        updated.id,
+                    )
+                    .await;
+                    let refreshed = qa::get_question(&state.pool, gid, updated.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(updated);
+                    notify_author_question_moderated(&ctx.http, &refreshed, "approved", None).await;
                 }
                 Err(err) => {
                     reply_comp_ephemeral(
@@ -1004,8 +1173,33 @@ async fn handle_staff_mod_button(
                         CreateAllowedMentions::new(),
                     )
                     .await;
+                    let _ = sync_answer_forum_message(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        &state.pool,
+                        gid,
+                        updated.id,
+                    )
+                    .await;
+                    let _ = sync_question_forum_post(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        &state.pool,
+                        gid,
+                        parent_q.id,
+                    )
+                    .await;
+                    let refreshed_q = qa::get_question(&state.pool, gid, parent_q.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(parent_q);
                     notify_author_answer_moderated(
-                        &ctx.http, &parent_q, &updated, "approved", None,
+                        &ctx.http,
+                        &refreshed_q,
+                        &updated,
+                        "approved",
+                        None,
                     )
                     .await;
                 }

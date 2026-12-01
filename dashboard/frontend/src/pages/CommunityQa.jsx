@@ -25,7 +25,7 @@ const PAGE_SIZE = 25;
 function CommunityQa({ user }) {
   const toast = useToast();
   const { openDossier } = useDossier();
-  const { textChannels, roles } = useGuildMetadata();
+  const { textChannels, forumChannels, roles } = useGuildMetadata();
 
   const caps = user?.capabilities;
   const canModerate = !caps || caps.is_admin || caps.is_moderator;
@@ -225,6 +225,25 @@ function CommunityQa({ user }) {
       ]);
     } catch (err) {
       toast.error(err.message || 'Failed to update tags.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncForum = async (question) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/qa/questions/${question.id}/sync-forum`, {
+        method: 'POST',
+      });
+      toast.success(
+        question.forum_thread_id
+          ? `Refreshed Discord Forum post for Question #${question.id}.`
+          : `Published Question #${question.id} to Discord Forum.`
+      );
+      await Promise.all([loadQuestions(), openQuestionDetail(question.id)]);
+    } catch (err) {
+      toast.error(err.message || 'Failed to sync question to Discord Forum.');
     } finally {
       setBusy(false);
     }
@@ -775,6 +794,7 @@ function CommunityQa({ user }) {
           <QaTaxonomyTab
             categories={categories}
             tags={tags}
+            forumChannels={forumChannels}
             isAdmin={isAdmin}
             busy={busy}
             onCreateCategory={handleCreateCategory}
@@ -790,6 +810,7 @@ function CommunityQa({ user }) {
           <QaSettingsTab
             settings={settings}
             textChannels={textChannels}
+            forumChannels={forumChannels}
             roles={roles}
             busy={busy}
             onSaveSettings={handleSaveSettings}
@@ -814,6 +835,7 @@ function CommunityQa({ user }) {
         }
         onCloseQuestion={(q) => setCloseTarget(q)}
         onSaveTags={handleSaveQuestionTags}
+        onSyncForum={handleSyncForum}
         onApproveAnswer={(ans) => handleModerateAnswer(ans, 'approved')}
         onRejectAnswer={(ans) =>
           setRejectTarget({

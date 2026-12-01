@@ -35,6 +35,7 @@ export function GuildMetadataProvider({ enabled, botOnline, children }) {
     const roleMap = new Map(roles.map((r) => [r.id, r]));
 
     const textChannels = channels.filter((c) => c.kind === 'text' || c.kind === 'news');
+    const forumChannels = channels.filter((c) => c.kind === 'forum');
     const categories = channels.filter((c) => c.kind === 'category');
 
     const getChannel = (id) => (id ? channelMap.get(String(id)) || null : null);
@@ -57,6 +58,7 @@ export function GuildMetadataProvider({ enabled, botOnline, children }) {
       guildName: metadata?.guild_name || null,
       channels,
       textChannels,
+      forumChannels,
       categories,
       roles,
       getChannel,

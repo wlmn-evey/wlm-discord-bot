@@ -66,6 +66,9 @@ pub async fn find_stale_unanswered_questions(
             q.internal_close_note,
             q.mod_alert_channel_id,
             q.mod_alert_message_id,
+            q.forum_channel_id,
+            q.forum_thread_id,
+            q.forum_starter_message_id,
             q.created_at,
             q.updated_at
         FROM qa_questions q

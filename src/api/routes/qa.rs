@@ -11,7 +11,8 @@ use tracing::{info, warn};
 use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, StaffAuth, StaffSession};
 use crate::bot::qa::{
     notify_author_answer_moderated, notify_author_question_moderated, post_qa_hub_panel,
-    sync_answer_mod_alert, sync_question_mod_alert,
+    sync_answer_forum_message, sync_answer_mod_alert, sync_question_and_answers_forum,
+    sync_question_forum_post, sync_question_mod_alert,
 };
 use crate::db;
 use crate::db::qa::{
@@ -152,11 +153,25 @@ pub struct UpdateQuestionTagsRequest {
     pub tag_ids: Vec<i64>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateCategoryRequest {
     pub name: String,
     pub description: Option<String>,
     pub display_order: Option<i64>,
+    #[serde(default)]
+    pub forum_channel_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,6 +180,8 @@ pub struct UpdateCategoryRequest {
     pub description: Option<Option<String>>,
     pub display_order: Option<i64>,
     pub enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub forum_channel_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,6 +195,12 @@ pub struct UpdateQaSettingsRequest {
     pub mod_alert_channel_id: Option<String>,
     pub helper_channel_id: Option<String>,
     pub helper_role_id: Option<String>,
+    #[serde(default)]
+    pub default_forum_channel_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub forum_sync_enabled: bool,
+    #[serde(default = "default_true")]
+    pub forum_auto_archive_on_close: bool,
     pub escalation_enabled: bool,
     pub xp_awards_enabled: bool,
     pub xp_accepted_answer: i64,
@@ -245,12 +268,19 @@ pub async fn update_qa_settings(
         parse_optional_snowflake(payload.helper_channel_id.as_deref(), "helper_channel_id")?;
     let helper_role_id =
         parse_optional_snowflake(payload.helper_role_id.as_deref(), "helper_role_id")?;
+    let default_forum_channel_id = parse_optional_snowflake(
+        payload.default_forum_channel_id.as_deref(),
+        "default_forum_channel_id",
+    )?;
 
     let update = QaSettingsUpdate {
         enabled: payload.enabled,
         mod_alert_channel_id,
         helper_channel_id,
         helper_role_id,
+        default_forum_channel_id,
+        forum_sync_enabled: payload.forum_sync_enabled,
+        forum_auto_archive_on_close: payload.forum_auto_archive_on_close,
         escalation_enabled: payload.escalation_enabled,
         xp_awards_enabled: payload.xp_awards_enabled,
         xp_accepted_answer: payload.xp_accepted_answer,
@@ -528,29 +558,45 @@ pub async fn moderate_qa_question(
         .await
         .unwrap_or_default();
 
+    let mut final_question = updated;
     if let Some(handle) = state.discord_handle().await {
         let mod_label = format!("{} (Dashboard)", staff.display_name);
         sync_question_mod_alert(
             &handle.http,
             Some(&handle.cache),
             guild_id,
-            &updated,
+            &final_question,
             &tags,
             &mod_label,
         )
         .await;
+        if final_question.status == "approved" {
+            let _ = sync_question_forum_post(
+                &handle.http,
+                Some(&handle.cache),
+                &state.pool,
+                guild_id,
+                final_question.id,
+            )
+            .await;
+            if let Ok(Some(refreshed)) =
+                qa::get_question(&state.pool, guild_id, final_question.id).await
+            {
+                final_question = refreshed;
+            }
+        }
         notify_author_question_moderated(
             &handle.http,
-            &updated,
-            &updated.status,
+            &final_question,
+            &final_question.status,
             payload.reason.as_deref(),
         )
         .await;
     }
 
-    let author_name = resolve_member_display_name(&state, guild_id, updated.author_id).await;
+    let author_name = resolve_member_display_name(&state, guild_id, final_question.author_id).await;
     Ok(Json(StaffQuestionDto {
-        question: updated,
+        question: final_question,
         author_name,
         tags,
     }))
@@ -604,6 +650,14 @@ pub async fn close_qa_question(
             &mod_label,
         )
         .await;
+        let _ = sync_question_and_answers_forum(
+            &handle.http,
+            Some(&handle.cache),
+            &state.pool,
+            guild_id,
+            updated.id,
+        )
+        .await;
         notify_author_question_moderated(
             &handle.http,
             &updated,
@@ -646,7 +700,83 @@ pub async fn update_qa_question_tags(
     )
     .await;
 
+    if let Some(handle) = state.discord_handle().await {
+        let _ = sync_question_forum_post(
+            &handle.http,
+            Some(&handle.cache),
+            &state.pool,
+            guild_id,
+            question_id,
+        )
+        .await;
+    }
+
     Ok(Json(QaTagsResponse { tags }))
+}
+
+pub async fn sync_qa_question_forum(
+    ModeratorAuth(staff): ModeratorAuth,
+    State(state): State<AppState>,
+    Path(question_id): Path<i64>,
+) -> Result<Json<StaffQuestionDto>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let Some(handle) = state.discord_handle().await else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Bot is not connected to Discord yet.",
+        ));
+    };
+
+    let existing = qa::get_question(&state.pool, guild_id, question_id)
+        .await
+        .map_err(map_qa_error)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Question not found."))?;
+    if existing.status != "approved" && existing.status != "closed" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Only approved or closed questions can be synced to a Discord Forum.",
+        ));
+    }
+
+    let thread_id = sync_question_and_answers_forum(
+        &handle.http,
+        Some(&handle.cache),
+        &state.pool,
+        guild_id,
+        question_id,
+    )
+    .await
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "No Q&A Forum channel is configured (or Forum sync is disabled). Configure a Forum channel in Q&A Settings or on this Category first.",
+        )
+    })?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_forum_sync",
+        None,
+        Some(thread_id),
+        staff_actor_id(&staff),
+        &format!("Synced Q&A question #{question_id} to Discord Forum thread {thread_id}"),
+    )
+    .await;
+
+    let refreshed = qa::get_question(&state.pool, guild_id, question_id)
+        .await
+        .map_err(map_qa_error)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Question not found."))?;
+    let tags = qa::list_tags_for_question(&state.pool, guild_id, question_id)
+        .await
+        .unwrap_or_default();
+    let author_name = resolve_member_display_name(&state, guild_id, refreshed.author_id).await;
+    Ok(Json(StaffQuestionDto {
+        question: refreshed,
+        author_name,
+        tags,
+    }))
 }
 
 pub async fn moderate_qa_answer(
@@ -695,9 +825,10 @@ pub async fn moderate_qa_answer(
     )
     .await;
 
+    let mut final_answer = updated;
     if let Some(handle) = state.discord_handle().await
-        && let Ok(Some(parent_q)) =
-            qa::get_question(&state.pool, guild_id, updated.question_id).await
+        && let Ok(Some(mut parent_q)) =
+            qa::get_question(&state.pool, guild_id, final_answer.question_id).await
     {
         let mod_label = format!("{} (Dashboard)", staff.display_name);
         sync_answer_mod_alert(
@@ -705,23 +836,51 @@ pub async fn moderate_qa_answer(
             Some(&handle.cache),
             guild_id,
             &parent_q,
-            &updated,
+            &final_answer,
             &mod_label,
         )
         .await;
+        if final_answer.status == "approved" {
+            let _ = sync_answer_forum_message(
+                &handle.http,
+                Some(&handle.cache),
+                &state.pool,
+                guild_id,
+                final_answer.id,
+            )
+            .await;
+            let _ = sync_question_forum_post(
+                &handle.http,
+                Some(&handle.cache),
+                &state.pool,
+                guild_id,
+                parent_q.id,
+            )
+            .await;
+            if let Ok(Some(refreshed_a)) =
+                qa::get_answer(&state.pool, guild_id, final_answer.id).await
+            {
+                final_answer = refreshed_a;
+            }
+            if let Ok(Some(refreshed_q)) =
+                qa::get_question(&state.pool, guild_id, parent_q.id).await
+            {
+                parent_q = refreshed_q;
+            }
+        }
         notify_author_answer_moderated(
             &handle.http,
             &parent_q,
-            &updated,
-            &updated.status,
+            &final_answer,
+            &final_answer.status,
             payload.reason.as_deref(),
         )
         .await;
     }
 
-    let author_name = resolve_member_display_name(&state, guild_id, updated.author_id).await;
+    let author_name = resolve_member_display_name(&state, guild_id, final_answer.author_id).await;
     Ok(Json(StaffAnswerDto {
-        answer: updated,
+        answer: final_answer,
         author_name,
     }))
 }
@@ -745,12 +904,15 @@ pub async fn create_qa_category(
     Json(payload): Json<CreateCategoryRequest>,
 ) -> Result<(StatusCode, Json<QaCategoryRow>), ApiError> {
     let guild_id = require_guild_id(&state)?;
+    let forum_channel_id =
+        parse_optional_snowflake(payload.forum_channel_id.as_deref(), "forum_channel_id")?;
     let created = qa::create_category(
         &state.pool,
         guild_id,
         &payload.name,
         payload.description.as_deref(),
         payload.display_order.unwrap_or(0),
+        forum_channel_id,
         staff_actor_id(&staff),
     )
     .await
@@ -778,6 +940,13 @@ pub async fn update_qa_category(
 ) -> Result<Json<QaCategoryRow>, ApiError> {
     let guild_id = require_guild_id(&state)?;
     let desc_ref = payload.description.as_ref().map(|inner| inner.as_deref());
+    let forum_channel_patch = match &payload.forum_channel_id {
+        None => None,
+        Some(inner) => Some(parse_optional_snowflake(
+            inner.as_deref(),
+            "forum_channel_id",
+        )?),
+    };
     let updated = qa::update_category(
         &state.pool,
         guild_id,
@@ -786,6 +955,7 @@ pub async fn update_qa_category(
         desc_ref,
         payload.display_order,
         payload.enabled,
+        forum_channel_patch,
     )
     .await
     .map_err(map_qa_error)?;

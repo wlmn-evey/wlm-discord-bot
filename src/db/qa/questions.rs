@@ -28,6 +28,7 @@ macro_rules! question_select_sql {
             "q.accepted_answer_id, q.escalation_level, q.moderated_by, q.moderated_at, ",
             "q.moderation_reason, q.closed_at, q.closed_by, q.close_reason, ",
             "q.internal_close_note, q.mod_alert_channel_id, q.mod_alert_message_id, ",
+            "q.forum_channel_id, q.forum_thread_id, q.forum_starter_message_id, ",
             "q.created_at, q.updated_at ",
             "FROM qa_questions q INNER JOIN qa_categories c ON c.id = q.category_id ",
             $suffix
@@ -625,6 +626,33 @@ pub async fn set_question_mod_alert_message(
     )
     .bind(channel_id as i64)
     .bind(message_id as i64)
+    .bind(question_id)
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_question_forum_post(
+    pool: &PgPool,
+    guild_id: u64,
+    question_id: i64,
+    forum_channel_id: u64,
+    forum_thread_id: u64,
+    forum_starter_message_id: u64,
+) -> QaResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE qa_questions
+        SET forum_channel_id = $1,
+            forum_thread_id = $2,
+            forum_starter_message_id = $3
+        WHERE id = $4 AND guild_id = $5
+        "#,
+    )
+    .bind(forum_channel_id as i64)
+    .bind(forum_thread_id as i64)
+    .bind(forum_starter_message_id as i64)
     .bind(question_id)
     .bind(guild_id as i64)
     .execute(pool)

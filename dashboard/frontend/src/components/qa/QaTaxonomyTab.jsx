@@ -5,6 +5,7 @@ import ConfirmDialog from '../ConfirmDialog';
 export default function QaTaxonomyTab({
   categories,
   tags,
+  forumChannels,
   isAdmin,
   busy,
   onCreateCategory,
@@ -16,8 +17,11 @@ export default function QaTaxonomyTab({
   const [catName, setCatName] = useState('');
   const [catDesc, setCatDesc] = useState('');
   const [catOrder, setCatOrder] = useState('0');
+  const [catForumId, setCatForumId] = useState('');
   const [tagName, setTagName] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
+
+  const forumNameById = new Map((forumChannels || []).map((ch) => [String(ch.id), ch.name]));
 
   const handleAddCategory = async (e) => {
     e.preventDefault();
@@ -26,11 +30,13 @@ export default function QaTaxonomyTab({
       name: catName.trim(),
       description: catDesc.trim() || null,
       display_order: Number(catOrder) || 0,
+      forum_channel_id: catForumId || null,
     });
     if (ok) {
       setCatName('');
       setCatDesc('');
       setCatOrder('0');
+      setCatForumId('');
     }
   };
 
@@ -74,15 +80,30 @@ export default function QaTaxonomyTab({
                 className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <input
                 type="text"
                 maxLength={200}
                 value={catDesc}
                 onChange={(e) => setCatDesc(e.target.value)}
                 placeholder="Short description shown in Discord dropdown (optional)"
-                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="flex-1 min-w-[200px] rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
+              {(forumChannels || []).length > 0 && (
+                <select
+                  value={catForumId}
+                  onChange={(e) => setCatForumId(e.target.value)}
+                  title="Optional Discord Forum override for this category"
+                  className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  <option value="">Default Q&amp;A Forum</option>
+                  {(forumChannels || []).map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      Forum: #{ch.name}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="submit"
                 disabled={busy || !catName.trim()}
@@ -121,10 +142,38 @@ export default function QaTaxonomyTab({
                   )}
                   <p className="text-xs text-gray-500 mt-1">
                     {cat.question_count} question{cat.question_count === 1 ? '' : 's'} · order {cat.display_order}
+                    {cat.forum_channel_id && (
+                      <>
+                        {' · '}
+                        <span className="text-indigo-300">
+                          Forum: #{forumNameById.get(String(cat.forum_channel_id)) || cat.forum_channel_id}
+                        </span>
+                      </>
+                    )}
                   </p>
                 </div>
                 {isAdmin && (
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {(forumChannels || []).length > 0 && (
+                      <select
+                        disabled={busy}
+                        value={cat.forum_channel_id || ''}
+                        onChange={(e) =>
+                          onUpdateCategory(cat.id, {
+                            forum_channel_id: e.target.value || null,
+                          })
+                        }
+                        title="Discord Forum channel override for this category"
+                        className="rounded-md text-xs bg-gray-900 border border-gray-700 px-2 py-1 text-gray-200 max-w-[150px]"
+                      >
+                        <option value="">Default Forum</option>
+                        {(forumChannels || []).map((ch) => (
+                          <option key={ch.id} value={ch.id}>
+                            #{ch.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                     <button
                       type="button"
                       disabled={busy}

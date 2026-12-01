@@ -34,6 +34,10 @@ pub const VOTE_ANS_PICK_PREFIX: &str = "qa:vote_ans_pick:";
 pub const MOD_Q_PREFIX: &str = "qa:mod:q:";
 pub const MOD_A_PREFIX: &str = "qa:mod:a:";
 
+pub const FORUM_VOTE_Q_PREFIX: &str = "qa:fvote:q:";
+pub const FORUM_VOTE_A_PREFIX: &str = "qa:fvote:a:";
+pub const FORUM_ACCEPT_PREFIX: &str = "qa:faccept:";
+
 pub const LIST_PAGE_SIZE: i64 = 8;
 
 /// Permanent Q&A Hub panel posted via `/setup-qa-panel` or the Staff Dashboard.
@@ -1018,6 +1022,164 @@ pub fn build_mod_alert_answer_resolved<'a>(
             )),
             divider(),
             text(safe_v2_text(&answer.body, 2_400)),
+        ],
+    )]
+}
+
+/// Public Discord Forum starter card for an approved/closed Q&A question.
+/// Keeps anonymous-by-default attribution while offering inline vote + anonymous/official answer buttons.
+pub fn build_forum_question_card<'a>(
+    question: &QaQuestionRow,
+    tags: &[QaTagRow],
+    author_label: &str,
+    accepted_preview: Option<(&str, &str)>,
+) -> Vec<CreateComponent<'a>> {
+    let is_closed = question.status == "closed";
+    let accent = if is_closed {
+        Color::DARK_GREY
+    } else if question.accepted_answer_id.is_some() {
+        Color::DARK_GREEN
+    } else {
+        Color::BLURPLE
+    };
+
+    let status_label = if is_closed {
+        "🔒 Closed"
+    } else if question.accepted_answer_id.is_some() {
+        "✅ Answered"
+    } else {
+        "🟢 Open"
+    };
+
+    let mut children: Vec<CreateContainerComponent<'a>> = vec![
+        text(format!("## {}", truncate_chars(&question.title, 200))),
+        text(format!(
+            "-# Question #{id} · {status_label} · **{cat}**{tags}\n\
+             -# Asked by **{author_label}** · ▲ {votes} · 💬 {answers} official answer{ans_s}",
+            id = question.id,
+            cat = truncate_chars(&question.category_name, 60),
+            tags = format_tags_inline(tags),
+            votes = question.vote_score,
+            answers = question.answer_count,
+            ans_s = if question.answer_count == 1 { "" } else { "s" },
+        )),
+        divider(),
+        text(safe_v2_text(&question.body, 2_800)),
+    ];
+
+    if let Some((acc_author, acc_body)) = accepted_preview {
+        children.push(divider());
+        children.push(text(format!(
+            "### ✅ Accepted Answer *(by {acc_author})*\n{}",
+            safe_v2_text(&truncate_chars(acc_body, 600), 650)
+        )));
+    }
+
+    if is_closed {
+        let reason = question
+            .close_reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Closed by staff.");
+        children.push(divider());
+        children.push(text(format!(
+            "🔒 **This question is closed:** {}",
+            truncate_chars(reason, 300)
+        )));
+    } else {
+        children.push(divider());
+        children.push(text(
+            "-# 💬 Reply in this thread to discuss openly, or click **Submit Answer** below to submit an anonymous or official answer.",
+        ));
+    }
+
+    let up_btn = CreateButton::new(format!("{FORUM_VOTE_Q_PREFIX}{}:1", question.id))
+        .label(format!("Upvote ({})", question.vote_score))
+        .emoji(unicode_emoji("👍"))
+        .style(ButtonStyle::Secondary)
+        .disabled(is_closed);
+    let down_btn = CreateButton::new(format!("{FORUM_VOTE_Q_PREFIX}{}:-1", question.id))
+        .label("Downvote")
+        .emoji(unicode_emoji("👎"))
+        .style(ButtonStyle::Secondary)
+        .disabled(is_closed);
+    let answer_btn = CreateButton::new(format!("{ANSWER_BTN_PREFIX}{}", question.id))
+        .label("Submit Answer")
+        .emoji(unicode_emoji("✍️"))
+        .style(ButtonStyle::Primary)
+        .disabled(is_closed);
+    let hub_btn = CreateButton::new(HUB_BTN_BROWSE)
+        .label("Q&A Hub")
+        .emoji(unicode_emoji("📚"))
+        .style(ButtonStyle::Secondary);
+
+    children.push(button_row(vec![up_btn, down_btn, answer_btn, hub_btn]));
+
+    vec![container(accent, children)]
+}
+
+/// Public Discord Forum answer card posted by the bot inside a question's Forum thread
+/// once an official/anonymous answer is approved by staff.
+pub fn build_forum_answer_card<'a>(
+    question: &QaQuestionRow,
+    answer: &QaAnswerRow,
+    author_label: &str,
+) -> Vec<CreateComponent<'a>> {
+    let is_closed = question.status == "closed";
+    let accent = if answer.is_accepted {
+        Color::DARK_GREEN
+    } else {
+        Color::BLURPLE
+    };
+    let heading = if answer.is_accepted {
+        format!("### ✅ Accepted Official Answer · #{}", answer.id)
+    } else {
+        format!("### 💡 Official Answer · #{}", answer.id)
+    };
+
+    let mut buttons = vec![
+        CreateButton::new(format!(
+            "{FORUM_VOTE_A_PREFIX}{}:{}:1",
+            question.id, answer.id
+        ))
+        .label(format!("Upvote ({})", answer.vote_score))
+        .emoji(unicode_emoji("👍"))
+        .style(ButtonStyle::Secondary)
+        .disabled(is_closed),
+        CreateButton::new(format!(
+            "{FORUM_VOTE_A_PREFIX}{}:{}:-1",
+            question.id, answer.id
+        ))
+        .label("Downvote")
+        .emoji(unicode_emoji("👎"))
+        .style(ButtonStyle::Secondary)
+        .disabled(is_closed),
+    ];
+
+    if !answer.is_accepted && !is_closed {
+        buttons.push(
+            CreateButton::new(format!(
+                "{FORUM_ACCEPT_PREFIX}{}:{}",
+                question.id, answer.id
+            ))
+            .label("Accept Answer")
+            .emoji(unicode_emoji("✅"))
+            .style(ButtonStyle::Success),
+        );
+    }
+
+    vec![container(
+        accent,
+        vec![
+            text(heading),
+            text(format!(
+                "-# By **{author_label}** · ▲ {} · Question #{}",
+                answer.vote_score, question.id
+            )),
+            divider(),
+            text(safe_v2_text(&answer.body, 3_000)),
+            divider(),
+            button_row(buttons),
         ],
     )]
 }

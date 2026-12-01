@@ -1,5 +1,6 @@
 pub mod cards;
 pub mod commands;
+pub mod forum;
 pub mod interactions;
 pub mod modals;
 pub mod workers;
@@ -18,6 +19,10 @@ use crate::state::AppState;
 pub const QA_CUSTOM_ID_PREFIX: &str = "qa:";
 
 pub use commands::{post_qa_hub_panel, qa, setup_qa_panel};
+pub use forum::{
+    forum_thread_url, sync_answer_forum_message, sync_question_and_answers_forum,
+    sync_question_forum_post,
+};
 pub use interactions::handle_qa_interaction;
 pub use workers::{
     spawn_qa_counter_reconciliation_task, spawn_qa_stale_escalation_task, spawn_qa_xp_award_task,
@@ -225,16 +230,28 @@ pub async fn notify_author_question_moderated(
     };
 
     let (accent, heading, body) = match new_status {
-        "approved" => (
-            Color::DARK_GREEN,
-            "### ✅ Your Q&A Question Was Approved",
-            format!(
-                "Your question **{}** (`#{}`) is now live in the community Q&A!\n\n\
-                 -# You can check replies or adjust your name visibility anytime with `/qa mine`.",
-                truncate_chars(&question.title, 180),
-                question.id
-            ),
-        ),
+        "approved" => {
+            let forum_line = question
+                .forum_thread_id
+                .and_then(from_db_id)
+                .map(|tid| {
+                    format!(
+                        "\n\n📌 **Forum post:** {}",
+                        forum::forum_thread_url(question.guild_id as u64, tid.get())
+                    )
+                })
+                .unwrap_or_default();
+            (
+                Color::DARK_GREEN,
+                "### ✅ Your Q&A Question Was Approved",
+                format!(
+                    "Your question **{}** (`#{}`) is now live in the community Q&A!{forum_line}\n\n\
+                     -# You can check replies or adjust your name visibility anytime with `/qa mine`.",
+                    truncate_chars(&question.title, 180),
+                    question.id
+                ),
+            )
+        }
         "rejected" => {
             let feedback = reason
                 .map(str::trim)
@@ -298,15 +315,27 @@ pub async fn notify_author_answer_moderated(
     };
 
     let (accent, heading, body) = match new_status {
-        "approved" => (
-            Color::DARK_GREEN,
-            "### ✅ Your Q&A Answer Was Approved",
-            format!(
-                "Your answer to **{}** (`#{}`) is now live in the community Q&A! Thank you for sharing your perspective.",
-                truncate_chars(&question.title, 180),
-                question.id
-            ),
-        ),
+        "approved" => {
+            let forum_line = question
+                .forum_thread_id
+                .and_then(from_db_id)
+                .map(|tid| {
+                    format!(
+                        "\n\n📌 **Forum post:** {}",
+                        forum::forum_thread_url(question.guild_id as u64, tid.get())
+                    )
+                })
+                .unwrap_or_default();
+            (
+                Color::DARK_GREEN,
+                "### ✅ Your Q&A Answer Was Approved",
+                format!(
+                    "Your answer to **{}** (`#{}`) is now live in the community Q&A! Thank you for sharing your perspective.{forum_line}",
+                    truncate_chars(&question.title, 180),
+                    question.id
+                ),
+            )
+        }
         "rejected" => {
             let feedback = reason
                 .map(str::trim)
