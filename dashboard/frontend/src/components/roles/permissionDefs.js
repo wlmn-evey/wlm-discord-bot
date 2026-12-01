@@ -4,6 +4,7 @@
  */
 
 export const DISCORD_PERMS = {
+  ADMINISTRATOR: 1n << 3n,
   MANAGE_CHANNELS: 1n << 4n,
   ADD_REACTIONS: 1n << 6n,
   STREAM: 1n << 9n,

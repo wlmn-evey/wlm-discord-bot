@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   CheckCircleIcon,
   ClockIcon,
   ExclamationTriangleIcon,
   PlusIcon,
+  ShieldCheckIcon,
   SparklesIcon,
   TrashIcon,
   UserCircleIcon,
@@ -22,6 +24,7 @@ function MemberDossierDrawer({ user }) {
   const { target, closeDossier, notifyMutation } = useDossier();
   const { getRole } = useGuildMetadata();
   const toast = useToast();
+  const navigate = useNavigate();
 
   const [dossier, setDossier] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -231,29 +234,47 @@ function MemberDossierDrawer({ user }) {
                   </div>
                 </div>
 
-                {dossier.member?.role_ids?.length > 0 && (
+                {dossier.in_guild && (
                   <div>
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
-                      Server Roles
-                    </h3>
-                    <div className="flex flex-wrap gap-1.5">
-                      {dossier.member.role_ids.map((rid) => {
-                        const role = getRole(rid);
-                        const hex = roleColorHex(role?.color);
-                        return (
-                          <span
-                            key={rid}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
-                          >
-                            <span
-                              className="h-2 w-2 rounded-full shrink-0"
-                              style={{ backgroundColor: hex }}
-                            />
-                            {role ? role.name : `Role`}
-                          </span>
-                        );
-                      })}
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+                        Server Roles
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const uid = target.userId;
+                          closeDossier();
+                          navigate(`/roles-permissions?user=${encodeURIComponent(uid)}`);
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-indigo-300 hover:text-indigo-200 transition"
+                      >
+                        <ShieldCheckIcon className="h-3.5 w-3.5" />
+                        Debug Permissions →
+                      </button>
                     </div>
+                    {dossier.member?.role_ids?.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {dossier.member.role_ids.map((rid) => {
+                          const role = getRole(rid);
+                          const hex = roleColorHex(role?.color);
+                          return (
+                            <span
+                              key={rid}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
+                            >
+                              <span
+                                className="h-2 w-2 rounded-full shrink-0"
+                                style={{ backgroundColor: hex }}
+                              />
+                              {role ? role.name : `Role`}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-gray-500 italic">No assigned roles (@everyone only)</p>
+                    )}
                   </div>
                 )}
 

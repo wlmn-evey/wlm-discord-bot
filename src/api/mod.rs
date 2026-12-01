@@ -93,6 +93,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/guild/metadata", get(routes::get_guild_metadata))
         // Roles, Priority Hierarchy & Channel Permissions Matrix
         .route("/roles/matrix", get(routes::get_roles_matrix))
+        .route("/roles/members", get(routes::search_roles_members))
+        .route(
+            "/roles/members/{user_id}/permissions",
+            get(routes::get_member_permissions),
+        )
         .route("/roles/positions", put(routes::update_role_positions))
         .route(
             "/roles/channels/{channel_id}/overwrites/{role_id}",
