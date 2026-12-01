@@ -536,6 +536,37 @@ pub async fn sync_answer_forum_message(
     }
 }
 
+/// Delete a Discord message (either a member's direct Forum reply or a bot-posted answer card)
+/// inside a Q&A Forum thread. Treats `404 Not Found` as already deleted and returns `true` if gone.
+pub async fn delete_forum_answer_message(
+    http: &serenity::Http,
+    thread_id: u64,
+    message_id: u64,
+    reason: &str,
+) -> bool {
+    match ChannelId::new(thread_id)
+        .widen()
+        .delete_message(http, MessageId::new(message_id), Some(reason))
+        .await
+    {
+        Ok(()) => true,
+        Err(serenity::Error::Http(ref err))
+            if err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            true
+        }
+        Err(err) => {
+            warn!(
+                thread_id,
+                message_id,
+                error = %err,
+                "Failed to delete Q&A response message from Discord Forum thread"
+            );
+            false
+        }
+    }
+}
+
 /// Sync a question's Forum starter post AND all of its approved official answers inside the thread,
 /// also backfilling any unrecorded human text replies already present in the Forum thread.
 /// Ideal after accepting/switching the accepted answer or manually syncing from the Staff Dashboard.

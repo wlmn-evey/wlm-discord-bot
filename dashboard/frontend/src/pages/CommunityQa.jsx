@@ -19,12 +19,13 @@ import {
 } from '../components/qa/QaModals';
 import QaTaxonomyTab from '../components/qa/QaTaxonomyTab';
 import QaSettingsTab from '../components/qa/QaSettingsTab';
+import QaResponseModerationModal from '../components/qa/QaResponseModerationModal';
 
 const PAGE_SIZE = 25;
 
 function CommunityQa({ user }) {
   const toast = useToast();
-  const { openDossier } = useDossier();
+  const { openDossier, refreshTick, notifyMutation } = useDossier();
   const { textChannels, forumChannels, roles } = useGuildMetadata();
 
   const caps = user?.capabilities;
@@ -55,6 +56,7 @@ function CommunityQa({ user }) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [rejectTarget, setRejectTarget] = useState(null);
   const [closeTarget, setCloseTarget] = useState(null);
+  const [responseModAction, setResponseModAction] = useState(null);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [syncingForumReplies, setSyncingForumReplies] = useState(false);
@@ -164,12 +166,21 @@ function CommunityQa({ user }) {
     }
   };
 
-  const handleModerateAnswer = async (answer, status, reason = null) => {
+  const handleModerateAnswer = async (
+    answer,
+    status,
+    reason = null,
+    deleteDiscordMessage = false
+  ) => {
     setBusy(true);
     try {
       await apiFetch(`/api/qa/answers/${answer.id}/moderate`, {
         method: 'POST',
-        body: JSON.stringify({ status, reason }),
+        body: JSON.stringify({
+          status,
+          reason,
+          delete_discord_message: Boolean(deleteDiscordMessage),
+        }),
       });
       toast.success(
         status === 'approved'
@@ -185,6 +196,21 @@ function CommunityQa({ user }) {
       toast.error(err.message || 'Failed to moderate answer.');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const openQuestionId = detailData?.question?.id;
+  useEffect(() => {
+    if (refreshTick > 0 && openQuestionId) {
+      openQuestionDetail(openQuestionId);
+    }
+  }, [refreshTick, openQuestionId, openQuestionDetail]);
+
+  const handleResponseModComplete = async (questionId) => {
+    notifyMutation();
+    await Promise.all([loadPending(), loadQuestions()]);
+    if (detailData?.question?.id === questionId) {
+      await openQuestionDetail(questionId);
     }
   };
 
@@ -886,17 +912,25 @@ function CommunityQa({ user }) {
             preview: `Answer #${ans.id}`,
           })
         }
+        onModerateResponseAction={(mode, question, answer) =>
+          setResponseModAction({ mode, question, answer })
+        }
       />
 
       <RejectFeedbackModal
         target={rejectTarget}
         busy={busy}
         onCancel={() => setRejectTarget(null)}
-        onSubmit={(reason) => {
+        onSubmit={(reason, deleteDiscordMessage) => {
           if (rejectTarget.kind === 'question') {
             handleModerateQuestion(rejectTarget.item, 'rejected', reason);
           } else {
-            handleModerateAnswer(rejectTarget.item, 'rejected', reason);
+            handleModerateAnswer(
+              rejectTarget.item,
+              'rejected',
+              reason,
+              deleteDiscordMessage
+            );
           }
         }}
       />
@@ -906,6 +940,12 @@ function CommunityQa({ user }) {
         busy={busy}
         onCancel={() => setCloseTarget(null)}
         onSubmit={handleCloseQuestion}
+      />
+
+      <QaResponseModerationModal
+        action={responseModAction}
+        onClose={() => setResponseModAction(null)}
+        onComplete={handleResponseModComplete}
       />
     </PageGuideLayout>
   );

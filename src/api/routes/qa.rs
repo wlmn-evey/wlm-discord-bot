@@ -1,28 +1,33 @@
 use std::collections::HashMap;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
+use serenity::all::Color;
 use serenity::model::channel::ChannelType;
 use serenity::model::id::{ChannelId, GuildId, UserId};
 use tracing::{info, warn};
 
 use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, StaffAuth, StaffSession};
+use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::qa::{
-    ForumReconcileSummary, notify_author_answer_moderated, notify_author_question_moderated,
-    post_qa_hub_panel, reconcile_all_forum_replies_once, sync_answer_forum_message,
-    sync_answer_mod_alert, sync_question_and_answers_forum, sync_question_forum_post,
-    sync_question_mod_alert,
+    ForumReconcileSummary, delete_forum_answer_message, notify_author_answer_moderated,
+    notify_author_question_moderated, post_qa_hub_panel, reconcile_all_forum_replies_once,
+    sync_answer_forum_message, sync_answer_mod_alert, sync_question_and_answers_forum,
+    sync_question_forum_post, sync_question_mod_alert,
 };
 use crate::db;
 use crate::db::qa::{
-    self, QaAnswerRow, QaCategoryRow, QaError, QaEscalationLogRow, QaPendingAnswerRow,
-    QaPendingCounts, QaQuestionRow, QaSettingsRow, QaSettingsUpdate, QaTagRow, QuestionFilter,
+    self, MOD_REASON_MAX_LEN, QaAnswerRow, QaCategoryRow, QaError, QaEscalationLogRow,
+    QaPendingAnswerRow, QaPendingCounts, QaQuestionRow, QaSettingsRow, QaSettingsUpdate, QaTagRow,
+    QuestionFilter,
 };
-use crate::serde_snowflake::from_db_id;
+use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
 use crate::state::AppState;
 
+use super::flags::format_staff_actor;
 use super::{ActionResultResponse, parse_optional_snowflake};
 
 fn map_qa_error(err: QaError) -> ApiError {
@@ -49,6 +54,13 @@ fn staff_actor_id(staff: &StaffSession) -> u64 {
     staff.user_id.parse::<u64>().unwrap_or(0)
 }
 
+struct AuthorModContext {
+    display_name: String,
+    in_guild: bool,
+    timed_out_until: Option<String>,
+    active_warnings: i64,
+}
+
 async fn resolve_member_display_name(state: &AppState, guild_id: u64, user_id: i64) -> String {
     let Some(uid) = from_db_id(user_id) else {
         return "Unknown".to_string();
@@ -62,6 +74,46 @@ async fn resolve_member_display_name(state: &AppState, guild_id: u64, user_id: i
     format!("User {}", uid.get())
 }
 
+async fn resolve_author_mod_context(
+    state: &AppState,
+    guild_id: u64,
+    user_id: i64,
+) -> AuthorModContext {
+    let Some(uid) = from_db_id(user_id) else {
+        return AuthorModContext {
+            display_name: "Unknown".to_string(),
+            in_guild: false,
+            timed_out_until: None,
+            active_warnings: 0,
+        };
+    };
+    let now_unix = chrono::Utc::now().timestamp();
+    let (display_name, in_guild, timed_out_until) = if let Some(handle) =
+        state.discord_handle().await
+        && let Some(guild) = handle.cache.guild(GuildId::new(guild_id))
+        && let Some(member) = guild.members.get(&UserId::new(uid.get()))
+    {
+        let timed_out = member
+            .communication_disabled_until
+            .filter(|ts| ts.unix_timestamp() > now_unix)
+            .map(|ts| ts.to_rfc3339());
+        (member.display_name().to_string(), true, timed_out)
+    } else {
+        (format!("User {}", uid.get()), false, None)
+    };
+
+    let (_, active_warnings) = db::warnings::count_user_warnings(&state.pool, guild_id, uid.get())
+        .await
+        .unwrap_or((0, 0));
+
+    AuthorModContext {
+        display_name,
+        in_guild,
+        timed_out_until,
+        active_warnings,
+    }
+}
+
 // ── DTOs ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
@@ -69,6 +121,9 @@ pub struct StaffQuestionDto {
     #[serde(flatten)]
     pub question: QaQuestionRow,
     pub author_name: String,
+    pub author_in_guild: bool,
+    pub author_timed_out_until: Option<String>,
+    pub author_active_warnings: i64,
     pub tags: Vec<QaTagRow>,
 }
 
@@ -77,6 +132,9 @@ pub struct StaffAnswerDto {
     #[serde(flatten)]
     pub answer: QaAnswerRow,
     pub author_name: String,
+    pub author_in_guild: bool,
+    pub author_timed_out_until: Option<String>,
+    pub author_active_warnings: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +199,32 @@ pub struct QaPendingQuery {
 pub struct ModerateQaRequest {
     pub status: String,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub delete_discord_message: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteQaAnswerRequest {
+    pub reason: Option<String>,
+    #[serde(default = "default_true")]
+    pub delete_discord_message: bool,
+}
+
+impl Default for DeleteQaAnswerRequest {
+    fn default() -> Self {
+        Self {
+            reason: None,
+            delete_discord_message: true,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteQaAnswerResponse {
+    pub deleted: bool,
+    pub answer_id: i64,
+    pub question_id: i64,
+    pub discord_message_deleted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -231,11 +315,14 @@ async fn enrich_questions(
 
     let mut out = Vec::with_capacity(rows.len());
     for q in rows {
-        let author_name = resolve_member_display_name(state, guild_id, q.author_id).await;
+        let author_ctx = resolve_author_mod_context(state, guild_id, q.author_id).await;
         let tags = tags_map.remove(&q.id).unwrap_or_default();
         out.push(StaffQuestionDto {
             question: q,
-            author_name,
+            author_name: author_ctx.display_name,
+            author_in_guild: author_ctx.in_guild,
+            author_timed_out_until: author_ctx.timed_out_until,
+            author_active_warnings: author_ctx.active_warnings,
             tags,
         });
     }
@@ -491,10 +578,13 @@ pub async fn get_qa_question_detail(
             .map_err(map_qa_error)?;
     let mut answers = Vec::with_capacity(raw_answers.len());
     for a in raw_answers {
-        let author_name = resolve_member_display_name(&state, guild_id, a.author_id).await;
+        let author_ctx = resolve_author_mod_context(&state, guild_id, a.author_id).await;
         answers.push(StaffAnswerDto {
             answer: a,
-            author_name,
+            author_name: author_ctx.display_name,
+            author_in_guild: author_ctx.in_guild,
+            author_timed_out_until: author_ctx.timed_out_until,
+            author_active_warnings: author_ctx.active_warnings,
         });
     }
 
@@ -595,10 +685,13 @@ pub async fn moderate_qa_question(
         .await;
     }
 
-    let author_name = resolve_member_display_name(&state, guild_id, final_question.author_id).await;
+    let author_ctx = resolve_author_mod_context(&state, guild_id, final_question.author_id).await;
     Ok(Json(StaffQuestionDto {
         question: final_question,
-        author_name,
+        author_name: author_ctx.display_name,
+        author_in_guild: author_ctx.in_guild,
+        author_timed_out_until: author_ctx.timed_out_until,
+        author_active_warnings: author_ctx.active_warnings,
         tags,
     }))
 }
@@ -668,10 +761,13 @@ pub async fn close_qa_question(
         .await;
     }
 
-    let author_name = resolve_member_display_name(&state, guild_id, updated.author_id).await;
+    let author_ctx = resolve_author_mod_context(&state, guild_id, updated.author_id).await;
     Ok(Json(StaffQuestionDto {
         question: updated,
-        author_name,
+        author_name: author_ctx.display_name,
+        author_in_guild: author_ctx.in_guild,
+        author_timed_out_until: author_ctx.timed_out_until,
+        author_active_warnings: author_ctx.active_warnings,
         tags,
     }))
 }
@@ -772,10 +868,13 @@ pub async fn sync_qa_question_forum(
     let tags = qa::list_tags_for_question(&state.pool, guild_id, question_id)
         .await
         .unwrap_or_default();
-    let author_name = resolve_member_display_name(&state, guild_id, refreshed.author_id).await;
+    let author_ctx = resolve_author_mod_context(&state, guild_id, refreshed.author_id).await;
     Ok(Json(StaffQuestionDto {
         question: refreshed,
-        author_name,
+        author_name: author_ctx.display_name,
+        author_in_guild: author_ctx.in_guild,
+        author_timed_out_until: author_ctx.timed_out_until,
+        author_active_warnings: author_ctx.active_warnings,
         tags,
     }))
 }
@@ -908,6 +1007,27 @@ pub async fn moderate_qa_answer(
             {
                 final_answer = refreshed_a;
             }
+        } else if final_answer.status == "rejected"
+            && payload.delete_discord_message
+            && let (Some(tid_nz), Some(mid_nz)) = (
+                parent_q.forum_thread_id.and_then(from_db_id),
+                final_answer.forum_message_id.and_then(from_db_id),
+            )
+        {
+            let delete_reason = payload
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| normalize_reason(r, 300))
+                .unwrap_or_else(|| "Hidden/rejected by staff via Q&A Dashboard".to_string());
+            if delete_forum_answer_message(&handle.http, tid_nz.get(), mid_nz.get(), &delete_reason)
+                .await
+            {
+                let _ =
+                    qa::clear_answer_forum_message(&state.pool, guild_id, final_answer.id).await;
+                final_answer.forum_message_id = None;
+            }
         }
         let _ = sync_question_forum_post(
             &handle.http,
@@ -930,10 +1050,160 @@ pub async fn moderate_qa_answer(
         .await;
     }
 
-    let author_name = resolve_member_display_name(&state, guild_id, final_answer.author_id).await;
+    let author_ctx = resolve_author_mod_context(&state, guild_id, final_answer.author_id).await;
     Ok(Json(StaffAnswerDto {
         answer: final_answer,
-        author_name,
+        author_name: author_ctx.display_name,
+        author_in_guild: author_ctx.in_guild,
+        author_timed_out_until: author_ctx.timed_out_until,
+        author_active_warnings: author_ctx.active_warnings,
+    }))
+}
+
+pub async fn delete_qa_answer(
+    ModeratorAuth(staff): ModeratorAuth,
+    State(state): State<AppState>,
+    Path(answer_id): Path<i64>,
+    body: Bytes,
+) -> Result<Json<DeleteQaAnswerResponse>, ApiError> {
+    let payload: DeleteQaAnswerRequest = if body.is_empty() {
+        DeleteQaAnswerRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid JSON body."))?
+    };
+
+    let clean_reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref r) = clean_reason
+        && r.chars().count() > MOD_REASON_MAX_LEN
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("Reason must be at most {MOD_REASON_MAX_LEN} characters."),
+        ));
+    }
+
+    let guild_id = require_guild_id(&state)?;
+    let actor_id = staff_actor_id(&staff);
+    let deleted = qa::delete_answer(&state.pool, guild_id, answer_id)
+        .await
+        .map_err(map_qa_error)?;
+
+    let parent_q = qa::get_question(&state.pool, guild_id, deleted.question_id)
+        .await
+        .ok()
+        .flatten();
+
+    let mut discord_message_deleted = false;
+    if let Some(handle) = state.discord_handle().await {
+        if payload.delete_discord_message
+            && let (Some(tid_nz), Some(mid_nz)) = (
+                parent_q
+                    .as_ref()
+                    .and_then(|q| q.forum_thread_id)
+                    .and_then(from_db_id),
+                deleted.forum_message_id.and_then(from_db_id),
+            )
+        {
+            let audit_reason = clean_reason
+                .as_deref()
+                .map(|r| normalize_reason(r, 300))
+                .unwrap_or_else(|| "Deleted by staff via Q&A Dashboard".to_string());
+            discord_message_deleted = delete_forum_answer_message(
+                &handle.http,
+                tid_nz.get(),
+                mid_nz.get(),
+                &audit_reason,
+            )
+            .await;
+        }
+
+        let _ = sync_question_forum_post(
+            &handle.http,
+            Some(&handle.cache),
+            &state.pool,
+            guild_id,
+            deleted.question_id,
+        )
+        .await;
+
+        let source_label = if deleted.source == "forum" {
+            "Forum Reply"
+        } else {
+            "Official Answer"
+        };
+        let discord_status = if deleted.forum_message_id.is_none() {
+            "No Forum message"
+        } else if !payload.delete_discord_message {
+            "Kept in Discord"
+        } else if discord_message_deleted {
+            "Deleted from Forum"
+        } else {
+            "Failed to delete from Forum"
+        };
+        let mut log_card = ModLogCard::new(
+            format!("🗑️ Q&A Response Deleted (#{} · Dashboard)", deleted.id),
+            Color::RED,
+        )
+        .field("Author", format!("<@{}>", deleted.author_id))
+        .field("Question", format!("#{}", deleted.question_id))
+        .field("Source", source_label)
+        .field("Discord Message", discord_status)
+        .field(
+            "Moderator",
+            format_staff_actor(&staff.display_name, actor_id),
+        );
+        if let Some(ref r) = clean_reason {
+            log_card = log_card.block("Reason", r);
+        }
+        log_card = log_card.block("Deleted Response", truncate_chars(&deleted.body, 400));
+        send_mod_log_v2(&handle.http, &state, GuildId::new(guild_id), log_card).await;
+    }
+
+    let snippet = truncate_chars(&deleted.body, 220);
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_delete_answer",
+        Some(deleted.author_id as u64),
+        parent_q
+            .as_ref()
+            .and_then(|q| q.forum_thread_id)
+            .and_then(from_db_id)
+            .map(|nz| nz.get()),
+        actor_id,
+        &format!(
+            "Deleted Q&A response #{} on question #{}{}: {}",
+            deleted.id,
+            deleted.question_id,
+            clean_reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default(),
+            snippet
+        ),
+    )
+    .await;
+
+    info!(
+        guild_id,
+        question_id = deleted.question_id,
+        answer_id = deleted.id,
+        discord_message_deleted,
+        by = %staff.username,
+        "Deleted Q&A response via dashboard"
+    );
+
+    Ok(Json(DeleteQaAnswerResponse {
+        deleted: true,
+        answer_id: deleted.id,
+        question_id: deleted.question_id,
+        discord_message_deleted,
     }))
 }
 

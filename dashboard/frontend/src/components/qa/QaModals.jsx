@@ -3,8 +3,13 @@ import {
   ArrowPathIcon,
   ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
+  ClockIcon,
+  DocumentTextIcon,
+  ExclamationTriangleIcon,
   LockClosedIcon,
   TagIcon,
+  TrashIcon,
+  UserCircleIcon,
   XCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
@@ -30,14 +35,19 @@ export function StatusBadge({ status }) {
 
 export function RejectFeedbackModal({ target, busy, onCancel, onSubmit }) {
   const [reason, setReason] = useState('');
+  const [deleteDiscordMessage, setDeleteDiscordMessage] = useState(false);
 
   useEffect(() => {
     setReason('');
+    setDeleteDiscordMessage(
+      Boolean(target && target.kind === 'answer' && target.item?.forum_message_id)
+    );
   }, [target]);
 
   if (!target) return null;
 
   const isQuestion = target.kind === 'question';
+  const hasForumMsg = !isQuestion && Boolean(target.item?.forum_message_id);
 
   return (
     <div
@@ -86,6 +96,18 @@ export function RejectFeedbackModal({ target, busy, onCancel, onSubmit }) {
           </p>
         </div>
 
+        {hasForumMsg && (
+          <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={deleteDiscordMessage}
+              onChange={(e) => setDeleteDiscordMessage(e.target.checked)}
+              className="rounded border-gray-600 bg-gray-800"
+            />
+            Also delete this message from the Discord Forum thread
+          </label>
+        )}
+
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
@@ -98,7 +120,7 @@ export function RejectFeedbackModal({ target, busy, onCancel, onSubmit }) {
           <button
             type="button"
             disabled={busy}
-            onClick={() => onSubmit(reason.trim() || null)}
+            onClick={() => onSubmit(reason.trim() || null, deleteDiscordMessage)}
             className="px-4 py-2 rounded-lg text-sm font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50"
           >
             {busy ? 'Rejecting…' : 'Reject & Notify Author'}
@@ -214,6 +236,7 @@ export function QuestionDetailModal({
   onSyncForum,
   onApproveAnswer,
   onRejectAnswer,
+  onModerateResponseAction,
 }) {
   const [selectedTagIds, setSelectedTagIds] = useState([]);
   const [tagsDirty, setTagsDirty] = useState(false);
@@ -442,10 +465,11 @@ export function QuestionDetailModal({
                 detail.answers.map((ans) => {
                   const isSelfAns =
                     currentUserId && String(ans.author_id) === String(currentUserId);
+                  const isTimedOut = Boolean(ans.author_timed_out_until);
                   return (
                     <div
                       key={ans.id}
-                      className="bg-gray-800/50 border border-gray-700/70 rounded-lg p-4 space-y-2"
+                      className="bg-gray-800/50 border border-gray-700/70 rounded-lg p-4 space-y-2.5"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
@@ -474,75 +498,151 @@ export function QuestionDetailModal({
                           )}
                           <button
                             type="button"
-                            onClick={() => onOpenDossier?.(ans.author_id)}
+                            onClick={() => onOpenDossier?.(ans.author_id, ans.author_name)}
                             className="text-indigo-300 hover:underline font-medium"
                           >
                             {ans.author_name}
                           </button>
                           <span>({ans.show_author_name ? 'Name shown' : 'Anonymous'})</span>
+                          {isTimedOut && (
+                            <span className="px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-200 border border-orange-500/40 font-medium">
+                              Timed Out
+                            </span>
+                          )}
+                          {ans.author_active_warnings > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-200 border border-amber-500/35 font-medium">
+                              {ans.author_active_warnings} warn{ans.author_active_warnings === 1 ? '' : 's'}
+                            </span>
+                          )}
                           <span>· ▲ {ans.vote_score}</span>
                           <span>
                             · <TimeDisplay iso={ans.created_at} />
                           </span>
                         </div>
-                        {canModerate && ans.status === 'pending' && (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={busy || isSelfAns}
-                              title={isSelfAns ? 'Cannot moderate your own answer' : 'Approve answer'}
-                              onClick={() => onApproveAnswer(ans)}
-                              className="px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40"
-                            >
-                              Approve
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy || isSelfAns}
-                              title={isSelfAns ? 'Cannot moderate your own answer' : 'Reject answer'}
-                              onClick={() => onRejectAnswer(ans)}
-                              className="px-2.5 py-1 rounded-md text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
-                            >
-                              Reject
-                            </button>
-                          </div>
-                        )}
-                        {canModerate && ans.status === 'approved' && (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={busy || isSelfAns}
-                              title={
-                                isSelfAns
-                                  ? 'Cannot moderate your own answer'
-                                  : 'Hide/reject this answer from Q&A'
-                              }
-                              onClick={() => onRejectAnswer(ans)}
-                              className="px-2.5 py-1 rounded-md text-xs font-medium bg-rose-600/20 hover:bg-rose-600/35 text-rose-200 border border-rose-500/40 disabled:opacity-40"
-                            >
-                              Hide / Reject
-                            </button>
-                          </div>
-                        )}
-                        {canModerate && ans.status === 'rejected' && (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={busy || isSelfAns}
-                              title={isSelfAns ? 'Cannot moderate your own answer' : 'Restore and approve answer'}
-                              onClick={() => onApproveAnswer(ans)}
-                              className="px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-200 border border-emerald-500/40 disabled:opacity-40"
-                            >
-                              Restore
-                            </button>
-                          </div>
-                        )}
                       </div>
+
                       <p className="text-sm text-gray-100 whitespace-pre-wrap">{ans.body}</p>
                       {ans.moderation_reason && (
                         <p className="text-xs text-rose-300">
                           Feedback: {ans.moderation_reason}
                         </p>
+                      )}
+
+                      {canModerate && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-gray-700/60">
+                          {/* Response content controls */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {ans.status === 'pending' && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={busy || isSelfAns}
+                                  title={isSelfAns ? 'Cannot moderate your own answer' : 'Approve answer'}
+                                  onClick={() => onApproveAnswer(ans)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40"
+                                >
+                                  <CheckCircleIcon className="h-3.5 w-3.5" /> Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy || isSelfAns}
+                                  title={isSelfAns ? 'Cannot moderate your own answer' : 'Reject answer'}
+                                  onClick={() => onRejectAnswer(ans)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
+                                >
+                                  <XCircleIcon className="h-3.5 w-3.5" /> Reject
+                                </button>
+                              </>
+                            )}
+                            {ans.status === 'approved' && (
+                              <button
+                                type="button"
+                                disabled={busy || isSelfAns}
+                                title={
+                                  isSelfAns
+                                    ? 'Cannot moderate your own answer'
+                                    : 'Hide/reject this response from Q&A'
+                                }
+                                onClick={() => onRejectAnswer(ans)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-rose-600/20 hover:bg-rose-600/35 text-rose-200 border border-rose-500/40 disabled:opacity-40"
+                              >
+                                <XCircleIcon className="h-3.5 w-3.5" /> Hide / Reject
+                              </button>
+                            )}
+                            {ans.status === 'rejected' && (
+                              <button
+                                type="button"
+                                disabled={busy || isSelfAns}
+                                title={isSelfAns ? 'Cannot moderate your own answer' : 'Restore and approve answer'}
+                                onClick={() => onApproveAnswer(ans)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-200 border border-emerald-500/40 disabled:opacity-40"
+                              >
+                                <CheckCircleIcon className="h-3.5 w-3.5" /> Restore
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              title="Permanently delete this response (and optionally its Discord Forum message)"
+                              onClick={() => onModerateResponseAction?.('delete', q, ans)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-gray-800 hover:bg-rose-900/60 text-rose-300 border border-gray-700 hover:border-rose-600/50 disabled:opacity-40"
+                            >
+                              <TrashIcon className="h-3.5 w-3.5" /> Delete
+                            </button>
+                          </div>
+
+                          {/* Member moderation controls */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busy || isSelfAns}
+                              title={
+                                isSelfAns
+                                  ? 'Cannot warn yourself'
+                                  : `Issue a Yellow or Red warning to ${ans.author_name}`
+                              }
+                              onClick={() => onModerateResponseAction?.('warn', q, ans)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-amber-600/20 hover:bg-amber-600/35 text-amber-200 border border-amber-500/40 disabled:opacity-40"
+                            >
+                              <ExclamationTriangleIcon className="h-3.5 w-3.5" /> Warn
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy || isSelfAns || !ans.author_in_guild}
+                              title={
+                                isSelfAns
+                                  ? 'Cannot time out yourself'
+                                  : !ans.author_in_guild
+                                    ? 'Member is not currently in the server'
+                                    : isTimedOut
+                                      ? `Manage or lift active timeout for ${ans.author_name}`
+                                      : `Time out ${ans.author_name}`
+                              }
+                              onClick={() => onModerateResponseAction?.('timeout', q, ans)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-orange-600/20 hover:bg-orange-600/35 text-orange-200 border border-orange-500/40 disabled:opacity-40"
+                            >
+                              <ClockIcon className="h-3.5 w-3.5" />
+                              {isTimedOut ? 'Manage Timeout' : 'Timeout'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              title={`Add private staff note on ${ans.author_name}`}
+                              onClick={() => onModerateResponseAction?.('note', q, ans)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-40"
+                            >
+                              <DocumentTextIcon className="h-3.5 w-3.5" /> Note
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenDossier?.(ans.author_id, ans.author_name)}
+                              title={`Open full staff dossier for ${ans.author_name} (history, roles, kick/ban)`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-gray-800 hover:bg-gray-700 text-indigo-300 border border-gray-700"
+                            >
+                              <UserCircleIcon className="h-3.5 w-3.5" /> Dossier
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
                   );

@@ -266,10 +266,11 @@ pub struct QaEscalationLogRow {
 }
 
 pub use answers_votes::{
-    QaForumReplyRecord, accept_answer, cast_vote, delete_forum_reply_by_message, get_answer,
-    get_user_vote, list_answers, list_forum_reply_records, list_pending_answers, moderate_answer,
-    record_forum_reply, set_answer_attribution, set_answer_forum_message,
-    set_answer_mod_alert_message, submit_answer, update_forum_reply_body,
+    QaForumReplyRecord, accept_answer, cast_vote, clear_answer_forum_message, delete_answer,
+    delete_forum_reply_by_message, get_answer, get_user_vote, list_answers,
+    list_forum_reply_records, list_pending_answers, moderate_answer, record_forum_reply,
+    set_answer_attribution, set_answer_forum_message, set_answer_mod_alert_message, submit_answer,
+    update_forum_reply_body,
 };
 pub use questions::{
     QuestionFilter, ask_question, close_question, count_pending_items, edit_question, get_question,

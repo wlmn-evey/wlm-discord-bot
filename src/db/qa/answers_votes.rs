@@ -478,6 +478,83 @@ pub async fn set_answer_forum_message(
     Ok(())
 }
 
+pub async fn clear_answer_forum_message(
+    pool: &PgPool,
+    guild_id: u64,
+    answer_id: i64,
+) -> QaResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE qa_answers
+        SET forum_message_id = NULL,
+            updated_at = utc_now_iso()
+        WHERE id = $1 AND guild_id = $2
+        "#,
+    )
+    .bind(answer_id)
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Permanently delete a Q&A answer/response by ID (modal or Forum reply).
+/// Atomically clears `accepted_answer_id`, deletes its votes, removes the row,
+/// and recomputes `qa_questions.answer_count`.
+pub async fn delete_answer(pool: &PgPool, guild_id: u64, answer_id: i64) -> QaResult<QaAnswerRow> {
+    let mut tx = pool.begin().await?;
+
+    let existing: QaAnswerRow = sqlx::query_as(answer_select_sql!(
+        "WHERE guild_id = $1 AND id = $2 FOR UPDATE"
+    ))
+    .bind(guild_id as i64)
+    .bind(answer_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
+
+    sqlx::query(
+        r#"
+        UPDATE qa_questions
+        SET accepted_answer_id = NULL
+        WHERE id = $1 AND accepted_answer_id = $2
+        "#,
+    )
+    .bind(existing.question_id)
+    .bind(answer_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM qa_votes WHERE target_type = 'answer' AND target_id = $1")
+        .bind(answer_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM qa_answers WHERE id = $1 AND guild_id = $2")
+        .bind(answer_id)
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE qa_questions
+        SET answer_count = (
+            SELECT COUNT(*) FROM qa_answers
+            WHERE question_id = $1 AND status = 'approved'
+        ),
+        updated_at = utc_now_iso()
+        WHERE id = $1
+        "#,
+    )
+    .bind(existing.question_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(existing)
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct QaForumReplyRecord {
     pub id: i64,
