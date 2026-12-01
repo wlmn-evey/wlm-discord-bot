@@ -9,7 +9,7 @@ use serde::Serialize;
 use serenity::cache::Cache;
 use serenity::http::Http;
 use sha2::{Digest, Sha512};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -47,7 +47,7 @@ pub type QaVoteFlipKey = (u64, &'static str, i64);
 
 #[derive(Clone)]
 pub struct AppState {
-    pub pool: SqlitePool,
+    pub pool: PgPool,
     pub config: AppConfig,
     pub missing_config: Vec<String>,
     pub runtime: Arc<RwLock<BotRuntimeStatus>>,
@@ -57,7 +57,7 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     /// Prevents overlapping SAM channel appraisals & DB snapshot races.
     pub sam_lock: Arc<Mutex<()>>,
-    /// Prevents concurrent admin SQLite VACUUM INTO backups.
+    /// Prevents concurrent admin PostgreSQL snapshot backups.
     pub backup_lock: Arc<Mutex<()>>,
     /// Serializes one-time auto-creation and positioning of the cosmetic `🍅 Splatted` Discord role.
     pub splatted_role_lock: Arc<Mutex<()>>,
@@ -65,7 +65,7 @@ pub struct AppState {
     pub splatted_role_priority_checked: Arc<DashSet<u64>>,
     /// Deduplicates concurrent member approvals triggered by button + `GUILD_MEMBER_UPDATE`.
     pub approvals_in_flight: Arc<DashSet<u64>>,
-    /// Fast-path in-memory cooldowns to avoid unnecessary SQLite write locks on message spam.
+    /// Fast-path in-memory cooldowns to avoid unnecessary database writes on message spam.
     pub xp_cooldowns: Arc<DashMap<u64, Instant>>,
     pub tomato_msg_cooldowns: Arc<DashMap<u64, Instant>>,
     /// Prevents overlapping incoming tomatoes aimed at the same target simultaneously.
@@ -102,7 +102,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(
-        pool: SqlitePool,
+        pool: PgPool,
         config: AppConfig,
         missing_config: Vec<String>,
         shutdown: CancellationToken,

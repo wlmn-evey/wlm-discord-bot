@@ -387,7 +387,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 }
 
 async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
-    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1::bigint")
         .fetch_one(&state.pool)
         .await
         .is_ok();

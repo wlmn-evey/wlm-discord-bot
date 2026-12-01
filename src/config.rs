@@ -123,8 +123,8 @@ impl AppConfig {
         let mod_log_channel_id = parse_valid_id(get("MOD_LOG_CHANNEL_ID").as_deref());
         let flag_alert_channel_id = parse_valid_id(get("FLAG_ALERT_CHANNEL_ID").as_deref());
 
-        let database_url =
-            get("DATABASE_URL").unwrap_or_else(|| "sqlite://data/bot.db?mode=rwc".to_string());
+        let database_url = get("DATABASE_URL")
+            .unwrap_or_else(|| "postgres://wlm:wlm@127.0.0.1:5432/wlm_bot".to_string());
         let log_dir = get("LOG_DIR").unwrap_or_else(|| "data".to_string());
 
         let api_bind_addr = get("API_BIND_ADDR")

@@ -1,5 +1,5 @@
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::serde_snowflake;
 
@@ -35,7 +35,7 @@ pub struct ModerationLogFilter<'a> {
 }
 
 pub async fn record_action(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     action: &str,
     target_user_id: Option<u64>,
@@ -46,7 +46,7 @@ pub async fn record_action(
     let row: (i64,) = sqlx::query_as(
         r#"
         INSERT INTO moderation_logs (guild_id, action, target_user_id, channel_id, moderator_id, reason)
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id
         "#,
     )
@@ -63,7 +63,7 @@ pub async fn record_action(
 }
 
 pub async fn list_actions_filtered(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     filter: &ModerationLogFilter<'_>,
 ) -> sqlx::Result<(Vec<ModerationLogRow>, i64)> {
@@ -72,7 +72,6 @@ pub async fn list_actions_filtered(
     let search_clean = filter.search.map(str::trim).filter(|s| !s.is_empty());
     let from_clean = filter.from.map(str::trim).filter(|s| !s.is_empty());
     let to_clean = filter.to.map(str::trim).filter(|s| !s.is_empty());
-    let disciplinary_flag: i64 = if filter.disciplinary_only { 1 } else { 0 };
     let limit = filter.limit.clamp(1, 200);
     let offset = filter.offset.max(0);
 
@@ -80,47 +79,34 @@ pub async fn list_actions_filtered(
         r#"
         SELECT COUNT(*)
         FROM moderation_logs
-        WHERE guild_id = ?
-          AND (? IS NULL OR action = ?)
-          AND (? IS NULL OR (
-                (? = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
-             OR (? = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
-             OR (? = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
-             OR (? = 'notes' AND action IN ('note', 'note_deleted'))
-             OR (? = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') OR action LIKE 'qa_%'))
+        WHERE guild_id = $1
+          AND ($2::text IS NULL OR action = $2)
+          AND ($3::text IS NULL OR (
+                ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
+             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
+             OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
+             OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))
+             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') OR action LIKE 'qa_%'))
           ))
-          AND (? IS NULL OR target_user_id = ?)
-          AND (? IS NULL OR moderator_id = ?)
-          AND (? IS NULL OR channel_id = ?)
-          AND (? IS NULL OR LOWER(reason) LIKE '%' || LOWER(?) || '%' OR LOWER(action) LIKE '%' || LOWER(?) || '%')
-          AND (? IS NULL OR created_at >= ?)
-          AND (? IS NULL OR created_at <= ?)
-          AND (? = 0 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') AND action NOT LIKE 'qa_%'))
+          AND ($4::bigint IS NULL OR target_user_id = $4)
+          AND ($5::bigint IS NULL OR moderator_id = $5)
+          AND ($6::bigint IS NULL OR channel_id = $6)
+          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' OR LOWER(action) LIKE '%' || LOWER($7) || '%')
+          AND ($8::text IS NULL OR created_at >= $8)
+          AND ($9::text IS NULL OR created_at <= $9)
+          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') AND action NOT LIKE 'qa_%'))
         "#,
     )
     .bind(guild_id as i64)
     .bind(action_clean)
-    .bind(action_clean)
-    .bind(category_clean)
-    .bind(category_clean)
-    .bind(category_clean)
-    .bind(category_clean)
-    .bind(category_clean)
     .bind(category_clean)
     .bind(filter.target_user_id.map(|id| id as i64))
-    .bind(filter.target_user_id.map(|id| id as i64))
-    .bind(filter.moderator_id.map(|id| id as i64))
     .bind(filter.moderator_id.map(|id| id as i64))
     .bind(filter.channel_id.map(|id| id as i64))
-    .bind(filter.channel_id.map(|id| id as i64))
-    .bind(search_clean)
-    .bind(search_clean)
     .bind(search_clean)
     .bind(from_clean)
-    .bind(from_clean)
     .bind(to_clean)
-    .bind(to_clean)
-    .bind(disciplinary_flag)
+    .bind(filter.disciplinary_only)
     .fetch_one(pool)
     .await?;
 
@@ -128,49 +114,36 @@ pub async fn list_actions_filtered(
         r#"
         SELECT id, guild_id, action, target_user_id, channel_id, moderator_id, reason, created_at
         FROM moderation_logs
-        WHERE guild_id = ?
-          AND (? IS NULL OR action = ?)
-          AND (? IS NULL OR (
-                (? = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
-             OR (? = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
-             OR (? = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
-             OR (? = 'notes' AND action IN ('note', 'note_deleted'))
-             OR (? = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') OR action LIKE 'qa_%'))
+        WHERE guild_id = $1
+          AND ($2::text IS NULL OR action = $2)
+          AND ($3::text IS NULL OR (
+                ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
+             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
+             OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
+             OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))
+             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') OR action LIKE 'qa_%'))
           ))
-          AND (? IS NULL OR target_user_id = ?)
-          AND (? IS NULL OR moderator_id = ?)
-          AND (? IS NULL OR channel_id = ?)
-          AND (? IS NULL OR LOWER(reason) LIKE '%' || LOWER(?) || '%' OR LOWER(action) LIKE '%' || LOWER(?) || '%')
-          AND (? IS NULL OR created_at >= ?)
-          AND (? IS NULL OR created_at <= ?)
-          AND (? = 0 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') AND action NOT LIKE 'qa_%'))
+          AND ($4::bigint IS NULL OR target_user_id = $4)
+          AND ($5::bigint IS NULL OR moderator_id = $5)
+          AND ($6::bigint IS NULL OR channel_id = $6)
+          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' OR LOWER(action) LIKE '%' || LOWER($7) || '%')
+          AND ($8::text IS NULL OR created_at >= $8)
+          AND ($9::text IS NULL OR created_at <= $9)
+          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked') AND action NOT LIKE 'qa_%'))
         ORDER BY created_at DESC, id DESC
-        LIMIT ? OFFSET ?
+        LIMIT $11 OFFSET $12
         "#,
     )
     .bind(guild_id as i64)
     .bind(action_clean)
-    .bind(action_clean)
-    .bind(category_clean)
-    .bind(category_clean)
-    .bind(category_clean)
-    .bind(category_clean)
-    .bind(category_clean)
     .bind(category_clean)
     .bind(filter.target_user_id.map(|id| id as i64))
-    .bind(filter.target_user_id.map(|id| id as i64))
-    .bind(filter.moderator_id.map(|id| id as i64))
     .bind(filter.moderator_id.map(|id| id as i64))
     .bind(filter.channel_id.map(|id| id as i64))
-    .bind(filter.channel_id.map(|id| id as i64))
-    .bind(search_clean)
-    .bind(search_clean)
     .bind(search_clean)
     .bind(from_clean)
-    .bind(from_clean)
     .bind(to_clean)
-    .bind(to_clean)
-    .bind(disciplinary_flag)
+    .bind(filter.disciplinary_only)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -179,9 +152,9 @@ pub async fn list_actions_filtered(
     Ok((rows, total_count))
 }
 
-pub async fn list_distinct_actions(pool: &SqlitePool, guild_id: u64) -> sqlx::Result<Vec<String>> {
+pub async fn list_distinct_actions(pool: &PgPool, guild_id: u64) -> sqlx::Result<Vec<String>> {
     let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT DISTINCT action FROM moderation_logs WHERE guild_id = ? ORDER BY action ASC",
+        "SELECT DISTINCT action FROM moderation_logs WHERE guild_id = $1 ORDER BY action ASC",
     )
     .bind(guild_id as i64)
     .fetch_all(pool)
@@ -190,7 +163,7 @@ pub async fn list_distinct_actions(pool: &SqlitePool, guild_id: u64) -> sqlx::Re
 }
 
 pub async fn list_recent_actions(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     limit: i64,
 ) -> sqlx::Result<Vec<ModerationLogRow>> {
@@ -208,20 +181,15 @@ pub async fn list_recent_actions(
 
 /// Check whether a user should be treated as a returning/graduated veteran rather than newly
 /// enrolled in `New In Town`.
-///
-/// Returns:
-/// - `Ok(None)` when the user has no onboarding history in `moderation_logs` (caller may check legacy `users.is_approved`)
-/// - `Ok(Some(false))` when their latest onboarding event is `ungraduate` or `pronoun_revert [had_new_in_town]`
-/// - `Ok(Some(true))` when they have prior `approve`, `graduate`, or veteran `pronoun_revert` history
 pub async fn has_prior_onboarding_history(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     user_id: u64,
 ) -> sqlx::Result<Option<bool>> {
     let latest: Option<(String, Option<String>)> = sqlx::query_as(
         r#"
         SELECT action, reason FROM moderation_logs
-        WHERE guild_id = ? AND target_user_id = ?
+        WHERE guild_id = $1 AND target_user_id = $2
           AND action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert')
         ORDER BY id DESC
         LIMIT 1

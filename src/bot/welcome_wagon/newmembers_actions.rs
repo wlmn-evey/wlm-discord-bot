@@ -26,7 +26,7 @@ pub const BTN_WW_SUGGEST_QUICK_GRAD: &str = "ww_suggest_quick_grad";
 const MODAL_WW_SUGGEST_GRAD: &str = "ww_suggest_grad_modal";
 
 pub(super) async fn load_new_member_entries(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     cache: &serenity::Cache,
     guild_id: GuildId,
     role_id: RoleId,

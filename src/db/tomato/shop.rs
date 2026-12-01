@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use super::inventory::{add_to_inventory_tx, get_item_quantity_tx};
 use super::{ensure_stats_row, roll_lootbox_with_pity};
@@ -40,7 +40,7 @@ pub enum ShopPurchaseResult {
 
 /// Atomically deduct `cost` coins and add `chosen_item` to inventory in a single transaction.
 pub async fn purchase_lootbox(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     cost: i64,
     chosen_item: &str,
@@ -50,7 +50,7 @@ pub async fn purchase_lootbox(
 
 /// Atomically deduct `total_cost` coins and add multiple rolled items in one transaction.
 pub async fn purchase_lootboxes_bulk(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     total_cost: i64,
     items: &[(&str, i64)],
@@ -66,18 +66,17 @@ pub async fn purchase_lootboxes_bulk(
     let updated = sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins - ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND coins >= ?
+        SET coins = coins - $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2 AND coins >= $1
         "#,
     )
     .bind(total_cost)
     .bind(user_id as i64)
-    .bind(total_cost)
     .execute(&mut *tx)
     .await?;
 
-    let (balance,): (i64,) = sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = ?")
+    let (balance,): (i64,) = sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1")
         .bind(user_id as i64)
         .fetch_one(&mut *tx)
         .await?;
@@ -103,7 +102,7 @@ pub async fn purchase_lootboxes_bulk(
 /// Atomically deduct `unit_cost * rolls.len()`, evaluate pity across every box,
 /// persist updated `lootbox_pity`, and grant all rolled items in a single transaction.
 pub async fn purchase_lootboxes_with_pity(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     unit_cost: i64,
     unit_rolls: &[f64],
@@ -122,19 +121,18 @@ pub async fn purchase_lootboxes_with_pity(
     let updated = sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins - ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND coins >= ?
+        SET coins = coins - $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2 AND coins >= $1
         "#,
     )
     .bind(total_cost)
     .bind(user_id as i64)
-    .bind(total_cost)
     .execute(&mut *tx)
     .await?;
 
     let (balance, mut pity): (i64, i64) =
-        sqlx::query_as("SELECT coins, lootbox_pity FROM tomato_stats WHERE user_id = ?")
+        sqlx::query_as("SELECT coins, lootbox_pity FROM tomato_stats WHERE user_id = $1")
             .bind(user_id as i64)
             .fetch_one(&mut *tx)
             .await?;
@@ -153,7 +151,7 @@ pub async fn purchase_lootboxes_with_pity(
         *counts.entry(item).or_insert(0) += 1;
     }
 
-    sqlx::query("UPDATE tomato_stats SET lootbox_pity = ? WHERE user_id = ?")
+    sqlx::query("UPDATE tomato_stats SET lootbox_pity = $1 WHERE user_id = $2")
         .bind(pity)
         .bind(user_id as i64)
         .execute(&mut *tx)
@@ -174,7 +172,7 @@ pub async fn purchase_lootboxes_with_pity(
 
 /// Atomically purchase a catalog item from `/tomato-shop`, enforcing optional inventory cap.
 pub async fn purchase_shop_item(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     cost: i64,
     item_name: &str,
@@ -188,6 +186,12 @@ pub async fn purchase_shop_item(
     }
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
+
+    let _: (i64,) =
+        sqlx::query_as("SELECT user_id FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
 
     let current_qty = get_item_quantity_tx(&mut tx, user_id, item_name).await?;
     let next_qty = current_qty.saturating_add(quantity);
@@ -204,18 +208,17 @@ pub async fn purchase_shop_item(
     let updated = sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins - ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND coins >= ?
+        SET coins = coins - $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2 AND coins >= $1
         "#,
     )
     .bind(cost)
     .bind(user_id as i64)
-    .bind(cost)
     .execute(&mut *tx)
     .await?;
 
-    let (balance,): (i64,) = sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = ?")
+    let (balance,): (i64,) = sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1")
         .bind(user_id as i64)
         .fetch_one(&mut *tx)
         .await?;

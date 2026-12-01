@@ -31,7 +31,7 @@ serenity = { git = "https://github.com/serenity-rs/serenity", branch = "next", d
     "utils",
 ] }
 sha2 = "0.10"
-sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "chrono"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite", "migrate", "chrono"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"

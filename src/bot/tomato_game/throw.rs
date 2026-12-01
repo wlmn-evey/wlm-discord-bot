@@ -61,7 +61,7 @@ async fn autocomplete_tomato_items<'a>(
 }
 
 pub(super) async fn pick_fallback_tomato(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     user_id: u64,
     allow_golden: bool,
 ) -> (Option<TomatoKind>, bool) {

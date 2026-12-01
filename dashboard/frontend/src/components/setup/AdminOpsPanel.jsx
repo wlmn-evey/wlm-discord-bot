@@ -89,7 +89,7 @@ function AdminOpsPanel({ config, currentUserId }) {
       setBackingUp(true);
       const filename = await apiDownload('/api/admin/backup', {
         method: 'POST',
-        filenameFallback: 'wlm-bot-backup.db',
+        filenameFallback: 'wlm-bot-backup.json',
       });
       toast.success(`Downloaded clean database backup (${filename}).`);
     } catch (err) {
@@ -220,7 +220,7 @@ function AdminOpsPanel({ config, currentUserId }) {
               className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
             >
               <ArrowDownTrayIcon className="h-4 w-4" />
-              {backingUp ? 'Preparing Backup...' : 'Download Backup (.db)'}
+              {backingUp ? 'Preparing Backup...' : 'Download Backup (.json)'}
             </button>
           </div>
         </div>

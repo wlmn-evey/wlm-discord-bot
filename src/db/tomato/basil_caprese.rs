@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use super::inventory::{add_to_inventory_tx, get_item_quantity_tx, remove_from_inventory_tx};
 use super::{
@@ -37,30 +37,30 @@ impl TomatoPlayMode {
 
 /// Persist a user's chosen play mode (`Full`, `BasilOnly`, or `OptedOut`).
 pub async fn set_play_mode(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     mode: TomatoPlayMode,
 ) -> sqlx::Result<TomatoPlayMode> {
     let (opted_out, basil_only, clear_splat) = match mode {
-        TomatoPlayMode::Full => (0i64, 0i64, false),
-        TomatoPlayMode::BasilOnly => (0i64, 1i64, true),
-        TomatoPlayMode::OptedOut => (1i64, 0i64, true),
+        TomatoPlayMode::Full => (false, false, false),
+        TomatoPlayMode::BasilOnly => (false, true, true),
+        TomatoPlayMode::OptedOut => (true, false, true),
     };
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
     sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET opted_out = ?,
-            basil_only = ?,
-            splatted_until = CASE WHEN ? != 0 THEN NULL ELSE splatted_until END,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ?
+        SET opted_out = $1,
+            basil_only = $2,
+            splatted_until = CASE WHEN $3 THEN NULL ELSE splatted_until END,
+            updated_at = utc_now_iso()
+        WHERE user_id = $4
         "#,
     )
     .bind(opted_out)
     .bind(basil_only)
-    .bind(if clear_splat { 1i64 } else { 0i64 })
+    .bind(clear_splat)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -69,20 +69,19 @@ pub async fn set_play_mode(
 }
 
 /// Toggle a user's Tomato Game opt-out status and return the new state (`true` = opted out).
-/// Resets `basil_only` to 0 and clears any active `splatted_until` when opting out.
-pub async fn toggle_opt_out(pool: &SqlitePool, user_id: u64) -> sqlx::Result<bool> {
+pub async fn toggle_opt_out(pool: &PgPool, user_id: u64) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
 
     let (opted_out,): (bool,) = sqlx::query_as(
         r#"
         UPDATE tomato_stats
-        SET opted_out = CASE WHEN opted_out = 0 THEN 1 ELSE 0 END,
-            basil_only = 0,
-            splatted_until = CASE WHEN opted_out = 0 THEN NULL ELSE splatted_until END,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ?
-        RETURNING CAST(opted_out AS BOOLEAN)
+        SET opted_out = NOT opted_out,
+            basil_only = FALSE,
+            splatted_until = CASE WHEN NOT opted_out THEN NULL ELSE splatted_until END,
+            updated_at = utc_now_iso()
+        WHERE user_id = $1
+        RETURNING opted_out
         "#,
     )
     .bind(user_id as i64)
@@ -93,11 +92,9 @@ pub async fn toggle_opt_out(pool: &SqlitePool, user_id: u64) -> sqlx::Result<boo
     Ok(opted_out)
 }
 
-/// Persist a visible `🍅 SPLATTED` expiration timestamp (RFC 3339 UTC, `Z` suffix) ONLY if the
-/// member is still in Full Game mode (`opted_out = 0 AND basil_only = 0`).
-/// Returns `true` if updated, or `false` if they switched to Basil-Only / Opted Out mid-throw.
+/// Persist a visible `🍅 SPLATTED` expiration timestamp ONLY if the member is in Full Game mode.
 pub async fn mark_user_splatted(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     until_rfc3339: &str,
 ) -> sqlx::Result<bool> {
@@ -106,9 +103,9 @@ pub async fn mark_user_splatted(
     let res = sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET splatted_until = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND opted_out = 0 AND basil_only = 0
+        SET splatted_until = $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2 AND opted_out = FALSE AND basil_only = FALSE
         "#,
     )
     .bind(until_rfc3339)
@@ -119,18 +116,16 @@ pub async fn mark_user_splatted(
     Ok(res.rows_affected() > 0)
 }
 
-/// Write an already-expired sentinel timestamp (`1970-01-01T00:00:00Z`) when an interactive role
-/// removal hit a transient Discord failure, ensuring the 60s sweeper retries until removed
-/// without displaying the user as active in `/splatted` or re-triggering the `+5c` hero bonus.
-pub async fn mark_splatted_retry_pending(pool: &SqlitePool, user_id: u64) -> sqlx::Result<()> {
+/// Write an already-expired sentinel timestamp (`1970-01-01T00:00:00Z`) on transient role-removal failure.
+pub async fn mark_splatted_retry_pending(pool: &PgPool, user_id: u64) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
     sqlx::query(
         r#"
         UPDATE tomato_stats
         SET splatted_until = '1970-01-01T00:00:00Z',
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND splatted_until IS NULL
+            updated_at = utc_now_iso()
+        WHERE user_id = $1 AND splatted_until IS NULL
         "#,
     )
     .bind(user_id as i64)
@@ -140,14 +135,14 @@ pub async fn mark_splatted_retry_pending(pool: &SqlitePool, user_id: u64) -> sql
     Ok(())
 }
 
-/// Clear a member's persisted `splatted_until` timestamp unconditionally (e.g., on guild leave/ban).
-pub async fn clear_user_splatted(pool: &SqlitePool, user_id: u64) -> sqlx::Result<bool> {
+/// Clear a member's persisted `splatted_until` timestamp unconditionally.
+pub async fn clear_user_splatted(pool: &PgPool, user_id: u64) -> sqlx::Result<bool> {
     let res = sqlx::query(
         r#"
         UPDATE tomato_stats
         SET splatted_until = NULL,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND splatted_until IS NOT NULL
+            updated_at = utc_now_iso()
+        WHERE user_id = $1 AND splatted_until IS NOT NULL
         "#,
     )
     .bind(user_id as i64)
@@ -156,10 +151,9 @@ pub async fn clear_user_splatted(pool: &SqlitePool, user_id: u64) -> sqlx::Resul
     Ok(res.rows_affected() > 0)
 }
 
-/// Clear `splatted_until` ONLY if it is still expired (`<= now_iso`), so a concurrent fresh
-/// re-splat is never erased by the background sweeper.
+/// Clear `splatted_until` ONLY if it is still expired (`<= now_iso`).
 pub async fn clear_expired_user_splatted(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     now_iso: &str,
 ) -> sqlx::Result<bool> {
@@ -167,8 +161,8 @@ pub async fn clear_expired_user_splatted(
         r#"
         UPDATE tomato_stats
         SET splatted_until = NULL,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND splatted_until IS NOT NULL AND splatted_until <= ?
+            updated_at = utc_now_iso()
+        WHERE user_id = $1 AND splatted_until IS NOT NULL AND splatted_until <= $2
         "#,
     )
     .bind(user_id as i64)
@@ -179,13 +173,9 @@ pub async fn clear_expired_user_splatted(
 }
 
 /// Check whether `user_id` currently has an expired `splatted_until` (`<= now_iso`).
-pub async fn has_expired_splat(
-    pool: &SqlitePool,
-    user_id: u64,
-    now_iso: &str,
-) -> sqlx::Result<bool> {
-    let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT 1 FROM tomato_stats WHERE user_id = ? AND splatted_until IS NOT NULL AND splatted_until <= ?",
+pub async fn has_expired_splat(pool: &PgPool, user_id: u64, now_iso: &str) -> sqlx::Result<bool> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM tomato_stats WHERE user_id = $1 AND splatted_until IS NOT NULL AND splatted_until <= $2",
     )
     .bind(user_id as i64)
     .bind(now_iso)
@@ -196,14 +186,14 @@ pub async fn has_expired_splat(
 
 /// List members currently holding an active `🍅 SPLATTED` status (`splatted_until > now_iso`).
 pub async fn list_active_splatted_users(
-    pool: &SqlitePool,
+    pool: &PgPool,
     now_iso: &str,
 ) -> sqlx::Result<Vec<(u64, String)>> {
     let rows: Vec<(i64, String)> = sqlx::query_as(
         r#"
         SELECT user_id, splatted_until
         FROM tomato_stats
-        WHERE splatted_until IS NOT NULL AND splatted_until > ?
+        WHERE splatted_until IS NOT NULL AND splatted_until > $1
         ORDER BY splatted_until DESC
         LIMIT 50
         "#,
@@ -218,15 +208,12 @@ pub async fn list_active_splatted_users(
 }
 
 /// List members whose temporary `🍅 SPLATTED` status has expired (`splatted_until <= now_iso`).
-pub async fn list_expired_splatted_users(
-    pool: &SqlitePool,
-    now_iso: &str,
-) -> sqlx::Result<Vec<u64>> {
+pub async fn list_expired_splatted_users(pool: &PgPool, now_iso: &str) -> sqlx::Result<Vec<u64>> {
     let rows: Vec<(i64,)> = sqlx::query_as(
         r#"
         SELECT user_id
         FROM tomato_stats
-        WHERE splatted_until IS NOT NULL AND splatted_until <= ?
+        WHERE splatted_until IS NOT NULL AND splatted_until <= $1
         LIMIT 100
         "#,
     )
@@ -248,19 +235,14 @@ pub enum BasilGarnishResult {
         target_coins_added: i64,
         sender_coins_added: i64,
         wiped_splat: bool,
-        /// True whenever any `splatted_until` row was cleared (even if recently expired and not
-        /// yet swept), so callers always remove any lingering `🍅 Splatted` Discord role.
         had_splat_record: bool,
     },
     NoBasil,
 }
 
-/// Atomically consume 1 `Fresh Basil` from `sender_id`, grant `target_id` coins + a Fresh Basil
-/// Buff charge (up to `BASIL_BUFF_MAX_CHARGES`), wipe any active `🍅 SPLATTED` status on
-/// `target_id` (granting `sender_id` an extra `+BASIL_WIPE_BONUS_COINS` cleanup hero bonus),
-/// and award `sender_id` a thank-you tip.
+/// Atomically consume 1 `Fresh Basil` from `sender_id` and garnish `target_id`.
 pub async fn record_basil_garnish(
-    pool: &SqlitePool,
+    pool: &PgPool,
     sender_id: u64,
     target_id: u64,
     now: DateTime<Utc>,
@@ -279,7 +261,7 @@ pub async fn record_basil_garnish(
     }
 
     let (prev_charges, prev_splat): (i64, Option<String>) = sqlx::query_as(
-        "SELECT basil_buff_charges, splatted_until FROM tomato_stats WHERE user_id = ?",
+        "SELECT basil_buff_charges, splatted_until FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
     )
     .bind(target_id as i64)
     .fetch_one(&mut *tx)
@@ -302,10 +284,10 @@ pub async fn record_basil_garnish(
     sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + ?,
+        SET coins = coins + $1,
             basil_given = basil_given + 1,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ?
+            updated_at = utc_now_iso()
+        WHERE user_id = $2
         "#,
     )
     .bind(sender_coins_added)
@@ -316,12 +298,12 @@ pub async fn record_basil_garnish(
     sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + ?,
+        SET coins = coins + $1,
             basil_received = basil_received + 1,
-            basil_buff_charges = ?,
+            basil_buff_charges = $2,
             splatted_until = NULL,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ?
+            updated_at = utc_now_iso()
+        WHERE user_id = $3
         "#,
     )
     .bind(BASIL_TARGET_COINS)
@@ -350,10 +332,9 @@ pub struct CapreseComboResult {
     pub salad_coins: i64,
 }
 
-/// Atomically reward all contributing chefs and the "salad" target when a splatted member is
-/// turned into a 5-Star Caprese Salad (`Tomato -> Mozzarella -> Basil`).
+/// Atomically reward all contributing chefs and the "salad" target for a 5-Star Caprese Salad.
 pub async fn record_caprese_combo(
-    pool: &SqlitePool,
+    pool: &PgPool,
     chef_ids: &[u64],
     target_id: u64,
 ) -> sqlx::Result<CapreseComboResult> {
@@ -371,10 +352,10 @@ pub async fn record_caprese_combo(
         sqlx::query(
             r#"
             UPDATE tomato_stats
-            SET coins = coins + ?,
+            SET coins = coins + $1,
                 caprese_plated = caprese_plated + 1,
-                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-            WHERE user_id = ?
+                updated_at = utc_now_iso()
+            WHERE user_id = $2
             "#,
         )
         .bind(CAPRESE_CHEF_COINS)
@@ -386,10 +367,10 @@ pub async fn record_caprese_combo(
     sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + ?,
+        SET coins = coins + $1,
             splatted_until = NULL,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ?
+            updated_at = utc_now_iso()
+        WHERE user_id = $2
         "#,
     )
     .bind(CAPRESE_SALAD_COINS)
@@ -417,12 +398,8 @@ pub struct CapreseRushChefPayout {
 }
 
 /// Atomically settle a completed `/caprese` Kitchen Rush across all participating chefs.
-/// Deduplicates participants, ignores 0-plate entries, scales coins by plates helped (`8c/plate`,
-/// capped at `60c`), adds `+10c` teamwork bonus for 2+ chefs, consumes 1 Fresh Basil Buff charge
-/// (`+10c`) per chef if active, and grants the MVP chef 1× `Fresh Basil` when 3+ plates were
-/// served by a team of 2+ chefs.
 pub async fn record_caprese_rush_payouts(
-    pool: &SqlitePool,
+    pool: &PgPool,
     participants: &[(u64, i64)],
     total_plates: i64,
     mvp_user_id: Option<u64>,
@@ -454,11 +431,12 @@ pub async fn record_caprese_rush_payouts(
 
     for (uid, raw_plates) in unique {
         ensure_stats_row(&mut *tx, uid).await?;
-        let (buff_charges,): (i64,) =
-            sqlx::query_as("SELECT basil_buff_charges FROM tomato_stats WHERE user_id = ?")
-                .bind(uid as i64)
-                .fetch_one(&mut *tx)
-                .await?;
+        let (buff_charges,): (i64,) = sqlx::query_as(
+            "SELECT basil_buff_charges FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(uid as i64)
+        .fetch_one(&mut *tx)
+        .await?;
 
         let (basil_bonus_coins, next_charges) = if buff_charges > 0 {
             (BASIL_BUFF_BONUS_COINS, buff_charges - 1)
@@ -474,11 +452,11 @@ pub async fn record_caprese_rush_payouts(
         sqlx::query(
             r#"
             UPDATE tomato_stats
-            SET coins = coins + ?,
-                caprese_plated = caprese_plated + ?,
-                basil_buff_charges = ?,
-                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-            WHERE user_id = ?
+            SET coins = coins + $1,
+                caprese_plated = caprese_plated + $2,
+                basil_buff_charges = $3,
+                updated_at = utc_now_iso()
+            WHERE user_id = $4
             "#,
         )
         .bind(total_coins)

@@ -112,7 +112,7 @@ struct ModLogsControls<'a> {
 }
 
 async fn render_modlogs_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     q: &ModLogsQueryCtx,
     category: ModLogCategory,

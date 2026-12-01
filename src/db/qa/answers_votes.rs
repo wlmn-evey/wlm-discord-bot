@@ -1,4 +1,5 @@
-use sqlx::SqlitePool;
+use chrono::{Duration, Utc};
+use sqlx::PgPool;
 
 use super::{
     BODY_MAX_LEN, BODY_MIN_LEN, MOD_REASON_MAX_LEN, QaAnswerRow, QaError, QaPendingAnswerRow,
@@ -9,8 +10,8 @@ macro_rules! answer_select_sql {
     ($suffix:literal) => {
         concat!(
             "SELECT id, question_id, guild_id, author_id, ",
-            "CAST(show_author_name AS BOOLEAN) AS show_author_name, ",
-            "body, status, CAST(is_accepted AS BOOLEAN) AS is_accepted, ",
+            "show_author_name, ",
+            "body, status, is_accepted, ",
             "vote_score, moderated_by, moderated_at, moderation_reason, ",
             "mod_alert_channel_id, mod_alert_message_id, created_at, updated_at ",
             "FROM qa_answers ",
@@ -20,12 +21,12 @@ macro_rules! answer_select_sql {
 }
 
 pub async fn get_answer(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     answer_id: i64,
 ) -> QaResult<Option<QaAnswerRow>> {
     let row: Option<QaAnswerRow> =
-        sqlx::query_as(answer_select_sql!("WHERE guild_id = ? AND id = ?"))
+        sqlx::query_as(answer_select_sql!("WHERE guild_id = $1 AND id = $2"))
             .bind(guild_id as i64)
             .bind(answer_id)
             .fetch_optional(pool)
@@ -34,7 +35,7 @@ pub async fn get_answer(
 }
 
 pub async fn submit_answer(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     question_id: i64,
     author_id: u64,
@@ -73,9 +74,8 @@ pub async fn submit_answer(
 
     let mut tx = pool.begin().await?;
 
-    // Check one-answer-per-user-per-question rule explicitly for a clear message.
     let already: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM qa_answers WHERE question_id = ? AND author_id = ?")
+        sqlx::query_as("SELECT id FROM qa_answers WHERE question_id = $1 AND author_id = $2")
             .bind(question_id)
             .bind(author_id as i64)
             .fetch_optional(&mut *tx)
@@ -86,18 +86,21 @@ pub async fn submit_answer(
         ));
     }
 
-    // Enforce daily answers-per-user cap (trailing 24h).
+    let since_24h = (Utc::now() - Duration::hours(24))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let (answered_today,): (i64,) = sqlx::query_as(
         r#"
         SELECT COUNT(*)
         FROM qa_answers
-        WHERE guild_id = ?
-          AND author_id = ?
-          AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-24 hours')
+        WHERE guild_id = $1
+          AND author_id = $2
+          AND created_at >= $3
         "#,
     )
     .bind(guild_id as i64)
     .bind(author_id as i64)
+    .bind(&since_24h)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -111,14 +114,14 @@ pub async fn submit_answer(
     let (answer_id,): (i64,) = sqlx::query_as(
         r#"
         INSERT INTO qa_answers (question_id, guild_id, author_id, show_author_name, body, status)
-        VALUES (?, ?, ?, ?, ?, 'pending')
+        VALUES ($1, $2, $3, $4, $5, 'pending')
         RETURNING id
         "#,
     )
     .bind(question_id)
     .bind(guild_id as i64)
     .bind(author_id as i64)
-    .bind(if show_author_name { 1i64 } else { 0i64 })
+    .bind(show_author_name)
     .bind(clean_body)
     .fetch_one(&mut *tx)
     .await?;
@@ -130,10 +133,9 @@ pub async fn submit_answer(
         .ok_or_else(|| QaError::NotFound("Answer not found after creation.".to_string()))
 }
 
-/// List answers for a question. Public callers pass `only_approved = true` so pending/rejected
-/// answers can never leak; staff callers opt into `only_approved = false`.
+/// List answers for a question. Public callers pass `only_approved = true`.
 pub async fn list_answers(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     question_id: i64,
     only_approved: bool,
@@ -142,30 +144,29 @@ pub async fn list_answers(
 ) -> QaResult<(Vec<QaAnswerRow>, i64)> {
     let limit = limit.clamp(1, 100);
     let offset = offset.max(0);
-    let approved_flag = if only_approved { 1i64 } else { 0i64 };
 
     let (total,): (i64,) = sqlx::query_as(
         r#"
         SELECT COUNT(*)
         FROM qa_answers
-        WHERE guild_id = ?
-          AND question_id = ?
-          AND (? = 0 OR status = 'approved')
+        WHERE guild_id = $1
+          AND question_id = $2
+          AND (NOT $3 OR status = 'approved')
         "#,
     )
     .bind(guild_id as i64)
     .bind(question_id)
-    .bind(approved_flag)
+    .bind(only_approved)
     .fetch_one(pool)
     .await?;
 
     let rows: Vec<QaAnswerRow> = sqlx::query_as(answer_select_sql!(
-        "WHERE guild_id = ? AND question_id = ? AND (? = 0 OR status = 'approved') \
-         ORDER BY is_accepted DESC, vote_score DESC, created_at ASC, id ASC LIMIT ? OFFSET ?"
+        "WHERE guild_id = $1 AND question_id = $2 AND (NOT $3 OR status = 'approved') \
+         ORDER BY is_accepted DESC, vote_score DESC, created_at ASC, id ASC LIMIT $4 OFFSET $5"
     ))
     .bind(guild_id as i64)
     .bind(question_id)
-    .bind(approved_flag)
+    .bind(only_approved)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -176,7 +177,7 @@ pub async fn list_answers(
 
 /// Pending answers joined with their parent question title so moderators have full context.
 pub async fn list_pending_answers(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     limit: i64,
     offset: i64,
@@ -184,11 +185,12 @@ pub async fn list_pending_answers(
     let limit = limit.clamp(1, 100);
     let offset = offset.max(0);
 
-    let (total,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM qa_answers WHERE guild_id = ? AND status = 'pending'")
-            .bind(guild_id as i64)
-            .fetch_one(pool)
-            .await?;
+    let (total,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM qa_answers WHERE guild_id = $1 AND status = 'pending'",
+    )
+    .bind(guild_id as i64)
+    .fetch_one(pool)
+    .await?;
 
     let rows: Vec<QaPendingAnswerRow> = sqlx::query_as(
         r#"
@@ -198,7 +200,7 @@ pub async fn list_pending_answers(
             q.title AS question_title,
             a.guild_id,
             a.author_id,
-            CAST(a.show_author_name AS BOOLEAN) AS show_author_name,
+            a.show_author_name,
             a.body,
             a.status,
             a.vote_score,
@@ -206,9 +208,9 @@ pub async fn list_pending_answers(
             a.updated_at
         FROM qa_answers a
         INNER JOIN qa_questions q ON q.id = a.question_id
-        WHERE a.guild_id = ? AND a.status = 'pending'
+        WHERE a.guild_id = $1 AND a.status = 'pending'
         ORDER BY a.created_at ASC, a.id ASC
-        LIMIT ? OFFSET ?
+        LIMIT $2 OFFSET $3
         "#,
     )
     .bind(guild_id as i64)
@@ -223,7 +225,7 @@ pub async fn list_pending_answers(
 /// Moderator approves or rejects an answer. Enforces self-review prevention and atomically keeps
 /// `qa_questions.answer_count` synced with approved answers.
 pub async fn moderate_answer(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     answer_id: i64,
     moderator_id: u64,
@@ -263,16 +265,15 @@ pub async fn moderate_answer(
     sqlx::query(
         r#"
         UPDATE qa_answers
-        SET status = ?,
-            is_accepted = CASE WHEN ? != 'approved' THEN 0 ELSE is_accepted END,
-            moderated_by = ?,
-            moderated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
-            moderation_reason = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE id = ? AND guild_id = ?
+        SET status = $1,
+            is_accepted = CASE WHEN $1 != 'approved' THEN FALSE ELSE is_accepted END,
+            moderated_by = $2,
+            moderated_at = utc_now_iso(),
+            moderation_reason = $3,
+            updated_at = utc_now_iso()
+        WHERE id = $4 AND guild_id = $5
         "#,
     )
-    .bind(new_status)
     .bind(new_status)
     .bind(moderator_id as i64)
     .bind(&clean_reason)
@@ -281,13 +282,12 @@ pub async fn moderate_answer(
     .execute(&mut *tx)
     .await?;
 
-    // If a previously accepted answer was rejected, clear accepted_answer_id on the question.
     if new_status != "approved" {
         sqlx::query(
             r#"
             UPDATE qa_questions
             SET accepted_answer_id = NULL
-            WHERE id = ? AND accepted_answer_id = ?
+            WHERE id = $1 AND accepted_answer_id = $2
             "#,
         )
         .bind(existing.question_id)
@@ -296,19 +296,17 @@ pub async fn moderate_answer(
         .await?;
     }
 
-    // Recompute exact approved answer_count for this question.
     sqlx::query(
         r#"
         UPDATE qa_questions
         SET answer_count = (
             SELECT COUNT(*) FROM qa_answers
-            WHERE question_id = ? AND status = 'approved'
+            WHERE question_id = $1 AND status = 'approved'
         ),
-        updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE id = ?
+        updated_at = utc_now_iso()
+        WHERE id = $1
         "#,
     )
-    .bind(existing.question_id)
     .bind(existing.question_id)
     .execute(&mut *tx)
     .await?;
@@ -322,7 +320,7 @@ pub async fn moderate_answer(
 
 /// Question author marks an approved answer as the accepted solution.
 pub async fn accept_answer(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     question_id: i64,
     answer_id: i64,
@@ -360,8 +358,7 @@ pub async fn accept_answer(
 
     let mut tx = pool.begin().await?;
 
-    // Unset any previously accepted answer on this question.
-    sqlx::query("UPDATE qa_answers SET is_accepted = 0 WHERE question_id = ?")
+    sqlx::query("UPDATE qa_answers SET is_accepted = FALSE WHERE question_id = $1")
         .bind(question_id)
         .execute(&mut *tx)
         .await?;
@@ -369,8 +366,8 @@ pub async fn accept_answer(
     sqlx::query(
         r#"
         UPDATE qa_answers
-        SET is_accepted = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE id = ? AND guild_id = ?
+        SET is_accepted = TRUE, updated_at = utc_now_iso()
+        WHERE id = $1 AND guild_id = $2
         "#,
     )
     .bind(answer_id)
@@ -381,8 +378,8 @@ pub async fn accept_answer(
     sqlx::query(
         r#"
         UPDATE qa_questions
-        SET accepted_answer_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE id = ? AND guild_id = ?
+        SET accepted_answer_id = $1, updated_at = utc_now_iso()
+        WHERE id = $2 AND guild_id = $3
         "#,
     )
     .bind(answer_id)
@@ -399,7 +396,7 @@ pub async fn accept_answer(
 }
 
 pub async fn set_answer_attribution(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     answer_id: i64,
     actor_id: u64,
@@ -418,12 +415,12 @@ pub async fn set_answer_attribution(
     sqlx::query(
         r#"
         UPDATE qa_answers
-        SET show_author_name = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE id = ? AND guild_id = ?
+        SET show_author_name = $1,
+            updated_at = utc_now_iso()
+        WHERE id = $2 AND guild_id = $3
         "#,
     )
-    .bind(if show_author_name { 1i64 } else { 0i64 })
+    .bind(show_author_name)
     .bind(answer_id)
     .bind(guild_id as i64)
     .execute(pool)
@@ -435,7 +432,7 @@ pub async fn set_answer_attribution(
 }
 
 pub async fn set_answer_mod_alert_message(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     answer_id: i64,
     channel_id: u64,
@@ -444,8 +441,8 @@ pub async fn set_answer_mod_alert_message(
     sqlx::query(
         r#"
         UPDATE qa_answers
-        SET mod_alert_channel_id = ?, mod_alert_message_id = ?
-        WHERE id = ? AND guild_id = ?
+        SET mod_alert_channel_id = $1, mod_alert_message_id = $2
+        WHERE id = $3 AND guild_id = $4
         "#,
     )
     .bind(channel_id as i64)
@@ -458,13 +455,13 @@ pub async fn set_answer_mod_alert_message(
 }
 
 pub async fn get_user_vote(
-    pool: &SqlitePool,
+    pool: &PgPool,
     voter_id: u64,
     target_type: VoteTarget,
     target_id: i64,
 ) -> QaResult<Option<i64>> {
     let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT value FROM qa_votes WHERE voter_id = ? AND target_type = ? AND target_id = ?",
+        "SELECT value FROM qa_votes WHERE voter_id = $1 AND target_type = $2 AND target_id = $3",
     )
     .bind(voter_id as i64)
     .bind(target_type.as_str())
@@ -475,10 +472,8 @@ pub async fn get_user_vote(
 }
 
 /// Cast, toggle off, or flip a vote (`+1` or `-1`) on an approved question or answer.
-/// `can_flip` is called only when flipping directly from `+1 ↔ -1`, allowing callers to enforce
-/// the 3-flips-per-hour rate limit before committing.
 pub async fn cast_vote<F>(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     voter_id: u64,
     target_type: VoteTarget,
@@ -502,7 +497,6 @@ where
         ));
     }
 
-    // Verify target exists, belongs to guild, is approved, and isn't self-owned.
     match target_type {
         VoteTarget::Question => {
             let q = questions::get_question(pool, guild_id, target_id)
@@ -539,7 +533,7 @@ where
     let mut tx = pool.begin().await?;
 
     let existing: Option<(i64,)> = sqlx::query_as(
-        "SELECT value FROM qa_votes WHERE voter_id = ? AND target_type = ? AND target_id = ?",
+        "SELECT value FROM qa_votes WHERE voter_id = $1 AND target_type = $2 AND target_id = $3 FOR UPDATE",
     )
     .bind(voter_id as i64)
     .bind(target_type.as_str())
@@ -552,7 +546,7 @@ where
             sqlx::query(
                 r#"
                 INSERT INTO qa_votes (voter_id, target_type, target_id, guild_id, value)
-                VALUES (?, ?, ?, ?, ?)
+                VALUES ($1, $2, $3, $4, $5)
                 "#,
             )
             .bind(voter_id as i64)
@@ -565,9 +559,8 @@ where
             (Some(value), false)
         }
         Some((prev,)) if prev == value => {
-            // Clicking the same direction toggles the vote off (always free).
             sqlx::query(
-                "DELETE FROM qa_votes WHERE voter_id = ? AND target_type = ? AND target_id = ?",
+                "DELETE FROM qa_votes WHERE voter_id = $1 AND target_type = $2 AND target_id = $3",
             )
             .bind(voter_id as i64)
             .bind(target_type.as_str())
@@ -577,7 +570,6 @@ where
             (None, false)
         }
         Some(_) => {
-            // Flipping +1 <-> -1 consumes the per-hour flip budget.
             if !check_flip_allowed() {
                 return Err(QaError::RateLimited(
                     "You've changed your vote on this item too many times in the last hour. Please wait a bit before switching again."
@@ -587,8 +579,8 @@ where
             sqlx::query(
                 r#"
                 UPDATE qa_votes
-                SET value = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                WHERE voter_id = ? AND target_type = ? AND target_id = ?
+                SET value = $1, updated_at = utc_now_iso()
+                WHERE voter_id = $2 AND target_type = $3 AND target_id = $4
                 "#,
             )
             .bind(value)
@@ -602,7 +594,7 @@ where
     };
 
     let (new_score,): (i64,) = sqlx::query_as(
-        "SELECT COALESCE(SUM(value), 0) FROM qa_votes WHERE target_type = ? AND target_id = ?",
+        "SELECT COALESCE(SUM(value), 0)::bigint FROM qa_votes WHERE target_type = $1 AND target_id = $2",
     )
     .bind(target_type.as_str())
     .bind(target_id)
@@ -611,14 +603,14 @@ where
 
     match target_type {
         VoteTarget::Question => {
-            sqlx::query("UPDATE qa_questions SET vote_score = ? WHERE id = ?")
+            sqlx::query("UPDATE qa_questions SET vote_score = $1 WHERE id = $2")
                 .bind(new_score)
                 .bind(target_id)
                 .execute(&mut *tx)
                 .await?;
         }
         VoteTarget::Answer => {
-            sqlx::query("UPDATE qa_answers SET vote_score = ? WHERE id = ?")
+            sqlx::query("UPDATE qa_answers SET vote_score = $1 WHERE id = $2")
                 .bind(new_score)
                 .bind(target_id)
                 .execute(&mut *tx)

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use super::{
     CATEGORY_DESC_MAX_LEN, CATEGORY_NAME_MAX_LEN, MAX_TAGS_PER_QUESTION, QaCategoryRow, QaError,
@@ -25,19 +25,17 @@ pub fn slugify(raw: &str) -> String {
 fn is_unique_violation(err: &sqlx::Error) -> bool {
     err.as_database_error()
         .and_then(|db_err| db_err.code())
-        .is_some_and(|code| code == "2067" || code == "1555")
-        || err.to_string().contains("UNIQUE constraint failed")
+        .is_some_and(|code| code == "23505")
 }
 
 fn is_fk_violation(err: &sqlx::Error) -> bool {
     err.as_database_error()
         .and_then(|db_err| db_err.code())
-        .is_some_and(|code| code == "787")
-        || err.to_string().contains("FOREIGN KEY constraint failed")
+        .is_some_and(|code| code == "23503")
 }
 
 pub async fn list_categories(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     only_enabled: bool,
 ) -> QaResult<Vec<QaCategoryRow>> {
@@ -50,7 +48,7 @@ pub async fn list_categories(
             c.slug,
             c.description,
             c.display_order,
-            CAST(c.enabled AS BOOLEAN) AS enabled,
+            c.enabled,
             c.created_by,
             (
                 SELECT COUNT(*)
@@ -60,13 +58,13 @@ pub async fn list_categories(
             c.created_at,
             c.updated_at
         FROM qa_categories c
-        WHERE c.guild_id = ?
-          AND (? = 0 OR c.enabled = 1)
+        WHERE c.guild_id = $1
+          AND (NOT $2 OR c.enabled = TRUE)
         ORDER BY c.display_order ASC, c.id ASC
         "#,
     )
     .bind(guild_id as i64)
-    .bind(if only_enabled { 1i64 } else { 0i64 })
+    .bind(only_enabled)
     .fetch_all(pool)
     .await?;
 
@@ -74,7 +72,7 @@ pub async fn list_categories(
 }
 
 pub async fn get_category(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     category_id: i64,
 ) -> QaResult<Option<QaCategoryRow>> {
@@ -87,7 +85,7 @@ pub async fn get_category(
             c.slug,
             c.description,
             c.display_order,
-            CAST(c.enabled AS BOOLEAN) AS enabled,
+            c.enabled,
             c.created_by,
             (
                 SELECT COUNT(*)
@@ -97,7 +95,7 @@ pub async fn get_category(
             c.created_at,
             c.updated_at
         FROM qa_categories c
-        WHERE c.guild_id = ? AND c.id = ?
+        WHERE c.guild_id = $1 AND c.id = $2
         "#,
     )
     .bind(guild_id as i64)
@@ -109,7 +107,7 @@ pub async fn get_category(
 }
 
 pub async fn create_category(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     name: &str,
     description: Option<&str>,
@@ -143,7 +141,7 @@ pub async fn create_category(
     let inserted: Result<(i64,), sqlx::Error> = sqlx::query_as(
         r#"
         INSERT INTO qa_categories (guild_id, name, slug, description, display_order, created_by)
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id
         "#,
     )
@@ -172,7 +170,7 @@ pub async fn create_category(
 }
 
 pub async fn update_category(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     category_id: i64,
     name: Option<&str>,
@@ -225,20 +223,20 @@ pub async fn update_category(
     let res = sqlx::query(
         r#"
         UPDATE qa_categories
-        SET name = ?,
-            slug = ?,
-            description = ?,
-            display_order = ?,
-            enabled = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE id = ? AND guild_id = ?
+        SET name = $1,
+            slug = $2,
+            description = $3,
+            display_order = $4,
+            enabled = $5,
+            updated_at = utc_now_iso()
+        WHERE id = $6 AND guild_id = $7
         "#,
     )
     .bind(&new_name)
     .bind(&new_slug)
     .bind(&new_desc)
     .bind(new_order)
-    .bind(if new_enabled { 1i64 } else { 0i64 })
+    .bind(new_enabled)
     .bind(category_id)
     .bind(guild_id as i64)
     .execute(pool)
@@ -258,10 +256,10 @@ pub async fn update_category(
         .ok_or_else(|| QaError::NotFound("Category not found.".to_string()))
 }
 
-/// FK-protected category deletion: issues DELETE unconditionally and translates SQLite FK errors
-/// into `QaError::Conflict` so concurrent inserts can never race past a pre-check.
-pub async fn delete_category(pool: &SqlitePool, guild_id: u64, category_id: i64) -> QaResult<()> {
-    let res = sqlx::query("DELETE FROM qa_categories WHERE id = ? AND guild_id = ?")
+/// FK-protected category deletion: issues DELETE unconditionally and translates PostgreSQL
+/// `23503` foreign_key_violation into `QaError::Conflict`.
+pub async fn delete_category(pool: &PgPool, guild_id: u64, category_id: i64) -> QaResult<()> {
+    let res = sqlx::query("DELETE FROM qa_categories WHERE id = $1 AND guild_id = $2")
         .bind(category_id)
         .bind(guild_id as i64)
         .execute(pool)
@@ -280,7 +278,7 @@ pub async fn delete_category(pool: &SqlitePool, guild_id: u64, category_id: i64)
     }
 }
 
-pub async fn list_tags(pool: &SqlitePool, guild_id: u64) -> QaResult<Vec<QaTagRow>> {
+pub async fn list_tags(pool: &PgPool, guild_id: u64) -> QaResult<Vec<QaTagRow>> {
     let rows: Vec<QaTagRow> = sqlx::query_as(
         r#"
         SELECT
@@ -295,7 +293,7 @@ pub async fn list_tags(pool: &SqlitePool, guild_id: u64) -> QaResult<Vec<QaTagRo
             ) AS question_count,
             t.created_at
         FROM qa_tags t
-        WHERE t.guild_id = ?
+        WHERE t.guild_id = $1
         ORDER BY LOWER(t.name) ASC, t.id ASC
         "#,
     )
@@ -306,7 +304,7 @@ pub async fn list_tags(pool: &SqlitePool, guild_id: u64) -> QaResult<Vec<QaTagRo
     Ok(rows)
 }
 
-pub async fn create_tag(pool: &SqlitePool, guild_id: u64, name: &str) -> QaResult<QaTagRow> {
+pub async fn create_tag(pool: &PgPool, guild_id: u64, name: &str) -> QaResult<QaTagRow> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.chars().count() > TAG_NAME_MAX_LEN {
         return Err(QaError::Validation(format!(
@@ -323,7 +321,7 @@ pub async fn create_tag(pool: &SqlitePool, guild_id: u64, name: &str) -> QaResul
     let res: Result<(i64, String), sqlx::Error> = sqlx::query_as(
         r#"
         INSERT INTO qa_tags (guild_id, name, slug)
-        VALUES (?, ?, ?)
+        VALUES ($1, $2, $3)
         RETURNING id, created_at
         "#,
     )
@@ -353,8 +351,8 @@ pub async fn create_tag(pool: &SqlitePool, guild_id: u64, name: &str) -> QaResul
     })
 }
 
-pub async fn delete_tag(pool: &SqlitePool, guild_id: u64, tag_id: i64) -> QaResult<()> {
-    let done = sqlx::query("DELETE FROM qa_tags WHERE id = ? AND guild_id = ?")
+pub async fn delete_tag(pool: &PgPool, guild_id: u64, tag_id: i64) -> QaResult<()> {
+    let done = sqlx::query("DELETE FROM qa_tags WHERE id = $1 AND guild_id = $2")
         .bind(tag_id)
         .bind(guild_id as i64)
         .execute(pool)
@@ -368,7 +366,7 @@ pub async fn delete_tag(pool: &SqlitePool, guild_id: u64, tag_id: i64) -> QaResu
 
 /// Replace all tags on a question with a deduplicated set of up to `MAX_TAGS_PER_QUESTION` guild tags.
 pub async fn set_question_tags(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     question_id: i64,
     tag_ids: &[i64],
@@ -389,7 +387,7 @@ pub async fn set_question_tags(
     let mut tx = pool.begin().await?;
 
     let exists: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM qa_questions WHERE id = ? AND guild_id = ?")
+        sqlx::query_as("SELECT id FROM qa_questions WHERE id = $1 AND guild_id = $2")
             .bind(question_id)
             .bind(guild_id as i64)
             .fetch_optional(&mut *tx)
@@ -398,10 +396,9 @@ pub async fn set_question_tags(
         return Err(QaError::NotFound("Question not found.".to_string()));
     }
 
-    // Verify every requested tag belongs to this guild.
     for &tid in &unique {
         let valid: Option<(i64,)> =
-            sqlx::query_as("SELECT id FROM qa_tags WHERE id = ? AND guild_id = ?")
+            sqlx::query_as("SELECT id FROM qa_tags WHERE id = $1 AND guild_id = $2")
                 .bind(tid)
                 .bind(guild_id as i64)
                 .fetch_optional(&mut *tx)
@@ -413,13 +410,13 @@ pub async fn set_question_tags(
         }
     }
 
-    sqlx::query("DELETE FROM qa_question_tags WHERE question_id = ?")
+    sqlx::query("DELETE FROM qa_question_tags WHERE question_id = $1")
         .bind(question_id)
         .execute(&mut *tx)
         .await?;
 
     for tid in &unique {
-        sqlx::query("INSERT INTO qa_question_tags (question_id, tag_id) VALUES (?, ?)")
+        sqlx::query("INSERT INTO qa_question_tags (question_id, tag_id) VALUES ($1, $2)")
             .bind(question_id)
             .bind(tid)
             .execute(&mut *tx)
@@ -431,7 +428,7 @@ pub async fn set_question_tags(
 }
 
 pub async fn list_tags_for_question(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     question_id: i64,
 ) -> QaResult<Vec<QaTagRow>> {
@@ -442,11 +439,11 @@ pub async fn list_tags_for_question(
             t.guild_id,
             t.name,
             t.slug,
-            0 AS question_count,
+            0::bigint AS question_count,
             t.created_at
         FROM qa_tags t
         INNER JOIN qa_question_tags qt ON qt.tag_id = t.id
-        WHERE qt.question_id = ? AND t.guild_id = ?
+        WHERE qt.question_id = $1 AND t.guild_id = $2
         ORDER BY LOWER(t.name) ASC, t.id ASC
         "#,
     )
@@ -469,7 +466,7 @@ struct QuestionTagJoinRow {
 }
 
 pub async fn list_tags_for_questions(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     question_ids: &[i64],
 ) -> QaResult<HashMap<i64, Vec<QaTagRow>>> {
@@ -478,7 +475,7 @@ pub async fn list_tags_for_questions(
         return Ok(map);
     }
 
-    let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+    let rows: Vec<QuestionTagJoinRow> = sqlx::query_as(
         r#"
         SELECT
             qt.question_id,
@@ -489,17 +486,15 @@ pub async fn list_tags_for_questions(
             t.created_at
         FROM qa_question_tags qt
         INNER JOIN qa_tags t ON t.id = qt.tag_id
-        WHERE t.guild_id = "#,
-    );
-    qb.push_bind(guild_id as i64);
-    qb.push(" AND qt.question_id IN (");
-    let mut separated = qb.separated(", ");
-    for &qid in question_ids {
-        separated.push_bind(qid);
-    }
-    separated.push_unseparated(") ORDER BY LOWER(t.name) ASC, t.id ASC");
-
-    let rows: Vec<QuestionTagJoinRow> = qb.build_query_as().fetch_all(pool).await?;
+        WHERE t.guild_id = $1
+          AND qt.question_id = ANY($2)
+        ORDER BY LOWER(t.name) ASC, t.id ASC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(question_ids)
+    .fetch_all(pool)
+    .await?;
 
     for r in rows {
         map.entry(r.question_id).or_default().push(QaTagRow {

@@ -20,7 +20,7 @@ const MOD_ID: u64 = 20_001;
 const ADMIN_ID: u64 = 30_001;
 const WW_ID: u64 = 40_001;
 
-fn make_state(pool: sqlx::SqlitePool) -> AppState {
+fn make_state(pool: sqlx::PgPool) -> AppState {
     let mut cfg = AppConfig::from_map(&std::collections::HashMap::new());
     cfg.guild_id = Some(GUILD_ID);
     cfg.dashboard_origin = "http://localhost:5173".to_string();
@@ -427,7 +427,7 @@ async fn qa_workers_xp_idempotency_escalation_immutability_and_reconcile() {
         .await
         .unwrap();
     sqlx::query(
-        "UPDATE qa_questions SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-50 hours') WHERE id = ?",
+        "UPDATE qa_questions SET created_at = to_char((NOW() AT TIME ZONE 'UTC') - INTERVAL '50 hours', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') WHERE id = $1",
     )
     .bind(q2.id)
     .execute(&pool)
@@ -447,14 +447,14 @@ async fn qa_workers_xp_idempotency_escalation_immutability_and_reconcile() {
         .unwrap();
     assert_eq!(logs.len(), 1);
     assert!(
-        sqlx::query("UPDATE qa_escalation_log SET level = 1 WHERE id = ?")
+        sqlx::query("UPDATE qa_escalation_log SET level = 1 WHERE id = $1")
             .bind(logs[0].id)
             .execute(&pool)
             .await
             .is_err()
     );
     assert!(
-        sqlx::query("DELETE FROM qa_escalation_log WHERE id = ?")
+        sqlx::query("DELETE FROM qa_escalation_log WHERE id = $1")
             .bind(logs[0].id)
             .execute(&pool)
             .await
@@ -462,7 +462,7 @@ async fn qa_workers_xp_idempotency_escalation_immutability_and_reconcile() {
     );
 
     // Counter reconciliation repairs manually drifted scores
-    sqlx::query("UPDATE qa_questions SET vote_score = 999, answer_count = 77 WHERE id = ?")
+    sqlx::query("UPDATE qa_questions SET vote_score = 999, answer_count = 77 WHERE id = $1")
         .bind(q1.id)
         .execute(&pool)
         .await

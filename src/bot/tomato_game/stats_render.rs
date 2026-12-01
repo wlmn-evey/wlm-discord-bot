@@ -81,7 +81,7 @@ pub(super) struct TomatoBoardControls<'a> {
 }
 
 pub(super) async fn render_tomato_board<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     caller_uid: u64,
     member_names: &HashMap<i64, String>,
     field: TomatoStatField,

@@ -15,23 +15,22 @@ use wlm_discord_bot::db;
 use wlm_discord_bot::db::sam::{DEFAULT_HISTORY_RETENTION_DAYS, UpsertSamReport};
 use wlm_discord_bot::state::AppState;
 
-use common::create_signed_session_cookie;
+use common::{create_signed_session_cookie, test_pool};
 
 #[tokio::test]
 async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
-    let file_db_path = std::env::temp_dir().join(format!(
-        "wlm-api-backup-src-{}-{:x}.db",
+    let pool = test_pool().await;
+    let tmp_log_dir = std::env::temp_dir().join(format!(
+        "wlm-api-backup-logs-{}-{:x}",
         std::process::id(),
         rand::random::<u32>()
     ));
-    let pool = db::init_pool(&format!("sqlite://{}", file_db_path.display()))
-        .await
-        .unwrap();
     let guild_id: u64 = 1_382_491_029_384_756_289;
     let channel_id: u64 = 987_654_321_012_345_678;
     let mut env = HashMap::new();
     env.insert("GUILD_ID".into(), guild_id.to_string());
     env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "444444444444".into());
+    env.insert("LOG_DIR".into(), tmp_log_dir.to_string_lossy().into_owned());
     env.insert(
         "SESSION_SECRET".into(),
         "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
@@ -104,7 +103,7 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     sqlx::query(
         r#"
         INSERT INTO sessions (id, public_id, user_id, username, display_name, is_admin, is_moderator, is_welcome_wagon, expires_at)
-        VALUES ('super-secret-legacy-cookie-value', NULL, 5001, 'legacy', 'Legacy', 1, 1, 1, ?)
+        VALUES ('super-secret-legacy-cookie-value', NULL, 5001, 'legacy', 'Legacy', TRUE, TRUE, TRUE, $1)
         "#,
     )
     .bind((Utc::now() + Duration::days(1)).to_rfc3339())
@@ -394,14 +393,18 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     assert_eq!(backup_resp.status(), StatusCode::OK);
     assert_eq!(
         backup_resp.headers().get(header::CONTENT_TYPE).unwrap(),
-        "application/vnd.sqlite3"
+        "application/json"
     );
     assert_eq!(
         backup_resp.headers().get(header::CACHE_CONTROL).unwrap(),
         "no-store"
     );
     let backup_bytes = backup_resp.into_body().collect().await.unwrap().to_bytes();
-    assert!(backup_bytes.starts_with(b"SQLite format 3\0"));
+    let backup_json: serde_json::Value =
+        serde_json::from_slice(&backup_bytes).expect("backup should be valid JSON");
+    assert_eq!(backup_json["format"], "wlm-discord-bot-postgres-backup-v1");
+    assert_eq!(backup_json["sessions_excluded"], true);
+    assert!(backup_json["tables"].get("sessions").is_none());
     assert!(
         !backup_bytes
             .windows("secret-token-admin-1".len())
@@ -437,7 +440,5 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
 
     pool.close().await;
-    let _ = std::fs::remove_file(&file_db_path);
-    let _ = std::fs::remove_file(format!("{}-wal", file_db_path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", file_db_path.display()));
+    let _ = std::fs::remove_dir_all(&tmp_log_dir);
 }

@@ -158,7 +158,7 @@ struct WalletIds {
 }
 
 async fn render_balance_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     uid: u64,
     ids: Option<&WalletIds>,
 ) -> Result<Vec<CreateComponent<'a>>, BotError> {
