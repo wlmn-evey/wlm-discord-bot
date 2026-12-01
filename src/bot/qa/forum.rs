@@ -1,17 +1,23 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::DateTime;
 use poise::serenity_prelude as serenity;
 use serde::Serialize;
 use serenity::{
     ChannelId, ChannelType, CreateAllowedMentions, CreateForumPost, EditMessage, EditThread,
-    EmojiId, ForumEmoji, ForumTag, ForumTagId, MessageFlags, MessageId, ThreadId,
+    EmojiId, ForumEmoji, ForumTag, ForumTagId, GenericChannelId, GetMessages, GuildId, Message,
+    MessageFlags, MessageId, MessageType, ThreadId,
 };
 use sqlx::PgPool;
 use tracing::{info, warn};
 
 use crate::bot::ui::v2_channel_message;
-use crate::db::qa::{self, QaQuestionRow, QaTagRow};
+use crate::db;
+use crate::db::qa::{self, BODY_MAX_LEN, QaQuestionRow, QaTagRow};
 use crate::serde_snowflake::{from_db_id, truncate_chars};
+use crate::state::AppState;
 
 use super::cards::{build_forum_answer_card, build_forum_question_card};
 use super::resolve_public_author_label;
@@ -19,6 +25,12 @@ use super::resolve_public_author_label;
 pub const DISCORD_FORUM_MAX_AVAILABLE_TAGS: usize = 20;
 pub const DISCORD_FORUM_MAX_APPLIED_TAGS: usize = 5;
 pub const DISCORD_FORUM_TAG_NAME_MAX_LEN: usize = 20;
+/// Persistent job watermark key in `scheduled_job_runs` for Q&A Forum reply reconciliation.
+pub const JOB_QA_FORUM_RECONCILE: &str = "qa_forum_reconcile";
+/// Periodic background safety-net cadence to catch any dropped Forum reply events.
+const PERIODIC_FORUM_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Maximum Discord REST pages fetched per Forum thread during catch-up (10 * 100 = 1,000 messages).
+const MAX_FORUM_HISTORY_PAGES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesiredForumTag {
@@ -445,6 +457,14 @@ pub async fn sync_answer_forum_message(
     if answer.status != "approved" {
         return None;
     }
+    // Direct Forum text replies are authored directly by members inside the thread;
+    // never post a duplicate bot card or attempt to edit another user's Discord message.
+    if answer.source == "forum" {
+        return answer
+            .forum_message_id
+            .and_then(from_db_id)
+            .map(|nz| nz.get());
+    }
     let question = qa::get_question(pool, guild_id, answer.question_id)
         .await
         .ok()??;
@@ -516,7 +536,8 @@ pub async fn sync_answer_forum_message(
     }
 }
 
-/// Sync a question's Forum starter post AND all of its approved official answers inside the thread.
+/// Sync a question's Forum starter post AND all of its approved official answers inside the thread,
+/// also backfilling any unrecorded human text replies already present in the Forum thread.
 /// Ideal after accepting/switching the accepted answer or manually syncing from the Staff Dashboard.
 pub async fn sync_question_and_answers_forum(
     http: &serenity::Http,
@@ -525,6 +546,14 @@ pub async fn sync_question_and_answers_forum(
     guild_id: u64,
     question_id: i64,
 ) -> Option<u64> {
+    // If the question already has a Forum thread, reconcile all human text replies first
+    // (adds, edits, and deletes) so `answer_count` and accepted preview are immediately accurate.
+    if let Ok(Some(existing)) = qa::get_question(pool, guild_id, question_id).await
+        && existing.forum_thread_id.is_some()
+    {
+        let _ = reconcile_forum_thread_replies(http, pool, guild_id, &existing).await;
+    }
+
     let tid = sync_question_forum_post(http, cache, pool, guild_id, question_id).await?;
     if let Ok((answers, _)) = qa::list_answers(pool, guild_id, question_id, true, 100, 0).await {
         for ans in answers {
@@ -532,6 +561,690 @@ pub async fn sync_question_and_answers_forum(
         }
     }
     Some(tid)
+}
+
+/// Format a Discord message's text content and attachments into a Q&A answer body.
+/// Returns `None` if the message has neither non-whitespace text nor attachments.
+pub fn extract_forum_reply_body(content: &str, attachments: &[(String, String)]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let trimmed = content.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    for (filename, url) in attachments {
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
+            continue;
+        }
+        let clean_name = filename.trim();
+        if clean_name.is_empty() {
+            parts.push(format!("📎 {clean_url}"));
+        } else {
+            parts.push(format!("📎 {clean_name}: {clean_url}"));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&parts.join("\n"), BODY_MAX_LEN))
+}
+
+fn message_forum_reply_body(msg: &Message) -> Option<String> {
+    let attachments: Vec<(String, String)> = msg
+        .attachments
+        .iter()
+        .map(|a| (a.filename.to_string(), a.url.to_string()))
+        .collect();
+    extract_forum_reply_body(&msg.content, &attachments)
+}
+
+fn is_recordable_forum_reply(
+    msg: &Message,
+    thread_id: u64,
+    starter_message_id: Option<i64>,
+) -> bool {
+    if msg.author.bot() || msg.webhook_id.is_some() {
+        return false;
+    }
+    if !matches!(msg.kind, MessageType::Regular | MessageType::InlineReply) {
+        return false;
+    }
+    let mid = msg.id.get();
+    mid != thread_id && starter_message_id != Some(mid as i64)
+}
+
+fn message_timestamp_iso(msg: &Message) -> Option<String> {
+    DateTime::from_timestamp(msg.timestamp.unix_timestamp(), 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+fn is_known_non_thread_channel(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    channel_id: u64,
+) -> bool {
+    cache.guild(guild_id).is_some_and(|g| {
+        g.viewable_channels
+            .contains_key(&ChannelId::new(channel_id))
+    })
+}
+
+/// Record direct human text replies posted inside a Q&A Forum thread into `qa_answers`.
+pub async fn on_forum_message(ctx: &serenity::Context, msg: &Message, state: &AppState) {
+    if msg.author.bot() || msg.webhook_id.is_some() {
+        return;
+    }
+    if !matches!(msg.kind, MessageType::Regular | MessageType::InlineReply) {
+        return;
+    }
+    let Some(guild_id) = msg.guild_id else {
+        return;
+    };
+    let gid = guild_id.get();
+    if state
+        .config
+        .guild_id
+        .is_some_and(|configured| configured != gid)
+    {
+        return;
+    }
+    let channel_id = msg.channel_id.get();
+    if is_known_non_thread_channel(&ctx.cache, guild_id, channel_id) {
+        return;
+    }
+
+    let Ok(Some(question)) = qa::get_question_by_forum_thread(&state.pool, gid, channel_id).await
+    else {
+        return;
+    };
+    if question.status != "approved" {
+        return;
+    }
+    if !is_recordable_forum_reply(msg, channel_id, question.forum_starter_message_id) {
+        return;
+    }
+
+    let Ok(cfg) = qa::get_settings(&state.pool, gid).await else {
+        return;
+    };
+    if !cfg.enabled || !cfg.forum_sync_enabled {
+        return;
+    }
+
+    let Some(body) = message_forum_reply_body(msg) else {
+        return;
+    };
+    let created_iso = message_timestamp_iso(msg);
+
+    match qa::record_forum_reply(
+        &state.pool,
+        gid,
+        question.id,
+        msg.author.id.get(),
+        msg.id.get(),
+        &body,
+        created_iso.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(recorded)) => {
+            info!(
+                guild_id = gid,
+                question_id = question.id,
+                answer_id = recorded.id,
+                message_id = msg.id.get(),
+                "Recorded direct Discord Forum reply as Q&A answer"
+            );
+            let _ = sync_question_forum_post(
+                &ctx.http,
+                Some(&ctx.cache),
+                &state.pool,
+                gid,
+                question.id,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(
+                guild_id = gid,
+                question_id = question.id,
+                message_id = msg.id.get(),
+                error = %err,
+                "Failed to record direct Discord Forum reply into Q&A"
+            );
+        }
+    }
+}
+
+/// Sync edits to a previously-recorded direct Discord Forum reply into `qa_answers`.
+pub async fn on_forum_message_update(ctx: &serenity::Context, updated: &Message, state: &AppState) {
+    if updated.author.bot() || updated.webhook_id.is_some() {
+        return;
+    }
+    let Some(gid) = updated.guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+        return;
+    };
+    if state
+        .config
+        .guild_id
+        .is_some_and(|configured| configured != gid)
+    {
+        return;
+    }
+    let channel_id = updated.channel_id.get();
+    if is_known_non_thread_channel(&ctx.cache, GuildId::new(gid), channel_id) {
+        return;
+    }
+
+    let Some(body) = message_forum_reply_body(updated) else {
+        return;
+    };
+
+    match qa::update_forum_reply_body(&state.pool, gid, updated.id.get(), &body).await {
+        Ok(Some(ans)) => {
+            info!(
+                guild_id = gid,
+                question_id = ans.question_id,
+                answer_id = ans.id,
+                message_id = updated.id.get(),
+                "Synced edited Discord Forum reply into Q&A"
+            );
+            if ans.is_accepted {
+                let _ = sync_question_forum_post(
+                    &ctx.http,
+                    Some(&ctx.cache),
+                    &state.pool,
+                    gid,
+                    ans.question_id,
+                )
+                .await;
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(
+                guild_id = gid,
+                message_id = updated.id.get(),
+                error = %err,
+                "Failed to sync edited Discord Forum reply into Q&A"
+            );
+        }
+    }
+}
+
+/// Remove recorded direct Discord Forum replies when their Discord messages are deleted.
+pub async fn on_forum_messages_deleted(
+    ctx: &serenity::Context,
+    guild_id: Option<GuildId>,
+    channel_id: GenericChannelId,
+    message_ids: &[MessageId],
+    state: &AppState,
+) {
+    if message_ids.is_empty() {
+        return;
+    }
+    let Some(gid) = guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+        return;
+    };
+    if state
+        .config
+        .guild_id
+        .is_some_and(|configured| configured != gid)
+    {
+        return;
+    }
+    let cid = channel_id.get();
+    if is_known_non_thread_channel(&ctx.cache, GuildId::new(gid), cid) {
+        return;
+    }
+
+    let Ok(Some(question)) = qa::get_question_by_forum_thread(&state.pool, gid, cid).await else {
+        return;
+    };
+
+    let mut deleted_count = 0usize;
+    for mid in message_ids {
+        match qa::delete_forum_reply_by_message(&state.pool, gid, mid.get()).await {
+            Ok(Some(_)) => deleted_count += 1,
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    question_id = question.id,
+                    message_id = mid.get(),
+                    error = %err,
+                    "Failed to remove deleted Discord Forum reply from Q&A"
+                );
+            }
+        }
+    }
+
+    if deleted_count > 0 {
+        info!(
+            guild_id = gid,
+            question_id = question.id,
+            deleted_count,
+            "Removed deleted Discord Forum reply(s) from Q&A"
+        );
+        let _ =
+            sync_question_forum_post(&ctx.http, Some(&ctx.cache), &state.pool, gid, question.id)
+                .await;
+    }
+}
+
+/// Lightweight representation of a Discord Forum thread reply for deterministic reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForumReplyMessage {
+    pub message_id: u64,
+    pub author_id: u64,
+    pub body: String,
+    pub created_at_iso: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForumThreadReconcileStats {
+    pub added: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub accepted_updated: bool,
+    pub had_error: bool,
+}
+
+impl ForumThreadReconcileStats {
+    pub fn starter_needs_refresh(&self) -> bool {
+        self.added > 0 || self.deleted > 0 || self.accepted_updated
+    }
+
+    pub fn has_changes(&self) -> bool {
+        self.added > 0 || self.updated > 0 || self.deleted > 0
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ForumReconcileSummary {
+    pub threads_checked: usize,
+    pub threads_updated: usize,
+    pub replies_added: usize,
+    pub replies_updated: usize,
+    pub replies_deleted: usize,
+    pub had_failures: bool,
+}
+
+/// Reconcile a snapshot of Discord Forum replies for a single question against PostgreSQL:
+/// - Records any missed new replies (`source = 'forum'`, auto-approved, preserving timestamps)
+/// - Updates any replies whose body was edited while offline (never overriding staff moderation status)
+/// - Removes recorded Forum replies deleted on Discord while offline (only when `complete_history` is true)
+pub async fn reconcile_forum_thread_snapshot(
+    pool: &PgPool,
+    guild_id: u64,
+    question_id: i64,
+    discord_replies: &[ForumReplyMessage],
+    complete_history: bool,
+) -> ForumThreadReconcileStats {
+    let mut stats = ForumThreadReconcileStats::default();
+
+    let existing_rows = match qa::list_forum_reply_records(pool, guild_id, question_id).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            warn!(
+                guild_id,
+                question_id,
+                error = %err,
+                "Failed to load existing Q&A Forum reply records during reconciliation"
+            );
+            stats.had_error = true;
+            return stats;
+        }
+    };
+
+    let existing_by_msg: HashMap<u64, &qa::QaForumReplyRecord> = existing_rows
+        .iter()
+        .filter_map(|r| from_db_id(r.forum_message_id).map(|nz| (nz.get(), r)))
+        .collect();
+
+    let mut seen_discord_ids: HashSet<u64> = HashSet::with_capacity(discord_replies.len());
+
+    // Process oldest-first (caller supplies chronological order) so new answer IDs follow thread order.
+    for msg in discord_replies {
+        seen_discord_ids.insert(msg.message_id);
+        let clean_body = truncate_chars(msg.body.trim(), BODY_MAX_LEN);
+        if clean_body.is_empty() {
+            continue;
+        }
+
+        if let Some(existing) = existing_by_msg.get(&msg.message_id) {
+            if existing.body != clean_body {
+                match qa::update_forum_reply_body(pool, guild_id, msg.message_id, &clean_body).await
+                {
+                    Ok(Some(updated)) => {
+                        stats.updated += 1;
+                        if updated.is_accepted {
+                            stats.accepted_updated = true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(
+                            guild_id,
+                            question_id,
+                            message_id = msg.message_id,
+                            error = %err,
+                            "Failed to update edited Forum reply during reconciliation"
+                        );
+                        stats.had_error = true;
+                    }
+                }
+            }
+        } else {
+            match qa::record_forum_reply(
+                pool,
+                guild_id,
+                question_id,
+                msg.author_id,
+                msg.message_id,
+                &clean_body,
+                msg.created_at_iso.as_deref(),
+            )
+            .await
+            {
+                Ok(Some(_)) => stats.added += 1,
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        guild_id,
+                        question_id,
+                        message_id = msg.message_id,
+                        error = %err,
+                        "Failed to record missed Forum reply during reconciliation"
+                    );
+                    stats.had_error = true;
+                }
+            }
+        }
+    }
+
+    // Only prune deleted Forum messages when we fetched the complete thread history cleanly.
+    if complete_history {
+        for (mid, _) in existing_by_msg {
+            if !seen_discord_ids.contains(&mid) {
+                match qa::delete_forum_reply_by_message(pool, guild_id, mid).await {
+                    Ok(Some(_)) => stats.deleted += 1,
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(
+                            guild_id,
+                            question_id,
+                            message_id = mid,
+                            error = %err,
+                            "Failed to prune deleted Forum reply during reconciliation"
+                        );
+                        stats.had_error = true;
+                    }
+                }
+            }
+        }
+    }
+
+    stats
+}
+
+/// Fetch a question's Discord Forum thread history and reconcile adds, edits, and deletes against
+/// `qa_answers`. Safe and idempotent across restarts, reconnects, and manual refreshes.
+pub async fn reconcile_forum_thread_replies(
+    http: &serenity::Http,
+    pool: &PgPool,
+    guild_id: u64,
+    question: &QaQuestionRow,
+) -> ForumThreadReconcileStats {
+    let Some(tid_nz) = question.forum_thread_id.and_then(from_db_id) else {
+        return ForumThreadReconcileStats::default();
+    };
+    let tid = tid_nz.get();
+    let thread_ch = ChannelId::new(tid).widen();
+
+    let mut collected: Vec<Message> = Vec::new();
+    let mut before: Option<MessageId> = None;
+    let mut fetch_error = false;
+    let mut reached_end = false;
+
+    for _ in 0..MAX_FORUM_HISTORY_PAGES {
+        let mut req = GetMessages::new().limit(100);
+        if let Some(b) = before {
+            req = req.before(b);
+        }
+        let batch = match thread_ch.messages(http, req).await {
+            Ok(msgs) => msgs,
+            Err(err) => {
+                warn!(
+                    guild_id,
+                    question_id = question.id,
+                    thread_id = tid,
+                    error = %err,
+                    "Failed to fetch Forum thread history for Q&A reply reconciliation"
+                );
+                fetch_error = true;
+                break;
+            }
+        };
+        if batch.is_empty() {
+            reached_end = true;
+            break;
+        }
+        let batch_len = batch.len();
+        before = batch.last().map(|m| m.id);
+        collected.extend(batch);
+        if batch_len < 100 {
+            reached_end = true;
+            break;
+        }
+    }
+
+    // Order oldest-first so newly inserted answer IDs follow natural thread chronology.
+    collected.reverse();
+
+    let discord_replies: Vec<ForumReplyMessage> = collected
+        .iter()
+        .filter(|msg| is_recordable_forum_reply(msg, tid, question.forum_starter_message_id))
+        .filter_map(|msg| {
+            let body = message_forum_reply_body(msg)?;
+            Some(ForumReplyMessage {
+                message_id: msg.id.get(),
+                author_id: msg.author.id.get(),
+                body,
+                created_at_iso: message_timestamp_iso(msg),
+            })
+        })
+        .collect();
+
+    let complete_history = !fetch_error && reached_end;
+    let mut stats = reconcile_forum_thread_snapshot(
+        pool,
+        guild_id,
+        question.id,
+        &discord_replies,
+        complete_history,
+    )
+    .await;
+    if fetch_error {
+        stats.had_error = true;
+    }
+
+    if stats.has_changes() {
+        info!(
+            guild_id,
+            question_id = question.id,
+            thread_id = tid,
+            added = stats.added,
+            updated = stats.updated,
+            deleted = stats.deleted,
+            "Reconciled direct Discord Forum replies for Q&A question"
+        );
+    }
+
+    stats
+}
+
+/// Catch up all Discord Forum-linked Q&A questions (missed replies, edits, and deletions while
+/// offline or during gateway hiccups). Serialized via `state.qa_forum_reconcile_lock`.
+pub async fn reconcile_all_forum_replies_once(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    trigger: &'static str,
+    include_closed: bool,
+) -> ForumReconcileSummary {
+    let _guard = state.qa_forum_reconcile_lock.lock().await;
+    let mut summary = ForumReconcileSummary::default();
+    if state.shutdown.is_cancelled() {
+        return summary;
+    }
+
+    let Some(guild_id) = state.config.guild_id else {
+        return summary;
+    };
+    let Ok(cfg) = qa::get_settings(&state.pool, guild_id).await else {
+        return summary;
+    };
+    if !cfg.enabled || !cfg.forum_sync_enabled {
+        return summary;
+    }
+
+    let only_approved = !include_closed;
+    let page_size: i64 = 100;
+    let mut offset: i64 = 0;
+
+    loop {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        let batch = match qa::list_forum_linked_questions(
+            &state.pool,
+            guild_id,
+            only_approved,
+            page_size,
+            offset,
+        )
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(
+                    trigger,
+                    guild_id,
+                    error = %err,
+                    "Failed to list Forum-linked Q&A questions during reconciliation"
+                );
+                summary.had_failures = true;
+                break;
+            }
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len() as i64;
+        offset += batch_len;
+
+        for q in batch {
+            if state.shutdown.is_cancelled() {
+                break;
+            }
+            summary.threads_checked += 1;
+            let stats = reconcile_forum_thread_replies(http, &state.pool, guild_id, &q).await;
+            summary.replies_added += stats.added;
+            summary.replies_updated += stats.updated;
+            summary.replies_deleted += stats.deleted;
+            if stats.had_error {
+                summary.had_failures = true;
+            }
+            if stats.has_changes() {
+                summary.threads_updated += 1;
+            }
+            if stats.starter_needs_refresh() {
+                let _ =
+                    sync_question_forum_post(http, Some(cache), &state.pool, guild_id, q.id).await;
+            }
+
+            tokio::select! {
+                _ = state.shutdown.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+        }
+
+        if batch_len < page_size {
+            break;
+        }
+    }
+
+    if summary.threads_updated > 0 || summary.had_failures || trigger == "dashboard_manual" {
+        info!(
+            trigger,
+            guild_id,
+            threads_checked = summary.threads_checked,
+            threads_updated = summary.threads_updated,
+            replies_added = summary.replies_added,
+            replies_updated = summary.replies_updated,
+            replies_deleted = summary.replies_deleted,
+            had_failures = summary.had_failures,
+            "Completed Q&A Forum reply catch-up sweep"
+        );
+    }
+
+    if !summary.had_failures && !state.shutdown.is_cancelled() {
+        let _ = db::jobs::record_run(&state.pool, JOB_QA_FORUM_RECONCILE).await;
+    }
+
+    summary
+}
+
+/// Spawn a non-blocking Forum reply catch-up sweep (called immediately on `Ready` and `Resume`
+/// so restarts, deploys, and gateway reconnects never drop comments posted while offline).
+pub fn trigger_qa_forum_reply_reconciliation(
+    http: Arc<serenity::Http>,
+    cache: Arc<serenity::Cache>,
+    state: AppState,
+    trigger: &'static str,
+    include_closed: bool,
+) {
+    tokio::spawn(async move {
+        if state.shutdown.is_cancelled() {
+            return;
+        }
+        let _ =
+            reconcile_all_forum_replies_once(&http, &cache, &state, trigger, include_closed).await;
+    });
+}
+
+/// Ongoing periodic safety-net worker that reconciles all open Q&A Forum threads every 15 minutes
+/// so even silently dropped gateway events are always caught up.
+pub fn spawn_qa_forum_reply_reconcile_task(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(PERIODIC_FORUM_RECONCILE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Immediate catch-up is already triggered by `Ready`; first periodic tick runs 15m later.
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => {
+                    info!("Stopping Q&A Forum reply reconciliation task");
+                    break;
+                }
+                _ = ticker.tick() => {
+                    if let Some(handle) = state.discord_handle().await {
+                        let _ = reconcile_all_forum_replies_once(
+                            &handle.http,
+                            &handle.cache,
+                            &state,
+                            "periodic",
+                            false,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -654,5 +1367,37 @@ mod tests {
         assert_eq!(patched[19].id, None);
         assert_eq!(patched[19].name, "Open");
         assert!(patched[19].moderated);
+    }
+
+    #[test]
+    fn extract_forum_reply_body_handles_short_text_attachments_and_empty() {
+        assert_eq!(extract_forum_reply_body("   \n\t ", &[]), None);
+        assert_eq!(
+            extract_forum_reply_body("  Yes!  ", &[]),
+            Some("Yes!".to_string())
+        );
+        assert_eq!(
+            extract_forum_reply_body(
+                "Here is a chart",
+                &[(
+                    "guide.png".to_string(),
+                    "https://cdn.example.com/guide.png".to_string()
+                )]
+            ),
+            Some("Here is a chart\n📎 guide.png: https://cdn.example.com/guide.png".to_string())
+        );
+        assert_eq!(
+            extract_forum_reply_body(
+                "",
+                &[(
+                    "".to_string(),
+                    "https://cdn.example.com/img.png".to_string()
+                )]
+            ),
+            Some("📎 https://cdn.example.com/img.png".to_string())
+        );
+        let huge = "a".repeat(BODY_MAX_LEN + 250);
+        let extracted = extract_forum_reply_body(&huge, &[]).unwrap();
+        assert_eq!(extracted.chars().count(), BODY_MAX_LEN);
     }
 }

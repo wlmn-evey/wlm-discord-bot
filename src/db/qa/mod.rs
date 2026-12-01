@@ -198,6 +198,7 @@ pub struct QaAnswerRow {
     pub mod_alert_channel_id: Option<i64>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub mod_alert_message_id: Option<i64>,
+    pub source: String,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub forum_message_id: Option<i64>,
     pub created_at: String,
@@ -265,14 +266,16 @@ pub struct QaEscalationLogRow {
 }
 
 pub use answers_votes::{
-    accept_answer, cast_vote, get_answer, get_user_vote, list_answers, list_pending_answers,
-    moderate_answer, set_answer_attribution, set_answer_forum_message,
-    set_answer_mod_alert_message, submit_answer,
+    QaForumReplyRecord, accept_answer, cast_vote, delete_forum_reply_by_message, get_answer,
+    get_user_vote, list_answers, list_forum_reply_records, list_pending_answers, moderate_answer,
+    record_forum_reply, set_answer_attribution, set_answer_forum_message,
+    set_answer_mod_alert_message, submit_answer, update_forum_reply_body,
 };
 pub use questions::{
     QuestionFilter, ask_question, close_question, count_pending_items, edit_question, get_question,
-    increment_view_count_if_approved, list_questions, moderate_question, search_questions,
-    set_question_attribution, set_question_forum_post, set_question_mod_alert_message,
+    get_question_by_forum_thread, increment_view_count_if_approved, list_forum_linked_questions,
+    list_questions, moderate_question, search_questions, set_question_attribution,
+    set_question_forum_post, set_question_mod_alert_message,
 };
 pub use settings::{QaSettingsUpdate, get_settings, upsert_settings};
 pub use taxonomy::{

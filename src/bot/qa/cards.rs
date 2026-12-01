@@ -595,10 +595,16 @@ pub fn build_question_detail_card<'a>(
                     Some(-1) => " *(you downvoted)*",
                     _ => "",
                 };
+                let source_tag = if item.answer.source == "forum" {
+                    " *(Forum reply)*"
+                } else {
+                    ""
+                };
                 ans_blocks.push(format!(
-                    "**Answer #{id}** by **{author}**{accepted} · ▲ {score}{vm}\n{body}",
+                    "**Answer #{id}** by **{author}**{source}{accepted} · ▲ {score}{vm}\n{body}",
                     id = item.answer.id,
                     author = truncate_chars(&item.author_label, 45),
+                    source = source_tag,
                     accepted = accepted_tag,
                     score = item.answer.vote_score,
                     vm = vote_mark,
@@ -1055,7 +1061,7 @@ pub fn build_forum_question_card<'a>(
         text(format!("## {}", truncate_chars(&question.title, 200))),
         text(format!(
             "-# Question #{id} · {status_label} · **{cat}**{tags}\n\
-             -# Asked by **{author_label}** · ▲ {votes} · 💬 {answers} official answer{ans_s}",
+             -# Asked by **{author_label}** · ▲ {votes} · 💬 {answers} answer{ans_s}",
             id = question.id,
             cat = truncate_chars(&question.category_name, 60),
             tags = format_tags_inline(tags),
@@ -1089,7 +1095,7 @@ pub fn build_forum_question_card<'a>(
     } else {
         children.push(divider());
         children.push(text(
-            "-# 💬 Reply in this thread to discuss openly, or click **Submit Answer** below to submit an anonymous or official answer.",
+            "-# 💬 Reply in this thread to answer openly (recorded in Q&A), or click **Submit Answer** below to submit anonymously.",
         ));
     }
 

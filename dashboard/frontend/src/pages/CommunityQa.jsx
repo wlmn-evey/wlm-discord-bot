@@ -57,6 +57,7 @@ function CommunityQa({ user }) {
   const [closeTarget, setCloseTarget] = useState(null);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [syncingForumReplies, setSyncingForumReplies] = useState(false);
 
   const loadTaxonomyAndSettings = useCallback(async () => {
     const [catRes, tagRes, cfgRes] = await Promise.all([
@@ -230,6 +231,30 @@ function CommunityQa({ user }) {
     }
   };
 
+  const handleSyncAllForumReplies = async () => {
+    setSyncingForumReplies(true);
+    try {
+      const res = await apiFetch('/api/qa/sync-forum-replies', {
+        method: 'POST',
+      });
+      const checked = res.threads_checked ?? 0;
+      const added = res.replies_added ?? 0;
+      const updated = res.replies_updated ?? 0;
+      const deleted = res.replies_deleted ?? 0;
+      toast.success(
+        `Checked ${checked} Forum thread${checked === 1 ? '' : 's'}: ${added} added, ${updated} edited, ${deleted} removed.`
+      );
+      await Promise.all([loadPending(), loadQuestions()]);
+      if (detailData?.question?.id) {
+        await openQuestionDetail(detailData.question.id);
+      }
+    } catch (err) {
+      toast.error(err.message || 'Failed to sync Discord Forum replies.');
+    } finally {
+      setSyncingForumReplies(false);
+    }
+  };
+
   const handleSyncForum = async (question) => {
     setBusy(true);
     try {
@@ -366,15 +391,31 @@ function CommunityQa({ user }) {
       title="Community Q&A"
       subtitle="Review pending questions and answers, organize topics and tags, and manage the Discord Q&A Hub."
       actions={
-        <button
-          type="button"
-          onClick={refreshAll}
-          disabled={refreshing}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
-        >
-          <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canModerate && (
+            <button
+              type="button"
+              onClick={handleSyncAllForumReplies}
+              disabled={syncingForumReplies || refreshing}
+              title="Catch up any direct Forum replies, edits, or deletions across all Q&A threads"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-200 border border-indigo-500/40 disabled:opacity-50"
+            >
+              <ArrowPathIcon
+                className={`h-4 w-4 ${syncingForumReplies ? 'animate-spin' : ''}`}
+              />
+              {syncingForumReplies ? 'Syncing Forum…' : 'Sync Forum Replies'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={refreshAll}
+            disabled={refreshing}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
+          >
+            <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       }
     >
       <div className="space-y-6">
