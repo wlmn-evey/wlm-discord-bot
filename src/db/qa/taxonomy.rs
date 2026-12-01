@@ -49,6 +49,7 @@ pub async fn list_categories(
             c.description,
             c.display_order,
             c.enabled,
+            c.forum_channel_id,
             c.created_by,
             (
                 SELECT COUNT(*)
@@ -86,6 +87,7 @@ pub async fn get_category(
             c.description,
             c.display_order,
             c.enabled,
+            c.forum_channel_id,
             c.created_by,
             (
                 SELECT COUNT(*)
@@ -112,6 +114,7 @@ pub async fn create_category(
     name: &str,
     description: Option<&str>,
     display_order: i64,
+    forum_channel_id: Option<u64>,
     created_by: u64,
 ) -> QaResult<QaCategoryRow> {
     let trimmed = name.trim();
@@ -140,8 +143,8 @@ pub async fn create_category(
 
     let inserted: Result<(i64,), sqlx::Error> = sqlx::query_as(
         r#"
-        INSERT INTO qa_categories (guild_id, name, slug, description, display_order, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6)
+        INSERT INTO qa_categories (guild_id, name, slug, description, display_order, forum_channel_id, created_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         RETURNING id
         "#,
     )
@@ -150,6 +153,7 @@ pub async fn create_category(
     .bind(&slug)
     .bind(&desc)
     .bind(display_order)
+    .bind(forum_channel_id.map(|id| id as i64))
     .bind(created_by as i64)
     .fetch_one(pool)
     .await;
@@ -169,6 +173,7 @@ pub async fn create_category(
         .ok_or_else(|| QaError::NotFound("Category not found after creation.".to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update_category(
     pool: &PgPool,
     guild_id: u64,
@@ -177,6 +182,7 @@ pub async fn update_category(
     description: Option<Option<&str>>,
     display_order: Option<i64>,
     enabled: Option<bool>,
+    forum_channel_id: Option<Option<u64>>,
 ) -> QaResult<QaCategoryRow> {
     let existing = get_category(pool, guild_id, category_id)
         .await?
@@ -219,6 +225,10 @@ pub async fn update_category(
 
     let new_order = display_order.unwrap_or(existing.display_order);
     let new_enabled = enabled.unwrap_or(existing.enabled);
+    let new_forum_channel_id = match forum_channel_id {
+        Some(opt) => opt.map(|id| id as i64),
+        None => existing.forum_channel_id,
+    };
 
     let res = sqlx::query(
         r#"
@@ -228,8 +238,9 @@ pub async fn update_category(
             description = $3,
             display_order = $4,
             enabled = $5,
+            forum_channel_id = $6,
             updated_at = utc_now_iso()
-        WHERE id = $6 AND guild_id = $7
+        WHERE id = $7 AND guild_id = $8
         "#,
     )
     .bind(&new_name)
@@ -237,6 +248,7 @@ pub async fn update_category(
     .bind(&new_desc)
     .bind(new_order)
     .bind(new_enabled)
+    .bind(new_forum_channel_id)
     .bind(category_id)
     .bind(guild_id as i64)
     .execute(pool)

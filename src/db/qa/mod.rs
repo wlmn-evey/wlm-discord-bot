@@ -65,6 +65,10 @@ pub struct QaSettingsRow {
     pub helper_channel_id: Option<i64>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub helper_role_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub default_forum_channel_id: Option<i64>,
+    pub forum_sync_enabled: bool,
+    pub forum_auto_archive_on_close: bool,
     pub escalation_enabled: bool,
     pub xp_awards_enabled: bool,
     pub xp_accepted_answer: i64,
@@ -85,6 +89,9 @@ impl QaSettingsRow {
             mod_alert_channel_id: None,
             helper_channel_id: None,
             helper_role_id: None,
+            default_forum_channel_id: None,
+            forum_sync_enabled: true,
+            forum_auto_archive_on_close: true,
             escalation_enabled: true,
             xp_awards_enabled: false,
             xp_accepted_answer: 25,
@@ -109,6 +116,8 @@ pub struct QaCategoryRow {
     pub description: Option<String>,
     pub display_order: i64,
     pub enabled: bool,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub forum_channel_id: Option<i64>,
     #[serde(serialize_with = "serde_snowflake::serialize_i64")]
     pub created_by: i64,
     pub question_count: i64,
@@ -158,6 +167,12 @@ pub struct QaQuestionRow {
     pub mod_alert_channel_id: Option<i64>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub mod_alert_message_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub forum_channel_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub forum_thread_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub forum_starter_message_id: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -183,6 +198,8 @@ pub struct QaAnswerRow {
     pub mod_alert_channel_id: Option<i64>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub mod_alert_message_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub forum_message_id: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -249,12 +266,13 @@ pub struct QaEscalationLogRow {
 
 pub use answers_votes::{
     accept_answer, cast_vote, get_answer, get_user_vote, list_answers, list_pending_answers,
-    moderate_answer, set_answer_attribution, set_answer_mod_alert_message, submit_answer,
+    moderate_answer, set_answer_attribution, set_answer_forum_message,
+    set_answer_mod_alert_message, submit_answer,
 };
 pub use questions::{
     QuestionFilter, ask_question, close_question, count_pending_items, edit_question, get_question,
     increment_view_count_if_approved, list_questions, moderate_question, search_questions,
-    set_question_attribution, set_question_mod_alert_message,
+    set_question_attribution, set_question_forum_post, set_question_mod_alert_message,
 };
 pub use settings::{QaSettingsUpdate, get_settings, upsert_settings};
 pub use taxonomy::{

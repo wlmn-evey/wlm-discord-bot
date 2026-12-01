@@ -4,6 +4,7 @@ import { PaperAirplaneIcon } from '@heroicons/react/24/outline';
 export default function QaSettingsTab({
   settings,
   textChannels,
+  forumChannels,
   roles,
   busy,
   onSaveSettings,
@@ -19,6 +20,9 @@ export default function QaSettingsTab({
         mod_alert_channel_id: settings.mod_alert_channel_id || '',
         helper_channel_id: settings.helper_channel_id || '',
         helper_role_id: settings.helper_role_id || '',
+        default_forum_channel_id: settings.default_forum_channel_id || '',
+        forum_sync_enabled: settings.forum_sync_enabled ?? true,
+        forum_auto_archive_on_close: settings.forum_auto_archive_on_close ?? true,
         escalation_enabled: Boolean(settings.escalation_enabled),
         xp_awards_enabled: Boolean(settings.xp_awards_enabled),
         xp_accepted_answer: settings.xp_accepted_answer ?? 25,
@@ -45,6 +49,9 @@ export default function QaSettingsTab({
       mod_alert_channel_id: form.mod_alert_channel_id || null,
       helper_channel_id: form.helper_channel_id || null,
       helper_role_id: form.helper_role_id || null,
+      default_forum_channel_id: form.default_forum_channel_id || null,
+      forum_sync_enabled: Boolean(form.forum_sync_enabled),
+      forum_auto_archive_on_close: Boolean(form.forum_auto_archive_on_close),
       xp_accepted_answer: Number(form.xp_accepted_answer),
       xp_highly_voted_question: Number(form.xp_highly_voted_question),
       xp_highly_voted_answer: Number(form.xp_highly_voted_answer),
@@ -175,6 +182,71 @@ export default function QaSettingsTab({
             <p className="text-xs text-gray-500 mt-1">
               Pinged at 24h and 72h escalation tiers.
             </p>
+          </div>
+        </div>
+
+        {/* Discord Forum Integration */}
+        <div className="space-y-4 pt-4 border-t border-gray-700/70">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h4 className="text-sm font-semibold text-white">Discord Forum Integration</h4>
+              <p className="text-xs text-gray-400 mt-0.5">
+                Automatically publishes approved questions as Forum posts with synced status &amp; topic tags, inline vote/answer buttons, and bot-posted approved answers. You can also set per-category Forum overrides in <strong>Categories &amp; Tags</strong>.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.forum_sync_enabled}
+                onChange={(e) => update('forum_sync_enabled', e.target.checked)}
+                className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500"
+              />
+              Enable Forum Publishing
+            </label>
+          </div>
+
+          <div
+            className={`grid grid-cols-1 md:grid-cols-2 gap-4 transition ${
+              form.forum_sync_enabled ? 'opacity-100' : 'opacity-50'
+            }`}
+          >
+            <div>
+              <label className="block text-xs font-medium text-gray-300 mb-1">
+                Default Q&amp;A Forum Channel
+              </label>
+              <select
+                value={form.default_forum_channel_id}
+                onChange={(e) => update('default_forum_channel_id', e.target.value)}
+                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+              >
+                <option value="">None (Hub &amp; slash commands only)</option>
+                {(forumChannels || []).map((ch) => (
+                  <option key={ch.id} value={ch.id}>
+                    #{ch.name}
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-gray-500 mt-1">
+                Tip: deny <code>@everyone</code> <strong>Send Messages</strong> (post creation) while allowing <strong>Send Messages in Threads</strong> for open discussion + anonymous answers via the button.
+              </p>
+            </div>
+
+            <div className="flex items-center">
+              <label className="inline-flex items-start gap-2 text-sm text-gray-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={form.forum_auto_archive_on_close}
+                  onChange={(e) => update('forum_auto_archive_on_close', e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500"
+                />
+                <span>
+                  Auto-lock &amp; archive Forum thread when a question is closed
+                  <span className="block text-xs text-gray-500">
+                    Applies the <code>Closed</code> tag and prevents new thread replies automatically.
+                  </span>
+                </span>
+              </label>
+            </div>
           </div>
         </div>
 

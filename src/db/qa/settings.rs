@@ -8,6 +8,9 @@ pub struct QaSettingsUpdate {
     pub mod_alert_channel_id: Option<u64>,
     pub helper_channel_id: Option<u64>,
     pub helper_role_id: Option<u64>,
+    pub default_forum_channel_id: Option<u64>,
+    pub forum_sync_enabled: bool,
+    pub forum_auto_archive_on_close: bool,
     pub escalation_enabled: bool,
     pub xp_awards_enabled: bool,
     pub xp_accepted_answer: i64,
@@ -69,6 +72,9 @@ pub async fn get_settings(pool: &PgPool, guild_id: u64) -> QaResult<QaSettingsRo
             mod_alert_channel_id,
             helper_channel_id,
             helper_role_id,
+            default_forum_channel_id,
+            forum_sync_enabled,
+            forum_auto_archive_on_close,
             escalation_enabled,
             xp_awards_enabled,
             xp_accepted_answer,
@@ -105,6 +111,9 @@ pub async fn upsert_settings(
             mod_alert_channel_id,
             helper_channel_id,
             helper_role_id,
+            default_forum_channel_id,
+            forum_sync_enabled,
+            forum_auto_archive_on_close,
             escalation_enabled,
             xp_awards_enabled,
             xp_accepted_answer,
@@ -116,12 +125,15 @@ pub async fn upsert_settings(
             answers_per_day,
             updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, utc_now_iso())
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, utc_now_iso())
         ON CONFLICT(guild_id) DO UPDATE SET
             enabled = EXCLUDED.enabled,
             mod_alert_channel_id = EXCLUDED.mod_alert_channel_id,
             helper_channel_id = EXCLUDED.helper_channel_id,
             helper_role_id = EXCLUDED.helper_role_id,
+            default_forum_channel_id = EXCLUDED.default_forum_channel_id,
+            forum_sync_enabled = EXCLUDED.forum_sync_enabled,
+            forum_auto_archive_on_close = EXCLUDED.forum_auto_archive_on_close,
             escalation_enabled = EXCLUDED.escalation_enabled,
             xp_awards_enabled = EXCLUDED.xp_awards_enabled,
             xp_accepted_answer = EXCLUDED.xp_accepted_answer,
@@ -139,6 +151,9 @@ pub async fn upsert_settings(
     .bind(update.mod_alert_channel_id.map(|id| id as i64))
     .bind(update.helper_channel_id.map(|id| id as i64))
     .bind(update.helper_role_id.map(|id| id as i64))
+    .bind(update.default_forum_channel_id.map(|id| id as i64))
+    .bind(update.forum_sync_enabled)
+    .bind(update.forum_auto_archive_on_close)
     .bind(update.escalation_enabled)
     .bind(update.xp_awards_enabled)
     .bind(update.xp_accepted_answer)

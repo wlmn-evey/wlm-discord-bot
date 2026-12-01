@@ -69,13 +69,23 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
         "Pronouns & Language",
         Some("Questions about respectful language"),
         1,
+        None,
         ADMIN_ID,
     )
     .await
     .unwrap();
     assert_eq!(cat.slug, "pronouns-language");
     assert!(matches!(
-        qa::create_category(&pool, GUILD_ID, "Pronouns & Language", None, 2, ADMIN_ID).await,
+        qa::create_category(
+            &pool,
+            GUILD_ID,
+            "Pronouns & Language",
+            None,
+            2,
+            None,
+            ADMIN_ID
+        )
+        .await,
         Err(QaError::Conflict(_))
     ));
 
@@ -306,7 +316,7 @@ async fn qa_workers_xp_idempotency_escalation_immutability_and_reconcile() {
     let pool = common::test_pool().await;
     let state = make_state(pool.clone());
 
-    let cat = qa::create_category(&pool, GUILD_ID, "General", None, 0, ADMIN_ID)
+    let cat = qa::create_category(&pool, GUILD_ID, "General", None, 0, None, ADMIN_ID)
         .await
         .unwrap();
 
@@ -355,6 +365,9 @@ async fn qa_workers_xp_idempotency_escalation_immutability_and_reconcile() {
             mod_alert_channel_id: None,
             helper_channel_id: None,
             helper_role_id: None,
+            default_forum_channel_id: None,
+            forum_sync_enabled: true,
+            forum_auto_archive_on_close: true,
             escalation_enabled: true,
             xp_awards_enabled: true,
             xp_accepted_answer: 25,
@@ -622,4 +635,235 @@ async fn qa_api_rbac_moderation_tags_and_settings() {
     .await
     .unwrap();
     assert_eq!(qs.len(), 1);
+}
+
+#[tokio::test]
+async fn qa_forum_channel_resolution_persistence_and_api_roundtrip() {
+    use wlm_discord_bot::bot::qa::forum::resolve_target_forum_channel;
+
+    let pool = common::test_pool().await;
+    let state = make_state(pool.clone());
+    let app = api::build_router(state.clone());
+
+    let admin_cookie =
+        common::create_signed_session_cookie(&state, "qa-forum-admin", ADMIN_ID, true, true, true)
+            .await;
+    let ww_cookie =
+        common::create_signed_session_cookie(&state, "qa-forum-ww", WW_ID, false, false, true)
+            .await;
+
+    let default_forum: u64 = 1_501_306_999_000_000_001;
+    let override_forum: u64 = 1_501_306_999_000_000_002;
+
+    // 1. Configure default Q&A Forum channel via API
+    let (st, saved_cfg) = send_json(
+        &app,
+        "PUT",
+        "/api/qa/settings",
+        &admin_cookie,
+        Some(serde_json::json!({
+            "enabled": true,
+            "mod_alert_channel_id": null,
+            "helper_channel_id": null,
+            "helper_role_id": null,
+            "default_forum_channel_id": default_forum.to_string(),
+            "forum_sync_enabled": true,
+            "forum_auto_archive_on_close": true,
+            "escalation_enabled": true,
+            "xp_awards_enabled": false,
+            "xp_accepted_answer": 25,
+            "xp_highly_voted_question": 10,
+            "xp_highly_voted_answer": 15,
+            "highly_voted_question_threshold": 5,
+            "highly_voted_answer_threshold": 3,
+            "questions_per_day": 5,
+            "answers_per_day": 20
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        saved_cfg["default_forum_channel_id"],
+        default_forum.to_string()
+    );
+    assert_eq!(saved_cfg["forum_sync_enabled"], true);
+
+    // 2. Create two categories: one inherits default Forum, one overrides with its own Forum
+    let (st, cat_default) = send_json(
+        &app,
+        "POST",
+        "/api/qa/categories",
+        &admin_cookie,
+        Some(serde_json::json!({ "name": "General Support" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cat_default_id = cat_default["id"].as_i64().unwrap();
+    assert!(cat_default["forum_channel_id"].is_null());
+
+    let (st, cat_override) = send_json(
+        &app,
+        "POST",
+        "/api/qa/categories",
+        &admin_cookie,
+        Some(serde_json::json!({
+            "name": "Trans Resources",
+            "forum_channel_id": override_forum.to_string()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let cat_override_id = cat_override["id"].as_i64().unwrap();
+    assert_eq!(cat_override["forum_channel_id"], override_forum.to_string());
+
+    // Target Forum resolution respects override and fallback
+    assert_eq!(
+        resolve_target_forum_channel(&pool, GUILD_ID, cat_default_id)
+            .await
+            .map(|c| c.get()),
+        Some(default_forum)
+    );
+    assert_eq!(
+        resolve_target_forum_channel(&pool, GUILD_ID, cat_override_id)
+            .await
+            .map(|c| c.get()),
+        Some(override_forum)
+    );
+
+    // Updating another field on cat_override preserves its forum_channel_id override
+    let (st, cat_kept) = send_json(
+        &app,
+        "PUT",
+        &format!("/api/qa/categories/{cat_override_id}"),
+        &admin_cookie,
+        Some(serde_json::json!({ "display_order": 5 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cat_kept["forum_channel_id"], override_forum.to_string());
+
+    // Explicitly passing null clears the per-category override back to default
+    let (st, cat_cleared) = send_json(
+        &app,
+        "PUT",
+        &format!("/api/qa/categories/{cat_override_id}"),
+        &admin_cookie,
+        Some(serde_json::json!({ "forum_channel_id": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cat_cleared["forum_channel_id"].is_null());
+    assert_eq!(
+        resolve_target_forum_channel(&pool, GUILD_ID, cat_override_id)
+            .await
+            .map(|c| c.get()),
+        Some(default_forum)
+    );
+
+    // 3. Persist Forum thread & answer message IDs cleanly
+    let q = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        cat_default_id,
+        "Can I reply anonymously in the Forum?",
+        "Testing Forum thread and official answer card persistence.",
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    qa::moderate_question(&pool, GUILD_ID, q.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    qa::set_question_forum_post(&pool, GUILD_ID, q.id, default_forum, 888_001, 888_001)
+        .await
+        .unwrap();
+
+    let a = qa::submit_answer(
+        &pool,
+        GUILD_ID,
+        q.id,
+        ANSWERER_ID,
+        "Yes! Just click Submit Answer on the Forum post card.",
+        false,
+    )
+    .await
+    .unwrap();
+    qa::moderate_answer(&pool, GUILD_ID, a.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    qa::set_answer_forum_message(&pool, GUILD_ID, a.id, 888_002)
+        .await
+        .unwrap();
+
+    let (st, detail) = send_json(
+        &app,
+        "GET",
+        &format!("/api/qa/questions/{}", q.id),
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        detail["question"]["forum_channel_id"],
+        default_forum.to_string()
+    );
+    assert_eq!(detail["question"]["forum_thread_id"], "888001");
+    assert_eq!(detail["answers"][0]["forum_message_id"], "888002");
+
+    // 4. Sync endpoint enforces RBAC (WW forbidden, Admin gets 503 when bot offline)
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/qa/questions/{}/sync-forum", q.id),
+        &ww_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        &format!("/api/qa/questions/{}/sync-forum", q.id),
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 5. Turning forum_sync_enabled OFF disables Forum publishing cleanly
+    let (st, paused_cfg) = send_json(
+        &app,
+        "PUT",
+        "/api/qa/settings",
+        &admin_cookie,
+        Some(serde_json::json!({
+            "enabled": true,
+            "mod_alert_channel_id": null,
+            "helper_channel_id": null,
+            "helper_role_id": null,
+            "default_forum_channel_id": default_forum.to_string(),
+            "forum_sync_enabled": false,
+            "forum_auto_archive_on_close": true,
+            "escalation_enabled": true,
+            "xp_awards_enabled": false,
+            "xp_accepted_answer": 25,
+            "xp_highly_voted_question": 10,
+            "xp_highly_voted_answer": 15,
+            "highly_voted_question_threshold": 5,
+            "highly_voted_answer_threshold": 3,
+            "questions_per_day": 5,
+            "answers_per_day": 20
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(paused_cfg["forum_sync_enabled"], false);
+    assert_eq!(
+        resolve_target_forum_channel(&pool, GUILD_ID, cat_default_id).await,
+        None
+    );
 }

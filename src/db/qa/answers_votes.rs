@@ -13,7 +13,7 @@ macro_rules! answer_select_sql {
             "show_author_name, ",
             "body, status, is_accepted, ",
             "vote_score, moderated_by, moderated_at, moderation_reason, ",
-            "mod_alert_channel_id, mod_alert_message_id, created_at, updated_at ",
+            "mod_alert_channel_id, mod_alert_message_id, forum_message_id, created_at, updated_at ",
             "FROM qa_answers ",
             $suffix
         )
@@ -447,6 +447,27 @@ pub async fn set_answer_mod_alert_message(
     )
     .bind(channel_id as i64)
     .bind(message_id as i64)
+    .bind(answer_id)
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_answer_forum_message(
+    pool: &PgPool,
+    guild_id: u64,
+    answer_id: i64,
+    forum_message_id: u64,
+) -> QaResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE qa_answers
+        SET forum_message_id = $1
+        WHERE id = $2 AND guild_id = $3
+        "#,
+    )
+    .bind(forum_message_id as i64)
     .bind(answer_id)
     .bind(guild_id as i64)
     .execute(pool)

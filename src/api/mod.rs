@@ -181,6 +181,10 @@ pub fn build_router(state: AppState) -> Router {
             put(routes::update_qa_question_tags),
         )
         .route(
+            "/qa/questions/{id}/sync-forum",
+            post(routes::sync_qa_question_forum),
+        )
+        .route(
             "/qa/answers/{id}/moderate",
             post(routes::moderate_qa_answer),
         )

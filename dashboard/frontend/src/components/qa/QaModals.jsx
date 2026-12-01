@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowPathIcon,
+  ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
   LockClosedIcon,
   TagIcon,
@@ -209,6 +211,7 @@ export function QuestionDetailModal({
   onRejectQuestion,
   onCloseQuestion,
   onSaveTags,
+  onSyncForum,
   onApproveAnswer,
   onRejectAnswer,
 }) {
@@ -261,6 +264,16 @@ export function QuestionDetailModal({
                 <span className="text-xs text-gray-400">
                   {q.show_author_name ? 'Public: Name shown' : 'Public: Anonymous'}
                 </span>
+                {q.forum_thread_id && (
+                  <a
+                    href={`https://discord.com/channels/${q.guild_id}/${q.forum_thread_id}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/25"
+                  >
+                    Forum Post <ArrowTopRightOnSquareIcon className="h-3 w-3" />
+                  </a>
+                )}
               </div>
               <h3 className="text-lg font-semibold text-white">{q.title}</h3>
               <p className="text-xs text-gray-400 mt-1">
@@ -397,6 +410,17 @@ export function QuestionDetailModal({
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-40"
                   >
                     <LockClosedIcon className="h-4 w-4" /> Close Question
+                  </button>
+                )}
+                {(q.status === 'approved' || q.status === 'closed') && onSyncForum && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onSyncForum(q)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-200 border border-indigo-500/40 disabled:opacity-40"
+                  >
+                    <ArrowPathIcon className="h-4 w-4" />
+                    {q.forum_thread_id ? 'Refresh Forum Post' : 'Publish to Forum'}
                   </button>
                 )}
                 {isSelfQuestion && q.status === 'pending' && (
