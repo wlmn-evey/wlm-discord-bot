@@ -19,6 +19,8 @@ mod notes_delete;
 mod purge;
 mod removals;
 mod removals_modals;
+pub mod role_guard;
+mod roles_cmd;
 mod timeouts;
 mod warnings;
 mod warnings_list;
@@ -32,6 +34,7 @@ pub(crate) use auth::{
     check_hierarchy, check_hierarchy_for_actor, check_member_hierarchy_in_guild,
 };
 pub use ban_events::spawn_native_ban_audit_log;
+pub(crate) use ban_events::{clear_bot_ban_event, mark_bot_ban_event};
 pub use channel_ops::{UnlockChannelError, unlock_channel_with_handle};
 pub use channels::{lock, unlock};
 pub use dossier::dossier;
@@ -49,13 +52,14 @@ pub use locks::{
 };
 pub use mod_log::{
     ModLogCard, resolve_item_button, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2,
-    send_timeout_dm_v2, send_warning_dm_v2,
+    send_promotion_dm_v2, send_timeout_dm_v2, send_tomato_gift_dm_v2, send_warning_dm_v2,
 };
 pub use modlogs::modlogs;
 pub use notes::{note, notes};
 pub use notes_delete::delnote;
 pub use purge::{purge, slowmode};
 pub use removals::{ban, kick, unban};
+pub use roles_cmd::{promote, role};
 pub use timeouts::{TimeoutUnit, timeout, untimeout};
 pub use warnings::{WarningSeverity, delwarn, warn};
 pub use warnings_list::warnings;

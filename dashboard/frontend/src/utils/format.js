@@ -18,7 +18,12 @@ const ACTION_LABELS = {
   untimeout: 'Timeout Lifted',
   kick: 'Kicked',
   ban: 'Banned',
+  softban: 'Softbanned',
   unban: 'Unbanned',
+  role_update: 'Roles Updated',
+  promote: 'Promoted',
+  demote: 'Demoted',
+  tomato_adjust: 'Tomato Game Updated',
   lock: 'Channel Locked',
   unlock: 'Channel Unlocked',
   purge: 'Messages Cleared',
@@ -43,15 +48,16 @@ export function humanizeAction(action) {
 
 export function actionBadgeClasses(action) {
   const key = String(action || '').toLowerCase();
-  if (key.includes('red') || key === 'ban' || key === 'kick' || key === 'lock') {
+  if (key.includes('red') || key === 'ban' || key === 'softban' || key === 'kick' || key === 'lock') {
     return 'bg-red-900/60 text-red-200 border border-red-700/70';
   }
-  if (key.includes('yellow') || key === 'timeout' || key === 'pronoun_revert' || key === 'purge') {
+  if (key.includes('yellow') || key === 'timeout' || key === 'pronoun_revert' || key === 'purge' || key === 'demote') {
     return 'bg-amber-900/60 text-amber-200 border border-amber-700/70';
   }
   if (
     key === 'graduate' ||
     key === 'approve' ||
+    key === 'promote' ||
     key === 'flag_resolved' ||
     key === 'untimeout' ||
     key === 'unlock' ||
@@ -59,7 +65,7 @@ export function actionBadgeClasses(action) {
   ) {
     return 'bg-emerald-900/60 text-emerald-200 border border-emerald-700/70';
   }
-  if (key.startsWith('note') || key === 'xp_adjust') {
+  if (key.startsWith('note') || key === 'xp_adjust' || key === 'role_update' || key === 'tomato_adjust') {
     return 'bg-indigo-900/60 text-indigo-200 border border-indigo-700/70';
   }
   return 'bg-gray-700/80 text-gray-200 border border-gray-600';

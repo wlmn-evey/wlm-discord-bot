@@ -237,3 +237,62 @@ pub async fn purchase_shop_item(
         new_quantity: next_qty,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminLootboxGrantResult {
+    pub items: Vec<(&'static str, i64)>,
+    pub new_pity: i64,
+}
+
+/// Atomically grant `unit_rolls.len()` free lootboxes to `user_id`, respecting and updating their
+/// 15-box Golden pity counter without charging coins (Admin).
+pub async fn admin_grant_lootboxes_with_pity(
+    pool: &PgPool,
+    user_id: u64,
+    unit_rolls: &[f64],
+) -> sqlx::Result<AdminLootboxGrantResult> {
+    if unit_rolls.is_empty() {
+        return Err(sqlx::Error::Protocol(
+            "lootbox roll count must be positive".into(),
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    ensure_stats_row(&mut *tx, user_id).await?;
+
+    let (mut pity,): (i64,) =
+        sqlx::query_as("SELECT lootbox_pity FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let mut counts: BTreeMap<&'static str, i64> = BTreeMap::new();
+    for &roll in unit_rolls {
+        let (item, next_pity) = roll_lootbox_with_pity(pity, roll);
+        pity = next_pity;
+        *counts.entry(item).or_insert(0) += 1;
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE tomato_stats
+        SET lootbox_pity = $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2
+        "#,
+    )
+    .bind(pity)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let items: Vec<(&'static str, i64)> = counts.into_iter().collect();
+    for &(item_name, qty) in &items {
+        add_to_inventory_tx(&mut tx, user_id, item_name, qty).await?;
+    }
+
+    tx.commit().await?;
+    Ok(AdminLootboxGrantResult {
+        items,
+        new_pity: pity,
+    })
+}

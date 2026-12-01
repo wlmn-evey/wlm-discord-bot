@@ -6,6 +6,9 @@ mod entities;
 mod flags;
 mod member_actions;
 mod member_approval;
+mod member_removals;
+mod member_roles;
+mod member_tomato;
 mod members;
 mod moderation;
 mod overview;
@@ -48,9 +51,23 @@ pub use member_actions::{
     timeout_member, untimeout_member,
 };
 pub use member_approval::{ApproveMemberRequest, ApproveMemberResponse, approve_member_api};
+pub use member_removals::{
+    BanMemberRequest, BanMemberResponse, BansListQuery, GuildBanDto, GuildBansResponse,
+    KickMemberRequest, KickMemberResponse, UnbanMemberRequest, UnbanMemberResponse, ban_member,
+    kick_member, list_guild_bans, unban_member,
+};
+pub use member_roles::{
+    PromoteMemberRequest, PromoteMemberResponse, UpdateMemberRolesRequest,
+    UpdateMemberRolesResponse, promote_member, update_member_roles,
+};
+pub use member_tomato::{
+    MemberTomatoDossierDto, MemberTomatoItemDto, TomatoAdminAction, TomatoAdminRequest,
+    TomatoAdminResponse, manage_member_tomato,
+};
 pub use members::{
-    CreateNoteRequest, MemberDossierResponse, MemberSearchQuery, MemberSearchResponse,
-    MemberSummaryDto, add_member_note, delete_member_note, get_member_dossier, search_members,
+    CreateNoteRequest, DossierActorPermissionsDto, ManageableRoleDto, MemberBanInfoDto,
+    MemberDossierResponse, MemberSearchQuery, MemberSearchResponse, MemberSummaryDto,
+    PromotionTargetDto, add_member_note, delete_member_note, get_member_dossier, search_members,
 };
 pub use moderation::{
     ChannelLockDto, ChannelLocksResponse, ModLogsQuery, ModerationLogsResponse,

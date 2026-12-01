@@ -220,6 +220,8 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         moderation::kick(),
         moderation::ban(),
         moderation::unban(),
+        moderation::role(),
+        moderation::promote(),
         moderation::note(),
         moderation::notes(),
         moderation::delnote(),
@@ -245,6 +247,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         sam::sam_exclude(),
         sam::sam_digest(),
         // Tomato Game
+        tomato_game::tomato_admin(),
         tomato_game::claim(),
         tomato_game::daily(),
         tomato_game::balance(),

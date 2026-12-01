@@ -14,7 +14,7 @@ use super::bag::run_bag_or_shop_hub;
 use super::{LOOTBOX_COST, TomatoKind, ensure_configured_guild, roll_unit};
 
 pub(super) const SHOP_UMBRELLA_COST: i64 = 120;
-pub(super) const SHOP_UMBRELLA_MAX: i64 = 3;
+pub(crate) const SHOP_UMBRELLA_MAX: i64 = 3;
 pub(super) const SHOP_REGULAR_PACK_COST: i64 = 120;
 pub(super) const SHOP_SPICY_COST: i64 = 85;
 pub(super) const SHOP_MYSTERY_COST: i64 = 150;

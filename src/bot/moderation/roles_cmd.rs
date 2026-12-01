@@ -1,0 +1,429 @@
+use poise::serenity_prelude as serenity;
+use serenity::{Color, CreateAllowedMentions, Member, Permissions, Role};
+use tracing::{error, info};
+
+use crate::bot::{BotContext, BotError};
+use crate::db;
+use crate::serde_snowflake::{from_db_id, normalize_reason};
+
+use super::auth::{check_hierarchy, invoker_display_name};
+use super::mod_log::{ModLogCard, send_mod_log_v2, send_promotion_dm_v2};
+use super::role_guard::evaluate_role_in_guild;
+
+async fn is_admin_or_owner(ctx: BotContext<'_>) -> bool {
+    let is_owner = ctx
+        .data()
+        .config
+        .bot_owner_ids
+        .contains(&ctx.author().id.get());
+    is_owner
+        || ctx
+            .guild_id()
+            .zip(ctx.author_member().await)
+            .and_then(|(gid, m)| {
+                ctx.cache()
+                    .guild(gid)
+                    .map(|g| g.owner_id == m.user.id || g.member_permissions(&m).administrator())
+            })
+            .unwrap_or(false)
+}
+
+async fn resolve_splatted_role_id(ctx: BotContext<'_>, guild_id: u64) -> Option<u64> {
+    db::settings::get_guild_settings(&ctx.data().pool, guild_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.tomato_splatted_role_id.and_then(from_db_id))
+        .map(|nz| nz.get())
+}
+
+/// Add or remove server roles for a member (respecting role hierarchy and admin-only staff role gates).
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_permissions = "MANAGE_ROLES",
+    required_bot_permissions = "MANAGE_ROLES",
+    default_member_permissions = "MANAGE_ROLES",
+    subcommands("role_add", "role_remove")
+)]
+pub async fn role(_ctx: BotContext<'_>) -> Result<(), BotError> {
+    Ok(())
+}
+
+/// Assign a server role to a member.
+#[poise::command(slash_command, guild_only, rename = "add")]
+pub async fn role_add(
+    ctx: BotContext<'_>,
+    #[description = "Member to add the role to"] member: Member,
+    #[description = "Role to assign"] role: Role,
+    #[description = "Optional reason for the audit log"]
+    #[max_length = 300]
+    reason: Option<String>,
+) -> Result<(), BotError> {
+    apply_single_role_change(ctx, member, role, true, reason).await
+}
+
+/// Remove a server role from a member.
+#[poise::command(slash_command, guild_only, rename = "remove")]
+pub async fn role_remove(
+    ctx: BotContext<'_>,
+    #[description = "Member to remove the role from"] member: Member,
+    #[description = "Role to remove"] role: Role,
+    #[description = "Optional reason for the audit log"]
+    #[max_length = 300]
+    reason: Option<String>,
+) -> Result<(), BotError> {
+    apply_single_role_change(ctx, member, role, false, reason).await
+}
+
+async fn apply_single_role_change(
+    ctx: BotContext<'_>,
+    member: Member,
+    role: Role,
+    add: bool,
+    reason: Option<String>,
+) -> Result<(), BotError> {
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    if member.user.bot() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("You cannot manage roles for a bot with this command.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if let Err(msg) = check_hierarchy(ctx, guild_id, &member).await {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
+    let splatted_id = resolve_splatted_role_id(ctx, guild_id.get()).await;
+    let is_admin = is_admin_or_owner(ctx).await;
+    let bot_id = ctx.framework().bot_id();
+    let role_check = ctx
+        .cache()
+        .guild(guild_id)
+        .map(|guild| {
+            evaluate_role_in_guild(
+                &guild,
+                bot_id,
+                ctx.author().id.get(),
+                is_admin,
+                &role,
+                splatted_id,
+                &ctx.data().config,
+            )
+        })
+        .unwrap_or(Err(
+            "Server role cache is temporarily unavailable. Try again in a moment.",
+        ));
+    if let Err(msg) = role_check {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
+    ctx.defer_ephemeral().await?;
+    let live_member = match guild_id.member(ctx.http(), member.user.id).await {
+        Ok(m) => m,
+        Err(_) => {
+            ctx.say("Could not load that member from Discord right now.")
+                .await?;
+            return Ok(());
+        }
+    };
+
+    let has_role = live_member.roles.contains(&role.id);
+    if add && has_role {
+        ctx.say(format!(
+            "**{}** already has the **{}** role.",
+            live_member.display_name(),
+            role.name
+        ))
+        .await?;
+        return Ok(());
+    }
+    if !add && !has_role {
+        ctx.say(format!(
+            "**{}** doesn't have the **{}** role.",
+            live_member.display_name(),
+            role.name
+        ))
+        .await?;
+        return Ok(());
+    }
+
+    let safe_reason = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_reason(s, 300))
+        .unwrap_or_else(|| {
+            if add {
+                format!("Added role @{} via /role", role.name)
+            } else {
+                format!("Removed role @{} via /role", role.name)
+            }
+        });
+
+    let discord_res = if add {
+        ctx.http()
+            .add_member_role(guild_id, member.user.id, role.id, Some(&safe_reason))
+            .await
+    } else {
+        ctx.http()
+            .remove_member_role(guild_id, member.user.id, role.id, Some(&safe_reason))
+            .await
+    };
+
+    if let Err(err) = discord_res {
+        error!(user_id = member.user.id.get(), role_id = role.id.get(), error = %err, "Failed to update role via /role");
+        ctx.say("Discord rejected that role change. Make sure my role sits above the target role and I have Manage Roles.")
+            .await?;
+        return Ok(());
+    }
+
+    let verb = if add { "Added" } else { "Removed" };
+    let db_detail = format!("{verb} @{} ({}): {safe_reason}", role.name, role.id.get());
+    let _ = db::moderation::record_action(
+        &ctx.data().pool,
+        guild_id.get(),
+        "role_update",
+        Some(member.user.id.get()),
+        Some(ctx.channel_id().get()),
+        ctx.author().id.get(),
+        &db_detail,
+    )
+    .await;
+
+    let actor_name = invoker_display_name(ctx).await;
+    let card = ModLogCard::new(
+        if add {
+            "🏷️ Role Added"
+        } else {
+            "🏷️ Role Removed"
+        },
+        if add {
+            Color::from_rgb(99, 102, 241)
+        } else {
+            Color::ORANGE
+        },
+    )
+    .field("Member", format!("<@{}>", member.user.id.get()))
+    .field("Role", format!("<@&{}>", role.id.get()))
+    .field(
+        "Staff",
+        format!("{actor_name} (<@{}>)", ctx.author().id.get()),
+    )
+    .block("Reason", &safe_reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
+
+    info!(
+        user_id = member.user.id.get(),
+        role_id = role.id.get(),
+        add,
+        by = ctx.author().id.get(),
+        "Updated member role via /role"
+    );
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!(
+                "✅ {verb} <@&{}> {} **{}**.",
+                role.id.get(),
+                if add { "for" } else { "from" },
+                live_member.display_name()
+            ))
+            .ephemeral(true)
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Promote a member to a staff or community role (Admin).
+#[poise::command(
+    slash_command,
+    guild_only,
+    required_bot_permissions = "MANAGE_ROLES",
+    default_member_permissions = "ADMINISTRATOR"
+)]
+pub async fn promote(
+    ctx: BotContext<'_>,
+    #[description = "Member to promote"] member: Member,
+    #[description = "Role to promote them into (e.g. Welcome Wagon, Moderator)"] role: Role,
+    #[description = "Optional note/reason (included in DM & mod log)"]
+    #[max_length = 300]
+    reason: Option<String>,
+    #[description = "Send a congratulatory DM to the member (default: true)"] notify: Option<bool>,
+) -> Result<(), BotError> {
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+    if !is_admin_or_owner(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only server administrators can run `/promote`.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if member.user.bot() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Bots cannot be promoted.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Err(msg) = check_hierarchy(ctx, guild_id, &member).await {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
+    let splatted_id = resolve_splatted_role_id(ctx, guild_id.get()).await;
+    let bot_id = ctx.framework().bot_id();
+    let role_check = ctx
+        .cache()
+        .guild(guild_id)
+        .map(|guild| {
+            // Double-check bot actually has MANAGE_ROLES too
+            let bot_ok = guild.members.get(&bot_id).is_some_and(|bm| {
+                let p = guild.member_permissions(bm);
+                p.administrator() || p.contains(Permissions::MANAGE_ROLES)
+            });
+            if !bot_ok {
+                return Err("I need the Manage Roles permission to promote members.");
+            }
+            evaluate_role_in_guild(
+                &guild,
+                bot_id,
+                ctx.author().id.get(),
+                true,
+                &role,
+                splatted_id,
+                &ctx.data().config,
+            )
+        })
+        .unwrap_or(Err(
+            "Server role cache is temporarily unavailable. Try again in a moment.",
+        ));
+    if let Err(msg) = role_check {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
+
+    ctx.defer_ephemeral().await?;
+    let live_member = match guild_id.member(ctx.http(), member.user.id).await {
+        Ok(m) => m,
+        Err(_) => {
+            ctx.say("Could not load that member from Discord right now.")
+                .await?;
+            return Ok(());
+        }
+    };
+    if live_member.roles.contains(&role.id) {
+        ctx.say(format!(
+            "**{}** already has the **{}** role.",
+            live_member.display_name(),
+            role.name
+        ))
+        .await?;
+        return Ok(());
+    }
+
+    let raw_note = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let safe_reason = raw_note
+        .map(|s| normalize_reason(s, 300))
+        .unwrap_or_else(|| format!("Promoted to @{} via /promote", role.name));
+
+    if let Err(err) = ctx
+        .http()
+        .add_member_role(guild_id, member.user.id, role.id, Some(&safe_reason))
+        .await
+    {
+        error!(user_id = member.user.id.get(), role_id = role.id.get(), error = %err, "Failed to promote member");
+        ctx.say("Discord rejected granting that role. Verify my role hierarchy and Manage Roles permission.")
+            .await?;
+        return Ok(());
+    }
+
+    let guild_name = ctx
+        .cache()
+        .guild(guild_id)
+        .map(|g| g.name.to_string())
+        .unwrap_or_else(|| "the server".to_string());
+    let should_dm = notify.unwrap_or(true);
+    let dm_status = if !should_dm {
+        "Skipped"
+    } else if send_promotion_dm_v2(
+        ctx.http(),
+        member.user.id,
+        &guild_name,
+        &role.name,
+        raw_note,
+    )
+    .await
+    {
+        "DM sent"
+    } else {
+        "Couldn't DM (DMs off)"
+    };
+
+    let db_detail = format!(
+        "Promoted to @{} ({}): {safe_reason}",
+        role.name,
+        role.id.get()
+    );
+    let _ = db::moderation::record_action(
+        &ctx.data().pool,
+        guild_id.get(),
+        "promote",
+        Some(member.user.id.get()),
+        Some(ctx.channel_id().get()),
+        ctx.author().id.get(),
+        &db_detail,
+    )
+    .await;
+
+    let actor_name = invoker_display_name(ctx).await;
+    let card = ModLogCard::new("🎖️ Member Promoted", Color::from_rgb(16, 185, 129))
+        .field("Member", format!("<@{}>", member.user.id.get()))
+        .field("New Role", format!("<@&{}>", role.id.get()))
+        .field(
+            "Admin",
+            format!("{actor_name} (<@{}>)", ctx.author().id.get()),
+        )
+        .field("DM Notice", dm_status)
+        .block("Reason", &safe_reason);
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
+
+    info!(
+        user_id = member.user.id.get(),
+        role_id = role.id.get(),
+        by = ctx.author().id.get(),
+        "Promoted member via /promote"
+    );
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(format!(
+                "🎖️ Promoted **{}** to <@&{}> · {dm_status}.",
+                live_member.display_name(),
+                role.id.get()
+            ))
+            .ephemeral(true)
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+    .await?;
+    Ok(())
+}

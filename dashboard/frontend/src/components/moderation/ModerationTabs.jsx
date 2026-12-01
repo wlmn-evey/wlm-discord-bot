@@ -297,3 +297,88 @@ export function ChannelLocksTab({ locks, onUnlock }) {
     </div>
   );
 }
+
+export function BannedUsersTab({
+  bansData,
+  banSearch,
+  onBanSearchChange,
+  onOpenDossier,
+  onUnban,
+}) {
+  const bans = bansData?.bans || [];
+  const canUnban = Boolean(bansData?.can_unban);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap gap-2.5 bg-gray-800 border border-gray-700 rounded-xl p-3.5">
+        <div className="relative flex-1 min-w-[220px]">
+          <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-2.5" />
+          <input
+            type="text"
+            value={banSearch}
+            onChange={(e) => onBanSearchChange(e.target.value)}
+            aria-label="Search banned users"
+            placeholder="Search banned users by name, user ID, or ban reason..."
+            className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500"
+          />
+        </div>
+      </div>
+
+      <div className="rounded-xl bg-gray-800 border border-gray-700 divide-y divide-gray-700/70">
+        {!bansData ? (
+          <p className="p-6 text-sm text-gray-400">Loading server ban list...</p>
+        ) : !bansData.bot_connected ? (
+          <p className="p-8 text-center text-sm text-gray-400">
+            Bot must be connected to Discord to inspect the server ban list.
+          </p>
+        ) : bans.length === 0 ? (
+          <p className="p-8 text-center text-sm text-gray-400">
+            {banSearch.trim() ? 'No banned users matched that search.' : 'No users are currently banned.'}
+          </p>
+        ) : (
+          bans.map((b) => (
+            <div
+              key={b.user_id}
+              className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-gray-700/40"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <img
+                  src={b.avatar_url}
+                  alt={b.display_name}
+                  className="h-9 w-9 rounded-full border border-red-700/70 shrink-0"
+                />
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-white truncate">{b.display_name}</p>
+                  <p className="text-xs text-gray-400">
+                    @{b.username} · <span className="font-mono text-[11px]">{b.user_id}</span>
+                  </p>
+                  {b.reason && (
+                    <p className="text-xs text-red-200/80 mt-0.5 break-words">{b.reason}</p>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onOpenDossier(b.user_id, b.display_name)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-700 hover:bg-gray-600 text-white"
+                >
+                  Dossier
+                </button>
+                {canUnban && (
+                  <button
+                    type="button"
+                    onClick={() => onUnban(b)}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white"
+                  >
+                    Unban
+                  </button>
+                )}
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
