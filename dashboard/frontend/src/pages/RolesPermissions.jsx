@@ -336,10 +336,21 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4 col-span-2 lg:col-span-1">
               <div className="text-xs text-gray-400">Bot Hierarchy Ceiling</div>
               <div className="text-sm font-bold text-white mt-1.5 truncate">
-                {botTopRole ? `@${botTopRole.name}` : 'Unknown'}
+                {botTopRole ? (
+                  <>
+                    @{botTopRole.name}{' '}
+                    <span className="text-xs font-mono font-normal text-gray-400">
+                      (pos #{data.bot_top_position})
+                    </span>
+                  </>
+                ) : (
+                  'Unknown'
+                )}
               </div>
               <div className="text-[11px] mt-1">
-                {data.bot_can_manage_roles ? (
+                {data.bot_is_admin ? (
+                  <span className="text-purple-300">✓ Administrator (position still applies)</span>
+                ) : data.bot_can_manage_roles ? (
                   <span className="text-emerald-400">✓ Manage Roles enabled</span>
                 ) : (
                   <span className="text-amber-400">⚠ Missing Manage Roles</span>
@@ -475,6 +486,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               channels={channels}
               roleCombos={roleCombos}
               botTopPosition={data.bot_top_position}
+              botTopRoleId={data.bot_top_role_id}
               botCanManageRoles={data.bot_can_manage_roles}
               initialChannelId={cascadeSeed.channelId}
               initialRoleIds={cascadeSeed.roleIds}
@@ -489,6 +501,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               roles={roles}
               channels={channels}
               botTopPosition={data.bot_top_position}
+              botTopRoleId={data.bot_top_role_id}
               botCanManageRoles={data.bot_can_manage_roles}
               actorCanEdit={Boolean(data.actor_can_edit)}
               canOpenDossier={canOpenDossier}

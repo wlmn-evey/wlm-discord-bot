@@ -243,6 +243,7 @@ pub struct RoleMatrixResponse {
     pub guild_name: Option<String>,
     pub bot_top_role_id: Option<String>,
     pub bot_top_position: Option<i16>,
+    pub bot_is_admin: bool,
     pub bot_can_manage_roles: bool,
     pub bot_can_manage_channels: bool,
     pub actor_can_edit: bool,
@@ -438,10 +439,25 @@ pub async fn get_roles_matrix(
         .map(|uid| state.config.bot_owner_ids.contains(&uid))
         .unwrap_or(true);
 
-    let response = handle.cache.guild(GuildId::new(gid)).map(|guild| {
+    // Fetch live roles and bot member from Discord REST API (falling back to cache on error)
+    // so recent role position drags or newly granted bot/Admin roles are never stale.
+    let guild_id = GuildId::new(gid);
+    let (live_roles_res, live_bot_member_res) = tokio::join!(
+        guild_id.roles(&handle.http),
+        guild_id.member(&handle.http, bot_uid),
+    );
+    let live_roles_map: Option<HashMap<RoleId, serenity::model::guild::Role>> = live_roles_res
+        .ok()
+        .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
+    let live_bot_member = live_bot_member_res.ok();
+
+    let response = handle.cache.guild(guild_id).map(|guild| {
+        let roles_map: HashMap<RoleId, serenity::model::guild::Role> = match live_roles_map {
+            Some(map) => map,
+            None => guild.roles.iter().map(|r| (r.id, r.clone())).collect(),
+        };
         let everyone_role_id = RoleId::new(gid);
-        let everyone_perms = guild
-            .roles
+        let everyone_perms = roles_map
             .get(&everyone_role_id)
             .map(|r| r.permissions)
             .unwrap_or_else(Permissions::empty);
@@ -450,28 +466,37 @@ pub async fn get_roles_matrix(
             role_ids
                 .iter()
                 .filter_map(|rid| {
-                    guild
-                        .roles
+                    roles_map
                         .get(rid)
                         .map(|r| (r.position, Reverse(r.id.get()), r.id))
                 })
                 .max_by_key(|&(pos, rev, _)| (pos, rev))
         };
 
-        let bot_member = guild.members.get(&bot_uid);
-        let bot_perms = bot_member
-            .map(|bm| guild.member_permissions(bm))
-            .unwrap_or_else(Permissions::empty);
-        let bot_can_manage_roles =
-            bot_perms.administrator() || bot_perms.contains(Permissions::MANAGE_ROLES);
+        let cached_bot_member = guild.members.get(&bot_uid);
+        let bot_role_ids: Vec<RoleId> = match &live_bot_member {
+            Some(bm) => bm.roles.iter().copied().collect(),
+            None => cached_bot_member
+                .map(|bm| bm.roles.iter().copied().collect())
+                .unwrap_or_default(),
+        };
+        let mut bot_perms = everyone_perms;
+        for rid in &bot_role_ids {
+            if let Some(r) = roles_map.get(rid) {
+                bot_perms |= r.permissions;
+            }
+        }
+        if bot_uid == guild.owner_id || bot_perms.administrator() {
+            bot_perms = Permissions::all();
+        }
+        let bot_is_admin = bot_perms.administrator();
+        let bot_can_manage_roles = bot_is_admin || bot_perms.contains(Permissions::MANAGE_ROLES);
         let bot_can_manage_channels =
-            bot_perms.administrator() || bot_perms.contains(Permissions::MANAGE_CHANNELS);
-        let bot_top = bot_member.and_then(|bm| top_rank_of(&bm.roles));
+            bot_is_admin || bot_perms.contains(Permissions::MANAGE_CHANNELS);
+        let bot_top = top_rank_of(&bot_role_ids);
         let bot_top_role_id = bot_top.map(|(_, _, rid)| rid);
         let bot_top_rank = bot_top.map(|(pos, rev, _)| (pos, rev));
-        let bot_role_set: HashSet<RoleId> = bot_member
-            .map(|bm| bm.roles.iter().copied().collect())
-            .unwrap_or_default();
+        let bot_role_set: HashSet<RoleId> = bot_role_ids.iter().copied().collect();
 
         let actor_unrestricted =
             actor_is_bot_owner || actor_uid.is_some_and(|uid| UserId::new(uid) == guild.owner_id);
@@ -516,7 +541,7 @@ pub async fn get_roles_matrix(
         }
 
         // Order roles from highest priority down to @everyone.
-        let mut sorted_roles: Vec<_> = guild.roles.iter().collect();
+        let mut sorted_roles: Vec<_> = roles_map.values().collect();
         sorted_roles.sort_by_key(|r| Reverse((r.position, Reverse(r.id.get()))));
 
         // Order channels by category & Discord position.
@@ -563,12 +588,13 @@ pub async fn get_roles_matrix(
             let synced_with_parent = parent_ch
                 .map(|p| overwrites_match(&ch.permission_overwrites, &p.permission_overwrites));
 
-            let bot_can_manage = bot_member.is_some_and(|bm| {
-                let perms = guild.user_permissions_in(*ch, bm);
-                perms.administrator()
-                    || (perms.contains(Permissions::VIEW_CHANNEL)
-                        && perms.contains(Permissions::MANAGE_ROLES))
-            });
+            let bot_can_manage = bot_is_admin
+                || cached_bot_member.is_some_and(|bm| {
+                    let perms = guild.user_permissions_in(*ch, bm);
+                    perms.administrator()
+                        || (perms.contains(Permissions::VIEW_CHANNEL)
+                            && perms.contains(Permissions::MANAGE_ROLES))
+                });
 
             let mut role_overwrites: HashMap<RoleId, (Permissions, Permissions)> = HashMap::new();
             let mut member_overwrite_count = 0usize;
@@ -780,6 +806,7 @@ pub async fn get_roles_matrix(
             channels: &channels_out,
             bot_top_role_id: bot_top_role_id_str.as_deref(),
             bot_top_position: bot_top_pos_opt,
+            bot_is_admin,
             bot_can_manage_roles,
             splatted_role_id: splatted_role_id_str.as_deref(),
             recommended_splatted_position,
@@ -798,6 +825,7 @@ pub async fn get_roles_matrix(
             guild_name: Some(guild.name.to_string()),
             bot_top_role_id: bot_top_role_id_str,
             bot_top_position: bot_top_pos_opt,
+            bot_is_admin,
             bot_can_manage_roles,
             bot_can_manage_channels,
             actor_can_edit,
@@ -822,6 +850,7 @@ fn offline_matrix_response(guild_id: Option<u64>, actor_can_edit: bool) -> RoleM
         guild_name: None,
         bot_top_role_id: None,
         bot_top_position: None,
+        bot_is_admin: false,
         bot_can_manage_roles: false,
         bot_can_manage_channels: false,
         actor_can_edit,
@@ -872,17 +901,26 @@ pub async fn update_role_positions(
         .map(|uid| state.config.bot_owner_ids.contains(&uid))
         .unwrap_or(true);
 
-    let (bot_can_manage_roles, bot_role_ids, actor_unrestricted, actor_role_ids) = handle
+    let (live_roles_res, live_bot_member_res) = tokio::join!(
+        guild_id.roles(&handle.http),
+        guild_id.member(&handle.http, bot_uid),
+    );
+    let live_roles = live_roles_res.map_err(|err| {
+        warn!(guild_id = gid, error = %err, "Failed to fetch live guild roles before reordering");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "Couldn't load live roles from Discord. Please try again.",
+        )
+    })?;
+    let live_bot_member = live_bot_member_res.ok();
+
+    let (guild_owner_id, cached_bot_roles, actor_unrestricted, actor_role_ids) = handle
         .cache
         .guild(guild_id)
         .map(|g| {
-            let bot_member = g.members.get(&bot_uid);
-            let bot_perms = bot_member
-                .map(|bm| g.member_permissions(bm))
-                .unwrap_or_else(Permissions::empty);
-            let can_manage =
-                bot_perms.administrator() || bot_perms.contains(Permissions::MANAGE_ROLES);
-            let b_roles: Vec<RoleId> = bot_member
+            let b_roles: Vec<RoleId> = g
+                .members
+                .get(&bot_uid)
                 .map(|bm| bm.roles.iter().copied().collect())
                 .unwrap_or_default();
             let unrestricted =
@@ -895,7 +933,7 @@ pub async fn update_role_positions(
                     .map(|m| m.roles.iter().copied().collect())
                     .unwrap_or_default()
             };
-            (can_manage, b_roles, unrestricted, a_roles)
+            (g.owner_id, b_roles, unrestricted, a_roles)
         })
         .ok_or_else(|| {
             ApiError::new(
@@ -904,20 +942,30 @@ pub async fn update_role_positions(
             )
         })?;
 
+    let bot_role_ids: Vec<RoleId> = match live_bot_member {
+        Some(bm) => bm.roles.iter().copied().collect(),
+        None => cached_bot_roles,
+    };
+    let everyone_perms = live_roles
+        .get(&RoleId::new(gid))
+        .map(|r| r.permissions)
+        .unwrap_or_else(Permissions::empty);
+    let mut bot_perms = everyone_perms;
+    for rid in &bot_role_ids {
+        if let Some(r) = live_roles.get(rid) {
+            bot_perms |= r.permissions;
+        }
+    }
+    let bot_can_manage_roles = bot_uid == guild_owner_id
+        || bot_perms.administrator()
+        || bot_perms.contains(Permissions::MANAGE_ROLES);
+
     if !bot_can_manage_roles {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "The bot needs the Manage Roles permission in Discord to reorder role priorities.",
         ));
     }
-
-    let live_roles = guild_id.roles(&handle.http).await.map_err(|err| {
-        warn!(guild_id = gid, error = %err, "Failed to fetch live guild roles before reordering");
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "Couldn't load live roles from Discord. Please try again.",
-        )
-    })?;
 
     let roles_by_id: HashMap<u64, i16> = live_roles
         .iter()

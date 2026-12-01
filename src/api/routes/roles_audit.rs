@@ -249,6 +249,7 @@ pub struct AuditContext<'a> {
     pub channels: &'a [MatrixChannelDto],
     pub bot_top_role_id: Option<&'a str>,
     pub bot_top_position: Option<i16>,
+    pub bot_is_admin: bool,
     pub bot_can_manage_roles: bool,
     pub splatted_role_id: Option<&'a str>,
     pub recommended_splatted_position: Option<i16>,
@@ -317,6 +318,25 @@ fn is_staff_moderation_role(role: &MatrixRoleDto) -> bool {
         .any(|b| b == "Flag Mod" || b == "Welcome Wagon")
 }
 
+fn role_at_or_above_bot_ceiling(
+    role_pos: i16,
+    role_id: &str,
+    bot_pos: i16,
+    bot_top_role_id: Option<&str>,
+) -> bool {
+    if role_pos != bot_pos {
+        return role_pos > bot_pos;
+    }
+    // Discord tie-breaks equal role positions by giving higher precedence to the smaller snowflake ID.
+    match (
+        role_id.parse::<u64>(),
+        bot_top_role_id.and_then(|id| id.parse::<u64>().ok()),
+    ) {
+        (Ok(rid), Some(bid)) => rid <= bid,
+        _ => true,
+    }
+}
+
 /// Analyze live roles, channel overwrites, hierarchy, and real member role overlaps
 /// to identify permission conflicts, ineffective rules, and actionable fixes.
 pub fn audit_roles_and_permissions(ctx: &AuditContext<'_>) -> Vec<PermissionConflictDto> {
@@ -335,15 +355,25 @@ pub fn audit_roles_and_permissions(ctx: &AuditContext<'_>) -> Vec<PermissionConf
     // 1. Hierarchy & Bot Ceiling Checks
     // -------------------------------------------------------------------------
     if let Some(bot_pos) = ctx.bot_top_position {
+        let bot_top_name = ctx
+            .bot_top_role_id
+            .and_then(|id| roles_by_id.get(id))
+            .map(|r| format!("@{} (pos #{})", r.name, bot_pos))
+            .unwrap_or_else(|| format!("position #{bot_pos}"));
         for role in ctx.roles {
             if role.is_everyone || !is_bot_assigned_role(role) {
                 continue;
             }
-            if !ctx.bot_can_manage_roles || role.position >= bot_pos {
+            let blocked_by_rank =
+                role_at_or_above_bot_ceiling(role.position, &role.id, bot_pos, ctx.bot_top_role_id);
+            if !ctx.bot_can_manage_roles || blocked_by_rank {
                 let reason = if !ctx.bot_can_manage_roles {
-                    "The bot is missing the Manage Roles permission."
+                    "the bot is missing the Manage Roles permission.".to_string()
                 } else {
-                    "This role sits at or above the bot's highest role."
+                    format!(
+                        "@{} (pos #{}) sits at or above the bot's highest role {bot_top_name}.",
+                        role.name, role.position
+                    )
                 };
                 conflicts.push(PermissionConflictDto {
                     id: format!("hierarchy:bot_ceiling:{}", role.id),
@@ -360,7 +390,11 @@ pub fn audit_roles_and_permissions(ctx: &AuditContext<'_>) -> Vec<PermissionConf
                         },
                         reason
                     ),
-                    why_discord_does_this: "Discord forbids bots from assigning, removing, or reordering any role at or above the bot's own highest role, even if the bot has Manage Roles.".to_string(),
+                    why_discord_does_this: if ctx.bot_is_admin {
+                        "Even when a bot has Administrator, Discord still strictly enforces role-position hierarchy for assigning, removing, and reordering roles (only the Server Owner bypasses role hierarchy).".to_string()
+                    } else {
+                        "Discord forbids bots from assigning, removing, or reordering any role at or above the bot's own highest role, even with Manage Roles or Administrator.".to_string()
+                    },
                     channel_id: None,
                     channel_name: None,
                     role_ids: vec![role.id.clone()],
@@ -370,8 +404,9 @@ pub fn audit_roles_and_permissions(ctx: &AuditContext<'_>) -> Vec<PermissionConf
                         ConflictFixDto {
                             label: "Move bot's top role higher in Discord".to_string(),
                             detail: format!(
-                                "In Discord Server Settings → Roles, drag the bot's highest role above @{}{}.",
+                                "In Discord Server Settings → Roles, drag {bot_top_name} above @{} (pos #{}){}.",
                                 role.name,
+                                role.position,
                                 if !ctx.bot_can_manage_roles {
                                     " and enable Manage Roles on it"
                                 } else {

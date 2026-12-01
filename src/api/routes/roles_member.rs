@@ -1116,11 +1116,25 @@ pub async fn get_member_permissions(
 
     let bot_uid = handle.cache.current_user().id;
     let target_uid = UserId::new(uid);
+    let guild_id = GuildId::new(gid);
     let now_unix = chrono::Utc::now().timestamp();
+
+    // Fetch live roles, bot member, and target member from Discord HTTP (with cache fallback)
+    // so recent role changes, hierarchy drags, or timeouts are always reflected accurately.
+    let (live_roles_res, live_bot_member_res, live_target_member_res) = tokio::join!(
+        guild_id.roles(&handle.http),
+        guild_id.member(&handle.http, bot_uid),
+        guild_id.member(&handle.http, target_uid),
+    );
+    let live_roles_map: Option<HashMap<RoleId, serenity::model::guild::Role>> = live_roles_res
+        .ok()
+        .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
+    let live_bot_member = live_bot_member_res.ok();
+    let live_target_member = live_target_member_res.ok();
 
     let result = handle
         .cache
-        .guild(GuildId::new(gid))
+        .guild(guild_id)
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1128,16 +1142,22 @@ pub async fn get_member_permissions(
             )
         })
         .and_then(|guild| {
-            let member = guild.members.get(&target_uid).ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "Member not found in this Discord server.",
-                )
-            })?;
+            let member = match live_target_member.as_ref() {
+                Some(m) => m,
+                None => guild.members.get(&target_uid).ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "Member not found in this Discord server.",
+                    )
+                })?,
+            };
 
+            let roles_map: HashMap<RoleId, serenity::model::guild::Role> = match live_roles_map {
+                Some(map) => map,
+                None => guild.roles.iter().map(|r| (r.id, r.clone())).collect(),
+            };
             let everyone_role_id = RoleId::new(gid);
-            let everyone_perms = guild
-                .roles
+            let everyone_perms = roles_map
                 .get(&everyone_role_id)
                 .map(|r| r.permissions)
                 .unwrap_or_else(Permissions::empty);
@@ -1146,30 +1166,40 @@ pub async fn get_member_permissions(
                 role_ids
                     .iter()
                     .filter_map(|rid| {
-                        guild
-                            .roles
+                        roles_map
                             .get(rid)
                             .map(|r| (r.position, Reverse(r.id.get()), r.id))
                     })
                     .max_by_key(|&(pos, rev, _)| (pos, rev))
             };
 
-            let bot_member = guild.members.get(&bot_uid);
-            let bot_perms = bot_member
-                .map(|bm| guild.member_permissions(bm))
-                .unwrap_or_else(Permissions::empty);
+            let bot_role_ids: Vec<RoleId> = match &live_bot_member {
+                Some(bm) => bm.roles.iter().copied().collect(),
+                None => guild
+                    .members
+                    .get(&bot_uid)
+                    .map(|bm| bm.roles.iter().copied().collect())
+                    .unwrap_or_default(),
+            };
+            let mut bot_perms = everyone_perms;
+            for rid in &bot_role_ids {
+                if let Some(r) = roles_map.get(rid) {
+                    bot_perms |= r.permissions;
+                }
+            }
+            if bot_uid == guild.owner_id || bot_perms.administrator() {
+                bot_perms = Permissions::all();
+            }
             let bot_can_manage_roles =
                 bot_perms.administrator() || bot_perms.contains(Permissions::MANAGE_ROLES);
-            let bot_top_rank = bot_member
-                .and_then(|bm| top_rank_of(&bm.roles))
-                .map(|(pos, rev, _)| (pos, rev));
+            let bot_top_rank = top_rank_of(&bot_role_ids).map(|(pos, rev, _)| (pos, rev));
 
             let is_guild_owner = member.user.id == guild.owner_id;
             let mut member_roles: Vec<_> = member
                 .roles
                 .iter()
                 .filter(|rid| **rid != everyone_role_id)
-                .filter_map(|rid| guild.roles.get(rid))
+                .filter_map(|rid| roles_map.get(rid))
                 .collect();
             member_roles.sort_by_key(|r| Reverse((r.position, Reverse(r.id.get()))));
 
@@ -1241,9 +1271,8 @@ pub async fn get_member_permissions(
                 permission_tags: summarize_member_base_tags(base_perms, is_guild_owner),
             };
 
-            let roles_by_id: HashMap<String, MatrixRoleDto> = guild
-                .roles
-                .iter()
+            let roles_by_id: HashMap<String, MatrixRoleDto> = roles_map
+                .values()
                 .map(|r| {
                     let rid = r.id.get();
                     (

@@ -673,6 +673,7 @@ fn audit_detects_conflicts_and_produces_actionable_fixes() {
         channels: &channels,
         bot_top_role_id: Some("20"),
         bot_top_position: Some(7),
+        bot_is_admin: true,
         bot_can_manage_roles: true,
         splatted_role_id: Some("35"),
         recommended_splatted_position: Some(5),
@@ -689,6 +690,79 @@ fn audit_detects_conflicts_and_produces_actionable_fixes() {
     assert!(
         ids.contains(&"hierarchy:bot_ceiling:40"),
         "missing bot ceiling conflict: {ids:?}"
+    );
+    let ceiling_issue = conflicts
+        .iter()
+        .find(|c| c.id == "hierarchy:bot_ceiling:40")
+        .unwrap();
+    assert!(
+        ceiling_issue
+            .why_discord_does_this
+            .contains("Administrator"),
+        "expected admin hierarchy explanation: {}",
+        ceiling_issue.why_discord_does_this
+    );
+    assert!(
+        ceiling_issue.summary.contains("@WLM Bot (pos #7)"),
+        "expected detected bot top role & position in summary: {}",
+        ceiling_issue.summary
+    );
+
+    // Tied-position Discord snowflake tie-breaker: smaller snowflake ID sits higher.
+    // Bot (id=100, pos=5) CAN manage RewardBelow (id=200, pos=5), but CANNOT manage RewardAbove (id=50, pos=5).
+    let tie_roles = vec![
+        make_test_role(
+            "50",
+            "RewardAbove",
+            5,
+            0,
+            Permissions::empty(),
+            "reward",
+            &["Level 5 Reward"],
+            1,
+        ),
+        make_test_role(
+            "100",
+            "WLM Bot",
+            5,
+            0,
+            Permissions::ADMINISTRATOR,
+            "bot",
+            &["Bot Top Role"],
+            1,
+        ),
+        make_test_role(
+            "200",
+            "RewardBelow",
+            5,
+            0,
+            Permissions::empty(),
+            "reward",
+            &["Level 10 Reward"],
+            1,
+        ),
+    ];
+    let tie_ctx = AuditContext {
+        roles: &tie_roles,
+        channels: &[],
+        bot_top_role_id: Some("100"),
+        bot_top_position: Some(5),
+        bot_is_admin: true,
+        bot_can_manage_roles: true,
+        splatted_role_id: None,
+        recommended_splatted_position: None,
+        waiting_room_role_id: None,
+        waiting_room_channel_id: None,
+        member_role_id: None,
+        sensitive_channel_ids: vec![],
+        role_pair_counts: &HashMap::new(),
+    };
+    let tie_conflicts = audit_roles_and_permissions(&tie_ctx);
+    let tie_ids: Vec<&str> = tie_conflicts.iter().map(|c| c.id.as_str()).collect();
+    assert!(tie_ids.contains(&"hierarchy:bot_ceiling:50"));
+    assert!(
+        !tie_ids.contains(&"hierarchy:bot_ceiling:200"),
+        "smaller bot snowflake ID outranks larger snowflake ID at equal position: {tie_ids:?}"
     );
     assert!(
         ids.contains(&"hierarchy:cosmetic_above_staff:25"),

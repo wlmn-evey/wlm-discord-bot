@@ -376,7 +376,7 @@ export default function RolePriorityManager({
               {isBotTop && (
                 <div className="px-4 py-1.5 bg-indigo-950/60 border-y border-indigo-500/40 flex items-center justify-between text-[11px] text-indigo-200">
                   <span className="font-semibold">
-                    ▲ Bot Hierarchy Ceiling — roles above this line cannot be assigned or reordered by the bot
+                    ▲ Bot Hierarchy Ceiling — roles at or above this line cannot be assigned or reordered by the bot (even with Administrator)
                   </span>
                   <span className="text-indigo-300/80">Manageable roles sit below ▼</span>
                 </div>

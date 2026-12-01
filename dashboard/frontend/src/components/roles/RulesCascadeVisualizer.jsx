@@ -79,6 +79,7 @@ export default function RulesCascadeVisualizer({
   channels,
   roleCombos = [],
   botTopPosition,
+  botTopRoleId = null,
   botCanManageRoles,
   initialChannelId = null,
   initialRoleIds = null,
@@ -142,9 +143,10 @@ export default function RulesCascadeVisualizer({
       roles,
       selectedRoleIds,
       botTopPosition,
+      botTopRoleId,
       botCanManageRoles,
     });
-  }, [activeChannel, roles, selectedRoleIds, botTopPosition, botCanManageRoles]);
+  }, [activeChannel, roles, selectedRoleIds, botTopPosition, botTopRoleId, botCanManageRoles]);
 
   const goalResult = useMemo(
     () => evaluateDesiredOutcome(cascade, desiredGoal),
