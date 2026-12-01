@@ -6,6 +6,8 @@ mod entities;
 mod flags;
 mod member_actions;
 mod member_approval;
+mod member_bulk;
+mod member_directory;
 mod member_removals;
 mod member_roles;
 mod member_tomato;
@@ -51,6 +53,16 @@ pub use member_actions::{
     timeout_member, untimeout_member,
 };
 pub use member_approval::{ApproveMemberRequest, ApproveMemberResponse, approve_member_api};
+pub use member_bulk::{
+    BulkMemberRoleFailureDto, BulkMemberRoleRequest, BulkMemberRoleResponse,
+    bulk_update_member_roles,
+};
+pub use member_directory::{
+    EngagementBreakdownDto, MemberDirectoryEntryDto, MemberDirectoryQuery, MemberDirectoryResponse,
+    MemberModerationStatsDto, MemberStatsResponse, OnboardingBreakdownDto, PresenceBreakdownDto,
+    StaffBreakdownDto, StatBucketDto, TopRoleStatDto, export_member_directory_csv,
+    get_member_directory, get_member_stats,
+};
 pub use member_removals::{
     BanMemberRequest, BanMemberResponse, BansListQuery, GuildBanDto, GuildBansResponse,
     KickMemberRequest, KickMemberResponse, UnbanMemberRequest, UnbanMemberResponse, ban_member,

@@ -200,7 +200,10 @@ function Dashboard({ user }) {
 
           {/* Primary KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            <div className="rounded-xl bg-gray-800 border border-gray-700 p-5">
+            <Link
+              to="/members"
+              className="rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-indigo-500/50 p-5 transition block"
+            >
               <div className="flex items-center justify-between text-gray-400 text-xs font-medium">
                 <span>Community Members</span>
                 <UsersIcon className="h-5 w-5 text-indigo-400" />
@@ -214,7 +217,7 @@ function Dashboard({ user }) {
                   {formatUptime(overview.uptime_seconds)}
                 </span>
               </p>
-            </div>
+            </Link>
 
             {(() => {
               const Wrapper = canWelcome ? Link : 'div';

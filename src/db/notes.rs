@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::Serialize;
 use sqlx::PgPool;
 
@@ -73,6 +75,29 @@ pub async fn count_notes(pool: &PgPool, guild_id: u64, user_id: u64) -> sqlx::Re
             .fetch_one(pool)
             .await?;
     Ok(count)
+}
+
+/// Bulk-count private staff notes per member for a guild (avoids N+1 queries).
+pub async fn get_user_note_counts(pool: &PgPool, guild_id: u64) -> sqlx::Result<HashMap<u64, i64>> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        r#"
+        SELECT user_id, COUNT(*)::bigint
+        FROM member_notes
+        WHERE guild_id = $1
+        GROUP BY user_id
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|(uid_raw, count)| {
+            let uid = serde_snowflake::from_db_id(uid_raw)?.get();
+            Some((uid, count))
+        })
+        .collect())
 }
 
 pub async fn get_note_by_id(

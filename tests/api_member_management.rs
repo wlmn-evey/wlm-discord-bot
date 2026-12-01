@@ -443,3 +443,279 @@ async fn tomato_admin_endpoints_dossier_enrichment_and_audit_logs() {
     assert_eq!(st_disc, StatusCode::OK);
     assert_eq!(logs_disc["total_count"].as_i64().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn member_directory_stats_csv_and_bulk_roles_rbac_and_validation() {
+    let pool = test_pool().await;
+    let guild_id: u64 = 1_382_491_029_384_756_292;
+    let state = test_state(pool.clone(), guild_id);
+
+    // Seed DB records to verify bulk snapshot helper queries work cleanly against PostgreSQL
+    wlm_discord_bot::db::levels::set_user_xp(&pool, 7001, guild_id, 1200)
+        .await
+        .unwrap();
+    wlm_discord_bot::db::warnings::add_user_warning(
+        &pool,
+        guild_id,
+        7001,
+        None,
+        5001,
+        "First warning",
+        wlm_discord_bot::db::warnings::FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    wlm_discord_bot::db::warnings::add_user_warning(
+        &pool,
+        guild_id,
+        7001,
+        None,
+        5001,
+        "Serious warning",
+        wlm_discord_bot::db::warnings::FlagType::Red,
+    )
+    .await
+    .unwrap();
+    wlm_discord_bot::db::notes::add_note(&pool, guild_id, 7001, 5001, "Mod", "Private context")
+        .await
+        .unwrap();
+    wlm_discord_bot::db::tomato::admin_adjust_coins(
+        &pool,
+        7001,
+        wlm_discord_bot::db::tomato::CoinAdjustMode::Set,
+        320,
+    )
+    .await
+    .unwrap();
+
+    let profiles = wlm_discord_bot::db::levels::get_all_guild_user_profiles(&pool, guild_id)
+        .await
+        .unwrap();
+    assert_eq!(profiles.get(&7001).unwrap().xp, 1200);
+    let warn_counts = wlm_discord_bot::db::warnings::get_user_warning_counts(&pool, guild_id)
+        .await
+        .unwrap();
+    assert_eq!(warn_counts.get(&7001).unwrap().active, 2);
+    assert_eq!(warn_counts.get(&7001).unwrap().active_red, 1);
+    let note_counts = wlm_discord_bot::db::notes::get_user_note_counts(&pool, guild_id)
+        .await
+        .unwrap();
+    assert_eq!(*note_counts.get(&7001).unwrap(), 1);
+    let tomato_briefs = wlm_discord_bot::db::tomato::get_all_member_tomato_briefs(&pool)
+        .await
+        .unwrap();
+    assert_eq!(tomato_briefs.get(&7001).unwrap().coins, 320);
+
+    let mod_cookie =
+        create_signed_session_cookie(&state, "sess-dir-mod", 5020, false, true, false).await;
+    let ww_cookie =
+        create_signed_session_cookie(&state, "sess-dir-ww", 5021, false, false, true).await;
+    let router = api::build_router(state);
+
+    // 1. All staff (including Welcome Wagon) can access /directory, /stats, and /directory.csv
+    let (st_ww_dir, ww_dir) = send_json(
+        &router,
+        "GET",
+        "/api/members/directory",
+        &ww_cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(st_ww_dir, StatusCode::OK);
+    assert_eq!(ww_dir["bot_connected"], false);
+    assert_eq!(ww_dir["can_moderate"], false);
+    assert_eq!(ww_dir["can_manage_welcome_wagon"], true);
+
+    let (st_ww_stats, ww_stats) = send_json(
+        &router,
+        "GET",
+        "/api/members/stats",
+        &ww_cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(st_ww_stats, StatusCode::OK);
+    assert!(
+        ww_stats["moderation"].is_null(),
+        "Welcome Wagon stats must redact moderation snapshot"
+    );
+    assert_eq!(ww_stats["join_timeline"].as_array().unwrap().len(), 12);
+
+    let (st_mod_stats, mod_stats) = send_json(
+        &router,
+        "GET",
+        "/api/members/stats",
+        &mod_cookie,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(st_mod_stats, StatusCode::OK);
+    assert!(
+        mod_stats["moderation"].is_object(),
+        "Moderator stats must include moderation snapshot"
+    );
+
+    // 2. Non-moderators cannot filter or sort by warnings/notes (prevents side-channel probing)
+    for forbidden_uri in [
+        "/api/members/directory?status=warned",
+        "/api/members/directory?status=noted",
+        "/api/members/directory?sort=warnings",
+        "/api/members/directory.csv?status=warned",
+    ] {
+        let (st, _) = send_json(
+            &router,
+            "GET",
+            forbidden_uri,
+            &ww_cookie,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "WW should be forbidden on {forbidden_uri}"
+        );
+    }
+
+    // 3. Invalid filter / sort / role_id params return 400
+    for bad_uri in [
+        "/api/members/directory?status=bogus",
+        "/api/members/directory?sort=invalid_col",
+        "/api/members/directory?dir=sideways",
+        "/api/members/directory?presence=invisible",
+        "/api/members/directory?role_id=not-a-snowflake",
+    ] {
+        let (st, _) = send_json(&router, "GET", bad_uri, &mod_cookie, serde_json::json!({})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
+    }
+
+    // 4. CSV export omits warning/note headers for WW and includes them for Moderators
+    let ww_csv_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/members/directory.csv")
+                .header(header::COOKIE, &ww_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ww_csv_resp.status(), StatusCode::OK);
+    assert!(
+        ww_csv_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/csv")
+    );
+    let ww_csv_text = String::from_utf8(
+        ww_csv_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!ww_csv_text.contains("Active Warnings"));
+
+    let mod_csv_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/members/directory.csv")
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mod_csv_resp.status(), StatusCode::OK);
+    let mod_csv_text = String::from_utf8(
+        mod_csv_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(mod_csv_text.contains("Active Warnings,Total Warnings,Staff Notes"));
+
+    // 5. Bulk roles RBAC & validation
+    let (st_ww_bulk, _) = send_json(
+        &router,
+        "POST",
+        "/api/members/bulk/roles",
+        &ww_cookie,
+        serde_json::json!({
+            "user_ids": ["111222333"],
+            "role_id": "444555666",
+            "mode": "add"
+        }),
+    )
+    .await;
+    assert_eq!(st_ww_bulk, StatusCode::FORBIDDEN);
+
+    let (st_empty_bulk, _) = send_json(
+        &router,
+        "POST",
+        "/api/members/bulk/roles",
+        &mod_cookie,
+        serde_json::json!({
+            "user_ids": [],
+            "role_id": "444555666",
+            "mode": "add"
+        }),
+    )
+    .await;
+    assert_eq!(st_empty_bulk, StatusCode::BAD_REQUEST);
+
+    let (st_bad_mode, _) = send_json(
+        &router,
+        "POST",
+        "/api/members/bulk/roles",
+        &mod_cookie,
+        serde_json::json!({
+            "user_ids": ["111222333"],
+            "role_id": "444555666",
+            "mode": "toggle"
+        }),
+    )
+    .await;
+    assert_eq!(st_bad_mode, StatusCode::BAD_REQUEST);
+
+    let too_many: Vec<String> = (1..=26).map(|n| (1000 + n).to_string()).collect();
+    let (st_too_many, _) = send_json(
+        &router,
+        "POST",
+        "/api/members/bulk/roles",
+        &mod_cookie,
+        serde_json::json!({
+            "user_ids": too_many,
+            "role_id": "444555666",
+            "mode": "add"
+        }),
+    )
+    .await;
+    assert_eq!(st_too_many, StatusCode::BAD_REQUEST);
+
+    let (st_offline_bulk, _) = send_json(
+        &router,
+        "POST",
+        "/api/members/bulk/roles",
+        &mod_cookie,
+        serde_json::json!({
+            "user_ids": ["111222333"],
+            "role_id": "444555666",
+            "mode": "add"
+        }),
+    )
+    .await;
+    assert_eq!(st_offline_bulk, StatusCode::SERVICE_UNAVAILABLE);
+}

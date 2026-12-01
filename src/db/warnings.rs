@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
@@ -276,6 +278,58 @@ pub async fn count_user_warnings(
     .await?;
 
     Ok(row)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserWarningCounts {
+    pub total: i64,
+    pub active: i64,
+    pub active_red: i64,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct UserWarningCountRow {
+    user_id: i64,
+    total_count: i64,
+    active_count: i64,
+    active_red_count: i64,
+}
+
+/// Bulk-aggregate warning counts per user for a guild (excludes soft-deleted warnings and channel-only flags).
+pub async fn get_user_warning_counts(
+    pool: &PgPool,
+    guild_id: u64,
+) -> sqlx::Result<HashMap<u64, UserWarningCounts>> {
+    let rows: Vec<UserWarningCountRow> = sqlx::query_as(
+        r#"
+        SELECT
+            user_id,
+            COUNT(*)::bigint AS total_count,
+            COALESCE(SUM(CASE WHEN is_active THEN 1 ELSE 0 END), 0)::bigint AS active_count,
+            COALESCE(SUM(CASE WHEN is_active AND warning_type = 'red' THEN 1 ELSE 0 END), 0)::bigint AS active_red_count
+        FROM warnings
+        WHERE guild_id = $1 AND user_id IS NOT NULL AND deleted_at IS NULL
+        GROUP BY user_id
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let uid = serde_snowflake::from_db_id(r.user_id)?.get();
+            Some((
+                uid,
+                UserWarningCounts {
+                    total: r.total_count,
+                    active: r.active_count,
+                    active_red: r.active_red_count,
+                },
+            ))
+        })
+        .collect())
 }
 
 /// Count currently active warnings/flags for a guild.

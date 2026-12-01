@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sqlx::PgPool;
@@ -346,6 +348,32 @@ pub async fn get_xp_leaderboard(
     .bind(offset)
     .fetch_all(pool)
     .await
+}
+
+/// Fetch all persisted user profiles for a guild in one query (avoids N+1 queries for directory views).
+pub async fn get_all_guild_user_profiles(
+    pool: &PgPool,
+    guild_id: u64,
+) -> sqlx::Result<HashMap<u64, UserProfileRow>> {
+    let rows: Vec<UserProfileRow> = sqlx::query_as(
+        r#"
+        SELECT
+            user_id, guild_id, xp, level, is_approved, notes, last_xp_at
+        FROM users
+        WHERE guild_id = $1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let uid = serde_snowflake::from_db_id(r.user_id)?.get();
+            Some((uid, r))
+        })
+        .collect())
 }
 
 pub async fn set_user_approved(

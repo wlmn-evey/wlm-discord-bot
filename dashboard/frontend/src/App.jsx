@@ -3,6 +3,7 @@ import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import Dashboard from './pages/Dashboard';
+import Members from './pages/Members';
 import WelcomeWagon from './pages/WelcomeWagon';
 import Moderation from './pages/Moderation';
 import SamReports from './pages/SamReports';
@@ -20,6 +21,7 @@ import { apiFetch, apiUrl, setUnauthorizedHandler } from './api';
 
 const PAGE_TITLES = {
   '/': 'Overview',
+  '/members': 'Members',
   '/welcome-wagon': 'Welcome Wagon',
   '/moderation': 'Flags & Moderation',
   '/sam-reports': 'Channel Health',
@@ -95,6 +97,7 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
         <main className="flex-1 overflow-y-auto">
           <Routes>
             <Route path="/" element={<Dashboard user={user} />} />
+            <Route path="/members" element={<Members user={user} />} />
             <Route
               path="/welcome-wagon"
               element={canManageWelcomeWagon ? <WelcomeWagon user={user} /> : <Navigate to="/" replace />}
