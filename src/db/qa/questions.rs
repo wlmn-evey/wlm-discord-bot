@@ -195,6 +195,44 @@ pub async fn get_question(
     Ok(row)
 }
 
+pub async fn get_question_by_forum_thread(
+    pool: &PgPool,
+    guild_id: u64,
+    forum_thread_id: u64,
+) -> QaResult<Option<QaQuestionRow>> {
+    let row: Option<QaQuestionRow> = sqlx::query_as(question_select_sql!(
+        "WHERE q.guild_id = $1 AND q.forum_thread_id = $2"
+    ))
+    .bind(guild_id as i64)
+    .bind(forum_thread_id as i64)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn list_forum_linked_questions(
+    pool: &PgPool,
+    guild_id: u64,
+    only_approved: bool,
+    limit: i64,
+    offset: i64,
+) -> QaResult<Vec<QaQuestionRow>> {
+    let rows: Vec<QaQuestionRow> = sqlx::query_as(question_select_sql!(
+        "WHERE q.guild_id = $1 \
+         AND q.forum_thread_id IS NOT NULL \
+         AND (CASE WHEN $2 THEN q.status = 'approved' ELSE q.status IN ('approved', 'closed') END) \
+         ORDER BY q.created_at DESC, q.id DESC \
+         LIMIT $3 OFFSET $4"
+    ))
+    .bind(guild_id as i64)
+    .bind(only_approved)
+    .bind(limit.clamp(1, 200))
+    .bind(offset.max(0))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 /// Only increment `view_count` for `approved` questions.
 pub async fn increment_view_count_if_approved(
     pool: &PgPool,

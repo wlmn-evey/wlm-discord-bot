@@ -1,6 +1,8 @@
 use chrono::{Duration, Utc};
 use sqlx::PgPool;
 
+use crate::serde_snowflake::truncate_chars;
+
 use super::{
     BODY_MAX_LEN, BODY_MIN_LEN, MOD_REASON_MAX_LEN, QaAnswerRow, QaError, QaPendingAnswerRow,
     QaResult, QaVoteOutcome, VoteTarget, questions, settings,
@@ -13,7 +15,7 @@ macro_rules! answer_select_sql {
             "show_author_name, ",
             "body, status, is_accepted, ",
             "vote_score, moderated_by, moderated_at, moderation_reason, ",
-            "mod_alert_channel_id, mod_alert_message_id, forum_message_id, created_at, updated_at ",
+            "mod_alert_channel_id, mod_alert_message_id, source, forum_message_id, created_at, updated_at ",
             "FROM qa_answers ",
             $suffix
         )
@@ -74,12 +76,13 @@ pub async fn submit_answer(
 
     let mut tx = pool.begin().await?;
 
-    let already: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM qa_answers WHERE question_id = $1 AND author_id = $2")
-            .bind(question_id)
-            .bind(author_id as i64)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let already: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM qa_answers WHERE question_id = $1 AND author_id = $2 AND source = 'modal'",
+    )
+    .bind(question_id)
+    .bind(author_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
     if already.is_some() {
         return Err(QaError::Conflict(
             "You have already submitted an answer to this question.".to_string(),
@@ -473,6 +476,240 @@ pub async fn set_answer_forum_message(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct QaForumReplyRecord {
+    pub id: i64,
+    pub forum_message_id: i64,
+    pub body: String,
+    pub is_accepted: bool,
+}
+
+/// List all recorded direct Forum reply rows (`source = 'forum'`) for a question so downtime
+/// reconciliation can diff Discord history against persisted records (adds, edits, and deletes).
+pub async fn list_forum_reply_records(
+    pool: &PgPool,
+    guild_id: u64,
+    question_id: i64,
+) -> QaResult<Vec<QaForumReplyRecord>> {
+    let rows: Vec<QaForumReplyRecord> = sqlx::query_as(
+        r#"
+        SELECT id, forum_message_id, body, is_accepted
+        FROM qa_answers
+        WHERE guild_id = $1
+          AND question_id = $2
+          AND source = 'forum'
+          AND forum_message_id IS NOT NULL
+        ORDER BY id ASC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(question_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Record a direct Discord Forum text reply from a member as an auto-approved Q&A answer.
+/// Idempotent on `(guild_id, forum_message_id)`: returns `Ok(None)` if the message was already recorded.
+pub async fn record_forum_reply(
+    pool: &PgPool,
+    guild_id: u64,
+    question_id: i64,
+    author_id: u64,
+    forum_message_id: u64,
+    body: &str,
+    created_at_iso: Option<&str>,
+) -> QaResult<Option<QaAnswerRow>> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let clean_body = truncate_chars(trimmed, BODY_MAX_LEN);
+
+    let mut tx = pool.begin().await?;
+
+    let inserted_id: Option<(i64,)> = match created_at_iso {
+        Some(ts) => {
+            sqlx::query_as(
+                r#"
+                INSERT INTO qa_answers (
+                    question_id, guild_id, author_id, show_author_name,
+                    body, status, source, forum_message_id, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, TRUE, $4, 'approved', 'forum', $5, $6, $6)
+                ON CONFLICT (guild_id, forum_message_id) WHERE forum_message_id IS NOT NULL
+                DO NOTHING
+                RETURNING id
+                "#,
+            )
+            .bind(question_id)
+            .bind(guild_id as i64)
+            .bind(author_id as i64)
+            .bind(&clean_body)
+            .bind(forum_message_id as i64)
+            .bind(ts)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        None => {
+            sqlx::query_as(
+                r#"
+                INSERT INTO qa_answers (
+                    question_id, guild_id, author_id, show_author_name,
+                    body, status, source, forum_message_id
+                )
+                VALUES ($1, $2, $3, TRUE, $4, 'approved', 'forum', $5)
+                ON CONFLICT (guild_id, forum_message_id) WHERE forum_message_id IS NOT NULL
+                DO NOTHING
+                RETURNING id
+                "#,
+            )
+            .bind(question_id)
+            .bind(guild_id as i64)
+            .bind(author_id as i64)
+            .bind(&clean_body)
+            .bind(forum_message_id as i64)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+    };
+
+    let Some((answer_id,)) = inserted_id else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE qa_questions
+        SET answer_count = (
+            SELECT COUNT(*) FROM qa_answers
+            WHERE question_id = $1 AND status = 'approved'
+        ),
+        updated_at = utc_now_iso()
+        WHERE id = $1
+        "#,
+    )
+    .bind(question_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    get_answer(pool, guild_id, answer_id).await
+}
+
+/// Update the body of an already-recorded direct Forum reply when its Discord message is edited.
+/// Returns `Ok(Some(updated))` when a matching `source = 'forum'` answer was updated.
+pub async fn update_forum_reply_body(
+    pool: &PgPool,
+    guild_id: u64,
+    forum_message_id: u64,
+    new_body: &str,
+) -> QaResult<Option<QaAnswerRow>> {
+    let trimmed = new_body.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let clean_body = truncate_chars(trimmed, BODY_MAX_LEN);
+
+    let updated_id: Option<(i64,)> = sqlx::query_as(
+        r#"
+        UPDATE qa_answers
+        SET body = $1,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $2
+          AND forum_message_id = $3
+          AND source = 'forum'
+          AND body IS DISTINCT FROM $1
+        RETURNING id
+        "#,
+    )
+    .bind(&clean_body)
+    .bind(guild_id as i64)
+    .bind(forum_message_id as i64)
+    .fetch_optional(pool)
+    .await?;
+
+    match updated_id {
+        Some((answer_id,)) => get_answer(pool, guild_id, answer_id).await,
+        None => Ok(None),
+    }
+}
+
+/// Remove a recorded direct Forum reply when its Discord message is deleted.
+/// Clears `accepted_answer_id` if applicable, removes its votes, and recomputes `answer_count`.
+/// Returns `Ok(Some(question_id))` if a recorded Forum reply was deleted.
+pub async fn delete_forum_reply_by_message(
+    pool: &PgPool,
+    guild_id: u64,
+    forum_message_id: u64,
+) -> QaResult<Option<i64>> {
+    let mut tx = pool.begin().await?;
+
+    let existing: Option<(i64, i64)> = sqlx::query_as(
+        r#"
+        SELECT id, question_id
+        FROM qa_answers
+        WHERE guild_id = $1
+          AND forum_message_id = $2
+          AND source = 'forum'
+        FOR UPDATE
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(forum_message_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((answer_id, question_id)) = existing else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE qa_questions
+        SET accepted_answer_id = NULL
+        WHERE id = $1 AND accepted_answer_id = $2
+        "#,
+    )
+    .bind(question_id)
+    .bind(answer_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM qa_votes WHERE target_type = 'answer' AND target_id = $1")
+        .bind(answer_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM qa_answers WHERE id = $1 AND guild_id = $2")
+        .bind(answer_id)
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE qa_questions
+        SET answer_count = (
+            SELECT COUNT(*) FROM qa_answers
+            WHERE question_id = $1 AND status = 'approved'
+        ),
+        updated_at = utc_now_iso()
+        WHERE id = $1
+        "#,
+    )
+    .bind(question_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(Some(question_id))
 }
 
 pub async fn get_user_vote(

@@ -364,7 +364,16 @@ async fn handle_event(
                 qa::spawn_qa_xp_award_task(state.clone());
                 qa::spawn_qa_stale_escalation_task(state.clone());
                 qa::spawn_qa_counter_reconciliation_task(state.clone());
+                qa::spawn_qa_forum_reply_reconcile_task(state.clone());
             }
+
+            qa::trigger_qa_forum_reply_reconciliation(
+                ctx.http.clone(),
+                ctx.cache.clone(),
+                state.clone(),
+                "ready",
+                true,
+            );
 
             if !commands_registered.swap(true, Ordering::SeqCst) {
                 let http = ctx.http.clone();
@@ -432,6 +441,13 @@ async fn handle_event(
                     Some(FULL_SYNC_CHUNK_NONCE.to_string()),
                 );
             }
+            qa::trigger_qa_forum_reply_reconciliation(
+                ctx.http.clone(),
+                ctx.cache.clone(),
+                state.clone(),
+                "resume",
+                true,
+            );
         }
         FullEvent::GuildMemberAddition { new_member, .. } => {
             approval::on_member_join(ctx, new_member, state).await;
@@ -544,6 +560,40 @@ async fn handle_event(
             welcome_wagon::on_message(new_message, state).await;
             levels::on_message(ctx, new_message, state).await;
             tomato_game::on_message(ctx, new_message, state).await;
+            qa::on_forum_message(ctx, new_message, state).await;
+        }
+        FullEvent::MessageUpdate { event, .. } => {
+            qa::on_forum_message_update(ctx, &event.message, state).await;
+        }
+        FullEvent::MessageDelete {
+            channel_id,
+            deleted_message_id,
+            guild_id,
+            ..
+        } => {
+            qa::on_forum_messages_deleted(
+                ctx,
+                *guild_id,
+                *channel_id,
+                &[*deleted_message_id],
+                state,
+            )
+            .await;
+        }
+        FullEvent::MessageDeleteBulk {
+            channel_id,
+            multiple_deleted_messages_ids,
+            guild_id,
+            ..
+        } => {
+            qa::on_forum_messages_deleted(
+                ctx,
+                *guild_id,
+                *channel_id,
+                multiple_deleted_messages_ids,
+                state,
+            )
+            .await;
         }
         _ => {}
     }

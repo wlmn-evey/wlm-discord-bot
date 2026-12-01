@@ -67,6 +67,8 @@ pub struct AppState {
     pub approvals_in_flight: Arc<DashSet<u64>>,
     /// Serializes missed-join onboarding reconciliation sweeps across startup, resume, and periodic ticks.
     pub onboarding_reconcile_lock: Arc<Mutex<()>>,
+    /// Serializes Q&A Forum reply catch-up sweeps across startup, resume, periodic ticks, and dashboard sync.
+    pub qa_forum_reconcile_lock: Arc<Mutex<()>>,
     /// Deduplicates concurrent waiting-room onboarding triggered by live joins and reconciliation sweeps.
     pub onboarding_in_flight: Arc<DashSet<u64>>,
     /// Fast-path in-memory cooldowns to avoid unnecessary database writes on message spam.
@@ -133,6 +135,7 @@ impl AppState {
             splatted_role_priority_checked: Arc::new(DashSet::new()),
             approvals_in_flight: Arc::new(DashSet::new()),
             onboarding_reconcile_lock: Arc::new(Mutex::new(())),
+            qa_forum_reconcile_lock: Arc::new(Mutex::new(())),
             onboarding_in_flight: Arc::new(DashSet::new()),
             xp_cooldowns: Arc::new(DashMap::new()),
             tomato_msg_cooldowns: Arc::new(DashMap::new()),

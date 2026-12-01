@@ -185,6 +185,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::sync_qa_question_forum),
         )
         .route(
+            "/qa/sync-forum-replies",
+            post(routes::sync_all_qa_forum_replies),
+        )
+        .route(
             "/qa/answers/{id}/moderate",
             post(routes::moderate_qa_answer),
         )

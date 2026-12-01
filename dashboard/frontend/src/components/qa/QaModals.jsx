@@ -451,6 +451,22 @@ export function QuestionDetailModal({
                         <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
                           <span className="font-mono">#{ans.id}</span>
                           <StatusBadge status={ans.status} />
+                          {ans.source === 'forum' && (
+                            q.forum_thread_id && ans.forum_message_id ? (
+                              <a
+                                href={`https://discord.com/channels/${q.guild_id}/${q.forum_thread_id}/${ans.forum_message_id}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/25 font-medium"
+                              >
+                                Forum Reply <ArrowTopRightOnSquareIcon className="h-3 w-3" />
+                              </a>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-medium">
+                                Forum Reply
+                              </span>
+                            )
+                          )}
                           {ans.is_accepted && (
                             <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 font-medium">
                               Accepted
@@ -488,6 +504,36 @@ export function QuestionDetailModal({
                               className="px-2.5 py-1 rounded-md text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
                             >
                               Reject
+                            </button>
+                          </div>
+                        )}
+                        {canModerate && ans.status === 'approved' && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busy || isSelfAns}
+                              title={
+                                isSelfAns
+                                  ? 'Cannot moderate your own answer'
+                                  : 'Hide/reject this answer from Q&A'
+                              }
+                              onClick={() => onRejectAnswer(ans)}
+                              className="px-2.5 py-1 rounded-md text-xs font-medium bg-rose-600/20 hover:bg-rose-600/35 text-rose-200 border border-rose-500/40 disabled:opacity-40"
+                            >
+                              Hide / Reject
+                            </button>
+                          </div>
+                        )}
+                        {canModerate && ans.status === 'rejected' && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busy || isSelfAns}
+                              title={isSelfAns ? 'Cannot moderate your own answer' : 'Restore and approve answer'}
+                              onClick={() => onApproveAnswer(ans)}
+                              className="px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-200 border border-emerald-500/40 disabled:opacity-40"
+                            >
+                              Restore
                             </button>
                           </div>
                         )}

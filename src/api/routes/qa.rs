@@ -10,9 +10,10 @@ use tracing::{info, warn};
 
 use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, StaffAuth, StaffSession};
 use crate::bot::qa::{
-    notify_author_answer_moderated, notify_author_question_moderated, post_qa_hub_panel,
-    sync_answer_forum_message, sync_answer_mod_alert, sync_question_and_answers_forum,
-    sync_question_forum_post, sync_question_mod_alert,
+    ForumReconcileSummary, notify_author_answer_moderated, notify_author_question_moderated,
+    post_qa_hub_panel, reconcile_all_forum_replies_once, sync_answer_forum_message,
+    sync_answer_mod_alert, sync_question_and_answers_forum, sync_question_forum_post,
+    sync_question_mod_alert,
 };
 use crate::db;
 use crate::db::qa::{
@@ -779,6 +780,59 @@ pub async fn sync_qa_question_forum(
     }))
 }
 
+pub async fn sync_all_qa_forum_replies(
+    ModeratorAuth(staff): ModeratorAuth,
+    State(state): State<AppState>,
+) -> Result<Json<ForumReconcileSummary>, ApiError> {
+    let guild_id = require_guild_id(&state)?;
+    let Some(handle) = state.discord_handle().await else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Bot is not connected to Discord yet.",
+        ));
+    };
+
+    let cfg = qa::get_settings(&state.pool, guild_id)
+        .await
+        .map_err(map_qa_error)?;
+    if !cfg.enabled || !cfg.forum_sync_enabled {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Forum sync is currently disabled in Q&A Settings.",
+        ));
+    }
+
+    let summary = reconcile_all_forum_replies_once(
+        &handle.http,
+        &handle.cache,
+        &state,
+        "dashboard_manual",
+        true,
+    )
+    .await;
+
+    if summary.threads_updated > 0 {
+        let _ = db::moderation::record_action(
+            &state.pool,
+            guild_id,
+            "qa_forum_reconcile",
+            None,
+            None,
+            staff_actor_id(&staff),
+            &format!(
+                "Synced Q&A Forum replies across {} thread(s): +{} added, {} edited, {} removed",
+                summary.threads_checked,
+                summary.replies_added,
+                summary.replies_updated,
+                summary.replies_deleted
+            ),
+        )
+        .await;
+    }
+
+    Ok(Json(summary))
+}
+
 pub async fn moderate_qa_answer(
     ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
@@ -849,24 +903,22 @@ pub async fn moderate_qa_answer(
                 final_answer.id,
             )
             .await;
-            let _ = sync_question_forum_post(
-                &handle.http,
-                Some(&handle.cache),
-                &state.pool,
-                guild_id,
-                parent_q.id,
-            )
-            .await;
             if let Ok(Some(refreshed_a)) =
                 qa::get_answer(&state.pool, guild_id, final_answer.id).await
             {
                 final_answer = refreshed_a;
             }
-            if let Ok(Some(refreshed_q)) =
-                qa::get_question(&state.pool, guild_id, parent_q.id).await
-            {
-                parent_q = refreshed_q;
-            }
+        }
+        let _ = sync_question_forum_post(
+            &handle.http,
+            Some(&handle.cache),
+            &state.pool,
+            guild_id,
+            parent_q.id,
+        )
+        .await;
+        if let Ok(Some(refreshed_q)) = qa::get_question(&state.pool, guild_id, parent_q.id).await {
+            parent_q = refreshed_q;
         }
         notify_author_answer_moderated(
             &handle.http,

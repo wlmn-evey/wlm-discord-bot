@@ -191,7 +191,7 @@ export default function QaSettingsTab({
             <div>
               <h4 className="text-sm font-semibold text-white">Discord Forum Integration</h4>
               <p className="text-xs text-gray-400 mt-0.5">
-                Automatically publishes approved questions as Forum posts with synced status &amp; topic tags, inline vote/answer buttons, and bot-posted approved answers. You can also set per-category Forum overrides in <strong>Categories &amp; Tags</strong>.
+                Automatically publishes approved questions as Forum posts with synced status &amp; topic tags, inline vote/answer buttons, bot-posted anonymous answers, and automatic recording of direct member text replies (including edits and deletes). You can also set per-category Forum overrides in <strong>Categories &amp; Tags</strong>.
               </p>
             </div>
             <label className="inline-flex items-center gap-2 text-sm text-gray-200 cursor-pointer">

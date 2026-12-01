@@ -867,3 +867,412 @@ async fn qa_forum_channel_resolution_persistence_and_api_roundtrip() {
         None
     );
 }
+
+#[tokio::test]
+async fn qa_forum_direct_replies_multi_message_edit_delete_and_moderation() {
+    let pool = common::test_pool().await;
+    let state = make_state(pool.clone());
+    let app = api::build_router(state.clone());
+
+    let admin_cookie =
+        common::create_signed_session_cookie(&state, "qa-freply-admin", ADMIN_ID, true, true, true)
+            .await;
+
+    let forum_channel: u64 = 1_501_306_999_000_000_010;
+    let forum_thread: u64 = 1_501_306_999_000_000_020;
+
+    let cat = qa::create_category(
+        &pool,
+        GUILD_ID,
+        "Forum Replies",
+        None,
+        0,
+        Some(forum_channel),
+        ADMIN_ID,
+    )
+    .await
+    .unwrap();
+
+    let q = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        cat.id,
+        "How do I introduce myself in the server?",
+        "Looking for tips on making a friendly introduction post.",
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    qa::moderate_question(&pool, GUILD_ID, q.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    qa::set_question_forum_post(
+        &pool,
+        GUILD_ID,
+        q.id,
+        forum_channel,
+        forum_thread,
+        forum_thread,
+    )
+    .await
+    .unwrap();
+
+    // Lookup by forum_thread_id & list_forum_linked_questions
+    let by_thread = qa::get_question_by_forum_thread(&pool, GUILD_ID, forum_thread)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(by_thread.id, q.id);
+    let linked = qa::list_forum_linked_questions(&pool, GUILD_ID, true, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].id, q.id);
+
+    // 1. Multiple direct Forum replies from the same member are recorded as auto-approved answers
+    let r1 = qa::record_forum_reply(
+        &pool,
+        GUILD_ID,
+        q.id,
+        ANSWERER_ID,
+        900_001,
+        "Welcome! Just share your name, pronouns, and a hobby.",
+        Some("2026-12-01T10:00:00Z"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(r1.status, "approved");
+    assert_eq!(r1.source, "forum");
+    assert!(r1.show_author_name);
+    assert_eq!(r1.forum_message_id, Some(900_001));
+
+    // Short reply (< 10 chars) from the SAME user is also recorded
+    let r2 = qa::record_forum_reply(
+        &pool,
+        GUILD_ID,
+        q.id,
+        ANSWERER_ID,
+        900_002,
+        "Also hi!",
+        Some("2026-12-01T10:01:00Z"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(r2.source, "forum");
+    assert_ne!(r1.id, r2.id);
+
+    // Idempotent duplicate message_id returns None and does not inflate count
+    assert!(
+        qa::record_forum_reply(
+            &pool,
+            GUILD_ID,
+            q.id,
+            ANSWERER_ID,
+            900_001,
+            "Duplicate",
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    let refreshed_q = qa::get_question(&pool, GUILD_ID, q.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed_q.answer_count, 2);
+
+    // 2. Same user can still submit 1 modal answer (and 2nd modal answer is still rejected)
+    let modal_ans = qa::submit_answer(
+        &pool,
+        GUILD_ID,
+        q.id,
+        ANSWERER_ID,
+        "Formal anonymous answer submitted via the modal button.",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(modal_ans.source, "modal");
+    assert_eq!(modal_ans.status, "pending");
+    assert!(matches!(
+        qa::submit_answer(
+            &pool,
+            GUILD_ID,
+            q.id,
+            ANSWERER_ID,
+            "Second modal answer should still be blocked.",
+            false,
+        )
+        .await,
+        Err(QaError::Conflict(_))
+    ));
+    qa::moderate_answer(&pool, GUILD_ID, modal_ans.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    qa::set_answer_forum_message(&pool, GUILD_ID, modal_ans.id, 900_099)
+        .await
+        .unwrap();
+
+    // 3. Edit sync updates Forum reply body, but never mutates a modal answer's bot card
+    let edited = qa::update_forum_reply_body(
+        &pool,
+        GUILD_ID,
+        900_001,
+        "Welcome! Share your name, pronouns, and favorite music.",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        edited.body,
+        "Welcome! Share your name, pronouns, and favorite music."
+    );
+    assert!(
+        qa::update_forum_reply_body(&pool, GUILD_ID, 900_099, "Should not edit modal card")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Question detail API exposes `source: "forum"` and `forum_message_id`
+    let (st, detail) = send_json(
+        &app,
+        "GET",
+        &format!("/api/qa/questions/{}", q.id),
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let api_answers = detail["answers"].as_array().unwrap();
+    assert_eq!(api_answers.len(), 3);
+    assert!(
+        api_answers
+            .iter()
+            .any(|a| a["source"] == "forum" && a["forum_message_id"] == "900001")
+    );
+
+    // 5. Accepting and then deleting a Forum reply clears accepted_answer_id, votes, and answer_count
+    qa::accept_answer(&pool, GUILD_ID, q.id, r1.id, AUTHOR_ID)
+        .await
+        .unwrap();
+    qa::cast_vote(
+        &pool,
+        GUILD_ID,
+        MOD_ID,
+        VoteTarget::Answer,
+        r1.id,
+        1,
+        || true,
+    )
+    .await
+    .unwrap();
+
+    let deleted_qid = qa::delete_forum_reply_by_message(&pool, GUILD_ID, 900_001)
+        .await
+        .unwrap();
+    assert_eq!(deleted_qid, Some(q.id));
+    assert!(
+        qa::get_answer(&pool, GUILD_ID, r1.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let q_after_del = qa::get_question(&pool, GUILD_ID, q.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_after_del.accepted_answer_id, None);
+    assert_eq!(q_after_del.answer_count, 2); // r2 + modal_ans
+
+    // Deleting a modal answer's bot card via delete_forum_reply_by_message is a safe no-op
+    assert_eq!(
+        qa::delete_forum_reply_by_message(&pool, GUILD_ID, 900_099)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 6. Staff can hide/reject a live Forum reply via API, and backfill won't resurrect it
+    let (st, rej) = send_json(
+        &app,
+        "POST",
+        &format!("/api/qa/answers/{}/moderate", r2.id),
+        &admin_cookie,
+        Some(serde_json::json!({ "status": "rejected", "reason": "Off-topic chat" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rej["status"], "rejected");
+
+    let q_after_rej = qa::get_question(&pool, GUILD_ID, q.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_after_rej.answer_count, 1); // only modal_ans remains approved
+
+    // Re-seeing message 900_002 during backfill stays ignored because the rejected row holds the unique forum_message_id
+    assert!(
+        qa::record_forum_reply(
+            &pool,
+            GUILD_ID,
+            q.id,
+            ANSWERER_ID,
+            900_002,
+            "Also hi!",
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // 7. Full offline/restart catch-up snapshot reconciliation (adds + edits + deletes + safety)
+    use wlm_discord_bot::bot::qa::{ForumReplyMessage, reconcile_forum_thread_snapshot};
+
+    // Seed an existing recorded reply that will be edited offline and one that will be deleted offline
+    let r_edit = qa::record_forum_reply(
+        &pool,
+        GUILD_ID,
+        q.id,
+        ANSWERER_ID,
+        900_010,
+        "Original reply before downtime",
+        Some("2026-12-01T11:00:00Z"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    qa::accept_answer(&pool, GUILD_ID, q.id, r_edit.id, AUTHOR_ID)
+        .await
+        .unwrap();
+
+    let r_deleted_offline = qa::record_forum_reply(
+        &pool,
+        GUILD_ID,
+        q.id,
+        ANSWERER_ID,
+        900_011,
+        "Reply that gets deleted while bot is offline",
+        Some("2026-12-01T11:01:00Z"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Partial history snapshot (complete_history = false) adds missed reply + syncs edit,
+    // but MUST NOT prune missing messages (900_011 stays intact)
+    let partial_stats = reconcile_forum_thread_snapshot(
+        &pool,
+        GUILD_ID,
+        q.id,
+        &[
+            ForumReplyMessage {
+                message_id: 900_002, // staff-rejected reply still on Discord -> stays rejected
+                author_id: ANSWERER_ID,
+                body: "Also hi!".to_string(),
+                created_at_iso: Some("2026-12-01T10:01:00Z".to_string()),
+            },
+            ForumReplyMessage {
+                message_id: 900_010,
+                author_id: ANSWERER_ID,
+                body: "Edited reply while bot was offline".to_string(),
+                created_at_iso: Some("2026-12-01T11:00:00Z".to_string()),
+            },
+            ForumReplyMessage {
+                message_id: 900_012, // brand new reply posted while bot was offline
+                author_id: MOD_ID,
+                body: "Posted while the bot was restarting!".to_string(),
+                created_at_iso: Some("2026-12-01T11:05:00Z".to_string()),
+            },
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(partial_stats.added, 1);
+    assert_eq!(partial_stats.updated, 1);
+    assert_eq!(partial_stats.deleted, 0);
+    assert!(partial_stats.accepted_updated);
+    assert!(partial_stats.starter_needs_refresh());
+    assert!(
+        qa::get_answer(&pool, GUILD_ID, r_deleted_offline.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Staff-rejected reply 900_002 stayed rejected
+    assert_eq!(
+        qa::get_answer(&pool, GUILD_ID, r2.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "rejected"
+    );
+
+    // Complete history snapshot (complete_history = true) prunes 900_011 cleanly and is idempotent on 900_010/900_012
+    let full_stats = reconcile_forum_thread_snapshot(
+        &pool,
+        GUILD_ID,
+        q.id,
+        &[
+            ForumReplyMessage {
+                message_id: 900_002,
+                author_id: ANSWERER_ID,
+                body: "Also hi!".to_string(),
+                created_at_iso: Some("2026-12-01T10:01:00Z".to_string()),
+            },
+            ForumReplyMessage {
+                message_id: 900_010,
+                author_id: ANSWERER_ID,
+                body: "Edited reply while bot was offline".to_string(),
+                created_at_iso: Some("2026-12-01T11:00:00Z".to_string()),
+            },
+            ForumReplyMessage {
+                message_id: 900_012,
+                author_id: MOD_ID,
+                body: "Posted while the bot was restarting!".to_string(),
+                created_at_iso: Some("2026-12-01T11:05:00Z".to_string()),
+            },
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(full_stats.added, 0);
+    assert_eq!(full_stats.updated, 0);
+    assert_eq!(full_stats.deleted, 1);
+    assert!(
+        qa::get_answer(&pool, GUILD_ID, r_deleted_offline.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let q_final = qa::get_question(&pool, GUILD_ID, q.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_final.answer_count, 3); // modal_ans + r_edit (900_010) + new offline reply (900_012)
+
+    // 8. Manual catch-up endpoint enforces RBAC (Welcome Wagon forbidden, Moderator gets 503 while bot offline)
+    let ww_cookie =
+        common::create_signed_session_cookie(&state, "qa-freply-ww", WW_ID, false, false, true)
+            .await;
+    let (st, _) = send_json(&app, "POST", "/api/qa/sync-forum-replies", &ww_cookie, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(
+        &app,
+        "POST",
+        "/api/qa/sync-forum-replies",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+}
