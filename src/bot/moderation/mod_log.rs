@@ -249,6 +249,64 @@ pub async fn send_ban_dm_v2(
         .is_ok()
 }
 
+/// Send a congratulatory Components V2 DM when a member is promoted to a new role.
+pub async fn send_promotion_dm_v2(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    role_name: &str,
+    reason: Option<&str>,
+) -> bool {
+    let mut children = vec![text(format!(
+        "## 🎉 You've Been Promoted in {guild_name}!\nYou were granted the **{role_name}** role in **{guild_name}**."
+    ))];
+    if let Some(note) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        children.push(divider());
+        children.push(text(safe_v2_text(
+            &format!("**Note from Staff**\n{note}"),
+            1_500,
+        )));
+    }
+    let card = vec![container(Color::from_rgb(16, 185, 129), children)];
+    let Ok(dm) = user_id.create_dm_channel(http).await else {
+        return false;
+    };
+    dm.id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+        .is_ok()
+}
+
+/// Send a friendly Components V2 DM when staff sends a Tomato Game gift or reward.
+pub async fn send_tomato_gift_dm_v2(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    summary: &str,
+    reason: Option<&str>,
+) -> bool {
+    let mut children = vec![
+        text(format!(
+            "## 🍅 Tomato Game Gift from {guild_name}\nThe staff team updated your Tomato Game stash!"
+        )),
+        divider(),
+        text(safe_v2_text(summary, 1_500)),
+    ];
+    if let Some(note) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        children.push(text(safe_v2_text(&format!("**Note**\n{note}"), 800)));
+    }
+    let card = vec![container(Color::GOLD, children)];
+    let Ok(dm) = user_id.create_dm_channel(http).await else {
+        return false;
+    };
+    dm.id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -141,6 +141,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/flags/{id}/reopen", post(routes::reopen_flag))
         .route("/warnings", post(routes::create_warning))
         .route("/moderation/logs", get(routes::get_moderation_logs))
+        .route("/moderation/bans", get(routes::list_guild_bans))
         .route("/moderation/locks", get(routes::get_channel_locks))
         .route(
             "/moderation/locks/{channel_id}/unlock",
@@ -151,6 +152,20 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/members/{user_id}/timeout",
             post(routes::timeout_member).delete(routes::untimeout_member),
+        )
+        .route("/members/{user_id}/kick", post(routes::kick_member))
+        .route(
+            "/members/{user_id}/ban",
+            post(routes::ban_member).delete(routes::unban_member),
+        )
+        .route(
+            "/members/{user_id}/roles",
+            post(routes::update_member_roles),
+        )
+        .route("/members/{user_id}/promote", post(routes::promote_member))
+        .route(
+            "/members/{user_id}/tomato",
+            post(routes::manage_member_tomato),
         )
         .route(
             "/members/{user_id}/approve",

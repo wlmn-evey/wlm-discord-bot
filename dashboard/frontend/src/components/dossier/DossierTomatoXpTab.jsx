@@ -1,0 +1,586 @@
+import React, { useState } from 'react';
+import { apiFetch } from '../../api';
+import { useToast } from '../../context/ToastContext';
+import { formatNumber } from '../../utils/format';
+import TimeDisplay from '../TimeDisplay';
+
+const PLAY_MODE_LABELS = {
+  full: { label: '🍅 Full Game', classes: 'bg-red-900/50 text-red-200 border-red-700/70' },
+  basil_only: { label: '🌿 Basil Only', classes: 'bg-emerald-900/50 text-emerald-200 border-emerald-700/70' },
+  opted_out: { label: '🛡️ Opted Out', classes: 'bg-gray-700 text-gray-300 border-gray-600' },
+};
+
+export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) {
+  const toast = useToast();
+  const perms = dossier.actor_permissions || {};
+  const tomato = dossier.tomato;
+  const inventory = tomato?.inventory || [];
+
+  const [busy, setBusy] = useState(false);
+
+  // Item grant/adjust form
+  const [itemName, setItemName] = useState('Regular Tomato');
+  const [itemMode, setItemMode] = useState('add');
+  const [itemQty, setItemQty] = useState('5');
+  const [bypassCap, setBypassCap] = useState(false);
+  const [itemReason, setItemReason] = useState('');
+  const [itemDm, setItemDm] = useState(false);
+
+  // Coin adjust form
+  const [coinMode, setCoinMode] = useState('add');
+  const [coinAmount, setCoinAmount] = useState('100');
+  const [coinReason, setCoinReason] = useState('');
+  const [coinDm, setCoinDm] = useState(false);
+
+  // Bonus lootboxes form
+  const [boxCount, setBoxCount] = useState('3');
+  const [boxReason, setBoxReason] = useState('');
+  const [boxDm, setBoxDm] = useState(false);
+  const [lastPulls, setLastPulls] = useState(null);
+
+  // Support controls
+  const [playMode, setPlayMode] = useState(tomato?.play_mode || 'full');
+  const [restoreStreak, setRestoreStreak] = useState('');
+
+  // XP form
+  const [xpAction, setXpAction] = useState('add');
+  const [xpAmount, setXpAmount] = useState('100');
+  const [xpReason, setXpReason] = useState('');
+
+  const runTomatoAction = async (action, reason, dmUser, onDone) => {
+    try {
+      setBusy(true);
+      const res = await apiFetch(`/api/members/${encodeURIComponent(userId)}/tomato`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action,
+          reason: reason?.trim() || undefined,
+          dm_user: Boolean(dmUser),
+        }),
+      });
+      toast.success(res.summary + (res.dm_sent ? ' (DM sent)' : ''));
+      onDone?.(res);
+      onSuccess?.();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAdjustItem = (e) => {
+    e.preventDefault();
+    runTomatoAction(
+      {
+        type: 'adjust_item',
+        item_name: itemName,
+        mode: itemMode,
+        quantity: Number(itemQty),
+        bypass_cap: bypassCap,
+      },
+      itemReason,
+      itemDm,
+      () => setItemReason('')
+    );
+  };
+
+  const handleAdjustCoins = (e) => {
+    e.preventDefault();
+    runTomatoAction(
+      {
+        type: 'adjust_coins',
+        mode: coinMode,
+        amount: coinMode === 'reset' ? undefined : Number(coinAmount),
+      },
+      coinReason,
+      coinDm,
+      () => setCoinReason('')
+    );
+  };
+
+  const handleDropLootboxes = (e) => {
+    e.preventDefault();
+    runTomatoAction(
+      { type: 'grant_lootboxes', count: Number(boxCount) },
+      boxReason,
+      boxDm,
+      (res) => {
+        setLastPulls(res.rolled_items || []);
+        setBoxReason('');
+      }
+    );
+  };
+
+  const handleToggleSplat = (splatted) => {
+    runTomatoAction({ type: 'set_splatted', splatted }, '', false);
+  };
+
+  const handleSetPlayMode = () => {
+    runTomatoAction({ type: 'set_play_mode', mode: playMode }, '', false);
+  };
+
+  const handleResetDaily = (e) => {
+    e.preventDefault();
+    const parsedStreak = restoreStreak.trim() === '' ? undefined : Number(restoreStreak);
+    runTomatoAction(
+      { type: 'reset_daily', restore_streak: parsedStreak },
+      '',
+      false,
+      () => setRestoreStreak('')
+    );
+  };
+
+  const handleSaveXp = async (e) => {
+    e.preventDefault();
+    try {
+      setBusy(true);
+      const body = {
+        action: xpAction,
+        reason: xpReason.trim() || undefined,
+      };
+      if (xpAction !== 'reset') body.amount = Number(xpAmount);
+      const res = await apiFetch(`/api/community/xp/${encodeURIComponent(userId)}`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      toast.success(
+        `Updated ${displayName}: ${res.old_xp.toLocaleString()} XP (Lv ${res.old_level}) → ${res.new_xp.toLocaleString()} XP (Lv ${res.new_level}).`
+      );
+      setXpReason('');
+      onSuccess?.();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const modeBadge = PLAY_MODE_LABELS[tomato?.play_mode] || PLAY_MODE_LABELS.full;
+
+  return (
+    <div className="space-y-5">
+      {/* Tomato Snapshot */}
+      <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+            Tomato Game Profile &amp; Bag
+          </h3>
+          <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${modeBadge.classes}`}>
+            {modeBadge.label}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2.5 text-xs">
+          <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2.5">
+            <p className="text-[10px] uppercase tracking-wider text-gray-400">Tomato Coins</p>
+            <p className="text-base font-bold text-amber-300 mt-0.5">
+              {formatNumber(tomato?.coins ?? 0)}c
+            </p>
+          </div>
+          <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2.5">
+            <p className="text-[10px] uppercase tracking-wider text-gray-400">Daily Streak</p>
+            <p className="text-base font-bold text-white mt-0.5">
+              {tomato?.effective_daily_streak ?? 0}d
+            </p>
+            <p className="text-[10px] text-gray-400">Best {tomato?.best_daily_streak ?? 0}d</p>
+          </div>
+          <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2.5">
+            <p className="text-[10px] uppercase tracking-wider text-gray-400">Golden Pity</p>
+            <p className="text-base font-bold text-yellow-200 mt-0.5">
+              {tomato?.lootbox_pity ?? 0}/{tomato?.golden_pity_threshold ?? 15}
+            </p>
+            <p className="text-[10px] text-gray-400">
+              {tomato?.duels_won ?? 0}W / {tomato?.duels_lost ?? 0}L duels
+            </p>
+          </div>
+        </div>
+
+        {tomato?.splatted_until && (
+          <div className="rounded-lg bg-red-950/50 border border-red-700/70 px-3 py-2 text-xs text-red-200 flex items-center justify-between">
+            <span>
+              🍅 Currently Splatted · expires <TimeDisplay value={tomato.splatted_until} />
+            </span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          {inventory.map((it) => (
+            <div
+              key={it.item_name}
+              className="flex items-center justify-between rounded-lg bg-gray-800/70 border border-gray-700/70 px-2.5 py-1.5 text-xs"
+            >
+              <span className="text-gray-200 truncate">
+                {it.emoji} {it.item_name.replace(' Tomato', '')}
+              </span>
+              <span className={`font-bold ml-1 ${it.quantity > 0 ? 'text-white' : 'text-gray-500'}`}>
+                ×{formatNumber(it.quantity)}
+              </span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {perms.can_manage_tomato ? (
+        <>
+          {/* Give / Adjust Tomatoes & Items */}
+          <form
+            onSubmit={handleAdjustItem}
+            className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3"
+          >
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+              Give or Adjust Tomatoes &amp; Items
+            </h4>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <select
+                value={itemName}
+                onChange={(e) => setItemName(e.target.value)}
+                aria-label="Tomato item"
+                className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-xs text-white"
+              >
+                {inventory.map((it) => (
+                  <option key={it.item_name} value={it.item_name}>
+                    {it.emoji} {it.item_name} (has {it.quantity})
+                  </option>
+                ))}
+              </select>
+              <div className="flex gap-1.5">
+                {[
+                  { id: 'add', label: 'Add' },
+                  { id: 'remove', label: 'Remove' },
+                  { id: 'set', label: 'Set' },
+                ].map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setItemMode(m.id)}
+                    className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
+                      itemMode === m.id
+                        ? 'bg-indigo-600/30 border-indigo-500 text-indigo-200'
+                        : 'bg-gray-800 border-gray-700 text-gray-400'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <input
+                type="number"
+                required
+                min={itemMode === 'set' ? 0 : 1}
+                max={10000}
+                value={itemQty}
+                onChange={(e) => setItemQty(e.target.value)}
+                aria-label="Item quantity"
+                className="w-28 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white"
+              />
+              <input
+                type="text"
+                maxLength={250}
+                value={itemReason}
+                onChange={(e) => setItemReason(e.target.value)}
+                placeholder="Reason (optional)"
+                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+              />
+            </div>
+            {itemName === 'Tomato Umbrella' && (
+              <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bypassCap}
+                  onChange={(e) => setBypassCap(e.target.checked)}
+                  className="rounded border-gray-600 bg-gray-800 accent-indigo-500"
+                />
+                Override normal 3-umbrella inventory cap
+              </label>
+            )}
+            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={itemDm}
+                onChange={(e) => setItemDm(e.target.checked)}
+                className="rounded border-gray-600 bg-gray-800 accent-amber-500"
+              />
+              Send a friendly gift DM to {displayName}
+            </label>
+            <button
+              type="submit"
+              disabled={busy || itemQty === ''}
+              className="w-full py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-500 text-white disabled:opacity-50"
+            >
+              {busy ? 'Updating Bag...' : 'Update Tomato Inventory'}
+            </button>
+          </form>
+
+          {/* Adjust Tomato Coins */}
+          <form
+            onSubmit={handleAdjustCoins}
+            className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3"
+          >
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+              Adjust Tomato Coins
+            </h4>
+            <div className="flex gap-2">
+              {[
+                { id: 'add', label: 'Add / Deduct' },
+                { id: 'set', label: 'Set Exact' },
+                { id: 'reset', label: 'Reset to 0' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setCoinMode(m.id)}
+                  className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
+                    coinMode === m.id
+                      ? 'bg-amber-600/30 border-amber-500 text-amber-200'
+                      : 'bg-gray-800 border-gray-700 text-gray-400'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              {coinMode !== 'reset' && (
+                <input
+                  type="number"
+                  required
+                  value={coinAmount}
+                  onChange={(e) => setCoinAmount(e.target.value)}
+                  placeholder={coinMode === 'add' ? 'e.g. 250 or -50' : 'Exact coins'}
+                  aria-label="Coin amount"
+                  className="w-36 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white"
+                />
+              )}
+              <input
+                type="text"
+                maxLength={250}
+                value={coinReason}
+                onChange={(e) => setCoinReason(e.target.value)}
+                placeholder="Reason (optional)"
+                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={coinDm}
+                onChange={(e) => setCoinDm(e.target.checked)}
+                className="rounded border-gray-600 bg-gray-800 accent-amber-500"
+              />
+              Send a gift DM notice
+            </label>
+            <button
+              type="submit"
+              disabled={busy || (coinMode !== 'reset' && (coinAmount === '' || (coinMode === 'add' && Number(coinAmount) === 0)))}
+              className="w-full py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50"
+            >
+              {busy ? 'Saving Coins...' : 'Save Tomato Coins'}
+            </button>
+          </form>
+
+          {/* Drop Bonus Lootboxes */}
+          <form
+            onSubmit={handleDropLootboxes}
+            className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3"
+          >
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+              Drop Bonus Lootboxes (With Golden Pity)
+            </h4>
+            <div className="flex gap-2">
+              <input
+                type="number"
+                required
+                min={1}
+                max={25}
+                value={boxCount}
+                onChange={(e) => setBoxCount(e.target.value)}
+                aria-label="Lootbox count"
+                className="w-24 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white"
+              />
+              <input
+                type="text"
+                maxLength={250}
+                value={boxReason}
+                onChange={(e) => setBoxReason(e.target.value)}
+                placeholder="Event / reward note (optional)"
+                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={boxDm}
+                onChange={(e) => setBoxDm(e.target.checked)}
+                className="rounded border-gray-600 bg-gray-800 accent-amber-500"
+              />
+              DM {displayName} with what they pulled
+            </label>
+            <button
+              type="submit"
+              disabled={busy || !Number(boxCount)}
+              className="w-full py-2 rounded-lg text-xs font-semibold bg-purple-600 hover:bg-purple-500 text-white disabled:opacity-50"
+            >
+              {busy ? 'Rolling Lootboxes...' : `Drop ${boxCount || 0} Free Lootbox(es)`}
+            </button>
+            {lastPulls && lastPulls.length > 0 && (
+              <div className="rounded-lg bg-purple-950/40 border border-purple-700/60 p-2.5 text-xs text-purple-100">
+                <p className="font-semibold mb-1">Latest Drop Pulls:</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {lastPulls.map((p) => (
+                    <span
+                      key={p.item_name}
+                      className={`px-2 py-0.5 rounded-full border ${
+                        p.item_name === 'Golden Tomato'
+                          ? 'bg-yellow-500/20 border-yellow-400 text-yellow-200 font-semibold'
+                          : 'bg-gray-900 border-gray-700 text-gray-200'
+                      }`}
+                    >
+                      {p.emoji} {p.quantity}× {p.item_name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </form>
+
+          {/* Player Support Controls */}
+          <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+              Tomato Support Controls
+            </h4>
+            <div className="flex flex-wrap gap-2">
+              {tomato?.splatted_until ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleToggleSplat(false)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border border-emerald-600/60"
+                >
+                  🧽 Clear Splatted Early
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy || !dossier.in_guild}
+                  onClick={() => handleToggleSplat(true)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 hover:bg-red-600/30 text-red-200 border border-red-600/60 disabled:opacity-40"
+                >
+                  🍅 Apply 30m Splatted
+                </button>
+              )}
+            </div>
+
+            <div className="flex gap-2">
+              <select
+                value={playMode}
+                onChange={(e) => setPlayMode(e.target.value)}
+                aria-label="Tomato play mode"
+                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white"
+              >
+                <option value="full">🍅 Full Tomato Game</option>
+                <option value="basil_only">🌿 Basil Only (Cozy Mode)</option>
+                <option value="opted_out">🛡️ Opted Out</option>
+              </select>
+              <button
+                type="button"
+                disabled={busy || playMode === tomato?.play_mode}
+                onClick={handleSetPlayMode}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+              >
+                Save Mode
+              </button>
+            </div>
+
+            <form onSubmit={handleResetDaily} className="flex gap-2">
+              <input
+                type="number"
+                min={0}
+                max={3650}
+                value={restoreStreak}
+                onChange={(e) => setRestoreStreak(e.target.value)}
+                placeholder="Restore streak days (optional)"
+                aria-label="Restore daily streak"
+                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+              />
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-40"
+              >
+                Reset /daily
+              </button>
+            </form>
+          </section>
+        </>
+      ) : (
+        <div className="rounded-xl bg-gray-900/60 border border-gray-700 p-3 text-xs text-gray-400">
+          Only Server Admins can grant Tomato Game coins, items, or lootboxes.
+        </div>
+      )}
+
+      {/* Server XP Adjustment */}
+      {perms.can_manage_xp && (
+        <form
+          onSubmit={handleSaveXp}
+          className="rounded-xl bg-gray-900/80 border border-indigo-500/40 p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+              Adjust Server XP (Lv {dossier.level} · {formatNumber(dossier.xp)} XP)
+            </h4>
+          </div>
+          <div className="flex gap-2">
+            {[
+              { id: 'add', label: 'Add / Remove' },
+              { id: 'set', label: 'Set Exact XP' },
+              { id: 'reset', label: 'Reset to 0' },
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={xpAction === opt.id}
+                onClick={() => setXpAction(opt.id)}
+                className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
+                  xpAction === opt.id
+                    ? 'bg-indigo-600/30 border-indigo-500 text-indigo-200'
+                    : 'bg-gray-800 border-gray-700 text-gray-400'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          {xpAction !== 'reset' && (
+            <input
+              type="number"
+              required
+              aria-label="XP amount"
+              value={xpAmount}
+              onChange={(e) => setXpAmount(e.target.value)}
+              placeholder={xpAction === 'add' ? 'Amount (e.g. 250 or -100)' : 'Exact total XP'}
+              className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white"
+            />
+          )}
+          <input
+            type="text"
+            maxLength={200}
+            aria-label="XP adjustment reason"
+            value={xpReason}
+            onChange={(e) => setXpReason(e.target.value)}
+            placeholder="Reason for the audit log (optional)"
+            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+          />
+          <button
+            type="submit"
+            disabled={busy || (xpAction !== 'reset' && (xpAmount === '' || (xpAction === 'add' && Number(xpAmount) === 0)))}
+            className="w-full py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+          >
+            {busy ? 'Saving XP...' : 'Save XP Change'}
+          </button>
+        </form>
+      )}
+    </div>
+  );
+}

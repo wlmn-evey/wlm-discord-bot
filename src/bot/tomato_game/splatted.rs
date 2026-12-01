@@ -619,7 +619,7 @@ async fn resolve_or_create_splatted_role(
 /// Mark a member as visibly `🍅 SPLATTED` for 30 minutes and assign the cosmetic `🍅 Splatted` role.
 /// Returns `Some(until_unix)` if marked, or `None` if the member switched to Basil-Only / Opted Out
 /// mid-throw (or on DB failure).
-pub(super) async fn apply_splatted_status(
+pub(crate) async fn apply_splatted_status(
     http: &serenity::Http,
     cache: &serenity::Cache,
     state: &AppState,
@@ -783,7 +783,7 @@ pub(super) async fn clear_splatted_role(
 /// Remove the member's `🍅 Splatted` role after an interactive wipe or opt-out.
 /// If removal hits a transient Discord or cache error, queues an already-expired sentinel in
 /// SQLite so the 60-second background sweeper retries until the role is cleanly removed.
-pub(super) async fn clear_splatted_role_or_queue_retry(
+pub(crate) async fn clear_splatted_role_or_queue_retry(
     http: &serenity::Http,
     cache: &serenity::Cache,
     state: &AppState,

@@ -93,9 +93,17 @@ pub(super) async fn fetch_live_member(
     }
 }
 
-/// Verify staff-vs-target and bot-vs-target role hierarchy (failing closed on guild cache miss).
-/// When `require_moderate_members` is true, also verifies Discord `MODERATE_MEMBERS`/Admin/Owner
-/// and rejects timing out server Administrators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequiredMemberPerm {
+    None,
+    ModerateMembers,
+    KickMembers,
+    BanMembers,
+    ManageRoles,
+}
+
+/// Verify staff-vs-target and bot-vs-target role hierarchy (failing closed on guild cache miss),
+/// plus live Discord guild permission checks for `required_perm`.
 pub(super) fn verify_member_action_authority(
     handle: &DiscordHandle,
     state: &AppState,
@@ -103,7 +111,7 @@ pub(super) fn verify_member_action_authority(
     staff: &StaffSession,
     staff_uid: u64,
     target: &Member,
-    require_moderate_members: bool,
+    required_perm: RequiredMemberPerm,
 ) -> Result<(), ApiError> {
     if target.user.bot() {
         return Err(ApiError::new(
@@ -117,7 +125,9 @@ pub(super) fn verify_member_action_authority(
         if target.user.id == guild.owner_id {
             return Err((StatusCode::FORBIDDEN, "You can't modify the server owner."));
         }
-        if require_moderate_members && guild.member_permissions(target).administrator() {
+        if required_perm == RequiredMemberPerm::ModerateMembers
+            && guild.member_permissions(target).administrator()
+        {
             return Err((
                 StatusCode::FORBIDDEN,
                 "Discord does not allow timing out a server Administrator.",
@@ -153,7 +163,7 @@ pub(super) fn verify_member_action_authority(
         if staff_uid > 0 {
             let actor_id = UserId::new(staff_uid);
             let is_bot_owner = state.config.bot_owner_ids.contains(&staff_uid);
-            if require_moderate_members && !is_bot_owner {
+            if required_perm != RequiredMemberPerm::None && !is_bot_owner {
                 let Some(actor_member) = guild.members.get(&actor_id) else {
                     return Err((
                         StatusCode::FORBIDDEN,
@@ -161,14 +171,30 @@ pub(super) fn verify_member_action_authority(
                     ));
                 };
                 let perms = guild.member_permissions(actor_member);
-                let can_timeout = guild.owner_id == actor_member.user.id
-                    || perms.administrator()
-                    || perms.contains(Permissions::MODERATE_MEMBERS);
-                if !can_timeout {
-                    return Err((
-                        StatusCode::FORBIDDEN,
+                let (needed_flag, err_msg) = match required_perm {
+                    RequiredMemberPerm::ModerateMembers => (
+                        Permissions::MODERATE_MEMBERS,
                         "Discord's Moderate Members or Administrator permission is required to time out members.",
-                    ));
+                    ),
+                    RequiredMemberPerm::KickMembers => (
+                        Permissions::KICK_MEMBERS,
+                        "Discord's Kick Members or Administrator permission is required to kick members.",
+                    ),
+                    RequiredMemberPerm::BanMembers => (
+                        Permissions::BAN_MEMBERS,
+                        "Discord's Ban Members or Administrator permission is required to ban members.",
+                    ),
+                    RequiredMemberPerm::ManageRoles => (
+                        Permissions::MANAGE_ROLES,
+                        "Discord's Manage Roles or Administrator permission is required to manage member roles.",
+                    ),
+                    RequiredMemberPerm::None => (Permissions::empty(), ""),
+                };
+                let has_perm = guild.owner_id == actor_member.user.id
+                    || perms.administrator()
+                    || perms.contains(needed_flag);
+                if !has_perm {
+                    return Err((StatusCode::FORBIDDEN, err_msg));
                 }
             }
             if let Err(msg) = check_member_hierarchy_in_guild(
@@ -243,7 +269,7 @@ pub async fn timeout_member(
         &staff,
         staff_uid,
         &target_member,
-        true,
+        RequiredMemberPerm::ModerateMembers,
     )?;
 
     let total_secs = (payload.duration_minutes * 60).min(MAX_28_DAYS_SECS - 30);
@@ -378,7 +404,7 @@ pub async fn untimeout_member(
         &staff,
         staff_uid,
         &target_member,
-        true,
+        RequiredMemberPerm::ModerateMembers,
     )?;
 
     let is_timed_out = target_member

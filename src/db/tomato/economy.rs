@@ -420,3 +420,110 @@ pub async fn get_economy_summary(pool: &PgPool) -> sqlx::Result<TomatoEconomySum
     .fetch_one(pool)
     .await
 }
+
+pub const MAX_TOMATO_COINS: i64 = 10_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoinAdjustMode {
+    Add,
+    Set,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoinAdjustment {
+    pub old_coins: i64,
+    pub new_coins: i64,
+}
+
+/// Atomically add/subtract, set, or reset a member's Tomato Coins balance (Admin).
+pub async fn admin_adjust_coins(
+    pool: &PgPool,
+    user_id: u64,
+    mode: CoinAdjustMode,
+    amount: i64,
+) -> sqlx::Result<CoinAdjustment> {
+    let mut tx = pool.begin().await?;
+    ensure_stats_row(&mut *tx, user_id).await?;
+
+    let (old_coins,): (i64,) =
+        sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let new_coins = match mode {
+        CoinAdjustMode::Add => old_coins.saturating_add(amount).clamp(0, MAX_TOMATO_COINS),
+        CoinAdjustMode::Set => amount.clamp(0, MAX_TOMATO_COINS),
+        CoinAdjustMode::Reset => 0,
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE tomato_stats
+        SET coins = $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2
+        "#,
+    )
+    .bind(new_coins)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(CoinAdjustment {
+        old_coins,
+        new_coins,
+    })
+}
+
+/// Clear a member's `/daily` cooldown so they can claim immediately (and optionally set their streak).
+pub async fn admin_reset_daily(
+    pool: &PgPool,
+    user_id: u64,
+    restore_streak: Option<i64>,
+) -> sqlx::Result<(i64, i64)> {
+    let mut tx = pool.begin().await?;
+    ensure_stats_row(&mut *tx, user_id).await?;
+
+    let (prev_streak, prev_best): (i64, i64) = sqlx::query_as(
+        "SELECT daily_streak, best_daily_streak FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let next_streak = restore_streak
+        .map(|s| s.clamp(0, 3_650))
+        .unwrap_or(prev_streak);
+    let next_best = prev_best.max(next_streak);
+    // If restoring a streak >= 1 while letting them claim immediately, set last_daily_claim to
+    // 23 hours ago (past the 22h cooldown, well inside the 48h grace window) so the next `/daily`
+    // increments their restored streak cleanly rather than resetting to 1!
+    let next_last_claim: Option<String> = if next_streak > 0 {
+        Some((Utc::now() - Duration::hours(DAILY_COOLDOWN_HOURS + 1)).to_rfc3339())
+    } else {
+        None
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE tomato_stats
+        SET last_daily_claim = $1,
+            daily_streak = $2,
+            best_daily_streak = $3,
+            updated_at = utc_now_iso()
+        WHERE user_id = $4
+        "#,
+    )
+    .bind(next_last_claim)
+    .bind(next_streak)
+    .bind(next_best)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok((next_streak, next_best))
+}

@@ -20,6 +20,7 @@ import {
   UnlockChannelModal,
 } from '../components/moderation/ModerationModals';
 import {
+  BannedUsersTab,
   ChannelLocksTab,
   MemberLookupTab,
   ModerationLogsTab,
@@ -59,6 +60,11 @@ function Moderation() {
 
   // Channel locks state
   const [locksData, setLocksData] = useState(null);
+
+  // Bans state
+  const [bansData, setBansData] = useState(null);
+  const [banSearch, setBanSearch] = useState('');
+  const [unbanTarget, setUnbanTarget] = useState(null);
 
   const [refreshing, setRefreshing] = useState(false);
   const [issueOpen, setIssueOpen] = useState(false);
@@ -108,6 +114,14 @@ function Moderation() {
     if (!isCancelled()) setLocksData(res);
   }, []);
 
+  const loadBans = useCallback(async (isCancelled = () => false) => {
+    const params = new URLSearchParams();
+    if (banSearch.trim()) params.set('q', banSearch.trim());
+    const qs = params.toString();
+    const res = await apiFetch(`/api/moderation/bans${qs ? `?${qs}` : ''}`);
+    if (!isCancelled()) setBansData(res);
+  }, [banSearch]);
+
   const refreshActiveTab = useCallback(async () => {
     try {
       setRefreshing(true);
@@ -116,13 +130,14 @@ function Moderation() {
         loadLocks(),
         tab === 'logs' ? loadLogs() : Promise.resolve(),
         tab === 'members' ? loadMembers() : Promise.resolve(),
+        tab === 'bans' ? loadBans() : Promise.resolve(),
       ]);
     } catch (err) {
       toast.error(err.message);
     } finally {
       setRefreshing(false);
     }
-  }, [loadFlags, loadLocks, loadLogs, loadMembers, tab, toast]);
+  }, [loadBans, loadFlags, loadLocks, loadLogs, loadMembers, tab, toast]);
 
   useEffect(() => {
     let cancelled = false;
@@ -174,6 +189,20 @@ function Moderation() {
       window.clearTimeout(timer);
     };
   }, [tab, loadMembers, memberSearch, refreshTick, toast]);
+
+  useEffect(() => {
+    if (tab !== 'bans') return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      loadBans(() => cancelled).catch((err) => {
+        if (!cancelled) toast.error(err.message);
+      });
+    }, banSearch.trim() ? 200 : 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [tab, loadBans, banSearch, refreshTick, toast]);
 
   const handleIssueWarning = async (payload) => {
     try {
@@ -260,6 +289,24 @@ function Moderation() {
     }
   };
 
+  const handleUnbanUser = async () => {
+    if (!unbanTarget) return;
+    try {
+      setModalBusy(true);
+      await apiFetch(`/api/members/${encodeURIComponent(unbanTarget.user_id)}/ban`, {
+        method: 'DELETE',
+        body: JSON.stringify({}),
+      });
+      toast.success(`Unbanned ${unbanTarget.display_name}.`);
+      setUnbanTarget(null);
+      await Promise.all([loadBans(), tab === 'logs' ? loadLogs() : Promise.resolve()]);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
   const activeLocksCount = locksData?.locks?.length || 0;
 
   return (
@@ -295,6 +342,7 @@ function Moderation() {
           {[
             { id: 'flags', label: `Flags & Warnings (${flagData?.active_count ?? 0} open)` },
             { id: 'members', label: 'Member Lookup' },
+            { id: 'bans', label: 'Bans' },
             { id: 'logs', label: 'Moderation Log' },
             { id: 'locks', label: `Channel Locks (${activeLocksCount})` },
           ].map((t) => (
@@ -528,6 +576,16 @@ function Moderation() {
         {tab === 'locks' && (
           <ChannelLocksTab locks={locksData?.locks} onUnlock={setUnlockTarget} />
         )}
+
+        {tab === 'bans' && (
+          <BannedUsersTab
+            bansData={bansData}
+            banSearch={banSearch}
+            onBanSearchChange={setBanSearch}
+            onOpenDossier={openDossier}
+            onUnban={setUnbanTarget}
+          />
+        )}
       </div>
 
       <IssueWarningModal
@@ -560,6 +618,17 @@ function Moderation() {
         busy={modalBusy}
         onConfirm={handleDeleteFlag}
         onCancel={() => setDeleteTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(unbanTarget)}
+        variant="warning"
+        title={`Unban ${unbanTarget?.display_name}?`}
+        description="Removes their server ban so they can rejoin with a valid invite. This is recorded in your moderation log."
+        confirmLabel="Unban User"
+        busy={modalBusy}
+        onConfirm={handleUnbanUser}
+        onCancel={() => setUnbanTarget(null)}
       />
     </PageGuideLayout>
   );

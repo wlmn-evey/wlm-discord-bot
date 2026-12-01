@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serenity::{EditMember, GuildId, RoleId, UserId};
 use tracing::{info, warn};
 
-use super::member_actions::{fetch_live_member, verify_member_action_authority};
+use super::member_actions::{
+    RequiredMemberPerm, fetch_live_member, verify_member_action_authority,
+};
 use crate::api::auth::{ApiError, ModeratorAuth};
 use crate::bot::approval::{
     ApprovalInFlightGuard, ApprovalOutcome, approve_member_locked_handle, build_pronoun_nickname,
@@ -82,7 +84,7 @@ pub async fn approve_member_api(
         &staff,
         staff_uid,
         &target_member,
-        false,
+        RequiredMemberPerm::None,
     )?;
 
     let member_role = RoleId::new(member_id);

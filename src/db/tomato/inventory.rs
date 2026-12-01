@@ -207,3 +207,79 @@ pub async fn transfer_item(
         recipient_quantity,
     })
 }
+
+pub const MAX_ADMIN_ITEM_QUANTITY: i64 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryAdjustMode {
+    Add,
+    Remove,
+    Set,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InventoryAdjustment {
+    pub old_quantity: i64,
+    pub new_quantity: i64,
+}
+
+/// Atomically add, remove, or set an inventory item for a member (Admin).
+/// Enforces an optional cap (e.g., Tomato Umbrella max 3) unless `cap` is `None`.
+pub async fn admin_adjust_inventory_item(
+    pool: &PgPool,
+    user_id: u64,
+    item_name: &str,
+    mode: InventoryAdjustMode,
+    quantity: i64,
+    cap: Option<i64>,
+) -> sqlx::Result<InventoryAdjustment> {
+    let mut tx = pool.begin().await?;
+    super::ensure_stats_row(&mut *tx, user_id).await?;
+
+    let _: (i64,) =
+        sqlx::query_as("SELECT user_id FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let old_quantity = get_item_quantity_tx(&mut tx, user_id, item_name).await?;
+    let max_limit = cap
+        .map(|c| c.clamp(0, MAX_ADMIN_ITEM_QUANTITY))
+        .unwrap_or(MAX_ADMIN_ITEM_QUANTITY);
+
+    let new_quantity = match mode {
+        InventoryAdjustMode::Add => old_quantity
+            .saturating_add(quantity.max(0))
+            .clamp(0, max_limit),
+        InventoryAdjustMode::Remove => old_quantity.saturating_sub(quantity.max(0)).max(0),
+        InventoryAdjustMode::Set => quantity.clamp(0, max_limit),
+    };
+
+    if new_quantity <= 0 {
+        sqlx::query("DELETE FROM tomato_inventory WHERE user_id = $1 AND item_name = $2")
+            .bind(user_id as i64)
+            .bind(item_name)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query(
+            r#"
+            INSERT INTO tomato_inventory (user_id, item_name, quantity)
+            VALUES ($1, $2, $3)
+            ON CONFLICT(user_id, item_name) DO UPDATE SET
+                quantity = EXCLUDED.quantity
+            "#,
+        )
+        .bind(user_id as i64)
+        .bind(item_name)
+        .bind(new_quantity)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(InventoryAdjustment {
+        old_quantity,
+        new_quantity,
+    })
+}

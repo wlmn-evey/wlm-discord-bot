@@ -1,3 +1,4 @@
+mod admin;
 mod bag;
 mod basil;
 mod caprese;
@@ -35,6 +36,7 @@ use crate::db;
 use crate::db::tomato::{ITEM_FRESH_BASIL, TomatoStatField, roll_lootbox_with_pity};
 use crate::state::AppState;
 
+pub use admin::tomato_admin;
 pub use bag::inventory;
 pub use basil::{basil, tomato_optout};
 pub use caprese::caprese;
@@ -43,12 +45,14 @@ pub use economy::{balance, claim, daily};
 pub use gifting::give;
 pub use lootbox::{lootbox, tomato_info};
 pub use player_stats::tomatostats;
+pub(crate) use shop::SHOP_UMBRELLA_MAX;
 pub use shop::tomato_shop;
 pub use splatted::{
     GuildRoleRankInfo, compute_target_splatted_role_position, is_reserved_splatted_role,
     spawn_old_splatted_role_cleanup, spawn_splatted_cleanup_task, splatted,
     validate_cosmetic_splatted_role, validate_cosmetic_splatted_role_attrs,
 };
+pub(crate) use splatted::{apply_splatted_status, clear_splatted_role_or_queue_retry};
 pub use stats::{
     basil_board, caprese_board, catches, coins, dodged, duels, hit, landed, reflex, streaks,
     thrown, tomatoleaderboard,
@@ -259,7 +263,7 @@ pub fn roll_lootbox_from_unit(roll: f64) -> &'static str {
     roll_lootbox_with_pity(0, roll).0
 }
 
-pub(super) fn roll_unit() -> f64 {
+pub(crate) fn roll_unit() -> f64 {
     let mut rng = rand::rng();
     rng.random::<f64>()
 }

@@ -3,15 +3,21 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serenity::model::id::{GuildId, RoleId, UserId};
+use serenity::model::permissions::Permissions;
 
-use crate::api::auth::{ApiError, ModeratorAuth};
+use crate::api::auth::{ApiError, ModeratorAuth, StaffSession};
+use crate::bot::moderation::check_member_hierarchy_in_guild;
+use crate::bot::moderation::role_guard::{
+    evaluate_role_in_guild, is_privileged_or_staff_role, role_staff_tag, top_role_rank,
+};
 use crate::db;
 use crate::db::moderation::ModerationLogFilter;
 use crate::db::notes::MemberNoteRow;
-use crate::serde_snowflake::{parse_snowflake, truncate_chars};
+use crate::serde_snowflake::{from_db_id, parse_snowflake, truncate_chars};
 use crate::state::AppState;
 
 use super::entities::{ModerationLogDto, WarningDto, enrich_mod_log_rows, enrich_warning_rows};
+use super::member_tomato::{MemberTomatoDossierDto, build_member_tomato_dossier};
 use super::{internal_db_error, parse_optional_snowflake};
 
 #[derive(Debug, Deserialize, Default)]
@@ -38,15 +44,63 @@ pub struct MemberSearchResponse {
 }
 
 #[derive(Debug, Serialize)]
+pub struct MemberBanInfoDto {
+    pub banned: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ManageableRoleDto {
+    pub id: String,
+    pub name: String,
+    pub color: u32,
+    pub position: i16,
+    pub assigned: bool,
+    pub can_toggle: bool,
+    pub disabled_reason: Option<String>,
+    pub is_privileged: bool,
+    pub staff_tag: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PromotionTargetDto {
+    pub role_id: String,
+    pub role_name: String,
+    pub color: u32,
+    pub staff_tag: String,
+    pub has_role: bool,
+    pub allowed: bool,
+    pub disabled_reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct DossierActorPermissionsDto {
+    pub can_timeout: bool,
+    pub can_kick: bool,
+    pub can_ban: bool,
+    pub can_manage_roles: bool,
+    pub can_promote_staff: bool,
+    pub can_graduate: bool,
+    pub can_manage_tomato: bool,
+    pub can_manage_xp: bool,
+}
+
+#[derive(Debug, Serialize)]
 pub struct MemberDossierResponse {
     pub user_id: String,
     pub in_guild: bool,
     pub member: Option<MemberSummaryDto>,
+    pub ban_info: Option<MemberBanInfoDto>,
     pub xp: i64,
     pub level: i64,
     pub rank: Option<i64>,
     pub is_approved: bool,
+    pub is_new_in_town: bool,
     pub message_count: i64,
+    pub tomato: MemberTomatoDossierDto,
+    pub manageable_roles: Vec<ManageableRoleDto>,
+    pub promotion_targets: Vec<PromotionTargetDto>,
+    pub actor_permissions: DossierActorPermissionsDto,
     pub warnings: Vec<WarningDto>,
     pub notes: Vec<MemberNoteRow>,
     pub legacy_notes: Option<String>,
@@ -120,8 +174,209 @@ pub async fn search_members(
     Ok(Json(MemberSearchResponse { members }))
 }
 
+fn compute_dossier_permissions_and_roles(
+    handle: &crate::state::DiscordHandle,
+    state: &AppState,
+    guild_id: GuildId,
+    staff: &StaffSession,
+    target_uid: u64,
+    splatted_role_id: Option<u64>,
+) -> (
+    Vec<ManageableRoleDto>,
+    Vec<PromotionTargetDto>,
+    DossierActorPermissionsDto,
+) {
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let is_local_bypass = staff_uid == 0;
+    let is_admin_session = staff.capabilities.is_admin;
+    let bot_id = handle.cache.current_user().id;
+
+    let Some(guild) = handle.cache.guild(guild_id) else {
+        return (
+            vec![],
+            vec![],
+            DossierActorPermissionsDto {
+                can_graduate: staff.capabilities.can_manage_welcome_wagon(),
+                can_manage_tomato: is_admin_session,
+                can_manage_xp: is_admin_session,
+                ..Default::default()
+            },
+        );
+    };
+
+    let target_member = guild.members.get(&UserId::new(target_uid));
+    let target_is_bot = target_member.is_some_and(|m| m.user.bot());
+    let target_is_owner = target_uid == guild.owner_id.get();
+    let target_is_self = staff_uid > 0 && staff_uid == target_uid;
+
+    let bot_top = guild
+        .members
+        .get(&bot_id)
+        .and_then(|bm| top_role_rank(&guild, &bm.roles));
+    let target_top = target_member.and_then(|m| top_role_rank(&guild, &m.roles));
+    let bot_outranks_target = match (bot_top, target_top) {
+        (Some(b), Some(t)) => b > t,
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    let (actor_is_admin, actor_is_owner, actor_perms, actor_outranks_target) = if is_local_bypass {
+        (
+            is_admin_session,
+            is_admin_session,
+            Permissions::all(),
+            !target_is_owner,
+        )
+    } else {
+        let actor_id = UserId::new(staff_uid);
+        let is_bot_owner = state.config.bot_owner_ids.contains(&staff_uid);
+        let is_guild_owner = guild.owner_id == actor_id;
+        let actor_member = guild.members.get(&actor_id);
+        let perms = actor_member
+            .map(|m| guild.member_permissions(m))
+            .unwrap_or_else(Permissions::empty);
+        let outranks = match target_member {
+            Some(tm) => {
+                check_member_hierarchy_in_guild(&guild, actor_id, tm, &state.config.bot_owner_ids)
+                    .is_ok()
+            }
+            None => true,
+        };
+        (
+            is_bot_owner || is_guild_owner || perms.administrator(),
+            is_bot_owner || is_guild_owner,
+            perms,
+            outranks,
+        )
+    };
+
+    let target_is_admin =
+        target_member.is_some_and(|m| guild.member_permissions(m).administrator());
+    let can_act_on_target = !target_is_bot
+        && !target_is_owner
+        && !target_is_self
+        && bot_outranks_target
+        && actor_outranks_target;
+
+    let has_perm = |p: Permissions| actor_is_owner || actor_is_admin || actor_perms.contains(p);
+
+    let can_timeout = target_member.is_some()
+        && can_act_on_target
+        && !target_is_admin
+        && has_perm(Permissions::MODERATE_MEMBERS);
+    let can_kick =
+        target_member.is_some() && can_act_on_target && has_perm(Permissions::KICK_MEMBERS);
+    let can_ban = !target_is_bot
+        && !target_is_owner
+        && !target_is_self
+        && target_uid != bot_id.get()
+        && (target_member.is_none() || (bot_outranks_target && actor_outranks_target))
+        && has_perm(Permissions::BAN_MEMBERS);
+    let can_manage_roles =
+        target_member.is_some() && can_act_on_target && has_perm(Permissions::MANAGE_ROLES);
+    let can_promote_staff = target_member.is_some()
+        && can_act_on_target
+        && is_admin_session
+        && has_perm(Permissions::MANAGE_ROLES);
+
+    let mut manageable_roles: Vec<ManageableRoleDto> = Vec::new();
+    let mut promotion_targets: Vec<PromotionTargetDto> = Vec::new();
+
+    if let Some(tm) = target_member {
+        let mut sorted_roles: Vec<&serenity::model::guild::Role> = guild
+            .roles
+            .iter()
+            .filter(|r| r.id.get() != guild_id.get())
+            .collect();
+        sorted_roles.sort_by(|a, b| {
+            b.position
+                .cmp(&a.position)
+                .then_with(|| a.id.get().cmp(&b.id.get()))
+        });
+
+        for r in sorted_roles {
+            let assigned = tm.roles.contains(&r.id);
+            let is_privileged =
+                is_privileged_or_staff_role(r.id.get(), r.permissions, &state.config);
+            let staff_tag = role_staff_tag(r.id.get(), splatted_role_id, &state.config);
+
+            let eval = if !can_act_on_target {
+                Err(if target_is_bot {
+                    "Cannot modify roles on a bot."
+                } else if target_is_owner {
+                    "Cannot modify roles on the server owner."
+                } else if target_is_self {
+                    "Cannot modify your own roles here."
+                } else if !bot_outranks_target {
+                    "The bot's highest role must sit above this member."
+                } else {
+                    "Your highest role must sit above this member."
+                })
+            } else {
+                evaluate_role_in_guild(
+                    &guild,
+                    bot_id,
+                    staff_uid,
+                    is_admin_session,
+                    r,
+                    splatted_role_id,
+                    &state.config,
+                )
+            };
+
+            let (can_toggle, disabled_reason) = match eval {
+                Ok(()) => (true, None),
+                Err(msg) => (false, Some(msg.to_string())),
+            };
+
+            if matches!(staff_tag, Some("moderator") | Some("welcome_wagon")) {
+                let promo_allowed = can_promote_staff && can_toggle;
+                let promo_reason = if !is_admin_session {
+                    Some("Server Admin access is required for staff promotions.".to_string())
+                } else {
+                    disabled_reason.clone()
+                };
+                promotion_targets.push(PromotionTargetDto {
+                    role_id: r.id.get().to_string(),
+                    role_name: r.name.to_string(),
+                    color: r.colour.0,
+                    staff_tag: staff_tag.unwrap_or("staff").to_string(),
+                    has_role: assigned,
+                    allowed: promo_allowed,
+                    disabled_reason: promo_reason,
+                });
+            }
+
+            manageable_roles.push(ManageableRoleDto {
+                id: r.id.get().to_string(),
+                name: r.name.to_string(),
+                color: r.colour.0,
+                position: r.position,
+                assigned,
+                can_toggle,
+                disabled_reason,
+                is_privileged,
+                staff_tag: staff_tag.map(str::to_string),
+            });
+        }
+    }
+
+    let actor_permissions = DossierActorPermissionsDto {
+        can_timeout,
+        can_kick,
+        can_ban,
+        can_manage_roles,
+        can_promote_staff,
+        can_graduate: staff.capabilities.can_manage_welcome_wagon() && !target_is_bot,
+        can_manage_tomato: is_admin_session && !target_is_bot,
+        can_manage_xp: is_admin_session && !target_is_bot,
+    };
+
+    (manageable_roles, promotion_targets, actor_permissions)
+}
+
 pub async fn get_member_dossier(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     AxumPath(user_id_str): AxumPath<String>,
 ) -> Result<Json<MemberDossierResponse>, ApiError> {
@@ -136,8 +391,9 @@ pub async fn get_member_dossier(
     };
 
     let now_unix = chrono::Utc::now().timestamp();
-    let member: Option<MemberSummaryDto> = if let Some(handle) = state.discord_handle().await {
-        handle.cache.guild(GuildId::new(gid)).and_then(|g| {
+    let handle = state.discord_handle().await;
+    let member: Option<MemberSummaryDto> = if let Some(ref h) = handle {
+        h.cache.guild(GuildId::new(gid)).and_then(|g| {
             let m = g.members.get(&UserId::new(uid_nz.get()))?;
             Some(MemberSummaryDto {
                 id: uid.to_string(),
@@ -156,6 +412,51 @@ pub async fn get_member_dossier(
         None
     };
 
+    let ban_info: Option<MemberBanInfoDto> = if member.is_none()
+        && let Some(ref h) = handle
+    {
+        h.http
+            .get_ban(GuildId::new(gid), UserId::new(uid))
+            .await
+            .ok()
+            .flatten()
+            .map(|b| MemberBanInfoDto {
+                banned: true,
+                reason: b.reason.map(|r| r.to_string()),
+            })
+    } else {
+        None
+    };
+
+    let splatted_role_id = db::settings::get_guild_settings(&state.pool, gid)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.tomato_splatted_role_id.and_then(from_db_id))
+        .map(|nz| nz.get());
+
+    let (manageable_roles, promotion_targets, actor_permissions) = if let Some(ref h) = handle {
+        compute_dossier_permissions_and_roles(
+            h,
+            &state,
+            GuildId::new(gid),
+            &staff,
+            uid,
+            splatted_role_id,
+        )
+    } else {
+        (
+            vec![],
+            vec![],
+            DossierActorPermissionsDto {
+                can_graduate: staff.capabilities.can_manage_welcome_wagon(),
+                can_manage_tomato: staff.capabilities.is_admin,
+                can_manage_xp: staff.capabilities.is_admin,
+                ..Default::default()
+            },
+        )
+    };
+
     let profile = db::levels::get_user(&state.pool, uid, gid)
         .await
         .map_err(|err| internal_db_error("get_user", err))?;
@@ -165,6 +466,7 @@ pub async fn get_member_dossier(
     let message_count = db::activity::get_message_count(&state.pool, uid)
         .await
         .map_err(|err| internal_db_error("get_message_count", err))?;
+    let tomato = build_member_tomato_dossier(&state, uid).await?;
 
     let warning_rows = db::warnings::list_user_warnings(&state.pool, gid, uid, 50)
         .await
@@ -211,16 +513,26 @@ pub async fn get_member_dossier(
         }
         _ => db_approved,
     };
+    let is_new_in_town = match (&member, state.config.welcome_new_in_town_role_id) {
+        (Some(m), Some(nit_id)) => m.role_ids.contains(&nit_id.to_string()),
+        _ => false,
+    };
 
     Ok(Json(MemberDossierResponse {
         user_id: uid.to_string(),
         in_guild: member.is_some(),
         member,
+        ban_info,
         xp,
         level,
         rank,
         is_approved,
+        is_new_in_town,
         message_count,
+        tomato,
+        manageable_roles,
+        promotion_targets,
+        actor_permissions,
         warnings,
         notes,
         legacy_notes,

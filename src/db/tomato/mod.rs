@@ -16,14 +16,16 @@ pub use basil_caprese::{
     set_play_mode, toggle_opt_out,
 };
 pub use economy::{
-    ActivityMilestoneProgress, CoinTransferResult, DailyClaimResult, claim_starter_tomatoes,
-    count_leaderboard_players, get_economy_summary, get_leaderboard, get_leaderboard_page,
-    get_or_create_stats, get_stats, get_user_rank, increment_stat, process_daily_claim,
-    process_daily_claim_with_bonus, record_activity_message, transfer_coins,
+    ActivityMilestoneProgress, CoinAdjustMode, CoinAdjustment, CoinTransferResult,
+    DailyClaimResult, MAX_TOMATO_COINS, admin_adjust_coins, admin_reset_daily,
+    claim_starter_tomatoes, count_leaderboard_players, get_economy_summary, get_leaderboard,
+    get_leaderboard_page, get_or_create_stats, get_stats, get_user_rank, increment_stat,
+    process_daily_claim, process_daily_claim_with_bonus, record_activity_message, transfer_coins,
 };
 pub use inventory::{
-    ItemTransferResult, add_to_inventory, get_inventory, get_item_quantity, remove_from_inventory,
-    transfer_item,
+    InventoryAdjustMode, InventoryAdjustment, ItemTransferResult, MAX_ADMIN_ITEM_QUANTITY,
+    add_to_inventory, admin_adjust_inventory_item, get_inventory, get_item_quantity,
+    remove_from_inventory, transfer_item,
 };
 pub use outcomes::{
     DodgeOutcome, DuelSettlement, PerfectCatchOutcome, ThrowHitOutcome, escrow_duel_wager,
@@ -32,8 +34,9 @@ pub use outcomes::{
     record_umbrella_block, refund_duel_wager, settle_escrowed_duel,
 };
 pub use shop::{
-    LootboxPurchaseResult, LootboxRollResult, ShopPurchaseResult, purchase_lootbox,
-    purchase_lootboxes_bulk, purchase_lootboxes_with_pity, purchase_shop_item,
+    AdminLootboxGrantResult, LootboxPurchaseResult, LootboxRollResult, ShopPurchaseResult,
+    admin_grant_lootboxes_with_pity, purchase_lootbox, purchase_lootboxes_bulk,
+    purchase_lootboxes_with_pity, purchase_shop_item,
 };
 
 pub const DAILY_COOLDOWN_HOURS: i64 = 22;
@@ -42,6 +45,29 @@ pub const GOLDEN_PITY_THRESHOLD: i64 = 15;
 pub const STARTER_COINS: i64 = 50;
 pub const ITEM_TOMATO_UMBRELLA: &str = "Tomato Umbrella";
 pub const ITEM_FRESH_BASIL: &str = "Fresh Basil";
+pub const ALL_TOMATO_ITEMS: [&str; 7] = [
+    "Regular Tomato",
+    "Rotten Tomato",
+    "Spicy Tomato",
+    "Mystery Tomato",
+    "Golden Tomato",
+    ITEM_FRESH_BASIL,
+    ITEM_TOMATO_UMBRELLA,
+];
+
+/// Normalize a user/API item name into one of the 7 canonical Tomato Game inventory items.
+pub fn normalize_tomato_item_name(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "regular" | "regular tomato" => Some("Regular Tomato"),
+        "rotten" | "rotten tomato" => Some("Rotten Tomato"),
+        "spicy" | "spicy tomato" => Some("Spicy Tomato"),
+        "mystery" | "mystery tomato" => Some("Mystery Tomato"),
+        "golden" | "golden tomato" => Some("Golden Tomato"),
+        "basil" | "fresh basil" => Some(ITEM_FRESH_BASIL),
+        "umbrella" | "tomato umbrella" => Some(ITEM_TOMATO_UMBRELLA),
+        _ => None,
+    }
+}
 pub const BASIL_BUFF_BONUS_COINS: i64 = 10;
 pub const BASIL_BUFF_MAX_CHARGES: i64 = 3;
 pub const BASIL_TARGET_COINS: i64 = 10;
