@@ -3,7 +3,7 @@ mod mutations;
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::serde_snowflake;
 
@@ -167,7 +167,7 @@ pub fn normalize_busy_mode(raw: Option<&str>) -> &'static str {
 }
 
 pub async fn get_guild_settings(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
 ) -> sqlx::Result<Option<GuildSettingsRow>> {
     sqlx::query_as(
@@ -182,8 +182,8 @@ pub async fn get_guild_settings(
             mod_log_channel_id,
             flag_alert_channel_id,
             level_up_channel_id,
-            CAST(level_up_announcements AS BOOLEAN) AS level_up_announcements,
-            CAST(COALESCE(level_up_overflow_only, 0) AS BOOLEAN) AS level_up_overflow_only,
+            level_up_announcements,
+            COALESCE(level_up_overflow_only, FALSE) AS level_up_overflow_only,
             sam_excluded_channel_ids,
             sam_excluded_category_ids,
             sam_report_channel_id,
@@ -197,7 +197,7 @@ pub async fn get_guild_settings(
             cleared_fields,
             updated_at
         FROM guild_settings
-        WHERE guild_id = ?
+        WHERE guild_id = $1
         "#,
     )
     .bind(guild_id as i64)
@@ -206,7 +206,7 @@ pub async fn get_guild_settings(
 }
 
 pub async fn upsert_guild_settings(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     update: &UpdateGuildSettings,
 ) -> sqlx::Result<GuildSettingsRow> {
@@ -242,9 +242,6 @@ pub async fn upsert_guild_settings(
         .busy_mode
         .as_deref()
         .map(|s| normalize_busy_mode(Some(s)));
-    let overflow_only = update
-        .level_up_overflow_only
-        .map(|b| if b { 1i64 } else { 0i64 });
     let cleared_json = serde_json::to_string(&update.cleared_fields).ok();
 
     sqlx::query(
@@ -275,37 +272,37 @@ pub async fn upsert_guild_settings(
             updated_at
         )
         VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            COALESCE(?, 0),
-            ?, ?, ?, COALESCE(?, 'off'), ?, ?, ?,
-            COALESCE(?, 'balanced'),
-            COALESCE(?, '[]'),
-            COALESCE(?, '[]'),
-            ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+            COALESCE($11, FALSE),
+            $12, $13, $14, COALESCE($15, 'off'), $16, $17, $18,
+            COALESCE($19, 'balanced'),
+            COALESCE($20, '[]'),
+            COALESCE($21, '[]'),
+            $22, utc_now_iso()
         )
         ON CONFLICT(guild_id) DO UPDATE SET
-            welcome_graduation_threshold = excluded.welcome_graduation_threshold,
-            welcome_wagon_report_channel_id = excluded.welcome_wagon_report_channel_id,
-            welcome_celebration_channel_id = excluded.welcome_celebration_channel_id,
-            pronoun_regex = excluded.pronoun_regex,
-            pronoun_format_hint = excluded.pronoun_format_hint,
-            mod_log_channel_id = excluded.mod_log_channel_id,
-            flag_alert_channel_id = excluded.flag_alert_channel_id,
-            level_up_channel_id = excluded.level_up_channel_id,
-            level_up_announcements = excluded.level_up_announcements,
-            level_up_overflow_only = COALESCE(?, guild_settings.level_up_overflow_only),
-            sam_excluded_channel_ids = COALESCE(excluded.sam_excluded_channel_ids, guild_settings.sam_excluded_channel_ids),
-            sam_excluded_category_ids = COALESCE(excluded.sam_excluded_category_ids, guild_settings.sam_excluded_category_ids),
-            sam_report_channel_id = excluded.sam_report_channel_id,
-            sam_digest_cadence = COALESCE(?, guild_settings.sam_digest_cadence),
-            xp_excluded_channel_ids = COALESCE(excluded.xp_excluded_channel_ids, guild_settings.xp_excluded_channel_ids),
-            xp_excluded_category_ids = COALESCE(excluded.xp_excluded_category_ids, guild_settings.xp_excluded_category_ids),
-            tomato_splatted_role_id = excluded.tomato_splatted_role_id,
-            busy_mode = COALESCE(?, guild_settings.busy_mode),
-            busy_exempt_channel_ids = COALESCE(?, guild_settings.busy_exempt_channel_ids),
-            busy_exempt_category_ids = COALESCE(?, guild_settings.busy_exempt_category_ids),
-            cleared_fields = excluded.cleared_fields,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            welcome_graduation_threshold = EXCLUDED.welcome_graduation_threshold,
+            welcome_wagon_report_channel_id = EXCLUDED.welcome_wagon_report_channel_id,
+            welcome_celebration_channel_id = EXCLUDED.welcome_celebration_channel_id,
+            pronoun_regex = EXCLUDED.pronoun_regex,
+            pronoun_format_hint = EXCLUDED.pronoun_format_hint,
+            mod_log_channel_id = EXCLUDED.mod_log_channel_id,
+            flag_alert_channel_id = EXCLUDED.flag_alert_channel_id,
+            level_up_channel_id = EXCLUDED.level_up_channel_id,
+            level_up_announcements = EXCLUDED.level_up_announcements,
+            level_up_overflow_only = COALESCE($11, guild_settings.level_up_overflow_only),
+            sam_excluded_channel_ids = COALESCE(EXCLUDED.sam_excluded_channel_ids, guild_settings.sam_excluded_channel_ids),
+            sam_excluded_category_ids = COALESCE(EXCLUDED.sam_excluded_category_ids, guild_settings.sam_excluded_category_ids),
+            sam_report_channel_id = EXCLUDED.sam_report_channel_id,
+            sam_digest_cadence = COALESCE($15, guild_settings.sam_digest_cadence),
+            xp_excluded_channel_ids = COALESCE(EXCLUDED.xp_excluded_channel_ids, guild_settings.xp_excluded_channel_ids),
+            xp_excluded_category_ids = COALESCE(EXCLUDED.xp_excluded_category_ids, guild_settings.xp_excluded_category_ids),
+            tomato_splatted_role_id = EXCLUDED.tomato_splatted_role_id,
+            busy_mode = COALESCE($19, guild_settings.busy_mode),
+            busy_exempt_channel_ids = COALESCE($20, guild_settings.busy_exempt_channel_ids),
+            busy_exempt_category_ids = COALESCE($21, guild_settings.busy_exempt_category_ids),
+            cleared_fields = EXCLUDED.cleared_fields,
+            updated_at = utc_now_iso()
         "#,
     )
     .bind(guild_id as i64)
@@ -318,7 +315,7 @@ pub async fn upsert_guild_settings(
     .bind(update.flag_alert_channel_id.map(|id| id as i64))
     .bind(update.level_up_channel_id.map(|id| id as i64))
     .bind(update.level_up_announcements)
-    .bind(overflow_only)
+    .bind(update.level_up_overflow_only)
     .bind(&sam_excl_ch)
     .bind(&sam_excl_cat)
     .bind(update.sam_report_channel_id.map(|id| id as i64))
@@ -330,11 +327,6 @@ pub async fn upsert_guild_settings(
     .bind(&busy_ex_ch)
     .bind(&busy_ex_cat)
     .bind(&cleared_json)
-    .bind(overflow_only)
-    .bind(sam_cadence)
-    .bind(busy_mode)
-    .bind(&busy_ex_ch)
-    .bind(&busy_ex_cat)
     .execute(pool)
     .await?;
 

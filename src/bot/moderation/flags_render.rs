@@ -105,7 +105,7 @@ pub(super) struct FlagsControls<'a> {
 }
 
 pub(super) async fn render_flags_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     filter: FlagsViewFilter,
     query: &FlagsQueryContext,

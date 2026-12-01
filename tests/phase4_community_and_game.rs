@@ -17,7 +17,7 @@ use wlm_discord_bot::state::AppState;
 
 use common::test_pool;
 
-fn build_local_admin_state(pool: sqlx::SqlitePool) -> AppState {
+fn build_local_admin_state(pool: sqlx::PgPool) -> AppState {
     let mut env = HashMap::new();
     env.insert("GUILD_ID".to_string(), "1501306370723414068".to_string());
     env.insert(

@@ -26,11 +26,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && chown wlm:wlm /app/data
 
 COPY --from=rust-builder --chown=root:root /app/target/release/wlm-discord-bot /app/wlm-discord-bot
+COPY --from=rust-builder --chown=root:root /app/target/release/migrate_sqlite_to_pg /app/migrate_sqlite_to_pg
 COPY --from=frontend-builder --chown=root:root /app/dashboard/frontend/dist /app/dashboard/frontend/dist
 
 ENV API_BIND_ADDR=0.0.0.0:8080 \
     STATIC_FRONTEND_DIR=/app/dashboard/frontend/dist \
-    DATABASE_URL=sqlite:///app/data/bot.db?mode=rwc \
     LOG_DIR=/app/data \
     RUST_LOG=info,wlm_discord_bot=info
 

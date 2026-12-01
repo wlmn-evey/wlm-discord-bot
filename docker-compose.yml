@@ -1,15 +1,56 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: wlm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-wlm_bot}
+      POSTGRES_USER: ${POSTGRES_USER:-wlm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    command:
+      - "postgres"
+      - "-c"
+      - "password_encryption=scram-sha-256"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "max_connections=50"
+    # Air-gapped internal network only — never exposes port 5432 to the host or internet.
+    networks:
+      - db-internal
+    volumes:
+      - wlm-pgdata:/var/lib/postgresql/data
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wlm} -d ${POSTGRES_DB:-wlm_bot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   wlm-bot:
     build: .
     container_name: wlm-discord-bot
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       API_BIND_ADDR: 0.0.0.0:8080
       STATIC_FRONTEND_DIR: /app/dashboard/frontend/dist
-      DATABASE_URL: sqlite:///app/data/bot.db?mode=rwc
+      # Override DATABASE_URL in .env to use a managed PostgreSQL provider (Neon/Supabase/RDS)
+      # with TLS (`?sslmode=require`) and start only this service via `docker compose up -d --no-deps wlm-bot`.
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-wlm}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-wlm_bot}?sslmode=disable}
       LOG_DIR: /app/data
+    networks:
+      - default
+      - db-internal
     # Bind to localhost by default; place nginx/Caddy/Cloudflare Tunnel in front for TLS.
     ports:
       - "127.0.0.1:8080:8080"
@@ -26,5 +67,10 @@ services:
     mem_limit: 256m
     pids_limit: 128
 
+networks:
+  db-internal:
+    internal: true
+
 volumes:
   wlm-data:
+  wlm-pgdata:

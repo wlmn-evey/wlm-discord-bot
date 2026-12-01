@@ -239,41 +239,29 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
         1
     );
 
-    // 5. Online SQLite VACUUM INTO backup (uses a real WAL file-backed DB, since
-    // sqlx opens sqlite::memory: with SQLITE_OPEN_MEMORY which makes VACUUM INTO in-memory)
-    let file_db_path = std::env::temp_dir().join(format!(
-        "wlm-test-src-{}-{:x}.db",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
-    let file_pool = db::init_pool(&format!("sqlite://{}", file_db_path.display()))
+    // 5. Consistent read-only logical PostgreSQL JSON backup (sessions scrubbed).
+    db::notes::add_note(&pool, guild_id, user_id, 9001, "ModA", "Persisted note")
         .await
         .unwrap();
-    db::notes::add_note(
-        &file_pool,
-        guild_id,
-        user_id,
-        9001,
-        "ModA",
-        "Persisted note",
-    )
-    .await
-    .unwrap();
     let backup_path = std::env::temp_dir().join(format!(
-        "wlm-test-backup-{}-{:x}.db",
+        "wlm-test-backup-{}-{:x}.json",
         std::process::id(),
         rand::random::<u32>()
     ));
-    db::create_online_backup(&file_pool, &backup_path)
-        .await
-        .unwrap();
-    let raw = std::fs::read(&backup_path).unwrap();
-    file_pool.close().await;
+    db::create_online_backup(&pool, &backup_path).await.unwrap();
+    let raw = std::fs::read_to_string(&backup_path).unwrap();
     let _ = std::fs::remove_file(&backup_path);
-    let _ = std::fs::remove_file(&file_db_path);
-    let _ = std::fs::remove_file(format!("{}-wal", file_db_path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", file_db_path.display()));
-    assert!(raw.starts_with(b"SQLite format 3\0"));
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("backup should be JSON");
+    assert_eq!(parsed["format"], "wlm-discord-bot-postgres-backup-v1");
+    assert_eq!(parsed["sessions_excluded"], true);
+    assert!(
+        parsed["tables"]["member_notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["content"] == "Persisted note")
+    );
+    assert!(parsed["tables"].get("sessions").is_none());
 }
 
 #[tokio::test]
@@ -290,7 +278,7 @@ async fn migration_0005_sam_appraisal_history_deltas_and_pruning() {
     let (stale_run_id,): (i64,) = sqlx::query_as(
         r#"
         INSERT INTO sam_appraisal_runs (guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at)
-        VALUES (?, 1, 50.0, 1, 'scheduled', ?)
+        VALUES ($1, 1, 50.0, 1, 'scheduled', $2)
         RETURNING id
         "#,
     )
@@ -305,7 +293,7 @@ async fn migration_0005_sam_appraisal_history_deltas_and_pruning() {
             run_id, guild_id, channel_id, channel_name, category_name,
             health_score, message_count_14d, moderation_actions_14d, is_underutilized, recorded_at
         )
-        VALUES (?, ?, ?, 'old-ch', 'Archive', 50, 1, 0, 1, ?)
+        VALUES ($1, $2, $3, 'old-ch', 'Archive', 50, 1, 0, TRUE, $4)
         "#,
     )
     .bind(stale_run_id)

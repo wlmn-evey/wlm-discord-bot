@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use chrono::{Duration, Utc};
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::serde_snowflake::{self, truncate_chars};
 
@@ -74,7 +74,7 @@ pub struct SamHistoryPoint {
     pub recorded_at: String,
 }
 
-pub async fn upsert_report(pool: &SqlitePool, report: &UpsertSamReport) -> sqlx::Result<()> {
+pub async fn upsert_report(pool: &PgPool, report: &UpsertSamReport) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     upsert_report_tx(&mut tx, report).await?;
     tx.commit().await?;
@@ -82,7 +82,7 @@ pub async fn upsert_report(pool: &SqlitePool, report: &UpsertSamReport) -> sqlx:
 }
 
 async fn upsert_report_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     report: &UpsertSamReport,
 ) -> sqlx::Result<()> {
     sqlx::query(
@@ -93,21 +93,21 @@ async fn upsert_report_tx(
             last_message_at, message_count_14d, is_underutilized,
             moderation_actions_14d, health_score, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         ON CONFLICT(channel_id) DO UPDATE SET
-            guild_id = excluded.guild_id,
-            channel_name = excluded.channel_name,
-            category_name = excluded.category_name,
-            has_topic = excluded.has_topic,
-            has_pinned_messages = excluded.has_pinned_messages,
-            naming_convention_ok = excluded.naming_convention_ok,
-            permissions_ok = excluded.permissions_ok,
-            last_message_at = excluded.last_message_at,
-            message_count_14d = excluded.message_count_14d,
-            is_underutilized = excluded.is_underutilized,
-            moderation_actions_14d = excluded.moderation_actions_14d,
-            health_score = excluded.health_score,
-            updated_at = excluded.updated_at
+            guild_id = EXCLUDED.guild_id,
+            channel_name = EXCLUDED.channel_name,
+            category_name = EXCLUDED.category_name,
+            has_topic = EXCLUDED.has_topic,
+            has_pinned_messages = EXCLUDED.has_pinned_messages,
+            naming_convention_ok = EXCLUDED.naming_convention_ok,
+            permissions_ok = EXCLUDED.permissions_ok,
+            last_message_at = EXCLUDED.last_message_at,
+            message_count_14d = EXCLUDED.message_count_14d,
+            is_underutilized = EXCLUDED.is_underutilized,
+            moderation_actions_14d = EXCLUDED.moderation_actions_14d,
+            health_score = EXCLUDED.health_score,
+            updated_at = EXCLUDED.updated_at
         "#,
     )
     .bind(report.channel_id as i64)
@@ -131,7 +131,7 @@ async fn upsert_report_tx(
 }
 
 async fn list_reports_exec(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
     guild_id: u64,
 ) -> sqlx::Result<Vec<SamChannelReport>> {
     sqlx::query_as(
@@ -141,18 +141,18 @@ async fn list_reports_exec(
             guild_id,
             channel_name,
             category_name,
-            CAST(has_topic AS BOOLEAN) AS has_topic,
-            CAST(has_pinned_messages AS BOOLEAN) AS has_pinned_messages,
-            CAST(naming_convention_ok AS BOOLEAN) AS naming_convention_ok,
-            CAST(permissions_ok AS BOOLEAN) AS permissions_ok,
+            has_topic,
+            has_pinned_messages,
+            naming_convention_ok,
+            permissions_ok,
             last_message_at,
             message_count_14d,
-            CAST(is_underutilized AS BOOLEAN) AS is_underutilized,
+            is_underutilized,
             moderation_actions_14d,
             health_score,
             updated_at
         FROM sam_reports
-        WHERE guild_id = ?
+        WHERE guild_id = $1
         ORDER BY health_score ASC, channel_name ASC
         "#,
     )
@@ -161,13 +161,13 @@ async fn list_reports_exec(
     .await
 }
 
-pub async fn list_reports(pool: &SqlitePool, guild_id: u64) -> sqlx::Result<Vec<SamChannelReport>> {
+pub async fn list_reports(pool: &PgPool, guild_id: u64) -> sqlx::Result<Vec<SamChannelReport>> {
     list_reports_exec(pool, guild_id).await
 }
 
 /// Fetch the latest SAM health report for a single channel in a guild.
 pub async fn get_report_by_channel(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     channel_id: u64,
 ) -> sqlx::Result<Option<SamChannelReport>> {
@@ -178,18 +178,18 @@ pub async fn get_report_by_channel(
             guild_id,
             channel_name,
             category_name,
-            CAST(has_topic AS BOOLEAN) AS has_topic,
-            CAST(has_pinned_messages AS BOOLEAN) AS has_pinned_messages,
-            CAST(naming_convention_ok AS BOOLEAN) AS naming_convention_ok,
-            CAST(permissions_ok AS BOOLEAN) AS permissions_ok,
+            has_topic,
+            has_pinned_messages,
+            naming_convention_ok,
+            permissions_ok,
             last_message_at,
             message_count_14d,
-            CAST(is_underutilized AS BOOLEAN) AS is_underutilized,
+            is_underutilized,
             moderation_actions_14d,
             health_score,
             updated_at
         FROM sam_reports
-        WHERE guild_id = ? AND channel_id = ?
+        WHERE guild_id = $1 AND channel_id = $2
         "#,
     )
     .bind(guild_id as i64)
@@ -199,7 +199,7 @@ pub async fn get_report_by_channel(
 }
 
 pub async fn delete_stale_channels(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     active_channel_ids: &[u64],
 ) -> sqlx::Result<()> {
@@ -210,14 +210,14 @@ pub async fn delete_stale_channels(
 }
 
 async fn delete_stale_channels_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     guild_id: u64,
     active_channel_ids: &[u64],
 ) -> sqlx::Result<()> {
     let existing = list_reports_exec(&mut **tx, guild_id).await?;
     for row in existing {
         if !active_channel_ids.contains(&(row.channel_id as u64)) {
-            sqlx::query("DELETE FROM sam_reports WHERE guild_id = ? AND channel_id = ?")
+            sqlx::query("DELETE FROM sam_reports WHERE guild_id = $1 AND channel_id = $2")
                 .bind(guild_id as i64)
                 .bind(row.channel_id)
                 .execute(&mut **tx)
@@ -237,7 +237,7 @@ fn sanitize_triggered_by(raw: &str) -> String {
 }
 
 async fn insert_appraisal_run_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     guild_id: u64,
     triggered_by: &str,
     reports: &[SamChannelReport],
@@ -259,7 +259,7 @@ async fn insert_appraisal_run_tx(
         INSERT INTO sam_appraisal_runs (
             guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id, guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at
         "#,
     )
@@ -280,7 +280,7 @@ async fn insert_appraisal_run_tx(
                 health_score, message_count_14d, moderation_actions_14d,
                 is_underutilized, recorded_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             "#,
         )
         .bind(run.id)
@@ -300,7 +300,7 @@ async fn insert_appraisal_run_tx(
     let cutoff = (Utc::now() - Duration::days(retention_days.clamp(1, 3650)))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-    sqlx::query("DELETE FROM sam_appraisal_runs WHERE guild_id = ? AND created_at < ?")
+    sqlx::query("DELETE FROM sam_appraisal_runs WHERE guild_id = $1 AND created_at < $2")
         .bind(guild_id as i64)
         .bind(&cutoff)
         .execute(&mut **tx)
@@ -311,9 +311,9 @@ async fn insert_appraisal_run_tx(
 
 /// Atomically apply freshly fetched channel reports, remove stale/excluded channels,
 /// snapshot the complete resulting guild view into `sam_appraisal_runs` + `sam_report_history`,
-/// and prune runs older than `retention_days` in a single SQLite transaction.
+/// and prune runs older than `retention_days` in a single PostgreSQL transaction.
 pub async fn commit_appraisal_run(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     triggered_by: &str,
     upserts: &[UpsertSamReport],
@@ -341,7 +341,7 @@ pub async fn commit_appraisal_run(
 /// Atomically persist a full SAM appraisal run + per-channel history snapshots and prune
 /// snapshots older than `retention_days` (cascading to `sam_report_history`).
 pub async fn record_appraisal_run(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     triggered_by: &str,
     reports: &[UpsertSamReport],
@@ -374,9 +374,9 @@ pub async fn record_appraisal_run(
 }
 
 /// Count how many historical SAM appraisal runs are currently stored for a guild.
-pub async fn count_appraisal_runs(pool: &SqlitePool, guild_id: u64) -> sqlx::Result<i64> {
+pub async fn count_appraisal_runs(pool: &PgPool, guild_id: u64) -> sqlx::Result<i64> {
     let (count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM sam_appraisal_runs WHERE guild_id = ?")
+        sqlx::query_as("SELECT COUNT(*) FROM sam_appraisal_runs WHERE guild_id = $1")
             .bind(guild_id as i64)
             .fetch_one(pool)
             .await?;
@@ -385,7 +385,7 @@ pub async fn count_appraisal_runs(pool: &SqlitePool, guild_id: u64) -> sqlx::Res
 
 /// List recent server-wide SAM appraisal runs (newest first).
 pub async fn list_appraisal_runs(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     limit: i64,
 ) -> sqlx::Result<Vec<SamAppraisalRun>> {
@@ -393,9 +393,9 @@ pub async fn list_appraisal_runs(
         r#"
         SELECT id, guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at
         FROM sam_appraisal_runs
-        WHERE guild_id = ?
+        WHERE guild_id = $1
         ORDER BY created_at DESC, id DESC
-        LIMIT ?
+        LIMIT $2
         "#,
     )
     .bind(guild_id as i64)
@@ -406,7 +406,7 @@ pub async fn list_appraisal_runs(
 
 /// List historical health score points for a single channel (newest first).
 pub async fn list_channel_history(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     channel_id: u64,
     limit: i64,
@@ -416,12 +416,12 @@ pub async fn list_channel_history(
         SELECT
             id, run_id, channel_id, channel_name, category_name,
             health_score, message_count_14d, moderation_actions_14d,
-            CAST(is_underutilized AS BOOLEAN) AS is_underutilized,
+            is_underutilized,
             recorded_at
         FROM sam_report_history
-        WHERE guild_id = ? AND channel_id = ?
+        WHERE guild_id = $1 AND channel_id = $2
         ORDER BY recorded_at DESC, id DESC
-        LIMIT ?
+        LIMIT $3
         "#,
     )
     .bind(guild_id as i64)
@@ -434,13 +434,13 @@ pub async fn list_channel_history(
 /// Load each channel's score from the second-most-recent appraisal run so callers can compute
 /// `score_delta = current_score - previous_score`.
 pub async fn previous_channel_scores(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
 ) -> sqlx::Result<HashMap<u64, i64>> {
     let prev_run: Option<(i64,)> = sqlx::query_as(
         r#"
         SELECT id FROM sam_appraisal_runs
-        WHERE guild_id = ?
+        WHERE guild_id = $1
         ORDER BY created_at DESC, id DESC
         LIMIT 1 OFFSET 1
         "#,
@@ -454,7 +454,7 @@ pub async fn previous_channel_scores(
     };
 
     let rows: Vec<(i64, i64)> =
-        sqlx::query_as("SELECT channel_id, health_score FROM sam_report_history WHERE run_id = ?")
+        sqlx::query_as("SELECT channel_id, health_score FROM sam_report_history WHERE run_id = $1")
             .bind(run_id)
             .fetch_all(pool)
             .await?;
@@ -465,14 +465,13 @@ pub async fn previous_channel_scores(
         .collect())
 }
 
-/// Immediately prune a single channel from `sam_reports` (used when an admin excludes a channel
-/// inline from `/sam-report` or `/sam-channel`).
+/// Immediately prune a single channel from `sam_reports`.
 pub async fn delete_channel_report(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     channel_id: u64,
 ) -> sqlx::Result<bool> {
-    let res = sqlx::query("DELETE FROM sam_reports WHERE guild_id = ? AND channel_id = ?")
+    let res = sqlx::query("DELETE FROM sam_reports WHERE guild_id = $1 AND channel_id = $2")
         .bind(guild_id as i64)
         .bind(channel_id as i64)
         .execute(pool)
@@ -480,11 +479,9 @@ pub async fn delete_channel_report(
     Ok(res.rows_affected() > 0)
 }
 
-/// Load each channel's baseline health score from roughly `days` ago (picking the most recent run
-/// at or before `now - days`, or falling back to the oldest run older than 24h when the server
-/// has fewer than `days` of history).
+/// Load each channel's baseline health score from roughly `days` ago.
 pub async fn baseline_channel_scores_days_ago(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     days: i64,
 ) -> sqlx::Result<HashMap<u64, i64>> {
@@ -495,7 +492,7 @@ pub async fn baseline_channel_scores_days_ago(
     let run_id: Option<(i64,)> = sqlx::query_as(
         r#"
         SELECT id FROM sam_appraisal_runs
-        WHERE guild_id = ? AND created_at <= ?
+        WHERE guild_id = $1 AND created_at <= $2
         ORDER BY created_at DESC, id DESC
         LIMIT 1
         "#,
@@ -514,7 +511,7 @@ pub async fn baseline_channel_scores_days_ago(
             let fallback: Option<(i64,)> = sqlx::query_as(
                 r#"
                 SELECT id FROM sam_appraisal_runs
-                WHERE guild_id = ? AND created_at <= ?
+                WHERE guild_id = $1 AND created_at <= $2
                 ORDER BY created_at ASC, id ASC
                 LIMIT 1
                 "#,
@@ -532,7 +529,7 @@ pub async fn baseline_channel_scores_days_ago(
     };
 
     let rows: Vec<(i64, i64)> =
-        sqlx::query_as("SELECT channel_id, health_score FROM sam_report_history WHERE run_id = ?")
+        sqlx::query_as("SELECT channel_id, health_score FROM sam_report_history WHERE run_id = $1")
             .bind(rid)
             .fetch_all(pool)
             .await?;

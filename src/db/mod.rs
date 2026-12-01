@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod channel_locks;
 pub mod graduations;
+pub mod import_sqlite;
 pub mod jobs;
 pub mod levels;
 pub mod moderation;
@@ -17,61 +18,119 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::Context;
-use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use chrono::Utc;
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use url::Url;
 
-/// Initialize the SQLite connection pool and run embedded migrations.
-pub async fn init_pool(database_url: &str) -> anyhow::Result<SqlitePool> {
-    let is_memory = database_url.contains(":memory:");
-
-    if !is_memory
-        && let Some(file_path) = extract_sqlite_file_path(database_url)
-        && let Some(parent) = Path::new(file_path).parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create DB directory {:?}", parent))?;
+/// Mask credentials in a `postgres://` URL before logging.
+pub fn redact_database_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut parsed) => {
+            if parsed.password().is_some() {
+                let _ = parsed.set_password(Some("***"));
+            }
+            parsed.to_string()
+        }
+        Err(_) => "[redacted-database-url]".to_string(),
     }
+}
 
-    let mut options = SqliteConnectOptions::from_str(database_url)
-        .with_context(|| format!("invalid DATABASE_URL: {database_url}"))?
-        .create_if_missing(true)
-        .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
+/// Initialize the PostgreSQL connection pool and run embedded migrations.
+/// Supports both local/Docker connections (`sslmode=disable` / `prefer`) and managed cloud
+/// PostgreSQL (`sslmode=require` / `verify-full`) automatically via `DATABASE_URL`.
+pub async fn init_pool(database_url: &str) -> anyhow::Result<PgPool> {
+    let options = PgConnectOptions::from_str(database_url)
+        .with_context(|| {
+            format!(
+                "invalid DATABASE_URL: {}",
+                redact_database_url(database_url)
+            )
+        })?
+        .application_name("wlm-discord-bot");
 
-    if !is_memory {
-        options = options.journal_mode(SqliteJournalMode::Wal);
-    }
-
-    let max_conns = if is_memory { 1 } else { 8 };
-    let pool = SqlitePoolOptions::new()
-        .max_connections(max_conns)
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .idle_timeout(Duration::from_secs(300))
+        .test_before_acquire(true)
         .connect_with(options)
         .await
-        .context("failed to connect to SQLite database")?;
+        .context("failed to connect to PostgreSQL database")?;
 
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await
-        .context("failed to run SQLite database migrations")?;
+        .context("failed to run PostgreSQL database migrations")?;
 
     Ok(pool)
 }
 
-/// Safely create a consistent, sanitized standalone SQLite snapshot (works cleanly under WAL mode).
-/// Live authentication `sessions` rows are securely purged from the snapshot so raw session tokens
-/// never leave the server inside downloaded backups.
-pub async fn create_online_backup(pool: &SqlitePool, dest_path: &Path) -> anyhow::Result<()> {
-    let path_str = dest_path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("Backup destination path is not valid UTF-8"))?;
-    sqlx::query("VACUUM INTO ?")
-        .persistent(false)
-        .bind(path_str)
-        .execute(pool)
+/// Consistent, sanitized logical JSON backup executed inside a single `REPEATABLE READ`
+/// read-only PostgreSQL transaction. Live authentication `sessions` rows are intentionally
+/// omitted so raw session tokens never leave the server inside downloaded backups.
+const BACKUP_TABLES: &[&str] = &[
+    "users",
+    "level_role_rewards",
+    "activity",
+    "graduation_queue",
+    "warnings",
+    "moderation_logs",
+    "member_notes",
+    "channel_locks",
+    "tomato_stats",
+    "tomato_inventory",
+    "sam_reports",
+    "sam_appraisal_runs",
+    "sam_report_history",
+    "guild_settings",
+    "scheduled_job_runs",
+    "qa_settings",
+    "qa_categories",
+    "qa_tags",
+    "qa_questions",
+    "qa_question_tags",
+    "qa_answers",
+    "qa_votes",
+    "qa_escalation_log",
+    "qa_xp_awards",
+];
+
+pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
         .await
-        .context("SQLite VACUUM INTO backup failed")?;
+        .context("failed to start repeatable-read backup transaction")?;
+
+    let mut tables = serde_json::Map::new();
+    for &table in BACKUP_TABLES {
+        // Every table name comes from the static allowlist `BACKUP_TABLES` above.
+        let sql = format!(
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM \"{table}\" t"
+        );
+        let raw_json: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&mut *tx)
+            .await
+            .with_context(|| format!("failed to export table `{table}`"))?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw_json).unwrap_or_else(|_| serde_json::Value::Array(vec![]));
+        tables.insert(table.to_string(), parsed);
+    }
+
+    tx.commit().await?;
+
+    let payload = serde_json::json!({
+        "format": "wlm-discord-bot-postgres-backup-v1",
+        "exported_at": Utc::now().to_rfc3339(),
+        "sessions_excluded": true,
+        "tables": tables,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload)?;
+    tokio::fs::write(dest_path, &bytes)
+        .await
+        .with_context(|| format!("failed to write backup file {:?}", dest_path))?;
 
     #[cfg(unix)]
     {
@@ -79,36 +138,5 @@ pub async fn create_online_backup(pool: &SqlitePool, dest_path: &Path) -> anyhow
         let _ = tokio::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600)).await;
     }
 
-    // Open the generated snapshot and securely scrub live auth sessions so tokens cannot leak.
-    let snap_opts = SqliteConnectOptions::new()
-        .filename(dest_path)
-        .create_if_missing(false);
-    let snap_pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(snap_opts)
-        .await
-        .context("failed to open SQLite backup snapshot for sanitization")?;
-    sqlx::query("PRAGMA secure_delete = ON")
-        .execute(&snap_pool)
-        .await
-        .context("failed to enable secure_delete on backup snapshot")?;
-    sqlx::query("DELETE FROM sessions")
-        .execute(&snap_pool)
-        .await
-        .context("failed to scrub sessions table from backup snapshot")?;
-    snap_pool.close().await;
-
     Ok(())
-}
-
-fn extract_sqlite_file_path(url: &str) -> Option<&str> {
-    let stripped = url
-        .strip_prefix("sqlite://")
-        .or_else(|| url.strip_prefix("sqlite:"))?;
-    let path = stripped.split('?').next()?;
-    if path.is_empty() || path == ":memory:" {
-        None
-    } else {
-        Some(path)
-    }
 }

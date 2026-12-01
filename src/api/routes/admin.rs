@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
@@ -176,16 +176,12 @@ impl Drop for TempBackupFile {
     }
 }
 
-async fn create_private_backup_dir(database_url: &str) -> std::io::Result<PathBuf> {
-    let base = database_url
-        .strip_prefix("sqlite://")
-        .or_else(|| database_url.strip_prefix("sqlite:"))
-        .and_then(|s| s.split('?').next())
-        .filter(|p| !p.is_empty() && *p != ":memory:")
-        .and_then(|p| Path::new(p).parent())
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+async fn create_private_backup_dir(log_dir: &str) -> std::io::Result<PathBuf> {
+    let base = if !log_dir.trim().is_empty() {
+        PathBuf::from(log_dir)
+    } else {
+        std::env::temp_dir()
+    };
 
     let staging = base.join(".wlm-backups-tmp");
     tokio::fs::create_dir_all(&staging).await?;
@@ -197,7 +193,8 @@ async fn create_private_backup_dir(database_url: &str) -> std::io::Result<PathBu
     Ok(staging)
 }
 
-/// Stream a consistent, session-scrubbed standalone SQLite backup created online via `VACUUM INTO` (Admin only, POST + CSRF).
+/// Stream a consistent, session-scrubbed logical PostgreSQL JSON backup created inside a
+/// `REPEATABLE READ` read-only transaction (Admin only, POST + CSRF).
 pub async fn download_sqlite_backup(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
@@ -210,27 +207,27 @@ pub async fn download_sqlite_backup(
         ));
     };
 
-    let staging_dir = create_private_backup_dir(&state.config.database_url)
+    let staging_dir = create_private_backup_dir(&state.config.log_dir)
         .await
         .map_err(|err| {
-            error!(error = %err, "Failed to create private SQLite backup staging directory");
+            error!(error = %err, "Failed to create private backup staging directory");
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to prepare SQLite backup staging directory.",
+                "Failed to prepare database backup staging directory.",
             )
         })?;
 
     let nonce: u64 = rand::random();
     let temp_guard = TempBackupFile(staging_dir.join(format!(
-        "wlm-backup-{}-{nonce:x}.db",
+        "wlm-backup-{}-{nonce:x}.json",
         Utc::now().format("%Y%m%dT%H%M%SZ")
     )));
 
     if let Err(err) = db::create_online_backup(&state.pool, &temp_guard.0).await {
-        error!(error = %err, "SQLite online backup failed");
+        error!(error = %err, "PostgreSQL online backup failed");
         return Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to generate SQLite database snapshot.",
+            "Failed to generate PostgreSQL database snapshot.",
         ));
     }
 
@@ -252,12 +249,12 @@ pub async fn download_sqlite_backup(
             None,
             None,
             staff_uid,
-            &format!("Downloaded sanitized SQLite backup ({file_len} bytes)"),
+            &format!("Downloaded sanitized PostgreSQL backup ({file_len} bytes)"),
         )
         .await;
     }
 
-    info!(by = %staff.username, bytes = file_len, "Admin streaming sanitized online SQLite backup");
+    info!(by = %staff.username, bytes = file_len, "Admin streaming sanitized online PostgreSQL backup");
 
     // Move `temp_guard` into the streaming state so the staging file is deleted synchronously on Drop
     // whether the download completes normally, errors, or is cancelled mid-stream.
@@ -276,14 +273,14 @@ pub async fn download_sqlite_backup(
     );
 
     let filename = format!(
-        "attachment; filename=\"wlm-bot-backup-{}.db\"",
+        "attachment; filename=\"wlm-bot-backup-{}.json\"",
         Utc::now().format("%Y%m%d-%H%M%S")
     );
     let mut resp = Response::new(Body::from_stream(chunk_stream));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/vnd.sqlite3"),
+        HeaderValue::from_static("application/json"),
     );
     if let Ok(cd) = HeaderValue::from_str(&filename) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);

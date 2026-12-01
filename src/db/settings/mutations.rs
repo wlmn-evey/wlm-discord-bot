@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use super::{
     GuildSettingsRow, get_guild_settings, normalize_sam_digest_cadence, parse_id_json_list,
@@ -8,7 +8,7 @@ use super::{
 
 /// Persist the auto-created or admin-selected `🍅 Splatted` role ID without disturbing other fields.
 pub async fn set_tomato_splatted_role_id(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     role_id: Option<u64>,
     mark_cleared: bool,
@@ -16,8 +16,9 @@ pub async fn set_tomato_splatted_role_id(
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
-        INSERT OR IGNORE INTO guild_settings (guild_id, level_up_announcements, updated_at)
-        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES ($1, TRUE, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
         "#,
     )
     .bind(guild_id as i64)
@@ -25,7 +26,7 @@ pub async fn set_tomato_splatted_role_id(
     .await?;
 
     let (raw_cleared,): (Option<String>,) =
-        sqlx::query_as("SELECT cleared_fields FROM guild_settings WHERE guild_id = ?")
+        sqlx::query_as("SELECT cleared_fields FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
             .bind(guild_id as i64)
             .fetch_one(&mut *tx)
             .await?;
@@ -46,10 +47,10 @@ pub async fn set_tomato_splatted_role_id(
     sqlx::query(
         r#"
         UPDATE guild_settings
-        SET tomato_splatted_role_id = ?,
-            cleared_fields = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE guild_id = ?
+        SET tomato_splatted_role_id = $1,
+            cleared_fields = $2,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $3
         "#,
     )
     .bind(role_id.map(|id| id as i64))
@@ -63,7 +64,7 @@ pub async fn set_tomato_splatted_role_id(
 
 /// Atomically update only the level-up announcement toggle and channel (preserving other settings).
 pub async fn update_level_up_settings(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     announcements: bool,
     channel_id: Option<u64>,
@@ -71,8 +72,9 @@ pub async fn update_level_up_settings(
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
-        INSERT OR IGNORE INTO guild_settings (guild_id, level_up_announcements, updated_at)
-        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES ($1, TRUE, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
         "#,
     )
     .bind(guild_id as i64)
@@ -80,7 +82,7 @@ pub async fn update_level_up_settings(
     .await?;
 
     let (raw_cleared,): (Option<String>,) =
-        sqlx::query_as("SELECT cleared_fields FROM guild_settings WHERE guild_id = ?")
+        sqlx::query_as("SELECT cleared_fields FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
             .bind(guild_id as i64)
             .fetch_one(&mut *tx)
             .await?;
@@ -101,11 +103,11 @@ pub async fn update_level_up_settings(
     sqlx::query(
         r#"
         UPDATE guild_settings
-        SET level_up_announcements = ?,
-            level_up_channel_id = ?,
-            cleared_fields = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE guild_id = ?
+        SET level_up_announcements = $1,
+            level_up_channel_id = $2,
+            cleared_fields = $3,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $4
         "#,
     )
     .bind(announcements)
@@ -124,7 +126,7 @@ pub async fn update_level_up_settings(
 /// Atomically update only the SAM automated digest channel and cadence without disturbing
 /// other guild settings.
 pub async fn update_sam_digest_settings(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     report_channel_id: Option<u64>,
     cadence: &str,
@@ -133,8 +135,9 @@ pub async fn update_sam_digest_settings(
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
-        INSERT OR IGNORE INTO guild_settings (guild_id, level_up_announcements, updated_at)
-        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES ($1, TRUE, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
         "#,
     )
     .bind(guild_id as i64)
@@ -144,10 +147,10 @@ pub async fn update_sam_digest_settings(
     sqlx::query(
         r#"
         UPDATE guild_settings
-        SET sam_report_channel_id = ?,
-            sam_digest_cadence = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE guild_id = ?
+        SET sam_report_channel_id = $1,
+            sam_digest_cadence = $2,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $3
         "#,
     )
     .bind(report_channel_id.map(|id| id as i64))
@@ -178,7 +181,7 @@ pub struct SamExclusionMutation {
 /// Atomically add or remove a single channel/category ID from SAM exclusions without modifying
 /// any other guild settings columns or `cleared_fields`.
 pub async fn mutate_sam_exclusion(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     target: SamExclusionTarget,
     target_id: u64,
@@ -187,8 +190,8 @@ pub async fn mutate_sam_exclusion(
     mutate_exclusion_columns(
         pool,
         guild_id,
-        "SELECT sam_excluded_channel_ids, sam_excluded_category_ids FROM guild_settings WHERE guild_id = ?",
-        "UPDATE guild_settings SET sam_excluded_channel_ids = ?, sam_excluded_category_ids = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE guild_id = ?",
+        "SELECT sam_excluded_channel_ids, sam_excluded_category_ids FROM guild_settings WHERE guild_id = $1 FOR UPDATE",
+        "UPDATE guild_settings SET sam_excluded_channel_ids = $1, sam_excluded_category_ids = $2, updated_at = utc_now_iso() WHERE guild_id = $3",
         target,
         target_id,
         add,
@@ -199,7 +202,7 @@ pub async fn mutate_sam_exclusion(
 /// Atomically add or remove a single channel/category ID from XP exclusions without modifying
 /// any other guild settings columns or `cleared_fields`.
 pub async fn mutate_xp_exclusion(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     target: SamExclusionTarget,
     target_id: u64,
@@ -208,8 +211,8 @@ pub async fn mutate_xp_exclusion(
     mutate_exclusion_columns(
         pool,
         guild_id,
-        "SELECT xp_excluded_channel_ids, xp_excluded_category_ids FROM guild_settings WHERE guild_id = ?",
-        "UPDATE guild_settings SET xp_excluded_channel_ids = ?, xp_excluded_category_ids = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE guild_id = ?",
+        "SELECT xp_excluded_channel_ids, xp_excluded_category_ids FROM guild_settings WHERE guild_id = $1 FOR UPDATE",
+        "UPDATE guild_settings SET xp_excluded_channel_ids = $1, xp_excluded_category_ids = $2, updated_at = utc_now_iso() WHERE guild_id = $3",
         target,
         target_id,
         add,
@@ -218,7 +221,7 @@ pub async fn mutate_xp_exclusion(
 }
 
 async fn mutate_exclusion_columns(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     select_sql: &'static str,
     update_sql: &'static str,
@@ -230,8 +233,9 @@ async fn mutate_exclusion_columns(
 
     sqlx::query(
         r#"
-        INSERT OR IGNORE INTO guild_settings (guild_id, level_up_announcements, updated_at)
-        VALUES (?, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES ($1, TRUE, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
         "#,
     )
     .bind(guild_id as i64)

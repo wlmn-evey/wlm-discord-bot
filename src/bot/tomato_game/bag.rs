@@ -33,7 +33,7 @@ pub(super) struct BagButtons {
 }
 
 pub(super) async fn render_bag_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     uid: u64,
     display_name: &str,
     avatar_url: &str,

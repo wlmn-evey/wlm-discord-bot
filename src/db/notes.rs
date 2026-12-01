@@ -1,5 +1,5 @@
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::serde_snowflake;
 
@@ -18,7 +18,7 @@ pub struct MemberNoteRow {
 }
 
 pub async fn add_note(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     user_id: u64,
     author_id: u64,
@@ -28,7 +28,7 @@ pub async fn add_note(
     sqlx::query_as(
         r#"
         INSERT INTO member_notes (guild_id, user_id, author_id, author_name, content)
-        VALUES (?, ?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4, $5)
         RETURNING id, guild_id, user_id, author_id, author_name, content, created_at
         "#,
     )
@@ -42,7 +42,7 @@ pub async fn add_note(
 }
 
 pub async fn list_notes(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     user_id: u64,
     limit: i64,
@@ -52,9 +52,9 @@ pub async fn list_notes(
         r#"
         SELECT id, guild_id, user_id, author_id, author_name, content, created_at
         FROM member_notes
-        WHERE guild_id = ? AND user_id = ?
+        WHERE guild_id = $1 AND user_id = $2
         ORDER BY created_at DESC, id DESC
-        LIMIT ? OFFSET ?
+        LIMIT $3 OFFSET $4
         "#,
     )
     .bind(guild_id as i64)
@@ -65,9 +65,9 @@ pub async fn list_notes(
     .await
 }
 
-pub async fn count_notes(pool: &SqlitePool, guild_id: u64, user_id: u64) -> sqlx::Result<i64> {
+pub async fn count_notes(pool: &PgPool, guild_id: u64, user_id: u64) -> sqlx::Result<i64> {
     let (count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM member_notes WHERE guild_id = ? AND user_id = ?")
+        sqlx::query_as("SELECT COUNT(*) FROM member_notes WHERE guild_id = $1 AND user_id = $2")
             .bind(guild_id as i64)
             .bind(user_id as i64)
             .fetch_one(pool)
@@ -76,7 +76,7 @@ pub async fn count_notes(pool: &SqlitePool, guild_id: u64, user_id: u64) -> sqlx
 }
 
 pub async fn get_note_by_id(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     note_id: i64,
 ) -> sqlx::Result<Option<MemberNoteRow>> {
@@ -84,7 +84,7 @@ pub async fn get_note_by_id(
         r#"
         SELECT id, guild_id, user_id, author_id, author_name, content, created_at
         FROM member_notes
-        WHERE id = ? AND guild_id = ?
+        WHERE id = $1 AND guild_id = $2
         "#,
     )
     .bind(note_id)
@@ -94,14 +94,14 @@ pub async fn get_note_by_id(
 }
 
 pub async fn delete_note(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     note_id: i64,
 ) -> sqlx::Result<Option<MemberNoteRow>> {
     sqlx::query_as(
         r#"
         DELETE FROM member_notes
-        WHERE id = ? AND guild_id = ?
+        WHERE id = $1 AND guild_id = $2
         RETURNING id, guild_id, user_id, author_id, author_name, content, created_at
         "#,
     )
@@ -112,7 +112,7 @@ pub async fn delete_note(
 }
 
 pub async fn delete_note_for_user(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     user_id: u64,
     note_id: i64,
@@ -120,7 +120,7 @@ pub async fn delete_note_for_user(
     sqlx::query_as(
         r#"
         DELETE FROM member_notes
-        WHERE id = ? AND guild_id = ? AND user_id = ?
+        WHERE id = $1 AND guild_id = $2 AND user_id = $3
         RETURNING id, guild_id, user_id, author_id, author_name, content, created_at
         "#,
     )
@@ -133,7 +133,7 @@ pub async fn delete_note_for_user(
 
 /// List recent staff notes across a guild for `/delnote` autocomplete.
 pub async fn list_recent_guild_notes(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     search: Option<&str>,
     limit: i64,
@@ -143,19 +143,16 @@ pub async fn list_recent_guild_notes(
         r#"
         SELECT id, guild_id, user_id, author_id, author_name, content, created_at
         FROM member_notes
-        WHERE guild_id = ?
-          AND (? IS NULL
-               OR CAST(id AS TEXT) LIKE '%' || ? || '%'
-               OR LOWER(content) LIKE '%' || LOWER(?) || '%'
-               OR LOWER(author_name) LIKE '%' || LOWER(?) || '%')
+        WHERE guild_id = $1
+          AND ($2::text IS NULL
+               OR CAST(id AS TEXT) LIKE '%' || $2 || '%'
+               OR LOWER(content) LIKE '%' || LOWER($2) || '%'
+               OR LOWER(author_name) LIKE '%' || LOWER($2) || '%')
         ORDER BY created_at DESC, id DESC
-        LIMIT ?
+        LIMIT $3
         "#,
     )
     .bind(guild_id as i64)
-    .bind(q)
-    .bind(q)
-    .bind(q)
     .bind(q)
     .bind(limit.clamp(1, 50))
     .fetch_all(pool)

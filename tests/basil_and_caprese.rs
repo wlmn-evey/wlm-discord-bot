@@ -1,4 +1,7 @@
+mod common;
+
 use chrono::{Duration, Utc};
+use common::test_pool;
 use wlm_discord_bot::bot::all_commands;
 use wlm_discord_bot::db;
 use wlm_discord_bot::db::tomato::{
@@ -6,12 +9,6 @@ use wlm_discord_bot::db::tomato::{
     BASIL_WIPE_BONUS_COINS, BasilGarnishResult, CAPRESE_CHEF_COINS, CAPRESE_SALAD_COINS,
     ITEM_FRESH_BASIL, TomatoPlayMode, TomatoStatField,
 };
-
-async fn test_pool() -> sqlx::SqlitePool {
-    db::init_pool("sqlite::memory:")
-        .await
-        .expect("init sqlite memory pool")
-}
 
 #[tokio::test]
 async fn play_modes_basil_only_and_activity_drops_work() {

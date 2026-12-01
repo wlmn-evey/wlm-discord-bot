@@ -37,7 +37,7 @@ struct XpBoardControls<'a> {
 }
 
 async fn render_xp_leaderboard<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     caller_uid: u64,
     member_names: &HashMap<i64, String>,

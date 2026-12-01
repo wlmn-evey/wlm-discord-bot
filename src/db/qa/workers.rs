@@ -1,4 +1,5 @@
-use sqlx::SqlitePool;
+use chrono::{Duration, Utc};
+use sqlx::PgPool;
 
 use super::{QaEscalationLogRow, QaQuestionRow, QaResult, QaSettingsRow};
 use crate::db::levels::{MAX_USER_XP, XpAdjustment, level_for_total_xp};
@@ -30,13 +31,15 @@ pub struct XpCandidate {
 
 /// Find approved unanswered questions older than `min_age_hours` whose `escalation_level < target_level`.
 pub async fn find_stale_unanswered_questions(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     min_age_hours: i64,
     target_level: i64,
     limit: i64,
 ) -> QaResult<Vec<QaQuestionRow>> {
-    let modifier = format!("-{} hours", min_age_hours.max(1));
+    let cutoff = (Utc::now() - Duration::hours(min_age_hours.max(1)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let rows: Vec<QaQuestionRow> = sqlx::query_as(
         r#"
         SELECT
@@ -45,7 +48,7 @@ pub async fn find_stale_unanswered_questions(
             q.category_id,
             c.name AS category_name,
             q.author_id,
-            CAST(q.show_author_name AS BOOLEAN) AS show_author_name,
+            q.show_author_name,
             q.title,
             q.body,
             q.status,
@@ -67,18 +70,18 @@ pub async fn find_stale_unanswered_questions(
             q.updated_at
         FROM qa_questions q
         INNER JOIN qa_categories c ON c.id = q.category_id
-        WHERE q.guild_id = ?
+        WHERE q.guild_id = $1
           AND q.status = 'approved'
           AND q.answer_count = 0
-          AND q.escalation_level < ?
-          AND q.created_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)
+          AND q.escalation_level < $2
+          AND q.created_at <= $3
         ORDER BY q.created_at ASC, q.id ASC
-        LIMIT ?
+        LIMIT $4
         "#,
     )
     .bind(guild_id as i64)
     .bind(target_level)
-    .bind(&modifier)
+    .bind(&cutoff)
     .bind(limit.clamp(1, 50))
     .fetch_all(pool)
     .await?;
@@ -89,7 +92,7 @@ pub async fn find_stale_unanswered_questions(
 /// Atomically advance a question's `escalation_level` and append an immutable audit row to
 /// `qa_escalation_log`.
 pub async fn record_escalation(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     question_id: i64,
     level: i64,
@@ -101,15 +104,14 @@ pub async fn record_escalation(
     let updated = sqlx::query(
         r#"
         UPDATE qa_questions
-        SET escalation_level = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE id = ? AND guild_id = ? AND escalation_level < ?
+        SET escalation_level = $1,
+            updated_at = utc_now_iso()
+        WHERE id = $2 AND guild_id = $3 AND escalation_level < $1
         "#,
     )
     .bind(level)
     .bind(question_id)
     .bind(guild_id as i64)
-    .bind(level)
     .execute(&mut *tx)
     .await?;
 
@@ -121,7 +123,7 @@ pub async fn record_escalation(
     sqlx::query(
         r#"
         INSERT INTO qa_escalation_log (question_id, guild_id, level, action, detail)
-        VALUES (?, ?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4, $5)
         "#,
     )
     .bind(question_id)
@@ -137,7 +139,7 @@ pub async fn record_escalation(
 }
 
 pub async fn list_escalation_logs(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     question_id: i64,
 ) -> QaResult<Vec<QaEscalationLogRow>> {
@@ -145,7 +147,7 @@ pub async fn list_escalation_logs(
         r#"
         SELECT id, question_id, guild_id, level, action, detail, created_at
         FROM qa_escalation_log
-        WHERE guild_id = ? AND question_id = ?
+        WHERE guild_id = $1 AND question_id = $2
         ORDER BY created_at DESC, id DESC
         "#,
     )
@@ -158,7 +160,7 @@ pub async fn list_escalation_logs(
 
 /// Discover all eligible Q&A XP awards that have not yet been granted for `guild_id`.
 pub async fn list_xp_candidates(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     cfg: &QaSettingsRow,
 ) -> QaResult<Vec<XpCandidate>> {
@@ -167,14 +169,13 @@ pub async fn list_xp_candidates(
         return Ok(out);
     }
 
-    // 1. Accepted answers not yet awarded.
     let accepted: Vec<(i64, i64)> = sqlx::query_as(
         r#"
         SELECT a.id, a.author_id
         FROM qa_answers a
-        WHERE a.guild_id = ?
+        WHERE a.guild_id = $1
           AND a.status = 'approved'
-          AND a.is_accepted = 1
+          AND a.is_accepted = TRUE
           AND NOT EXISTS (
               SELECT 1 FROM qa_xp_awards x
               WHERE x.guild_id = a.guild_id
@@ -199,14 +200,13 @@ pub async fn list_xp_candidates(
         }
     }
 
-    // 2. Highly-voted approved questions.
     let questions: Vec<(i64, i64)> = sqlx::query_as(
         r#"
         SELECT q.id, q.author_id
         FROM qa_questions q
-        WHERE q.guild_id = ?
+        WHERE q.guild_id = $1
           AND q.status IN ('approved', 'closed')
-          AND q.vote_score >= ?
+          AND q.vote_score >= $2
           AND NOT EXISTS (
               SELECT 1 FROM qa_xp_awards x
               WHERE x.guild_id = q.guild_id
@@ -232,14 +232,13 @@ pub async fn list_xp_candidates(
         }
     }
 
-    // 3. Highly-voted approved answers.
     let answers: Vec<(i64, i64)> = sqlx::query_as(
         r#"
         SELECT a.id, a.author_id
         FROM qa_answers a
-        WHERE a.guild_id = ?
+        WHERE a.guild_id = $1
           AND a.status = 'approved'
-          AND a.vote_score >= ?
+          AND a.vote_score >= $2
           AND NOT EXISTS (
               SELECT 1 FROM qa_xp_awards x
               WHERE x.guild_id = a.guild_id
@@ -268,10 +267,9 @@ pub async fn list_xp_candidates(
     Ok(out)
 }
 
-/// Idempotently record a Q&A XP award and grant the XP in the same SQLite transaction.
-/// Returns `Ok(Some(XpAdjustment))` when newly granted, or `Ok(None)` if already awarded.
+/// Idempotently record a Q&A XP award and grant the XP in the same PostgreSQL transaction.
 pub async fn record_xp_award_and_grant(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     candidate: &XpCandidate,
 ) -> QaResult<Option<XpAdjustment>> {
@@ -279,8 +277,9 @@ pub async fn record_xp_award_and_grant(
 
     let inserted = sqlx::query(
         r#"
-        INSERT OR IGNORE INTO qa_xp_awards (guild_id, user_id, award_kind, target_id, xp_amount)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO qa_xp_awards (guild_id, user_id, award_kind, target_id, xp_amount)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (guild_id, award_kind, target_id) DO NOTHING
         "#,
     )
     .bind(guild_id as i64)
@@ -296,18 +295,21 @@ pub async fn record_xp_award_and_grant(
         return Ok(None);
     }
 
-    sqlx::query("INSERT OR IGNORE INTO users (user_id, guild_id) VALUES (?, ?)")
-        .bind(candidate.user_id as i64)
-        .bind(guild_id as i64)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO users (user_id, guild_id) VALUES ($1, $2) ON CONFLICT (user_id, guild_id) DO NOTHING",
+    )
+    .bind(candidate.user_id as i64)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
 
-    let (old_xp, old_level): (i64, i64) =
-        sqlx::query_as("SELECT xp, level FROM users WHERE user_id = ? AND guild_id = ?")
-            .bind(candidate.user_id as i64)
-            .bind(guild_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (old_xp, old_level): (i64, i64) = sqlx::query_as(
+        "SELECT xp, level FROM users WHERE user_id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(candidate.user_id as i64)
+    .bind(guild_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let new_xp = old_xp
         .saturating_add(candidate.xp_amount.max(0))
@@ -317,10 +319,10 @@ pub async fn record_xp_award_and_grant(
     sqlx::query(
         r#"
         UPDATE users
-        SET xp = ?,
-            level = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND guild_id = ?
+        SET xp = $1,
+            level = $2,
+            updated_at = utc_now_iso()
+        WHERE user_id = $3 AND guild_id = $4
         "#,
     )
     .bind(new_xp)
@@ -341,13 +343,12 @@ pub async fn record_xp_award_and_grant(
 }
 
 /// Reconcile cached `vote_score` and `answer_count` columns against authoritative rows.
-/// Returns `(questions_fixed, answers_fixed)`.
-pub async fn reconcile_counters(pool: &SqlitePool, guild_id: u64) -> QaResult<(u64, u64)> {
+pub async fn reconcile_counters(pool: &PgPool, guild_id: u64) -> QaResult<(u64, u64)> {
     let q_res = sqlx::query(
         r#"
         UPDATE qa_questions
         SET vote_score = COALESCE(
-                (SELECT SUM(v.value) FROM qa_votes v
+                (SELECT SUM(v.value)::bigint FROM qa_votes v
                  WHERE v.target_type = 'question' AND v.target_id = qa_questions.id),
                 0
             ),
@@ -355,10 +356,10 @@ pub async fn reconcile_counters(pool: &SqlitePool, guild_id: u64) -> QaResult<(u
                 SELECT COUNT(*) FROM qa_answers a
                 WHERE a.question_id = qa_questions.id AND a.status = 'approved'
             )
-        WHERE guild_id = ?
+        WHERE guild_id = $1
           AND (
               vote_score != COALESCE(
-                  (SELECT SUM(v.value) FROM qa_votes v
+                  (SELECT SUM(v.value)::bigint FROM qa_votes v
                    WHERE v.target_type = 'question' AND v.target_id = qa_questions.id),
                   0
               )
@@ -377,13 +378,13 @@ pub async fn reconcile_counters(pool: &SqlitePool, guild_id: u64) -> QaResult<(u
         r#"
         UPDATE qa_answers
         SET vote_score = COALESCE(
-            (SELECT SUM(v.value) FROM qa_votes v
+            (SELECT SUM(v.value)::bigint FROM qa_votes v
              WHERE v.target_type = 'answer' AND v.target_id = qa_answers.id),
             0
         )
-        WHERE guild_id = ?
+        WHERE guild_id = $1
           AND vote_score != COALESCE(
-              (SELECT SUM(v.value) FROM qa_votes v
+              (SELECT SUM(v.value)::bigint FROM qa_votes v
                WHERE v.target_type = 'answer' AND v.target_id = qa_answers.id),
               0
           )

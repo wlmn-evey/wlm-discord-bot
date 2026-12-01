@@ -1,6 +1,6 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::serde_snowflake;
 
@@ -77,7 +77,7 @@ pub fn level_for_total_xp(total_xp: i64) -> i64 {
     }
 }
 
-/// Progress within the current level: `(xp_into_level, xp_required_for_level)`.
+/// Progress within the current level: `(level, xp_into_level, xp_required_for_level)`.
 pub fn level_progress(total_xp: i64) -> (i64, i64, i64) {
     let level = level_for_total_xp(total_xp);
     let floor = cumulative_xp_for_level(level);
@@ -86,21 +86,23 @@ pub fn level_progress(total_xp: i64) -> (i64, i64, i64) {
 }
 
 async fn ensure_user_row(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
     user_id: u64,
     guild_id: u64,
 ) -> sqlx::Result<()> {
-    sqlx::query("INSERT OR IGNORE INTO users (user_id, guild_id) VALUES (?, ?)")
-        .bind(user_id as i64)
-        .bind(guild_id as i64)
-        .execute(executor)
-        .await?;
+    sqlx::query(
+        "INSERT INTO users (user_id, guild_id) VALUES ($1, $2) ON CONFLICT (user_id, guild_id) DO NOTHING",
+    )
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .execute(executor)
+    .await?;
     Ok(())
 }
 
 /// Atomically award `xp_gain` if the user's 60-second cooldown has elapsed.
 pub async fn award_message_xp(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     guild_id: u64,
     xp_gain: i64,
@@ -110,7 +112,7 @@ pub async fn award_message_xp(
     ensure_user_row(&mut *tx, user_id, guild_id).await?;
 
     let (current_xp, current_level, last_xp_at): (i64, i64, Option<String>) = sqlx::query_as(
-        "SELECT xp, level, last_xp_at FROM users WHERE user_id = ? AND guild_id = ?",
+        "SELECT xp, level, last_xp_at FROM users WHERE user_id = $1 AND guild_id = $2 FOR UPDATE",
     )
     .bind(user_id as i64)
     .bind(guild_id as i64)
@@ -141,11 +143,11 @@ pub async fn award_message_xp(
     sqlx::query(
         r#"
         UPDATE users
-        SET xp = ?,
-            level = ?,
-            last_xp_at = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND guild_id = ?
+        SET xp = $1,
+            level = $2,
+            last_xp_at = $3,
+            updated_at = utc_now_iso()
+        WHERE user_id = $4 AND guild_id = $5
         "#,
     )
     .bind(new_xp)
@@ -168,7 +170,7 @@ pub async fn award_message_xp(
 
 /// Atomically set a user's exact XP (clamped to `0..=MAX_USER_XP`) and recalculate their level.
 pub async fn set_user_xp(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     guild_id: u64,
     target_xp: i64,
@@ -176,12 +178,13 @@ pub async fn set_user_xp(
     let mut tx = pool.begin().await?;
     ensure_user_row(&mut *tx, user_id, guild_id).await?;
 
-    let (old_xp, old_level): (i64, i64) =
-        sqlx::query_as("SELECT xp, level FROM users WHERE user_id = ? AND guild_id = ?")
-            .bind(user_id as i64)
-            .bind(guild_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (old_xp, old_level): (i64, i64) = sqlx::query_as(
+        "SELECT xp, level FROM users WHERE user_id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let new_xp = target_xp.clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
@@ -189,10 +192,10 @@ pub async fn set_user_xp(
     sqlx::query(
         r#"
         UPDATE users
-        SET xp = ?,
-            level = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND guild_id = ?
+        SET xp = $1,
+            level = $2,
+            updated_at = utc_now_iso()
+        WHERE user_id = $3 AND guild_id = $4
         "#,
     )
     .bind(new_xp)
@@ -213,7 +216,7 @@ pub async fn set_user_xp(
 
 /// Atomically add or subtract XP (clamped to `0..=MAX_USER_XP`) and recalculate the user's level.
 pub async fn adjust_user_xp(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     guild_id: u64,
     delta: i64,
@@ -221,12 +224,13 @@ pub async fn adjust_user_xp(
     let mut tx = pool.begin().await?;
     ensure_user_row(&mut *tx, user_id, guild_id).await?;
 
-    let (old_xp, old_level): (i64, i64) =
-        sqlx::query_as("SELECT xp, level FROM users WHERE user_id = ? AND guild_id = ?")
-            .bind(user_id as i64)
-            .bind(guild_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (old_xp, old_level): (i64, i64) = sqlx::query_as(
+        "SELECT xp, level FROM users WHERE user_id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let new_xp = old_xp.saturating_add(delta).clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
@@ -234,10 +238,10 @@ pub async fn adjust_user_xp(
     sqlx::query(
         r#"
         UPDATE users
-        SET xp = ?,
-            level = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND guild_id = ?
+        SET xp = $1,
+            level = $2,
+            updated_at = utc_now_iso()
+        WHERE user_id = $3 AND guild_id = $4
         "#,
     )
     .bind(new_xp)
@@ -258,18 +262,16 @@ pub async fn adjust_user_xp(
 
 /// Read-only lookup of a user profile (does not insert rows for unranked members/bots).
 pub async fn get_user(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     guild_id: u64,
 ) -> sqlx::Result<Option<UserProfileRow>> {
     sqlx::query_as(
         r#"
         SELECT
-            user_id, guild_id, xp, level,
-            CAST(is_approved AS BOOLEAN) AS is_approved,
-            notes, last_xp_at
+            user_id, guild_id, xp, level, is_approved, notes, last_xp_at
         FROM users
-        WHERE user_id = ? AND guild_id = ?
+        WHERE user_id = $1 AND guild_id = $2
         "#,
     )
     .bind(user_id as i64)
@@ -279,7 +281,7 @@ pub async fn get_user(
 }
 
 pub async fn get_or_create_user(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     guild_id: u64,
 ) -> sqlx::Result<UserProfileRow> {
@@ -291,7 +293,7 @@ pub async fn get_or_create_user(
 
 /// 1-based rank of a user within the guild ordered by XP descending (returns `None` if user has 0 XP).
 pub async fn get_user_rank(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     guild_id: u64,
 ) -> sqlx::Result<Option<i64>> {
@@ -303,10 +305,9 @@ pub async fn get_user_rank(
     }
 
     let (higher_count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM users WHERE guild_id = ? AND xp > 0 AND (xp > ? OR (xp = ? AND user_id < ?))",
+        "SELECT COUNT(*) FROM users WHERE guild_id = $1 AND xp > 0 AND (xp > $2 OR (xp = $2 AND user_id < $3))",
     )
     .bind(guild_id as i64)
-    .bind(profile.xp)
     .bind(profile.xp)
     .bind(user_id as i64)
     .fetch_one(pool)
@@ -315,9 +316,9 @@ pub async fn get_user_rank(
     Ok(Some(higher_count + 1))
 }
 
-pub async fn count_ranked_users(pool: &SqlitePool, guild_id: u64) -> sqlx::Result<i64> {
+pub async fn count_ranked_users(pool: &PgPool, guild_id: u64) -> sqlx::Result<i64> {
     let (count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM users WHERE guild_id = ? AND xp > 0")
+        sqlx::query_as("SELECT COUNT(*) FROM users WHERE guild_id = $1 AND xp > 0")
             .bind(guild_id as i64)
             .fetch_one(pool)
             .await?;
@@ -325,7 +326,7 @@ pub async fn count_ranked_users(pool: &SqlitePool, guild_id: u64) -> sqlx::Resul
 }
 
 pub async fn get_xp_leaderboard(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     limit: i64,
     offset: i64,
@@ -333,13 +334,11 @@ pub async fn get_xp_leaderboard(
     sqlx::query_as(
         r#"
         SELECT
-            user_id, guild_id, xp, level,
-            CAST(is_approved AS BOOLEAN) AS is_approved,
-            notes, last_xp_at
+            user_id, guild_id, xp, level, is_approved, notes, last_xp_at
         FROM users
-        WHERE guild_id = ? AND xp > 0
+        WHERE guild_id = $1 AND xp > 0
         ORDER BY xp DESC, user_id ASC
-        LIMIT ? OFFSET ?
+        LIMIT $2 OFFSET $3
         "#,
     )
     .bind(guild_id as i64)
@@ -350,7 +349,7 @@ pub async fn get_xp_leaderboard(
 }
 
 pub async fn set_user_approved(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     guild_id: u64,
     approved: bool,
@@ -359,9 +358,9 @@ pub async fn set_user_approved(
     sqlx::query(
         r#"
         UPDATE users
-        SET is_approved = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND guild_id = ?
+        SET is_approved = $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2 AND guild_id = $3
         "#,
     )
     .bind(approved)
@@ -373,7 +372,7 @@ pub async fn set_user_approved(
 }
 
 pub async fn append_user_note(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     guild_id: u64,
     moderator_tag: &str,
@@ -383,7 +382,7 @@ pub async fn append_user_note(
     ensure_user_row(&mut *tx, user_id, guild_id).await?;
 
     let (existing,): (String,) =
-        sqlx::query_as("SELECT notes FROM users WHERE user_id = ? AND guild_id = ?")
+        sqlx::query_as("SELECT notes FROM users WHERE user_id = $1 AND guild_id = $2 FOR UPDATE")
             .bind(user_id as i64)
             .bind(guild_id as i64)
             .fetch_one(&mut *tx)
@@ -400,9 +399,9 @@ pub async fn append_user_note(
     sqlx::query(
         r#"
         UPDATE users
-        SET notes = ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE user_id = ? AND guild_id = ?
+        SET notes = $1,
+            updated_at = utc_now_iso()
+        WHERE user_id = $2 AND guild_id = $3
         "#,
     )
     .bind(&updated)
@@ -428,7 +427,7 @@ pub struct LevelRoleRewardRow {
 
 /// Upsert a milestone level role reward (with optional Tomato Coin bonus).
 pub async fn upsert_level_role_reward(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     level: i64,
     role_id: u64,
@@ -437,10 +436,10 @@ pub async fn upsert_level_role_reward(
     sqlx::query(
         r#"
         INSERT INTO level_role_rewards (guild_id, level, role_id, bonus_coins)
-        VALUES (?, ?, ?, ?)
+        VALUES ($1, $2, $3, $4)
         ON CONFLICT(guild_id, level) DO UPDATE SET
-            role_id = excluded.role_id,
-            bonus_coins = excluded.bonus_coins
+            role_id = EXCLUDED.role_id,
+            bonus_coins = EXCLUDED.bonus_coins
         "#,
     )
     .bind(guild_id as i64)
@@ -454,11 +453,11 @@ pub async fn upsert_level_role_reward(
 
 /// Delete a configured milestone level reward. Returns `true` if one existed.
 pub async fn delete_level_role_reward(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     level: i64,
 ) -> sqlx::Result<bool> {
-    let res = sqlx::query("DELETE FROM level_role_rewards WHERE guild_id = ? AND level = ?")
+    let res = sqlx::query("DELETE FROM level_role_rewards WHERE guild_id = $1 AND level = $2")
         .bind(guild_id as i64)
         .bind(level)
         .execute(pool)
@@ -468,14 +467,14 @@ pub async fn delete_level_role_reward(
 
 /// List all milestone level role rewards for a guild ordered by level ascending.
 pub async fn list_level_role_rewards(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
 ) -> sqlx::Result<Vec<LevelRoleRewardRow>> {
     sqlx::query_as(
         r#"
         SELECT guild_id, level, role_id, bonus_coins, created_at
         FROM level_role_rewards
-        WHERE guild_id = ?
+        WHERE guild_id = $1
         ORDER BY level ASC
         "#,
     )
@@ -486,7 +485,7 @@ pub async fn list_level_role_rewards(
 
 /// List milestone rewards crossed when leveling from `old_level` to `new_level` (exclusive..=inclusive).
 pub async fn get_level_rewards_in_range(
-    pool: &SqlitePool,
+    pool: &PgPool,
     guild_id: u64,
     old_level: i64,
     new_level: i64,
@@ -498,7 +497,7 @@ pub async fn get_level_rewards_in_range(
         r#"
         SELECT guild_id, level, role_id, bonus_coins, created_at
         FROM level_role_rewards
-        WHERE guild_id = ? AND level > ? AND level <= ?
+        WHERE guild_id = $1 AND level > $2 AND level <= $3
         ORDER BY level ASC
         "#,
     )
@@ -511,7 +510,7 @@ pub async fn get_level_rewards_in_range(
 
 /// Return `(target_rank, xp_gap)` for the member ranked directly ahead of `user_id`, if any.
 pub async fn get_xp_gap_to_next_rank(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: u64,
     guild_id: u64,
 ) -> sqlx::Result<Option<(i64, i64)>> {
@@ -528,13 +527,12 @@ pub async fn get_xp_gap_to_next_rank(
         r#"
         SELECT xp
         FROM users
-        WHERE guild_id = ? AND xp > 0 AND (xp > ? OR (xp = ? AND user_id < ?))
+        WHERE guild_id = $1 AND xp > 0 AND (xp > $2 OR (xp = $2 AND user_id < $3))
         ORDER BY xp ASC, user_id DESC
         LIMIT 1
         "#,
     )
     .bind(guild_id as i64)
-    .bind(profile.xp)
     .bind(profile.xp)
     .bind(user_id as i64)
     .fetch_optional(pool)

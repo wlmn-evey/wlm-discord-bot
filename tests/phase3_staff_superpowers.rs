@@ -1,8 +1,11 @@
+mod common;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use chrono::{Duration, Utc};
 use tower::ServiceExt;
 
+use common::test_pool as setup_test_pool;
 use wlm_discord_bot::api;
 use wlm_discord_bot::bot::all_commands;
 use wlm_discord_bot::config::AppConfig;
@@ -13,13 +16,7 @@ use wlm_discord_bot::db::sam::UpsertSamReport;
 use wlm_discord_bot::db::warnings::FlagType;
 use wlm_discord_bot::state::AppState;
 
-async fn setup_test_pool() -> sqlx::SqlitePool {
-    db::init_pool("sqlite::memory:")
-        .await
-        .expect("init in-memory sqlite pool")
-}
-
-fn build_local_admin_state(pool: sqlx::SqlitePool) -> AppState {
+fn build_local_admin_state(pool: sqlx::PgPool) -> AppState {
     let mut cfg = AppConfig::from_map(&std::collections::HashMap::new());
     cfg.guild_id = Some(999_001);
     cfg.dashboard_allow_unauthenticated_local = true;
@@ -197,7 +194,7 @@ async fn sam_7d_baseline_and_digest_config_api_round_trip() {
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
     let old_run: (i64,) = sqlx::query_as(
-        "INSERT INTO sam_appraisal_runs (guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at) VALUES (?, 1, 90.0, 0, 'test', ?) RETURNING id",
+        "INSERT INTO sam_appraisal_runs (guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at) VALUES ($1, 1, 90.0, 0, 'test', $2) RETURNING id",
     )
     .bind(gid as i64)
     .bind(&old_ts)
@@ -205,7 +202,7 @@ async fn sam_7d_baseline_and_digest_config_api_round_trip() {
     .await
     .expect("insert old run");
     sqlx::query(
-        "INSERT INTO sam_report_history (run_id, guild_id, channel_id, channel_name, category_name, health_score, message_count_14d, moderation_actions_14d, is_underutilized, recorded_at) VALUES (?, ?, 4242, 'general', 'Community', 90, 50, 0, 0, ?)",
+        "INSERT INTO sam_report_history (run_id, guild_id, channel_id, channel_name, category_name, health_score, message_count_14d, moderation_actions_14d, is_underutilized, recorded_at) VALUES ($1, $2, 4242, 'general', 'Community', 90, 50, 0, FALSE, $3)",
     )
     .bind(old_run.0)
     .bind(gid as i64)

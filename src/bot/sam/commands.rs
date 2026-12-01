@@ -86,7 +86,7 @@ struct SamReportControls<'a> {
 }
 
 async fn render_sam_report_card<'a>(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     guild_id: GuildId,
     view: SamReportView,
     page: usize,
