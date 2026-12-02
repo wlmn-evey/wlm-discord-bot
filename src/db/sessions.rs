@@ -15,6 +15,8 @@ pub struct SessionRow {
     pub is_admin: bool,
     pub is_moderator: bool,
     pub is_welcome_wagon: bool,
+    pub is_guild_member: bool,
+    pub session_scope: String,
     pub created_at: String,
     pub last_seen_at: Option<String>,
     pub user_agent: Option<String>,
@@ -33,6 +35,8 @@ pub struct PublicSessionDto {
     pub is_admin: bool,
     pub is_moderator: bool,
     pub is_welcome_wagon: bool,
+    pub is_guild_member: bool,
+    pub session_scope: String,
     pub created_at: String,
     pub last_seen_at: Option<String>,
     pub expires_at: String,
@@ -50,19 +54,26 @@ pub struct NewSession<'a> {
     pub is_admin: bool,
     pub is_moderator: bool,
     pub is_welcome_wagon: bool,
+    pub is_guild_member: bool,
+    pub session_scope: &'a str,
     pub user_agent: Option<&'a str>,
     pub expires_at: DateTime<Utc>,
 }
 
 pub async fn create_session(pool: &PgPool, session: &NewSession<'_>) -> sqlx::Result<()> {
     let now_str = Utc::now().to_rfc3339();
+    let scope = match session.session_scope {
+        "member" => "member",
+        _ => "staff",
+    };
     sqlx::query(
         r#"
         INSERT INTO sessions (
             id, public_id, user_id, username, display_name, avatar_url,
-            is_admin, is_moderator, is_welcome_wagon, last_seen_at, user_agent, expires_at
+            is_admin, is_moderator, is_welcome_wagon, is_guild_member, session_scope,
+            last_seen_at, user_agent, expires_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         "#,
     )
     .bind(session.id)
@@ -74,6 +85,8 @@ pub async fn create_session(pool: &PgPool, session: &NewSession<'_>) -> sqlx::Re
     .bind(session.is_admin)
     .bind(session.is_moderator)
     .bind(session.is_welcome_wagon)
+    .bind(session.is_guild_member)
+    .bind(scope)
     .bind(now_str)
     .bind(session.user_agent)
     .bind(session.expires_at.to_rfc3339())
@@ -92,7 +105,7 @@ pub async fn get_active_session(
         r#"
         SELECT
             id, public_id, user_id, username, display_name, avatar_url,
-            is_admin, is_moderator, is_welcome_wagon,
+            is_admin, is_moderator, is_welcome_wagon, is_guild_member, session_scope,
             created_at, last_seen_at, user_agent, expires_at, revoked_at
         FROM sessions
         WHERE id = $1 AND revoked_at IS NULL
@@ -188,7 +201,7 @@ pub async fn list_user_sessions(
         r#"
         SELECT
             id, public_id, user_id, username, display_name, avatar_url,
-            is_admin, is_moderator, is_welcome_wagon,
+            is_admin, is_moderator, is_welcome_wagon, is_guild_member, session_scope,
             created_at, last_seen_at, user_agent, expires_at, revoked_at
         FROM sessions
         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2
@@ -212,6 +225,8 @@ pub async fn list_user_sessions(
             is_admin: r.is_admin,
             is_moderator: r.is_moderator,
             is_welcome_wagon: r.is_welcome_wagon,
+            is_guild_member: r.is_guild_member,
+            session_scope: r.session_scope,
             created_at: r.created_at,
             last_seen_at: r.last_seen_at,
             expires_at: r.expires_at,
@@ -231,7 +246,7 @@ pub async fn list_all_active_sessions(
         r#"
         SELECT
             id, public_id, user_id, username, display_name, avatar_url,
-            is_admin, is_moderator, is_welcome_wagon,
+            is_admin, is_moderator, is_welcome_wagon, is_guild_member, session_scope,
             created_at, last_seen_at, user_agent, expires_at, revoked_at
         FROM sessions
         WHERE revoked_at IS NULL AND expires_at > $1
@@ -255,6 +270,8 @@ pub async fn list_all_active_sessions(
             is_admin: r.is_admin,
             is_moderator: r.is_moderator,
             is_welcome_wagon: r.is_welcome_wagon,
+            is_guild_member: r.is_guild_member,
+            session_scope: r.session_scope,
             created_at: r.created_at,
             last_seen_at: r.last_seen_at,
             expires_at: r.expires_at,
@@ -316,24 +333,44 @@ pub async fn revoke_all_user_sessions(pool: &PgPool, user_id: u64) -> sqlx::Resu
     Ok(res.rows_affected())
 }
 
-/// Persist live Discord capability changes (e.g. partial demotion) across all active sessions for a user.
+/// Revoke only staff-elevated sessions for a user (used when roles change so demoted staff
+/// lose dashboard access immediately while regular member sessions remain intact).
+pub async fn revoke_user_staff_sessions(pool: &PgPool, user_id: u64) -> sqlx::Result<u64> {
+    let res = sqlx::query(
+        r#"
+        UPDATE sessions
+        SET revoked_at = utc_now_iso()
+        WHERE user_id = $1
+          AND revoked_at IS NULL
+          AND session_scope = 'staff'
+        "#,
+    )
+    .bind(user_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Persist live Discord capability and membership changes across all active sessions for a user.
 pub async fn update_user_session_capabilities(
     pool: &PgPool,
     user_id: u64,
     is_admin: bool,
     is_moderator: bool,
     is_welcome_wagon: bool,
+    is_guild_member: bool,
 ) -> sqlx::Result<()> {
     sqlx::query(
         r#"
         UPDATE sessions
-        SET is_admin = $1, is_moderator = $2, is_welcome_wagon = $3
-        WHERE user_id = $4 AND revoked_at IS NULL
+        SET is_admin = $1, is_moderator = $2, is_welcome_wagon = $3, is_guild_member = $4
+        WHERE user_id = $5 AND revoked_at IS NULL
         "#,
     )
     .bind(is_admin)
     .bind(is_moderator)
     .bind(is_welcome_wagon)
+    .bind(is_guild_member)
     .bind(user_id as i64)
     .execute(pool)
     .await?;

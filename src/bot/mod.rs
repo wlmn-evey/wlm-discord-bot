@@ -521,7 +521,7 @@ async fn handle_event(
                     let uid = after.user.id.get();
                     if !caps.has_any_staff_access() {
                         let _ =
-                            crate::db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
+                            crate::db::sessions::revoke_user_staff_sessions(&state.pool, uid).await;
                     } else {
                         let _ = crate::db::sessions::update_user_session_capabilities(
                             &state.pool,
@@ -529,6 +529,7 @@ async fn handle_event(
                             caps.is_admin,
                             caps.is_moderator,
                             caps.is_welcome_wagon,
+                            true,
                         )
                         .await;
                     }

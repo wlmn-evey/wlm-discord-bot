@@ -9,13 +9,18 @@ use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub use discord::capabilities_from_member;
-pub use extractors::{AdminAuth, ModeratorAuth, StaffAuth, WelcomeWagonAuth};
-pub use oauth::{CallbackQuery, callback, login};
+pub use extractors::{
+    AdminAuth, MemberAuth, ModeratorAuth, OptionalMemberAuth, OptionalPublicQaActor, PublicQaActor,
+    StaffAuth, WelcomeWagonAuth,
+};
+pub use oauth::{CallbackQuery, LoginQuery, callback, is_valid_return_to, login};
 pub use sessions::{
     RevokeSessionResponse, RevokeUserSessionsResponse, SessionsListResponse, list_admin_sessions,
-    list_my_sessions, logout, logout_all, me, revoke_admin_user_sessions, revoke_my_session,
+    list_my_sessions, logout, logout_all, me, member_me, revoke_admin_user_sessions,
+    revoke_my_session,
 };
 
 pub const SESSION_COOKIE_NAME: &str = "wlm_session";
@@ -109,6 +114,31 @@ pub struct StaffSession {
     pub capabilities: StaffCapabilities,
     #[serde(skip)]
     pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberSession {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub is_staff: bool,
+    pub is_guild_member: bool,
+    pub capabilities: StaffCapabilities,
+    #[serde(skip)]
+    pub session_id: Option<String>,
+}
+
+/// Constant-time comparison of two secret tokens via SHA-256 digests so comparison timing
+/// never reveals token length or prefix matches.
+pub fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
+    let a = Sha256::digest(provided.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub(super) fn removal_cookie(name: &'static str, secure: bool) -> Cookie<'static> {

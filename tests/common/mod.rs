@@ -53,7 +53,7 @@ pub async fn test_pool() -> PgPool {
     pool
 }
 
-/// Helper: create a persisted server-side session and return the signed `Cookie` header value.
+/// Helper: create a persisted server-side staff session and return the signed `Cookie` header value.
 #[allow(dead_code)]
 pub async fn create_signed_session_cookie(
     state: &AppState,
@@ -62,6 +62,51 @@ pub async fn create_signed_session_cookie(
     is_admin: bool,
     is_moderator: bool,
     is_welcome_wagon: bool,
+) -> String {
+    create_signed_scoped_session_cookie(
+        state,
+        session_id,
+        user_id,
+        is_admin,
+        is_moderator,
+        is_welcome_wagon,
+        true,
+        "staff",
+    )
+    .await
+}
+
+/// Helper: create a persisted server-side member-scoped session and return the signed `Cookie` header value.
+#[allow(dead_code)]
+pub async fn create_signed_member_session_cookie(
+    state: &AppState,
+    session_id: &str,
+    user_id: u64,
+    is_guild_member: bool,
+) -> String {
+    create_signed_scoped_session_cookie(
+        state,
+        session_id,
+        user_id,
+        false,
+        false,
+        false,
+        is_guild_member,
+        "member",
+    )
+    .await
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub async fn create_signed_scoped_session_cookie(
+    state: &AppState,
+    session_id: &str,
+    user_id: u64,
+    is_admin: bool,
+    is_moderator: bool,
+    is_welcome_wagon: bool,
+    is_guild_member: bool,
+    session_scope: &str,
 ) -> String {
     let public_id = format!("pub-slot-{user_id}-{}", session_id.len());
     db::sessions::create_session(
@@ -76,6 +121,8 @@ pub async fn create_signed_session_cookie(
             is_admin,
             is_moderator,
             is_welcome_wagon,
+            is_guild_member,
+            session_scope,
             user_agent: Some("test-agent"),
             expires_at: Utc::now() + Duration::days(1),
         },

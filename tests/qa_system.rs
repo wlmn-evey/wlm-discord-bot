@@ -362,6 +362,7 @@ async fn qa_workers_xp_idempotency_escalation_immutability_and_reconcile() {
         GUILD_ID,
         &QaSettingsUpdate {
             enabled: true,
+            public_web_enabled: true,
             mod_alert_channel_id: None,
             helper_channel_id: None,
             helper_role_id: None,

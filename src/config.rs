@@ -39,6 +39,8 @@ pub struct AppConfig {
     // Dashboard HTTP API
     pub api_bind_addr: SocketAddr,
     pub dashboard_origin: String,
+    pub public_api_origins: Vec<String>,
+    pub public_qa_api_key: Option<String>,
     pub static_frontend_dir: Option<String>,
 
     // Dashboard Discord OAuth2 Auth
@@ -60,6 +62,11 @@ impl fmt::Debug for AppConfig {
             .field("bot_owner_ids", &self.bot_owner_ids)
             .field("api_bind_addr", &self.api_bind_addr)
             .field("dashboard_origin", &self.dashboard_origin)
+            .field("public_api_origins", &self.public_api_origins)
+            .field(
+                "public_qa_api_key",
+                &self.public_qa_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("discord_client_id", &self.discord_client_id)
             .field(
                 "discord_client_secret",
@@ -132,6 +139,13 @@ impl AppConfig {
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8080)));
         let dashboard_origin =
             get("DASHBOARD_ORIGIN").unwrap_or_else(|| "http://localhost:5173".to_string());
+        let public_api_origins: Vec<String> = get("PUBLIC_API_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let public_qa_api_key = get("PUBLIC_QA_API_KEY");
         let static_frontend_dir = get("STATIC_FRONTEND_DIR");
 
         let discord_client_id = get("DISCORD_CLIENT_ID");
@@ -163,6 +177,8 @@ impl AppConfig {
             log_dir,
             api_bind_addr,
             dashboard_origin,
+            public_api_origins,
+            public_qa_api_key,
             static_frontend_dir,
             discord_client_id,
             discord_client_secret,
@@ -225,6 +241,25 @@ impl AppConfig {
         cfg!(debug_assertions)
             && self.dashboard_allow_unauthenticated_local
             && self.is_loopback_bind()
+    }
+
+    /// Combined list of configured dashboard origins and optional public API origins.
+    pub fn all_allowed_origins(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .dashboard_origin
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for origin in &self.public_api_origins {
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(origin))
+            {
+                out.push(origin.clone());
+            }
+        }
+        out
     }
 }
 

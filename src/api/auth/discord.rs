@@ -60,17 +60,21 @@ pub fn capabilities_from_member(
     }
 }
 
-/// Derive live RBAC capabilities from Serenity cache (or Discord REST on cache miss) when the bot is connected.
-pub(super) async fn lookup_live_capabilities(
+/// Derive live RBAC capabilities and guild membership from Serenity cache (or Discord REST on cache miss)
+/// when the bot is connected. Returns `None` when the bot is offline or Discord REST has a transient error.
+pub(super) async fn lookup_live_member_status(
     state: &AppState,
     user_id: u64,
-) -> Option<StaffCapabilities> {
+) -> Option<(StaffCapabilities, bool)> {
     if state.config.bot_owner_ids.contains(&user_id) {
-        return Some(StaffCapabilities {
-            is_admin: true,
-            is_moderator: true,
-            is_welcome_wagon: true,
-        });
+        return Some((
+            StaffCapabilities {
+                is_admin: true,
+                is_moderator: true,
+                is_welcome_wagon: true,
+            },
+            true,
+        ));
     }
 
     let gid = state.config.guild_id?;
@@ -80,7 +84,10 @@ pub(super) async fn lookup_live_capabilities(
 
     let cached = handle.cache.guild(guild_id).and_then(|guild| {
         let member = guild.members.get(&uid)?;
-        Some(capabilities_from_member(&guild, member, &state.config))
+        Some((
+            capabilities_from_member(&guild, member, &state.config),
+            true,
+        ))
     });
     if cached.is_some() {
         return cached;
@@ -94,7 +101,7 @@ pub(super) async fn lookup_live_capabilities(
                 .map(|guild| capabilities_from_member(&guild, &member, &state.config));
 
             if let Some(caps) = cached_caps {
-                return Some(caps);
+                return Some((caps, true));
             }
 
             match handle.http.get_guild(guild_id).await {
@@ -121,11 +128,14 @@ pub(super) async fn lookup_live_capabilities(
                             .config
                             .welcome_wagon_role_id
                             .is_some_and(|ww| member.roles.contains(&RoleId::new(ww)));
-                    Some(StaffCapabilities {
-                        is_admin,
-                        is_moderator,
-                        is_welcome_wagon,
-                    })
+                    Some((
+                        StaffCapabilities {
+                            is_admin,
+                            is_moderator,
+                            is_welcome_wagon,
+                        },
+                        true,
+                    ))
                 }
                 Err(err) => {
                     warn!(user_id, error = %err, "Failed to fetch guild metadata for live admin check");
@@ -136,7 +146,7 @@ pub(super) async fn lookup_live_capabilities(
         Err(serenity::Error::Http(http_err))
             if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
         {
-            Some(StaffCapabilities::default())
+            Some((StaffCapabilities::default(), false))
         }
         Err(err) => {
             warn!(user_id, error = %err, "Transient error checking live guild membership");
@@ -145,11 +155,11 @@ pub(super) async fn lookup_live_capabilities(
     }
 }
 
-pub(super) async fn verify_staff_capabilities(
+pub(super) async fn verify_member_and_staff_capabilities(
     state: &AppState,
     user_id: u64,
     oauth_access_token: &str,
-) -> Result<(StaffCapabilities, Option<String>), VerifyStaffError> {
+) -> Result<(StaffCapabilities, bool, Option<String>), VerifyStaffError> {
     if state.config.bot_owner_ids.contains(&user_id) {
         return Ok((
             StaffCapabilities {
@@ -157,12 +167,13 @@ pub(super) async fn verify_staff_capabilities(
                 is_moderator: true,
                 is_welcome_wagon: true,
             },
+            true,
             None,
         ));
     }
 
     let Some(guild_id_raw) = state.config.guild_id else {
-        return Ok((StaffCapabilities::default(), None));
+        return Ok((StaffCapabilities::default(), false, None));
     };
 
     if let Some(handle) = state.discord_handle().await
@@ -176,6 +187,7 @@ pub(super) async fn verify_staff_capabilities(
                 let member = guild.members.get(&uid)?;
                 Some((
                     capabilities_from_member(&guild, member, &state.config),
+                    true,
                     member.nick.as_deref().map(str::to_string),
                 ))
             });
@@ -202,7 +214,7 @@ pub(super) async fn verify_staff_capabilities(
 
     let guild_id_str = guild_id_raw.to_string();
     let Some(g) = guilds.into_iter().find(|g| g.id == guild_id_str) else {
-        return Ok((StaffCapabilities::default(), None));
+        return Ok((StaffCapabilities::default(), false, None));
     };
 
     let perms = g.permissions.parse::<u64>().unwrap_or(0);
@@ -246,6 +258,7 @@ pub(super) async fn verify_staff_capabilities(
             is_moderator,
             is_welcome_wagon,
         },
+        true,
         nick,
     ))
 }

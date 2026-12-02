@@ -444,6 +444,8 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
             is_admin: false,
             is_moderator: true,
             is_welcome_wagon: false,
+            is_guild_member: true,
+            session_scope: "staff",
             user_agent: Some("test-browser"),
             expires_at: now + Duration::hours(2),
         },
@@ -463,6 +465,8 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
             is_admin: false,
             is_moderator: true,
             is_welcome_wagon: false,
+            is_guild_member: true,
+            session_scope: "staff",
             user_agent: None,
             expires_at: now - Duration::minutes(5),
         },
@@ -482,6 +486,8 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
             is_admin: true,
             is_moderator: true,
             is_welcome_wagon: true,
+            is_guild_member: true,
+            session_scope: "staff",
             user_agent: None,
             expires_at: now + Duration::hours(2),
         },
@@ -492,7 +498,7 @@ async fn session_updates_pruning_and_unconditional_logout_cookie_clear() {
         .await
         .unwrap();
 
-    db::sessions::update_user_session_capabilities(&pool, 2001, true, true, true)
+    db::sessions::update_user_session_capabilities(&pool, 2001, true, true, true, true)
         .await
         .unwrap();
     let updated = db::sessions::get_active_session(&pool, "sess-active")

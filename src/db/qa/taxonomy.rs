@@ -521,3 +521,105 @@ pub async fn list_tags_for_questions(
 
     Ok(map)
 }
+
+/// Enabled categories for unauthenticated/public API consumers, with **approved-only** question counts.
+pub async fn list_public_categories(pool: &PgPool, guild_id: u64) -> QaResult<Vec<QaCategoryRow>> {
+    let rows: Vec<QaCategoryRow> = sqlx::query_as(
+        r#"
+        SELECT
+            c.id,
+            c.guild_id,
+            c.name,
+            c.slug,
+            c.description,
+            c.display_order,
+            c.enabled,
+            c.forum_channel_id,
+            c.created_by,
+            (
+                SELECT COUNT(*)
+                FROM qa_questions q
+                WHERE q.category_id = c.id
+                  AND q.guild_id = c.guild_id
+                  AND q.status = 'approved'
+            ) AS question_count,
+            c.created_at,
+            c.updated_at
+        FROM qa_categories c
+        WHERE c.guild_id = $1 AND c.enabled = TRUE
+        ORDER BY c.display_order ASC, c.id ASC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows)
+}
+
+/// Guild tags for public API consumers, with **approved-only** question counts.
+pub async fn list_public_tags(pool: &PgPool, guild_id: u64) -> QaResult<Vec<QaTagRow>> {
+    let rows: Vec<QaTagRow> = sqlx::query_as(
+        r#"
+        SELECT
+            t.id,
+            t.guild_id,
+            t.name,
+            t.slug,
+            (
+                SELECT COUNT(*)
+                FROM qa_question_tags qt
+                INNER JOIN qa_questions q ON q.id = qt.question_id
+                WHERE qt.tag_id = t.id
+                  AND q.guild_id = t.guild_id
+                  AND q.status = 'approved'
+            ) AS question_count,
+            t.created_at
+        FROM qa_tags t
+        WHERE t.guild_id = $1
+        ORDER BY LOWER(t.name) ASC, t.id ASC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows)
+}
+
+pub async fn resolve_category_by_slug(
+    pool: &PgPool,
+    guild_id: u64,
+    slug: &str,
+) -> QaResult<Option<i64>> {
+    let clean = slug.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM qa_categories WHERE guild_id = $1 AND slug = $2 AND enabled = TRUE",
+    )
+    .bind(guild_id as i64)
+    .bind(&clean)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(id,)| id))
+}
+
+pub async fn resolve_tag_by_slug(
+    pool: &PgPool,
+    guild_id: u64,
+    slug: &str,
+) -> QaResult<Option<i64>> {
+    let clean = slug.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM qa_tags WHERE guild_id = $1 AND slug = $2")
+            .bind(guild_id as i64)
+            .bind(&clean)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(id,)| id))
+}
