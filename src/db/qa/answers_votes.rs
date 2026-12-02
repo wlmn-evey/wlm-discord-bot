@@ -806,6 +806,36 @@ pub async fn get_user_vote(
     Ok(row.map(|(v,)| v))
 }
 
+/// Fetch a single voter's existing votes for a question and a batch of answer IDs.
+pub async fn list_user_votes_for_question(
+    pool: &PgPool,
+    voter_id: u64,
+    question_id: i64,
+    answer_ids: &[i64],
+) -> QaResult<(Option<i64>, std::collections::HashMap<i64, i64>)> {
+    let q_vote = get_user_vote(pool, voter_id, VoteTarget::Question, question_id).await?;
+    let mut answer_votes = std::collections::HashMap::new();
+    if !answer_ids.is_empty() {
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            r#"
+            SELECT target_id, value
+            FROM qa_votes
+            WHERE voter_id = $1
+              AND target_type = 'answer'
+              AND target_id = ANY($2)
+            "#,
+        )
+        .bind(voter_id as i64)
+        .bind(answer_ids)
+        .fetch_all(pool)
+        .await?;
+        for (aid, val) in rows {
+            answer_votes.insert(aid, val);
+        }
+    }
+    Ok((q_vote, answer_votes))
+}
+
 /// Cast, toggle off, or flip a vote (`+1` or `-1`) on an approved question or answer.
 pub async fn cast_vote<F>(
     pool: &PgPool,

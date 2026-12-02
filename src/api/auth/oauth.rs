@@ -9,7 +9,7 @@ use chrono::{Duration, Utc};
 use serde::Deserialize;
 use tracing::{error, info, warn};
 
-use super::discord::{VerifyStaffError, verify_staff_capabilities};
+use super::discord::{VerifyStaffError, verify_member_and_staff_capabilities};
 use super::{
     ApiError, OAUTH_STATE_COOKIE_NAME, OAUTH_STATE_TTL_SECS, SESSION_COOKIE_NAME, SESSION_TTL_DAYS,
     random_hex_token, removal_cookie,
@@ -19,11 +19,64 @@ use crate::db::sessions::NewSession;
 use crate::serde_snowflake::{parse_snowflake, truncate_chars};
 use crate::state::AppState;
 
+#[derive(Debug, Deserialize, Default)]
+pub struct LoginQuery {
+    /// `"staff"` (default) requires a staff role; `"member"` permits any Discord account
+    /// for member-facing features (Public Q&A API, Privacy self-service, Appeals).
+    pub mode: Option<String>,
+    /// Optional same-origin relative path to redirect to after successful login.
+    pub return_to: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CallbackQuery {
     pub code: Option<String>,
     pub state: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginMode {
+    Staff,
+    Member,
+}
+
+impl LoginMode {
+    fn from_raw(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("member") => Self::Member,
+            _ => Self::Staff,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Staff => "staff",
+            Self::Member => "member",
+        }
+    }
+}
+
+/// Strictly validate a post-login `return_to` path against open-redirect payloads (CWE-601).
+pub fn is_valid_return_to(path: &str) -> bool {
+    if path.is_empty() || path.len() > 256 || !path.starts_with('/') {
+        return false;
+    }
+    if path.starts_with("//") || path.starts_with("/\\") || path.contains('\\') {
+        return false;
+    }
+    if path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%2e") {
+        return false;
+    }
+    let path_only = path.split(['?', '#']).next().unwrap_or(path);
+    if path_only.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +96,7 @@ struct DiscordUser {
 pub async fn login(
     State(state): State<AppState>,
     jar: SignedCookieJar,
+    Query(query): Query<LoginQuery>,
 ) -> Result<(SignedCookieJar, Redirect), ApiError> {
     if !state.config.oauth_configured() {
         return Err(ApiError::new(
@@ -62,9 +116,17 @@ pub async fn login(
         .as_deref()
         .unwrap_or_default();
 
+    let mode = LoginMode::from_raw(query.mode.as_deref());
+    let return_to = query
+        .return_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| is_valid_return_to(p))
+        .unwrap_or("");
+
     let csrf_nonce = random_hex_token(16);
     let exp = (Utc::now() + Duration::seconds(OAUTH_STATE_TTL_SECS)).timestamp();
-    let state_cookie_val = format!("{csrf_nonce}:{exp}");
+    let state_cookie_val = format!("{csrf_nonce}|{exp}|{}|{return_to}", mode.as_str());
     let secure_cookie = redirect_uri.starts_with("https://");
 
     let mut state_cookie = Cookie::new(OAUTH_STATE_COOKIE_NAME, state_cookie_val);
@@ -90,7 +152,7 @@ pub async fn login(
     ))
 }
 
-/// Complete Discord OAuth2 callback, verify guild staff capabilities, and store a revocable SQLite session.
+/// Complete Discord OAuth2 callback, verify guild membership / staff capabilities, and persist session.
 pub async fn callback(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -127,14 +189,18 @@ pub async fn callback(
         );
     };
 
-    if !verify_state_cookie(state_cookie_raw.as_deref(), &returned_state) {
+    let Some((login_mode, return_to)) =
+        parse_and_verify_state_cookie(state_cookie_raw.as_deref(), &returned_state)
+    else {
         warn!("Rejected OAuth2 callback due to missing, mismatched, or expired state token");
         return (
             plain_jar,
             signed_jar,
             Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
         );
-    }
+    };
+
+    let success_redirect = build_redirect_target(&frontend_redirect, return_to.as_deref());
 
     let (Some(client_id), Some(client_secret), Some(redirect_uri)) = (
         state.config.discord_client_id.as_deref(),
@@ -226,13 +292,15 @@ pub async fn callback(
     };
     let user_id_u64 = user_id_nz.get();
 
-    let (caps, member_nick) =
-        match verify_staff_capabilities(&state, user_id_u64, &token_data.access_token).await {
-            Ok(pair) => pair,
+    let (caps, is_guild_member, member_nick) =
+        match verify_member_and_staff_capabilities(&state, user_id_u64, &token_data.access_token)
+            .await
+        {
+            Ok(triple) => triple,
             Err(VerifyStaffError::DiscordApiUnavailable) => {
                 warn!(
                     user_id = user_id_u64,
-                    "Discord API temporarily unavailable while verifying staff roles"
+                    "Discord API temporarily unavailable while verifying member roles"
                 );
                 return (
                     plain_jar,
@@ -244,8 +312,8 @@ pub async fn callback(
             }
         };
 
-    if !caps.has_any_staff_access() {
-        warn!(user_id = user_id_u64, username = %user.username, "Denied dashboard login: user lacks staff role");
+    if login_mode == LoginMode::Staff && !caps.has_any_staff_access() {
+        warn!(user_id = user_id_u64, username = %user.username, "Denied staff dashboard login: user lacks staff role");
         let _ = db::sessions::revoke_all_user_sessions(&state.pool, user_id_u64).await;
         let cleared = plain_jar.add(removal_cookie(SESSION_COOKIE_NAME, secure_cookie));
         return (
@@ -288,6 +356,8 @@ pub async fn callback(
             is_admin: caps.is_admin,
             is_moderator: caps.is_moderator,
             is_welcome_wagon: caps.is_welcome_wagon,
+            is_guild_member,
+            session_scope: login_mode.as_str(),
             user_agent: user_agent.as_deref(),
             expires_at,
         },
@@ -314,29 +384,61 @@ pub async fn callback(
     info!(
         user_id = user_id_u64,
         username = %user.username,
+        mode = login_mode.as_str(),
+        guild_member = is_guild_member,
         admin = caps.is_admin,
         moderator = caps.is_moderator,
         welcome_wagon = caps.is_welcome_wagon,
-        "Staff user signed into dashboard"
+        "Discord user signed in"
     );
     (
         plain_jar,
         signed_jar.add(session_cookie),
-        Redirect::temporary(&frontend_redirect),
+        Redirect::temporary(&success_redirect),
     )
 }
 
-fn verify_state_cookie(cookie_val: Option<&str>, returned_nonce: &str) -> bool {
-    let Some(raw) = cookie_val else {
-        return false;
-    };
-    let Some((stored_nonce, exp_str)) = raw.split_once(':') else {
-        return false;
-    };
-    let Ok(exp) = exp_str.parse::<i64>() else {
-        return false;
-    };
-    stored_nonce == returned_nonce && exp > Utc::now().timestamp()
+fn parse_and_verify_state_cookie(
+    cookie_val: Option<&str>,
+    returned_nonce: &str,
+) -> Option<(LoginMode, Option<String>)> {
+    let raw = cookie_val?;
+    if raw.contains('|') {
+        let mut parts = raw.splitn(4, '|');
+        let stored_nonce = parts.next()?;
+        let exp: i64 = parts.next()?.parse().ok()?;
+        let mode = LoginMode::from_raw(parts.next());
+        let return_to = parts
+            .next()
+            .filter(|p| is_valid_return_to(p))
+            .map(str::to_string);
+        if stored_nonce == returned_nonce && exp > Utc::now().timestamp() {
+            return Some((mode, return_to));
+        }
+        return None;
+    }
+
+    // Legacy `nonce:exp` format fallback
+    let (stored_nonce, exp_str) = raw.split_once(':')?;
+    let exp: i64 = exp_str.parse().ok()?;
+    if stored_nonce == returned_nonce && exp > Utc::now().timestamp() {
+        Some((LoginMode::Staff, None))
+    } else {
+        None
+    }
+}
+
+fn build_redirect_target(base: &str, return_to: Option<&str>) -> String {
+    match return_to {
+        Some(path) if is_valid_return_to(path) => {
+            if base == "/" {
+                path.to_string()
+            } else {
+                format!("{}{}", base.trim_end_matches('/'), path)
+            }
+        }
+        _ => base.to_string(),
+    }
 }
 
 fn primary_frontend_url(state: &AppState) -> String {
@@ -364,18 +466,57 @@ mod tests {
     fn state_cookie_verification_checks_nonce_and_expiry() {
         let future = (Utc::now() + Duration::seconds(60)).timestamp();
         let past = (Utc::now() - Duration::seconds(10)).timestamp();
-        assert!(verify_state_cookie(
-            Some(&format!("abc123:{future}")),
-            "abc123"
-        ));
-        assert!(!verify_state_cookie(
-            Some(&format!("abc123:{future}")),
-            "wrong"
-        ));
-        assert!(!verify_state_cookie(
-            Some(&format!("abc123:{past}")),
-            "abc123"
-        ));
-        assert!(!verify_state_cookie(None, "abc123"));
+        assert_eq!(
+            parse_and_verify_state_cookie(Some(&format!("abc123:{future}")), "abc123"),
+            Some((LoginMode::Staff, None))
+        );
+        assert_eq!(
+            parse_and_verify_state_cookie(
+                Some(&format!("abc123|{future}|member|/privacy")),
+                "abc123"
+            ),
+            Some((LoginMode::Member, Some("/privacy".to_string())))
+        );
+        assert_eq!(
+            parse_and_verify_state_cookie(
+                Some(&format!("abc123|{future}|member|//evil.com")),
+                "abc123"
+            ),
+            Some((LoginMode::Member, None))
+        );
+        assert!(
+            parse_and_verify_state_cookie(Some(&format!("abc123:{future}")), "wrong").is_none()
+        );
+        assert!(parse_and_verify_state_cookie(Some(&format!("abc123:{past}")), "abc123").is_none());
+        assert!(parse_and_verify_state_cookie(None, "abc123").is_none());
+    }
+
+    #[test]
+    fn return_to_validator_blocks_open_redirect_payloads() {
+        for ok in [
+            "/",
+            "/privacy",
+            "/appeals",
+            "/privacy?tab=export",
+            "/appeals#new",
+        ] {
+            assert!(is_valid_return_to(ok), "expected valid path: {ok}");
+        }
+        for bad in [
+            "",
+            "https://evil.com",
+            "http://evil.com/privacy",
+            "//evil.com",
+            "/\\evil.com",
+            "/%2f/evil.com",
+            "/%5cevil.com",
+            "/../admin",
+            "/privacy/../admin",
+            "/%2e%2e/admin",
+            "/privacy\r\nLocation: https://evil.com",
+            "javascript:alert(1)",
+        ] {
+            assert!(!is_valid_return_to(bad), "expected rejected path: {bad}");
+        }
     }
 }

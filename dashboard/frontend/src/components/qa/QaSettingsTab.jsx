@@ -17,6 +17,7 @@ export default function QaSettingsTab({
     if (settings) {
       setForm({
         enabled: Boolean(settings.enabled),
+        public_web_enabled: settings.public_web_enabled ?? true,
         mod_alert_channel_id: settings.mod_alert_channel_id || '',
         helper_channel_id: settings.helper_channel_id || '',
         helper_role_id: settings.helper_role_id || '',
@@ -46,6 +47,7 @@ export default function QaSettingsTab({
     e.preventDefault();
     onSaveSettings({
       ...form,
+      public_web_enabled: Boolean(form.public_web_enabled),
       mod_alert_channel_id: form.mod_alert_channel_id || null,
       helper_channel_id: form.helper_channel_id || null,
       helper_role_id: form.helper_role_id || null,
@@ -109,15 +111,26 @@ export default function QaSettingsTab({
               Configure channels, daily limits, stale escalation, and optional XP awards.
             </p>
           </div>
-          <label className="inline-flex items-center gap-2 text-sm font-medium text-gray-200 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={form.enabled}
-              onChange={(e) => update('enabled', e.target.checked)}
-              className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500"
-            />
-            Q&A Enabled
-          </label>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="inline-flex items-center gap-2 text-sm font-medium text-gray-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.enabled}
+                onChange={(e) => update('enabled', e.target.checked)}
+                className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500"
+              />
+              Q&A Enabled
+            </label>
+            <label className="inline-flex items-center gap-2 text-sm font-medium text-gray-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.public_web_enabled}
+                onChange={(e) => update('public_web_enabled', e.target.checked)}
+                className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500"
+              />
+              Public Q&amp;A API Enabled
+            </label>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -374,6 +387,52 @@ export default function QaSettingsTab({
           </button>
         </div>
       </form>
+
+      {/* Public Q&A API Reference for external projects (e.g. wlmn-site) */}
+      <div className="bg-gray-800/50 border border-gray-700/80 rounded-xl p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white">Public Q&amp;A REST API (External Projects)</h3>
+            <p className="text-xs text-gray-400 mt-0.5">
+              Approved-only, privacy-safe JSON endpoints designed for external websites like <code>wlmn-site</code>.
+              Configure <code>PUBLIC_API_ORIGINS</code> for browser CORS and optional <code>PUBLIC_QA_API_KEY</code> +{' '}
+              <code>X-WLM-User-Id</code> (or Discord Member OAuth) for member writes.
+            </p>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded-full text-xs font-medium border ${
+              form.enabled && form.public_web_enabled
+                ? 'bg-emerald-950/60 text-emerald-300 border-emerald-700/60'
+                : 'bg-gray-900 text-gray-400 border-gray-700'
+            }`}
+          >
+            {form.enabled && form.public_web_enabled ? 'API Active' : 'API Paused'}
+          </span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
+          <div className="bg-gray-900/80 border border-gray-700/70 rounded-lg p-3 space-y-1.5 text-gray-300">
+            <div className="font-sans text-[11px] font-semibold uppercase tracking-wide text-indigo-300">
+              Public Read-Only (No Auth)
+            </div>
+            <div>GET /api/public/qa/meta</div>
+            <div>GET /api/public/qa/categories</div>
+            <div>GET /api/public/qa/tags</div>
+            <div>GET /api/public/qa/questions?q=&amp;category_slug=&amp;tag_slug=&amp;sort=recent|votes|unanswered</div>
+            <div>GET /api/public/qa/questions/:id?count_view=true</div>
+          </div>
+          <div className="bg-gray-900/80 border border-gray-700/70 rounded-lg p-3 space-y-1.5 text-gray-300">
+            <div className="font-sans text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
+              Member Auth (OAuth Cookie or Bearer API Key)
+            </div>
+            <div>GET /api/public/qa/my-questions</div>
+            <div>POST /api/public/qa/questions</div>
+            <div>PUT /api/public/qa/questions/:id</div>
+            <div>POST /api/public/qa/questions/:id/answers</div>
+            <div>POST /api/public/qa/questions/:id/accept/:answer_id</div>
+            <div>POST /api/public/qa/votes</div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

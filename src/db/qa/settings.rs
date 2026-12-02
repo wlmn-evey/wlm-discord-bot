@@ -5,6 +5,7 @@ use super::{QaError, QaResult, QaSettingsRow};
 #[derive(Debug, Clone)]
 pub struct QaSettingsUpdate {
     pub enabled: bool,
+    pub public_web_enabled: bool,
     pub mod_alert_channel_id: Option<u64>,
     pub helper_channel_id: Option<u64>,
     pub helper_role_id: Option<u64>,
@@ -69,6 +70,7 @@ pub async fn get_settings(pool: &PgPool, guild_id: u64) -> QaResult<QaSettingsRo
         SELECT
             guild_id,
             enabled,
+            public_web_enabled,
             mod_alert_channel_id,
             helper_channel_id,
             helper_role_id,
@@ -108,6 +110,7 @@ pub async fn upsert_settings(
         INSERT INTO qa_settings (
             guild_id,
             enabled,
+            public_web_enabled,
             mod_alert_channel_id,
             helper_channel_id,
             helper_role_id,
@@ -125,9 +128,10 @@ pub async fn upsert_settings(
             answers_per_day,
             updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, utc_now_iso())
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, utc_now_iso())
         ON CONFLICT(guild_id) DO UPDATE SET
             enabled = EXCLUDED.enabled,
+            public_web_enabled = EXCLUDED.public_web_enabled,
             mod_alert_channel_id = EXCLUDED.mod_alert_channel_id,
             helper_channel_id = EXCLUDED.helper_channel_id,
             helper_role_id = EXCLUDED.helper_role_id,
@@ -148,6 +152,7 @@ pub async fn upsert_settings(
     )
     .bind(guild_id as i64)
     .bind(update.enabled)
+    .bind(update.public_web_enabled)
     .bind(update.mod_alert_channel_id.map(|id| id as i64))
     .bind(update.helper_channel_id.map(|id| id as i64))
     .bind(update.helper_role_id.map(|id| id as i64))

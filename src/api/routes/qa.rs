@@ -277,6 +277,8 @@ pub struct CreateTagRequest {
 #[derive(Debug, Deserialize)]
 pub struct UpdateQaSettingsRequest {
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub public_web_enabled: bool,
     pub mod_alert_channel_id: Option<String>,
     pub helper_channel_id: Option<String>,
     pub helper_role_id: Option<String>,
@@ -363,6 +365,7 @@ pub async fn update_qa_settings(
 
     let update = QaSettingsUpdate {
         enabled: payload.enabled,
+        public_web_enabled: payload.public_web_enabled,
         mod_alert_channel_id,
         helper_channel_id,
         helper_role_id,

@@ -15,6 +15,7 @@ mod member_tomato;
 mod members;
 mod moderation;
 mod overview;
+mod public_qa;
 mod qa;
 mod roles;
 mod roles_audit;
@@ -100,6 +101,18 @@ pub use moderation::{
 pub use overview::{
     GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse,
     ScheduledJobStatusDto, get_guild_metadata, get_overview,
+};
+pub use public_qa::{
+    MyQaListQuery, MyQaQuestionDto, MyQaQuestionsListResponse, PublicAskQuestionRequest,
+    PublicEditQuestionRequest, PublicQaAcceptResponse, PublicQaAnswerDto,
+    PublicQaAnswerSubmittedResponse, PublicQaCategoriesResponse, PublicQaCategoryDto,
+    PublicQaDetailQuery, PublicQaListQuery, PublicQaMetaResponse, PublicQaQuestionDetailResponse,
+    PublicQaQuestionDto, PublicQaQuestionTagDto, PublicQaQuestionsListResponse, PublicQaTagDto,
+    PublicQaTagsResponse, PublicQaVoteResponse, PublicSubmitAnswerRequest, PublicVoteRequest,
+    accept_public_qa_answer, create_public_qa_answer, create_public_qa_question,
+    edit_public_qa_question, get_public_qa_meta, get_public_qa_question_detail,
+    list_my_qa_questions, list_public_qa_categories, list_public_qa_questions, list_public_qa_tags,
+    vote_public_qa,
 };
 pub use qa::{
     CloseQuestionRequest, CreateCategoryRequest, CreateTagRequest, DeleteQaAnswerRequest,

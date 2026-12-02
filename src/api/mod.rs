@@ -45,11 +45,9 @@ pub struct HealthResponse {
 pub fn build_router(state: AppState) -> Router {
     let mut allowed_origins: Vec<HeaderValue> = state
         .config
-        .dashboard_origin
-        .split(',')
-        .map(|origin| origin.trim().trim_end_matches('/'))
-        .filter(|origin| !origin.is_empty())
-        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .all_allowed_origins()
+        .into_iter()
+        .filter_map(|origin| HeaderValue::from_str(&origin).ok())
         .collect();
 
     if allowed_origins.is_empty() {
@@ -63,6 +61,7 @@ pub fn build_router(state: AppState) -> Router {
             Method::GET,
             Method::POST,
             Method::PUT,
+            Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,
         ])
@@ -71,6 +70,7 @@ pub fn build_router(state: AppState) -> Router {
             header::ACCEPT,
             header::AUTHORIZATION,
             HeaderName::from_static("x-requested-with"),
+            HeaderName::from_static("x-wlm-user-id"),
         ])
         .expose_headers([header::CONTENT_DISPOSITION]);
 
@@ -81,6 +81,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))
         .route("/auth/me", get(auth::me))
+        .route("/member/me", get(auth::member_me))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/logout-all", post(auth::logout_all))
         .route("/auth/sessions", get(auth::list_my_sessions))
@@ -88,6 +89,31 @@ pub fn build_router(state: AppState) -> Router {
             "/auth/sessions/{public_id}",
             delete(auth::revoke_my_session),
         )
+        // Reusable Public Member Q&A REST API (unauthenticated reads; Member OAuth or Bearer API key writes)
+        .route("/public/qa/meta", get(routes::get_public_qa_meta))
+        .route(
+            "/public/qa/categories",
+            get(routes::list_public_qa_categories),
+        )
+        .route("/public/qa/tags", get(routes::list_public_qa_tags))
+        .route(
+            "/public/qa/questions",
+            get(routes::list_public_qa_questions).post(routes::create_public_qa_question),
+        )
+        .route(
+            "/public/qa/questions/{id}",
+            get(routes::get_public_qa_question_detail).put(routes::edit_public_qa_question),
+        )
+        .route(
+            "/public/qa/questions/{id}/answers",
+            post(routes::create_public_qa_answer),
+        )
+        .route(
+            "/public/qa/questions/{id}/accept/{answer_id}",
+            post(routes::accept_public_qa_answer),
+        )
+        .route("/public/qa/votes", post(routes::vote_public_qa))
+        .route("/public/qa/my-questions", get(routes::list_my_qa_questions))
         // Staff-authenticated dashboard endpoints (tiered RBAC enforced per route)
         .route("/overview", get(routes::get_overview))
         .route("/guild/metadata", get(routes::get_guild_metadata))
@@ -360,13 +386,36 @@ async fn csrf_protection_middleware(
         *req.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     ) {
+        // Server-to-server Bearer API key callers on `/api/public/qa/*` authenticate via
+        // a non-ambient `Authorization: Bearer` header (immune to browser cookie CSRF),
+        // so they do not require the browser `X-Requested-With` header.
+        let is_verified_public_qa_bearer = req.uri().path().starts_with("/public/qa/")
+            && req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| {
+                    let t = raw.trim();
+                    t.strip_prefix("Bearer ")
+                        .or_else(|| t.strip_prefix("bearer "))
+                        .map(str::trim)
+                })
+                .is_some_and(|provided| {
+                    state
+                        .config
+                        .public_qa_api_key
+                        .as_deref()
+                        .filter(|k| !k.is_empty())
+                        .is_some_and(|expected| auth::constant_time_token_eq(provided, expected))
+                });
+
         let has_xrw = req
             .headers()
             .get("x-requested-with")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| !v.trim().is_empty());
 
-        if !has_xrw {
+        if !has_xrw && !is_verified_public_qa_bearer {
             return ApiError::new(
                 StatusCode::FORBIDDEN,
                 "Missing required X-Requested-With header.",
@@ -391,12 +440,8 @@ async fn csrf_protection_middleware(
                 .headers()
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok());
-            let allowed = is_allowed_origin(
-                origin,
-                &state.config.dashboard_origin,
-                request_host,
-                require_https,
-            );
+            let allowed_csv = state.config.all_allowed_origins().join(",");
+            let allowed = is_allowed_origin(origin, &allowed_csv, request_host, require_https);
             if !allowed {
                 return ApiError::new(
                     StatusCode::FORBIDDEN,

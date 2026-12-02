@@ -5,7 +5,10 @@ use axum_extra::extract::{CookieJar, SignedCookieJar};
 use serde::Serialize;
 use tracing::error;
 
-use super::{AdminAuth, ApiError, SESSION_COOKIE_NAME, StaffAuth, StaffSession, removal_cookie};
+use super::{
+    AdminAuth, ApiError, MemberAuth, MemberSession, SESSION_COOKIE_NAME, StaffAuth, StaffSession,
+    removal_cookie,
+};
 use crate::db;
 use crate::db::sessions::PublicSessionDto;
 use crate::serde_snowflake::parse_snowflake;
@@ -28,6 +31,11 @@ pub struct RevokeUserSessionsResponse {
 
 /// Return the currently signed-in staff session and capability flags.
 pub async fn me(StaffAuth(session): StaffAuth) -> Json<StaffSession> {
+    Json(session)
+}
+
+/// Return the currently signed-in community member (or staff) session.
+pub async fn member_me(MemberAuth(session): MemberAuth) -> Json<MemberSession> {
     Json(session)
 }
 

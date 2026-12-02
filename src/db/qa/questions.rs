@@ -719,3 +719,274 @@ pub async fn count_pending_items(pool: &PgPool, guild_id: u64) -> QaResult<QaPen
         total_pending: pending_questions + pending_answers,
     })
 }
+
+pub async fn count_approved_questions(pool: &PgPool, guild_id: u64) -> QaResult<i64> {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM qa_questions WHERE guild_id = $1 AND status = 'approved'",
+    )
+    .bind(guild_id as i64)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PublicQuestionSort {
+    #[default]
+    Recent,
+    Votes,
+    Unanswered,
+}
+
+impl PublicQuestionSort {
+    pub fn parse(raw: Option<&str>) -> QaResult<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("recent") | Some("newest") => Ok(Self::Recent),
+            Some("votes") | Some("top") => Ok(Self::Votes),
+            Some("unanswered") => Ok(Self::Unanswered),
+            Some(_) => Err(QaError::Validation(
+                "Invalid sort parameter. Expected `recent`, `votes`, or `unanswered`.".to_string(),
+            )),
+        }
+    }
+}
+
+/// Public browse endpoint query: strictly returns **`status = 'approved'`** questions only.
+pub async fn list_public_questions(
+    pool: &PgPool,
+    guild_id: u64,
+    category_id: Option<i64>,
+    tag_id: Option<i64>,
+    sort: PublicQuestionSort,
+    limit: i64,
+    offset: i64,
+) -> QaResult<(Vec<QaQuestionRow>, i64)> {
+    let limit = limit.clamp(1, 50);
+    let offset = offset.max(0);
+    let unanswered_only = sort == PublicQuestionSort::Unanswered;
+
+    let (total,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM qa_questions q
+        INNER JOIN qa_categories c ON c.id = q.category_id
+        WHERE q.guild_id = $1
+          AND q.status = 'approved'
+          AND c.enabled = TRUE
+          AND ($2::bigint IS NULL OR q.category_id = $2)
+          AND ($3::bigint IS NULL OR EXISTS (
+              SELECT 1 FROM qa_question_tags qt
+              WHERE qt.question_id = q.id AND qt.tag_id = $3
+          ))
+          AND (NOT $4 OR (q.answer_count = 0 AND q.accepted_answer_id IS NULL))
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(category_id)
+    .bind(tag_id)
+    .bind(unanswered_only)
+    .fetch_one(pool)
+    .await?;
+
+    let rows: Vec<QaQuestionRow> = match sort {
+        PublicQuestionSort::Votes => {
+            sqlx::query_as(question_select_sql!(
+                "WHERE q.guild_id = $1 \
+                 AND q.status = 'approved' \
+                 AND c.enabled = TRUE \
+                 AND ($2::bigint IS NULL OR q.category_id = $2) \
+                 AND ($3::bigint IS NULL OR EXISTS ( \
+                     SELECT 1 FROM qa_question_tags qt \
+                     WHERE qt.question_id = q.id AND qt.tag_id = $3 \
+                 )) \
+                 ORDER BY q.vote_score DESC, q.created_at DESC, q.id DESC \
+                 LIMIT $4 OFFSET $5"
+            ))
+            .bind(guild_id as i64)
+            .bind(category_id)
+            .bind(tag_id)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?
+        }
+        PublicQuestionSort::Unanswered => {
+            sqlx::query_as(question_select_sql!(
+                "WHERE q.guild_id = $1 \
+                 AND q.status = 'approved' \
+                 AND c.enabled = TRUE \
+                 AND q.answer_count = 0 \
+                 AND q.accepted_answer_id IS NULL \
+                 AND ($2::bigint IS NULL OR q.category_id = $2) \
+                 AND ($3::bigint IS NULL OR EXISTS ( \
+                     SELECT 1 FROM qa_question_tags qt \
+                     WHERE qt.question_id = q.id AND qt.tag_id = $3 \
+                 )) \
+                 ORDER BY q.created_at DESC, q.id DESC \
+                 LIMIT $4 OFFSET $5"
+            ))
+            .bind(guild_id as i64)
+            .bind(category_id)
+            .bind(tag_id)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?
+        }
+        PublicQuestionSort::Recent => {
+            sqlx::query_as(question_select_sql!(
+                "WHERE q.guild_id = $1 \
+                 AND q.status = 'approved' \
+                 AND c.enabled = TRUE \
+                 AND ($2::bigint IS NULL OR q.category_id = $2) \
+                 AND ($3::bigint IS NULL OR EXISTS ( \
+                     SELECT 1 FROM qa_question_tags qt \
+                     WHERE qt.question_id = q.id AND qt.tag_id = $3 \
+                 )) \
+                 ORDER BY q.created_at DESC, q.id DESC \
+                 LIMIT $4 OFFSET $5"
+            ))
+            .bind(guild_id as i64)
+            .bind(category_id)
+            .bind(tag_id)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+
+    Ok((rows, total))
+}
+
+/// Public full-text search: strictly returns **`status = 'approved'`** questions in enabled categories,
+/// supporting optional category & tag filters.
+pub async fn search_public_questions(
+    pool: &PgPool,
+    guild_id: u64,
+    query: &str,
+    category_id: Option<i64>,
+    tag_id: Option<i64>,
+    limit: i64,
+    offset: i64,
+) -> QaResult<(Vec<QaQuestionRow>, i64)> {
+    let trimmed = query.trim();
+    let len = trimmed.chars().count();
+    if len == 0 {
+        return Err(QaError::Validation(
+            "Please enter a search query.".to_string(),
+        ));
+    }
+    if len > SEARCH_QUERY_MAX_LEN {
+        return Err(QaError::Validation(format!(
+            "Search query must be at most {SEARCH_QUERY_MAX_LEN} characters."
+        )));
+    }
+
+    let limit = limit.clamp(1, 50);
+    let offset = offset.max(0);
+
+    let (has_tsquery,): (bool,) =
+        sqlx::query_as("SELECT plainto_tsquery('english', $1)::text <> ''")
+            .bind(trimmed)
+            .fetch_one(pool)
+            .await?;
+
+    if has_tsquery {
+        let (total,): (i64,) = sqlx::query_as(
+            r#"
+            SELECT COUNT(*)
+            FROM qa_questions q
+            INNER JOIN qa_categories c ON c.id = q.category_id
+            WHERE q.guild_id = $1
+              AND q.status = 'approved'
+              AND c.enabled = TRUE
+              AND to_tsvector('english', q.title || ' ' || q.body) @@ plainto_tsquery('english', $2)
+              AND ($3::bigint IS NULL OR q.category_id = $3)
+              AND ($4::bigint IS NULL OR EXISTS (
+                  SELECT 1 FROM qa_question_tags qt
+                  WHERE qt.question_id = q.id AND qt.tag_id = $4
+              ))
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(trimmed)
+        .bind(category_id)
+        .bind(tag_id)
+        .fetch_one(pool)
+        .await?;
+
+        let rows: Vec<QaQuestionRow> = sqlx::query_as(question_select_sql!(
+            "WHERE q.guild_id = $1 \
+             AND q.status = 'approved' \
+             AND c.enabled = TRUE \
+             AND to_tsvector('english', q.title || ' ' || q.body) @@ plainto_tsquery('english', $2) \
+             AND ($3::bigint IS NULL OR q.category_id = $3) \
+             AND ($4::bigint IS NULL OR EXISTS ( \
+                 SELECT 1 FROM qa_question_tags qt \
+                 WHERE qt.question_id = q.id AND qt.tag_id = $4 \
+             )) \
+             ORDER BY ts_rank(to_tsvector('english', q.title || ' ' || q.body), plainto_tsquery('english', $2)) DESC, \
+                      q.vote_score DESC, q.created_at DESC \
+             LIMIT $5 OFFSET $6"
+        ))
+        .bind(guild_id as i64)
+        .bind(trimmed)
+        .bind(category_id)
+        .bind(tag_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+
+        return Ok((rows, total));
+    }
+
+    let pattern = format!("%{trimmed}%");
+    let (total,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM qa_questions q
+        INNER JOIN qa_categories c ON c.id = q.category_id
+        WHERE q.guild_id = $1
+          AND q.status = 'approved'
+          AND c.enabled = TRUE
+          AND (q.title ILIKE $2 OR q.body ILIKE $2)
+          AND ($3::bigint IS NULL OR q.category_id = $3)
+          AND ($4::bigint IS NULL OR EXISTS (
+              SELECT 1 FROM qa_question_tags qt
+              WHERE qt.question_id = q.id AND qt.tag_id = $4
+          ))
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&pattern)
+    .bind(category_id)
+    .bind(tag_id)
+    .fetch_one(pool)
+    .await?;
+
+    let rows: Vec<QaQuestionRow> = sqlx::query_as(question_select_sql!(
+        "WHERE q.guild_id = $1 \
+         AND q.status = 'approved' \
+         AND c.enabled = TRUE \
+         AND (q.title ILIKE $2 OR q.body ILIKE $2) \
+         AND ($3::bigint IS NULL OR q.category_id = $3) \
+         AND ($4::bigint IS NULL OR EXISTS ( \
+             SELECT 1 FROM qa_question_tags qt \
+             WHERE qt.question_id = q.id AND qt.tag_id = $4 \
+         )) \
+         ORDER BY q.vote_score DESC, q.created_at DESC \
+         LIMIT $5 OFFSET $6"
+    ))
+    .bind(guild_id as i64)
+    .bind(&pattern)
+    .bind(category_id)
+    .bind(tag_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
+}
