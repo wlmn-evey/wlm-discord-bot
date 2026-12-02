@@ -12,7 +12,9 @@ use crate::serde_snowflake::normalize_reason;
 
 use super::auth::check_hierarchy_for_actor;
 use super::ban_events::{clear_bot_ban_event, mark_bot_ban_event};
-use super::mod_log::{ModLogCard, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2};
+use super::mod_log::{
+    ModLogCard, resolve_dm_privacy_url, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2,
+};
 
 const FIELD_KICK_DM: &str = "kick_modal_dm";
 const FIELD_KICK_REASON: &str = "kick_modal_reason";
@@ -204,9 +206,22 @@ pub(super) async fn execute_kick(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
+    let privacy_url = if should_dm {
+        resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await
+    } else {
+        None
+    };
     let dm_status = if !should_dm {
         "Skipped"
-    } else if send_kick_dm_v2(ctx.http(), live_target.user.id, &guild_name, &safe_reason).await {
+    } else if send_kick_dm_v2(
+        ctx.http(),
+        live_target.user.id,
+        &guild_name,
+        &safe_reason,
+        privacy_url.as_deref(),
+    )
+    .await
+    {
         "DM sent"
     } else {
         "Couldn't DM (DMs off)"
@@ -317,6 +332,11 @@ pub(super) async fn execute_ban(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
+    let privacy_url = if should_dm && current_member.is_some() {
+        resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await
+    } else {
+        None
+    };
     let dm_status = if !should_dm || current_member.is_none() {
         if current_member.is_none() {
             "Not in server (banned by ID)"
@@ -324,12 +344,28 @@ pub(super) async fn execute_ban(
             "Skipped"
         }
     } else if softban {
-        if send_kick_dm_v2(ctx.http(), user.id, &guild_name, &safe_reason).await {
+        if send_kick_dm_v2(
+            ctx.http(),
+            user.id,
+            &guild_name,
+            &safe_reason,
+            privacy_url.as_deref(),
+        )
+        .await
+        {
             "DM sent"
         } else {
             "Couldn't DM (DMs off)"
         }
-    } else if send_ban_dm_v2(ctx.http(), user.id, &guild_name, &safe_reason).await {
+    } else if send_ban_dm_v2(
+        ctx.http(),
+        user.id,
+        &guild_name,
+        &safe_reason,
+        privacy_url.as_deref(),
+    )
+    .await
+    {
         "DM sent"
     } else {
         "Couldn't DM (DMs off)"

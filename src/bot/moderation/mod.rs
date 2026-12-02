@@ -51,8 +51,9 @@ pub use locks::{
     BTN_UNLOCK_CHANNEL_PREFIX, handle_unlock_channel_button, locks, spawn_auto_unlock_task,
 };
 pub use mod_log::{
-    ModLogCard, resolve_item_button, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2,
-    send_promotion_dm_v2, send_timeout_dm_v2, send_tomato_gift_dm_v2, send_warning_dm_v2,
+    ModLogCard, resolve_dm_privacy_url, resolve_item_button, send_ban_dm_v2, send_kick_dm_v2,
+    send_mod_log_v2, send_promotion_dm_v2, send_timeout_dm_v2, send_tomato_gift_dm_v2,
+    send_warning_dm_v2,
 };
 pub use modlogs::modlogs;
 pub use notes::{note, notes};

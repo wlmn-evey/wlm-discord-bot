@@ -241,6 +241,7 @@ fn render_help_hub<'a>(
              • `/suggest submit|browse|mine` · Submit ideas, vote on suggestions, or check your submissions\n\
              • `/ask-a-mod open|mine` · Open a private thread with moderators or view your threads\n\
              • `/qa ask|browse|search|mine` · Community Q&A questions and answers\n\
+             • `/privacy info|opt-out|opt-in|consent|revoke-consent|view-consent` · Manage your data, privacy choices, and opt-outs\n\
              • `/warnings` · Check your server warnings\n\
              • `/serverinfo` · See server stats, channels, boosts, and age\n\
              • `/ping` · Check how fast the bot is responding\n\
@@ -342,7 +343,7 @@ fn render_help_hub<'a>(
         }
         _ => {
             let mut sections: Vec<String> = vec![
-                "**🧭 Core & Profile:** `/pronouns` · `/suggest` · `/ask-a-mod` · `/qa` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
+                "**🧭 Core & Profile:** `/pronouns` · `/suggest` · `/ask-a-mod` · `/qa` · `/privacy` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
                 "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
                 "**🍅 Tomato Game:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/tomatostats` · `/tomatoleaderboard`".into(),
             ];

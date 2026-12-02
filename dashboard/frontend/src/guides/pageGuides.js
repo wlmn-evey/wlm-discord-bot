@@ -203,6 +203,26 @@ export const PAGE_GUIDES = {
       { cmd: '/xp rewards', desc: 'Review milestone level reward roles' },
     ],
   },
+  'privacy-admin': {
+    title: 'How Privacy & Data Requests Work',
+    tagline: 'Verify member data requests, export member-safe copies, run atomic erasures, and oversee retention sweeps.',
+    whatYouCanDo: [
+      'Inspect pending data requests (requester IDs are masked in the queue list and revealed only when you inspect a specific request).',
+      'Verify the requester’s identity before unlocking Subject Data Exports (JSON/CSV) or running the two-step Preview + Execute Erasure workflow.',
+      'Review the salted SHA-256 Compliance Archive of finalized requests and configure the Public Data Request URL shown in timeout, kick, and ban DMs.',
+    ],
+    safetyNotes: [
+      'Subject exports automatically omit internal moderator notes, staff-only fields, and admin DSR notes.',
+      'Erasure requests cannot be marked Completed manually — they must run through Execute Permanent Erasure so personal records are actually deleted/anonymized.',
+      'Safety warnings and moderation audit logs are retained as legally exempt safety records even after personal data erasure.',
+      'Daily retention sweeps verify archive row integrity byte-for-byte before deleting any live finalized DSR row.',
+    ],
+    discordCommands: [
+      { cmd: '/privacy info', desc: 'Shows members what data is stored, their choices, and their rights' },
+      { cmd: '/privacy opt-out | opt-in', desc: 'Lets members pause or resume XP, Tomato Game, or Q&A collection' },
+      { cmd: '/privacy consent | revoke-consent', desc: 'Lets members manage optional feature consents' },
+    ],
+  },
   configuration: {
     title: 'Guided Setup Configurator',
     tagline: 'Configure every part of the bot step by step with live Discord previews and permission checks.',

@@ -10,7 +10,7 @@ use crate::serde_snowflake::normalize_reason;
 
 use super::auth::{check_hierarchy, resolve_live_member};
 use super::dossier_timeout::{build_timeout_modal_with_defaults, process_dossier_timeout_modal};
-use super::mod_log::{ModLogCard, send_mod_log_v2, send_timeout_dm_v2};
+use super::mod_log::{ModLogCard, resolve_dm_privacy_url, send_mod_log_v2, send_timeout_dm_v2};
 
 const TIMEOUT_MODAL_WAIT_SECS: u64 = 120;
 
@@ -146,19 +146,23 @@ pub async fn timeout(
 
         let dm_status = if !notify.unwrap_or(true) {
             "Skipped"
-        } else if send_timeout_dm_v2(
-            ctx.http(),
-            member.user.id,
-            &guild_name,
-            &human_dur,
-            until_unix,
-            &safe_reason,
-        )
-        .await
-        {
-            "DM sent"
         } else {
-            "Couldn't DM (DMs off)"
+            let privacy_url = resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await;
+            if send_timeout_dm_v2(
+                ctx.http(),
+                member.user.id,
+                &guild_name,
+                &human_dur,
+                until_unix,
+                &safe_reason,
+                privacy_url.as_deref(),
+            )
+            .await
+            {
+                "DM sent"
+            } else {
+                "Couldn't DM (DMs off)"
+            }
         };
 
         db::moderation::record_action(

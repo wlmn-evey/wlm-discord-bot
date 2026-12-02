@@ -1,0 +1,180 @@
+use chrono::{Duration, Utc};
+use serde::Serialize;
+use sqlx::PgPool;
+use tracing::warn;
+
+use super::{DsrArchiveRow, DsrRow, PrivacyResult, dsr, hash_user_id_for_archive};
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RetentionRunReport {
+    pub dsrs_archived: i64,
+    pub dsrs_skipped_integrity: i64,
+    pub lifted_restrictions_anonymized: i64,
+    pub revoked_consents_scrubbed: i64,
+    pub stale_sessions_pruned: i64,
+    pub sam_history_pruned: i64,
+}
+
+/// Daily GDPR data-retention sweep:
+/// 1. Archives finalized DSRs past `dsr_archive_days` into `dsr_compliance_archive` with keyed
+///    SHA-256 user-ID hashes, verifying byte-for-byte archive integrity BEFORE deleting live rows
+///    (fail-closed so compliance evidence is never silently lost).
+/// 2. Anonymizes `lifted_by` on lifted `processing_restrictions` older than 365 days.
+/// 3. Prunes expired/revoked `sessions`.
+/// 4. Scrubs old revoked consent rows older than 730 days (retaining only non-PII type/timestamps
+///    would require nullable user_id; here we anonymize `user_id = 0` to preserve Art. 7 evidence).
+pub async fn run_retention_cleanup(
+    pool: &PgPool,
+    guild_id: u64,
+    archive_hash_secret: &str,
+) -> PrivacyResult<RetentionRunReport> {
+    let settings = dsr::get_privacy_settings(pool, guild_id).await?;
+    let mut report = RetentionRunReport::default();
+
+    let dsr_cutoff = (Utc::now() - Duration::days(settings.dsr_archive_days))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    let old_dsrs: Vec<DsrRow> = sqlx::query_as(
+        r#"
+        SELECT
+            id, guild_id, discord_user_id, discord_username, request_type, status,
+            identity_verified, identity_verified_by, identity_verified_at,
+            requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+        FROM data_subject_requests
+        WHERE guild_id = $1
+          AND status IN ('completed', 'rejected')
+          AND COALESCE(completed_at, updated_at) < $2
+        ORDER BY id ASC
+        LIMIT 500
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&dsr_cutoff)
+    .fetch_all(pool)
+    .await?;
+
+    for row in old_dsrs {
+        let user_hash = hash_user_id_for_archive(row.discord_user_id, archive_hash_secret);
+        let mut tx = pool.begin().await?;
+
+        let inserted: Option<(i64,)> = sqlx::query_as(
+            r#"
+            INSERT INTO dsr_compliance_archive (
+                original_dsr_id, user_id_hash, request_type, final_status,
+                identity_verified, requested_at, completed_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (original_dsr_id) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(row.id)
+        .bind(&user_hash)
+        .bind(&row.request_type)
+        .bind(&row.status)
+        .bind(row.identity_verified)
+        .bind(&row.created_at)
+        .bind(&row.completed_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let verified_archive = if inserted.is_some() {
+            true
+        } else {
+            // Archive row already exists — verify every integrity field before deleting live row (fail-closed!)
+            let existing: Option<DsrArchiveRow> = sqlx::query_as(
+                r#"
+                SELECT
+                    id, original_dsr_id, user_id_hash, request_type, final_status,
+                    identity_verified, requested_at, completed_at, archived_at
+                FROM dsr_compliance_archive
+                WHERE original_dsr_id = $1
+                "#,
+            )
+            .bind(row.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            match existing {
+                Some(arch) => {
+                    arch.user_id_hash == user_hash
+                        && arch.request_type == row.request_type
+                        && arch.final_status == row.status
+                        && arch.identity_verified == row.identity_verified
+                        && arch.requested_at == row.created_at
+                        && arch.completed_at == row.completed_at
+                }
+                None => false,
+            }
+        };
+
+        if !verified_archive {
+            warn!(
+                dsr_id = row.id,
+                "DSR compliance archive integrity mismatch; retaining live row for manual inspection"
+            );
+            tx.rollback().await?;
+            report.dsrs_skipped_integrity += 1;
+            continue;
+        }
+
+        sqlx::query("DELETE FROM data_subject_requests WHERE id = $1")
+            .bind(row.id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        report.dsrs_archived += 1;
+    }
+
+    // 2. Anonymize lifted_by on lifted restrictions older than 365 days
+    let restriction_cutoff = (Utc::now() - Duration::days(365))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    report.lifted_restrictions_anonymized = sqlx::query(
+        r#"
+        UPDATE processing_restrictions
+        SET lifted_by = NULL
+        WHERE lifted_at IS NOT NULL AND lifted_at < $1 AND lifted_by IS NOT NULL
+        "#,
+    )
+    .bind(&restriction_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+
+    // 3. Anonymize revoked consent rows older than 730 days (retains Art. 7 grant/revoke timeline)
+    let consent_cutoff = (Utc::now() - Duration::days(730))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    report.revoked_consents_scrubbed = sqlx::query(
+        r#"
+        UPDATE privacy_consents
+        SET user_id = 0
+        WHERE revoked_at IS NOT NULL AND revoked_at < $1 AND user_id <> 0
+        "#,
+    )
+    .bind(&consent_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+
+    // 4. Prune stale sessions
+    report.stale_sessions_pruned = crate::db::sessions::prune_stale_sessions(pool)
+        .await
+        .unwrap_or(0) as i64;
+
+    // 5. Prune SAM history older than max(180, retention_days)
+    let sam_days = settings.retention_days.max(180);
+    let sam_cutoff = (Utc::now() - Duration::days(sam_days))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    report.sam_history_pruned = sqlx::query("DELETE FROM sam_report_history WHERE recorded_at < $1")
+        .bind(&sam_cutoff)
+        .execute(pool)
+        .await?
+        .rows_affected() as i64;
+
+    Ok(report)
+}

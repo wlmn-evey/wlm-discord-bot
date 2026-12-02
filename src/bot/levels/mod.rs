@@ -88,6 +88,11 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
+    // Fail-closed GDPR opt-out enforcement: skip XP tracking when the user has opted out.
+    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "xp_tracking").await {
+        return;
+    }
+
     // Periodically evict stale cooldown entries to bound memory over long uptimes.
     if state.xp_cooldowns.len() > 1000 {
         state

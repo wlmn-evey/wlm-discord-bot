@@ -1,0 +1,440 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  ArrowDownTrayIcon,
+  CheckCircleIcon,
+  ExclamationTriangleIcon,
+  LockClosedIcon,
+  ShieldCheckIcon,
+  TrashIcon,
+} from '@heroicons/react/24/outline';
+import { apiDownload, apiFetch, apiUrl } from '../api';
+import { useToast } from '../context/ToastContext';
+
+function formatStepBreakdown(steps, actions) {
+  const matches = (steps || []).filter((s) => actions.includes(s.action) && s.row_count > 0);
+  if (matches.length === 0) return 'None found';
+  return matches.map((s) => `${s.label} (${s.row_count})`).join(', ');
+}
+
+export default function MemberPrivacySettings() {
+  const toast = useToast();
+  const [loading, setLoading] = useState(true);
+  const [member, setMember] = useState(null);
+  const [state, setState] = useState(null);
+  const [busyKey, setBusyKey] = useState(null);
+  const [erasurePreview, setErasurePreview] = useState(null);
+  const [erasureDone, setErasureDone] = useState(null);
+  const [error, setError] = useState(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const me = await apiFetch('/api/member/me', { suppressUnauthorized: true });
+      setMember(me);
+      const privacyState = await apiFetch('/api/member/privacy/state', {
+        suppressUnauthorized: true,
+      });
+      setState(privacyState);
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        setMember(null);
+        setState(null);
+      } else {
+        setError(err.message || 'Could not load your privacy settings right now.');
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    document.title = 'My Privacy Settings · WLM Community';
+    loadAll();
+  }, [loadAll]);
+
+  const toggleRestriction = async (option) => {
+    setBusyKey(`r:${option.key}`);
+    try {
+      if (option.active) {
+        await apiFetch(`/api/member/privacy/restrictions/${encodeURIComponent(option.key)}`, {
+          method: 'DELETE',
+          suppressUnauthorized: true,
+        });
+        toast.success(`Resumed ${option.label}.`);
+      } else {
+        await apiFetch('/api/member/privacy/restrictions', {
+          method: 'POST',
+          suppressUnauthorized: true,
+          body: JSON.stringify({ restriction_type: option.key }),
+        });
+        toast.success(`Paused ${option.label}.`);
+      }
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message || 'Could not update this setting.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const toggleConsent = async (option) => {
+    setBusyKey(`c:${option.key}`);
+    try {
+      if (option.active) {
+        await apiFetch(`/api/member/privacy/consents/${encodeURIComponent(option.key)}`, {
+          method: 'DELETE',
+          suppressUnauthorized: true,
+        });
+        toast.success(`Revoked ${option.label}.`);
+      } else {
+        await apiFetch('/api/member/privacy/consents', {
+          method: 'POST',
+          suppressUnauthorized: true,
+          body: JSON.stringify({ consent_type: option.key }),
+        });
+        toast.success(`Enabled ${option.label}.`);
+      }
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message || 'Could not update consent.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDownload = async (format) => {
+    setBusyKey(`export:${format}`);
+    try {
+      const filename = await apiDownload(`/api/member/privacy/export?format=${format}`, {
+        filenameFallback: `wlm-my-data.${format}`,
+        suppressUnauthorized: true,
+      });
+      toast.success(`Downloaded ${filename}.`);
+    } catch (err) {
+      toast.error(err.message || 'Export failed.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePreviewErasure = async () => {
+    setBusyKey('erasure:preview');
+    try {
+      const res = await apiFetch('/api/member/privacy/delete', {
+        method: 'POST',
+        suppressUnauthorized: true,
+        body: JSON.stringify({ confirm: false }),
+      });
+      setErasurePreview(res.summary);
+    } catch (err) {
+      toast.error(err.message || 'Could not preview deletion.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleConfirmErasure = async () => {
+    setBusyKey('erasure:confirm');
+    try {
+      const res = await apiFetch('/api/member/privacy/delete', {
+        method: 'POST',
+        suppressUnauthorized: true,
+        body: JSON.stringify({ confirm: true }),
+      });
+      setErasureDone(res.summary);
+      setErasurePreview(null);
+      setMember(null);
+      setState(null);
+      toast.success('Your personal data has been erased and you have been signed out.');
+    } catch (err) {
+      toast.error(err.message || 'Deletion failed.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
+      setMember(null);
+      setState(null);
+    } catch (err) {
+      toast.error(err.message || 'Could not sign out.');
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-900 text-gray-100 py-10 px-4 sm:px-6">
+      <div className="max-w-3xl mx-auto space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+          <div className="flex items-center gap-4">
+            <Link to="/legal/privacy" className="text-indigo-300 hover:text-indigo-200">
+              Privacy Policy
+            </Link>
+            <Link to="/privacy/request" className="text-indigo-300 hover:text-indigo-200">
+              No-Login Request Form
+            </Link>
+          </div>
+          <Link to="/" className="text-gray-400 hover:text-gray-200">
+            Staff Dashboard
+          </Link>
+        </div>
+
+        <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                <ShieldCheckIcon className="h-7 w-7" />
+              </div>
+              <div>
+                <h1 className="text-2xl font-bold text-white">Your Privacy Settings</h1>
+                <p className="text-sm text-gray-400">
+                  Manage feature opt-outs, consents, data exports, and personal data deletion.
+                </p>
+              </div>
+            </div>
+            {member && (
+              <div className="flex items-center gap-3">
+                <span className="text-sm text-gray-300">
+                  Signed in as <strong className="text-white">{member.display_name || member.username}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-1.5 text-xs font-semibold text-gray-100 transition"
+                >
+                  Sign Out
+                </button>
+              </div>
+            )}
+          </div>
+
+          {erasureDone && (
+            <div className="rounded-xl bg-emerald-950/50 border border-emerald-600/60 p-5 space-y-2">
+              <div className="flex items-center gap-2 text-emerald-300 font-semibold">
+                <CheckCircleIcon className="h-5 w-5" />
+                Personal Data Deleted
+              </div>
+              <p className="text-sm text-emerald-100/90">
+                Removed {erasureDone.total_deleted} personal record(s), redacted/anonymized{' '}
+                {erasureDone.total_anonymized} community contribution(s), and kept{' '}
+                {erasureDone.total_exempt} safety/moderation record(s).
+              </p>
+            </div>
+          )}
+
+          {loading ? (
+            <div className="py-12 text-center text-gray-400 text-sm">Loading your privacy controls...</div>
+          ) : error ? (
+            <div className="p-4 rounded-xl bg-red-900/40 border border-red-600/60 text-red-200 text-sm">
+              {error}
+            </div>
+          ) : !member ? (
+            <div className="bg-gray-900/70 border border-gray-700 rounded-xl p-6 text-center space-y-4">
+              <h2 className="text-lg font-semibold text-white">Sign in with Discord to manage your data</h2>
+              <p className="text-sm text-gray-300 max-w-lg mx-auto">
+                Verify your Discord account to pause XP or game tracking, download your data in JSON or CSV, or erase your personal data instantly.
+              </p>
+              <div className="flex flex-wrap justify-center gap-3 pt-1">
+                <a
+                  href={apiUrl('/api/auth/login?mode=member&return_to=/privacy')}
+                  className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white transition"
+                >
+                  Sign in with Discord
+                </a>
+                <Link
+                  to="/privacy/request"
+                  className="inline-flex items-center justify-center rounded-lg bg-gray-700 hover:bg-gray-600 px-5 py-2.5 text-sm font-semibold text-gray-100 transition"
+                >
+                  No Longer in Server? Use No-Login Form
+                </Link>
+              </div>
+            </div>
+          ) : (
+            state && (
+              <div className="space-y-8">
+                {/* Opt-Outs / Processing Restrictions */}
+                <section className="space-y-3">
+                  <div>
+                    <h2 className="text-lg font-semibold text-white">Pause Feature Data Collection</h2>
+                    <p className="text-xs text-gray-400 mt-0.5">
+                      Toggle any feature below to stop new collection right away. Changes also sync with <code>/privacy</code> in Discord.
+                    </p>
+                  </div>
+                  <div className="space-y-2.5">
+                    {(state.restriction_options || []).map((opt) => {
+                      const isBusy = busyKey === `r:${opt.key}`;
+                      return (
+                        <div
+                          key={opt.key}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-gray-900/60 border border-gray-700 p-4"
+                        >
+                          <div>
+                            <p className="text-sm font-semibold text-white">{opt.label}</p>
+                            <p className="text-xs text-gray-400">
+                              {opt.active ? 'Paused — no new data is being collected.' : 'Active — normal participation.'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => toggleRestriction(opt)}
+                            className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
+                              opt.active
+                                ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                                : 'bg-amber-600/80 hover:bg-amber-600 text-white'
+                            }`}
+                          >
+                            {isBusy ? 'Saving...' : opt.active ? 'Resume Collection' : 'Opt Out / Pause'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {state.opt_out_persistence_notice && (
+                    <div className="rounded-xl bg-indigo-950/40 border border-indigo-500/30 p-3.5 text-xs text-indigo-100 flex gap-2.5">
+                      <LockClosedIcon className="h-4 w-4 text-indigo-300 shrink-0 mt-0.5" />
+                      <p>{state.opt_out_persistence_notice}</p>
+                    </div>
+                  )}
+                </section>
+
+                {/* Consents */}
+                <section className="space-y-3 border-t border-gray-700 pt-6">
+                  <div>
+                    <h2 className="text-lg font-semibold text-white">Optional Consents</h2>
+                    <p className="text-xs text-gray-400 mt-0.5">
+                      Control optional sharing and visibility choices across WLM community features.
+                    </p>
+                  </div>
+                  <div className="space-y-2.5">
+                    {(state.consent_options || []).map((opt) => {
+                      const isBusy = busyKey === `c:${opt.key}`;
+                      return (
+                        <div
+                          key={opt.key}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-gray-900/60 border border-gray-700 p-4"
+                        >
+                          <div>
+                            <p className="text-sm font-semibold text-white">{opt.label}</p>
+                            <p className="text-xs text-gray-400">
+                              {opt.active ? 'Enabled' : 'Not enabled'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => toggleConsent(opt)}
+                            className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
+                              opt.active
+                                ? 'bg-gray-700 hover:bg-gray-600 text-gray-100'
+                                : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                            }`}
+                          >
+                            {isBusy ? 'Saving...' : opt.active ? 'Revoke Consent' : 'Grant Consent'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {/* Data Export */}
+                <section className="space-y-3 border-t border-gray-700 pt-6">
+                  <div>
+                    <h2 className="text-lg font-semibold text-white">Download a Copy of Your Data</h2>
+                    <p className="text-xs text-gray-400 mt-0.5">
+                      Export all personal records we hold for your account (XP, Tomato Game stats, Q&amp;A, Suggestions, Ask a Mod, restrictions, consents, and safety records) in JSON or spreadsheet-safe CSV.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      disabled={busyKey === 'export:json'}
+                      onClick={() => handleDownload('json')}
+                      className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-white transition"
+                    >
+                      <ArrowDownTrayIcon className="h-4 w-4" />
+                      {busyKey === 'export:json' ? 'Preparing JSON...' : 'Download JSON'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyKey === 'export:csv'}
+                      onClick={() => handleDownload('csv')}
+                      className="inline-flex items-center gap-2 rounded-lg bg-gray-700 hover:bg-gray-600 disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-gray-100 transition"
+                    >
+                      <ArrowDownTrayIcon className="h-4 w-4" />
+                      {busyKey === 'export:csv' ? 'Preparing CSV...' : 'Download CSV'}
+                    </button>
+                  </div>
+                </section>
+
+                {/* Self-Service Deletion */}
+                <section className="space-y-3 border-t border-gray-700 pt-6">
+                  <div className="rounded-xl bg-red-950/30 border border-red-700/60 p-5 space-y-4">
+                    <div className="flex items-start gap-3">
+                      <ExclamationTriangleIcon className="h-6 w-6 text-red-400 shrink-0 mt-0.5" />
+                      <div>
+                        <h2 className="text-base font-semibold text-red-200">Delete My Personal Data</h2>
+                        <p className="text-xs text-red-100/80 mt-1 leading-relaxed">
+                          Permanently removes your XP, Tomato Game progress, votes, preferences, and active sessions, and redacts/anonymizes your Q&amp;A, Suggestions, and Ask a Mod text. Safety warnings and moderation audit logs remain exempt for community safety.
+                        </p>
+                      </div>
+                    </div>
+
+                    {!erasurePreview ? (
+                      <button
+                        type="button"
+                        disabled={busyKey === 'erasure:preview'}
+                        onClick={handlePreviewErasure}
+                        className="inline-flex items-center gap-2 rounded-lg bg-red-600/80 hover:bg-red-600 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-white transition"
+                      >
+                        <TrashIcon className="h-4 w-4" />
+                        {busyKey === 'erasure:preview' ? 'Checking Records...' : 'Preview What Would Be Deleted'}
+                      </button>
+                    ) : (
+                      <div className="rounded-lg bg-gray-900/90 border border-red-600/50 p-4 space-y-3 text-xs text-gray-200">
+                        <p className="font-semibold text-red-200 text-sm">Deletion Impact Preview</p>
+                        <p>
+                          <strong>Will be permanently deleted ({erasurePreview.total_deleted}):</strong>{' '}
+                          {formatStepBreakdown(erasurePreview.steps, ['hard_delete'])}
+                        </p>
+                        <p>
+                          <strong>Will be redacted &amp; anonymized ({erasurePreview.total_anonymized}):</strong>{' '}
+                          {formatStepBreakdown(erasurePreview.steps, ['anonymize', 'sentinel'])}
+                        </p>
+                        <p>
+                          <strong>Retained for safety / legal accountability ({erasurePreview.total_exempt}):</strong>{' '}
+                          {formatStepBreakdown(erasurePreview.steps, ['exempt'])}
+                        </p>
+                        <div className="flex flex-wrap gap-3 pt-2">
+                          <button
+                            type="button"
+                            disabled={busyKey === 'erasure:confirm'}
+                            onClick={handleConfirmErasure}
+                            className="rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white transition"
+                          >
+                            {busyKey === 'erasure:confirm' ? 'Deleting...' : 'Permanently Delete My Data'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setErasurePreview(null)}
+                            className="rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2 text-xs font-semibold text-gray-100 transition"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </section>
+              </div>
+            )
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

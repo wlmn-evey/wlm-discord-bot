@@ -14,8 +14,8 @@ use super::member_actions::{
 };
 use crate::api::auth::{ApiError, ModeratorAuth, StaffSession};
 use crate::bot::moderation::{
-    ModLogCard, clear_bot_ban_event, mark_bot_ban_event, send_ban_dm_v2, send_kick_dm_v2,
-    send_mod_log_v2,
+    ModLogCard, clear_bot_ban_event, mark_bot_ban_event, resolve_dm_privacy_url, send_ban_dm_v2,
+    send_kick_dm_v2, send_mod_log_v2,
 };
 use crate::db;
 use crate::serde_snowflake::{normalize_reason, parse_snowflake};
@@ -228,7 +228,15 @@ pub async fn kick_member(
         .unwrap_or_else(|| "the server".to_string());
 
     let dm_sent = if payload.dm_user {
-        send_kick_dm_v2(&handle.http, target_id, &guild_name, &safe_reason).await
+        let privacy_url = resolve_dm_privacy_url(&state, gid).await;
+        send_kick_dm_v2(
+            &handle.http,
+            target_id,
+            &guild_name,
+            &safe_reason,
+            privacy_url.as_deref(),
+        )
+        .await
     } else {
         false
     };
@@ -398,10 +406,25 @@ pub async fn ban_member(
         .unwrap_or_else(|| "the server".to_string());
 
     let dm_sent = if payload.dm_user && current_member.is_some() {
+        let privacy_url = resolve_dm_privacy_url(&state, gid).await;
         if payload.softban {
-            send_kick_dm_v2(&handle.http, target_id, &guild_name, &safe_reason).await
+            send_kick_dm_v2(
+                &handle.http,
+                target_id,
+                &guild_name,
+                &safe_reason,
+                privacy_url.as_deref(),
+            )
+            .await
         } else {
-            send_ban_dm_v2(&handle.http, target_id, &guild_name, &safe_reason).await
+            send_ban_dm_v2(
+                &handle.http,
+                target_id,
+                &guild_name,
+                &safe_reason,
+                privacy_url.as_deref(),
+            )
+            .await
         }
     } else {
         false

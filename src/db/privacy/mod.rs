@@ -1,0 +1,310 @@
+pub mod consents;
+pub mod dsr;
+pub mod erasure;
+pub mod export;
+pub mod restrictions;
+pub mod retention;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::serde_snowflake;
+
+pub const RESTRICTION_TYPES: &[(&str, &str)] = &[
+    ("xp_tracking", "XP tracking"),
+    ("game_participation", "Game participation"),
+    ("qa_participation", "Q&A participation"),
+    ("birthday_announcements", "Birthday announcements"),
+    ("profile_analytics", "Profile analytics"),
+];
+
+pub const CONSENT_TYPES: &[(&str, &str)] = &[
+    ("data_processing", "General data processing"),
+    ("xp_tracking", "XP & leveling tracking"),
+    ("game_participation", "Community game participation"),
+    ("qa_participation", "Community Q&A participation"),
+    ("profile_data", "Profile details"),
+    ("census_data", "Community census responses"),
+];
+
+pub const DSR_TYPE_METADATA: &[(&str, &str, &str)] = &[
+    (
+        "access",
+        "Get a copy of your data",
+        "Get a copy of all the data we have about you.",
+    ),
+    (
+        "erasure",
+        "Delete your data",
+        "Ask us to delete all the data we have about you.",
+    ),
+    (
+        "rectification",
+        "Correct your data",
+        "Ask us to correct something we have wrong about you.",
+    ),
+    (
+        "portability",
+        "Export your data",
+        "Get your data in a structured, machine-readable file you can take to another service.",
+    ),
+    (
+        "restriction",
+        "Pause use of your data",
+        "Tell us to stop using your data while you decide what to do, without deleting it.",
+    ),
+    (
+        "objection",
+        "Object to a specific use",
+        "Tell us to stop using your data for a specific purpose.",
+    ),
+];
+
+pub const OPT_OUT_PERSISTENCE_NOTICE: &str = "Opting out stops us from collecting new data for this feature going forward, but it does not delete information already saved. To remove existing data, request deletion from Privacy Settings or the public data rights form.";
+
+pub const NOTES_MAX_LEN: usize = 2_000;
+pub const USERNAME_MAX_LEN: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivacyError {
+    Validation(String),
+    NotFound(String),
+    Forbidden(String),
+    Conflict(String),
+    Database(String),
+}
+
+impl std::fmt::Display for PrivacyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation(m)
+            | Self::NotFound(m)
+            | Self::Forbidden(m)
+            | Self::Conflict(m)
+            | Self::Database(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for PrivacyError {}
+
+impl From<sqlx::Error> for PrivacyError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Database(err.to_string())
+    }
+}
+
+pub type PrivacyResult<T> = Result<T, PrivacyError>;
+
+pub fn restriction_label(key: &str) -> Option<&'static str> {
+    RESTRICTION_TYPES
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, label)| *label)
+}
+
+pub fn consent_label(key: &str) -> Option<&'static str> {
+    CONSENT_TYPES
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, label)| *label)
+}
+
+pub fn dsr_type_label(key: &str) -> Option<&'static str> {
+    DSR_TYPE_METADATA
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, label, _)| *label)
+}
+
+pub fn erasure_action_label(action: &str) -> &'static str {
+    match action {
+        "hard_delete" => "Deleted",
+        "anonymize" | "sentinel" => "Anonymised",
+        "exempt" => "Kept for legal reasons",
+        _ => "Processed",
+    }
+}
+
+/// Strip C0/C1 control characters, DEL, zero-width marks, bidi override/isolate controls, and BOM
+/// to neutralize log injection and terminal/rendering spoofing.
+pub fn sanitize_control_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            let code = c as u32;
+            let is_allowed_ws = matches!(c, '\n' | '\t' | ' ');
+            let is_c0_c1 = code <= 0x1F || (0x7F..=0x9F).contains(&code);
+            let is_line_para_sep = matches!(code, 0x2028 | 0x2029);
+            let is_zero_width_or_bidi = matches!(
+                code,
+                0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF
+            );
+            is_allowed_ws || (!is_c0_c1 && !is_line_para_sep && !is_zero_width_or_bidi)
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Mask a Discord snowflake for wide-surface list responses (e.g. `1382...6289`).
+pub fn mask_discord_id(user_id: i64) -> String {
+    let s = user_id.to_string();
+    if s.len() <= 8 {
+        return "****".to_string();
+    }
+    format!("{}****{}", &s[..4], &s[s.len() - 4..])
+}
+
+/// Compute a keyed domain-separated SHA-256 hash of a Discord user ID for immutable DSR compliance archives.
+pub fn hash_user_id_for_archive(user_id: i64, secret: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"wlm-discord-bot:dsr-archive-uid:v1:");
+    hasher.update(secret.as_bytes());
+    hasher.update(b":");
+    hasher.update(user_id.to_string().as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Plain-English *"Your data rights"* notice appended to destructive moderation DMs (`ban`, `kick`, `timeout`)
+/// when a public DSR form URL is configured. Never emits placeholder URLs.
+pub fn build_privacy_rights_pointer(public_dsr_url: Option<&str>) -> Option<String> {
+    let clean = public_dsr_url
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?;
+    Some(format!(
+        "**Your data rights**\nYou can request a copy of your data or ask us to delete it at any time — even if you are no longer in the server — using our request form: {clean}"
+    ))
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ProcessingRestrictionRow {
+    pub id: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub user_id: i64,
+    pub restriction_type: String,
+    pub reason: Option<String>,
+    pub created_at: String,
+    pub lifted_at: Option<String>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub lifted_by: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct PrivacyConsentRow {
+    pub id: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub user_id: i64,
+    pub consent_type: String,
+    pub source: String,
+    pub granted_at: String,
+    pub revoked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct DsrRow {
+    pub id: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub guild_id: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub discord_user_id: i64,
+    pub discord_username: Option<String>,
+    pub request_type: String,
+    pub status: String,
+    pub identity_verified: bool,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub identity_verified_by: Option<i64>,
+    pub identity_verified_at: Option<String>,
+    pub requester_notes: String,
+    pub admin_notes: String,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub completed_by: Option<i64>,
+    pub completed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct DsrArchiveRow {
+    pub id: i64,
+    pub original_dsr_id: i64,
+    pub user_id_hash: String,
+    pub request_type: String,
+    pub final_status: String,
+    pub identity_verified: bool,
+    pub requested_at: String,
+    pub completed_at: Option<String>,
+    pub archived_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct PrivacySettingsRow {
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub guild_id: i64,
+    pub public_dsr_url: Option<String>,
+    pub retention_days: i64,
+    pub dsr_archive_days: i64,
+    pub updated_at: Option<String>,
+}
+
+impl PrivacySettingsRow {
+    pub fn defaults_for(guild_id: u64) -> Self {
+        Self {
+            guild_id: guild_id as i64,
+            public_dsr_url: None,
+            retention_days: 90,
+            dsr_archive_days: 365,
+            updated_at: None,
+        }
+    }
+}
+
+pub use consents::{grant_consent, list_active_consents, revoke_consent};
+pub use dsr::{
+    PrivacySettingsUpdate, get_dsr, get_privacy_settings, list_dsr_archive, list_dsrs,
+    resolve_effective_dsr_url, submit_dsr, update_dsr, upsert_privacy_settings,
+    verify_dsr_identity,
+};
+pub use erasure::{
+    ErasureStepResult, ErasureSummary, execute_member_erasure, preview_member_erasure,
+};
+pub use export::{MemberDataExport, export_member_data, render_member_export_csv};
+pub use restrictions::{
+    add_restriction, is_restricted, is_restricted_fail_closed, lift_restriction,
+    list_active_restrictions,
+};
+pub use retention::{RetentionRunReport, run_retention_cleanup};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_control_chars_strips_bidi_and_c0_while_keeping_newlines() {
+        let dirty = "Hello\u{202E}World\x07\u{200B}\nLine 2\u{FEFF}";
+        assert_eq!(sanitize_control_chars(dirty), "HelloWorld\nLine 2");
+    }
+
+    #[test]
+    fn privacy_pointer_requires_valid_http_scheme_and_uses_plain_english() {
+        assert!(build_privacy_rights_pointer(None).is_none());
+        assert!(build_privacy_rights_pointer(Some("javascript:alert(1)")).is_none());
+        let ptr = build_privacy_rights_pointer(Some("https://bot.wlmn.org/privacy/request"))
+            .expect("valid https url");
+        assert!(ptr.contains("Your data rights"));
+        assert!(ptr.contains("https://bot.wlmn.org/privacy/request"));
+        assert!(!ptr.contains("GDPR"));
+        assert!(!ptr.contains("Art."));
+    }
+
+    #[test]
+    fn mask_and_hash_user_ids_work_deterministically() {
+        assert_eq!(mask_discord_id(1_382_491_029_384_756_289), "1382****6289");
+        let h1 = hash_user_id_for_archive(12345, "secret-a");
+        let h2 = hash_user_id_for_archive(12345, "secret-a");
+        let h3 = hash_user_id_for_archive(12345, "secret-b");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert_eq!(h1.len(), 64);
+    }
+}

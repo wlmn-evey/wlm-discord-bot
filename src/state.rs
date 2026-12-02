@@ -104,6 +104,8 @@ pub struct AppState {
     pub share_cooldowns: Arc<DashMap<u64, Instant>>,
     /// Sliding 1-hour window of Q&A vote direction flips per `(voter_id, target_type, target_id)`.
     pub qa_vote_flips: Arc<DashMap<QaVoteFlipKey, VecDeque<Instant>>>,
+    /// Sliding 1-hour window of public DSR submissions per client key (3/hour limit).
+    pub public_dsr_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
 }
 
 impl AppState {
@@ -153,7 +155,37 @@ impl AppState {
             busy_tomato_channel_cooldowns: Arc::new(DashMap::new()),
             share_cooldowns: Arc::new(DashMap::new()),
             qa_vote_flips: Arc::new(DashMap::new()),
+            public_dsr_rate_limits: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Enforce per-client public DSR submission rate limit (max 3 requests per rolling hour).
+    pub fn check_public_dsr_rate_limit(&self, client_key: &str) -> bool {
+        const MAX_PER_HOUR: usize = 3;
+        let now = Instant::now();
+        let window = Duration::from_secs(3600);
+        if self.public_dsr_rate_limits.len() > 2_000 {
+            self.public_dsr_rate_limits.retain(|_, q| {
+                q.back()
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) < window)
+            });
+        }
+        let mut entry = self
+            .public_dsr_rate_limits
+            .entry(client_key.to_string())
+            .or_default();
+        while let Some(front) = entry.front() {
+            if now.saturating_duration_since(*front) >= window {
+                entry.pop_front();
+            } else {
+                break;
+            }
+        }
+        if entry.len() >= MAX_PER_HOUR {
+            return false;
+        }
+        entry.push_back(now);
+        true
     }
 
     /// Enforce the Q&A vote direction-flip rate limit (max `VOTE_FLIPS_PER_HOUR` flips per

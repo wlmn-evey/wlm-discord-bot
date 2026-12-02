@@ -7,6 +7,7 @@ pub mod jobs;
 pub mod levels;
 pub mod moderation;
 pub mod notes;
+pub mod privacy;
 pub mod qa;
 pub mod sam;
 pub mod sessions;
@@ -103,6 +104,11 @@ const BACKUP_TABLES: &[&str] = &[
     "ask_mod_settings",
     "ask_mod_threads",
     "ask_mod_messages",
+    "processing_restrictions",
+    "privacy_consents",
+    "data_subject_requests",
+    "dsr_compliance_archive",
+    "privacy_settings",
 ];
 
 pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {

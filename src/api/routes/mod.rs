@@ -15,6 +15,7 @@ mod member_tomato;
 mod members;
 mod moderation;
 mod overview;
+mod privacy;
 mod public_qa;
 mod qa;
 mod roles;
@@ -101,6 +102,20 @@ pub use moderation::{
 pub use overview::{
     GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse,
     ScheduledJobStatusDto, get_guild_metadata, get_overview,
+};
+pub use privacy::{
+    AdminDsrArchiveResponse, AdminDsrDetailResponse, AdminDsrListItemDto, AdminDsrListQuery,
+    AdminDsrListResponse, ExecuteDsrErasureResponse, ExecuteErasureQuery, ExportFormatQuery,
+    MemberConsentRequest, MemberPrivacyStateResponse, MemberRestrictionMutationResponse,
+    MemberRestrictionRequest, MemberSelfDeleteRequest, MemberSelfDeleteResponse, PrivacyOptionDto,
+    PublicDsrSchemaResponse, PublicDsrSubmitRequest, PublicDsrSubmitResponse,
+    PublicDsrTypeOptionDto, PublicPrivacyPolicyResponse, PublicPrivacyPolicySection,
+    UpdateAdminDsrRequest, UpdatePrivacySettingsRequest, add_my_restriction, delete_my_data,
+    execute_admin_dsr_erasure, export_admin_dsr_data, export_my_data, get_admin_dsr_detail,
+    get_admin_privacy_settings, get_member_privacy_state, get_public_dsr_schema,
+    get_public_privacy_policy, grant_my_consent, lift_my_restriction, list_admin_dsr_archive,
+    list_admin_dsrs, revoke_my_consent, run_admin_privacy_retention, submit_public_dsr,
+    update_admin_dsr, update_admin_privacy_settings, verify_admin_dsr_identity,
 };
 pub use public_qa::{
     MyQaListQuery, MyQaQuestionDto, MyQaQuestionsListResponse, PublicAskQuestionRequest,
