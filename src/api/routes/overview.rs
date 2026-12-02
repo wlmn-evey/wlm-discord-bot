@@ -217,6 +217,7 @@ pub async fn get_overview(
         ("enforce_pronouns", "Hourly Pronoun Check"),
         ("suggest_graduates", "Daily Graduation Suggestions"),
         ("daily_sam_appraisal", "Daily Channel Health Check"),
+        ("privacy_retention_cleanup", "Daily Privacy Retention Sweep"),
     ];
     let scheduled_jobs: Vec<ScheduledJobStatusDto> = known_jobs
         .into_iter()

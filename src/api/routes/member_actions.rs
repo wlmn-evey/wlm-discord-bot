@@ -12,7 +12,8 @@ use super::default_true;
 use super::flags::format_staff_actor;
 use crate::api::auth::{ApiError, ModeratorAuth, StaffSession};
 use crate::bot::moderation::{
-    ModLogCard, check_member_hierarchy_in_guild, send_mod_log_v2, send_timeout_dm_v2,
+    ModLogCard, check_member_hierarchy_in_guild, resolve_dm_privacy_url, send_mod_log_v2,
+    send_timeout_dm_v2,
 };
 use crate::db;
 use crate::serde_snowflake::{normalize_reason, parse_snowflake};
@@ -307,6 +308,7 @@ pub async fn timeout_member(
         .unwrap_or_else(|| "the server".to_string());
 
     let dm_sent = if payload.dm_user {
+        let privacy_url = resolve_dm_privacy_url(&state, gid).await;
         send_timeout_dm_v2(
             &handle.http,
             target_id,
@@ -314,6 +316,7 @@ pub async fn timeout_member(
             &human_dur,
             until_unix,
             &safe_reason,
+            privacy_url.as_deref(),
         )
         .await
     } else {

@@ -170,6 +170,25 @@ pub(crate) async fn execute_tomato_throw(
     }
 
     let pool = &ctx.data().pool;
+    if db::privacy::is_restricted_fail_closed(pool, thrower.id.get(), "game_participation").await {
+        return reject_with_cooldown_refund(
+            ctx,
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to play again.",
+        )
+        .await;
+    }
+    if db::privacy::is_restricted_fail_closed(pool, target.user.id.get(), "game_participation")
+        .await
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** has opted out of game participation via privacy settings.",
+                target.display_name()
+            ),
+        )
+        .await;
+    }
     let thrower_stats = db::tomato::get_stats(pool, thrower.id.get()).await?;
     if thrower_stats.as_ref().is_some_and(|s| s.opted_out) {
         return reject_with_cooldown_refund(

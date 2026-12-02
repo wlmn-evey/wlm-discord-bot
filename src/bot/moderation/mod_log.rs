@@ -165,6 +165,17 @@ pub async fn send_warning_dm_v2(
         .is_ok()
 }
 
+/// Resolve the effective public DSR form URL for moderation DMs (`privacy_settings.public_dsr_url`
+/// or `PUBLIC_DSR_FORM_URL` fallback).
+pub async fn resolve_dm_privacy_url(state: &AppState, guild_id: u64) -> Option<String> {
+    crate::db::privacy::resolve_effective_dsr_url(
+        &state.pool,
+        guild_id,
+        state.config.public_dsr_form_url.as_deref(),
+    )
+    .await
+}
+
 /// Send a calm, humanized Components V2 timeout DM to a member.
 pub async fn send_timeout_dm_v2(
     http: &serenity::Http,
@@ -173,18 +184,21 @@ pub async fn send_timeout_dm_v2(
     human_dur: &str,
     until_unix: i64,
     reason: &str,
+    public_dsr_url: Option<&str>,
 ) -> bool {
-    let card = vec![container(
-        Color::ORANGE,
-        vec![
-            text(format!(
-                "## 🔇 Timeout Notice from {guild_name}\nYou've been timed out in **{guild_name}** for **{human_dur}** (ends <t:{until_unix}:R>)."
-            )),
-            divider(),
-            text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
-            text("-# You'll be able to chat and join voice again once the timeout ends."),
-        ],
-    )];
+    let mut children = vec![
+        text(format!(
+            "## 🔇 Timeout Notice from {guild_name}\nYou've been timed out in **{guild_name}** for **{human_dur}** (ends <t:{until_unix}:R>)."
+        )),
+        divider(),
+        text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
+        text("-# You'll be able to chat and join voice again once the timeout ends."),
+    ];
+    if let Some(pointer) = crate::db::privacy::build_privacy_rights_pointer(public_dsr_url) {
+        children.push(divider());
+        children.push(text(safe_v2_text(&pointer, 600)));
+    }
+    let card = vec![container(Color::ORANGE, children)];
     let Ok(dm) = user_id.create_dm_channel(http).await else {
         return false;
     };
@@ -201,17 +215,20 @@ pub async fn send_kick_dm_v2(
     user_id: UserId,
     guild_name: &str,
     reason: &str,
+    public_dsr_url: Option<&str>,
 ) -> bool {
-    let card = vec![container(
-        Color::DARK_ORANGE,
-        vec![
-            text(format!(
-                "## 👢 Removed from {guild_name}\nYou've been kicked from **{guild_name}**."
-            )),
-            divider(),
-            text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
-        ],
-    )];
+    let mut children = vec![
+        text(format!(
+            "## 👢 Removed from {guild_name}\nYou've been kicked from **{guild_name}**."
+        )),
+        divider(),
+        text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
+    ];
+    if let Some(pointer) = crate::db::privacy::build_privacy_rights_pointer(public_dsr_url) {
+        children.push(divider());
+        children.push(text(safe_v2_text(&pointer, 600)));
+    }
+    let card = vec![container(Color::DARK_ORANGE, children)];
     let Ok(dm) = user_id.create_dm_channel(http).await else {
         return false;
     };
@@ -228,17 +245,20 @@ pub async fn send_ban_dm_v2(
     user_id: UserId,
     guild_name: &str,
     reason: &str,
+    public_dsr_url: Option<&str>,
 ) -> bool {
-    let card = vec![container(
-        Color::DARK_RED,
-        vec![
-            text(format!(
-                "## 🔨 Banned from {guild_name}\nYou've been banned from **{guild_name}**."
-            )),
-            divider(),
-            text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
-        ],
-    )];
+    let mut children = vec![
+        text(format!(
+            "## 🔨 Banned from {guild_name}\nYou've been banned from **{guild_name}**."
+        )),
+        divider(),
+        text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
+    ];
+    if let Some(pointer) = crate::db::privacy::build_privacy_rights_pointer(public_dsr_url) {
+        children.push(divider());
+        children.push(text(safe_v2_text(&pointer, 600)));
+    }
+    let card = vec![container(Color::DARK_RED, children)];
     let Ok(dm) = user_id.create_dm_channel(http).await else {
         return false;
     };

@@ -33,6 +33,22 @@ pub async fn ask(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
     let state = ctx.data();
+    if crate::db::privacy::is_restricted_fail_closed(
+        &state.pool,
+        ctx.author().id.get(),
+        "qa_participation",
+    )
+    .await
+    {
+        ctx.defer_ephemeral().await?;
+        let card = build_info_card(
+            Color::GOLD,
+            "Q&A Opt-Out Active",
+            "You currently have a privacy opt-out active for Q&A participation. Run `/privacy opt-in` if you'd like to ask or answer questions again.",
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
     let cfg = qa::get_settings(&state.pool, guild_id.get()).await?;
     if !cfg.enabled {
         ctx.defer_ephemeral().await?;

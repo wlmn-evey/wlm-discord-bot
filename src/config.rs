@@ -41,6 +41,7 @@ pub struct AppConfig {
     pub dashboard_origin: String,
     pub public_api_origins: Vec<String>,
     pub public_qa_api_key: Option<String>,
+    pub public_dsr_form_url: Option<String>,
     pub static_frontend_dir: Option<String>,
 
     // Dashboard Discord OAuth2 Auth
@@ -146,6 +147,7 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .collect();
         let public_qa_api_key = get("PUBLIC_QA_API_KEY");
+        let public_dsr_form_url = get("PUBLIC_DSR_FORM_URL");
         let static_frontend_dir = get("STATIC_FRONTEND_DIR");
 
         let discord_client_id = get("DISCORD_CLIENT_ID");
@@ -179,6 +181,7 @@ impl AppConfig {
             dashboard_origin,
             public_api_origins,
             public_qa_api_key,
+            public_dsr_form_url,
             static_frontend_dir,
             discord_client_id,
             discord_client_secret,

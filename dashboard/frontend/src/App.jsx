@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { Routes, Route, Navigate, Link, useLocation, useNavigate } from 'react-router-dom';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import Dashboard from './pages/Dashboard';
@@ -13,6 +13,10 @@ import SuggestionBox from './pages/SuggestionBox';
 import AskAMod from './pages/AskAMod';
 import RolesPermissions from './pages/RolesPermissions';
 import Configuration from './pages/Configuration';
+import PrivacyAdmin from './pages/PrivacyAdmin';
+import PublicPrivacyPolicy from './pages/PublicPrivacyPolicy';
+import PublicPrivacyRequest from './pages/PublicPrivacyRequest';
+import MemberPrivacySettings from './pages/MemberPrivacySettings';
 import ConfigError from './components/ConfigError';
 import ConfirmDialog from './components/ConfirmDialog';
 import MemberDossierDrawer from './components/MemberDossierDrawer';
@@ -32,6 +36,7 @@ const PAGE_TITLES = {
   '/suggestions': 'Suggestion Box',
   '/ask-a-mod': 'Ask a Mod',
   '/roles-permissions': 'Roles & Permissions',
+  '/privacy-admin': 'Privacy & Data Requests',
   '/configuration': 'Setup & Settings',
 };
 
@@ -121,6 +126,10 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
             <Route
               path="/roles-permissions"
               element={<RolesPermissions user={user} onDirtyChange={setHasUnsavedRoles} />}
+            />
+            <Route
+              path="/privacy-admin"
+              element={isAdmin ? <PrivacyAdmin user={user} /> : <Navigate to="/" replace />}
             />
             <Route
               path="/configuration"
@@ -340,6 +349,17 @@ function AppInner() {
               </p>
             </div>
           )}
+          <div className="mt-6 pt-4 border-t border-gray-700 flex flex-wrap justify-center gap-4 text-xs text-gray-400">
+            <Link to="/legal/privacy" className="hover:text-indigo-300 transition">
+              Privacy Policy
+            </Link>
+            <Link to="/privacy" className="hover:text-indigo-300 transition">
+              My Privacy Settings
+            </Link>
+            <Link to="/privacy/request" className="hover:text-indigo-300 transition">
+              Data Request Form
+            </Link>
+          </div>
         </div>
       </div>
     );
@@ -359,10 +379,24 @@ function AppInner() {
   );
 }
 
+function AppRouter() {
+  const location = useLocation();
+  if (location.pathname === '/legal/privacy') {
+    return <PublicPrivacyPolicy />;
+  }
+  if (location.pathname === '/privacy/request') {
+    return <PublicPrivacyRequest />;
+  }
+  if (location.pathname === '/privacy') {
+    return <MemberPrivacySettings />;
+  }
+  return <AppInner />;
+}
+
 function App() {
   return (
     <ToastProvider>
-      <AppInner />
+      <AppRouter />
     </ToastProvider>
   );
 }

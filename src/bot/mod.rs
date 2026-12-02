@@ -8,6 +8,7 @@ pub mod flag;
 pub mod help;
 pub mod levels;
 pub mod moderation;
+pub mod privacy;
 pub mod qa;
 pub mod sam;
 pub mod status;
@@ -238,6 +239,8 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         levels::rank(),
         levels::leaderboard(),
         levels::xp(),
+        // Privacy & GDPR
+        privacy::privacy(),
         // Community Q&A
         qa::qa(),
         qa::setup_qa_panel(),
@@ -375,6 +378,7 @@ async fn handle_event(
                 qa::spawn_qa_stale_escalation_task(state.clone());
                 qa::spawn_qa_counter_reconciliation_task(state.clone());
                 qa::spawn_qa_forum_reply_reconcile_task(state.clone());
+                privacy::spawn_privacy_retention_task(state.clone());
             }
 
             qa::trigger_qa_forum_reply_reconciliation(

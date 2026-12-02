@@ -159,6 +159,27 @@ pub async fn give(
     }
 
     let pool = &ctx.data().pool;
+    if db::privacy::is_restricted_fail_closed(pool, ctx.author().id.get(), "game_participation")
+        .await
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to gift again.",
+        )
+        .await;
+    }
+    if db::privacy::is_restricted_fail_closed(pool, recipient.user.id.get(), "game_participation")
+        .await
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** has opted out of game participation via privacy settings.",
+                recipient.display_name()
+            ),
+        )
+        .await;
+    }
     if db::tomato::get_stats(pool, ctx.author().id.get())
         .await?
         .is_some_and(|s| s.opted_out)

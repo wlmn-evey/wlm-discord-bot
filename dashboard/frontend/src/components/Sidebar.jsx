@@ -5,6 +5,7 @@ import {
   Cog6ToothIcon,
   InboxStackIcon,
   LightBulbIcon,
+  LockClosedIcon,
   UserGroupIcon,
   UsersIcon,
   ChartBarIcon,
@@ -45,6 +46,12 @@ const navigation = [
     href: '/roles-permissions',
     icon: TableCellsIcon,
     allowed: () => true,
+  },
+  {
+    name: 'Privacy & Data Requests',
+    href: '/privacy-admin',
+    icon: LockClosedIcon,
+    allowed: (c) => !c || c.is_admin,
   },
   {
     name: 'Setup & Settings',

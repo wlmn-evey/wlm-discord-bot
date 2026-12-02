@@ -114,6 +114,35 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/public/qa/votes", post(routes::vote_public_qa))
         .route("/public/qa/my-questions", get(routes::list_my_qa_questions))
+        // Public Privacy Policy & No-Login Data Rights Request Form
+        .route(
+            "/public/privacy/policy",
+            get(routes::get_public_privacy_policy),
+        )
+        .route(
+            "/public/privacy/request",
+            get(routes::get_public_dsr_schema).post(routes::submit_public_dsr),
+        )
+        // Authenticated Member Self-Service Privacy Controls
+        .route(
+            "/member/privacy/state",
+            get(routes::get_member_privacy_state),
+        )
+        .route("/member/privacy/export", get(routes::export_my_data))
+        .route("/member/privacy/delete", post(routes::delete_my_data))
+        .route(
+            "/member/privacy/restrictions",
+            post(routes::add_my_restriction),
+        )
+        .route(
+            "/member/privacy/restrictions/{restriction_type}",
+            delete(routes::lift_my_restriction),
+        )
+        .route("/member/privacy/consents", post(routes::grant_my_consent))
+        .route(
+            "/member/privacy/consents/{consent_type}",
+            delete(routes::revoke_my_consent),
+        )
         // Staff-authenticated dashboard endpoints (tiered RBAC enforced per route)
         .route("/overview", get(routes::get_overview))
         .route("/guild/metadata", get(routes::get_guild_metadata))
@@ -349,6 +378,36 @@ pub fn build_router(state: AppState) -> Router {
             delete(auth::revoke_admin_user_sessions),
         )
         .route("/admin/backup", post(routes::download_sqlite_backup))
+        // Admin Privacy & GDPR Data Subject Request Queue
+        .route(
+            "/admin/privacy/settings",
+            get(routes::get_admin_privacy_settings).put(routes::update_admin_privacy_settings),
+        )
+        .route("/admin/privacy/dsrs", get(routes::list_admin_dsrs))
+        .route(
+            "/admin/privacy/dsrs/{id}",
+            get(routes::get_admin_dsr_detail).patch(routes::update_admin_dsr),
+        )
+        .route(
+            "/admin/privacy/dsrs/{id}/verify-identity",
+            post(routes::verify_admin_dsr_identity),
+        )
+        .route(
+            "/admin/privacy/dsrs/{id}/export",
+            get(routes::export_admin_dsr_data),
+        )
+        .route(
+            "/admin/privacy/dsrs/{id}/execute",
+            post(routes::execute_admin_dsr_erasure),
+        )
+        .route(
+            "/admin/privacy/dsr-archive",
+            get(routes::list_admin_dsr_archive),
+        )
+        .route(
+            "/admin/privacy/retention/run",
+            post(routes::run_admin_privacy_retention),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_protection_middleware,

@@ -1,0 +1,237 @@
+use chrono::Utc;
+use serde::Serialize;
+use sqlx::PgPool;
+
+use super::PrivacyResult;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemberDataExport {
+    pub exported_at: String,
+    pub discord_user_id: String,
+    pub sections: serde_json::Map<String, serde_json::Value>,
+    pub warnings: Vec<String>,
+}
+
+async fn query_json_array(
+    pool: &PgPool,
+    sql: &str,
+    user_id: i64,
+    section_name: &str,
+    warnings: &mut Vec<String>,
+) -> serde_json::Value {
+    match sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::Value::Array(vec![])),
+        Err(err) => {
+            warnings.push(format!("Section `{section_name}` could not be read: {err}"));
+            serde_json::Value::Array(vec![])
+        }
+    }
+}
+
+/// Export all personal data held about a Discord member across the platform (GDPR Art. 15 / Art. 20).
+/// Deliberately omits internal staff-only fields (`internal_close_note`, `internal_note`,
+/// `admin_notes`, `completed_by`, `member_notes`).
+pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<MemberDataExport> {
+    let uid = user_id as i64;
+    let mut sections = serde_json::Map::new();
+    let mut warnings = Vec::new();
+
+    let queries: &[(&str, &str)] = &[
+        (
+            "levels_and_approval",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, xp, level, is_approved, last_xp_at, created_at, updated_at
+                FROM users WHERE user_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "activity",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT message_count, created_at, updated_at
+                FROM activity WHERE user_id = $1
+            ) t",
+        ),
+        (
+            "graduation_queue",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT added_at FROM graduation_queue WHERE user_id = $1
+            ) t",
+        ),
+        (
+            "warnings",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, warning_type, reason, is_active, resolved_at, created_at
+                FROM warnings WHERE user_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "moderation_history",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, action, reason, created_at
+                FROM moderation_logs WHERE target_user_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "tomato_game_stats",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, coins,
+                       daily_streak, best_daily_streak, duels_won, duels_lost, opted_out,
+                       basil_only, basil_given, basil_received, caprese_plated, created_at, updated_at
+                FROM tomato_stats WHERE user_id = $1
+            ) t",
+        ),
+        (
+            "tomato_game_inventory",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT item_name, quantity FROM tomato_inventory WHERE user_id = $1 ORDER BY item_name ASC
+            ) t",
+        ),
+        (
+            "qa_questions",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, title, body, status, show_author_name,
+                       vote_score, answer_count, view_count, moderation_reason, close_reason,
+                       created_at, updated_at
+                FROM qa_questions WHERE author_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "qa_answers",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, question_id, guild_id::text AS guild_id, body, status, show_author_name,
+                       is_accepted, vote_score, source, moderation_reason, created_at, updated_at
+                FROM qa_answers WHERE author_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "qa_votes",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT target_type, target_id, value, created_at
+                FROM qa_votes WHERE voter_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "suggestions",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, category, title, body, status, show_author_name,
+                       vote_score, staff_response, created_at, updated_at
+                FROM suggestions WHERE author_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "suggestion_votes",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT suggestion_id, value, created_at
+                FROM suggestion_votes WHERE voter_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "ask_a_mod_threads",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, topic, subject, initial_message, status,
+                       close_summary, created_at, updated_at
+                FROM ask_mod_threads WHERE author_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "ask_a_mod_messages",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, inquiry_id, content, created_at, edited_at, deleted_at
+                FROM ask_mod_messages WHERE author_id = $1 ORDER BY created_at ASC
+            ) t",
+        ),
+        (
+            "processing_restrictions",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT restriction_type, reason, created_at, lifted_at
+                FROM processing_restrictions WHERE user_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "privacy_consents",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT consent_type, source, granted_at, revoked_at
+                FROM privacy_consents WHERE user_id = $1 ORDER BY granted_at DESC
+            ) t",
+        ),
+        (
+            "data_subject_requests",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, request_type, status, identity_verified, requester_notes,
+                       completed_at, created_at, updated_at
+                FROM data_subject_requests WHERE discord_user_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+    ];
+
+    for &(name, sql) in queries {
+        let value = query_json_array(pool, sql, uid, name, &mut warnings).await;
+        sections.insert(name.to_string(), value);
+    }
+
+    Ok(MemberDataExport {
+        exported_at: Utc::now().to_rfc3339(),
+        discord_user_id: user_id.to_string(),
+        sections,
+        warnings,
+    })
+}
+
+fn csv_escape_cell(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    let formula_safe = if trimmed.starts_with(['=', '+', '-', '@']) {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    };
+    let escaped = formula_safe.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+/// Flatten a `MemberDataExport` into a human-readable, spreadsheet-safe CSV
+/// (`section,record_index,field,value`) with per-cell CSV formula neutralization.
+pub fn render_member_export_csv(export: &MemberDataExport) -> String {
+    let mut lines = vec!["section,record_index,field,value".to_string()];
+    for (section, val) in &export.sections {
+        if let Some(arr) = val.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                if let Some(obj) = item.as_object() {
+                    let mut keys: Vec<&String> = obj.keys().collect();
+                    keys.sort();
+                    for key in keys {
+                        let rendered = match &obj[key] {
+                            serde_json::Value::Null => String::new(),
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        lines.push(format!(
+                            "{},{},{},{}",
+                            csv_escape_cell(section),
+                            idx + 1,
+                            csv_escape_cell(key),
+                            csv_escape_cell(&rendered),
+                        ));
+                    }
+                } else {
+                    let rendered = match item {
+                        serde_json::Value::Null => String::new(),
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    lines.push(format!(
+                        "{},{},{},{}",
+                        csv_escape_cell(section),
+                        idx + 1,
+                        csv_escape_cell("value"),
+                        csv_escape_cell(&rendered),
+                    ));
+                }
+            }
+        }
+    }
+    lines.join("\r\n")
+}

@@ -58,6 +58,21 @@ async fn require_public_qa_enabled(
     Ok(cfg)
 }
 
+async fn require_active_qa_member(
+    state: &AppState,
+    actor: &PublicQaActor,
+) -> Result<u64, ApiError> {
+    let uid = require_active_member(actor)?;
+    if crate::db::privacy::is_restricted_fail_closed(&state.pool, uid, "qa_participation").await {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "privacy_restricted",
+            "You have an active privacy opt-out for Q&A participation. Lift it via /privacy opt-in or Privacy Settings to participate.",
+        ));
+    }
+    Ok(uid)
+}
+
 fn require_active_member(actor: &PublicQaActor) -> Result<u64, ApiError> {
     if actor.user_id == 0 {
         return Err(ApiError::with_code(
@@ -805,7 +820,7 @@ pub async fn create_public_qa_question(
 ) -> Result<(StatusCode, Json<MyQaQuestionDto>), ApiError> {
     let guild_id = require_guild_id(&state)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let author_id = require_active_member(&actor)?;
+    let author_id = require_active_qa_member(&state, &actor).await?;
 
     let created = qa::ask_question(
         &state.pool,
@@ -848,7 +863,7 @@ pub async fn edit_public_qa_question(
 ) -> Result<Json<MyQaQuestionDto>, ApiError> {
     let guild_id = require_guild_id(&state)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let author_id = require_active_member(&actor)?;
+    let author_id = require_active_qa_member(&state, &actor).await?;
 
     let (updated, returned_to_pending) = qa::edit_question(
         &state.pool,
@@ -890,7 +905,7 @@ pub async fn create_public_qa_answer(
 ) -> Result<(StatusCode, Json<PublicQaAnswerSubmittedResponse>), ApiError> {
     let guild_id = require_guild_id(&state)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let author_id = require_active_member(&actor)?;
+    let author_id = require_active_qa_member(&state, &actor).await?;
 
     let answer = qa::submit_answer(
         &state.pool,
@@ -937,7 +952,7 @@ pub async fn accept_public_qa_answer(
 ) -> Result<Json<PublicQaAcceptResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let actor_id = require_active_member(&actor)?;
+    let actor_id = require_active_qa_member(&state, &actor).await?;
 
     let accepted = qa::accept_answer(&state.pool, guild_id, question_id, answer_id, actor_id)
         .await
@@ -971,7 +986,7 @@ pub async fn vote_public_qa(
 ) -> Result<Json<PublicQaVoteResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let voter_id = require_active_member(&actor)?;
+    let voter_id = require_active_qa_member(&state, &actor).await?;
 
     let target_type = match payload.target_type.trim().to_ascii_lowercase().as_str() {
         "question" => VoteTarget::Question,
