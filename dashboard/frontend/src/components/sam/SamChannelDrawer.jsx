@@ -73,14 +73,6 @@ function SamChannelDrawer({ report, onClose }) {
       penalty: '-15 pts',
       tip: 'Fewer than 10 human messages in the last 14 days. Consider archiving or excluding if seasonal.',
     },
-    {
-      ok: report.moderation_actions_14d === 0,
-      label: 'Recent Moderation History',
-      penalty: `-${report.moderation_actions_14d * 10} pts`,
-      tip: `${report.moderation_actions_14d} logged moderation ${
-        report.moderation_actions_14d === 1 ? 'action' : 'actions'
-      } in this channel over the past 14 days.`,
-    },
   ];
 
   return (

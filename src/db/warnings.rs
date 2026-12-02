@@ -233,7 +233,7 @@ pub async fn soft_delete_warning(
     .await
 }
 
-/// Count channel warnings logged since the given UTC timestamp (used by SAM).
+/// Count channel warnings logged since the given UTC timestamp.
 pub async fn count_channel_warnings_since(
     pool: &PgPool,
     guild_id: u64,

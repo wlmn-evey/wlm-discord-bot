@@ -191,9 +191,6 @@ async fn render_sam_report_card<'a>(
                     if r.is_underutilized {
                         flags.push("quiet".into());
                     }
-                    if r.moderation_actions_14d > 0 {
-                        flags.push(format!("{} mod", r.moderation_actions_14d));
-                    }
                     let issues = if flags.is_empty() {
                         "healthy".to_string()
                     } else {

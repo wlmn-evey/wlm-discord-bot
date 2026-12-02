@@ -64,7 +64,6 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
         last_message_at: None,
         message_count_14d: 8,
         is_underutilized: true,
-        moderation_actions_14d: 0,
         health_score: 45,
         updated_at: Utc::now().to_rfc3339(),
     };
@@ -243,6 +242,11 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     assert!(sam_json.get("sheets_configured").is_none());
     assert_eq!(sam_json["reports"][0]["health_score"], 55);
     assert_eq!(sam_json["reports"][0]["score_delta"], 10);
+    assert!(
+        sam_json["reports"][0]
+            .get("moderation_actions_14d")
+            .is_none()
+    );
 
     let sam_hist = router
         .clone()
@@ -279,6 +283,11 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     assert_eq!(ch_json["history"].as_array().unwrap().len(), 2);
     assert_eq!(ch_json["history"][0]["health_score"], 55);
     assert_eq!(ch_json["history"][1]["health_score"], 45);
+    assert!(
+        ch_json["history"][0]
+            .get("moderation_actions_14d")
+            .is_none()
+    );
 
     let bad_ch_hist = router
         .clone()
@@ -314,6 +323,7 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     assert!(csv_str.starts_with('\u{feff}'));
     assert!(csv_str.contains("\"'  =cmd|' /C calc'!A0\""));
     assert!(csv_str.contains("\"'+Malicious\""));
+    assert!(!csv_str.contains("Moderation Actions"));
 
     // 3. Offline Welcome Wagon queue visibility + cancellation + Guild Metadata
     let ww_resp = router
