@@ -32,6 +32,7 @@ const STAFF_MOD_COMMANDS: &[&str] = &[
     "delnote",
     "modlogs",
     "modundo",
+    "raidmode",
     "dossier",
     "approve",
     "sam-report",
@@ -290,7 +291,7 @@ fn render_help_hub<'a>(
                 lines.push("• `/waitingroom` · `/approve @member` · Review and quick-approve waiting members");
                 lines.push("• `/yellow` · `/red` · Post a yellow heads-up or urgent red alert");
                 lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · View, search, and resolve flags & warnings");
-                lines.push("• `/warn` · `/warnings` · `/delwarn` · `/note` · `/notes` · `/delnote` · `/modlogs` · `/modundo`");
+                lines.push("• `/warn` · `/warnings` · `/delwarn` · `/note` · `/notes` · `/delnote` · `/modlogs` · `/modundo` · `/raidmode`");
                 lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Channel health, categories, and 7d trends");
                 lines.push("• *Right-click shortcuts:* `Staff Dossier`, `Quick Warn`, `Add Staff Note`, and `Warn & Log Message`");
             }

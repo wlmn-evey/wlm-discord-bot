@@ -6,6 +6,7 @@ import Dashboard from './pages/Dashboard';
 import Members from './pages/Members';
 import WelcomeWagon from './pages/WelcomeWagon';
 import Moderation from './pages/Moderation';
+import AutomodShield from './pages/AutomodShield';
 import SamReports from './pages/SamReports';
 import Community from './pages/Community';
 import CommunityQa from './pages/CommunityQa';
@@ -31,6 +32,7 @@ const PAGE_TITLES = {
   '/members': 'Members',
   '/welcome-wagon': 'Welcome Wagon',
   '/moderation': 'Flags & Moderation',
+  '/automod': 'Automod & Raid Shield',
   '/sam-reports': 'Channel Health',
   '/community': 'Community & Games',
   '/qa': 'Community Q&A',
@@ -115,6 +117,10 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
             <Route
               path="/moderation"
               element={canModerate ? <Moderation user={user} /> : <Navigate to="/" replace />}
+            />
+            <Route
+              path="/automod"
+              element={canModerate ? <AutomodShield user={user} /> : <Navigate to="/" replace />}
             />
             <Route path="/sam-reports" element={<SamReports user={user} />} />
             <Route path="/community" element={<Community user={user} />} />

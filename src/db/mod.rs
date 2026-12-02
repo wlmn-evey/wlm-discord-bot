@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod ask_mod;
+pub mod automod;
 pub mod channel_locks;
 pub mod graduations;
 pub mod import_sqlite;
@@ -85,6 +86,9 @@ const BACKUP_TABLES: &[&str] = &[
     "moderation_appeals",
     "temp_bans",
     "moderation_templates",
+    "automod_rules",
+    "escalation_tiers",
+    "raid_mode_state",
     "member_notes",
     "channel_locks",
     "tomato_stats",

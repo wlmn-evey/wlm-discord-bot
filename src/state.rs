@@ -106,6 +106,8 @@ pub struct AppState {
     pub qa_vote_flips: Arc<DashMap<QaVoteFlipKey, VecDeque<Instant>>>,
     /// Sliding 1-hour window of public DSR submissions per client key (3/hour limit).
     pub public_dsr_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
+    /// Per-(guild_id, user_id) recent message timestamps for Automod `spam_rate` detection.
+    pub automod_spam_windows: Arc<DashMap<(u64, u64), VecDeque<Instant>>>,
 }
 
 impl AppState {
@@ -156,6 +158,7 @@ impl AppState {
             share_cooldowns: Arc::new(DashMap::new()),
             qa_vote_flips: Arc::new(DashMap::new()),
             public_dsr_rate_limits: Arc::new(DashMap::new()),
+            automod_spam_windows: Arc::new(DashMap::new()),
         }
     }
 
@@ -256,6 +259,37 @@ impl AppState {
         }
         let mut status = self.runtime.write().await;
         status.logged_in = false;
+    }
+
+    /// Record a message timestamp for `(guild_id, user_id)` and return the count of messages sent
+    /// within the past `window_secs` seconds (retaining up to 5 minutes of history).
+    pub fn record_automod_spam_sample(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        window_secs: u64,
+    ) -> usize {
+        let now = Instant::now();
+        let max_keep = Duration::from_secs(300);
+        let window = Duration::from_secs(window_secs.clamp(1, 300));
+        let mut entry = self
+            .automod_spam_windows
+            .entry((guild_id, user_id))
+            .or_default();
+        while entry
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > max_keep)
+        {
+            entry.pop_front();
+        }
+        entry.push_back(now);
+        if entry.len() > 200 {
+            entry.pop_front();
+        }
+        entry
+            .iter()
+            .filter(|t| now.saturating_duration_since(**t) <= window)
+            .count()
     }
 }
 

@@ -1,5 +1,6 @@
 pub mod approval;
 pub mod ask_mod;
+pub mod automod;
 pub mod busy;
 pub mod context_menus;
 pub mod core;
@@ -232,6 +233,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         moderation::dossier(),
         moderation::appeal(),
         moderation::modundo(),
+        automod::raidmode(),
         moderation::slowmode(),
         moderation::lock(),
         moderation::unlock(),
@@ -383,6 +385,7 @@ async fn handle_event(
                 privacy::spawn_privacy_retention_task(state.clone());
                 moderation::spawn_temp_ban_expiry_task(state.clone());
                 moderation::spawn_appeal_timeout_task(state.clone());
+                automod::spawn_raid_mode_expiry_task(state.clone());
             }
 
             qa::trigger_qa_forum_reply_reconciliation(
@@ -468,6 +471,7 @@ async fn handle_event(
             );
         }
         FullEvent::GuildMemberAddition { new_member, .. } => {
+            automod::on_member_join_raid_check(ctx, new_member, state).await;
             approval::on_member_join(ctx, new_member, state).await;
         }
         FullEvent::GuildMemberRemoval { guild_id, user, .. } => {
@@ -579,6 +583,9 @@ async fn handle_event(
             }
         }
         FullEvent::Message { new_message, .. } => {
+            if automod::on_message(ctx, new_message, state).await {
+                return Ok(());
+            }
             busy::record_human_message(state, new_message);
             welcome_wagon::on_message(new_message, state).await;
             levels::on_message(ctx, new_message, state).await;
