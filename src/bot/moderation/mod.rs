@@ -21,6 +21,8 @@ mod purge;
 mod removals;
 mod removals_modals;
 pub mod role_guard;
+pub mod role_order;
+mod role_order_cmd;
 mod roles_cmd;
 mod timeouts;
 mod warnings;

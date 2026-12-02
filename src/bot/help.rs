@@ -324,6 +324,7 @@ fn render_help_hub<'a>(
         "admin" => {
             let mut lines = Vec::new();
             if perms.can_manage_roles {
+                lines.push("• `/role add|remove|hierarchy|move|organize` · Manage member roles, inspect hierarchy/ties, and reorder roles");
                 lines.push("• `/setup-waiting-room [channel]` · Post the waiting room pronoun panel");
             }
             if perms.is_admin {

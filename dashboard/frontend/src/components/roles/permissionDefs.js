@@ -179,3 +179,20 @@ export function parseBitfield(raw) {
     return 0n;
   }
 }
+
+/**
+ * Exact Discord role hierarchy comparator (highest priority first).
+ * Higher `position` wins; equal `position` breaks ties by smaller (older) snowflake ID.
+ */
+export function compareRolesDesc(a, b) {
+  if (a.position !== b.position) return b.position - a.position;
+  try {
+    const ai = BigInt(a.id);
+    const bi = BigInt(b.id);
+    if (ai < bi) return -1;
+    if (ai > bi) return 1;
+    return 0;
+  } catch {
+    return String(a.id).localeCompare(String(b.id));
+  }
+}
