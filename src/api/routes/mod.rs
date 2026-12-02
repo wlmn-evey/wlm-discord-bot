@@ -1,4 +1,5 @@
 mod admin;
+mod ask_mod;
 mod community;
 mod config;
 mod config_regex;
@@ -19,6 +20,7 @@ mod roles;
 mod roles_audit;
 mod roles_member;
 mod sam;
+mod suggestions;
 mod warnings;
 mod welcome_wagon;
 mod welcome_wagon_actions;
@@ -34,6 +36,15 @@ use crate::state::AppState;
 pub use admin::{
     ActionResultResponse, SetupWaitingRoomRequest, action_setup_waiting_room, action_sync_commands,
     download_sqlite_backup,
+};
+pub use ask_mod::{
+    AskModInquiriesListResponse, AskModInquiryDetailResponse, AskModListQuery, AskModMessageDto,
+    AskModSettingsResponse, ClaimAskModRequest, CloseAskModRequest, ReplyAskModRequest,
+    SetupAskModPanelRequest, StaffAskModInquiryDto, UpdateAskModNoteRequest,
+    UpdateAskModSettingsRequest, action_setup_ask_mod_panel, claim_ask_mod_inquiry,
+    close_ask_mod_inquiry, get_ask_mod_inquiry_detail, get_ask_mod_settings,
+    list_ask_mod_inquiries, reopen_ask_mod_inquiry, reply_ask_mod_inquiry, update_ask_mod_note,
+    update_ask_mod_settings,
 };
 pub use community::{
     AdjustXpRequest, AdjustXpResponse, CommunityQuery, CommunityStatsResponse, LevelLeaderDto,
@@ -124,6 +135,14 @@ pub use sam::{
     SamChannelHistoryResponse, SamChannelReportDto, SamHistoryQuery, SamHistoryResponse,
     SamRefreshResponse, SamReportsResponse, export_sam_reports_csv, get_sam_channel_history,
     get_sam_history, get_sam_reports, refresh_sam_reports,
+};
+pub use suggestions::{
+    ModerateSuggestionRequest, SetupSuggestionPanelRequest, StaffSuggestionDto,
+    SuggestionsListQuery, SuggestionsListResponse, UpdateSuggestionNoteRequest,
+    UpdateSuggestionSettingsRequest, UpdateSuggestionStatusRequest, action_setup_suggestion_panel,
+    delete_suggestion, get_suggestion_detail, get_suggestion_settings, list_suggestions,
+    moderate_suggestion, update_suggestion_note, update_suggestion_settings,
+    update_suggestion_status,
 };
 pub use warnings::{CreateWarningRequest, CreateWarningResponse, create_warning};
 pub use welcome_wagon::{

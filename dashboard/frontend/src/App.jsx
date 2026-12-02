@@ -9,6 +9,8 @@ import Moderation from './pages/Moderation';
 import SamReports from './pages/SamReports';
 import Community from './pages/Community';
 import CommunityQa from './pages/CommunityQa';
+import SuggestionBox from './pages/SuggestionBox';
+import AskAMod from './pages/AskAMod';
 import RolesPermissions from './pages/RolesPermissions';
 import Configuration from './pages/Configuration';
 import ConfigError from './components/ConfigError';
@@ -27,6 +29,8 @@ const PAGE_TITLES = {
   '/sam-reports': 'Channel Health',
   '/community': 'Community & Games',
   '/qa': 'Community Q&A',
+  '/suggestions': 'Suggestion Box',
+  '/ask-a-mod': 'Ask a Mod',
   '/roles-permissions': 'Roles & Permissions',
   '/configuration': 'Setup & Settings',
 };
@@ -109,6 +113,11 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
             <Route path="/sam-reports" element={<SamReports user={user} />} />
             <Route path="/community" element={<Community user={user} />} />
             <Route path="/qa" element={<CommunityQa user={user} />} />
+            <Route path="/suggestions" element={<SuggestionBox user={user} />} />
+            <Route
+              path="/ask-a-mod"
+              element={canModerate ? <AskAMod user={user} /> : <Navigate to="/" replace />}
+            />
             <Route
               path="/roles-permissions"
               element={<RolesPermissions user={user} onDirtyChange={setHasUnsavedRoles} />}

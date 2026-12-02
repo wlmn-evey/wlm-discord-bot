@@ -231,6 +231,58 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::list_qa_tags).post(routes::create_qa_tag),
         )
         .route("/qa/tags/{id}", delete(routes::delete_qa_tag))
+        // Suggestion Box
+        .route(
+            "/suggestions/settings",
+            get(routes::get_suggestion_settings).put(routes::update_suggestion_settings),
+        )
+        .route("/suggestions", get(routes::list_suggestions))
+        .route(
+            "/suggestions/{id}",
+            get(routes::get_suggestion_detail).delete(routes::delete_suggestion),
+        )
+        .route(
+            "/suggestions/{id}/moderate",
+            post(routes::moderate_suggestion),
+        )
+        .route(
+            "/suggestions/{id}/status",
+            post(routes::update_suggestion_status),
+        )
+        .route(
+            "/suggestions/{id}/note",
+            put(routes::update_suggestion_note),
+        )
+        // Ask a Mod (Moderator+ private thread inquiries)
+        .route(
+            "/ask-mod/settings",
+            get(routes::get_ask_mod_settings).put(routes::update_ask_mod_settings),
+        )
+        .route("/ask-mod/inquiries", get(routes::list_ask_mod_inquiries))
+        .route(
+            "/ask-mod/inquiries/{id}",
+            get(routes::get_ask_mod_inquiry_detail),
+        )
+        .route(
+            "/ask-mod/inquiries/{id}/claim",
+            post(routes::claim_ask_mod_inquiry),
+        )
+        .route(
+            "/ask-mod/inquiries/{id}/reply",
+            post(routes::reply_ask_mod_inquiry),
+        )
+        .route(
+            "/ask-mod/inquiries/{id}/close",
+            post(routes::close_ask_mod_inquiry),
+        )
+        .route(
+            "/ask-mod/inquiries/{id}/reopen",
+            post(routes::reopen_ask_mod_inquiry),
+        )
+        .route(
+            "/ask-mod/inquiries/{id}/note",
+            put(routes::update_ask_mod_note),
+        )
         .route("/sam/reports", get(routes::get_sam_reports))
         .route("/sam/reports.csv", get(routes::export_sam_reports_csv))
         .route("/sam/history", get(routes::get_sam_history))
@@ -255,6 +307,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/actions/setup-qa-panel",
             post(routes::action_setup_qa_panel),
+        )
+        .route(
+            "/actions/setup-suggestion-panel",
+            post(routes::action_setup_suggestion_panel),
+        )
+        .route(
+            "/actions/setup-ask-mod-panel",
+            post(routes::action_setup_ask_mod_panel),
         )
         .route("/actions/sync-commands", post(routes::action_sync_commands))
         .route("/admin/sessions", get(auth::list_admin_sessions))

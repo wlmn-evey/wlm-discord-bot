@@ -43,6 +43,8 @@ const ADMIN_COMMANDS: &[&str] = &[
     "sam-digest",
     "xp",
     "setup-qa-panel",
+    "setup-suggestion-panel",
+    "setup-ask-mod-panel",
 ];
 const OWNER_ONLY_COMMANDS: &[&str] = &["sync", "shutdown"];
 
@@ -236,6 +238,9 @@ fn render_help_hub<'a>(
             Color::from_rgb(88, 101, 242),
             "## 🧭 Core & Profile",
             "• `/pronouns` · Set or update your server pronouns\n\
+             • `/suggest submit|browse|mine` · Submit ideas, vote on suggestions, or check your submissions\n\
+             • `/ask-a-mod open|mine` · Open a private thread with moderators or view your threads\n\
+             • `/qa ask|browse|search|mine` · Community Q&A questions and answers\n\
              • `/warnings` · Check your server warnings\n\
              • `/serverinfo` · See server stats, channels, boosts, and age\n\
              • `/ping` · Check how fast the bot is responding\n\
@@ -316,6 +321,9 @@ fn render_help_hub<'a>(
                 lines.push("• `/setup-waiting-room [channel]` · Post the waiting room pronoun panel");
             }
             if perms.is_admin {
+                lines.push("• `/setup-qa-panel [channel]` · Post the permanent Community Q&A Hub panel");
+                lines.push("• `/setup-suggestion-panel [channel]` · Post the permanent Suggestion Box panel");
+                lines.push("• `/setup-ask-mod-panel [channel]` · Post the permanent Ask a Mod panel");
                 lines.push("• `/sam-update` · Run a SAM channel health check right now");
                 lines.push("• `/sam-digest` · Configure automated daily, weekly, or alert-only SAM digests");
                 lines.push("• `/sam-exclude add|remove|list` · Manage channels and categories excluded from SAM");
@@ -334,7 +342,7 @@ fn render_help_hub<'a>(
         }
         _ => {
             let mut sections: Vec<String> = vec![
-                "**🧭 Core & Profile:** `/pronouns` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
+                "**🧭 Core & Profile:** `/pronouns` · `/suggest` · `/ask-a-mod` · `/qa` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
                 "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
                 "**🍅 Tomato Game:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/tomatostats` · `/tomatoleaderboard`".into(),
             ];

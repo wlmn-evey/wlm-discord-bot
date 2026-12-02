@@ -3,6 +3,45 @@
  * Kept warm, jargon-free, and focused on what actually happens in Discord.
  */
 export const PAGE_GUIDES = {
+  suggestions: {
+    title: 'How the Suggestion Box Works',
+    tagline: 'Collect community ideas, let members vote publicly, and keep everyone updated with clear status badges.',
+    whatYouCanDo: [
+      'Review newly submitted suggestions in Pending Review (or right inside your Discord staff alert channel) before they go public.',
+      'Update any suggestion to Open, Under Review, Planned, Implemented, or Declined with a public staff response synced straight to Discord.',
+      'Use Settings & Panel to pick a Text or Forum channel for the voting board, toggle pre-approval or anonymity, and post the permanent Discord panel.',
+    ],
+    safetyNotes: [
+      'Suggestions stay anonymous publicly by default unless the submitter opts in to show their name, while moderators always see the author for accountability.',
+      'Self-review and self-voting are blocked automatically so reviews and scores stay fair.',
+      'Private internal staff notes are only visible to Moderators and Admins and are never shown in Discord or DMs.',
+    ],
+    discordCommands: [
+      { cmd: '/suggest submit', desc: 'Open the private suggestion form' },
+      { cmd: '/suggest browse', desc: 'Browse and vote on public suggestions' },
+      { cmd: '/suggest mine', desc: 'Check your suggestions, status updates, and name visibility' },
+      { cmd: '/setup-suggestion-panel', desc: 'Post the permanent Suggestion Box panel (Admins)' },
+    ],
+  },
+  'ask-a-mod': {
+    title: 'How Ask a Mod Works',
+    tagline: 'Give members a low-friction way to ask moderators a question in a private Discord thread.',
+    whatYouCanDo: [
+      'See all active private threads at a glance, highlight questions waiting on a staff reply, and coordinate claims across moderators.',
+      'Open any thread to read the live Discord transcript (including edits, attachments, and soft-deleted messages) and send replies directly from the dashboard.',
+      'Mark threads Resolved or Closed (automatically locking and archiving the private thread in Discord) or reopen archived threads anytime.',
+    ],
+    safetyNotes: [
+      'Ask a Mod threads are private between the member and server moderators — Welcome Wagon volunteers cannot view Ask a Mod threads.',
+      'Staff-only internal notes stay strictly inside this dashboard and are never posted to the Discord thread or DMs.',
+      'Remember to choose a Private Thread Host Channel in Settings & Panel and confirm the bot has Create Private Threads and Manage Threads permissions there.',
+    ],
+    discordCommands: [
+      { cmd: '/ask-a-mod open', desc: 'Open a private question thread with moderators' },
+      { cmd: '/ask-a-mod mine', desc: 'View your open and recent Ask a Mod threads' },
+      { cmd: '/setup-ask-mod-panel', desc: 'Post the permanent Ask a Mod button panel (Admins)' },
+    ],
+  },
   qa: {
     title: 'How Community Q&A Works',
     tagline: 'A safe, moderated space for community questions — anonymous by default with instant Discord review.',

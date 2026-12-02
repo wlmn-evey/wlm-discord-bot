@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod ask_mod;
 pub mod channel_locks;
 pub mod graduations;
 pub mod import_sqlite;
@@ -10,6 +11,7 @@ pub mod qa;
 pub mod sam;
 pub mod sessions;
 pub mod settings;
+pub mod suggestions;
 pub mod tomato;
 pub mod warnings;
 
@@ -95,6 +97,12 @@ const BACKUP_TABLES: &[&str] = &[
     "qa_votes",
     "qa_escalation_log",
     "qa_xp_awards",
+    "suggestion_settings",
+    "suggestions",
+    "suggestion_votes",
+    "ask_mod_settings",
+    "ask_mod_threads",
+    "ask_mod_messages",
 ];
 
 pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {

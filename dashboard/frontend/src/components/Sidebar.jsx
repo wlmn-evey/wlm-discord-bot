@@ -3,6 +3,8 @@ import { NavLink } from 'react-router-dom';
 import {
   ChatBubbleLeftRightIcon,
   Cog6ToothIcon,
+  InboxStackIcon,
+  LightBulbIcon,
   UserGroupIcon,
   UsersIcon,
   ChartBarIcon,
@@ -30,6 +32,13 @@ const navigation = [
   },
   { name: 'Channel Health', href: '/sam-reports', icon: ShieldCheckIcon, allowed: () => true },
   { name: 'Community Q&A', href: '/qa', icon: ChatBubbleLeftRightIcon, allowed: () => true },
+  { name: 'Suggestion Box', href: '/suggestions', icon: LightBulbIcon, allowed: () => true },
+  {
+    name: 'Ask a Mod',
+    href: '/ask-a-mod',
+    icon: InboxStackIcon,
+    allowed: (c) => !c || c.is_admin || c.is_moderator,
+  },
   { name: 'Community & Games', href: '/community', icon: TrophyIcon, allowed: () => true },
   {
     name: 'Roles & Permissions',

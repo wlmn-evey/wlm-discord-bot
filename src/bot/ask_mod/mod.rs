@@ -1,0 +1,638 @@
+pub mod cards;
+pub mod commands;
+pub mod interactions;
+pub mod modals;
+
+use poise::serenity_prelude as serenity;
+use serenity::{
+    AutoArchiveDuration, ChannelId, ChannelType, Color, CreateAllowedMentions, CreateThread,
+    EditMessage, EditThread, GenericChannelId, GuildId, Message, MessageFlags, MessageId,
+    MessageType, RoleId, ThreadId, UserId,
+};
+use tracing::{info, warn};
+
+use crate::bot::moderation::member_is_staff_moderator;
+use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
+use crate::db::ask_mod::{
+    self, AskModAttachment, AskModError, AskModSettingsRow, AskModThreadRow, NewAskModInquiry,
+    NewAskModMessage,
+};
+use crate::serde_snowflake::{from_db_id, truncate_chars};
+use crate::state::AppState;
+
+pub const ASK_MOD_CUSTOM_ID_PREFIX: &str = "modq:";
+
+pub use commands::{ask_a_mod, post_ask_mod_hub_panel, setup_ask_mod_panel};
+pub use interactions::handle_ask_mod_interaction;
+
+/// Direct Discord URL to a private Ask a Mod thread.
+pub fn thread_url(guild_id: u64, thread_id: u64) -> String {
+    format!("https://discord.com/channels/{guild_id}/{thread_id}")
+}
+
+/// Convert stored minutes into Serenity's `AutoArchiveDuration`.
+pub fn auto_archive_duration_from_minutes(minutes: i64) -> AutoArchiveDuration {
+    match minutes {
+        60 => AutoArchiveDuration::OneHour,
+        1440 => AutoArchiveDuration::OneDay,
+        10080 => AutoArchiveDuration::OneWeek,
+        _ => AutoArchiveDuration::ThreeDays,
+    }
+}
+
+/// Resolve the moderator role IDs to invite/ping into new Ask a Mod threads.
+/// Uses `ask_mod_settings.ping_role_ids` when configured, falling back to `FLAG_MODERATOR_ROLE_IDS`.
+pub fn resolve_ping_roles(state: &AppState, cfg: &AskModSettingsRow) -> Vec<RoleId> {
+    let custom = cfg.parsed_ping_role_ids();
+    let ids: Vec<u64> = if !custom.is_empty() {
+        custom
+    } else {
+        state
+            .config
+            .flag_moderator_role_ids
+            .iter()
+            .copied()
+            .collect()
+    };
+    ids.into_iter().map(RoleId::new).collect()
+}
+
+pub fn resolve_member_label(
+    cache: Option<&serenity::Cache>,
+    guild_id: u64,
+    user_id: i64,
+) -> String {
+    let Some(uid) = from_db_id(user_id) else {
+        return "Unknown user".to_string();
+    };
+    if let Some(c) = cache
+        && let Some(guild) = c.guild(GuildId::new(guild_id))
+        && let Some(member) = guild.members.get(&UserId::new(uid.get()))
+    {
+        return format!("{} (<@{}>)", member.display_name(), uid.get());
+    }
+    format!("<@{}>", uid.get())
+}
+
+pub fn resolve_member_plain_name(
+    cache: Option<&serenity::Cache>,
+    guild_id: u64,
+    user_id: i64,
+) -> String {
+    let Some(uid) = from_db_id(user_id) else {
+        return "Unknown".to_string();
+    };
+    if let Some(c) = cache
+        && let Some(guild) = c.guild(GuildId::new(guild_id))
+        && let Some(member) = guild.members.get(&UserId::new(uid.get()))
+    {
+        return member.display_name().to_string();
+    }
+    format!("User {}", uid.get())
+}
+
+/// End-to-end flow: validate, check limits, create private Discord thread, add member + ping mods,
+/// persist in PostgreSQL, and optionally post a staff alert card.
+#[allow(clippy::too_many_arguments)]
+pub async fn open_ask_mod_inquiry(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    author_id: u64,
+    author_display_name: &str,
+    topic: &str,
+    subject: &str,
+    initial_message: &str,
+) -> Result<AskModThreadRow, AskModError> {
+    let (clean_topic, clean_subject, clean_msg) =
+        ask_mod::validate_inquiry_fields(topic, subject, initial_message)?;
+    let cfg = ask_mod::check_can_open_inquiry(&state.pool, guild_id, author_id).await?;
+
+    let parent_cid = cfg
+        .parent_channel_id
+        .and_then(from_db_id)
+        .map(|nz| ChannelId::new(nz.get()))
+        .ok_or_else(|| {
+            AskModError::Conflict(
+                "Ask a Mod host channel is not configured yet. Please let an admin know."
+                    .to_string(),
+            )
+        })?;
+
+    let thread_name = truncate_chars(&format!("ask-mod · {clean_subject}"), 96);
+    let created_thread = CreateThread::new(thread_name)
+        .kind(ChannelType::PrivateThread)
+        .invitable(false)
+        .auto_archive_duration(auto_archive_duration_from_minutes(cfg.auto_archive_minutes))
+        .audit_log_reason("Ask a Mod private thread")
+        .execute(http, parent_cid, None)
+        .await
+        .map_err(|err| {
+            warn!(
+                guild_id,
+                parent_channel_id = parent_cid.get(),
+                error = %err,
+                "Failed to create Ask a Mod private Discord thread"
+            );
+            AskModError::Conflict(
+                "Couldn't create a private thread in the configured channel. Please let an admin know to check bot thread permissions.".to_string(),
+            )
+        })?;
+
+    let tid = created_thread.id;
+    if let Err(err) = tid.add_thread_member(http, UserId::new(author_id)).await {
+        warn!(
+            thread_id = tid.get(),
+            author_id,
+            error = %err,
+            "Failed to add member to newly created Ask a Mod private thread"
+        );
+    }
+
+    let inquiry = ask_mod::create_inquiry(
+        &state.pool,
+        &NewAskModInquiry {
+            guild_id,
+            author_id,
+            author_name: author_display_name,
+            topic: &clean_topic,
+            subject: &clean_subject,
+            initial_message: &clean_msg,
+            parent_channel_id: parent_cid.get(),
+            thread_id: tid.get(),
+            starter_message_id: None,
+        },
+    )
+    .await?;
+
+    // Post opening Components V2 card with member + mod role pings so mods are added & notified.
+    let ping_roles = resolve_ping_roles(state, &cfg);
+    let role_mentions = ping_roles
+        .iter()
+        .map(|r| format!("<@&{}>", r.get()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ping_banner = if role_mentions.is_empty() {
+        format!("🛡️ Private Ask a Mod thread for <@{author_id}>")
+    } else {
+        format!("🛡️ Private Ask a Mod thread for <@{author_id}> • {role_mentions}")
+    };
+
+    let author_label = resolve_member_label(cache, guild_id, inquiry.author_id);
+    let starter_components = cards::build_thread_starter_components(
+        &inquiry,
+        &author_label,
+        None,
+        cfg.welcome_message.as_deref(),
+        Some(ping_banner),
+    );
+    let allowed = CreateAllowedMentions::new()
+        .users(vec![UserId::new(author_id)])
+        .roles(ping_roles);
+
+    match ChannelId::new(tid.get())
+        .widen()
+        .send_message(http, v2_channel_message(starter_components, allowed))
+        .await
+    {
+        Ok(sent) => {
+            let _ = ask_mod::set_starter_message(&state.pool, guild_id, inquiry.id, sent.id.get())
+                .await;
+        }
+        Err(err) => {
+            warn!(
+                inquiry_id = inquiry.id,
+                thread_id = tid.get(),
+                error = %err,
+                "Failed to post starter card inside Ask a Mod thread"
+            );
+        }
+    }
+
+    // Optional staff alert channel card with direct Jump to Thread & Claim buttons.
+    if let Some(alert_nz) = cfg.staff_alert_channel_id.and_then(from_db_id) {
+        let url = thread_url(guild_id, tid.get());
+        let alert_card = cards::build_staff_alert_card(&inquiry, &author_label, None, &url);
+        match ChannelId::new(alert_nz.get())
+            .widen()
+            .send_message(
+                http,
+                v2_channel_message(alert_card, CreateAllowedMentions::new()),
+            )
+            .await
+        {
+            Ok(sent) => {
+                let _ = ask_mod::set_staff_alert_message(
+                    &state.pool,
+                    guild_id,
+                    inquiry.id,
+                    alert_nz.get(),
+                    sent.id.get(),
+                )
+                .await;
+            }
+            Err(err) => {
+                warn!(
+                    inquiry_id = inquiry.id,
+                    channel_id = alert_nz.get(),
+                    error = %err,
+                    "Failed to post Ask a Mod staff alert card"
+                );
+            }
+        }
+    }
+
+    info!(
+        guild_id,
+        inquiry_id = inquiry.id,
+        thread_id = tid.get(),
+        author_id,
+        "Created Ask a Mod private thread"
+    );
+
+    Ok(ask_mod::get_inquiry(&state.pool, guild_id, inquiry.id)
+        .await?
+        .unwrap_or(inquiry))
+}
+
+/// Update both the private thread starter card and the optional staff alert card in-place.
+pub async fn sync_inquiry_cards(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    inquiry: &AskModThreadRow,
+) {
+    let cfg = ask_mod::get_settings(&state.pool, guild_id)
+        .await
+        .unwrap_or_else(|_| AskModSettingsRow::defaults_for(guild_id));
+    let author_label = resolve_member_label(cache, guild_id, inquiry.author_id);
+    let claimed_label = inquiry
+        .claimed_by
+        .map(|cid| resolve_member_plain_name(cache, guild_id, cid));
+
+    if let (Some(tid_nz), Some(mid_nz)) = (
+        from_db_id(inquiry.thread_id),
+        inquiry.starter_message_id.and_then(from_db_id),
+    ) {
+        let components = cards::build_thread_starter_components(
+            inquiry,
+            &author_label,
+            claimed_label.as_deref(),
+            cfg.welcome_message.as_deref(),
+            None,
+        );
+        let edit = EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components)
+            .allowed_mentions(CreateAllowedMentions::new());
+        let _ = ChannelId::new(tid_nz.get())
+            .widen()
+            .edit_message(http, MessageId::new(mid_nz.get()), edit)
+            .await;
+    }
+
+    if let (Some(ch_nz), Some(msg_nz)) = (
+        inquiry.staff_alert_channel_id.and_then(from_db_id),
+        inquiry.staff_alert_message_id.and_then(from_db_id),
+    ) {
+        let url = thread_url(guild_id, inquiry.thread_id as u64);
+        let components =
+            cards::build_staff_alert_card(inquiry, &author_label, claimed_label.as_deref(), &url);
+        let edit = EditMessage::new()
+            .flags(MessageFlags::IS_COMPONENTS_V2)
+            .components(components)
+            .allowed_mentions(CreateAllowedMentions::new());
+        let _ = ChannelId::new(ch_nz.get())
+            .widen()
+            .edit_message(http, MessageId::new(msg_nz.get()), edit)
+            .await;
+    }
+}
+
+/// Relay a staff reply written in the Staff Dashboard directly into the private Discord thread
+/// and persist it in `ask_mod_messages`.
+pub async fn post_dashboard_staff_reply(
+    http: &serenity::Http,
+    state: &AppState,
+    guild_id: u64,
+    inquiry: &AskModThreadRow,
+    staff_id: u64,
+    staff_display_name: &str,
+    content: &str,
+) -> Result<ask_mod::AskModMessageRow, AskModError> {
+    let clean = content.trim();
+    if clean.is_empty() || clean.chars().count() > ask_mod::REPLY_MAX_LEN {
+        return Err(AskModError::Validation(format!(
+            "Reply must be between 1 and {} characters.",
+            ask_mod::REPLY_MAX_LEN
+        )));
+    }
+    if !ask_mod::is_active_status(&inquiry.status) {
+        return Err(AskModError::Conflict(
+            "Reopen this inquiry before sending a new reply.".to_string(),
+        ));
+    }
+
+    let tid_nz = from_db_id(inquiry.thread_id)
+        .ok_or_else(|| AskModError::Conflict("Invalid Discord thread ID.".to_string()))?;
+
+    // Unarchive first in case Discord auto-archived the thread while open.
+    let _ = EditThread::new()
+        .archived(false)
+        .locked(false)
+        .execute(http, ThreadId::new(tid_nz.get()))
+        .await;
+
+    let card = vec![container(
+        Color::from_rgb(99, 102, 241),
+        vec![
+            text(format!(
+                "-# 🛡️ **{}** *(Moderator reply)*",
+                truncate_chars(staff_display_name, 80)
+            )),
+            text(safe_v2_text(clean, 2_500)),
+        ],
+    )];
+
+    let sent = ChannelId::new(tid_nz.get())
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+        .map_err(|err| {
+            warn!(
+                inquiry_id = inquiry.id,
+                thread_id = tid_nz.get(),
+                error = %err,
+                "Failed to relay dashboard staff reply to Ask a Mod thread"
+            );
+            AskModError::Conflict(
+                "Couldn't post your reply to Discord. The thread may have been deleted or permissions changed."
+                    .to_string(),
+            )
+        })?;
+
+    let saved = ask_mod::record_message(
+        &state.pool,
+        &NewAskModMessage {
+            inquiry_id: inquiry.id,
+            guild_id,
+            discord_message_id: Some(sent.id.get()),
+            author_id: staff_id,
+            author_name: staff_display_name,
+            is_staff: true,
+            via_dashboard: true,
+            content: clean,
+            attachments: vec![],
+        },
+    )
+    .await?
+    .ok_or_else(|| AskModError::Database("Failed to persist relayed staff reply.".to_string()))?;
+
+    Ok(saved)
+}
+
+/// Apply close/resolve state to Discord: update cards, post wrap-up notice, lock & archive thread,
+/// and optionally send a polite best-effort DM to the member.
+pub async fn apply_close_to_discord(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    inquiry: &AskModThreadRow,
+    actor_label: &str,
+) {
+    let Some(tid_nz) = from_db_id(inquiry.thread_id) else {
+        return;
+    };
+    let tid = ThreadId::new(tid_nz.get());
+
+    // Unarchive briefly so we can post the closing notice and edit the starter card cleanly.
+    let _ = EditThread::new().archived(false).execute(http, tid).await;
+
+    sync_inquiry_cards(http, cache, state, guild_id, inquiry).await;
+
+    let label = ask_mod::status_label(&inquiry.status);
+    let summary_part = inquiry
+        .close_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\n\n**Summary:**\n> {}", s.replace('\n', "\n> ")))
+        .unwrap_or_default();
+    let notice = vec![container(
+        cards::status_color(&inquiry.status),
+        vec![text(safe_v2_text(
+            &format!(
+                "{} This Ask a Mod thread was marked **{label}** by **{actor_label}** and is now archived.{summary_part}\n\n\
+                 -# Need help with something else? You can always open a new thread with `/ask-a-mod open`.",
+                cards::status_emoji(&inquiry.status)
+            ),
+            2_500,
+        ))],
+    )];
+    let _ = ChannelId::new(tid_nz.get())
+        .widen()
+        .send_message(
+            http,
+            v2_channel_message(notice, CreateAllowedMentions::new()),
+        )
+        .await;
+
+    if let Err(err) = EditThread::new()
+        .locked(true)
+        .archived(true)
+        .execute(http, tid)
+        .await
+    {
+        warn!(
+            inquiry_id = inquiry.id,
+            thread_id = tid_nz.get(),
+            error = %err,
+            "Failed to lock and archive closed Ask a Mod thread"
+        );
+    }
+
+    let cfg = ask_mod::get_settings(&state.pool, guild_id)
+        .await
+        .unwrap_or_else(|_| AskModSettingsRow::defaults_for(guild_id));
+    if cfg.dm_on_close
+        && let Some(uid_nz) = from_db_id(inquiry.author_id)
+        && let Ok(dm) = UserId::new(uid_nz.get()).create_dm_channel(http).await
+    {
+        let url = thread_url(guild_id, tid_nz.get());
+        let dm_card = vec![container(
+            cards::status_color(&inquiry.status),
+            vec![
+                text(format!(
+                    "### {} Your Ask a Mod Thread Was {label}",
+                    cards::status_emoji(&inquiry.status)
+                )),
+                divider(),
+                text(safe_v2_text(
+                    &format!(
+                        "Your question **{}** (`#{}`) has been marked **{label}**.{summary_part}\n\n\
+                         📌 **Thread archive:** {url}\n\
+                         -# If you have another question anytime, just use `/ask-a-mod open`.",
+                        truncate_chars(&inquiry.subject, 100),
+                        inquiry.id
+                    ),
+                    3_000,
+                )),
+            ],
+        )];
+        let _ = dm
+            .id
+            .widen()
+            .send_message(
+                http,
+                v2_channel_message(dm_card, CreateAllowedMentions::new()),
+            )
+            .await;
+    }
+}
+
+/// Apply reopen state to Discord: unlock & unarchive thread, update cards, and post notice.
+pub async fn apply_reopen_to_discord(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    inquiry: &AskModThreadRow,
+    actor_label: &str,
+) {
+    let Some(tid_nz) = from_db_id(inquiry.thread_id) else {
+        return;
+    };
+    let tid = ThreadId::new(tid_nz.get());
+    let _ = EditThread::new()
+        .archived(false)
+        .locked(false)
+        .execute(http, tid)
+        .await;
+
+    sync_inquiry_cards(http, cache, state, guild_id, inquiry).await;
+
+    let notice = vec![container(
+        Color::from_rgb(59, 130, 246),
+        vec![text(format!(
+            "🔓 This Ask a Mod thread was reopened by **{actor_label}**."
+        ))],
+    )];
+    let _ = ChannelId::new(tid_nz.get())
+        .widen()
+        .send_message(
+            http,
+            v2_channel_message(notice, CreateAllowedMentions::new()),
+        )
+        .await;
+}
+
+/// Live message sync: record human messages posted directly inside any tracked Ask a Mod thread.
+pub async fn on_thread_message(ctx: &serenity::Context, msg: &Message, state: &AppState) {
+    if msg.author.bot() {
+        return;
+    }
+    if !matches!(msg.kind, MessageType::Regular | MessageType::InlineReply) {
+        return;
+    }
+    let Some(guild_id) = msg.guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+        return;
+    };
+    if state.config.guild_id != Some(guild_id) {
+        return;
+    }
+
+    let tid = msg.channel_id.get();
+    let Ok(Some(inquiry)) = ask_mod::get_inquiry_by_thread(&state.pool, guild_id, tid).await else {
+        return;
+    };
+
+    let uid = msg.author.id;
+    let gid = GuildId::new(guild_id);
+    let (author_name, is_staff) = if let Some(guild) = ctx.cache.guild(gid)
+        && let Some(member) = guild.members.get(&uid)
+    {
+        let staff = state.config.bot_owner_ids.contains(&uid.get())
+            || member_is_staff_moderator(&ctx.cache, gid, member, state);
+        (member.display_name().to_string(), staff)
+    } else {
+        let staff = state.config.bot_owner_ids.contains(&uid.get());
+        (
+            msg.author
+                .global_name
+                .as_deref()
+                .map(str::to_string)
+                .unwrap_or_else(|| msg.author.name.to_string()),
+            staff,
+        )
+    };
+
+    let attachments: Vec<AskModAttachment> = msg
+        .attachments
+        .iter()
+        .take(10)
+        .map(|a| AskModAttachment {
+            filename: truncate_chars(&a.filename, 120),
+            url: a.url.to_string(),
+        })
+        .collect();
+
+    if let Err(err) = ask_mod::record_message(
+        &state.pool,
+        &NewAskModMessage {
+            inquiry_id: inquiry.id,
+            guild_id,
+            discord_message_id: Some(msg.id.get()),
+            author_id: uid.get(),
+            author_name: &author_name,
+            is_staff,
+            via_dashboard: false,
+            content: &msg.content,
+            attachments,
+        },
+    )
+    .await
+    {
+        warn!(
+            inquiry_id = inquiry.id,
+            message_id = msg.id.get(),
+            error = %err,
+            "Failed to record Ask a Mod thread message"
+        );
+    }
+}
+
+/// Live message edit sync for tracked Ask a Mod thread messages.
+pub async fn on_thread_message_update(_ctx: &serenity::Context, msg: &Message, state: &AppState) {
+    if msg.author.bot() {
+        return;
+    }
+    let Some(guild_id) = msg.guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+        return;
+    };
+    if state.config.guild_id != Some(guild_id) {
+        return;
+    }
+    let _ =
+        ask_mod::update_recorded_message(&state.pool, guild_id, msg.id.get(), &msg.content).await;
+}
+
+/// Live message deletion sync (soft-deletes so staff keep audit history).
+pub async fn on_thread_messages_deleted(
+    _ctx: &serenity::Context,
+    guild_id: Option<GuildId>,
+    _channel_id: GenericChannelId,
+    deleted_ids: &[MessageId],
+    state: &AppState,
+) {
+    let Some(gid) = guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+        return;
+    };
+    if state.config.guild_id != Some(gid) || deleted_ids.is_empty() {
+        return;
+    }
+    let raw_ids: Vec<u64> = deleted_ids.iter().map(|id| id.get()).collect();
+    let _ = ask_mod::mark_recorded_messages_deleted(&state.pool, gid, &raw_ids).await;
+}
