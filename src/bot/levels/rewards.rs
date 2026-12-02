@@ -39,6 +39,23 @@ pub(super) async fn grant_level_rewards(
     new_level: i64,
     state: &AppState,
 ) -> Vec<String> {
+    grant_level_rewards_with_handles(
+        &ctx.http, &ctx.cache, guild_id, user_id, old_level, new_level, state,
+    )
+    .await
+}
+
+/// Same as `grant_level_rewards`, accepting raw `&Http` and `&Cache` so background tasks and
+/// cross-module bonus XP awards (e.g. Goose Blessings / Golden Goose Tomato) can trigger rewards.
+pub(crate) async fn grant_level_rewards_with_handles(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    user_id: UserId,
+    old_level: i64,
+    new_level: i64,
+    state: &AppState,
+) -> Vec<String> {
     let rewards = match db::levels::get_level_rewards_in_range(
         &state.pool,
         guild_id.get(),
@@ -51,14 +68,14 @@ pub(super) async fn grant_level_rewards(
         _ => return Vec::new(),
     };
 
-    let bot_id = ctx.cache.current_user().id;
+    let bot_id = cache.current_user().id;
     let mut unlocked = Vec::new();
 
     for reward in rewards {
         let mut parts = Vec::new();
         if let Some(role_nz) = from_db_id(reward.role_id) {
             let role_id = RoleId::new(role_nz.get());
-            let role_assignable = ctx.cache.guild(guild_id).is_some_and(|guild| {
+            let role_assignable = cache.guild(guild_id).is_some_and(|guild| {
                 let Some(role) = guild.roles.get(&role_id) else {
                     return false;
                 };
@@ -85,8 +102,7 @@ pub(super) async fn grant_level_rewards(
 
             if role_assignable {
                 let audit = format!("Reached Level {} milestone reward", reward.level);
-                match ctx
-                    .http
+                match http
                     .add_member_role(guild_id, user_id, role_id, Some(&audit))
                     .await
                 {

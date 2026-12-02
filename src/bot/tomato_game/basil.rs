@@ -224,6 +224,28 @@ pub async fn basil(
                 )
                 .await;
             }
+            if let Some(gid) = ctx.guild_id()
+                && let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
+                    ctx.http(),
+                    &state,
+                    gid.get(),
+                    ctx.channel_id().get(),
+                    sender.id.get(),
+                    crate::db::goose::GooseSpawnSource::Basil,
+                )
+                .await
+                && banner.channel_id != ctx.channel_id().get()
+            {
+                let _ = ctx
+                    .channel_id()
+                    .send_message(
+                        ctx.http(),
+                        serenity::CreateMessage::new()
+                            .content(banner.chat_shoutout(ctx.channel_id().get()))
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await;
+            }
         }
     }
 

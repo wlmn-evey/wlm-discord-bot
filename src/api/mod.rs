@@ -317,6 +317,23 @@ pub fn build_router(state: AppState) -> Router {
         // Community, Q&A & SAM
         .route("/community/stats", get(routes::get_community_stats))
         .route("/community/xp/{user_id}", post(routes::adjust_member_xp))
+        // Goose Chaos Events
+        .route("/goose/active", get(routes::get_goose_active))
+        .route(
+            "/goose/settings",
+            get(routes::get_goose_settings_api).put(routes::update_goose_settings_api),
+        )
+        .route("/goose/force-spawn", post(routes::force_spawn_goose_api))
+        .route("/goose/force-end", post(routes::force_end_goose_api))
+        .route("/goose/history", get(routes::list_goose_history_api))
+        .route(
+            "/goose/history/{rampage_id}",
+            get(routes::get_goose_rampage_detail_api),
+        )
+        .route(
+            "/goose/arsenal/{user_id}",
+            get(routes::get_goose_member_arsenal_api),
+        )
         .route(
             "/qa/settings",
             get(routes::get_qa_settings).put(routes::update_qa_settings),

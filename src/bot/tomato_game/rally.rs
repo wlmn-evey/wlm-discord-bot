@@ -290,6 +290,31 @@ pub(super) async fn execute_single_throw(
         warn!(error = %err, "Could not edit tomato throw result card");
     }
 
+    // Roll spontaneous Goose Chaos Event once per throw (round 1 only).
+    if round == 1
+        && let Some(gid) = ctx.guild_id()
+        && let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
+            ctx.http(),
+            &state,
+            gid.get(),
+            ctx.channel_id().get(),
+            attacker.0.get(),
+            crate::db::goose::GooseSpawnSource::TomatoThrow,
+        )
+        .await
+        && banner.channel_id != ctx.channel_id().get()
+    {
+        let _ = ctx
+            .channel_id()
+            .send_message(
+                ctx.http(),
+                serenity::CreateMessage::new()
+                    .content(banner.chat_shoutout(ctx.channel_id().get()))
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await;
+    }
+
     Ok(Some(RoundResult {
         final_message: sent_msg,
         final_text,

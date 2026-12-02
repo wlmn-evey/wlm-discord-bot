@@ -3,6 +3,29 @@
  * Kept warm, jargon-free, and focused on what actually happens in Discord.
  */
 export const PAGE_GUIDES = {
+  goose: {
+    title: 'How Goose Chaos Events Work',
+    tagline: 'Rare, collaborative server-wide chaos events that tie straight into Tomato Game 2.0, XP blessings, and 72-hour special ammo.',
+    whatYouCanDo: [
+      'Watch live rampage progress, chaos tier escalations (Normal → Energized → Rampage → Legendary), and recent goose actions in real time.',
+      'Admins can Force Spawn a goose for community events or Force End an active rampage (with or without posting The Goose Gazette).',
+      'Click any row in Rampage History to open its full paginated action log, or use Member Arsenal & Stats to inspect any member’s 72-hour Goose Ammo and lifetime Nemesis/Champion crowns.',
+      'Configure the Goose Chaos & Gazette channel, spawn chance %, rampage duration cap, feed cooldown, action cadence, chat footprints, and new-member welcome bonuses.',
+    ],
+    safetyNotes: [
+      'Periodic chaos actions stay inside a dedicated public Goose Watch thread off the Spawn Alert card so main chat stays clean; Spawn Alerts and the final Goose Gazette post in your configured Goose channel.',
+      'Basil-Only cozy players are automatically protected from Goose splats and offensive ammo while staying eligible for Gifts, XP Blessings, and Honks.',
+      'Members with a GDPR game_participation opt-out are strictly excluded (fail-closed) from commands, targeting, chat activity tracking, and random goose actions.',
+    ],
+    discordCommands: [
+      { cmd: '/goose status', desc: 'Check the active goose, chaos progress, and Watch Thread link' },
+      { cmd: '/goose feed', desc: 'Extend the rampage, escalate chaos, and join the Goose Crew' },
+      { cmd: '/goose use', desc: 'Fire 72-hour special ammo (Splat Grenade, Golden Goose Tomato, Boomerang, Stealth, Honkinator)' },
+      { cmd: '/goose arsenal', desc: 'View your active 72-hour special ammo stash and expiry timers' },
+      { cmd: '/goose me', desc: 'Check your personal Goose stats, Nemesis count, and Champion crowns' },
+      { cmd: '/goose history', desc: 'Browse the last 10 server rampages' },
+    ],
+  },
   suggestions: {
     title: 'How the Suggestion Box Works',
     tagline: 'Collect community ideas, let members vote publicly, and keep everyone updated with clear status badges.',

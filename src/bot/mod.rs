@@ -6,6 +6,7 @@ pub mod context_menus;
 pub mod core;
 mod errors;
 pub mod flag;
+pub mod goose;
 pub mod help;
 pub mod levels;
 pub mod moderation;
@@ -278,6 +279,8 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         tomato_game::tomatostats(),
         tomato_game::give(),
         tomato_game::tomatoleaderboard(),
+        // Goose Chaos Events
+        goose::goose(),
         // Context Menus (5 User + 1 Message)
         context_menus::ctx_toss_tomato(),
         context_menus::ctx_check_rank(),
@@ -386,6 +389,8 @@ async fn handle_event(
                 moderation::spawn_temp_ban_expiry_task(state.clone());
                 moderation::spawn_appeal_timeout_task(state.clone());
                 automod::spawn_raid_mode_expiry_task(state.clone());
+                goose::spawn_goose_rampage_task(state.clone());
+                goose::spawn_goose_arsenal_cleanup_task(state.clone());
             }
 
             qa::trigger_qa_forum_reply_reconciliation(
@@ -473,6 +478,7 @@ async fn handle_event(
         FullEvent::GuildMemberAddition { new_member, .. } => {
             automod::on_member_join_raid_check(ctx, new_member, state).await;
             approval::on_member_join(ctx, new_member, state).await;
+            goose::on_member_join(ctx, new_member, state).await;
         }
         FullEvent::GuildMemberRemoval { guild_id, user, .. } => {
             if state.config.guild_id == Some(guild_id.get()) {
@@ -556,6 +562,8 @@ async fn handle_event(
                 // Handled by persistent Suggestion Box component/modal dispatcher.
             } else if ask_mod::handle_ask_mod_interaction(ctx, interaction, state).await {
                 // Handled by persistent Ask a Mod component/modal dispatcher.
+            } else if goose::handle_goose_interaction(ctx, interaction, state).await {
+                // Handled by persistent Goose Chaos Event component dispatcher.
             } else if let Interaction::Component(component) = interaction
                 && component
                     .data
@@ -590,6 +598,7 @@ async fn handle_event(
             welcome_wagon::on_message(new_message, state).await;
             levels::on_message(ctx, new_message, state).await;
             tomato_game::on_message(ctx, new_message, state).await;
+            goose::on_message(ctx, new_message, state).await;
             qa::on_forum_message(ctx, new_message, state).await;
             ask_mod::on_thread_message(ctx, new_message, state).await;
         }

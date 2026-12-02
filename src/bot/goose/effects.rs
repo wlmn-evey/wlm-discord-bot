@@ -1,0 +1,640 @@
+use poise::serenity_prelude as serenity;
+use rand::Rng;
+use serenity::{
+    ButtonStyle, ChannelId, ChannelType, Color, CreateAllowedMentions, CreateButton,
+    CreateComponent, CreateThread, CreateWebhook, ExecuteWebhook, GuildId, ThreadId, UserId,
+    WebhookId,
+};
+use tracing::{info, warn};
+
+use crate::bot::levels::grant_level_rewards_with_handles;
+use crate::bot::ui::{
+    button_row, container, divider, safe_v2_text, text, unicode_emoji, v2_channel_message,
+};
+use crate::db;
+use crate::db::goose::{
+    GooseAmmoType, GooseChaosLevel, GooseGazetteData, GooseRampageRow, GooseRampageWebhook,
+    GooseRandomActionType, GooseSpawnSource, format_duration_minutes, parse_utc_iso,
+    render_goose_gazette_markdown,
+};
+use crate::db::tomato::TomatoStatField;
+use crate::serde_snowflake::{from_db_id, truncate_chars};
+use crate::state::AppState;
+
+pub const BTN_GOOSE_FEED_PREFIX: &str = "goose_feed:";
+
+const SPAWN_MESSAGES: &[&str] = &[
+    "A wild goose has appeared! **{goose}** emerges from the tomato patch, eyes gleaming with mischief!",
+    "**HONK!** **{goose}** bursts out of a crate of ripe tomatoes! The rampage begins!",
+    "The ground trembles... **{goose}** has awakened! Duck and cover!",
+    "Something stirs in the kitchen... **{goose}** waddles forth, ready for chaos!",
+];
+
+const SPLAT_MESSAGES: &[&str] = &[
+    "**{goose}** waddles up to {target} and SPLATS them with a juicy tomato!",
+    "**{goose}** honks aggressively and launches a tomato straight at {target}!",
+    "{target} didn't see it coming — **{goose}** nails them with a direct splat!",
+    "**{goose}** takes aim... fires... SPLAT! {target} is covered in tomato sauce!",
+];
+
+const GIFT_MESSAGES: &[&str] = &[
+    "**{goose}** drops a mysterious gift at {target}'s feet: {detail}!",
+    "**{goose}** honks approvingly and presents {target} with {detail}!",
+    "A wild **{goose}** waddles over and leaves {detail} for {target}!",
+    "**{goose}** gently places {detail} in front of {target} and waddles away smugly.",
+];
+
+const BLESSING_MESSAGES: &[&str] = &[
+    "**{goose}** spreads its wings and bestows a golden blessing upon {target} ({detail})!",
+    "{target} has been blessed by **{goose}** — {detail}!",
+    "**{goose}** honks benevolently. {target} feels extraordinarily lucky ({detail})!",
+    "The great **{goose}** deems {target} worthy of a goose blessing ({detail})!",
+];
+
+const HONK_MESSAGES: &[&str] = &[
+    "**{goose}** lets out a thunderous **HONK** that echoes through the server!",
+    "**HONK HONK HONK!** **{goose}** demands attention!",
+    "**{goose}** flaps wildly and honks at nobody in particular. Chaos ensues.",
+    "The ground trembles as **{goose}** unleashes the **MEGA HONK**!",
+];
+
+const HONKINATOR_LINES: &[&str] = &[
+    "🎺 **HONK!!** **{actor}** aimed **The Honkinator** directly at {target} at 140 decibels!",
+    "🎺 **BWAH-HONK!** **{actor}** blasted {target} with a goose-certified acoustic shockwave!",
+    "🎺 **{actor}** squeezed **The Honkinator** right next to {target}. Everyone in the room jumped!",
+    "🎺 **MEGA HONK!** {target} just received an urgent, deafening message from **{actor}**!",
+];
+
+pub fn chaos_color(level: GooseChaosLevel) -> Color {
+    match level {
+        GooseChaosLevel::Normal => Color::from_rgb(139, 92, 246),
+        GooseChaosLevel::Energized => Color::from_rgb(245, 158, 11),
+        GooseChaosLevel::Rampage => Color::from_rgb(239, 68, 68),
+        GooseChaosLevel::Legendary => Color::GOLD,
+    }
+}
+
+pub fn pick_line<'a>(pool: &'a [&'a str]) -> &'a str {
+    let mut rng = rand::rng();
+    let idx = rng.random_range(0..pool.len());
+    pool[idx]
+}
+
+pub fn render_honkinator_line(actor_name: &str, target_id: u64) -> String {
+    pick_line(HONKINATOR_LINES)
+        .replace("{actor}", actor_name)
+        .replace("{target}", &format!("<@{target_id}>"))
+}
+
+pub fn render_chaos_progress_line(chaos: GooseChaosLevel, total_feedings: i64) -> String {
+    match chaos.next_tier() {
+        Some((next, threshold)) => {
+            let filled = ((total_feedings.max(0) * 10) / threshold.max(1)).clamp(0, 10) as usize;
+            let bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(10 - filled));
+            let needed = (threshold - total_feedings).max(1);
+            format!(
+                "`{bar}` **{total_feedings}/{threshold}** feedings (*{needed} more to {} {}*)",
+                next.emoji(),
+                next.label()
+            )
+        }
+        None => format!(
+            "`▰▰▰▰▰▰▰▰▰▰` **{total_feedings}** feedings · **MAX LEGENDARY CHAOS!** *(Higher gift & blessing odds active!)*"
+        ),
+    }
+}
+
+pub fn make_feed_button<'a>(rampage_id: i64) -> CreateButton<'a> {
+    CreateButton::new(format!("{BTN_GOOSE_FEED_PREFIX}{rampage_id}"))
+        .label("Feed the Goose!")
+        .emoji(unicode_emoji("🍅"))
+        .style(ButtonStyle::Success)
+}
+
+pub fn render_spawn_alert_card<'a>(
+    rampage: &GooseRampageRow,
+    source: GooseSpawnSource,
+    base_duration_minutes: i64,
+) -> Vec<CreateComponent<'a>> {
+    let chaos = rampage.parsed_chaos_level();
+    let line = pick_line(SPAWN_MESSAGES).replace("{goose}", &rampage.goose_name);
+    let expires_ts = parse_utc_iso(&rampage.expires_at)
+        .map(|dt| format!("<t:{}:R>", dt.timestamp()))
+        .unwrap_or_else(|| format!("in {}", format_duration_minutes(base_duration_minutes)));
+    let summoner = if rampage.harvester_id > 0 {
+        format!("<@{}>", rampage.harvester_id)
+    } else {
+        "Staff".to_string()
+    };
+
+    vec![container(
+        chaos_color(chaos),
+        vec![
+            text(format!("## 🪿 Wild Goose Alert: {}", rampage.goose_name)),
+            divider(),
+            text(safe_v2_text(
+                &format!(
+                    "{line}\n\n\
+                     • **Summoned by:** {summoner} *({})*\n\
+                     • **Chaos Level:** {} **{}**\n\
+                     • **Duration:** {} *(ends {expires_ts})*\n\n\
+                     Team up to feed the goose and escalate chaos to **✨ LEGENDARY** for boosted Gift & XP Blessing odds — everyone who feeds joins the **Goose Crew** and earns 72h special ammo when the rampage wraps!",
+                    source.friendly_label(),
+                    chaos.emoji(),
+                    chaos.label(),
+                    format_duration_minutes(base_duration_minutes),
+                ),
+                3_200,
+            )),
+            divider(),
+            button_row(vec![make_feed_button(rampage.id)]),
+            text(
+                "-# Chaos actions unfold inside the Goose Watch thread below · Run `/goose status` or `/goose info` anytime.",
+            ),
+        ],
+    )]
+}
+
+pub fn render_status_card<'a>(rampage: &GooseRampageRow) -> Vec<CreateComponent<'a>> {
+    let chaos = rampage.parsed_chaos_level();
+    let expires_ts = parse_utc_iso(&rampage.expires_at)
+        .map(|dt| format!("<t:{}:R> (<t:{}:t>)", dt.timestamp(), dt.timestamp()))
+        .unwrap_or_else(|| rampage.expires_at.clone());
+    let thread_line = rampage
+        .watch_thread_id
+        .and_then(from_db_id)
+        .map(|tid| format!("\n• **Goose Watch Thread:** <#{}>", tid.get()))
+        .unwrap_or_default();
+    let summoner = if rampage.harvester_id > 0 {
+        format!("<@{}>", rampage.harvester_id)
+    } else {
+        "Staff".to_string()
+    };
+
+    vec![container(
+        chaos_color(chaos),
+        vec![
+            text(format!("## 🪿 Active Goose: {}", rampage.goose_name)),
+            divider(),
+            text(safe_v2_text(
+                &format!(
+                    "• **Chaos Level:** {} **{}**\n\
+                     • **Progress:** {}\n\
+                     • **Actions Taken:** **{}**\n\
+                     • **Unleashed by:** {summoner}\n\
+                     • **Departs:** {expires_ts}{thread_line}",
+                    chaos.emoji(),
+                    chaos.label(),
+                    render_chaos_progress_line(chaos, rampage.total_feedings),
+                    rampage.total_actions,
+                ),
+                3_200,
+            )),
+            divider(),
+            button_row(vec![make_feed_button(rampage.id)]),
+            text(
+                "-# Feed every 5m to extend the rampage and join the Goose Crew for 72h ammo drops!",
+            ),
+        ],
+    )]
+}
+
+/// Broadcast the Spawn Alert V2 card in `channel_id`, create a public `Goose Watch` thread off it,
+/// optionally create a temporary Goose-persona webhook (graceful fallback if `Manage Webhooks` is
+/// unavailable), and persist broadcast targets on the rampage row.
+pub async fn announce_spawn_and_setup_thread(
+    http: &serenity::Http,
+    state: &AppState,
+    rampage: &GooseRampageRow,
+    channel_id: ChannelId,
+    source: GooseSpawnSource,
+    base_duration_minutes: i64,
+) -> (Option<u64>, bool) {
+    let card = render_spawn_alert_card(rampage, source, base_duration_minutes);
+    let sent_msg = match channel_id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+    {
+        Ok(m) => Some(m),
+        Err(err) => {
+            warn!(
+                rampage_id = rampage.id,
+                channel_id = channel_id.get(),
+                error = %err,
+                "Could not post Goose Spawn Alert card to channel"
+            );
+            None
+        }
+    };
+
+    // Create a dedicated public Goose Watch thread so periodic chaos actions stay tidy.
+    let thread_name = truncate_chars(&format!("🪿 {} — Goose Watch", rampage.goose_name), 100);
+    let watch_thread_id = if let Some(ref msg) = sent_msg {
+        match CreateThread::new(thread_name)
+            .kind(ChannelType::PublicThread)
+            .audit_log_reason("Goose Chaos Event Watch Thread")
+            .execute(http, channel_id, Some(msg.id))
+            .await
+        {
+            Ok(thread) => Some(thread.id.get()),
+            Err(err) => {
+                warn!(
+                    rampage_id = rampage.id,
+                    channel_id = channel_id.get(),
+                    error = %err,
+                    "Could not create Goose Watch thread; periodic actions will post in parent channel"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Best-effort temporary persona webhook on the parent channel (executes inside watch_thread_id).
+    let webhook = match CreateWebhook::new("Goose Chaos")
+        .audit_log_reason("Temporary persona webhook for Goose Chaos Event")
+        .execute(http, channel_id)
+        .await
+    {
+        Ok(wh) => wh
+            .token
+            .map(|tok| (wh.id.get(), tok.expose_secret().to_string())),
+        Err(err) => {
+            warn!(
+                rampage_id = rampage.id,
+                channel_id = channel_id.get(),
+                error = %err,
+                "Could not create temporary Goose webhook (missing Manage Webhooks or channel limit); falling back to Components V2 cards"
+            );
+            None
+        }
+    };
+
+    let has_webhook = webhook.is_some();
+    if let Err(err) = db::goose::attach_broadcast_targets(
+        &state.pool,
+        rampage.id,
+        channel_id.get(),
+        watch_thread_id,
+        webhook,
+    )
+    .await
+    {
+        warn!(
+            rampage_id = rampage.id,
+            error = %err,
+            "Failed to persist Goose broadcast targets"
+        );
+    }
+
+    // Drop a welcome line inside the Watch Thread so members know what to expect.
+    if let Some(tid) = watch_thread_id {
+        let intro = format!(
+            "🪿 **{}** is prowling this thread! Chaos actions unfold here every few minutes — use `/goose feed` (or tap **Feed the Goose!** above) to push chaos higher!",
+            rampage.goose_name
+        );
+        let _ = ThreadId::new(tid)
+            .widen()
+            .send_message(
+                http,
+                v2_channel_message(
+                    vec![container(
+                        chaos_color(GooseChaosLevel::Normal),
+                        vec![text(intro)],
+                    )],
+                    CreateAllowedMentions::new(),
+                ),
+            )
+            .await;
+    }
+
+    info!(
+        rampage_id = rampage.id,
+        channel_id = channel_id.get(),
+        watch_thread_id,
+        has_webhook,
+        "Goose rampage broadcast initialized"
+    );
+
+    (watch_thread_id, has_webhook)
+}
+
+/// Post a periodic chaos action (`splat` / `gift` / `blessing` / `honk`) into the Goose Watch
+/// thread (or fallback channel) via the temporary Goose persona webhook, falling back seamlessly
+/// to a Components V2 bot card if no webhook exists or if the webhook fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn post_chaos_action(
+    http: &serenity::Http,
+    state: &AppState,
+    rampage: &GooseRampageRow,
+    action_type: GooseRandomActionType,
+    target_id: Option<u64>,
+    detail_note: &str,
+) {
+    let chaos = rampage.parsed_chaos_level();
+    let templates = match action_type {
+        GooseRandomActionType::Splat => SPLAT_MESSAGES,
+        GooseRandomActionType::Gift => GIFT_MESSAGES,
+        GooseRandomActionType::Blessing => BLESSING_MESSAGES,
+        GooseRandomActionType::Honk => HONK_MESSAGES,
+    };
+    let target_mention = target_id
+        .map(|id| format!("<@{id}>"))
+        .unwrap_or_else(|| "everyone".to_string());
+    let rendered = pick_line(templates)
+        .replace("{goose}", &rampage.goose_name)
+        .replace("{target}", &target_mention)
+        .replace("{detail}", detail_note);
+
+    let full_text =
+        if matches!(action_type, GooseRandomActionType::Splat) && !detail_note.is_empty() {
+            format!("{} {rendered}\n-# {detail_note}", chaos.emoji())
+        } else {
+            format!("{} {rendered}", chaos.emoji())
+        };
+
+    let mentions = match target_id {
+        Some(uid) => CreateAllowedMentions::new().users(vec![UserId::new(uid)]),
+        None => CreateAllowedMentions::new(),
+    };
+
+    let watch_tid = rampage
+        .watch_thread_id
+        .and_then(from_db_id)
+        .map(|nz| ThreadId::new(nz.get()));
+    let parent_cid = rampage
+        .channel_id
+        .and_then(from_db_id)
+        .map(|nz| ChannelId::new(nz.get()));
+
+    // Try webhook persona first when configured.
+    if let Ok(Some(wh)) = db::goose::get_rampage_webhook(&state.pool, rampage.id).await
+        && let Some(wid_nz) = from_db_id(wh.webhook_id)
+    {
+        let mut builder = ExecuteWebhook::new()
+            .username(truncate_chars(&rampage.goose_name, 80))
+            .content(&full_text)
+            .allowed_mentions(mentions.clone());
+        if let Some(tid) = watch_tid {
+            builder = builder.in_thread(tid);
+        }
+        match builder
+            .execute(http, WebhookId::new(wid_nz.get()), &wh.webhook_token, false)
+            .await
+        {
+            Ok(_) => return,
+            Err(err) => {
+                warn!(
+                    rampage_id = rampage.id,
+                    webhook_id = wid_nz.get(),
+                    error = %err,
+                    "Goose webhook execution failed; clearing stale webhook and falling back to V2 card"
+                );
+                let _ = db::goose::delete_rampage_webhook(&state.pool, rampage.id).await;
+            }
+        }
+    }
+
+    // Fallback: post Components V2 card directly into Watch Thread (or parent channel).
+    let card = vec![container(
+        chaos_color(chaos),
+        vec![text(safe_v2_text(&full_text, 2_000))],
+    )];
+    let payload = v2_channel_message(card, mentions);
+
+    if let Some(tid) = watch_tid
+        && tid
+            .widen()
+            .send_message(http, payload.clone())
+            .await
+            .is_ok()
+    {
+        return;
+    }
+    if let Some(cid) = parent_cid
+        && let Err(err) = cid.widen().send_message(http, payload).await
+    {
+        warn!(
+            rampage_id = rampage.id,
+            channel_id = cid.get(),
+            error = %err,
+            "Failed to post fallback Goose chaos card"
+        );
+    }
+}
+
+/// Post a brief status update (chaos tier-up, activity recharge, or new-member bonus) into the
+/// Watch Thread (falling back to parent channel if no thread exists).
+pub async fn post_watch_thread_update(
+    http: &serenity::Http,
+    watch_thread_id: Option<i64>,
+    channel_id: Option<i64>,
+    color: Color,
+    message: &str,
+) {
+    let payload = v2_channel_message(
+        vec![container(color, vec![text(safe_v2_text(message, 1_500))])],
+        CreateAllowedMentions::new(),
+    );
+    if let Some(tid_nz) = watch_thread_id.and_then(from_db_id)
+        && ThreadId::new(tid_nz.get())
+            .widen()
+            .send_message(http, payload.clone())
+            .await
+            .is_ok()
+    {
+        return;
+    }
+    if let Some(cid_nz) = channel_id.and_then(from_db_id) {
+        let _ = ChannelId::new(cid_nz.get())
+            .widen()
+            .send_message(http, payload)
+            .await;
+    }
+}
+
+/// Post **The Goose Gazette** recap V2 card to the configured Goose/Gazette channel and post a
+/// closing line in the Watch Thread.
+pub async fn post_gazette(
+    http: &serenity::Http,
+    state: &AppState,
+    data: &GooseGazetteData,
+    fallback_channel_id: Option<u64>,
+) {
+    let target_cid = fallback_channel_id.or_else(|| {
+        data.rampage
+            .channel_id
+            .and_then(from_db_id)
+            .map(|n| n.get())
+    });
+    let Some(cid_u64) = target_cid else {
+        warn!(
+            rampage_id = data.rampage.id,
+            "No configured or fallback Goose channel; skipping Gazette post"
+        );
+        return;
+    };
+
+    let body = render_goose_gazette_markdown(data);
+    let card = vec![container(
+        chaos_color(data.peak_chaos_level),
+        vec![
+            text("## 📰 The Goose Gazette"),
+            divider(),
+            text(safe_v2_text(&body, 3_600)),
+            text(
+                "-# Run `/goose arsenal` to check your 72h special ammo · `/goose history` to browse past rampages.",
+            ),
+        ],
+    )];
+
+    // Avoid mass-pinging everyone when the Gazette posts — mentions still render cleanly as clickable names.
+    let channel_id = ChannelId::new(cid_u64);
+    match channel_id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+    {
+        Ok(sent) => {
+            let _ = db::goose::set_gazette_message(
+                &state.pool,
+                data.rampage.id,
+                cid_u64,
+                sent.id.get(),
+            )
+            .await;
+        }
+        Err(err) => {
+            warn!(
+                rampage_id = data.rampage.id,
+                channel_id = cid_u64,
+                error = %err,
+                "Failed to post Goose Gazette card"
+            );
+        }
+    }
+
+    if let Some(tid_nz) = data.rampage.watch_thread_id.and_then(from_db_id) {
+        let closing = format!(
+            "📰 **{}** has waddled off into the sunset! Check <#{cid_u64}> for **The Goose Gazette**.",
+            data.rampage.goose_name
+        );
+        let _ = ThreadId::new(tid_nz.get())
+            .widen()
+            .send_message(
+                http,
+                v2_channel_message(
+                    vec![container(Color::DARK_GREY, vec![text(closing)])],
+                    CreateAllowedMentions::new(),
+                ),
+            )
+            .await;
+    }
+}
+
+/// Post a degraded recovery notice if a rampage had to be force-cleared after 5 consecutive failures.
+pub async fn post_degraded_gazette(
+    http: &serenity::Http,
+    channel_id: ChannelId,
+    goose_name: &str,
+    attempts: i64,
+) {
+    let msg = format!(
+        "## 📰 The Goose Gazette *(Recovery Notice)*\n\n\
+         **{goose_name}** has departed, but the full Gazette could not be generated due to a technical issue. \
+         The rampage was cleanly cleared after {attempts} attempts so future geese can visit normally."
+    );
+    let _ = channel_id
+        .widen()
+        .send_message(
+            http,
+            v2_channel_message(
+                vec![container(Color::GOLD, vec![text(msg)])],
+                CreateAllowedMentions::new(),
+            ),
+        )
+        .await;
+}
+
+/// Best-effort cleanup of a temporary Goose webhook in Discord.
+pub async fn cleanup_webhook_best_effort(
+    http: &serenity::Http,
+    webhook: Option<GooseRampageWebhook>,
+) {
+    let Some(wh) = webhook else {
+        return;
+    };
+    let Some(wid_nz) = from_db_id(wh.webhook_id) else {
+        return;
+    };
+    if let Err(err) = http
+        .delete_webhook_with_token(
+            WebhookId::new(wid_nz.get()),
+            &wh.webhook_token,
+            Some("Goose Chaos Event rampage ended"),
+        )
+        .await
+    {
+        warn!(
+            rampage_id = wh.rampage_id,
+            webhook_id = wid_nz.get(),
+            error = %err,
+            "Failed to delete temporary Goose webhook (may already be deleted)"
+        );
+    }
+}
+
+/// Award bonus XP for Goose Blessings or Golden Goose Tomato, respecting GDPR `xp_tracking`
+/// opt-out (falling back to Tomato Coins if the member opted out of XP tracking) and granting
+/// any milestone level role rewards if the XP pushes the member up a level.
+pub async fn award_goose_xp_or_coins(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    user_id: UserId,
+    xp_amount: i64,
+    fallback_coins: i64,
+) -> String {
+    let uid = user_id.get();
+    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "xp_tracking").await {
+        let _ =
+            db::tomato::increment_stat(&state.pool, uid, TomatoStatField::Coins, fallback_coins)
+                .await;
+        return format!("**+{fallback_coins} Tomato Coins**");
+    }
+
+    match db::levels::adjust_user_xp(&state.pool, uid, guild_id.get(), xp_amount).await {
+        Ok(adj) => {
+            if adj.new_level > adj.old_level {
+                let _ = grant_level_rewards_with_handles(
+                    http,
+                    cache,
+                    guild_id,
+                    user_id,
+                    adj.old_level,
+                    adj.new_level,
+                    state,
+                )
+                .await;
+                format!("**+{xp_amount} XP** *(Level Up → Lv {}!)*", adj.new_level)
+            } else {
+                format!("**+{xp_amount} XP**")
+            }
+        }
+        Err(err) => {
+            warn!(user_id = uid, error = %err, "Failed to award Goose bonus XP");
+            format!("**+{xp_amount} XP**")
+        }
+    }
+}
+
+pub fn format_ammo_gift_detail(ammo: GooseAmmoType, qty: i64) -> String {
+    if qty > 1 {
+        format!("**{} {} ×{qty}**", ammo.emoji(), ammo.display_name())
+    } else {
+        format!("**{} {}**", ammo.emoji(), ammo.display_name())
+    }
+}

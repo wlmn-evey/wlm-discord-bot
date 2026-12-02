@@ -6,6 +6,7 @@ mod rewards;
 pub use admin::xp;
 pub use leaderboard::leaderboard;
 pub use rewards::format_with_commas;
+pub(crate) use rewards::grant_level_rewards_with_handles;
 
 use std::time::{Duration, Instant};
 

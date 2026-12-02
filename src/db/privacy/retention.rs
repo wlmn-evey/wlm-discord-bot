@@ -13,6 +13,8 @@ pub struct RetentionRunReport {
     pub revoked_consents_scrubbed: i64,
     pub stale_sessions_pruned: i64,
     pub sam_history_pruned: i64,
+    pub goose_arsenal_pruned: i64,
+    pub goose_records_anonymized: i64,
 }
 
 /// Daily GDPR data-retention sweep:
@@ -175,6 +177,49 @@ pub async fn run_retention_cleanup(
         .execute(pool)
         .await?
         .rows_affected() as i64;
+
+    // 6. Prune expired Goose arsenal rows and anonymize aged Goose event member IDs past retention_days
+    report.goose_arsenal_pruned = crate::db::goose::cleanup_expired_arsenal(pool, Utc::now())
+        .await
+        .unwrap_or(0) as i64;
+
+    let goose_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(30)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let anon_rampages = sqlx::query(
+        r#"
+        UPDATE goose_rampages
+        SET harvester_id = 0,
+            nemesis_id = NULL,
+            champion_id = NULL,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND ended_at IS NOT NULL
+          AND ended_at < $2
+          AND (harvester_id <> 0 OR nemesis_id IS NOT NULL OR champion_id IS NOT NULL)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&goose_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+    let anon_actions = sqlx::query(
+        r#"
+        UPDATE goose_actions
+        SET actor_id = NULL,
+            target_id = NULL
+        WHERE guild_id = $1
+          AND created_at < $2
+          AND (actor_id IS NOT NULL OR target_id IS NOT NULL)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&goose_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+    report.goose_records_anonymized = anon_rampages + anon_actions;
 
     Ok(report)
 }

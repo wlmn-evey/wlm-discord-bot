@@ -99,6 +99,25 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
             ) t",
         ),
         (
+            "goose_arsenal",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, ammo_type, quantity, remaining_uses,
+                       expires_at, source_rampage_id, created_at, updated_at
+                FROM goose_arsenal WHERE member_id = $1 ORDER BY expires_at ASC
+            ) t",
+        ),
+        (
+            "goose_events",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, rampage_id, guild_id::text AS guild_id, action_type,
+                       CASE WHEN actor_id = $1 THEN 'actor' ELSE 'target' END AS role,
+                       detail_json, created_at
+                FROM goose_actions
+                WHERE actor_id = $1 OR target_id = $1
+                ORDER BY created_at DESC
+            ) t",
+        ),
+        (
             "qa_questions",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, title, body, status, show_author_name,

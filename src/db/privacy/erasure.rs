@@ -130,6 +130,30 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Right to erasure",
         ),
         step(
+            "goose_arsenal",
+            "Goose Chaos Special Ammo Arsenal",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM goose_arsenal WHERE member_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
+            "goose_activity",
+            "Goose Chaos Recent Activity Tracker",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM goose_activity WHERE user_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
             "qa_votes",
             "Community Q&A Votes",
             "hard_delete",
@@ -250,6 +274,30 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Text redacted and author removed",
         ),
         step(
+            "goose_rampages",
+            "Goose Rampage Credits (Summoner, Nemesis, Champion)",
+            "anonymize",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM goose_rampages WHERE harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1",
+                uid,
+            )
+            .await?,
+            "Member IDs scrubbed while preserving aggregate server event history",
+        ),
+        step(
+            "goose_actions",
+            "Goose Rampage Action Log",
+            "anonymize",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM goose_actions WHERE actor_id = $1 OR target_id = $1",
+                uid,
+            )
+            .await?,
+            "Member IDs scrubbed while preserving aggregate server event history",
+        ),
+        step(
             "warnings",
             "Safety Flags & Warnings",
             "exempt",
@@ -310,6 +358,18 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         .rows_affected() as i64;
 
     let del_tomato_stats = sqlx::query("DELETE FROM tomato_stats WHERE user_id = $1")
+        .bind(uid)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+
+    let del_goose_arsenal = sqlx::query("DELETE FROM goose_arsenal WHERE member_id = $1")
+        .bind(uid)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+
+    let del_goose_activity = sqlx::query("DELETE FROM goose_activity WHERE user_id = $1")
         .bind(uid)
         .execute(&mut *tx)
         .await?
@@ -429,6 +489,34 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
     .await?
     .rows_affected() as i64;
 
+    let anon_goose_rampages = sqlx::query(
+        r#"
+        UPDATE goose_rampages
+        SET harvester_id = CASE WHEN harvester_id = $1 THEN 0 ELSE harvester_id END,
+            nemesis_id = CASE WHEN nemesis_id = $1 THEN NULL ELSE nemesis_id END,
+            champion_id = CASE WHEN champion_id = $1 THEN NULL ELSE champion_id END,
+            updated_at = utc_now_iso()
+        WHERE harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1
+        "#,
+    )
+    .bind(uid)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
+
+    let anon_goose_actions = sqlx::query(
+        r#"
+        UPDATE goose_actions
+        SET actor_id = CASE WHEN actor_id = $1 THEN NULL ELSE actor_id END,
+            target_id = CASE WHEN target_id = $1 THEN NULL ELSE target_id END
+        WHERE actor_id = $1 OR target_id = $1
+        "#,
+    )
+    .bind(uid)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
+
     // Count legal-exempt moderation records (retained per GDPR Art. 17(3)(e))
     let (exempt_warnings,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM warnings WHERE user_id = $1")
@@ -477,6 +565,20 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Tomato Game Stats & Economy",
             "hard_delete",
             del_tomato_stats,
+            "Right to erasure",
+        ),
+        step(
+            "goose_arsenal",
+            "Goose Chaos Special Ammo Arsenal",
+            "hard_delete",
+            del_goose_arsenal,
+            "Right to erasure",
+        ),
+        step(
+            "goose_activity",
+            "Goose Chaos Recent Activity Tracker",
+            "hard_delete",
+            del_goose_activity,
             "Right to erasure",
         ),
         step(
@@ -548,6 +650,20 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "anonymize",
             anon_ask_msgs,
             "Text redacted and author removed",
+        ),
+        step(
+            "goose_rampages",
+            "Goose Rampage Credits (Summoner, Nemesis, Champion)",
+            "anonymize",
+            anon_goose_rampages,
+            "Member IDs scrubbed while preserving aggregate server event history",
+        ),
+        step(
+            "goose_actions",
+            "Goose Rampage Action Log",
+            "anonymize",
+            anon_goose_actions,
+            "Member IDs scrubbed while preserving aggregate server event history",
         ),
         step(
             "warnings",

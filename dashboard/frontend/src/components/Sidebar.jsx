@@ -12,6 +12,7 @@ import {
   ShieldCheckIcon,
   ShieldExclamationIcon,
   FlagIcon,
+  FireIcon,
   TrophyIcon,
   TableCellsIcon,
   XMarkIcon,
@@ -48,6 +49,7 @@ const navigation = [
     allowed: (c) => !c || c.is_admin || c.is_moderator,
   },
   { name: 'Community & Games', href: '/community', icon: TrophyIcon, allowed: () => true },
+  { name: 'Goose Events', href: '/goose', icon: FireIcon, allowed: () => true },
   {
     name: 'Roles & Permissions',
     href: '/roles-permissions',
