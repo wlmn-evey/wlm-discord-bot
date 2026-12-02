@@ -125,22 +125,23 @@ export const PAGE_GUIDES = {
   },
   moderation: {
     title: 'How Flags & Moderation Work',
-    tagline: 'Review channel flags, manage member warnings, search anyone in the server, and unlock locked channels.',
+    tagline: 'Review flags, resolve member appeals, track temporary bans, inspect or void cases, and manage reason templates.',
     whatYouCanDo: [
       'Filter flags and warnings by status, severity (Yellow or Red), target type, channel, or keyword.',
-      'Click any member name (or use Member Lookup) to open their slide-over Staff Dossier with notes, warnings, and timeout controls.',
-      'Use Channel Locks to see any channels currently locked by staff and restore their original permissions safely.',
+      'Review member appeals in the Appeals tab — conflict-of-interest locks automatically prevent moderators from resolving their own actions.',
+      'Track scheduled auto-expiring Temporary Bans, inspect any Moderation Log case for internal staff comments or Case Voiding (/modundo), and maintain reusable Reason Templates.',
+      'Click any member name (or use Member Lookup) to open their slide-over Staff Dossier with notes, warnings, timeout, kick, and temp/permanent ban controls.',
     ],
     safetyNotes: [
-      'Issuing a Warning or Timeout can optionally send the member a polite private DM and always posts an audit card in your mod-log channel.',
-      'Staff Notes are 100% private to moderators and admins. Members never see notes or receive a DM when you add or delete one.',
-      'Deleting a flag removes it from active records, while Resolving keeps it in the member history with your resolution note.',
+      'Issuing a Warning, Timeout, Kick, or Ban can optionally send the member a calm private DM and always posts an audit card in your mod-log channel.',
+      'Staff Notes and Case Comments are 100% private to moderators and admins and never appear in member exports or DMs.',
+      'Overturning an appeal or voiding a case preserves the immutable audit trail while optionally unbanning or lifting an active timeout in Discord.',
     ],
     discordCommands: [
       { cmd: '/dossier @member', desc: 'Open a member profile with quick actions' },
-      { cmd: '/warn @member', desc: 'Issue a Yellow or Red warning' },
-      { cmd: '/flag', desc: 'Flag a channel for staff attention' },
-      { cmd: '/lock & /unlock', desc: 'Temporarily pause chat in a channel' },
+      { cmd: '/warn & /ban [duration_hours]', desc: 'Issue warnings or permanent/temporary bans' },
+      { cmd: '/modundo case_id reason', desc: 'Void a case and optionally reverse an active ban/timeout' },
+      { cmd: '/appeal submit | status', desc: 'Lets members appeal a case or check appeal status' },
     ],
   },
   'sam-reports': {

@@ -143,6 +143,11 @@ pub fn build_router(state: AppState) -> Router {
             "/member/privacy/consents/{consent_type}",
             delete(routes::revoke_my_consent),
         )
+        // Authenticated Member Self-Service Moderation Appeals
+        .route(
+            "/member/appeals",
+            get(routes::list_my_appeals).post(routes::submit_my_appeal),
+        )
         // Staff-authenticated dashboard endpoints (tiered RBAC enforced per route)
         .route("/overview", get(routes::get_overview))
         .route("/guild/metadata", get(routes::get_guild_metadata))
@@ -196,6 +201,39 @@ pub fn build_router(state: AppState) -> Router {
         .route("/flags/{id}/reopen", post(routes::reopen_flag))
         .route("/warnings", post(routes::create_warning))
         .route("/moderation/logs", get(routes::get_moderation_logs))
+        .route(
+            "/moderation/cases/{id}",
+            get(routes::get_moderation_case_detail),
+        )
+        .route(
+            "/moderation/cases/{id}/comments",
+            post(routes::add_moderation_case_comment),
+        )
+        .route(
+            "/moderation/cases/{id}/void",
+            post(routes::void_moderation_case),
+        )
+        .route("/moderation/appeals", get(routes::list_staff_appeals))
+        .route(
+            "/moderation/appeals/{id}/resolve",
+            post(routes::resolve_staff_appeal),
+        )
+        .route(
+            "/moderation/temp-bans",
+            get(routes::list_active_temp_bans_api),
+        )
+        .route(
+            "/moderation/temp-bans/{user_id}",
+            delete(routes::lift_temp_ban_early),
+        )
+        .route(
+            "/moderation/templates",
+            get(routes::list_moderation_templates).post(routes::create_moderation_template),
+        )
+        .route(
+            "/moderation/templates/{id}",
+            put(routes::update_moderation_template).delete(routes::delete_moderation_template),
+        )
         .route("/moderation/bans", get(routes::list_guild_bans))
         .route("/moderation/locks", get(routes::get_channel_locks))
         .route(

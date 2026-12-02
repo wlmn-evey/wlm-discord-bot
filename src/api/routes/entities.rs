@@ -138,6 +138,13 @@ pub struct ModerationLogDto {
     pub moderator_id: String,
     pub moderator_name: String,
     pub reason: String,
+    pub voided_at: Option<String>,
+    pub voided_by: Option<String>,
+    pub voided_by_name: Option<String>,
+    pub void_reason: Option<String>,
+    pub track: String,
+    pub severity_weight: i64,
+    pub duration_minutes: Option<i64>,
     pub created_at: String,
 }
 
@@ -157,6 +164,13 @@ fn enrich_mod_logs(
             moderator_name: entities.user_name(r.moderator_id),
             moderator_id: r.moderator_id.to_string(),
             reason: r.reason,
+            voided_at: r.voided_at,
+            voided_by_name: r.voided_by.map(|uid| entities.user_name(uid)),
+            voided_by: r.voided_by.map(|uid| uid.to_string()),
+            void_reason: r.void_reason,
+            track: r.track,
+            severity_weight: r.severity_weight,
+            duration_minutes: r.duration_minutes,
             created_at: r.created_at,
         })
         .collect()
@@ -198,6 +212,9 @@ pub(super) async fn enrich_mod_log_rows(
         }
         if let Some(mid) = from_db_id(r.moderator_id) {
             user_ids.insert(mid.get());
+        }
+        if let Some(vid) = r.voided_by.and_then(from_db_id) {
+            user_ids.insert(vid.get());
         }
         if let Some(cid) = r.channel_id.and_then(from_db_id) {
             channel_ids.insert(cid.get());

@@ -272,6 +272,7 @@ pub(super) async fn execute_ban(
     delete_secs: u32,
     softban: bool,
     should_dm: bool,
+    duration_minutes: Option<i64>,
 ) -> Result<String, String> {
     if !member_has_guild_perm(ctx.cache(), guild_id, actor, Permissions::BAN_MEMBERS) {
         return Err("You no longer have Ban Members permission.".into());
@@ -322,6 +323,23 @@ pub(super) async fn execute_ban(
 
     let safe_reason = normalize_reason(raw_reason, 450);
     let delete_secs = delete_secs.min(604_800);
+    if softban && duration_minutes.is_some() {
+        return Err(
+            "Softbans unban immediately and cannot be combined with a temporary ban duration."
+                .into(),
+        );
+    }
+    if let Some(mins) = duration_minutes
+        && !(1..=db::moderation_cases::MAX_TEMP_BAN_MINUTES).contains(&mins)
+    {
+        return Err("Temporary ban duration must be between 1 minute and 365 days.".into());
+    }
+    let temp_ban_until_unix = duration_minutes
+        .map(|mins| (chrono::Utc::now() + chrono::Duration::minutes(mins)).timestamp());
+    let dm_reason = match temp_ban_until_unix {
+        Some(ts) => format!("{safe_reason}\n\n**Temporary Ban Expires:** <t:{ts}:F> (<t:{ts}:R>)"),
+        None => safe_reason.clone(),
+    };
     let display_name = current_member
         .as_ref()
         .map(|m| m.display_name().to_string())
@@ -361,7 +379,7 @@ pub(super) async fn execute_ban(
         ctx.http(),
         user.id,
         &guild_name,
-        &safe_reason,
+        &dm_reason,
         privacy_url.as_deref(),
     )
     .await
@@ -408,11 +426,13 @@ pub(super) async fn execute_ban(
     };
     let action_name = if softban && !unban_failed {
         "softban"
+    } else if duration_minutes.is_some() {
+        "tempban"
     } else {
         "ban"
     };
 
-    let _ = db::moderation::record_action(
+    let case_id = db::moderation::record_case(
         &ctx.data().pool,
         guild_id.get(),
         action_name,
@@ -420,11 +440,30 @@ pub(super) async fn execute_ban(
         Some(ctx.channel_id().get()),
         actor.user.id.get(),
         &audit_reason,
+        "conduct",
+        db::moderation::default_severity_weight(action_name),
+        duration_minutes,
     )
-    .await;
+    .await
+    .ok();
+
+    if let Some(mins) = duration_minutes {
+        let _ = db::moderation_cases::create_temp_ban(
+            &ctx.data().pool,
+            guild_id.get(),
+            user.id.get(),
+            case_id,
+            actor.user.id.get(),
+            &safe_reason,
+            mins,
+        )
+        .await;
+    }
 
     let (title, color) = if softban && !unban_failed {
         ("🧹 User Softbanned", Color::DARK_ORANGE)
+    } else if duration_minutes.is_some() {
+        ("⏳ User Temporarily Banned", Color::DARK_RED)
     } else {
         ("🔨 User Banned", Color::DARK_RED)
     };
@@ -432,6 +471,12 @@ pub(super) async fn execute_ban(
         .field("User", format!("{display_name} (`{}`)", user.id.get()))
         .field("Moderator", format!("<@{}>", actor.user.id.get()))
         .field("DM Notice", dm_status);
+    if let Some(cid) = case_id {
+        log_card = log_card.field("Case", format!("#{cid}"));
+    }
+    if let Some(ts) = temp_ban_until_unix {
+        log_card = log_card.field("Expires", format!("<t:{ts}:F> (<t:{ts}:R>)"));
+    }
     if let Some(ref lbl) = purge_label {
         log_card = log_card.field("Message Purge", lbl);
     }
@@ -449,6 +494,11 @@ pub(super) async fn execute_ban(
     } else if softban {
         Ok(format!(
             "🧹 Softbanned **{display_name}** (`{}`){purge_note} · {dm_status}.",
+            user.id.get()
+        ))
+    } else if let Some(ts) = temp_ban_until_unix {
+        Ok(format!(
+            "⏳ Temporarily banned **{display_name}** (`{}`){purge_note} until <t:{ts}:F> · {dm_status}.",
             user.id.get()
         ))
     } else {
@@ -482,6 +532,7 @@ pub(super) async fn process_ban_modal(
     actor: &Member,
     user: &User,
     modal_sub: &ModalInteraction,
+    duration_minutes: Option<i64>,
 ) -> String {
     let vals = ModalValues::extract(&modal_sub.data.components);
     let Some(raw_reason) = vals.text(FIELD_BAN_REASON) else {
@@ -503,6 +554,7 @@ pub(super) async fn process_ban_modal(
         delete_secs,
         softban,
         should_dm,
+        duration_minutes,
     )
     .await
     {

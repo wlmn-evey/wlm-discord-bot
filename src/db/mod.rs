@@ -6,6 +6,7 @@ pub mod import_sqlite;
 pub mod jobs;
 pub mod levels;
 pub mod moderation;
+pub mod moderation_cases;
 pub mod notes;
 pub mod privacy;
 pub mod qa;
@@ -80,6 +81,10 @@ const BACKUP_TABLES: &[&str] = &[
     "graduation_queue",
     "warnings",
     "moderation_logs",
+    "moderation_case_comments",
+    "moderation_appeals",
+    "temp_bans",
+    "moderation_templates",
     "member_notes",
     "channel_locks",
     "tomato_stats",

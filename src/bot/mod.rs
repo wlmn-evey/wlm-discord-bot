@@ -230,6 +230,8 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         moderation::delnote(),
         moderation::modlogs(),
         moderation::dossier(),
+        moderation::appeal(),
+        moderation::modundo(),
         moderation::slowmode(),
         moderation::lock(),
         moderation::unlock(),
@@ -379,6 +381,8 @@ async fn handle_event(
                 qa::spawn_qa_counter_reconciliation_task(state.clone());
                 qa::spawn_qa_forum_reply_reconcile_task(state.clone());
                 privacy::spawn_privacy_retention_task(state.clone());
+                moderation::spawn_temp_ban_expiry_task(state.clone());
+                moderation::spawn_appeal_timeout_task(state.clone());
             }
 
             qa::trigger_qa_forum_reply_reconciliation(

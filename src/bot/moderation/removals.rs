@@ -167,6 +167,10 @@ pub async fn ban(
     delete_days: Option<u8>,
     #[description = "Ban & immediately unban to purge spam without a permanent ban"]
     softban: Option<bool>,
+    #[description = "Optional temporary ban length in hours (1–8760; auto-unbans on expiry)"]
+    #[min = 1]
+    #[max = 8760]
+    duration_hours: Option<u32>,
     #[description = "DM them first if they're still here (default: true)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
@@ -194,6 +198,17 @@ pub async fn ban(
     let delete_secs = u32::from(delete_days.unwrap_or(0)) * 86_400;
     let is_softban = softban.unwrap_or(false);
     let should_dm = notify.unwrap_or(true);
+    let duration_minutes = duration_hours.map(|h| i64::from(h) * 60);
+
+    if is_softban && duration_minutes.is_some() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Softbans unban immediately and can't be combined with `duration_hours`.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
 
     if let Some(raw_reason) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         ctx.defer_ephemeral().await?;
@@ -211,6 +226,7 @@ pub async fn ban(
             delete_secs,
             is_softban,
             should_dm,
+            duration_minutes,
         )
         .await
         {
@@ -243,7 +259,7 @@ pub async fn ban(
         .await;
         return Ok(());
     };
-    let reply = process_ban_modal(ctx, guild_id, &actor, &user, &modal_sub).await;
+    let reply = process_ban_modal(ctx, guild_id, &actor, &user, &modal_sub, duration_minutes).await;
     reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
     Ok(())
 }
@@ -303,6 +319,14 @@ pub async fn unban(
         .await?;
         return Ok(());
     }
+
+    let _ = db::moderation_cases::mark_temp_ban_lifted(
+        &ctx.data().pool,
+        guild_id.get(),
+        uid.get(),
+        &format!("Manually unbanned via /unban: {safe_reason}"),
+    )
+    .await;
 
     db::moderation::record_action(
         &ctx.data().pool,

@@ -17,6 +17,7 @@ import PrivacyAdmin from './pages/PrivacyAdmin';
 import PublicPrivacyPolicy from './pages/PublicPrivacyPolicy';
 import PublicPrivacyRequest from './pages/PublicPrivacyRequest';
 import MemberPrivacySettings from './pages/MemberPrivacySettings';
+import MemberAppeals from './pages/MemberAppeals';
 import ConfigError from './components/ConfigError';
 import ConfirmDialog from './components/ConfirmDialog';
 import MemberDossierDrawer from './components/MemberDossierDrawer';
@@ -359,6 +360,9 @@ function AppInner() {
             <Link to="/privacy/request" className="hover:text-indigo-300 transition">
               Data Request Form
             </Link>
+            <Link to="/appeals" className="hover:text-indigo-300 transition">
+              Moderation Appeals
+            </Link>
           </div>
         </div>
       </div>
@@ -389,6 +393,9 @@ function AppRouter() {
   }
   if (location.pathname === '/privacy') {
     return <MemberPrivacySettings />;
+  }
+  if (location.pathname === '/appeals') {
+    return <MemberAppeals />;
   }
   return <AppInner />;
 }

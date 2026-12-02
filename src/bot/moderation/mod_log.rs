@@ -269,6 +269,64 @@ pub async fn send_ban_dm_v2(
         .is_ok()
 }
 
+/// Send a clear, plain-English Components V2 DM when a moderation appeal is resolved or times out.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_appeal_resolution_dm_v2(
+    http: &serenity::Http,
+    user_id: UserId,
+    guild_name: &str,
+    appeal_id: i64,
+    case_id: i64,
+    action: &str,
+    status: &str,
+    reason: &str,
+    public_dsr_url: Option<&str>,
+) -> bool {
+    let (color, emoji, headline) = match status {
+        "overturned" => (
+            Color::DARK_GREEN,
+            "✅",
+            format!("Appeal #{appeal_id} Overturned in {guild_name}"),
+        ),
+        "reduced" => (
+            Color::GOLD,
+            "⚖️",
+            format!("Appeal #{appeal_id} Reduced in {guild_name}"),
+        ),
+        _ => (
+            Color::ORANGE,
+            "📋",
+            format!("Appeal #{appeal_id} Upheld in {guild_name}"),
+        ),
+    };
+    let mut children = vec![
+        text(format!(
+            "## {emoji} {headline}\nYour appeal for **Case #{case_id}** (`{action}`) has been reviewed and marked **{status}**."
+        )),
+        divider(),
+        text(safe_v2_text(
+            &format!("**Decision Details**\n{reason}"),
+            1_500,
+        )),
+        text(
+            "-# If you still have questions and are in the server, you can reach moderators privately with `/ask-a-mod open`.",
+        ),
+    ];
+    if let Some(pointer) = crate::db::privacy::build_privacy_rights_pointer(public_dsr_url) {
+        children.push(divider());
+        children.push(text(safe_v2_text(&pointer, 600)));
+    }
+    let card = vec![container(color, children)];
+    let Ok(dm) = user_id.create_dm_channel(http).await else {
+        return false;
+    };
+    dm.id
+        .widen()
+        .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
+        .await
+        .is_ok()
+}
+
 /// Send a congratulatory Components V2 DM when a member is promoted to a new role.
 pub async fn send_promotion_dm_v2(
     http: &serenity::Http,

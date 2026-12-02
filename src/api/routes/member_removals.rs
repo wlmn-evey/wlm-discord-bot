@@ -44,6 +44,8 @@ pub struct BanMemberRequest {
     pub delete_message_seconds: u32,
     #[serde(default)]
     pub softban: bool,
+    #[serde(default)]
+    pub duration_minutes: Option<i64>,
     #[serde(default = "default_true")]
     pub dm_user: bool,
 }
@@ -55,6 +57,8 @@ pub struct BanMemberResponse {
     pub unban_failed: bool,
     pub user_id: String,
     pub dm_sent: bool,
+    pub case_id: Option<i64>,
+    pub temp_ban_expires_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -321,6 +325,20 @@ pub async fn ban_member(
             "Message deletion window cannot exceed 7 days (604,800 seconds).",
         ));
     }
+    if payload.softban && payload.duration_minutes.is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Softban cannot be combined with a temporary ban duration.",
+        ));
+    }
+    if let Some(mins) = payload.duration_minutes
+        && !(1..=db::moderation_cases::MAX_TEMP_BAN_MINUTES).contains(&mins)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Temporary ban duration must be between 1 minute and 365 days (525,600 minutes).",
+        ));
+    }
     let safe_reason = normalize_reason(trimmed, 450);
 
     let Some(handle) = state.discord_handle().await else {
@@ -405,6 +423,14 @@ pub async fn ban_member(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
+    let temp_ban_until_unix = payload
+        .duration_minutes
+        .map(|mins| (chrono::Utc::now() + chrono::Duration::minutes(mins)).timestamp());
+    let dm_reason = match temp_ban_until_unix {
+        Some(ts) => format!("{safe_reason}\n\n**Temporary Ban Expires:** <t:{ts}:F> (<t:{ts}:R>)"),
+        None => safe_reason.clone(),
+    };
+
     let dm_sent = if payload.dm_user && current_member.is_some() {
         let privacy_url = resolve_dm_privacy_url(&state, gid).await;
         if payload.softban {
@@ -421,7 +447,7 @@ pub async fn ban_member(
                 &handle.http,
                 target_id,
                 &guild_name,
-                &safe_reason,
+                &dm_reason,
                 privacy_url.as_deref(),
             )
             .await
@@ -484,11 +510,13 @@ pub async fn ban_member(
     };
     let action_name = if payload.softban && !unban_failed {
         "softban"
+    } else if payload.duration_minutes.is_some() {
+        "tempban"
     } else {
         "ban"
     };
 
-    let _ = db::moderation::record_action(
+    let case_id = db::moderation::record_case(
         &state.pool,
         gid,
         action_name,
@@ -496,11 +524,34 @@ pub async fn ban_member(
         None,
         staff_uid,
         &audit_reason,
+        "conduct",
+        db::moderation::default_severity_weight(action_name),
+        payload.duration_minutes,
     )
-    .await;
+    .await
+    .ok();
+
+    let temp_ban_expires_at = if let Some(mins) = payload.duration_minutes {
+        db::moderation_cases::create_temp_ban(
+            &state.pool,
+            gid,
+            target_id.get(),
+            case_id,
+            staff_uid,
+            &safe_reason,
+            mins,
+        )
+        .await
+        .ok()
+        .map(|tb| tb.expires_at)
+    } else {
+        None
+    };
 
     let (title, color) = if payload.softban && !unban_failed {
         ("🧹 User Softbanned (Dashboard)", Color::DARK_ORANGE)
+    } else if payload.duration_minutes.is_some() {
+        ("⏳ User Temporarily Banned (Dashboard)", Color::DARK_RED)
     } else {
         ("🔨 User Banned (Dashboard)", Color::DARK_RED)
     };
@@ -511,6 +562,12 @@ pub async fn ban_member(
             format_staff_actor(&staff.display_name, staff_uid),
         )
         .field("DM Notice", dm_status);
+    if let Some(cid) = case_id {
+        log_card = log_card.field("Case", format!("#{cid}"));
+    }
+    if let Some(ts) = temp_ban_until_unix {
+        log_card = log_card.field("Expires", format!("<t:{ts}:F> (<t:{ts}:R>)"));
+    }
     if let Some(ref lbl) = purge_label {
         log_card = log_card.field("Message Purge", lbl);
     }
@@ -530,6 +587,8 @@ pub async fn ban_member(
         unban_failed,
         user_id: target_id.get().to_string(),
         dm_sent,
+        case_id,
+        temp_ban_expires_at,
     }))
 }
 
@@ -597,6 +656,14 @@ pub async fn unban_member(
             "Discord rejected unbanning that user. Verify the bot has Ban Members permission.",
         ));
     }
+
+    let _ = db::moderation_cases::mark_temp_ban_lifted(
+        &state.pool,
+        gid,
+        target_id.get(),
+        &format!("Unbanned via dashboard: {safe_reason}"),
+    )
+    .await;
 
     let _ = db::moderation::record_action(
         &state.pool,
