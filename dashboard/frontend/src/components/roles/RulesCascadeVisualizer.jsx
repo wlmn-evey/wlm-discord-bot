@@ -1004,12 +1004,13 @@ export default function RulesCascadeVisualizer({
 
                 {cascade.hierarchyCascade.shadowedColoredRoles.length > 0 && (
                   <div className="rounded-lg bg-amber-950/35 border border-amber-600/40 px-3 py-2 text-[11px] text-amber-200">
-                    <strong>Color override:</strong>{' '}
-                    @{cascade.hierarchyCascade.colorWinner.name} overrides the color of{' '}
+                    <strong>Display color only:</strong>{' '}
+                    @{cascade.hierarchyCascade.colorWinner.name} overrides the username color of{' '}
                     {cascade.hierarchyCascade.shadowedColoredRoles
                       .map((r) => `@${r.name}`)
-                      .join(', ')}
-                    . If you want a lower colored role to win, drag it higher in{' '}
+                      .join(', ')}{' '}
+                    (channel visibility and permissions are unaffected). If you want a lower colored
+                    role to win color, drag it higher in{' '}
                     <strong>Role Priority &amp; Hierarchy</strong>.
                   </div>
                 )}

@@ -469,6 +469,7 @@ fn make_test_role(
         bot_badges: badges.iter().map(|s| (*s).to_string()).collect(),
         can_reorder: role_kind != "everyone",
         reorder_blocked_reason: None,
+        is_position_tied: false,
         viewable_channels_count: 0,
         writable_channels_count: 0,
     }
@@ -1157,4 +1158,130 @@ async fn roles_member_endpoints_enforce_staff_auth_and_validation() {
     let m_json: serde_json::Value = serde_json::from_slice(&m_body).unwrap();
     assert_eq!(m_json["bot_connected"], false);
     assert!(m_json["member"].is_null());
+}
+
+#[test]
+fn audit_detects_tied_pos1_bot_ceiling_staff_outranking_and_splatted_shadow() {
+    // Exact model of a server where every role was created via API and sits tied at pos #1.
+    // Lower snowflake ID ranks higher in Discord's tie-breaker:
+    // WLMN Bot (100) > Member (200) > Moderator (300) > Splatted (400) > @everyone (pos 0).
+    let roles = vec![
+        make_test_role(
+            "100",
+            "WLMN Bot",
+            1,
+            0,
+            Permissions::ADMINISTRATOR,
+            "bot",
+            &["Bot Top Role"],
+            1,
+        ),
+        make_test_role(
+            "200",
+            "Member",
+            1,
+            0x2ecc71,
+            Permissions::empty(),
+            "onboarding",
+            &["Member Role"],
+            12,
+        ),
+        make_test_role(
+            "300",
+            "Moderator",
+            1,
+            0xe74c3c,
+            Permissions::empty(),
+            "staff",
+            &["Flag Mod"],
+            2,
+        ),
+        make_test_role(
+            "400",
+            "🍅 Splatted",
+            1,
+            0xef4444,
+            Permissions::empty(),
+            "splatted",
+            &["🍅 Splatted"],
+            0,
+        ),
+        make_test_role(
+            "1",
+            "@everyone",
+            0,
+            0,
+            Permissions::VIEW_CHANNEL,
+            "everyone",
+            &[],
+            15,
+        ),
+    ];
+
+    let ctx = AuditContext {
+        roles: &roles,
+        channels: &[],
+        bot_top_role_id: Some("100"),
+        bot_top_position: Some(1),
+        bot_is_admin: true,
+        bot_can_manage_roles: true,
+        splatted_role_id: Some("400"),
+        recommended_splatted_position: None,
+        waiting_room_role_id: None,
+        waiting_room_channel_id: None,
+        member_role_id: Some("200"),
+        sensitive_channel_ids: vec![],
+        role_pair_counts: &HashMap::new(),
+    };
+
+    let conflicts = audit_roles_and_permissions(&ctx);
+    let ids: Vec<&str> = conflicts.iter().map(|c| c.id.as_str()).collect();
+    assert!(
+        ids.contains(&"hierarchy:bot_ceiling_compressed"),
+        "expected compressed bot ceiling error at pos #1: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"hierarchy:cosmetic_above_staff:200"),
+        "expected @Member outranking @Moderator via pos #1 tie-breaker: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"hierarchy:splatted_color:400"),
+        "expected @🍅 Splatted color shadow warning even when recommended_splatted_position is None: {ids:?}"
+    );
+
+    // Also verify validate_role_position_updates surfaces the tied-at-pos-1 error clearly.
+    let roles_map = HashMap::from([(1u64, 0i16), (100, 1), (200, 1), (300, 1)]);
+    let err = validate_role_position_updates(1, &[(300, 1)], &roles_map, (1, Reverse(100)), None)
+        .unwrap_err();
+    assert!(
+        err.contains("position #1"),
+        "expected pos #1 explanation, got: {err}"
+    );
+
+    // Once the bot is dragged up to pos #10 while roles below it remain tied at pos #1,
+    // bot_ceiling_compressed clears and hierarchy:tied_positions warns with normalization guidance.
+    let mut raised = roles;
+    raised[0].position = 10;
+    let raised_ctx = AuditContext {
+        roles: &raised,
+        channels: &[],
+        bot_top_role_id: Some("100"),
+        bot_top_position: Some(10),
+        bot_is_admin: true,
+        bot_can_manage_roles: true,
+        splatted_role_id: Some("400"),
+        recommended_splatted_position: None,
+        waiting_room_role_id: None,
+        waiting_room_channel_id: None,
+        member_role_id: Some("200"),
+        sensitive_channel_ids: vec![],
+        role_pair_counts: &HashMap::new(),
+    };
+    let raised_conflicts = audit_roles_and_permissions(&raised_ctx);
+    let raised_ids: Vec<&str> = raised_conflicts.iter().map(|c| c.id.as_str()).collect();
+    assert!(!raised_ids.contains(&"hierarchy:bot_ceiling_compressed"));
+    assert!(
+        raised_ids.contains(&"hierarchy:tied_positions"),
+        "expected tied positions warning when roles below bot share pos #1: {raised_ids:?}"
+    );
 }

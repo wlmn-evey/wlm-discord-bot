@@ -2,6 +2,7 @@ import {
   DISCORD_PERMS,
   TEXT_OVERWRITE_PERMS,
   VOICE_OVERWRITE_PERMS,
+  compareRolesDesc,
   parseBitfield,
 } from './permissionDefs.js';
 
@@ -54,11 +55,11 @@ export function evaluateChannelCascade({
   const selectedSet = new Set(
     selectedRoleIds.filter((id) => id && id !== everyoneRole?.id && roleById.has(id))
   );
-  // Sort selected roles highest position -> lowest position (matches Discord hierarchy)
+  // Sort selected roles highest rank -> lowest rank (matches Discord position + snowflake tie-breaker)
   const selectedRoles = Array.from(selectedSet)
     .map((id) => roleById.get(id))
     .filter(Boolean)
-    .sort((a, b) => b.position - a.position);
+    .sort(compareRolesDesc);
 
   const isVoiceLike = channel?.kind === 'voice' || channel?.kind === 'stage';
   const permList = isVoiceLike ? VOICE_OVERWRITE_PERMS : TEXT_OVERWRITE_PERMS;

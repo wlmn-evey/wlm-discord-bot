@@ -15,6 +15,9 @@ use crate::api::routes::roles_audit::{
     AuditContext, PermissionConflictDto, RoleComboDto, audit_roles_and_permissions,
     summarize_member_role_combos,
 };
+use crate::bot::moderation::role_order::{
+    RoleOrderInfo, analyze_role_order_capacity, compute_recommended_manageable_order,
+};
 use crate::bot::tomato_game::{GuildRoleRankInfo, compute_target_splatted_role_position};
 use crate::db;
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
@@ -217,6 +220,7 @@ pub struct MatrixRoleDto {
     pub bot_badges: Vec<String>,
     pub can_reorder: bool,
     pub reorder_blocked_reason: Option<String>,
+    pub is_position_tied: bool,
     pub viewable_channels_count: usize,
     pub writable_channels_count: usize,
 }
@@ -250,6 +254,11 @@ pub struct RoleMatrixResponse {
     pub actor_top_position: Option<i16>,
     pub splatted_role_id: Option<String>,
     pub recommended_splatted_position: Option<i16>,
+    pub has_tied_positions: bool,
+    pub bot_ceiling_compressed: bool,
+    pub available_manageable_slots: usize,
+    pub manageable_role_count: usize,
+    pub recommended_role_order: Vec<String>,
     pub hidden_channel_count: usize,
     pub roles: Vec<MatrixRoleDto>,
     pub channels: Vec<MatrixChannelDto>,
@@ -303,6 +312,11 @@ pub fn validate_role_position_updates(
     }
     if updates.len() > 100 {
         return Err("At most 100 role positions can be updated in a single request.");
+    }
+    if bot_top_rank.0 <= 1 {
+        return Err(
+            "The bot's highest role is currently tied at position #1. Drag the bot's role above managed roles once in Discord Server Settings → Roles to unlock reordering.",
+        );
     }
     let mut seen = HashSet::with_capacity(updates.len());
     for &(role_id, new_pos) in updates {
@@ -419,6 +433,18 @@ pub async fn get_roles_matrix(
         .and_then(|s| s.tomato_splatted_role_id)
         .and_then(from_db_id)
         .map(|nz| nz.get());
+    let supporter_role_id_u64 = db::donations::get_settings(
+        &state.pool,
+        gid,
+        &state.config.givebutter_donation_url,
+        state.config.supporter_role_id,
+    )
+    .await
+    .ok()
+    .and_then(|s| s.supporter_role_id)
+    .and_then(from_db_id)
+    .map(|nz| nz.get())
+    .or(state.config.supporter_role_id);
 
     let level_rewards = db::levels::list_level_role_rewards(&state.pool, gid)
         .await
@@ -670,11 +696,83 @@ pub async fn get_roles_matrix(
             )
         });
 
-        let roles_out: Vec<MatrixRoleDto> = sorted_roles
+        let order_infos: Vec<RoleOrderInfo> = sorted_roles
             .iter()
             .map(|role| {
                 let rid = role.id.get();
                 let is_everyone = role.id == everyone_role_id;
+                let is_bot_top = bot_top_role_id == Some(role.id);
+                let is_staff = role.permissions.intersects(staff_perms)
+                    || state.config.flag_moderator_role_ids.contains(&rid)
+                    || state.config.welcome_wagon_role_id == Some(rid);
+                let is_onboarding = state.config.approval_member_role_id == Some(rid)
+                    || state.config.approval_unapproved_role_id == Some(rid)
+                    || state.config.welcome_new_in_town_role_id == Some(rid);
+                let role_kind = if is_everyone {
+                    "everyone"
+                } else if splatted_role_id_u64 == Some(rid) {
+                    "splatted"
+                } else if is_bot_top || bot_role_set.contains(&role.id) {
+                    "bot"
+                } else if is_staff {
+                    "staff"
+                } else if is_onboarding {
+                    "onboarding"
+                } else if reward_levels_by_role.contains_key(&rid) {
+                    "reward"
+                } else if supporter_role_id_u64 == Some(rid) {
+                    "booster"
+                } else if role.managed() {
+                    if role.colour.0 != 0 { "booster" } else { "bot" }
+                } else {
+                    "cosmetic"
+                };
+                RoleOrderInfo {
+                    id: rid,
+                    name: role.name.to_string(),
+                    position: role.position,
+                    color: role.colour.0,
+                    permissions: role.permissions,
+                    managed: role.managed(),
+                    hoist: role.hoist(),
+                    is_everyone,
+                    role_kind: role_kind.to_string(),
+                    max_reward_level: reward_levels_by_role
+                        .get(&rid)
+                        .and_then(|lvls| lvls.iter().copied().max()),
+                }
+            })
+            .collect();
+
+        let bot_capacity = analyze_role_order_capacity(gid, &order_infos, bot_top_rank, None);
+        let actor_capacity =
+            analyze_role_order_capacity(gid, &order_infos, bot_top_rank, actor_top_rank);
+        let effective_ceiling_pos = actor_capacity.ceiling_pos;
+        let manageable_infos: Vec<RoleOrderInfo> = order_infos
+            .iter()
+            .filter(|r| actor_capacity.manageable_role_ids.contains(&r.id))
+            .cloned()
+            .collect();
+        let recommended_role_order: Vec<String> = compute_recommended_manageable_order(
+            &manageable_infos,
+            &state.config,
+            splatted_role_id_u64,
+            supporter_role_id_u64,
+        )
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect();
+        let bot_top_name_for_msg = bot_top_role_id
+            .and_then(|rid| roles_map.get(&rid))
+            .map(|r| format!("@{}", r.name))
+            .unwrap_or_else(|| "the bot's top role".to_string());
+
+        let roles_out: Vec<MatrixRoleDto> = sorted_roles
+            .iter()
+            .zip(order_infos.iter())
+            .map(|(role, info)| {
+                let rid = role.id.get();
+                let is_everyone = info.is_everyone;
                 let is_bot_top = bot_top_role_id == Some(role.id);
                 let mut badges = Vec::new();
                 if is_bot_top {
@@ -684,6 +782,9 @@ pub async fn get_roles_matrix(
                 }
                 if splatted_role_id_u64 == Some(rid) {
                     badges.push("🍅 Splatted".to_string());
+                }
+                if supporter_role_id_u64 == Some(rid) {
+                    badges.push("💖 Supporter".to_string());
                 }
                 if state.config.flag_moderator_role_ids.contains(&rid) {
                     badges.push("Flag Mod".to_string());
@@ -706,31 +807,6 @@ pub async fn get_roles_matrix(
                     }
                 }
 
-                let is_staff = role.permissions.intersects(staff_perms)
-                    || state.config.flag_moderator_role_ids.contains(&rid)
-                    || state.config.welcome_wagon_role_id == Some(rid);
-                let is_onboarding = state.config.approval_member_role_id == Some(rid)
-                    || state.config.approval_unapproved_role_id == Some(rid)
-                    || state.config.welcome_new_in_town_role_id == Some(rid);
-
-                let role_kind = if is_everyone {
-                    "everyone"
-                } else if splatted_role_id_u64 == Some(rid) {
-                    "splatted"
-                } else if is_bot_top || bot_role_set.contains(&role.id) {
-                    "bot"
-                } else if is_staff {
-                    "staff"
-                } else if is_onboarding {
-                    "onboarding"
-                } else if reward_levels_by_role.contains_key(&rid) {
-                    "reward"
-                } else if role.managed() {
-                    if role.colour.0 != 0 { "booster" } else { "bot" }
-                } else {
-                    "cosmetic"
-                };
-
                 let role_rank = (role.position, Reverse(rid));
                 let reorder_blocked_reason = if is_everyone {
                     Some("@everyone always stays at the bottom".to_string())
@@ -742,6 +818,10 @@ pub async fn get_roles_matrix(
                     Some("At or above the bot's highest role".to_string())
                 } else if !actor_unrestricted && actor_top_rank.is_none_or(|a| a <= role_rank) {
                     Some("At or above your highest Discord role".to_string())
+                } else if effective_ceiling_pos.is_none_or(|p| p <= 1) {
+                    Some(format!(
+                        "{bot_top_name_for_msg} is tied at position #1 — drag it above managed roles once in Discord Server Settings → Roles to unlock reordering"
+                    ))
                 } else {
                     None
                 };
@@ -763,10 +843,11 @@ pub async fn get_roles_matrix(
                     },
                     permissions: role.permissions.bits().to_string(),
                     permission_tags: summarize_permission_tags(role.permissions),
-                    role_kind: role_kind.to_string(),
+                    role_kind: info.role_kind.clone(),
                     bot_badges: badges,
                     can_reorder: reorder_blocked_reason.is_none(),
                     reorder_blocked_reason,
+                    is_position_tied: bot_capacity.tied_role_ids.contains(&rid),
                     viewable_channels_count: viewable_counts.get(&role.id).copied().unwrap_or(0),
                     writable_channels_count: writable_counts.get(&role.id).copied().unwrap_or(0),
                 }
@@ -832,6 +913,11 @@ pub async fn get_roles_matrix(
             actor_top_position: actor_top_rank.map(|(pos, _)| pos),
             splatted_role_id: splatted_role_id_str,
             recommended_splatted_position,
+            has_tied_positions: !bot_capacity.tied_position_groups.is_empty(),
+            bot_ceiling_compressed: bot_capacity.bot_ceiling_compressed,
+            available_manageable_slots: actor_capacity.available_slot_count,
+            manageable_role_count: actor_capacity.manageable_role_ids.len(),
+            recommended_role_order,
             hidden_channel_count: guild.obfuscated_channels.len(),
             roles: roles_out,
             channels: channels_out,
@@ -857,6 +943,11 @@ fn offline_matrix_response(guild_id: Option<u64>, actor_can_edit: bool) -> RoleM
         actor_top_position: None,
         splatted_role_id: None,
         recommended_splatted_position: None,
+        has_tied_positions: false,
+        bot_ceiling_compressed: false,
+        available_manageable_slots: 0,
+        manageable_role_count: 0,
+        recommended_role_order: vec![],
         hidden_channel_count: 0,
         roles: vec![],
         channels: vec![],

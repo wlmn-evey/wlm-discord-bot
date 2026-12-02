@@ -640,7 +640,7 @@ pub fn evaluate_and_audit_member(ctx: &MemberAuditContext<'_>) -> MemberAuditRep
                 shadowed_names.iter().take(2).cloned().collect::<Vec<_>>().join(", ")
             ),
             summary: format!(
-                "{} wears multiple colored roles; @{} sits highest so its color wins over {}.",
+                "{} wears multiple colored roles; @{} sits highest so its username display color wins over {}. Channel visibility and permissions are unaffected.",
                 p.display_name,
                 winner_name,
                 shadowed_names.join(", ")
@@ -1271,6 +1271,12 @@ pub async fn get_member_permissions(
                 permission_tags: summarize_member_base_tags(base_perms, is_guild_owner),
             };
 
+            let mut pos_counts: HashMap<i16, usize> = HashMap::new();
+            for r in roles_map.values() {
+                if r.id != everyone_role_id {
+                    *pos_counts.entry(r.position).or_insert(0) += 1;
+                }
+            }
             let roles_by_id: HashMap<String, MatrixRoleDto> = roles_map
                 .values()
                 .map(|r| {
@@ -1294,6 +1300,8 @@ pub async fn get_member_permissions(
                             bot_badges: vec![],
                             can_reorder: false,
                             reorder_blocked_reason: None,
+                            is_position_tied: r.id != everyone_role_id
+                                && pos_counts.get(&r.position).copied().unwrap_or(0) >= 2,
                             viewable_channels_count: 0,
                             writable_channels_count: 0,
                         },

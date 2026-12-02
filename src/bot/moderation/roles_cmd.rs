@@ -9,6 +9,7 @@ use crate::serde_snowflake::{from_db_id, normalize_reason};
 use super::auth::{check_hierarchy, invoker_display_name};
 use super::mod_log::{ModLogCard, send_mod_log_v2, send_promotion_dm_v2};
 use super::role_guard::evaluate_role_in_guild;
+use super::role_order_cmd::{role_hierarchy, role_move, role_organize};
 
 async fn is_admin_or_owner(ctx: BotContext<'_>) -> bool {
     let is_owner = ctx
@@ -37,14 +38,20 @@ async fn resolve_splatted_role_id(ctx: BotContext<'_>, guild_id: u64) -> Option<
         .map(|nz| nz.get())
 }
 
-/// Add or remove server roles for a member (respecting role hierarchy and admin-only staff role gates).
+/// Manage member roles and server role hierarchy order (respecting role hierarchy and admin gates).
 #[poise::command(
     slash_command,
     guild_only,
     required_permissions = "MANAGE_ROLES",
     required_bot_permissions = "MANAGE_ROLES",
     default_member_permissions = "MANAGE_ROLES",
-    subcommands("role_add", "role_remove")
+    subcommands(
+        "role_add",
+        "role_remove",
+        "role_hierarchy",
+        "role_move",
+        "role_organize"
+    )
 )]
 pub async fn role(_ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())

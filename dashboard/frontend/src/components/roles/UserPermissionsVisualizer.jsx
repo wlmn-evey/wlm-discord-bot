@@ -18,7 +18,7 @@ import {
   XCircleIcon,
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
-import { channelKindIcon, roleColorHex } from './permissionDefs';
+import { channelKindIcon, compareRolesDesc, roleColorHex } from './permissionDefs';
 import { evaluateChannelCascade, evaluateDesiredOutcome } from './permissionCascade';
 
 const ACCESS_FILTERS = [
@@ -341,13 +341,13 @@ export default function UserPermissionsVisualizer({
     [activeCascade, desiredGoal]
   );
 
-  // Ordered role stack for the user (reflecting what-if toggles)
+  // Ordered role stack for the user (reflecting what-if toggles, with exact Discord tie-breaking)
   const displayRoleStack = useMemo(() => {
     const unionIds = Array.from(new Set([...liveRoleIds, ...activeRoleIds]));
     return unionIds
       .map((id) => roleById.get(id))
       .filter(Boolean)
-      .sort((a, b) => b.position - a.position);
+      .sort(compareRolesDesc);
   }, [liveRoleIds, activeRoleIds, roleById]);
 
   const activeColoredRoles = useMemo(
@@ -355,7 +355,7 @@ export default function UserPermissionsVisualizer({
       activeRoleIds
         .map((id) => roleById.get(id))
         .filter((r) => r && Number(r.color) !== 0)
-        .sort((a, b) => b.position - a.position),
+        .sort(compareRolesDesc),
     [activeRoleIds, roleById]
   );
   const colorWinner = activeColoredRoles[0] || null;
@@ -782,10 +782,10 @@ export default function UserPermissionsVisualizer({
                         )}
                         {isShadowed && (
                           <span
-                            title="Color shadowed by a higher colored role"
+                            title="Username display color is overridden by a higher colored role — channel permissions are unaffected"
                             className="text-[9px] px-1 rounded bg-amber-500/20 text-amber-200"
                           >
-                            shadowed
+                            color shadowed
                           </span>
                         )}
                       </button>

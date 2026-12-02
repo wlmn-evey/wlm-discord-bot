@@ -318,6 +318,13 @@ fn is_staff_moderation_role(role: &MatrixRoleDto) -> bool {
         .any(|b| b == "Flag Mod" || b == "Welcome Wagon")
 }
 
+fn role_rank_from_dto(role: &MatrixRoleDto) -> (i16, Reverse<u64>) {
+    (
+        role.position,
+        Reverse(role.id.parse::<u64>().unwrap_or(u64::MAX)),
+    )
+}
+
 fn role_at_or_above_bot_ceiling(
     role_pos: i16,
     role_id: &str,
@@ -432,24 +439,171 @@ pub fn audit_roles_and_permissions(ctx: &AuditContext<'_>) -> Vec<PermissionConf
                 });
             }
         }
+        // Check whether the bot's top role sits at too low a position to give every role below it
+        // a distinct Discord integer slot (e.g. when newly-created roles are all tied at pos #1).
+        let manageable_below_bot: Vec<&MatrixRoleDto> = ctx
+            .roles
+            .iter()
+            .filter(|r| {
+                !r.is_everyone
+                    && !role_at_or_above_bot_ceiling(
+                        r.position,
+                        &r.id,
+                        bot_pos,
+                        ctx.bot_top_role_id,
+                    )
+            })
+            .collect();
+        let available_slots = bot_pos.saturating_sub(1).max(0) as usize;
+        let bot_ceiling_compressed = ctx.bot_can_manage_roles
+            && !manageable_below_bot.is_empty()
+            && available_slots < manageable_below_bot.len();
+
+        if bot_ceiling_compressed {
+            let title = if bot_pos <= 1 {
+                format!(
+                    "Bot role {bot_top_name} is tied at position #1 — role reordering is blocked"
+                )
+            } else {
+                format!(
+                    "Bot role {bot_top_name} has only {available_slots} slot(s) for {} managed roles",
+                    manageable_below_bot.len()
+                )
+            };
+            let mut involved: Vec<String> = ctx
+                .bot_top_role_id
+                .map(|id| vec![id.to_string()])
+                .unwrap_or_default();
+            involved.extend(manageable_below_bot.iter().take(6).map(|r| r.id.clone()));
+
+            conflicts.push(PermissionConflictDto {
+                id: "hierarchy:bot_ceiling_compressed".to_string(),
+                severity: "error".to_string(),
+                category: "hierarchy".to_string(),
+                title,
+                summary: format!(
+                    "{} role(s) sit below {bot_top_name}, but Discord only allows setting positions in 1..{} strictly below the bot's top role. Until {bot_top_name} is dragged higher once in Discord, roles stay tied by creation order and automated/dashboard reordering cannot spread them out.",
+                    manageable_below_bot.len(),
+                    bot_pos.saturating_sub(1).max(1)
+                ),
+                why_discord_does_this: "Discord creates new roles at position #1 without renumbering existing roles, and forbids bots from moving any role to a position greater than or equal to the bot's own highest role position (even with Administrator).".to_string(),
+                channel_id: None,
+                channel_name: None,
+                role_ids: involved,
+                affected_member_count: None,
+                permission_names: vec!["Role Hierarchy".to_string(), "Manage Roles".to_string()],
+                fixes: vec![
+                    ConflictFixDto {
+                        label: "Drag bot role to the top once in Discord".to_string(),
+                        detail: format!(
+                            "Open Discord Server Settings → Roles, drag {bot_top_name} above all managed roles, and click Save Changes. Discord will assign unique positions 1..N and immediately unlock dashboard and /role reordering."
+                        ),
+                        action_kind: "discord_manual".to_string(),
+                        channel_id: None,
+                        role_id: ctx.bot_top_role_id.map(str::to_string),
+                        suggested_allow: None,
+                        suggested_deny: None,
+                    },
+                    ConflictFixDto {
+                        label: "View Role Priority & Recommended Order".to_string(),
+                        detail: "Inspect the current ladder and recommended role order in Role Priority & Hierarchy.".to_string(),
+                        action_kind: "open_priorities".to_string(),
+                        channel_id: None,
+                        role_id: ctx.bot_top_role_id.map(str::to_string),
+                        suggested_allow: None,
+                        suggested_deny: None,
+                    },
+                ],
+            });
+        }
+
+        // Tied Discord role positions (two or more non-@everyone roles sharing an integer position).
+        let mut roles_by_pos: HashMap<i16, Vec<&MatrixRoleDto>> = HashMap::new();
+        for role in ctx.roles {
+            if role.is_everyone {
+                continue;
+            }
+            roles_by_pos.entry(role.position).or_default().push(role);
+        }
+        let mut tied_groups: Vec<(i16, Vec<&MatrixRoleDto>)> = roles_by_pos
+            .into_iter()
+            .filter(|(_, list)| list.len() >= 2)
+            .collect();
+        tied_groups.sort_by_key(|(pos, _)| Reverse(*pos));
+        let has_ties_beyond_compressed_bot = !tied_groups.is_empty()
+            && (!bot_ceiling_compressed || tied_groups.iter().any(|(pos, _)| *pos != bot_pos));
+        if has_ties_beyond_compressed_bot {
+            let tied_role_count: usize = tied_groups.iter().map(|(_, g)| g.len()).sum();
+            let group_desc: Vec<String> = tied_groups
+                .iter()
+                .take(3)
+                .map(|(pos, g)| {
+                    let names = g
+                        .iter()
+                        .take(4)
+                        .map(|r| format!("@{}", r.name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("pos #{pos} ({names})")
+                })
+                .collect();
+            let involved: Vec<String> = tied_groups
+                .iter()
+                .flat_map(|(_, g)| g.iter().map(|r| r.id.clone()))
+                .take(8)
+                .collect();
+            conflicts.push(PermissionConflictDto {
+                id: "hierarchy:tied_positions".to_string(),
+                severity: "warning".to_string(),
+                category: "hierarchy".to_string(),
+                title: format!(
+                    "{tied_role_count} roles share tied Discord position(s)"
+                ),
+                summary: format!(
+                    "Duplicate role positions detected at {}. When roles tie on position, Discord silently ranks older roles above newer ones, which can make @Member override @Moderator or @🍅 Splatted display colors.",
+                    group_desc.join("; ")
+                ),
+                why_discord_does_this: "Discord allows multiple roles to share the same position number and falls back to snowflake ID (creation order) to pick which role wins display color and moderation hierarchy.".to_string(),
+                channel_id: None,
+                channel_name: None,
+                role_ids: involved,
+                affected_member_count: None,
+                permission_names: vec!["Role Hierarchy".to_string(), "Display Color".to_string()],
+                fixes: vec![ConflictFixDto {
+                    label: "Normalize Tied Positions in Role Priority".to_string(),
+                    detail: "Open Role Priority & Hierarchy and click Normalize Tied Positions (or Apply Recommended Order) to give every managed role its own unique position.".to_string(),
+                    action_kind: "open_priorities".to_string(),
+                    channel_id: None,
+                    role_id: None,
+                    suggested_allow: None,
+                    suggested_deny: None,
+                }],
+            });
+        }
     }
 
-    // Cosmetic / Reward / Splatted roles sitting above Staff roles
+    // Cosmetic / Reward / Onboarding / Splatted roles sitting above Staff roles
+    // (evaluated using Discord's exact `(position, Reverse(snowflake_id))` tie-breaker!)
     let staff_roles: Vec<&MatrixRoleDto> = ctx
         .roles
         .iter()
         .filter(|r| is_staff_moderation_role(r))
         .collect();
-    if let Some(lowest_staff) = staff_roles.iter().min_by_key(|r| r.position) {
+    if let Some(lowest_staff) = staff_roles.iter().min_by_key(|r| role_rank_from_dto(r)) {
+        let lowest_staff_rank = role_rank_from_dto(lowest_staff);
         for role in ctx.roles {
-            if role.is_everyone || role.managed || !is_cosmetic_or_member_tier(role) {
+            if role.is_everyone
+                || role.managed
+                || (!is_cosmetic_or_member_tier(role) && role.role_kind != "onboarding")
+            {
                 continue;
             }
-            if role.position > lowest_staff.position {
+            let role_rank = role_rank_from_dto(role);
+            if role_rank > lowest_staff_rank {
                 let outranked_staff: Vec<&MatrixRoleDto> = staff_roles
                     .iter()
                     .copied()
-                    .filter(|s| role.position > s.position)
+                    .filter(|s| role_rank > role_rank_from_dto(s))
                     .collect();
                 let staff_names = outranked_staff
                     .iter()
@@ -457,19 +611,34 @@ pub fn audit_roles_and_permissions(ctx: &AuditContext<'_>) -> Vec<PermissionConf
                     .map(|s| format!("@{}", s.name))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let tied_with_staff = outranked_staff.iter().any(|s| s.position == role.position);
                 let mut involved = vec![role.id.clone()];
                 involved.extend(outranked_staff.iter().map(|s| s.id.clone()));
+
+                let kind_label = if role.role_kind == "onboarding" {
+                    "Member/onboarding role"
+                } else {
+                    "Cosmetic/reward role"
+                };
+                let tie_clause = if tied_with_staff {
+                    format!(
+                        " (tied at position #{}, where Discord's creation-order tie-breaker puts @{} ahead)",
+                        role.position, role.name
+                    )
+                } else {
+                    format!(" (position #{})", role.position)
+                };
 
                 conflicts.push(PermissionConflictDto {
                     id: format!("hierarchy:cosmetic_above_staff:{}", role.id),
                     severity: "error".to_string(),
                     category: "hierarchy".to_string(),
-                    title: format!("Cosmetic/reward role @{} outranks staff ({staff_names})", role.name),
+                    title: format!("{kind_label} @{} outranks staff ({staff_names})", role.name),
                     summary: format!(
-                        "@{} (position #{}) sits above {staff_names}. Staff members with lower positions cannot timeout, kick, ban, or manage nicknames for anyone wearing @{}, and its color overrides staff colors.",
-                        role.name, role.position, role.name
+                        "@{}{tie_clause} sits above {staff_names}. Staff members with lower hierarchy rank cannot timeout, kick, ban, or manage nicknames for anyone wearing @{}, and its color overrides staff display colors.",
+                        role.name, role.name
                     ),
-                    why_discord_does_this: "Discord enforces strict role-position hierarchy for moderation actions and username colors — a moderator cannot act on anyone whose highest role is at or above their own highest role.".to_string(),
+                    why_discord_does_this: "Discord enforces strict role-position hierarchy (and snowflake ID tie-breaking when positions match) for moderation actions and username colors — a moderator cannot act on anyone whose highest role is at or above their own highest role.".to_string(),
                     channel_id: None,
                     channel_name: None,
                     role_ids: involved,
@@ -478,8 +647,8 @@ pub fn audit_roles_and_permissions(ctx: &AuditContext<'_>) -> Vec<PermissionConf
                     fixes: vec![ConflictFixDto {
                         label: format!("Move @{} below {staff_names}", role.name),
                         detail: format!(
-                            "Open Role Priority & Hierarchy and drag @{} below position #{}.",
-                            role.name, lowest_staff.position
+                            "Open Role Priority & Hierarchy and apply Recommended Order (or drag @{} below {staff_names}).",
+                            role.name
                         ),
                         action_kind: "open_priorities".to_string(),
                         channel_id: None,
@@ -492,11 +661,11 @@ pub fn audit_roles_and_permissions(ctx: &AuditContext<'_>) -> Vec<PermissionConf
         }
     }
 
-    // Splatted color shadowed by higher colored cosmetic role
-    if let (Some(splatted_id), Some(rec_pos)) =
-        (ctx.splatted_role_id, ctx.recommended_splatted_position)
+    // Splatted color shadowed by higher colored non-staff role (including snowflake-ID ties!)
+    if let Some(splatted_id) = ctx.splatted_role_id
         && let Some(splatted_role) = roles_by_id.get(splatted_id)
     {
+        let splatted_rank = role_rank_from_dto(splatted_role);
         let shadowing: Vec<&MatrixRoleDto> = ctx
             .roles
             .iter()
@@ -504,53 +673,72 @@ pub fn audit_roles_and_permissions(ctx: &AuditContext<'_>) -> Vec<PermissionConf
                 r.id != splatted_id
                     && !r.is_everyone
                     && r.color != 0
-                    && r.position > splatted_role.position
-                    && r.position <= rec_pos
+                    && role_rank_from_dto(r) > splatted_rank
                     && !is_staff_moderation_role(r)
+                    && r.role_kind != "bot"
                     && Some(r.id.as_str()) != ctx.bot_top_role_id
             })
             .collect();
-        let shadow_names = if shadowing.is_empty() {
-            "higher colored cosmetic roles".to_string()
-        } else {
-            shadowing
-                .iter()
-                .take(3)
-                .map(|r| format!("@{}", r.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let mut involved = vec![splatted_role.id.clone()];
-        involved.extend(shadowing.iter().take(3).map(|r| r.id.clone()));
+        if ctx.recommended_splatted_position.is_some() || !shadowing.is_empty() {
+            let shadow_names = if shadowing.is_empty() {
+                "higher colored cosmetic roles".to_string()
+            } else {
+                shadowing
+                    .iter()
+                    .take(3)
+                    .map(|r| format!("@{}", r.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut involved = vec![splatted_role.id.clone()];
+            involved.extend(shadowing.iter().take(3).map(|r| r.id.clone()));
 
-        conflicts.push(PermissionConflictDto {
-            id: format!("hierarchy:splatted_color:{splatted_id}"),
-            severity: "warning".to_string(),
-            category: "hierarchy".to_string(),
-            title: format!("@{} color is shadowed by {shadow_names}", splatted_role.name),
-            summary: format!(
-                "@{} is at position #{}, below {shadow_names}. Members who also wear those colored roles will keep their old color instead of turning tomato red when splatted.",
-                splatted_role.name, splatted_role.position
-            ),
-            why_discord_does_this: "Discord displays the color of a member's highest-positioned role that has a non-default color.".to_string(),
-            channel_id: None,
-            channel_name: None,
-            role_ids: involved,
-            affected_member_count: Some(splatted_role.member_count),
-            permission_names: vec!["Display Color".to_string()],
-            fixes: vec![ConflictFixDto {
-                label: "Auto-Position 🍅 Splatted Above Cosmetics".to_string(),
-                detail: format!(
-                    "Open Role Priority & Hierarchy and click Auto-Position to move @{} up to position #{rec_pos} (still safely below staff).",
-                    splatted_role.name
+            let fix = if let Some(rec_pos) = ctx.recommended_splatted_position {
+                ConflictFixDto {
+                    label: "Auto-Position 🍅 Splatted Above Cosmetics".to_string(),
+                    detail: format!(
+                        "Open Role Priority & Hierarchy and click Auto-Position to move @{} up to position #{rec_pos} (still safely below staff).",
+                        splatted_role.name
+                    ),
+                    action_kind: "open_priorities".to_string(),
+                    channel_id: None,
+                    role_id: Some(splatted_role.id.clone()),
+                    suggested_allow: None,
+                    suggested_deny: None,
+                }
+            } else {
+                ConflictFixDto {
+                    label: "Review Role Order in Role Priority & Hierarchy".to_string(),
+                    detail: format!(
+                        "Ensure @{} sits above {shadow_names} and below staff roles (if roles are tied at position #1, drag the bot role up once in Discord first).",
+                        splatted_role.name
+                    ),
+                    action_kind: "open_priorities".to_string(),
+                    channel_id: None,
+                    role_id: Some(splatted_role.id.clone()),
+                    suggested_allow: None,
+                    suggested_deny: None,
+                }
+            };
+
+            conflicts.push(PermissionConflictDto {
+                id: format!("hierarchy:splatted_color:{splatted_id}"),
+                severity: "warning".to_string(),
+                category: "hierarchy".to_string(),
+                title: format!("@{} color is shadowed by {shadow_names}", splatted_role.name),
+                summary: format!(
+                    "@{} is at position #{}, ranked below {shadow_names}. Members who also wear those colored roles will keep their old username color instead of turning tomato red when splatted.",
+                    splatted_role.name, splatted_role.position
                 ),
-                action_kind: "open_priorities".to_string(),
+                why_discord_does_this: "Discord displays the color of a member's highest-ranked role (by position, then creation order on ties) that has a non-default color.".to_string(),
                 channel_id: None,
-                role_id: Some(splatted_role.id.clone()),
-                suggested_allow: None,
-                suggested_deny: None,
-            }],
-        });
+                channel_name: None,
+                role_ids: involved,
+                affected_member_count: Some(splatted_role.member_count),
+                permission_names: vec!["Display Color".to_string()],
+                fixes: vec![fix],
+            });
+        }
     }
 
     // Mutually exclusive Waiting Room + Member overlap on real members

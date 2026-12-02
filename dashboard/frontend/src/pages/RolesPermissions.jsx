@@ -447,10 +447,20 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             >
               <BarsArrowUpIcon className="h-4 w-4" />
               Role Priority &amp; Hierarchy
-              {data.recommended_splatted_position != null && (
-                <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] bg-red-500/25 text-red-200 border border-red-500/40">
-                  Tip
+              {data.bot_ceiling_compressed ? (
+                <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] bg-red-500/25 text-red-200 border border-red-500/45 font-bold">
+                  Fix
                 </span>
+              ) : data.has_tied_positions ? (
+                <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] bg-amber-500/25 text-amber-200 border border-amber-500/45">
+                  Ties
+                </span>
+              ) : (
+                data.recommended_splatted_position != null && (
+                  <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] bg-red-500/25 text-red-200 border border-red-500/40">
+                    Tip
+                  </span>
+                )
               )}
             </button>
           </div>
@@ -518,10 +528,17 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               roles={roles}
               totalContentChannels={stats.contentChannels}
               botTopRoleId={data.bot_top_role_id}
+              botTopPosition={data.bot_top_position}
+              actorTopPosition={data.actor_top_position}
               botCanManageRoles={data.bot_can_manage_roles}
               actorCanEdit={data.actor_can_edit}
               splattedRoleId={data.splatted_role_id}
               recommendedSplattedPosition={data.recommended_splatted_position}
+              hasTiedPositions={Boolean(data.has_tied_positions)}
+              botCeilingCompressed={Boolean(data.bot_ceiling_compressed)}
+              availableManageableSlots={data.available_manageable_slots ?? 0}
+              manageableRoleCount={data.manageable_role_count ?? 0}
+              recommendedRoleOrder={data.recommended_role_order || []}
               onSavePositions={handleSavePositions}
               onInspectRoleInMatrix={handleInspectRoleInMatrix}
               onDirtyChange={onDirtyChange}
