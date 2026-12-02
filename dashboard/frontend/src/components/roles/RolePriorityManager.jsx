@@ -155,6 +155,8 @@ export default function RolePriorityManager({
     onDirtyChange?.(isDirty);
   }, [isDirty, onDirtyChange]);
 
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
+
   const reorderableList = useMemo(
     () => orderedRoles.filter((r) => r.can_reorder),
     [orderedRoles]
@@ -264,6 +266,8 @@ export default function RolePriorityManager({
       setSaving(true);
       await onSavePositions(updates);
       setForceNormalize(false);
+    } catch {
+      // Error toast is already surfaced by parent handler; keep draft intact for retry.
     } finally {
       setSaving(false);
     }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   ArrowPathIcon,
@@ -10,6 +10,7 @@ import {
   UserCircleIcon,
 } from '@heroicons/react/24/outline';
 import PageGuideLayout from '../components/PageGuideLayout';
+import ConfirmDialog from '../components/ConfirmDialog';
 import ChannelAccessMatrix from '../components/roles/ChannelAccessMatrix';
 import ChannelOverwriteModal from '../components/roles/ChannelOverwriteModal';
 import PermissionConflictChecker from '../components/roles/PermissionConflictChecker';
@@ -33,14 +34,18 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlUserId = searchParams.get('user');
 
-  const canOpenDossier =
-    !user?.capabilities || user.capabilities.is_admin || user.capabilities.is_moderator;
+  const canOpenDossier = Boolean(
+    user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
+  );
 
   const [data, setData] = useState(null);
+  const dataRef = useRef(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [activeTab, setActiveTab] = useState(() => (urlUserId ? 'user' : 'matrix'));
+  const [rolesDirty, setRolesDirty] = useState(false);
+  const [pendingTabAction, setPendingTabAction] = useState(null);
   const [focusedRoleId, setFocusedRoleId] = useState(null);
   const [selectedCell, setSelectedCell] = useState(null);
   const [debugUserId, setDebugUserId] = useState(urlUserId || null);
@@ -50,6 +55,14 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     permKey: null,
   });
 
+  const handleDirtyChange = useCallback(
+    (dirty) => {
+      setRolesDirty(Boolean(dirty));
+      onDirtyChange?.(Boolean(dirty));
+    },
+    [onDirtyChange]
+  );
+
   useEffect(() => {
     if (urlUserId) {
       setDebugUserId(urlUserId);
@@ -57,20 +70,33 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     }
   }, [urlUserId]);
 
-  const loadMatrix = useCallback(async ({ silent = false } = {}) => {
-    try {
-      if (silent) setRefreshing(true);
-      else setLoading(true);
-      setError(null);
-      const res = await apiFetch('/api/roles/matrix');
-      setData(res);
-    } catch (e) {
-      setError(e.message || 'Failed to load roles and permissions matrix.');
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
+  const loadMatrix = useCallback(
+    async ({ silent = false } = {}) => {
+      const hasData = Boolean(dataRef.current);
+      try {
+        if (silent && hasData) setRefreshing(true);
+        else {
+          setLoading(true);
+          setError(null);
+        }
+        const res = await apiFetch('/api/roles/matrix');
+        dataRef.current = res;
+        setData(res);
+        setError(null);
+      } catch (e) {
+        const msg = e.message || 'Failed to load roles and permissions matrix.';
+        if (silent && hasData) {
+          toast.error(msg);
+        } else {
+          setError(msg);
+        }
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [toast]
+  );
 
   useEffect(() => {
     loadMatrix();
@@ -123,7 +149,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
       toast.success(
         `Saved ${res.updated_count} role ${res.updated_count === 1 ? 'priority' : 'priorities'} in Discord.`
       );
-      onDirtyChange?.(false);
+      handleDirtyChange(false);
       // Give Discord gateway a brief moment to update the bot's live role cache
       await new Promise((resolve) => window.setTimeout(resolve, 400));
       await Promise.all([loadMatrix({ silent: true }), refreshMetadata()]);
@@ -166,7 +192,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     }
   };
 
-  const handleSwitchTab = (tab) => {
+  const applyTabSwitch = (tab) => {
     setActiveTab(tab);
     if (tab !== 'user' && searchParams.has('user')) {
       const next = new URLSearchParams(searchParams);
@@ -175,9 +201,21 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     }
   };
 
+  const guardTabAction = (targetTab, afterSwitch) => {
+    if (activeTab === 'priorities' && targetTab !== 'priorities' && rolesDirty) {
+      setPendingTabAction({ targetTab, afterSwitch });
+      return;
+    }
+    afterSwitch?.();
+    applyTabSwitch(targetTab);
+  };
+
+  const handleSwitchTab = (tab) => {
+    guardTabAction(tab);
+  };
+
   const handleInspectRoleInMatrix = (roleId) => {
-    setFocusedRoleId(roleId);
-    handleSwitchTab('matrix');
+    guardTabAction('matrix', () => setFocusedRoleId(roleId));
   };
 
   const handleToggleRoleHeader = (roleId) => {
@@ -306,7 +344,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             </div>
             <button
               type="button"
-              onClick={() => setActiveTab('conflicts')}
+              onClick={() => handleSwitchTab('conflicts')}
               className={`text-left rounded-xl p-4 border transition ${
                 stats.conflictErrors > 0
                   ? 'bg-red-950/35 border-red-600/50 hover:border-red-500'
@@ -372,9 +410,15 @@ export default function RolesPermissions({ user, onDirtyChange }) {
           )}
 
           {/* View Tab Switcher */}
-          <div className="flex flex-wrap items-center gap-2 border-b border-gray-800 pb-3">
+          <div
+            className="flex flex-wrap items-center gap-2 border-b border-gray-800 pb-3"
+            role="tablist"
+            aria-label="Roles and permissions views"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === 'matrix'}
               onClick={() => handleSwitchTab('matrix')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'matrix'
@@ -387,6 +431,8 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === 'conflicts'}
               onClick={() => handleSwitchTab('conflicts')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'conflicts'
@@ -414,6 +460,8 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === 'cascade'}
               onClick={() => handleSwitchTab('cascade')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'cascade'
@@ -426,6 +474,8 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === 'user'}
               onClick={() => handleSwitchTab('user')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'user'
@@ -438,6 +488,8 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === 'priorities'}
               onClick={() => handleSwitchTab('priorities')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'priorities'
@@ -541,7 +593,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               recommendedRoleOrder={data.recommended_role_order || []}
               onSavePositions={handleSavePositions}
               onInspectRoleInMatrix={handleInspectRoleInMatrix}
-              onDirtyChange={onDirtyChange}
+              onDirtyChange={handleDirtyChange}
             />
           )}
         </div>
@@ -559,6 +611,23 @@ export default function RolesPermissions({ user, onDirtyChange }) {
         onSave={handleSaveOverwrite}
         onReset={handleResetOverwrite}
         onInspectCascade={handleInspectInCascade}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingTabAction)}
+        variant="warning"
+        title="Discard unsaved role priority edits?"
+        description="You have unsaved changes in Role Priority & Hierarchy. Switching tabs now will discard those edits."
+        confirmLabel="Discard Changes"
+        cancelLabel="Stay Here"
+        onConfirm={() => {
+          const next = pendingTabAction;
+          setPendingTabAction(null);
+          handleDirtyChange(false);
+          next?.afterSwitch?.();
+          if (next?.targetTab) applyTabSwitch(next.targetTab);
+        }}
+        onCancel={() => setPendingTabAction(null)}
       />
     </PageGuideLayout>
   );

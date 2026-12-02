@@ -411,7 +411,7 @@ export function LevelingStepPanel({ form, updateField, onFocusStep }) {
 }
 
 export function SamSkipListStepPanel({ form, updateField, onFocusStep }) {
-  const { textChannels, categories, getChannel } = useGuildMetadata();
+  const { textChannels, categories, getChannel, botConnected } = useGuildMetadata();
   const [pickChannel, setPickChannel] = useState('');
   const [pickCategory, setPickCategory] = useState('');
 
@@ -522,7 +522,7 @@ export function SamSkipListStepPanel({ form, updateField, onFocusStep }) {
                   key={cid}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
                 >
-                  #{ch ? ch.name : 'Removed channel'}
+                  #{ch ? ch.name : botConnected ? 'Removed channel' : `Channel ${cid}`}
                   <button
                     type="button"
                     onClick={() => removeChannel(cid)}
@@ -579,7 +579,7 @@ export function SamSkipListStepPanel({ form, updateField, onFocusStep }) {
                   key={cid}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
                 >
-                  {cat ? cat.name : 'Removed category'}
+                  {cat ? cat.name : botConnected ? 'Removed category' : `Category ${cid}`}
                   <button
                     type="button"
                     onClick={() => removeCategory(cid)}

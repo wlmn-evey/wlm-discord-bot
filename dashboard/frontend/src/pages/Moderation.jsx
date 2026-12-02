@@ -33,6 +33,7 @@ import {
 import CaseDetailModal from '../components/moderation/CaseDetailModal';
 
 const PAGE_SIZE = 25;
+const APPEALS_PAGE_SIZE = 50;
 
 function Moderation({ user }) {
   const toast = useToast();
@@ -76,11 +77,14 @@ function Moderation({ user }) {
   // Appeals, Temp Bans, Templates & Case Detail state
   const [appealsData, setAppealsData] = useState(null);
   const [appealStatusFilter, setAppealStatusFilter] = useState('pending');
+  const [appealOffset, setAppealOffset] = useState(0);
+  const [pendingAppealsTotal, setPendingAppealsTotal] = useState(0);
   const [tempBans, setTempBans] = useState([]);
   const [templates, setTemplates] = useState([]);
   const [inspectCaseId, setInspectCaseId] = useState(null);
 
   const [refreshing, setRefreshing] = useState(false);
+  const [reopeningId, setReopeningId] = useState(null);
   const [issueOpen, setIssueOpen] = useState(false);
   const [resolveTarget, setResolveTarget] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -98,7 +102,13 @@ function Moderation({ user }) {
     if (flagChannel) params.set('channel_id', flagChannel);
     if (flagSearch.trim()) params.set('q', flagSearch.trim());
     const res = await apiFetch(`/api/flags?${params.toString()}`);
-    if (!isCancelled()) setFlagData(res);
+    if (isCancelled()) return;
+    const total = res.total_count ?? 0;
+    if (flagOffset > 0 && (total === 0 || flagOffset >= total)) {
+      setFlagOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
+      return;
+    }
+    setFlagData(res);
   }, [flagStatus, flagSeverity, flagScope, flagChannel, flagSearch, flagOffset]);
 
   const loadMembers = useCallback(async (isCancelled = () => false) => {
@@ -120,7 +130,13 @@ function Moderation({ user }) {
     if (logTo) params.set('to', logTo);
     if (logDisciplinary) params.set('disciplinary_only', 'true');
     const res = await apiFetch(`/api/moderation/logs?${params.toString()}`);
-    if (!isCancelled()) setLogData(res);
+    if (isCancelled()) return;
+    const total = res.total_count ?? 0;
+    if (logOffset > 0 && (total === 0 || logOffset >= total)) {
+      setLogOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
+      return;
+    }
+    setLogData(res);
   }, [logAction, logSearch, logFrom, logTo, logDisciplinary, logOffset]);
 
   const loadLocks = useCallback(async (isCancelled = () => false) => {
@@ -136,12 +152,29 @@ function Moderation({ user }) {
     if (!isCancelled()) setBansData(res);
   }, [banSearch]);
 
+  const loadPendingAppealsCount = useCallback(async (isCancelled = () => false) => {
+    const res = await apiFetch('/api/moderation/appeals?status=pending&limit=1&offset=0');
+    if (!isCancelled()) setPendingAppealsTotal(res.total ?? 0);
+  }, []);
+
   const loadAppeals = useCallback(async (isCancelled = () => false) => {
-    const params = new URLSearchParams({ limit: '50', offset: '0' });
+    const params = new URLSearchParams({
+      limit: String(APPEALS_PAGE_SIZE),
+      offset: String(appealOffset),
+    });
     if (appealStatusFilter) params.set('status', appealStatusFilter);
     const res = await apiFetch(`/api/moderation/appeals?${params.toString()}`);
-    if (!isCancelled()) setAppealsData(res);
-  }, [appealStatusFilter]);
+    if (isCancelled()) return;
+    const total = res.total ?? 0;
+    if (appealOffset > 0 && (total === 0 || appealOffset >= total)) {
+      setAppealOffset(total === 0 ? 0 : Math.floor((total - 1) / APPEALS_PAGE_SIZE) * APPEALS_PAGE_SIZE);
+      return;
+    }
+    setAppealsData(res);
+    if (appealStatusFilter === 'pending') {
+      setPendingAppealsTotal(total);
+    }
+  }, [appealStatusFilter, appealOffset]);
 
   const loadTempBans = useCallback(async (isCancelled = () => false) => {
     const res = await apiFetch('/api/moderation/temp-bans');
@@ -153,6 +186,16 @@ function Moderation({ user }) {
     if (!isCancelled()) setTemplates(res.templates || []);
   }, []);
 
+  const safeRefresh = useCallback(
+    (promises) =>
+      Promise.all(promises).catch((err) => {
+        toast.error(err?.message || 'Could not refresh moderation data.');
+      }),
+    [toast]
+  );
+
+  const handleCloseCase = useCallback(() => setInspectCaseId(null), []);
+
   const refreshActiveTab = useCallback(async () => {
     try {
       setRefreshing(true);
@@ -160,6 +203,7 @@ function Moderation({ user }) {
         loadFlags(),
         loadLocks(),
         loadAppeals(),
+        appealStatusFilter !== 'pending' ? loadPendingAppealsCount() : Promise.resolve(),
         loadTempBans(),
         tab === 'logs' ? loadLogs() : Promise.resolve(),
         tab === 'members' ? loadMembers() : Promise.resolve(),
@@ -171,7 +215,20 @@ function Moderation({ user }) {
     } finally {
       setRefreshing(false);
     }
-  }, [loadAppeals, loadBans, loadFlags, loadLocks, loadLogs, loadMembers, loadTempBans, loadTemplates, tab, toast]);
+  }, [
+    appealStatusFilter,
+    loadAppeals,
+    loadBans,
+    loadFlags,
+    loadLocks,
+    loadLogs,
+    loadMembers,
+    loadPendingAppealsCount,
+    loadTempBans,
+    loadTemplates,
+    tab,
+    toast,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -313,12 +370,16 @@ function Moderation({ user }) {
   };
 
   const handleReopenFlag = async (id) => {
+    if (reopeningId !== null) return;
     try {
+      setReopeningId(id);
       await apiFetch(`/api/flags/${id}/reopen`, { method: 'POST' });
       toast.info(`Reopened #${id}.`);
       await Promise.all([loadFlags(), tab === 'logs' ? loadLogs() : Promise.resolve()]);
     } catch (err) {
       toast.error(err.message);
+    } finally {
+      setReopeningId(null);
     }
   };
 
@@ -364,7 +425,11 @@ function Moderation({ user }) {
       });
       toast.success(`Unbanned ${unbanTarget.display_name}.`);
       setUnbanTarget(null);
-      await Promise.all([loadBans(), tab === 'logs' ? loadLogs() : Promise.resolve()]);
+      await Promise.all([
+        loadBans(),
+        loadTempBans(),
+        tab === 'logs' ? loadLogs() : Promise.resolve(),
+      ]);
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -373,10 +438,7 @@ function Moderation({ user }) {
   };
 
   const activeLocksCount = locksData?.locks?.length || 0;
-  const pendingAppealsCount =
-    appealStatusFilter === 'pending'
-      ? appealsData?.total ?? 0
-      : (appealsData?.appeals || []).filter((a) => a.status === 'pending').length;
+  const pendingAppealsCount = pendingAppealsTotal;
 
   return (
     <PageGuideLayout
@@ -559,10 +621,11 @@ function Moderation({ user }) {
                         ) : (
                           <button
                             type="button"
+                            disabled={reopeningId !== null}
                             onClick={() => handleReopenFlag(w.id)}
-                            className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-gray-200"
+                            className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-gray-200 disabled:opacity-50"
                           >
-                            Reopen
+                            {reopeningId === w.id ? 'Reopening...' : 'Reopen'}
                           </button>
                         )}
                         <button
@@ -617,11 +680,19 @@ function Moderation({ user }) {
           <AppealsQueueTab
             appealsData={appealsData}
             statusFilter={appealStatusFilter}
-            onStatusFilterChange={setAppealStatusFilter}
+            onStatusFilterChange={(st) => {
+              setAppealStatusFilter(st);
+              setAppealOffset(0);
+            }}
+            offset={appealOffset}
+            setOffset={setAppealOffset}
+            pageSize={APPEALS_PAGE_SIZE}
             currentUserId={currentUserId}
             onOpenDossier={openDossier}
             onInspectCase={setInspectCaseId}
-            onResolved={() => Promise.all([loadAppeals(), loadLogs(), loadTempBans()])}
+            onResolved={() =>
+              safeRefresh([loadAppeals(), loadPendingAppealsCount(), loadLogs(), loadTempBans()])
+            }
           />
         )}
 
@@ -630,12 +701,18 @@ function Moderation({ user }) {
             tempBans={tempBans}
             onOpenDossier={openDossier}
             onInspectCase={setInspectCaseId}
-            onLifted={() => Promise.all([loadTempBans(), loadLogs()])}
+            onLifted={() =>
+              safeRefresh([
+                loadTempBans(),
+                tab === 'bans' ? loadBans() : Promise.resolve(),
+                loadLogs(),
+              ])
+            }
           />
         )}
 
         {tab === 'templates' && (
-          <TemplatesTab templates={templates} onChanged={loadTemplates} />
+          <TemplatesTab templates={templates} onChanged={() => safeRefresh([loadTemplates()])} />
         )}
 
         {tab === 'members' && (
@@ -730,8 +807,10 @@ function Moderation({ user }) {
       />
       <CaseDetailModal
         caseId={inspectCaseId}
-        onClose={() => setInspectCaseId(null)}
-        onUpdated={() => Promise.all([loadLogs(), loadAppeals(), loadTempBans()])}
+        onClose={handleCloseCase}
+        onUpdated={() =>
+          safeRefresh([loadLogs(), loadAppeals(), loadPendingAppealsCount(), loadTempBans()])
+        }
       />
     </PageGuideLayout>
   );

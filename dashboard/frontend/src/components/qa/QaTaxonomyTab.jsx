@@ -270,22 +270,25 @@ export default function QaTaxonomyTab({
             ? `Delete category "${deleteTarget.item.name}"?`
             : `Delete tag "#${deleteTarget?.item?.name}"?`
         }
-        message={
+        description={
           deleteTarget?.kind === 'category'
             ? 'This permanently removes the unused category.'
             : 'This removes the tag from all tagged questions.'
         }
         confirmLabel="Delete"
-        danger
+        variant="danger"
         busy={busy}
-        onCancel={() => setDeleteTarget(null)}
+        onCancel={() => {
+          if (!busy) setDeleteTarget(null);
+        }}
         onConfirm={async () => {
-          const target = deleteTarget;
-          setDeleteTarget(null);
-          if (target.kind === 'category') {
-            await onDeleteCategory(target.item.id);
-          } else {
-            await onDeleteTag(target.item.id);
+          if (!deleteTarget) return;
+          const ok =
+            deleteTarget.kind === 'category'
+              ? await onDeleteCategory(deleteTarget.item.id)
+              : await onDeleteTag(deleteTarget.item.id);
+          if (ok) {
+            setDeleteTarget(null);
           }
         }}
       />

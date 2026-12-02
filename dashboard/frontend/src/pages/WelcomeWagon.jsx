@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AcademicCapIcon,
   ArrowPathIcon,
@@ -19,10 +19,13 @@ import { GraduationHistoryTab, WaitingRoomTab } from '../components/welcome/Welc
 function WelcomeWagon({ user }) {
   const toast = useToast();
   const { openDossier, refreshTick } = useDossier();
-  const canModerate = !user?.capabilities || user.capabilities.is_admin || user.capabilities.is_moderator;
+  const canModerate = Boolean(
+    user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
+  );
 
   const [tab, setTab] = useState('new-members');
   const [data, setData] = useState(null);
+  const dataRef = useRef(null);
   const [waitingRoom, setWaitingRoom] = useState(null);
   const [history, setHistory] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -40,23 +43,29 @@ function WelcomeWagon({ user }) {
   const [ungradTarget, setUngradTarget] = useState(null);
   const [ungradBusy, setUngradBusy] = useState(false);
   const [sendingReport, setSendingReport] = useState(false);
+  const [cancellingQueueId, setCancellingQueueId] = useState(null);
 
   const loadAll = useCallback(
     async (isRefresh = false) => {
+      const hasData = Boolean(dataRef.current);
       try {
-        if (isRefresh) setRefreshing(true);
-        else setLoading(true);
-        setError(null);
+        if (isRefresh && hasData) setRefreshing(true);
+        else {
+          setLoading(true);
+          setError(null);
+        }
         const [newRes, waitRes, histRes] = await Promise.all([
           apiFetch('/api/welcome-wagon/new-members'),
           apiFetch('/api/welcome-wagon/waiting-room'),
           apiFetch('/api/welcome-wagon/history?limit=50'),
         ]);
+        dataRef.current = newRes;
         setData(newRes);
         setWaitingRoom(waitRes);
         setHistory(histRes);
+        setError(null);
       } catch (err) {
-        if (isRefresh) toast.error(err.message);
+        if (isRefresh && hasData) toast.error(err.message);
         else setError(err.message);
       } finally {
         setLoading(false);
@@ -67,9 +76,8 @@ function WelcomeWagon({ user }) {
   );
 
   useEffect(() => {
-    loadAll(Boolean(data));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshTick]);
+    loadAll(Boolean(dataRef.current));
+  }, [refreshTick, loadAll]);
 
   const threshold = data?.graduation_threshold || 50;
 
@@ -91,7 +99,7 @@ function WelcomeWagon({ user }) {
   };
 
   const selectAllReady = () => {
-    const readyIds = (data?.members || []).filter((m) => m.ready_for_graduation).map((m) => m.id);
+    const readyIds = filteredMembers.filter((m) => m.ready_for_graduation).map((m) => m.id);
     setSelectedIds(readyIds);
   };
 
@@ -99,6 +107,7 @@ function WelcomeWagon({ user }) {
     if (!gradModalMembers.length) return;
     try {
       setGradBusy(true);
+      const graduatedIds = gradModalMembers.map((m) => m.id);
       if (gradModalMembers.length === 1) {
         const m = gradModalMembers[0];
         const res = await apiFetch(`/api/welcome-wagon/graduate/${encodeURIComponent(m.id)}`, {
@@ -114,7 +123,7 @@ function WelcomeWagon({ user }) {
         const res = await apiFetch('/api/welcome-wagon/graduate/batch', {
           method: 'POST',
           body: JSON.stringify({
-            user_ids: gradModalMembers.map((m) => m.id),
+            user_ids: graduatedIds,
             announce,
             channel_id: channelId,
           }),
@@ -132,8 +141,8 @@ function WelcomeWagon({ user }) {
         } else {
           toast.success(`Batch graduation complete: ${parts.join(', ')}.`);
         }
-        setSelectedIds([]);
       }
+      setSelectedIds((prev) => prev.filter((id) => !graduatedIds.includes(id)));
       setGradModalMembers([]);
       await loadAll(true);
     } catch (err) {
@@ -144,7 +153,9 @@ function WelcomeWagon({ user }) {
   };
 
   const handleCancelQueued = async (userId, name) => {
+    if (cancellingQueueId !== null) return;
     try {
+      setCancellingQueueId(userId);
       await apiFetch(`/api/welcome-wagon/queue/${encodeURIComponent(userId)}`, {
         method: 'DELETE',
       });
@@ -152,6 +163,8 @@ function WelcomeWagon({ user }) {
       await loadAll(true);
     } catch (err) {
       toast.error(err.message);
+    } finally {
+      setCancellingQueueId(null);
     }
   };
 
@@ -253,7 +266,7 @@ function WelcomeWagon({ user }) {
             Try Again
           </button>
         </div>
-      ) : (
+      ) : data ? (
         <div className="space-y-5">
           {/* KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -290,8 +303,9 @@ function WelcomeWagon({ user }) {
                     {q.user_name}
                     <button
                       type="button"
+                      disabled={cancellingQueueId !== null}
                       onClick={() => handleCancelQueued(q.user_id, q.user_name)}
-                      className="text-amber-300 hover:text-red-300"
+                      className="text-amber-300 hover:text-red-300 disabled:opacity-50"
                       aria-label={`Cancel queued graduation for ${q.user_name}`}
                     >
                       <XMarkIcon className="h-3.5 w-3.5" />
@@ -335,7 +349,10 @@ function WelcomeWagon({ user }) {
                     <input
                       type="text"
                       value={search}
-                      onChange={(e) => setSearch(e.target.value)}
+                      onChange={(e) => {
+                        setSearch(e.target.value);
+                        setSelectedIds([]);
+                      }}
                       aria-label="Filter New In Town members"
                       placeholder="Filter by member name..."
                       className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-800 border border-gray-700 text-sm text-white placeholder-gray-500"
@@ -344,7 +361,10 @@ function WelcomeWagon({ user }) {
                   <button
                     type="button"
                     aria-pressed={readyOnly}
-                    onClick={() => setReadyOnly((v) => !v)}
+                    onClick={() => {
+                      setReadyOnly((v) => !v);
+                      setSelectedIds([]);
+                    }}
                     className={`px-3 py-2 rounded-lg text-xs font-semibold border transition ${
                       readyOnly
                         ? 'bg-emerald-600/25 border-emerald-500 text-emerald-200'
@@ -353,7 +373,7 @@ function WelcomeWagon({ user }) {
                   >
                     Ready Only ({data?.ready_count || 0})
                   </button>
-                  {(data?.ready_count || 0) > 0 && (
+                  {filteredMembers.some((m) => m.ready_for_graduation) && (
                     <button
                       type="button"
                       onClick={selectAllReady}
@@ -468,10 +488,11 @@ function WelcomeWagon({ user }) {
                               {m.graduation_queued ? (
                                 <button
                                   type="button"
+                                  disabled={cancellingQueueId !== null}
                                   onClick={() => handleCancelQueued(m.id, m.display_name)}
-                                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-900/50 hover:bg-amber-800/70 text-amber-200 border border-amber-700"
+                                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-900/50 hover:bg-amber-800/70 text-amber-200 border border-amber-700 disabled:opacity-50"
                                 >
-                                  Cancel Queue
+                                  {cancellingQueueId === m.id ? 'Cancelling...' : 'Cancel Queue'}
                                 </button>
                               ) : (
                                 <button
@@ -515,7 +536,7 @@ function WelcomeWagon({ user }) {
             />
           )}
         </div>
-      )}
+      ) : null}
 
       <GraduateConfirmModal
         open={gradModalMembers.length > 0}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowPathIcon,
@@ -22,7 +22,7 @@ import TimeDisplay from '../components/TimeDisplay';
 
 function buildChecklist(caps, overview) {
   const items = [];
-  if (!caps || caps.is_admin) {
+  if (caps && caps.is_admin) {
     items.push({
       id: 'setup',
       title: 'Walk through the 6-Step Setup Configurator',
@@ -31,7 +31,7 @@ function buildChecklist(caps, overview) {
       cta: 'Open Setup',
     });
   }
-  if (!caps || caps.is_admin || caps.is_welcome_wagon) {
+  if (caps && (caps.is_admin || caps.is_welcome_wagon)) {
     items.push({
       id: 'ww',
       title:
@@ -43,7 +43,7 @@ function buildChecklist(caps, overview) {
       cta: 'Welcome Wagon',
     });
   }
-  if (!caps || caps.is_admin || caps.is_moderator) {
+  if (caps && (caps.is_admin || caps.is_moderator)) {
     items.push({
       id: 'mod',
       title:
@@ -80,20 +80,26 @@ function Dashboard({ user }) {
     }
   });
 
+  const overviewRef = useRef(null);
   const caps = user?.capabilities;
-  const canModerate = !caps || caps.is_admin || caps.is_moderator;
-  const canWelcome = !caps || caps.is_admin || caps.is_welcome_wagon;
+  const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
+  const canWelcome = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
 
   const loadOverview = useCallback(
     async (isRefresh = false) => {
+      const hasData = Boolean(overviewRef.current);
       try {
-        if (isRefresh) setRefreshing(true);
-        else setLoading(true);
-        setError(null);
+        if (isRefresh && hasData) setRefreshing(true);
+        else {
+          setLoading(true);
+          setError(null);
+        }
         const data = await apiFetch('/api/overview');
+        overviewRef.current = data;
         setOverview(data);
+        setError(null);
       } catch (err) {
-        if (isRefresh) toast.error(err.message);
+        if (isRefresh && hasData) toast.error(err.message);
         else setError(err.message);
       } finally {
         setLoading(false);
@@ -104,9 +110,8 @@ function Dashboard({ user }) {
   );
 
   useEffect(() => {
-    loadOverview(Boolean(overview));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshTick]);
+    loadOverview(Boolean(overviewRef.current));
+  }, [refreshTick, loadOverview]);
 
   const toggleChecklist = (hidden) => {
     setChecklistHidden(hidden);

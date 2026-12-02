@@ -820,8 +820,15 @@ export default function RulesCascadeVisualizer({
                     return (
                       <tr
                         key={t.key}
+                        tabIndex={0}
                         onClick={() => setFocusedPermKey(t.key)}
-                        className={`cursor-pointer transition ${
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setFocusedPermKey(t.key);
+                          }
+                        }}
+                        className={`cursor-pointer transition focus:outline-none focus:ring-2 focus:ring-inset focus:ring-indigo-400 ${
                           isFocused
                             ? 'bg-indigo-600/20'
                             : t.overriddenDeny

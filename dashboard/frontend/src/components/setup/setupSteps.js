@@ -155,6 +155,15 @@ export function evaluateStepReadiness(stepId, form, config, guildMeta) {
   }
 
   if (stepId === 'sam') {
+    const cadenceEnabled = Boolean(form.sam_digest_cadence && form.sam_digest_cadence !== 'off');
+    if (form.sam_report_channel_id) {
+      const digestPerm = perm(form.sam_report_channel_id);
+      if (['missing', 'missing_view', 'missing_send'].includes(digestPerm)) {
+        return { status: 'attention', label: 'Digest permission needed' };
+      }
+    } else if (cadenceEnabled) {
+      return { status: 'attention', label: 'Digest channel needed' };
+    }
     const skipped =
       (form.sam_excluded_channel_ids?.length || 0) + (form.sam_excluded_category_ids?.length || 0);
     return {

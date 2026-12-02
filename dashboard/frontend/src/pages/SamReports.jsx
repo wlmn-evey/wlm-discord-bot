@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowDownTrayIcon,
@@ -23,9 +23,10 @@ function scoreBadgeClasses(score) {
 
 function SamReports({ user }) {
   const toast = useToast();
-  const isAdmin = !user?.capabilities || user.capabilities.is_admin;
+  const isAdmin = Boolean(user?.capabilities && user.capabilities.is_admin);
 
   const [data, setData] = useState(null);
+  const dataRef = useRef(null);
   const [runs, setRuns] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -38,20 +39,28 @@ function SamReports({ user }) {
   const [selectedReport, setSelectedReport] = useState(null);
 
   const loadReports = useCallback(
-    async (isRefresh = false) => {
+    async (isRefresh = false, silentError = false) => {
+      const hasData = Boolean(dataRef.current);
       try {
-        if (isRefresh) setRefreshing(true);
-        else setLoading(true);
-        setError(null);
+        if (isRefresh && hasData) setRefreshing(true);
+        else {
+          setLoading(true);
+          setError(null);
+        }
         const [repRes, histRes] = await Promise.all([
           apiFetch('/api/sam/reports'),
           apiFetch('/api/sam/history?limit=25'),
         ]);
+        dataRef.current = repRes;
         setData(repRes);
         setRuns(histRes.runs || []);
+        setError(null);
       } catch (err) {
-        if (isRefresh) toast.error(err.message);
-        else setError(err.message);
+        if (isRefresh && hasData) {
+          if (!silentError) toast.error(err.message);
+        } else {
+          setError(err.message);
+        }
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -63,6 +72,16 @@ function SamReports({ user }) {
   useEffect(() => {
     loadReports(false);
   }, [loadReports]);
+
+  // Poll automatically while a SAM health check is in progress so the button unlocks
+  // and fresh results appear without requiring a manual page refresh.
+  useEffect(() => {
+    if (!data?.appraisal_in_progress) return undefined;
+    const timer = window.setInterval(() => {
+      loadReports(true, true);
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [data?.appraisal_in_progress, loadReports]);
 
   const handleRunHealthCheck = async () => {
     try {
@@ -179,7 +198,7 @@ function SamReports({ user }) {
             Try Again
           </button>
         </div>
-      ) : (
+      ) : data ? (
         <div className="space-y-5">
           {/* KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -341,7 +360,7 @@ function SamReports({ user }) {
             )}
           </div>
         </div>
-      )}
+      ) : null}
 
       <SamChannelDrawer report={selectedReport} onClose={() => setSelectedReport(null)} />
     </PageGuideLayout>
