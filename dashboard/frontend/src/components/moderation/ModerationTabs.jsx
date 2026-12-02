@@ -111,6 +111,7 @@ export function ModerationLogsTab({
   setLogOffset,
   pageSize,
   onOpenDossier,
+  onInspectCase,
 }) {
   return (
     <div className="space-y-4">
@@ -185,22 +186,31 @@ export function ModerationLogsTab({
           <table className="w-full text-left text-sm">
             <thead className="bg-gray-900/70 text-xs uppercase tracking-wider text-gray-400 border-b border-gray-700">
               <tr>
-                <th className="py-3 px-4">Action</th>
+                <th className="py-3 px-4">Case / Action</th>
                 <th className="py-3 px-4">Target</th>
                 <th className="py-3 px-4">Details</th>
                 <th className="py-3 px-4">Staff</th>
                 <th className="py-3 px-4 text-right">When</th>
+                <th className="py-3 px-4 text-right">Case</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-700/70">
               {logData.logs.map((row) => (
-                <tr key={row.id} className="hover:bg-gray-700/40">
+                <tr key={row.id} className={`hover:bg-gray-700/40 ${row.voided_at ? 'opacity-70' : ''}`}>
                   <td className="py-3 px-4 whitespace-nowrap">
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-xs font-medium ${actionBadgeClasses(row.action)}`}
-                    >
-                      {humanizeAction(row.action)}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[11px] text-gray-400">#{row.id}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-xs font-medium ${actionBadgeClasses(row.action)}`}
+                      >
+                        {humanizeAction(row.action)}
+                      </span>
+                      {row.voided_at && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                          VOIDED
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="py-3 px-4 whitespace-nowrap">
                     {row.target_user_id ? (
@@ -223,6 +233,17 @@ export function ModerationLogsTab({
                   </td>
                   <td className="py-3 px-4 text-xs text-gray-400 text-right whitespace-nowrap">
                     <TimeDisplay value={row.created_at} />
+                  </td>
+                  <td className="py-3 px-4 text-right whitespace-nowrap">
+                    {onInspectCase && (
+                      <button
+                        type="button"
+                        onClick={() => onInspectCase(row.id)}
+                        className="rounded-lg bg-gray-700 hover:bg-gray-600 px-2.5 py-1 text-xs font-semibold text-gray-100"
+                      >
+                        Inspect
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}

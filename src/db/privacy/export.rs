@@ -71,8 +71,16 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
         (
             "moderation_history",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, guild_id::text AS guild_id, action, reason, created_at
+                SELECT id, guild_id::text AS guild_id, action, reason, voided_at, void_reason, created_at
                 FROM moderation_logs WHERE target_user_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "moderation_appeals",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, case_id, action, reason, status,
+                       reviewer_reason, timeout_at, resolved_at, created_at
+                FROM moderation_appeals WHERE appellant_id = $1 ORDER BY created_at DESC
             ) t",
         ),
         (

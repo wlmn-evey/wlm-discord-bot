@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ClockIcon,
   ExclamationTriangleIcon,
@@ -8,6 +8,15 @@ import {
 import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import ConfirmDialog from '../ConfirmDialog';
+
+const TEMP_BAN_OPTIONS = [
+  { label: 'Permanent Ban', minutes: '' },
+  { label: 'Temporary — 1 Day', minutes: '1440' },
+  { label: 'Temporary — 3 Days', minutes: '4320' },
+  { label: 'Temporary — 7 Days', minutes: '10080' },
+  { label: 'Temporary — 14 Days', minutes: '20160' },
+  { label: 'Temporary — 30 Days', minutes: '43200' },
+];
 
 const TIMEOUT_PRESETS = [
   { label: '10 min', minutes: 10 },
@@ -52,8 +61,47 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
   const [banReason, setBanReason] = useState('');
   const [banPurgeSecs, setBanPurgeSecs] = useState(0);
   const [softban, setSoftban] = useState(false);
+  const [tempBanMinutes, setTempBanMinutes] = useState('');
   const [banDm, setBanDm] = useState(true);
   const [confirmBan, setConfirmBan] = useState(false);
+
+  // Reason templates
+  const [templates, setTemplates] = useState([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch('/api/moderation/templates')
+      .then((res) => {
+        if (!cancelled) setTemplates(res.templates || []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const applyTemplate = (tplId) => {
+    const tpl = templates.find((t) => String(t.id) === String(tplId));
+    if (!tpl) return;
+    if (tpl.action === 'warn_yellow' || tpl.action === 'warn_red') {
+      setSeverity(tpl.action === 'warn_red' ? 'red' : 'yellow');
+      setWarnReason(tpl.reason);
+    } else if (tpl.action === 'timeout') {
+      setTimeoutReason(tpl.reason);
+      if (tpl.default_duration_minutes) setDurationMinutes(String(tpl.default_duration_minutes));
+    } else if (tpl.action === 'kick') {
+      setKickReason(tpl.reason);
+    } else if (tpl.action === 'ban' || tpl.action === 'tempban') {
+      setBanReason(tpl.reason);
+      setSoftban(false);
+      setTempBanMinutes(
+        tpl.action === 'tempban' && tpl.default_duration_minutes
+          ? String(tpl.default_duration_minutes)
+          : ''
+      );
+    }
+    toast.info(`Applied template "${tpl.name}".`);
+  };
 
   // Unban form
   const [unbanReason, setUnbanReason] = useState('');
@@ -155,6 +203,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
           reason: banReason.trim(),
           delete_message_seconds: Number(banPurgeSecs),
           softban,
+          duration_minutes: !softban && tempBanMinutes ? Number(tempBanMinutes) : null,
           dm_user: banDm,
         }),
       });
@@ -162,10 +211,13 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
         toast.warning(`Banned ${displayName}, but the automatic softban unban failed. Please unban manually.`);
       } else if (res.softban) {
         toast.success(`Softbanned ${displayName}${res.dm_sent ? ' (DM sent)' : ''}.`);
+      } else if (res.temp_ban_expires_at) {
+        toast.success(`Temporarily banned ${displayName}${res.dm_sent ? ' (DM sent)' : ''}.`);
       } else {
         toast.success(`Banned ${displayName}${res.dm_sent ? ' (DM sent)' : ''}.`);
       }
       setBanReason('');
+      setTempBanMinutes('');
       setConfirmBan(false);
       onSuccess?.();
     } catch (err) {
@@ -195,6 +247,29 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
 
   return (
     <div className="space-y-5">
+      {templates.length > 0 && (
+        <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-3 flex items-center gap-2">
+          <label htmlFor="dossier-template-fill" className="text-xs text-gray-400 shrink-0">
+            Quick template:
+          </label>
+          <select
+            id="dossier-template-fill"
+            defaultValue=""
+            onChange={(e) => {
+              if (e.target.value) applyTemplate(e.target.value);
+              e.target.value = '';
+            }}
+            className="flex-1 rounded-lg bg-gray-800 border border-gray-600 px-2.5 py-1.5 text-xs text-white"
+          >
+            <option value="">Choose a reason template to prefill...</option>
+            {templates.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name} ({t.action})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {/* Issue Warning */}
       <form onSubmit={submitWarn} className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
         <div className="flex items-center gap-2">
@@ -464,11 +539,32 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                   ))}
                 </select>
               </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-400 shrink-0" htmlFor="dossier-ban-duration">
+                  Ban duration:
+                </label>
+                <select
+                  id="dossier-ban-duration"
+                  value={softban ? '' : tempBanMinutes}
+                  disabled={softban}
+                  onChange={(e) => setTempBanMinutes(e.target.value)}
+                  className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-xs text-white disabled:opacity-50"
+                >
+                  {TEMP_BAN_OPTIONS.map((opt) => (
+                    <option key={opt.label} value={opt.minutes}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={softban}
-                  onChange={(e) => setSoftban(e.target.checked)}
+                  onChange={(e) => {
+                    setSoftban(e.target.checked);
+                    if (e.target.checked) setTempBanMinutes('');
+                  }}
                   className="rounded border-gray-600 bg-gray-900 accent-orange-500"
                 />
                 Softban (ban &amp; immediately unban to purge spam without a permanent ban)

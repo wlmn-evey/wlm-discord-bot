@@ -18,8 +18,11 @@ const ACTION_LABELS = {
   untimeout: 'Timeout Lifted',
   kick: 'Kicked',
   ban: 'Banned',
+  tempban: 'Temp Banned',
   softban: 'Softbanned',
   unban: 'Unbanned',
+  case_voided: 'Case Voided',
+  appeal_resolved: 'Appeal Resolved',
   role_update: 'Roles Updated',
   promote: 'Promoted',
   demote: 'Demoted',
@@ -48,7 +51,7 @@ export function humanizeAction(action) {
 
 export function actionBadgeClasses(action) {
   const key = String(action || '').toLowerCase();
-  if (key.includes('red') || key === 'ban' || key === 'softban' || key === 'kick' || key === 'lock') {
+  if (key.includes('red') || key === 'ban' || key === 'tempban' || key === 'softban' || key === 'kick' || key === 'lock') {
     return 'bg-red-900/60 text-red-200 border border-red-700/70';
   }
   if (key.includes('yellow') || key === 'timeout' || key === 'pronoun_revert' || key === 'purge' || key === 'demote') {

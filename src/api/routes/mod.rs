@@ -14,6 +14,7 @@ mod member_roles;
 mod member_tomato;
 mod members;
 mod moderation;
+mod moderation_extended;
 mod overview;
 mod privacy;
 mod public_qa;
@@ -98,6 +99,17 @@ pub use moderation::{
     ChannelLockDto, ChannelLocksResponse, ModLogsQuery, ModerationLogsResponse,
     UnlockChannelRequest, UnlockChannelResponse, get_channel_locks, get_moderation_logs,
     unlock_channel,
+};
+pub use moderation_extended::{
+    AddCaseCommentRequest, AppealsListQuery, CaseCommentDto, CaseDetailResponse,
+    LiftTempBanResponse, MemberAppealCaseDto, MemberAppealDto, MemberAppealsOverviewResponse,
+    MemberSubmitAppealRequest, ModerationTemplatesListResponse, ResolveAppealRequest,
+    ResolveAppealResponse, StaffAppealDto, StaffAppealsListResponse, TempBanDto,
+    TempBansListResponse, UpsertTemplateRequest, VoidCaseRequest, VoidCaseResponse,
+    add_moderation_case_comment, create_moderation_template, delete_moderation_template,
+    get_moderation_case_detail, lift_temp_ban_early, list_active_temp_bans_api,
+    list_moderation_templates, list_my_appeals, list_staff_appeals, resolve_staff_appeal,
+    submit_my_appeal, update_moderation_template, void_moderation_case,
 };
 pub use overview::{
     GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse,

@@ -16,6 +16,13 @@ pub struct ModerationLogRow {
     #[serde(serialize_with = "serde_snowflake::serialize_i64")]
     pub moderator_id: i64,
     pub reason: String,
+    pub voided_at: Option<String>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub voided_by: Option<i64>,
+    pub void_reason: Option<String>,
+    pub track: String,
+    pub severity_weight: i64,
+    pub duration_minutes: Option<i64>,
     pub created_at: String,
 }
 
@@ -34,6 +41,17 @@ pub struct ModerationLogFilter<'a> {
     pub offset: i64,
 }
 
+/// Default escalation severity weight for each disciplinary moderation action.
+pub fn default_severity_weight(action: &str) -> i64 {
+    match action {
+        "warn_yellow" => 1,
+        "warn_red" | "timeout" => 2,
+        "kick" => 3,
+        "ban" | "tempban" => 5,
+        _ => 0,
+    }
+}
+
 pub async fn record_action(
     pool: &PgPool,
     guild_id: u64,
@@ -43,10 +61,46 @@ pub async fn record_action(
     moderator_id: u64,
     reason: &str,
 ) -> sqlx::Result<i64> {
+    record_case(
+        pool,
+        guild_id,
+        action,
+        target_user_id,
+        channel_id,
+        moderator_id,
+        reason,
+        "conduct",
+        default_severity_weight(action),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_case(
+    pool: &PgPool,
+    guild_id: u64,
+    action: &str,
+    target_user_id: Option<u64>,
+    channel_id: Option<u64>,
+    moderator_id: u64,
+    reason: &str,
+    track: &str,
+    severity_weight: i64,
+    duration_minutes: Option<i64>,
+) -> sqlx::Result<i64> {
+    let clean_track = if track == "content" {
+        "content"
+    } else {
+        "conduct"
+    };
     let row: (i64,) = sqlx::query_as(
         r#"
-        INSERT INTO moderation_logs (guild_id, action, target_user_id, channel_id, moderator_id, reason)
-        VALUES ($1, $2, $3, $4, $5, $6)
+        INSERT INTO moderation_logs (
+            guild_id, action, target_user_id, channel_id, moderator_id, reason,
+            track, severity_weight, duration_minutes
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         RETURNING id
         "#,
     )
@@ -56,6 +110,9 @@ pub async fn record_action(
     .bind(channel_id.map(|id| id as i64))
     .bind(moderator_id as i64)
     .bind(reason)
+    .bind(clean_track)
+    .bind(severity_weight.max(0))
+    .bind(duration_minutes)
     .fetch_one(pool)
     .await?;
 
@@ -83,7 +140,7 @@ pub async fn list_actions_filtered(
           AND ($2::text IS NULL OR action = $2)
           AND ($3::text IS NULL OR (
                 ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
-             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
+             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided'))
              OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))
              OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust') OR action LIKE 'qa_%'))
@@ -112,13 +169,14 @@ pub async fn list_actions_filtered(
 
     let rows: Vec<ModerationLogRow> = sqlx::query_as(
         r#"
-        SELECT id, guild_id, action, target_user_id, channel_id, moderator_id, reason, created_at
+        SELECT id, guild_id, action, target_user_id, channel_id, moderator_id, reason,
+               voided_at, voided_by, void_reason, track, severity_weight, duration_minutes, created_at
         FROM moderation_logs
         WHERE guild_id = $1
           AND ($2::text IS NULL OR action = $2)
           AND ($3::text IS NULL OR (
                 ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
-             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'softban', 'unban'))
+             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided'))
              OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))
              OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust') OR action LIKE 'qa_%'))

@@ -25,13 +25,20 @@ import {
   MemberLookupTab,
   ModerationLogsTab,
 } from '../components/moderation/ModerationTabs';
+import {
+  AppealsQueueTab,
+  TempBansTab,
+  TemplatesTab,
+} from '../components/moderation/ModerationExtendedTabs';
+import CaseDetailModal from '../components/moderation/CaseDetailModal';
 
 const PAGE_SIZE = 25;
 
-function Moderation() {
+function Moderation({ user }) {
   const toast = useToast();
   const { openDossier, refreshTick } = useDossier();
   const { textChannels, roles } = useGuildMetadata();
+  const currentUserId = user?.user_id || user?.id;
 
   const [tab, setTab] = useState('flags');
 
@@ -65,6 +72,13 @@ function Moderation() {
   const [bansData, setBansData] = useState(null);
   const [banSearch, setBanSearch] = useState('');
   const [unbanTarget, setUnbanTarget] = useState(null);
+
+  // Appeals, Temp Bans, Templates & Case Detail state
+  const [appealsData, setAppealsData] = useState(null);
+  const [appealStatusFilter, setAppealStatusFilter] = useState('pending');
+  const [tempBans, setTempBans] = useState([]);
+  const [templates, setTemplates] = useState([]);
+  const [inspectCaseId, setInspectCaseId] = useState(null);
 
   const [refreshing, setRefreshing] = useState(false);
   const [issueOpen, setIssueOpen] = useState(false);
@@ -122,22 +136,42 @@ function Moderation() {
     if (!isCancelled()) setBansData(res);
   }, [banSearch]);
 
+  const loadAppeals = useCallback(async (isCancelled = () => false) => {
+    const params = new URLSearchParams({ limit: '50', offset: '0' });
+    if (appealStatusFilter) params.set('status', appealStatusFilter);
+    const res = await apiFetch(`/api/moderation/appeals?${params.toString()}`);
+    if (!isCancelled()) setAppealsData(res);
+  }, [appealStatusFilter]);
+
+  const loadTempBans = useCallback(async (isCancelled = () => false) => {
+    const res = await apiFetch('/api/moderation/temp-bans');
+    if (!isCancelled()) setTempBans(res.temp_bans || []);
+  }, []);
+
+  const loadTemplates = useCallback(async (isCancelled = () => false) => {
+    const res = await apiFetch('/api/moderation/templates');
+    if (!isCancelled()) setTemplates(res.templates || []);
+  }, []);
+
   const refreshActiveTab = useCallback(async () => {
     try {
       setRefreshing(true);
       await Promise.all([
         loadFlags(),
         loadLocks(),
+        loadAppeals(),
+        loadTempBans(),
         tab === 'logs' ? loadLogs() : Promise.resolve(),
         tab === 'members' ? loadMembers() : Promise.resolve(),
         tab === 'bans' ? loadBans() : Promise.resolve(),
+        tab === 'templates' ? loadTemplates() : Promise.resolve(),
       ]);
     } catch (err) {
       toast.error(err.message);
     } finally {
       setRefreshing(false);
     }
-  }, [loadBans, loadFlags, loadLocks, loadLogs, loadMembers, tab, toast]);
+  }, [loadAppeals, loadBans, loadFlags, loadLocks, loadLogs, loadMembers, loadTempBans, loadTemplates, tab, toast]);
 
   useEffect(() => {
     let cancelled = false;
@@ -203,6 +237,37 @@ function Moderation() {
       window.clearTimeout(timer);
     };
   }, [tab, loadBans, banSearch, refreshTick, toast]);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadAppeals(() => cancelled).catch((err) => {
+      if (!cancelled) toast.error(`Couldn't load appeals: ${err.message}`);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadAppeals, refreshTick, toast]);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadTempBans(() => cancelled).catch((err) => {
+      if (!cancelled) toast.error(`Couldn't load temporary bans: ${err.message}`);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadTempBans, refreshTick, toast]);
+
+  useEffect(() => {
+    if (tab !== 'templates') return undefined;
+    let cancelled = false;
+    loadTemplates(() => cancelled).catch((err) => {
+      if (!cancelled) toast.error(`Couldn't load reason templates: ${err.message}`);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, loadTemplates, refreshTick, toast]);
 
   const handleIssueWarning = async (payload) => {
     try {
@@ -308,12 +373,16 @@ function Moderation() {
   };
 
   const activeLocksCount = locksData?.locks?.length || 0;
+  const pendingAppealsCount =
+    appealStatusFilter === 'pending'
+      ? appealsData?.total ?? 0
+      : (appealsData?.appeals || []).filter((a) => a.status === 'pending').length;
 
   return (
     <PageGuideLayout
       pageKey="moderation"
       title="Flags & Moderation"
-      subtitle="Review flags and warnings, open any member's dossier, audit logs, and unlock locked channels."
+      subtitle="Review flags, member appeals, temporary bans, case history, channel locks, and reason templates."
       actions={
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -341,10 +410,13 @@ function Moderation() {
         <div className="flex flex-wrap gap-2 border-b border-gray-700 pb-3" role="tablist" aria-label="Moderation sections">
           {[
             { id: 'flags', label: `Flags & Warnings (${flagData?.active_count ?? 0} open)` },
+            { id: 'appeals', label: `Appeals (${pendingAppealsCount} pending)` },
+            { id: 'tempbans', label: `Temp Bans (${tempBans.length})` },
             { id: 'members', label: 'Member Lookup' },
             { id: 'bans', label: 'Bans' },
             { id: 'logs', label: 'Moderation Log' },
             { id: 'locks', label: `Channel Locks (${activeLocksCount})` },
+            { id: 'templates', label: 'Templates' },
           ].map((t) => (
             <button
               key={t.id}
@@ -541,6 +613,31 @@ function Moderation() {
           </div>
         )}
 
+        {tab === 'appeals' && (
+          <AppealsQueueTab
+            appealsData={appealsData}
+            statusFilter={appealStatusFilter}
+            onStatusFilterChange={setAppealStatusFilter}
+            currentUserId={currentUserId}
+            onOpenDossier={openDossier}
+            onInspectCase={setInspectCaseId}
+            onResolved={() => Promise.all([loadAppeals(), loadLogs(), loadTempBans()])}
+          />
+        )}
+
+        {tab === 'tempbans' && (
+          <TempBansTab
+            tempBans={tempBans}
+            onOpenDossier={openDossier}
+            onInspectCase={setInspectCaseId}
+            onLifted={() => Promise.all([loadTempBans(), loadLogs()])}
+          />
+        )}
+
+        {tab === 'templates' && (
+          <TemplatesTab templates={templates} onChanged={loadTemplates} />
+        )}
+
         {tab === 'members' && (
           <MemberLookupTab
             memberSearch={memberSearch}
@@ -570,6 +667,7 @@ function Moderation() {
             setLogOffset={setLogOffset}
             pageSize={PAGE_SIZE}
             onOpenDossier={openDossier}
+            onInspectCase={setInspectCaseId}
           />
         )}
 
@@ -629,6 +727,11 @@ function Moderation() {
         busy={modalBusy}
         onConfirm={handleUnbanUser}
         onCancel={() => setUnbanTarget(null)}
+      />
+      <CaseDetailModal
+        caseId={inspectCaseId}
+        onClose={() => setInspectCaseId(null)}
+        onUpdated={() => Promise.all([loadLogs(), loadAppeals(), loadTempBans()])}
       />
     </PageGuideLayout>
   );
