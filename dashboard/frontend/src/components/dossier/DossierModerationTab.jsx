@@ -247,6 +247,34 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
 
   return (
     <div className="space-y-5">
+      {dossier.escalation &&
+        (dossier.escalation.content?.score > 0 || dossier.escalation.conduct?.score > 0) && (
+          <div className="rounded-xl bg-amber-950/35 border border-amber-600/40 p-3.5 text-xs space-y-1.5">
+            <p className="font-semibold text-amber-200">Advisory Escalation Score</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-gray-200">
+              <div>
+                Content (90d): <strong>{dossier.escalation.content.score}</strong> (
+                {dossier.escalation.content.infraction_count} cases)
+                {dossier.escalation.content.matched_tier && (
+                  <span className="block text-amber-300">
+                    Suggested: {dossier.escalation.content.matched_tier.label} (
+                    {dossier.escalation.content.matched_tier.recommended_action})
+                  </span>
+                )}
+              </div>
+              <div>
+                Conduct (180d): <strong>{dossier.escalation.conduct.score}</strong> (
+                {dossier.escalation.conduct.infraction_count} cases)
+                {dossier.escalation.conduct.matched_tier && (
+                  <span className="block text-amber-300">
+                    Suggested: {dossier.escalation.conduct.matched_tier.label} (
+                    {dossier.escalation.conduct.matched_tier.recommended_action})
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       {templates.length > 0 && (
         <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-3 flex items-center gap-2">
           <label htmlFor="dossier-template-fill" className="text-xs text-gray-400 shrink-0">

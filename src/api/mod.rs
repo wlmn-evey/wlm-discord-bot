@@ -234,6 +234,41 @@ pub fn build_router(state: AppState) -> Router {
             "/moderation/templates/{id}",
             put(routes::update_moderation_template).delete(routes::delete_moderation_template),
         )
+        // Custom Automod Engine, Advisory Escalation Ladder & Raid Mode
+        .route(
+            "/automod/rules",
+            get(routes::list_automod_rules).post(routes::create_automod_rule),
+        )
+        .route(
+            "/automod/rules/{id}",
+            put(routes::update_automod_rule).delete(routes::delete_automod_rule),
+        )
+        .route(
+            "/automod/rules/{id}/promote",
+            post(routes::promote_automod_rule),
+        )
+        .route("/automod/test", post(routes::test_automod_rules))
+        .route(
+            "/moderation/escalation",
+            get(routes::list_escalation_tiers_api).post(routes::create_escalation_tier_api),
+        )
+        .route(
+            "/moderation/escalation/{id}",
+            put(routes::update_escalation_tier_api).delete(routes::delete_escalation_tier_api),
+        )
+        .route(
+            "/moderation/users/{user_id}/escalation",
+            get(routes::get_user_escalation_preview),
+        )
+        .route("/moderation/raid-mode", get(routes::get_raid_mode_api))
+        .route(
+            "/moderation/raid-mode/activate",
+            post(routes::activate_raid_mode_api),
+        )
+        .route(
+            "/moderation/raid-mode/deactivate",
+            post(routes::deactivate_raid_mode_api),
+        )
         .route("/moderation/bans", get(routes::list_guild_bans))
         .route("/moderation/locks", get(routes::get_channel_locks))
         .route(

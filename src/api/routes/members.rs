@@ -105,6 +105,7 @@ pub struct MemberDossierResponse {
     pub notes: Vec<MemberNoteRow>,
     pub legacy_notes: Option<String>,
     pub recent_mod_logs: Vec<ModerationLogDto>,
+    pub escalation: Option<db::automod::MemberEscalationSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -518,6 +519,10 @@ pub async fn get_member_dossier(
         _ => false,
     };
 
+    let escalation = db::automod::compute_member_escalation_summary(&state.pool, gid, uid)
+        .await
+        .ok();
+
     Ok(Json(MemberDossierResponse {
         user_id: uid.to_string(),
         in_guild: member.is_some(),
@@ -537,6 +542,7 @@ pub async fn get_member_dossier(
         notes,
         legacy_notes,
         recent_mod_logs,
+        escalation,
     }))
 }
 

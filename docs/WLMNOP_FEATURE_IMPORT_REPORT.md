@@ -13,8 +13,8 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
 | - | ------- | -------- | ------ |
 | 1 | Public Member Q&A REST API (+ Discord Member OAuth) | Tier 1 — High Impact | **Shipped (PR #14)** |
 | 2 | GDPR & Member Privacy Suite (`/privacy`, Export, Erasure, DSRs, Retention) | Tier 1 — High Impact | **Shipped (PR #15)** |
-| 3 | Moderation Appeals, Temp Bans, Case Voiding (`/modundo`) & Templates | Tier 1 — High Impact | **Shipped (PR 3)** |
-| 4 | Custom Automod Engine, Advisory Escalation Ladder & Raid Mode (`/raidmode`) | Tier 1 — High Impact | **Next Up (PR 4)** |
+| 3 | Moderation Appeals, Temp Bans, Case Voiding (`/modundo`) & Templates | Tier 1 — High Impact | **Shipped (PR #17)** |
+| 4 | Custom Automod Engine, Advisory Escalation Ladder & Raid Mode (`/raidmode`) | Tier 1 — High Impact | **Shipped (PR 4)** |
 | 5 | Givebutter Donor Integration (`/donate` + Supporter Role Linking) | Tier 2 — High Value | Backlog |
 | 6 | Goose Chaos Events (`/goose`) | Tier 2 — High Value | Backlog |
 | 7 | Onboarding & Welcome Wagon Upgrades (`/roles`, Census, Queue Claiming, Check-Ins, Falling-Off) | Tier 2 — High Value | Backlog |

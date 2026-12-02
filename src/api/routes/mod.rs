@@ -1,5 +1,6 @@
 mod admin;
 mod ask_mod;
+mod automod;
 mod community;
 mod config;
 mod config_regex;
@@ -48,6 +49,15 @@ pub use ask_mod::{
     close_ask_mod_inquiry, get_ask_mod_inquiry_detail, get_ask_mod_settings,
     list_ask_mod_inquiries, reopen_ask_mod_inquiry, reply_ask_mod_inquiry, update_ask_mod_note,
     update_ask_mod_settings,
+};
+pub use automod::{
+    ActivateRaidModeRequest, AutomodRuleDto, AutomodRulesListResponse, DeactivateRaidModeRequest,
+    EscalationTiersListResponse, TestAutomodRequest, TestAutomodResponse, UpsertAutomodRuleRequest,
+    UpsertEscalationTierRequest, activate_raid_mode_api, create_automod_rule,
+    create_escalation_tier_api, deactivate_raid_mode_api, delete_automod_rule,
+    delete_escalation_tier_api, get_raid_mode_api, get_user_escalation_preview, list_automod_rules,
+    list_escalation_tiers_api, promote_automod_rule, test_automod_rules, update_automod_rule,
+    update_escalation_tier_api,
 };
 pub use community::{
     AdjustXpRequest, AdjustXpResponse, CommunityQuery, CommunityStatsResponse, LevelLeaderDto,
