@@ -82,7 +82,7 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
 - **WLMNOP Reference:** `docs/specs/donations.md`
 - **Scope for future import:**
   - `/donate` slash command pointing to the organization's Givebutter URL.
-  - Givebutter webhook ingestion (HMAC-SHA256 constant-time signature verification + idempotency table) and hourly reconciliation job.
+  - Givebutter webhook ingestion (constant-time check of the raw signing secret Givebutter sends in the `Signature` header + idempotency table) and hourly reconciliation job.
   - Privacy-first donor email storage: normalize + HMAC-SHA256 hash; display masked emails (`j***n@e***.com`) in dashboard; never persist plaintext donor emails.
   - Admin donor-link management (list/create/verify/revoke) that auto-grants/revokes the Discord Supporter role, PLUS finish the self-service OAuth-bound claim flow that WLMNOP left incomplete.
 
