@@ -6,6 +6,7 @@ mod config;
 mod config_regex;
 mod entities;
 mod flags;
+mod goose;
 mod member_actions;
 mod member_approval;
 mod member_bulk;
@@ -71,6 +72,14 @@ pub use entities::{ModerationLogDto, WarningDto};
 pub use flags::{
     FlagMutationResponse, FlagsQuery, FlagsResponse, ResolveFlagRequest, delete_flag, get_flags,
     reopen_flag, resolve_flag,
+};
+pub use goose::{
+    ForceEndRequest, ForceEndResponse, ForceSpawnRequest, ForceSpawnResponse, GooseActionDto,
+    GooseActiveResponse, GooseArsenalItemDto, GooseHistoryResponse, GooseMemberArsenalResponse,
+    GoosePaginationQuery, GooseRampageDetailResponse, GooseRampageDto, UpdateGooseSettingsRequest,
+    force_end_goose_api, force_spawn_goose_api, get_goose_active, get_goose_member_arsenal_api,
+    get_goose_rampage_detail_api, get_goose_settings_api, list_goose_history_api,
+    update_goose_settings_api,
 };
 pub use member_actions::{
     TimeoutMemberRequest, TimeoutMemberResponse, UntimeoutMemberRequest, UntimeoutMemberResponse,

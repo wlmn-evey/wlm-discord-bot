@@ -9,6 +9,7 @@ import Moderation from './pages/Moderation';
 import AutomodShield from './pages/AutomodShield';
 import SamReports from './pages/SamReports';
 import Community from './pages/Community';
+import GooseEvents from './pages/GooseEvents';
 import CommunityQa from './pages/CommunityQa';
 import SuggestionBox from './pages/SuggestionBox';
 import AskAMod from './pages/AskAMod';
@@ -35,6 +36,7 @@ const PAGE_TITLES = {
   '/automod': 'Automod & Raid Shield',
   '/sam-reports': 'Channel Health',
   '/community': 'Community & Games',
+  '/goose': 'Goose Events',
   '/qa': 'Community Q&A',
   '/suggestions': 'Suggestion Box',
   '/ask-a-mod': 'Ask a Mod',
@@ -124,6 +126,7 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
             />
             <Route path="/sam-reports" element={<SamReports user={user} />} />
             <Route path="/community" element={<Community user={user} />} />
+            <Route path="/goose" element={<GooseEvents user={user} />} />
             <Route path="/qa" element={<CommunityQa user={user} />} />
             <Route path="/suggestions" element={<SuggestionBox user={user} />} />
             <Route

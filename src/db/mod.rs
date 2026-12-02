@@ -2,6 +2,7 @@ pub mod activity;
 pub mod ask_mod;
 pub mod automod;
 pub mod channel_locks;
+pub mod goose;
 pub mod graduations;
 pub mod import_sqlite;
 pub mod jobs;
@@ -93,6 +94,10 @@ const BACKUP_TABLES: &[&str] = &[
     "channel_locks",
     "tomato_stats",
     "tomato_inventory",
+    "goose_settings",
+    "goose_rampages",
+    "goose_actions",
+    "goose_arsenal",
     "sam_reports",
     "sam_appraisal_runs",
     "sam_report_history",

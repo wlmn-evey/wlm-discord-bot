@@ -218,6 +218,8 @@ pub async fn get_overview(
         ("suggest_graduates", "Daily Graduation Suggestions"),
         ("daily_sam_appraisal", "Daily Channel Health Check"),
         ("privacy_retention_cleanup", "Daily Privacy Retention Sweep"),
+        ("goose_rampage", "Goose Rampage Tick (1m)"),
+        ("goose_arsenal_cleanup", "Goose Ammo Cleanup (30m)"),
     ];
     let scheduled_jobs: Vec<ScheduledJobStatusDto> = known_jobs
         .into_iter()

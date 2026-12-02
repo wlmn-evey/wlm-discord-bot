@@ -108,6 +108,12 @@ pub struct AppState {
     pub public_dsr_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
     /// Per-(guild_id, user_id) recent message timestamps for Automod `spam_rate` detection.
     pub automod_spam_windows: Arc<DashMap<(u64, u64), VecDeque<Instant>>>,
+    /// Per-(guild_id, user_id) 5-minute dedup window for Goose activity recharge tracking.
+    pub goose_activity_dedup: Arc<DashMap<(u64, u64), Instant>>,
+    /// Per-channel 60-second cooldown for subtle `🪿` Goose footprint reactions.
+    pub goose_footprint_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Serializes concurrent Goose rampage lifecycle ticks and force-end transitions.
+    pub goose_lifecycle_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -159,6 +165,9 @@ impl AppState {
             qa_vote_flips: Arc::new(DashMap::new()),
             public_dsr_rate_limits: Arc::new(DashMap::new()),
             automod_spam_windows: Arc::new(DashMap::new()),
+            goose_activity_dedup: Arc::new(DashMap::new()),
+            goose_footprint_cooldowns: Arc::new(DashMap::new()),
+            goose_lifecycle_lock: Arc::new(Mutex::new(())),
         }
     }
 

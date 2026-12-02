@@ -262,7 +262,7 @@ fn render_help_hub<'a>(
         ),
         "tomato" => (
             Color::RED,
-            "## 🍅 Tomato Game",
+            "## 🍅 Tomato Game & 🪿 Goose Chaos Events",
             "• `/claim` · Grab your free starter pack (5 Regular Tomatoes + 2 Fresh Basil + 50 coins)\n\
              • `/daily` · Claim daily coins + 1 Fresh Basil (every 22h) & a free bonus box every 7 days\n\
              • `/inventory` · Check your bag, open lootboxes, or jump to `/tomato-shop`\n\
@@ -272,6 +272,7 @@ fn render_help_hub<'a>(
              • `/caprese` · Start a 45-second co-op Caprese Kitchen Rush in chat for coins & Fresh Basil\n\
              • `/tomato-duel @member [wager]` · Challenge someone to a High-Noon Quick-Draw\n\
              • `/tomato-optout` · Switch between Full Game, Cozy Basil-Only mode, or Opted Out\n\
+             • `/goose status|feed|use|arsenal|me|history|info` · Wild Goose Chaos Events, collaborative feeding & 72h special ammo!\n\
              • Also: `/lootbox` · `/tomatostats` · `/tomatoleaderboard` · `/balance` · `/give` · `/tomato-info`"
                 .to_string(),
         ),
@@ -348,7 +349,7 @@ fn render_help_hub<'a>(
             let mut sections: Vec<String> = vec![
                 "**🧭 Core & Profile:** `/pronouns` · `/suggest` · `/ask-a-mod` · `/qa` · `/privacy` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
                 "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
-                "**🍅 Tomato Game:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/tomatostats` · `/tomatoleaderboard`".into(),
+                "**🍅 Tomato & 🪿 Goose Games:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/goose` · `/tomatostats` · `/tomatoleaderboard`".into(),
             ];
             if perms.is_ww {
                 sections.push(
