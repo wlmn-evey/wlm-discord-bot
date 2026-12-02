@@ -1,0 +1,517 @@
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, PgPool};
+
+use super::DonationResult;
+
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct DonationRecordRow {
+    pub id: i64,
+    pub guild_id: i64,
+    pub provider: String,
+    pub external_transaction_id: String,
+    pub donor_email_hash: Option<String>,
+    pub masked_email: Option<String>,
+    pub amount_cents: i64,
+    pub refunded_cents: i64,
+    pub currency: String,
+    pub status: String,
+    pub is_recurring: bool,
+    pub campaign_code: Option<String>,
+    pub donated_at: String,
+    pub refunded_at: Option<String>,
+    pub source: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl DonationRecordRow {
+    pub fn is_fully_refunded(&self) -> bool {
+        self.status == "refunded"
+            || (self.amount_cents > 0 && self.refunded_cents >= self.amount_cents)
+    }
+
+    pub fn is_qualifying(&self) -> bool {
+        matches!(self.status.as_str(), "succeeded" | "partially_refunded")
+            && self.amount_cents > 0
+            && self.refunded_cents < self.amount_cents
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertDonationRecordInput {
+    pub guild_id: u64,
+    pub provider: String,
+    pub external_transaction_id: String,
+    pub donor_email_hash: Option<String>,
+    pub masked_email: Option<String>,
+    pub amount_cents: i64,
+    pub refunded_cents: i64,
+    pub currency: String,
+    pub status: String,
+    pub is_recurring: bool,
+    pub campaign_code: Option<String>,
+    pub donated_at: String,
+    pub refunded_at: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertDonationRecordOutcome {
+    pub record: DonationRecordRow,
+    pub inserted: bool,
+    pub changed: bool,
+    pub transitioned_to_refunded: bool,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct DonationWebhookEventRow {
+    pub id: i64,
+    pub guild_id: i64,
+    pub provider: String,
+    pub idempotency_key: String,
+    pub event_type: String,
+    pub external_transaction_id: Option<String>,
+    pub status: String,
+    pub detail_json: String,
+    pub received_at: String,
+    pub processed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct DonationReconciliationRunRow {
+    pub id: i64,
+    pub guild_id: i64,
+    pub trigger: String,
+    pub status: String,
+    pub provider_count: i64,
+    pub ledger_count: i64,
+    pub records_upserted: i64,
+    pub refunds_processed: i64,
+    pub roles_revoked: i64,
+    pub drift_count: i64,
+    pub error_message: Option<String>,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DonationOverviewStats {
+    pub verified_links: i64,
+    pub pending_links: i64,
+    pub revoked_links: i64,
+    pub total_donations: i64,
+    pub qualifying_donations: i64,
+    pub refunded_donations: i64,
+    pub total_net_cents: i64,
+    pub failed_webhooks_24h: i64,
+}
+
+pub async fn upsert_donation_record(
+    pool: &PgPool,
+    input: &UpsertDonationRecordInput,
+) -> DonationResult<UpsertDonationRecordOutcome> {
+    let mut tx = pool.begin().await?;
+
+    let existing: Option<(String, i64, i64, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT status, amount_cents, refunded_cents, donor_email_hash
+        FROM donation_records
+        WHERE guild_id = $1 AND provider = $2 AND external_transaction_id = $3
+        FOR UPDATE
+        "#,
+    )
+    .bind(input.guild_id as i64)
+    .bind(&input.provider)
+    .bind(&input.external_transaction_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let was_refunded = existing
+        .as_ref()
+        .is_some_and(|(st, amt, ref_c, _)| st == "refunded" || (*amt > 0 && *ref_c >= *amt));
+
+    let inserted = existing.is_none();
+    let changed = match &existing {
+        None => true,
+        Some((st, amt, ref_c, hash)) => {
+            st != &input.status
+                || *amt != input.amount_cents
+                || *ref_c != input.refunded_cents
+                || (*hash != input.donor_email_hash && input.donor_email_hash.is_some())
+        }
+    };
+
+    let record: DonationRecordRow = sqlx::query_as(
+        r#"
+        INSERT INTO donation_records (
+            guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
+            amount_cents, refunded_cents, currency, status, is_recurring,
+            campaign_code, donated_at, refunded_at, source, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, utc_now_iso(), utc_now_iso())
+        ON CONFLICT (guild_id, provider, external_transaction_id) DO UPDATE SET
+            donor_email_hash = COALESCE(EXCLUDED.donor_email_hash, donation_records.donor_email_hash),
+            masked_email     = COALESCE(EXCLUDED.masked_email, donation_records.masked_email),
+            amount_cents     = GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents),
+            refunded_cents   = GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents),
+            currency         = EXCLUDED.currency,
+            status           = CASE
+                                 WHEN donation_records.status = 'refunded' THEN 'refunded'
+                                 ELSE EXCLUDED.status
+                               END,
+            is_recurring     = EXCLUDED.is_recurring OR donation_records.is_recurring,
+            campaign_code    = COALESCE(EXCLUDED.campaign_code, donation_records.campaign_code),
+            refunded_at      = COALESCE(EXCLUDED.refunded_at, donation_records.refunded_at),
+            updated_at       = utc_now_iso()
+        RETURNING id, guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
+                  amount_cents, refunded_cents, currency, status, is_recurring, campaign_code,
+                  donated_at, refunded_at, source, created_at, updated_at
+        "#,
+    )
+    .bind(input.guild_id as i64)
+    .bind(&input.provider)
+    .bind(&input.external_transaction_id)
+    .bind(&input.donor_email_hash)
+    .bind(&input.masked_email)
+    .bind(input.amount_cents.max(0))
+    .bind(input.refunded_cents.max(0))
+    .bind(&input.currency)
+    .bind(&input.status)
+    .bind(input.is_recurring)
+    .bind(&input.campaign_code)
+    .bind(&input.donated_at)
+    .bind(&input.refunded_at)
+    .bind(&input.source)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let is_now_refunded = record.is_fully_refunded();
+    Ok(UpsertDonationRecordOutcome {
+        record,
+        inserted,
+        changed,
+        transitioned_to_refunded: !was_refunded && is_now_refunded,
+    })
+}
+
+/// Returns true if the given HMAC email hash has at least one active, non-fully-refunded donation.
+pub async fn email_hash_has_qualifying_donation(
+    pool: &PgPool,
+    guild_id: u64,
+    email_hash: &str,
+) -> DonationResult<bool> {
+    let exists: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM donation_records
+            WHERE guild_id = $1
+              AND donor_email_hash = $2
+              AND status IN ('succeeded', 'partially_refunded')
+              AND amount_cents > 0
+              AND refunded_cents < amount_cents
+        )
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(email_hash)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+pub async fn count_ledger_records(pool: &PgPool, guild_id: u64) -> DonationResult<i64> {
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM donation_records WHERE guild_id = $1")
+        .bind(guild_id as i64)
+        .fetch_one(pool)
+        .await?;
+    Ok(n)
+}
+
+pub async fn list_recent_donation_records(
+    pool: &PgPool,
+    guild_id: u64,
+    limit: i64,
+    offset: i64,
+) -> DonationResult<(Vec<DonationRecordRow>, i64)> {
+    let lim = limit.clamp(1, 100);
+    let off = offset.max(0);
+    let (total,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM donation_records WHERE guild_id = $1")
+            .bind(guild_id as i64)
+            .fetch_one(pool)
+            .await?;
+
+    let rows: Vec<DonationRecordRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
+               amount_cents, refunded_cents, currency, status, is_recurring, campaign_code,
+               donated_at, refunded_at, source, created_at, updated_at
+        FROM donation_records
+        WHERE guild_id = $1
+        ORDER BY donated_at DESC, id DESC
+        LIMIT $2 OFFSET $3
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(lim)
+    .bind(off)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
+}
+
+/// Atomically claim an idempotency key for an incoming webhook event.
+/// Returns `Ok(Some(row))` if inserted (first time seen), or `Ok(None)` if duplicate.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_webhook_event_if_new(
+    pool: &PgPool,
+    guild_id: u64,
+    provider: &str,
+    idempotency_key: &str,
+    event_type: &str,
+    external_transaction_id: Option<&str>,
+    status: &str,
+    detail_json: &str,
+) -> DonationResult<Option<DonationWebhookEventRow>> {
+    let row: Option<DonationWebhookEventRow> = sqlx::query_as(
+        r#"
+        INSERT INTO donation_webhook_events (
+            guild_id, provider, idempotency_key, event_type, external_transaction_id,
+            status, detail_json, received_at, processed_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, utc_now_iso(), utc_now_iso())
+        ON CONFLICT (idempotency_key) DO NOTHING
+        RETURNING id, guild_id, provider, idempotency_key, event_type, external_transaction_id,
+                  status, detail_json, received_at, processed_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(provider)
+    .bind(idempotency_key)
+    .bind(event_type)
+    .bind(external_transaction_id)
+    .bind(status)
+    .bind(detail_json)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row)
+}
+
+pub async fn update_webhook_event_status(
+    pool: &PgPool,
+    event_row_id: i64,
+    status: &str,
+    detail_json: &str,
+) -> DonationResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE donation_webhook_events
+        SET status = $2,
+            detail_json = $3,
+            processed_at = utc_now_iso()
+        WHERE id = $1
+        "#,
+    )
+    .bind(event_row_id)
+    .bind(status)
+    .bind(detail_json)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_webhook_events(
+    pool: &PgPool,
+    guild_id: u64,
+    limit: i64,
+    offset: i64,
+) -> DonationResult<(Vec<DonationWebhookEventRow>, i64)> {
+    let lim = limit.clamp(1, 100);
+    let off = offset.max(0);
+    let (total,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM donation_webhook_events WHERE guild_id = $1")
+            .bind(guild_id as i64)
+            .fetch_one(pool)
+            .await?;
+
+    let rows: Vec<DonationWebhookEventRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, provider, idempotency_key, event_type, external_transaction_id,
+               status, detail_json, received_at, processed_at
+        FROM donation_webhook_events
+        WHERE guild_id = $1
+        ORDER BY id DESC
+        LIMIT $2 OFFSET $3
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(lim)
+    .bind(off)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
+}
+
+pub async fn create_reconciliation_run(
+    pool: &PgPool,
+    guild_id: u64,
+    trigger: &str,
+    initial_ledger_count: i64,
+) -> DonationResult<DonationReconciliationRunRow> {
+    let row: DonationReconciliationRunRow = sqlx::query_as(
+        r#"
+        INSERT INTO donation_reconciliation_runs (
+            guild_id, trigger, status, ledger_count, started_at
+        )
+        VALUES ($1, $2, 'ok', $3, utc_now_iso())
+        RETURNING id, guild_id, trigger, status, provider_count, ledger_count, records_upserted,
+                  refunds_processed, roles_revoked, drift_count, error_message, started_at, completed_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(trigger)
+    .bind(initial_ledger_count)
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_reconciliation_run(
+    pool: &PgPool,
+    run_id: i64,
+    status: &str,
+    provider_count: i64,
+    ledger_count: i64,
+    records_upserted: i64,
+    refunds_processed: i64,
+    roles_revoked: i64,
+    drift_count: i64,
+    error_message: Option<&str>,
+) -> DonationResult<DonationReconciliationRunRow> {
+    let row: DonationReconciliationRunRow = sqlx::query_as(
+        r#"
+        UPDATE donation_reconciliation_runs
+        SET status = $2,
+            provider_count = $3,
+            ledger_count = $4,
+            records_upserted = $5,
+            refunds_processed = $6,
+            roles_revoked = $7,
+            drift_count = $8,
+            error_message = $9,
+            completed_at = utc_now_iso()
+        WHERE id = $1
+        RETURNING id, guild_id, trigger, status, provider_count, ledger_count, records_upserted,
+                  refunds_processed, roles_revoked, drift_count, error_message, started_at, completed_at
+        "#,
+    )
+    .bind(run_id)
+    .bind(status)
+    .bind(provider_count)
+    .bind(ledger_count)
+    .bind(records_upserted)
+    .bind(refunds_processed)
+    .bind(roles_revoked)
+    .bind(drift_count)
+    .bind(error_message)
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn list_reconciliation_runs(
+    pool: &PgPool,
+    guild_id: u64,
+    limit: i64,
+) -> DonationResult<Vec<DonationReconciliationRunRow>> {
+    let lim = limit.clamp(1, 50);
+    let rows: Vec<DonationReconciliationRunRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, trigger, status, provider_count, ledger_count, records_upserted,
+               refunds_processed, roles_revoked, drift_count, error_message, started_at, completed_at
+        FROM donation_reconciliation_runs
+        WHERE guild_id = $1
+        ORDER BY id DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(lim)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn get_overview_stats(
+    pool: &PgPool,
+    guild_id: u64,
+) -> DonationResult<DonationOverviewStats> {
+    let gid = guild_id as i64;
+    let (verified_links, pending_links, revoked_links): (i64, i64, i64) = sqlx::query_as(
+        r#"
+        SELECT
+            COALESCE(SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN status = 'revoked' THEN 1 ELSE 0 END), 0)::bigint
+        FROM donor_member_links
+        WHERE guild_id = $1
+        "#,
+    )
+    .bind(gid)
+    .fetch_one(pool)
+    .await?;
+
+    let (total_donations, qualifying_donations, refunded_donations, total_net_cents): (
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        r#"
+        SELECT
+            COUNT(*)::bigint,
+            COALESCE(SUM(CASE WHEN status IN ('succeeded', 'partially_refunded') AND amount_cents > 0 AND refunded_cents < amount_cents THEN 1 ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(CASE WHEN status = 'refunded' OR (amount_cents > 0 AND refunded_cents >= amount_cents) THEN 1 ELSE 0 END), 0)::bigint,
+            COALESCE(SUM(GREATEST(amount_cents - refunded_cents, 0)), 0)::bigint
+        FROM donation_records
+        WHERE guild_id = $1
+        "#,
+    )
+    .bind(gid)
+    .fetch_one(pool)
+    .await?;
+
+    let cutoff_24h = (chrono::Utc::now() - chrono::Duration::hours(24))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let (failed_webhooks_24h,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM donation_webhook_events
+        WHERE guild_id = $1
+          AND status IN ('failed', 'invalid_signature')
+          AND received_at >= $2
+        "#,
+    )
+    .bind(gid)
+    .bind(&cutoff_24h)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(DonationOverviewStats {
+        verified_links,
+        pending_links,
+        revoked_links,
+        total_donations,
+        qualifying_donations,
+        refunded_donations,
+        total_net_cents,
+        failed_webhooks_24h,
+    })
+}

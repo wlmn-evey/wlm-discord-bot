@@ -3,6 +3,25 @@
  * Kept warm, jargon-free, and focused on what actually happens in Discord.
  */
 export const PAGE_GUIDES = {
+  donations: {
+    title: 'How Supporters & Givebutter Donations Work',
+    tagline: 'Privacy-first donor verification that links Givebutter supporters to their Discord Supporter role without ever storing plaintext emails.',
+    whatYouCanDo: [
+      'Review verified, pending, revoked, and expired donor links with resolved Discord names, masked emails, and direct links to each member’s Staff Dossier.',
+      'Manually link and verify a donor for members who need help, or revoke a link cleanly in one click — Discord Supporter role grants and removals sync automatically.',
+      'Monitor signed Givebutter webhook deliveries, inspect the masked donation ledger, and run an on-demand Givebutter reconciliation sync anytime.',
+      'Configure your Givebutter campaign URL, Discord Supporter role, optional sync/refund alert channel, and self-service 6-digit verification settings.',
+    ],
+    safetyNotes: [
+      'Plaintext donor emails are never stored in PostgreSQL, backups, or audit logs — every address is immediately normalized, HMAC-SHA256 hashed, and masked.',
+      'Self-service claims at /donate require Discord OAuth sign-in plus a 6-digit email verification code, preventing unauthorized role claims and email enumeration.',
+      'When Auto-Revoke on Full Refund is enabled, Givebutter refund webhooks and hourly sync automatically revoke links and clear the Supporter role only if the member has no other active qualifying donations.',
+    ],
+    discordCommands: [
+      { cmd: '/donate', desc: 'Shows the private Support WLMN card with Givebutter & Claim Supporter Role links' },
+      { cmd: '/ask-a-mod open', desc: 'Fallback path for donors who want an admin to verify their link manually' },
+    ],
+  },
   goose: {
     title: 'How Goose Chaos Events Work',
     tagline: 'Rare, collaborative server-wide chaos events that tie straight into Tomato Game 2.0, XP blessings, and 72-hour special ammo.',

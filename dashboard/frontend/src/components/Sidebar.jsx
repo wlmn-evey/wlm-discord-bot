@@ -13,6 +13,7 @@ import {
   ShieldExclamationIcon,
   FlagIcon,
   FireIcon,
+  HeartIcon,
   TrophyIcon,
   TableCellsIcon,
   XMarkIcon,
@@ -55,6 +56,12 @@ const navigation = [
     href: '/roles-permissions',
     icon: TableCellsIcon,
     allowed: () => true,
+  },
+  {
+    name: 'Supporters & Donations',
+    href: '/donations',
+    icon: HeartIcon,
+    allowed: (c) => !c || c.is_admin,
   },
   {
     name: 'Privacy & Data Requests',

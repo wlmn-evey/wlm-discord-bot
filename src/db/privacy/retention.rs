@@ -15,6 +15,8 @@ pub struct RetentionRunReport {
     pub sam_history_pruned: i64,
     pub goose_arsenal_pruned: i64,
     pub goose_records_anonymized: i64,
+    pub donation_challenges_pruned: i64,
+    pub donation_logs_pruned: i64,
 }
 
 /// Daily GDPR data-retention sweep:
@@ -220,6 +222,52 @@ pub async fn run_retention_cleanup(
     .await?
     .rows_affected() as i64;
     report.goose_records_anonymized = anon_rampages + anon_actions;
+
+    // 7. Prune expired/completed donation claim challenges older than 90 days and aged webhook/reconciliation logs
+    let challenge_cutoff = (Utc::now() - Duration::days(90))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    report.donation_challenges_pruned = sqlx::query(
+        r#"
+        DELETE FROM donation_claim_challenges
+        WHERE guild_id = $1
+          AND created_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&challenge_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+
+    let donation_log_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(90)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let pruned_webhooks = sqlx::query(
+        r#"
+        DELETE FROM donation_webhook_events
+        WHERE guild_id = $1
+          AND received_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&donation_log_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+    let pruned_runs = sqlx::query(
+        r#"
+        DELETE FROM donation_reconciliation_runs
+        WHERE guild_id = $1
+          AND started_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&donation_log_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+    report.donation_logs_pruned = pruned_webhooks + pruned_runs;
 
     Ok(report)
 }

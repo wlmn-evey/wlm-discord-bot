@@ -114,6 +114,12 @@ pub struct AppState {
     pub goose_footprint_cooldowns: Arc<DashMap<u64, Instant>>,
     /// Serializes concurrent Goose rampage lifecycle ticks and force-end transitions.
     pub goose_lifecycle_lock: Arc<Mutex<()>>,
+    /// Serializes Givebutter donation reconciliation sweeps (hourly worker, webhook catch-up, manual admin runs).
+    pub donation_reconcile_lock: Arc<Mutex<()>>,
+    /// Per-(member_id, action) rolling 1-hour rate limits for self-service donation claim requests & verifications.
+    pub donation_claim_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
+    /// Per-guild cooldown preventing repeated on-demand Givebutter API syncs during claim bursts.
+    pub donation_live_sync_cooldowns: Arc<DashMap<u64, Instant>>,
 }
 
 impl AppState {
@@ -168,7 +174,51 @@ impl AppState {
             goose_activity_dedup: Arc::new(DashMap::new()),
             goose_footprint_cooldowns: Arc::new(DashMap::new()),
             goose_lifecycle_lock: Arc::new(Mutex::new(())),
+            donation_reconcile_lock: Arc::new(Mutex::new(())),
+            donation_claim_rate_limits: Arc::new(DashMap::new()),
+            donation_live_sync_cooldowns: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Enforce per-key rolling 1-hour rate limit for self-service donation claim requests/verifications.
+    pub fn check_donation_claim_rate_limit(
+        &self,
+        key: &str,
+        max_per_hour: usize,
+    ) -> Result<(), u64> {
+        let now = Instant::now();
+        let window = Duration::from_secs(3600);
+        if self.donation_claim_rate_limits.len() > 2_000 {
+            self.donation_claim_rate_limits.retain(|_, q| {
+                q.back()
+                    .is_some_and(|ts| now.saturating_duration_since(*ts) < window)
+            });
+        }
+        let mut entry = self
+            .donation_claim_rate_limits
+            .entry(key.to_string())
+            .or_default();
+        while let Some(front) = entry.front() {
+            if now.saturating_duration_since(*front) >= window {
+                entry.pop_front();
+            } else {
+                break;
+            }
+        }
+        if entry.len() >= max_per_hour {
+            let retry_after = entry
+                .front()
+                .map(|oldest| {
+                    window
+                        .saturating_sub(now.saturating_duration_since(*oldest))
+                        .as_secs()
+                        .max(1)
+                })
+                .unwrap_or(60);
+            return Err(retry_after);
+        }
+        entry.push_back(now);
+        Ok(())
     }
 
     /// Enforce per-client public DSR submission rate limit (max 3 requests per rolling hour).

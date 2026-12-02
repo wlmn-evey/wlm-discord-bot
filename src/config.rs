@@ -50,6 +50,20 @@ pub struct AppConfig {
     pub discord_redirect_uri: Option<String>,
     pub session_secret: Option<String>,
     pub dashboard_allow_unauthenticated_local: bool,
+
+    // Givebutter Donor Integration & Claim Verification Email
+    pub givebutter_api_key: Option<String>,
+    pub givebutter_webhook_secret: Option<String>,
+    pub givebutter_api_base_url: String,
+    pub givebutter_donation_url: String,
+    pub donation_claim_hash_secret: Option<String>,
+    pub supporter_role_id: Option<u64>,
+    pub resend_api_key: Option<String>,
+    pub resend_api_base_url: String,
+    pub donation_email_from: Option<String>,
+    pub donation_email_webhook_url: Option<String>,
+    pub donation_email_webhook_token: Option<String>,
+    pub public_donate_claim_url: Option<String>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -78,6 +92,39 @@ impl fmt::Debug for AppConfig {
                 &self.session_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field("oauth_configured", &self.oauth_configured())
+            .field(
+                "givebutter_api_key",
+                &self.givebutter_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "givebutter_webhook_secret",
+                &self
+                    .givebutter_webhook_secret
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("givebutter_api_base_url", &self.givebutter_api_base_url)
+            .field("givebutter_donation_url", &self.givebutter_donation_url)
+            .field(
+                "donation_claim_hash_secret",
+                &self
+                    .donation_claim_hash_secret
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("supporter_role_id", &self.supporter_role_id)
+            .field(
+                "resend_api_key",
+                &self.resend_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("donation_email_from", &self.donation_email_from)
+            .field(
+                "donation_email_webhook_token",
+                &self
+                    .donation_email_webhook_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -159,6 +206,26 @@ impl AppConfig {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
+        let givebutter_api_key = get("GIVEBUTTER_API_KEY");
+        let givebutter_webhook_secret = get("GIVEBUTTER_WEBHOOK_SECRET");
+        let givebutter_api_base_url = get("GIVEBUTTER_API_BASE_URL")
+            .unwrap_or_else(|| "https://api.givebutter.com/v1".to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let givebutter_donation_url = get("GIVEBUTTER_DONATION_URL")
+            .unwrap_or_else(|| "https://givebutter.com/wlmn".to_string());
+        let donation_claim_hash_secret = get("DONATION_CLAIM_HASH_SECRET");
+        let supporter_role_id = parse_valid_id(get("SUPPORTER_ROLE_ID").as_deref());
+        let resend_api_key = get("RESEND_API_KEY");
+        let resend_api_base_url = get("RESEND_API_BASE_URL")
+            .unwrap_or_else(|| "https://api.resend.com".to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let donation_email_from = get("DONATION_EMAIL_FROM");
+        let donation_email_webhook_url = get("DONATION_EMAIL_WEBHOOK_URL");
+        let donation_email_webhook_token = get("DONATION_EMAIL_WEBHOOK_TOKEN");
+        let public_donate_claim_url = get("PUBLIC_DONATE_CLAIM_URL");
+
         Self {
             discord_bot_token,
             guild_id,
@@ -188,6 +255,18 @@ impl AppConfig {
             discord_redirect_uri,
             session_secret,
             dashboard_allow_unauthenticated_local,
+            givebutter_api_key,
+            givebutter_webhook_secret,
+            givebutter_api_base_url,
+            givebutter_donation_url,
+            donation_claim_hash_secret,
+            supporter_role_id,
+            resend_api_key,
+            resend_api_base_url,
+            donation_email_from,
+            donation_email_webhook_url,
+            donation_email_webhook_token,
+            public_donate_claim_url,
         }
     }
 
@@ -264,6 +343,60 @@ impl AppConfig {
         }
         out
     }
+
+    /// Return the configured `DONATION_CLAIM_HASH_SECRET` only if it meets the 32-char minimum.
+    pub fn valid_donation_hash_secret(&self) -> Option<&str> {
+        self.donation_claim_hash_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() >= 32)
+    }
+
+    /// Report which transactional email backend is configured for self-service donation claims.
+    pub fn donation_email_provider(&self) -> &'static str {
+        if self.resend_api_key.is_some() && self.donation_email_from.is_some() {
+            "resend"
+        } else if self
+            .donation_email_webhook_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://") || cfg!(debug_assertions))
+        {
+            "webhook"
+        } else {
+            "unconfigured"
+        }
+    }
+
+    /// Resolve the member-facing self-service donation claim URL (`/donate`).
+    pub fn resolved_public_donate_claim_url(&self) -> Option<String> {
+        if let Some(explicit) = self
+            .public_donate_claim_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        {
+            return Some(explicit.to_string());
+        }
+        // Prefer the public HTTPS redirect origin if OAuth2 is configured on a public host,
+        // else fall back to the first configured dashboard origin.
+        if let Some(redirect) = self.discord_redirect_uri.as_deref()
+            && let Ok(parsed) = url::Url::parse(redirect)
+            && matches!(parsed.scheme(), "https" | "http")
+            && let Some(host) = parsed.host_str()
+        {
+            let authority = match parsed.port() {
+                Some(p) => format!("{host}:{p}"),
+                None => host.to_string(),
+            };
+            return Some(format!("{}://{authority}/donate", parsed.scheme()));
+        }
+        self.dashboard_origin
+            .split(',')
+            .next()
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .map(|origin| format!("{origin}/donate"))
+    }
 }
 
 fn parse_valid_id(raw: Option<&str>) -> Option<u64> {
@@ -321,13 +454,30 @@ mod tests {
         map.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "666".into());
         map.insert("FLAG_MODERATOR_ROLE_IDS".into(), "777,888".into());
         map.insert("FLAG_NOTIFY_USER_IDS".into(), "999".into());
+        map.insert("GIVEBUTTER_API_KEY".into(), "gb_live_secret_123".into());
+        map.insert("GIVEBUTTER_WEBHOOK_SECRET".into(), "gb_whsec_456".into());
+        map.insert(
+            "DONATION_CLAIM_HASH_SECRET".into(),
+            "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6".into(),
+        );
+        map.insert("RESEND_API_KEY".into(), "re_secret_789".into());
+        map.insert(
+            "DONATION_EMAIL_WEBHOOK_TOKEN".into(),
+            "wh_email_bearer_000".into(),
+        );
 
         let cfg = AppConfig::from_map(&map);
         assert!(cfg.validate().is_empty());
+        assert!(cfg.valid_donation_hash_secret().is_some());
         let debug_str = format!("{cfg:?}");
         assert!(!debug_str.contains("super-secret-token"));
         assert!(!debug_str.contains("oauth-secret"));
         assert!(!debug_str.contains("session-secret"));
+        assert!(!debug_str.contains("gb_live_secret_123"));
+        assert!(!debug_str.contains("gb_whsec_456"));
+        assert!(!debug_str.contains("a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"));
+        assert!(!debug_str.contains("re_secret_789"));
+        assert!(!debug_str.contains("wh_email_bearer_000"));
         assert!(debug_str.contains("[REDACTED]"));
     }
 

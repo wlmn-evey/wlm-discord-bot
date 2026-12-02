@@ -16,6 +16,8 @@ import AskAMod from './pages/AskAMod';
 import RolesPermissions from './pages/RolesPermissions';
 import Configuration from './pages/Configuration';
 import PrivacyAdmin from './pages/PrivacyAdmin';
+import DonationsAdmin from './pages/DonationsAdmin';
+import MemberDonateClaim from './pages/MemberDonateClaim';
 import PublicPrivacyPolicy from './pages/PublicPrivacyPolicy';
 import PublicPrivacyRequest from './pages/PublicPrivacyRequest';
 import MemberPrivacySettings from './pages/MemberPrivacySettings';
@@ -41,6 +43,7 @@ const PAGE_TITLES = {
   '/suggestions': 'Suggestion Box',
   '/ask-a-mod': 'Ask a Mod',
   '/roles-permissions': 'Roles & Permissions',
+  '/donations': 'Supporters & Donations',
   '/privacy-admin': 'Privacy & Data Requests',
   '/configuration': 'Setup & Settings',
 };
@@ -136,6 +139,10 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
             <Route
               path="/roles-permissions"
               element={<RolesPermissions user={user} onDirtyChange={setHasUnsavedRoles} />}
+            />
+            <Route
+              path="/donations"
+              element={isAdmin ? <DonationsAdmin user={user} /> : <Navigate to="/" replace />}
             />
             <Route
               path="/privacy-admin"
@@ -372,6 +379,9 @@ function AppInner() {
             <Link to="/appeals" className="hover:text-indigo-300 transition">
               Moderation Appeals
             </Link>
+            <Link to="/donate" className="hover:text-amber-300 transition">
+              Support &amp; Claim Role
+            </Link>
           </div>
         </div>
       </div>
@@ -405,6 +415,9 @@ function AppRouter() {
   }
   if (location.pathname === '/appeals') {
     return <MemberAppeals />;
+  }
+  if (location.pathname === '/donate') {
+    return <MemberDonateClaim />;
   }
   return <AppInner />;
 }

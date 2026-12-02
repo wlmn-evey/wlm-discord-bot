@@ -1,0 +1,490 @@
+use chrono::Utc;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::db::donations::{
+    DonationResult, UpsertDonationRecordInput, hash_donor_email, mask_email, normalize_email,
+};
+
+#[derive(Debug, Clone)]
+pub struct ParsedGivebutterTransaction {
+    pub external_transaction_id: String,
+    pub donor_email_normalized: Option<String>,
+    pub amount_cents: i64,
+    pub refunded_cents: i64,
+    pub currency: String,
+    pub status: String,
+    pub is_recurring: bool,
+    pub campaign_code: Option<String>,
+    pub donated_at: String,
+    pub refunded_at: Option<String>,
+}
+
+impl ParsedGivebutterTransaction {
+    /// Convert into a privacy-safe DB upsert input by HMAC-hashing and masking the email immediately.
+    pub fn into_upsert_input(
+        self,
+        guild_id: u64,
+        source: &str,
+        hash_secret: &str,
+    ) -> DonationResult<UpsertDonationRecordInput> {
+        let (donor_email_hash, masked_email) = match self.donor_email_normalized.as_deref() {
+            Some(norm) => (
+                Some(hash_donor_email(norm, hash_secret)?),
+                Some(mask_email(norm)),
+            ),
+            None => (None, None),
+        };
+        Ok(UpsertDonationRecordInput {
+            guild_id,
+            provider: "givebutter".to_string(),
+            external_transaction_id: self.external_transaction_id,
+            donor_email_hash,
+            masked_email,
+            amount_cents: self.amount_cents.max(0),
+            refunded_cents: self.refunded_cents.max(0),
+            currency: self.currency,
+            status: self.status,
+            is_recurring: self.is_recurring,
+            campaign_code: self.campaign_code,
+            donated_at: self.donated_at,
+            refunded_at: self.refunded_at,
+            source: source.to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedGivebutterWebhook {
+    pub event_id: String,
+    pub event_type: String,
+    pub transaction: Option<ParsedGivebutterTransaction>,
+}
+
+/// Whether a Givebutter webhook event type should update the donation ledger.
+pub fn is_supported_donation_webhook_event(event_type: &str) -> bool {
+    let lower = event_type.trim().to_ascii_lowercase();
+    lower.starts_with("transaction.")
+        || lower.starts_with("refund.")
+        || lower.starts_with("donation.")
+}
+
+fn read_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(val) = obj.get(k) {
+            if let Some(s) = val.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            } else if let Some(n) = val.as_i64() {
+                return Some(n.to_string());
+            } else if let Some(n) = val.as_u64() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_bool(obj: &Value, keys: &[&str]) -> Option<bool> {
+    for &k in keys {
+        if let Some(val) = obj.get(k) {
+            if let Some(b) = val.as_bool() {
+                return Some(b);
+            }
+            if let Some(s) = val.as_str() {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => return Some(true),
+                    "false" | "0" | "no" => return Some(false),
+                    _ => {}
+                }
+            }
+            if let Some(n) = val.as_i64() {
+                return Some(n != 0);
+            }
+        }
+    }
+    None
+}
+
+/// Parse a Givebutter monetary field into integer cents.
+/// Givebutter REST v1 returns dollar values (e.g. `25`, `25.5`, `"25.00"`); we also support
+/// explicit `*_cents` integer keys when present.
+fn parse_money_cents(obj: &Value, cents_keys: &[&str], dollar_keys: &[&str]) -> Option<i64> {
+    for &k in cents_keys {
+        if let Some(v) = obj.get(k) {
+            if let Some(n) = v.as_i64() {
+                return Some(n.max(0));
+            }
+            if let Some(s) = v.as_str()
+                && let Ok(n) = s.trim().parse::<i64>()
+            {
+                return Some(n.max(0));
+            }
+        }
+    }
+    for &k in dollar_keys {
+        if let Some(v) = obj.get(k) {
+            if let Some(f) = v.as_f64()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                return Some((f * 100.0).round() as i64);
+            }
+            if let Some(s) = v.as_str()
+                && let Ok(f) = s.trim().parse::<f64>()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                return Some((f * 100.0).round() as i64);
+            }
+        }
+    }
+    None
+}
+
+fn extract_email_normalized(data: &Value) -> Option<String> {
+    let direct = read_str(data, &["email", "donor_email", "supporter_email"]);
+    if let Some(e) = direct.as_deref().and_then(normalize_email) {
+        return Some(e);
+    }
+    for nested_key in ["contact", "donor", "supporter", "transaction"] {
+        if let Some(nested) = data.get(nested_key) {
+            if let Some(e) = read_str(nested, &["email", "primary_email", "donor_email"])
+                .as_deref()
+                .and_then(normalize_email)
+            {
+                return Some(e);
+            }
+            if let Some(inner_contact) = nested.get("contact")
+                && let Some(e) = read_str(inner_contact, &["email", "primary_email"])
+                    .as_deref()
+                    .and_then(normalize_email)
+            {
+                return Some(e);
+            }
+        }
+    }
+    None
+}
+
+/// Parse a Givebutter transaction/refund JSON object into a normalized record.
+pub fn parse_transaction_value(
+    data: &Value,
+    event_hint: Option<&str>,
+) -> Option<ParsedGivebutterTransaction> {
+    let hint_lower = event_hint.unwrap_or("").trim().to_ascii_lowercase();
+    let is_refund_event = hint_lower.starts_with("refund.");
+
+    let nested_tx = data.get("transaction");
+    let tx_id = if is_refund_event {
+        read_str(data, &["transaction_id", "donation_id"])
+            .or_else(|| nested_tx.and_then(|t| read_str(t, &["id", "number"])))
+            .or_else(|| read_str(data, &["id", "number"]))?
+    } else {
+        read_str(data, &["id", "transaction_id", "donation_id", "number"])
+            .or_else(|| nested_tx.and_then(|t| read_str(t, &["id", "number"])))?
+    };
+
+    let amount_cents = if is_refund_event {
+        nested_tx
+            .and_then(|t| parse_money_cents(t, &["amount_cents"], &["amount", "donated"]))
+            .or_else(|| {
+                parse_money_cents(
+                    data,
+                    &["original_amount_cents", "amount_cents"],
+                    &["original_amount", "amount", "donated"],
+                )
+            })
+            .unwrap_or(0)
+    } else {
+        parse_money_cents(data, &["amount_cents"], &["amount", "donated"]).unwrap_or(0)
+    };
+
+    let explicit_refunded_cents = parse_money_cents(
+        data,
+        &["refunded_cents", "amount_refunded_cents"],
+        &["refunded_amount", "amount_refunded"],
+    );
+    let refunded_flag = read_bool(data, &["refunded"]).unwrap_or(false)
+        || nested_tx
+            .and_then(|t| read_bool(t, &["refunded"]))
+            .unwrap_or(false);
+
+    let raw_status = read_str(data, &["status"])
+        .or_else(|| nested_tx.and_then(|t| read_str(t, &["status"])))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let (status, refunded_cents) = if is_refund_event {
+        let refund_amt = explicit_refunded_cents
+            .or_else(|| parse_money_cents(data, &["amount_cents"], &["amount"]))
+            .unwrap_or(amount_cents);
+        if amount_cents == 0 || refund_amt >= amount_cents {
+            ("refunded".to_string(), amount_cents.max(refund_amt))
+        } else {
+            ("partially_refunded".to_string(), refund_amt)
+        }
+    } else if refunded_flag
+        || raw_status == "refunded"
+        || raw_status == "disputed"
+        || raw_status == "chargeback"
+    {
+        let ref_c = explicit_refunded_cents
+            .unwrap_or(amount_cents)
+            .max(amount_cents);
+        ("refunded".to_string(), ref_c)
+    } else if let Some(ref_c) = explicit_refunded_cents
+        && ref_c > 0
+    {
+        if amount_cents > 0 && ref_c >= amount_cents {
+            ("refunded".to_string(), ref_c)
+        } else {
+            ("partially_refunded".to_string(), ref_c)
+        }
+    } else if matches!(
+        raw_status.as_str(),
+        "failed" | "declined" | "canceled" | "cancelled"
+    ) || hint_lower.ends_with(".failed")
+    {
+        ("failed".to_string(), 0)
+    } else if matches!(raw_status.as_str(), "pending" | "processing") {
+        ("pending".to_string(), 0)
+    } else {
+        ("succeeded".to_string(), 0)
+    };
+
+    let currency = read_str(data, &["currency"])
+        .or_else(|| nested_tx.and_then(|t| read_str(t, &["currency"])))
+        .unwrap_or_else(|| "USD".to_string())
+        .to_ascii_uppercase();
+    let currency = if currency.len() == 3 && currency.bytes().all(|b| b.is_ascii_alphabetic()) {
+        currency
+    } else {
+        "USD".to_string()
+    };
+
+    let is_recurring = read_bool(data, &["is_recurring", "recurring"]).unwrap_or(false)
+        || data.get("plan_id").is_some_and(|v| !v.is_null())
+        || nested_tx.is_some_and(|t| {
+            read_bool(t, &["is_recurring", "recurring"]).unwrap_or(false)
+                || t.get("plan_id").is_some_and(|v| !v.is_null())
+        });
+
+    let campaign_code = read_str(data, &["campaign_code", "campaign_slug"])
+        .or_else(|| nested_tx.and_then(|t| read_str(t, &["campaign_code", "campaign_slug"])));
+
+    let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let donated_at = read_str(
+        data,
+        &["transacted_at", "captured_at", "created_at", "donated_at"],
+    )
+    .or_else(|| {
+        nested_tx.and_then(|t| read_str(t, &["transacted_at", "captured_at", "created_at"]))
+    })
+    .unwrap_or_else(|| now_iso.clone());
+
+    let refunded_at = if status == "refunded" || status == "partially_refunded" {
+        read_str(data, &["refunded_at", "created_at"]).or(Some(now_iso))
+    } else {
+        None
+    };
+
+    Some(ParsedGivebutterTransaction {
+        external_transaction_id: tx_id,
+        donor_email_normalized: extract_email_normalized(data),
+        amount_cents,
+        refunded_cents,
+        currency,
+        status,
+        is_recurring,
+        campaign_code,
+        donated_at,
+        refunded_at,
+    })
+}
+
+/// Parse a raw Givebutter webhook JSON body into a structured event with deterministic idempotency ID.
+pub fn parse_webhook_payload(raw_body: &[u8]) -> Result<ParsedGivebutterWebhook, String> {
+    let payload: Value =
+        serde_json::from_slice(raw_body).map_err(|e| format!("Invalid JSON webhook body: {e}"))?;
+
+    let event_type = read_str(&payload, &["event", "event_type", "type"])
+        .ok_or_else(|| "Webhook payload is missing an `event` type field.".to_string())?;
+
+    let data = payload.get("data").unwrap_or(&payload);
+    let transaction = if is_supported_donation_webhook_event(&event_type) {
+        parse_transaction_value(data, Some(&event_type))
+    } else {
+        None
+    };
+
+    let event_id = read_str(&payload, &["id", "event_id", "webhook_id"])
+        .or_else(|| {
+            let data_id = read_str(data, &["id", "transaction_id"])?;
+            Some(format!("{event_type}:{data_id}"))
+        })
+        .unwrap_or_else(|| {
+            let digest = Sha256::digest(raw_body);
+            let mut hex = String::with_capacity(64);
+            for b in digest {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            format!("{event_type}:{hex}")
+        });
+
+    Ok(ParsedGivebutterWebhook {
+        event_id,
+        event_type,
+        transaction,
+    })
+}
+
+/// Fetch transactions from the Givebutter REST API v1 (`GET /v1/transactions`).
+pub async fn fetch_givebutter_transactions(
+    client: &reqwest::Client,
+    api_base_url: &str,
+    api_key: &str,
+    max_pages: usize,
+) -> Result<Vec<ParsedGivebutterTransaction>, String> {
+    let base = api_base_url.trim_end_matches('/');
+    let mut all = Vec::new();
+    let page_cap = max_pages.clamp(1, 50);
+
+    for page in 1..=page_cap {
+        let url = format!("{base}/transactions?page={page}&per_page=100");
+        let resp = client
+            .get(&url)
+            .bearer_auth(api_key)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach Givebutter API: {e}"))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "Givebutter API returned HTTP {} on page {page}.",
+                status.as_u16()
+            ));
+        }
+
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse Givebutter API response JSON: {e}"))?;
+
+        let items = body
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        if items.is_empty() {
+            break;
+        }
+
+        for item in &items {
+            if let Some(parsed) = parse_transaction_value(item, None) {
+                all.push(parsed);
+            }
+        }
+
+        let has_next_link = body
+            .get("links")
+            .and_then(|l| l.get("next"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let last_page = body
+            .get("meta")
+            .and_then(|m| m.get("last_page"))
+            .and_then(Value::as_u64)
+            .map(|lp| lp as usize);
+
+        if !has_next_link && last_page.is_none_or(|lp| page >= lp) {
+            break;
+        }
+    }
+
+    Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_givebutter_transaction_succeeded_webhook() {
+        let raw = br#"{
+            "event": "transaction.succeeded",
+            "data": {
+                "id": "tx_abc123",
+                "amount": 25.50,
+                "currency": "usd",
+                "status": "succeeded",
+                "is_recurring": true,
+                "campaign_code": "wlmn",
+                "created_at": "2026-12-01T12:00:00Z",
+                "contact": {
+                    "email": "Alice.Donor@Example.ORG"
+                }
+            }
+        }"#;
+
+        let parsed = parse_webhook_payload(raw).unwrap();
+        assert_eq!(parsed.event_type, "transaction.succeeded");
+        assert_eq!(parsed.event_id, "transaction.succeeded:tx_abc123");
+        let tx = parsed.transaction.unwrap();
+        assert_eq!(tx.external_transaction_id, "tx_abc123");
+        assert_eq!(
+            tx.donor_email_normalized.as_deref(),
+            Some("alice.donor@example.org")
+        );
+        assert_eq!(tx.amount_cents, 2550);
+        assert_eq!(tx.refunded_cents, 0);
+        assert_eq!(tx.currency, "USD");
+        assert_eq!(tx.status, "succeeded");
+        assert!(tx.is_recurring);
+        assert_eq!(tx.campaign_code.as_deref(), Some("wlmn"));
+    }
+
+    #[test]
+    fn parses_givebutter_refund_created_webhook() {
+        let raw = br#"{
+            "id": "evt_ref_99",
+            "event": "refund.created",
+            "data": {
+                "id": "ref_777",
+                "transaction_id": "tx_abc123",
+                "amount": 25.50,
+                "transaction": {
+                    "id": "tx_abc123",
+                    "amount": 25.50,
+                    "email": "alice.donor@example.org"
+                }
+            }
+        }"#;
+
+        let parsed = parse_webhook_payload(raw).unwrap();
+        assert_eq!(parsed.event_id, "evt_ref_99");
+        let tx = parsed.transaction.unwrap();
+        assert_eq!(tx.external_transaction_id, "tx_abc123");
+        assert_eq!(tx.status, "refunded");
+        assert_eq!(tx.amount_cents, 2550);
+        assert_eq!(tx.refunded_cents, 2550);
+        assert_eq!(
+            tx.donor_email_normalized.as_deref(),
+            Some("alice.donor@example.org")
+        );
+    }
+
+    #[test]
+    fn ignores_non_donation_webhook_events() {
+        let raw = br#"{"id": "evt_1", "event": "contact.updated", "data": {"id": 42}}"#;
+        let parsed = parse_webhook_payload(raw).unwrap();
+        assert_eq!(parsed.event_type, "contact.updated");
+        assert!(parsed.transaction.is_none());
+    }
+}
