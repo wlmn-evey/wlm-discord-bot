@@ -73,10 +73,7 @@ pub fn is_valid_return_to(path: &str) -> bool {
         return false;
     }
     let path_only = path.split(['?', '#']).next().unwrap_or(path);
-    if path_only.split('/').any(|seg| seg == "..") {
-        return false;
-    }
-    true
+    !path_only.split('/').any(|seg| seg == "..")
 }
 
 #[derive(Debug, Deserialize)]
