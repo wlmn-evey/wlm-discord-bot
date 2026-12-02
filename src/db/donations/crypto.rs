@@ -48,30 +48,6 @@ fn to_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Decode a 64-character hex string into 32 bytes.
-fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
-    if raw.len() != 64 || !raw.is_ascii() {
-        return None;
-    }
-    let bytes = raw.as_bytes();
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Constant-time comparison for equal-length byte slices.
 pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -89,23 +65,20 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     to_lower_hex(&hmac_sha256_bytes(key, message))
 }
 
-/// Verify an incoming Givebutter webhook `Signature` header against the exact raw body bytes
-/// using constant-time HMAC-SHA256 comparison. Supports raw hex or `sha256=<hex>` prefixes.
-pub fn verify_givebutter_signature(raw_body: &[u8], header_value: &str, secret: &str) -> bool {
-    let secret_trimmed = secret.trim();
-    if secret_trimmed.is_empty() {
+/// Verify an incoming Givebutter webhook `Signature` header.
+///
+/// Givebutter does not sign the body: it sends the webhook's signing secret itself in the
+/// `Signature` header on every delivery (Settings > Developers > Webhooks > eye icon shows the
+/// same value). See https://help.givebutter.com/en/articles/8828428. Both sides are hashed
+/// with SHA-256 before the constant-time comparison, so neither the secret's length nor its
+/// content leaks through timing. An empty configured secret never verifies.
+pub fn verify_givebutter_signature(header_value: &str, secret: &str) -> bool {
+    let secret = secret.trim();
+    if secret.is_empty() {
         return false;
     }
-    let trimmed = header_value.trim();
-    let hex_part = trimmed
-        .strip_prefix("sha256=")
-        .or_else(|| trimmed.strip_prefix("SHA256="))
-        .unwrap_or(trimmed)
-        .trim();
-    let Some(provided) = decode_hex_32(hex_part) else {
-        return false;
-    };
-    let expected = hmac_sha256_bytes(secret_trimmed.as_bytes(), raw_body);
+    let provided = Sha256::digest(header_value.trim().as_bytes());
+    let expected = Sha256::digest(secret.as_bytes());
     constant_time_eq_bytes(&provided, &expected)
 }
 
@@ -250,29 +223,25 @@ mod tests {
     }
 
     #[test]
-    fn givebutter_signature_verification_handles_raw_and_prefixed_hex() {
+    fn givebutter_signature_is_the_raw_signing_secret() {
         let body = br#"{"event":"transaction.succeeded","data":{"id":"tx_123"}}"#;
         let secret = "whsec_super_secret_key_for_givebutter";
-        let sig = hmac_sha256_hex(secret.as_bytes(), body);
 
-        assert!(verify_givebutter_signature(body, &sig, secret));
+        assert!(verify_givebutter_signature(secret, secret));
         assert!(verify_givebutter_signature(
-            body,
-            &format!("sha256={sig}"),
+            &format!("  {secret}\n"),
             secret
         ));
-        assert!(verify_givebutter_signature(
-            body,
-            &format!("SHA256={}", sig.to_ascii_uppercase()),
-            secret
-        ));
-        assert!(!verify_givebutter_signature(body, "deadbeef", secret));
+        assert!(!verify_givebutter_signature("wrong-secret", secret));
+        assert!(!verify_givebutter_signature("", secret));
+        assert!(!verify_givebutter_signature(secret, "   "));
+        // A body HMAC is not Givebutter's scheme and must not verify.
+        let body_hmac = hmac_sha256_hex(secret.as_bytes(), body);
+        assert!(!verify_givebutter_signature(&body_hmac, secret));
         assert!(!verify_givebutter_signature(
-            br#"{"event":"tampered"}"#,
-            &sig,
+            &format!("sha256={body_hmac}"),
             secret
         ));
-        assert!(!verify_givebutter_signature(body, &sig, "wrong-secret"));
     }
 
     #[test]

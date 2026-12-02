@@ -95,7 +95,7 @@ async fn send_webhook(
 }
 
 #[tokio::test]
-async fn givebutter_webhook_hmac_verification_idempotency_and_refund_auto_revocation() {
+async fn givebutter_webhook_signature_verification_idempotency_and_refund_auto_revocation() {
     let state = test_state_with_overrides(HashMap::new()).await;
     let app = build_router(state.clone());
     let admin_cookie =
@@ -121,12 +121,17 @@ async fn givebutter_webhook_hmac_verification_idempotency_and_refund_auto_revoca
     let (st_missing, _) = send_webhook(&app, &tx_body, None).await;
     assert_eq!(st_missing, StatusCode::UNAUTHORIZED);
 
-    let (st_bad, _) = send_webhook(&app, &tx_body, Some("00".repeat(32).as_str())).await;
+    let (st_bad, _) = send_webhook(&app, &tx_body, Some("not-the-signing-secret")).await;
     assert_eq!(st_bad, StatusCode::UNAUTHORIZED);
 
-    // 2. Valid HMAC-SHA256 signature succeeds without browser CSRF headers.
-    let sig = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), tx_body.as_bytes());
-    let (st_ok, body_ok) = send_webhook(&app, &tx_body, Some(&format!("sha256={sig}"))).await;
+    // A body HMAC is not Givebutter's scheme (it sends the raw signing secret), so it is rejected.
+    let body_hmac = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), tx_body.as_bytes());
+    let (st_hmac, _) = send_webhook(&app, &tx_body, Some(&format!("sha256={body_hmac}"))).await;
+    assert_eq!(st_hmac, StatusCode::UNAUTHORIZED);
+
+    // 2. The raw signing secret in the `Signature` header succeeds without browser CSRF headers.
+    let sig = WEBHOOK_SECRET.to_string();
+    let (st_ok, body_ok) = send_webhook(&app, &tx_body, Some(&sig)).await;
     assert_eq!(st_ok, StatusCode::OK, "body={body_ok}");
     let json_ok: Value = serde_json::from_str(&body_ok).unwrap();
     assert_eq!(json_ok["status"], "processed");
@@ -144,7 +149,7 @@ async fn givebutter_webhook_hmac_verification_idempotency_and_refund_auto_revoca
         "data": { "id": "c_1" }
     })
     .to_string();
-    let ignored_sig = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), ignored_body.as_bytes());
+    let ignored_sig = WEBHOOK_SECRET.to_string();
     let (st_ign, body_ign) = send_webhook(&app, &ignored_body, Some(&ignored_sig)).await;
     assert_eq!(st_ign, StatusCode::OK);
     assert_eq!(
@@ -192,7 +197,7 @@ async fn givebutter_webhook_hmac_verification_idempotency_and_refund_auto_revoca
         }
     })
     .to_string();
-    let sig2 = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), tx2_body.as_bytes());
+    let sig2 = WEBHOOK_SECRET.to_string();
     let (st_tx2, _) = send_webhook(&app, &tx2_body, Some(&sig2)).await;
     assert_eq!(st_tx2, StatusCode::OK);
 
@@ -207,7 +212,7 @@ async fn givebutter_webhook_hmac_verification_idempotency_and_refund_auto_revoca
         }
     })
     .to_string();
-    let ref1_sig = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), ref1_body.as_bytes());
+    let ref1_sig = WEBHOOK_SECRET.to_string();
     let (st_ref1, _) = send_webhook(&app, &ref1_body, Some(&ref1_sig)).await;
     assert_eq!(st_ref1, StatusCode::OK);
 
@@ -232,7 +237,7 @@ async fn givebutter_webhook_hmac_verification_idempotency_and_refund_auto_revoca
         }
     })
     .to_string();
-    let ref2_sig = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), ref2_body.as_bytes());
+    let ref2_sig = WEBHOOK_SECRET.to_string();
     let (st_ref2, _) = send_webhook(&app, &ref2_body, Some(&ref2_sig)).await;
     assert_eq!(st_ref2, StatusCode::OK);
 

@@ -417,11 +417,10 @@ pub async fn receive_givebutter_webhook(
 
     let sig_header = headers
         .get("signature")
-        .or_else(|| headers.get("x-givebutter-signature"))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    if sig_header.is_empty() || !verify_givebutter_signature(&body, sig_header, webhook_secret) {
+    if !verify_givebutter_signature(sig_header, webhook_secret) {
         let invalid_key = format!("givebutter:invalid:{}", random_hex_12());
         let _ = db::donations::record_webhook_event_if_new(
             &state.pool,
