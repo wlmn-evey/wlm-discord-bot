@@ -227,7 +227,6 @@ async fn sam_7d_baseline_and_digest_config_api_round_trip() {
             last_message_at: None,
             message_count_14d: 5,
             is_underutilized: true,
-            moderation_actions_14d: 2,
             health_score: 65,
             updated_at: Utc::now().to_rfc3339(),
         }],

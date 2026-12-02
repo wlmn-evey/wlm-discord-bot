@@ -153,7 +153,7 @@ export const PAGE_GUIDES = {
     ],
     safetyNotes: [
       'Running a fresh health check only reads channel settings and recent message counts. It never edits channels or messages.',
-      'Score breakdown: missing topic (-10), no pinned messages (-5), naming style (-5), unlocked announcement channel (-20), fewer than 10 human messages in 14 days (-15), and recent mod actions (-10 each).',
+      'Score breakdown: missing topic (-10), no pinned messages (-5), naming style (-5), unlocked announcement channel (-20), and fewer than 10 human messages in 14 days (-15).',
     ],
     discordCommands: [
       { cmd: '/sam-report', desc: 'Browse all channel scores right inside Discord' },

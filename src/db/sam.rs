@@ -24,7 +24,6 @@ pub struct SamChannelReport {
     pub last_message_at: Option<String>,
     pub message_count_14d: i64,
     pub is_underutilized: bool,
-    pub moderation_actions_14d: i64,
     pub health_score: i64,
     pub updated_at: String,
 }
@@ -42,7 +41,6 @@ pub struct UpsertSamReport {
     pub last_message_at: Option<String>,
     pub message_count_14d: i64,
     pub is_underutilized: bool,
-    pub moderation_actions_14d: i64,
     pub health_score: i64,
     pub updated_at: String,
 }
@@ -69,7 +67,6 @@ pub struct SamHistoryPoint {
     pub category_name: String,
     pub health_score: i64,
     pub message_count_14d: i64,
-    pub moderation_actions_14d: i64,
     pub is_underutilized: bool,
     pub recorded_at: String,
 }
@@ -93,7 +90,7 @@ async fn upsert_report_tx(
             last_message_at, message_count_14d, is_underutilized,
             moderation_actions_14d, health_score, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0, $12, $13)
         ON CONFLICT(channel_id) DO UPDATE SET
             guild_id = EXCLUDED.guild_id,
             channel_name = EXCLUDED.channel_name,
@@ -105,7 +102,7 @@ async fn upsert_report_tx(
             last_message_at = EXCLUDED.last_message_at,
             message_count_14d = EXCLUDED.message_count_14d,
             is_underutilized = EXCLUDED.is_underutilized,
-            moderation_actions_14d = EXCLUDED.moderation_actions_14d,
+            moderation_actions_14d = 0,
             health_score = EXCLUDED.health_score,
             updated_at = EXCLUDED.updated_at
         "#,
@@ -121,7 +118,6 @@ async fn upsert_report_tx(
     .bind(&report.last_message_at)
     .bind(report.message_count_14d)
     .bind(report.is_underutilized)
-    .bind(report.moderation_actions_14d)
     .bind(report.health_score)
     .bind(&report.updated_at)
     .execute(&mut **tx)
@@ -148,7 +144,6 @@ async fn list_reports_exec(
             last_message_at,
             message_count_14d,
             is_underutilized,
-            moderation_actions_14d,
             health_score,
             updated_at
         FROM sam_reports
@@ -185,7 +180,6 @@ pub async fn get_report_by_channel(
             last_message_at,
             message_count_14d,
             is_underutilized,
-            moderation_actions_14d,
             health_score,
             updated_at
         FROM sam_reports
@@ -280,7 +274,7 @@ async fn insert_appraisal_run_tx(
                 health_score, message_count_14d, moderation_actions_14d,
                 is_underutilized, recorded_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9)
             "#,
         )
         .bind(run.id)
@@ -290,7 +284,6 @@ async fn insert_appraisal_run_tx(
         .bind(&r.category_name)
         .bind(r.health_score)
         .bind(r.message_count_14d)
-        .bind(r.moderation_actions_14d)
         .bind(r.is_underutilized)
         .bind(&now_str)
         .execute(&mut **tx)
@@ -361,7 +354,6 @@ pub async fn record_appraisal_run(
             last_message_at: r.last_message_at.clone(),
             message_count_14d: r.message_count_14d,
             is_underutilized: r.is_underutilized,
-            moderation_actions_14d: r.moderation_actions_14d,
             health_score: r.health_score,
             updated_at: r.updated_at.clone(),
         })
@@ -415,7 +407,7 @@ pub async fn list_channel_history(
         r#"
         SELECT
             id, run_id, channel_id, channel_name, category_name,
-            health_score, message_count_14d, moderation_actions_14d,
+            health_score, message_count_14d,
             is_underutilized,
             recorded_at
         FROM sam_report_history

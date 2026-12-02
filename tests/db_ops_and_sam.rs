@@ -23,7 +23,6 @@ fn sample_sam_report(guild_id: u64, channel_id: u64, name: &str, score: i64) -> 
         last_message_at: Some(Utc::now().to_rfc3339()),
         message_count_14d: if score >= 80 { 85 } else { 5 },
         is_underutilized: score < 80,
-        moderation_actions_14d: 0,
         health_score: score,
         updated_at: Utc::now().to_rfc3339(),
     }
@@ -68,10 +67,7 @@ async fn warnings_sam_reports_and_guild_settings_persist() {
 
     db::sam::upsert_report(
         &pool,
-        &UpsertSamReport {
-            moderation_actions_14d: 2,
-            ..sample_sam_report(guild_id, channel_id, "general-chat", 80)
-        },
+        &sample_sam_report(guild_id, channel_id, "general-chat", 80),
     )
     .await
     .unwrap();

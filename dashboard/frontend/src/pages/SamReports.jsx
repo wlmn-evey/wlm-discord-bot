@@ -115,7 +115,6 @@ function SamReports({ user }) {
     if (!r.has_pinned_messages) tags.push('No pins');
     if (!r.naming_convention_ok) tags.push('Naming');
     if (r.is_underutilized) tags.push('Quiet');
-    if (r.moderation_actions_14d > 0) tags.push(`${r.moderation_actions_14d} mod`);
     return tags;
   };
 

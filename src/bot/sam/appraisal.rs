@@ -30,7 +30,6 @@ pub struct ChannelScoreInputs {
     pub naming_convention_ok: bool,
     pub permissions_ok: bool,
     pub message_count_14d: i64,
-    pub moderation_actions_14d: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -61,7 +60,6 @@ pub fn compute_health_score(inputs: &ChannelScoreInputs) -> (i64, bool) {
         score -= 15;
     }
 
-    score -= inputs.moderation_actions_14d * 10;
     (score.max(0), is_underutilized)
 }
 
@@ -212,14 +210,6 @@ pub async fn run_sam_appraisal(
                     .count() as i64;
 
                 let naming_convention_ok = is_valid_channel_name(&snap.name);
-                let moderation_actions_14d = db::warnings::count_channel_warnings_since(
-                    &state.pool,
-                    guild_id_raw,
-                    snap.id.get(),
-                    fourteen_days_ago,
-                )
-                .await
-                .map_err(|e| SamError::Other(e.into()))?;
 
                 let (health_score, is_underutilized) = compute_health_score(&ChannelScoreInputs {
                     has_topic: snap.has_topic,
@@ -227,7 +217,6 @@ pub async fn run_sam_appraisal(
                     naming_convention_ok,
                     permissions_ok: snap.permissions_ok,
                     message_count_14d,
-                    moderation_actions_14d,
                 });
 
                 pending_upserts.push(UpsertSamReport {
@@ -242,7 +231,6 @@ pub async fn run_sam_appraisal(
                     last_message_at,
                     message_count_14d,
                     is_underutilized,
-                    moderation_actions_14d,
                     health_score,
                     updated_at: Utc::now().to_rfc3339(),
                 });
@@ -415,30 +403,28 @@ mod tests {
             naming_convention_ok: true,
             permissions_ok: true,
             message_count_14d: 25,
-            moderation_actions_14d: 0,
         });
         assert_eq!(perfect, 100);
         assert!(!under);
 
-        let (penalized, under) = compute_health_score(&ChannelScoreInputs {
+        let (all_penalized, under) = compute_health_score(&ChannelScoreInputs {
             has_topic: false,
             has_pinned_messages: false,
             naming_convention_ok: false,
             permissions_ok: false,
             message_count_14d: 3,
-            moderation_actions_14d: 2,
         });
-        assert_eq!(penalized, 25);
+        assert_eq!(all_penalized, 45);
         assert!(under);
 
-        let (clamped, _) = compute_health_score(&ChannelScoreInputs {
+        let (boundary_active, under) = compute_health_score(&ChannelScoreInputs {
             has_topic: false,
             has_pinned_messages: false,
-            naming_convention_ok: false,
-            permissions_ok: false,
-            message_count_14d: 0,
-            moderation_actions_14d: 20,
+            naming_convention_ok: true,
+            permissions_ok: true,
+            message_count_14d: 10,
         });
-        assert_eq!(clamped, 0);
+        assert_eq!(boundary_active, 85);
+        assert!(!under);
     }
 }

@@ -104,11 +104,6 @@ pub(super) async fn build_sam_channel_sections<'a>(
             "✅ Active (`>= 10` human msgs in 14d)",
             "⚠️ Quiet (`< 10` human msgs in 14d, `-15`) *(Tip: host a prompt, archive, or exclude it)*",
         ),
-        (
-            report.moderation_actions_14d == 0,
-            "✅ Clean 14d Mod History",
-            "⚠️ Recent Mod Actions (`-10` each) *(Tip: check `/flags channel:` for open issues)*",
-        ),
     ]
     .into_iter()
     .map(|(ok, pass, fail)| if ok { pass } else { fail })
@@ -130,8 +125,8 @@ pub(super) async fn build_sam_channel_sections<'a>(
                 let ts = format_discord_timestamp(&pt.recorded_at);
                 let msgs = format_msg_count(pt.message_count_14d);
                 format!(
-                    "• {ts}: **{}/100**{step_delta} ({msgs} msgs · {} mod)",
-                    pt.health_score, pt.moderation_actions_14d
+                    "• {ts}: **{}/100**{step_delta} ({msgs} msgs)",
+                    pt.health_score
                 )
             })
             .collect::<Vec<_>>()
@@ -154,8 +149,8 @@ pub(super) async fn build_sam_channel_sections<'a>(
             report.channel_name, report.channel_id, report.category_name
         )),
         text(format!(
-            "**Score:** **{}/100**{delta_str}{base7_str} · **14-Day Activity:** {msg_label} msgs · {} mod",
-            report.health_score, report.moderation_actions_14d
+            "**Score:** **{}/100**{delta_str}{base7_str} · **14-Day Activity:** {msg_label} msgs",
+            report.health_score
         )),
         divider(),
         text(format!("**Checklist**\n{rubric}")),
@@ -203,8 +198,8 @@ async fn build_channel_history_sections<'a>(
             let msgs = format_msg_count(pt.message_count_14d);
             let quiet = if pt.is_underutilized { " · quiet" } else { "" };
             format!(
-                "• Run #{} ({ts}): **{}/100**{delta_str} · {msgs} msgs · {} mod{quiet}",
-                pt.run_id, pt.health_score, pt.moderation_actions_14d
+                "• Run #{} ({ts}): **{}/100**{delta_str} · {msgs} msgs{quiet}",
+                pt.run_id, pt.health_score
             )
         })
         .collect::<Vec<_>>()

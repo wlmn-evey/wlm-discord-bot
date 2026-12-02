@@ -172,7 +172,7 @@ pub async fn export_sam_reports_csv(
     // UTF-8 BOM ensures Excel preserves Unicode/emoji channel names cleanly.
     let mut csv = String::from("\u{FEFF}");
     csv.push_str(
-        "Channel ID,Channel Name,Category,Has Topic,Has Pinned Messages,Naming Convention OK,Permissions OK,Last Message Timestamp,Messages (14d),Underutilized,Moderation Actions (14d),Health Score,Updated At\r\n",
+        "Channel ID,Channel Name,Category,Has Topic,Has Pinned Messages,Naming Convention OK,Permissions OK,Last Message Timestamp,Messages (14d),Underutilized,Health Score,Updated At\r\n",
     );
 
     for r in reports {
@@ -193,7 +193,6 @@ pub async fn export_sam_reports_csv(
             escape_csv_cell(r.last_message_at.as_deref().unwrap_or("")),
             escape_csv_cell(&msg_str),
             escape_csv_cell(if r.is_underutilized { "Yes" } else { "No" }),
-            escape_csv_cell(&r.moderation_actions_14d.to_string()),
             escape_csv_cell(&r.health_score.to_string()),
             escape_csv_cell(&r.updated_at),
         ];
