@@ -148,6 +148,23 @@ pub fn build_router(state: AppState) -> Router {
             "/member/appeals",
             get(routes::list_my_appeals).post(routes::submit_my_appeal),
         )
+        // Authenticated Member Self-Service Givebutter Supporter Claim
+        .route(
+            "/member/donations/status",
+            get(routes::get_member_donation_status),
+        )
+        .route(
+            "/member/donations/claim/request",
+            post(routes::request_member_donation_claim),
+        )
+        .route(
+            "/member/donations/claim/verify",
+            post(routes::verify_member_donation_claim),
+        )
+        .route(
+            "/member/donations/links/{id}",
+            delete(routes::unlink_my_donor_link),
+        )
         // Staff-authenticated dashboard endpoints (tiered RBAC enforced per route)
         .route("/overview", get(routes::get_overview))
         .route("/guild/metadata", get(routes::get_guild_metadata))
@@ -498,12 +515,54 @@ pub fn build_router(state: AppState) -> Router {
             "/admin/privacy/retention/run",
             post(routes::run_admin_privacy_retention),
         )
+        // Admin Givebutter Donor Management, Reconciliation & Webhooks
+        .route(
+            "/admin/donations/overview",
+            get(routes::get_admin_donation_overview),
+        )
+        .route(
+            "/admin/donations/settings",
+            get(routes::get_admin_donation_settings).put(routes::update_admin_donation_settings),
+        )
+        .route(
+            "/admin/donations/links",
+            get(routes::list_admin_donor_links).post(routes::create_admin_donor_link),
+        )
+        .route(
+            "/admin/donations/links/{id}/verify",
+            post(routes::verify_admin_donor_link),
+        )
+        .route(
+            "/admin/donations/links/{id}/revoke",
+            post(routes::revoke_admin_donor_link),
+        )
+        .route(
+            "/admin/donations/webhooks",
+            get(routes::list_admin_donation_webhooks),
+        )
+        .route(
+            "/admin/donations/reconciliation",
+            get(routes::get_admin_donation_reconciliation),
+        )
+        .route(
+            "/admin/donations/reconciliation/run",
+            post(routes::run_admin_donation_reconciliation),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_protection_middleware,
         ));
 
-    let mut router = Router::new().nest("/api", api_router);
+    // Givebutter webhook ingress authenticates strictly via HMAC-SHA256 `Signature` over raw bytes
+    // (no browser cookies), so it is intentionally mounted outside `csrf_protection_middleware`.
+    let webhook_router = Router::new()
+        .route(
+            "/webhooks/givebutter",
+            post(routes::receive_givebutter_webhook),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024));
+
+    let mut router = Router::new().nest("/api", api_router.merge(webhook_router));
 
     // Attach the static SPA fallback BEFORE outer middleware layers so security headers
     // (including Content-Security-Policy, X-Frame-Options, nosniff) apply to `/` and `/assets/*` too.

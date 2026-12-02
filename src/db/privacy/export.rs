@@ -193,6 +193,14 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                 FROM data_subject_requests WHERE discord_user_id = $1 ORDER BY created_at DESC
             ) t",
         ),
+        (
+            "donor_links",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
+                       linked_at, verified_at, revoked_at, revocation_reason, updated_at
+                FROM donor_member_links WHERE member_id = $1 ORDER BY updated_at DESC
+            ) t",
+        ),
     ];
 
     for &(name, sql) in queries {

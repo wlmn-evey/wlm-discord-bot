@@ -1,0 +1,862 @@
+mod common;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::Query;
+use axum::http::{Method, Request, StatusCode, header};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{Duration, Utc};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+use common::{create_signed_member_session_cookie, create_signed_session_cookie, test_pool};
+use wlm_discord_bot::api::build_router;
+use wlm_discord_bot::config::AppConfig;
+use wlm_discord_bot::db;
+use wlm_discord_bot::db::donations::{
+    UpsertDonationRecordInput, hash_donor_email, hmac_sha256_hex, mask_email, normalize_email,
+    upsert_donation_record,
+};
+use wlm_discord_bot::state::AppState;
+
+const GUILD_ID: u64 = 999_000_000_000_000_001;
+const ADMIN_ID: u64 = 999_000_000_000_000_101;
+const MOD_ID: u64 = 999_000_000_000_000_102;
+const MEMBER_A: u64 = 999_000_000_000_000_201;
+const MEMBER_B: u64 = 999_000_000_000_000_202;
+const HASH_SECRET: &str = "test-donation-claim-hash-secret-0123456789abcdef";
+const WEBHOOK_SECRET: &str = "whsec_test_givebutter_signing_secret_987654321";
+
+async fn test_state_with_overrides(extra: HashMap<String, String>) -> AppState {
+    let pool = test_pool().await;
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), GUILD_ID.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "donations-test-session-secret-0123456789abcdef".into(),
+    );
+    env.insert("DONATION_CLAIM_HASH_SECRET".into(), HASH_SECRET.into());
+    env.insert("GIVEBUTTER_WEBHOOK_SECRET".into(), WEBHOOK_SECRET.into());
+    env.extend(extra);
+    let config = AppConfig::from_map(&env);
+    AppState::new(pool, config, vec![], CancellationToken::new())
+}
+
+async fn send_req(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("x-requested-with", "fetch");
+    if let Some(c) = cookie {
+        builder = builder.header(header::COOKIE, c);
+    }
+    let req = match body {
+        Some(j) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(j.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn send_webhook(
+    app: &Router,
+    raw_body: &str,
+    signature_header: Option<&str>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/api/webhooks/givebutter")
+        .header(header::CONTENT_TYPE, "application/json");
+    // Notice: intentionally NO `x-requested-with` header (server-to-server webhook).
+    if let Some(sig) = signature_header {
+        builder = builder.header("Signature", sig);
+    }
+    let req = builder.body(Body::from(raw_body.to_string())).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn givebutter_webhook_hmac_verification_idempotency_and_refund_auto_revocation() {
+    let state = test_state_with_overrides(HashMap::new()).await;
+    let app = build_router(state.clone());
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-gb-admin-1", ADMIN_ID, true, true, true).await;
+
+    let tx_body = json!({
+        "id": "evt_tx_1001",
+        "event": "transaction.succeeded",
+        "data": {
+            "id": "tx_1001",
+            "amount": 50.0,
+            "currency": "USD",
+            "status": "succeeded",
+            "is_recurring": false,
+            "campaign_code": "wlmn",
+            "created_at": "2026-12-01T15:00:00Z",
+            "contact": { "email": "Donor.One@Example.COM" }
+        }
+    })
+    .to_string();
+
+    // 1. Missing or invalid signature is rejected (401) and logged as invalid_signature.
+    let (st_missing, _) = send_webhook(&app, &tx_body, None).await;
+    assert_eq!(st_missing, StatusCode::UNAUTHORIZED);
+
+    let (st_bad, _) = send_webhook(&app, &tx_body, Some("00".repeat(32).as_str())).await;
+    assert_eq!(st_bad, StatusCode::UNAUTHORIZED);
+
+    // 2. Valid HMAC-SHA256 signature succeeds without browser CSRF headers.
+    let sig = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), tx_body.as_bytes());
+    let (st_ok, body_ok) = send_webhook(&app, &tx_body, Some(&format!("sha256={sig}"))).await;
+    assert_eq!(st_ok, StatusCode::OK, "body={body_ok}");
+    let json_ok: Value = serde_json::from_str(&body_ok).unwrap();
+    assert_eq!(json_ok["status"], "processed");
+
+    // 3. Replaying the exact same event is idempotently deduplicated.
+    let (st_dup, body_dup) = send_webhook(&app, &tx_body, Some(&sig)).await;
+    assert_eq!(st_dup, StatusCode::OK);
+    let json_dup: Value = serde_json::from_str(&body_dup).unwrap();
+    assert_eq!(json_dup["status"], "duplicate");
+
+    // 4. Unsupported event type is gracefully ignored.
+    let ignored_body = json!({
+        "id": "evt_contact_1",
+        "event": "contact.updated",
+        "data": { "id": "c_1" }
+    })
+    .to_string();
+    let ignored_sig = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), ignored_body.as_bytes());
+    let (st_ign, body_ign) = send_webhook(&app, &ignored_body, Some(&ignored_sig)).await;
+    assert_eq!(st_ign, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_ign).unwrap()["status"],
+        "ignored"
+    );
+
+    // 5. Verify plaintext donor email is NEVER stored anywhere in donation_records.
+    let (plain_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM donation_records WHERE masked_email ILIKE '%donor.one%' OR donor_email_hash ILIKE '%donor.one%'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(plain_count, 0);
+
+    // 6. Link and verify MEMBER_A to Donor.One@Example.COM.
+    let (st_link, body_link) = send_req(
+        &app,
+        Method::POST,
+        "/api/admin/donations/links",
+        Some(&admin_cookie),
+        Some(json!({
+            "member_id": MEMBER_A.to_string(),
+            "donor_email": "donor.one@example.com",
+            "auto_verify": true
+        })),
+    )
+    .await;
+    assert_eq!(st_link, StatusCode::CREATED, "body={body_link}");
+    let link_id = serde_json::from_str::<Value>(&body_link).unwrap()["link"]["id"]
+        .as_i64()
+        .unwrap();
+
+    // 7. Send a second donation for the same donor, then refund ONLY the first -> link stays verified!
+    let tx2_body = json!({
+        "id": "evt_tx_1002",
+        "event": "transaction.succeeded",
+        "data": {
+            "id": "tx_1002",
+            "amount": 25.0,
+            "currency": "USD",
+            "status": "succeeded",
+            "contact": { "email": "donor.one@example.com" }
+        }
+    })
+    .to_string();
+    let sig2 = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), tx2_body.as_bytes());
+    let (st_tx2, _) = send_webhook(&app, &tx2_body, Some(&sig2)).await;
+    assert_eq!(st_tx2, StatusCode::OK);
+
+    let ref1_body = json!({
+        "id": "evt_ref_1001",
+        "event": "refund.created",
+        "data": {
+            "id": "ref_1001",
+            "transaction_id": "tx_1001",
+            "amount": 50.0,
+            "transaction": { "id": "tx_1001", "amount": 50.0, "email": "donor.one@example.com" }
+        }
+    })
+    .to_string();
+    let ref1_sig = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), ref1_body.as_bytes());
+    let (st_ref1, _) = send_webhook(&app, &ref1_body, Some(&ref1_sig)).await;
+    assert_eq!(st_ref1, StatusCode::OK);
+
+    let link_after_first_refund = db::donations::get_link_by_id(&state.pool, GUILD_ID, link_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        link_after_first_refund.status, "verified",
+        "member still has tx_1002 active so link must remain verified"
+    );
+
+    // 8. Refund the second donation too -> link is now auto-revoked!
+    let ref2_body = json!({
+        "id": "evt_ref_1002",
+        "event": "refund.created",
+        "data": {
+            "id": "ref_1002",
+            "transaction_id": "tx_1002",
+            "amount": 25.0,
+            "transaction": { "id": "tx_1002", "amount": 25.0, "email": "donor.one@example.com" }
+        }
+    })
+    .to_string();
+    let ref2_sig = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), ref2_body.as_bytes());
+    let (st_ref2, _) = send_webhook(&app, &ref2_body, Some(&ref2_sig)).await;
+    assert_eq!(st_ref2, StatusCode::OK);
+
+    let link_after_all_refunded = db::donations::get_link_by_id(&state.pool, GUILD_ID, link_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link_after_all_refunded.status, "revoked");
+    assert!(
+        link_after_all_refunded
+            .revocation_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("refund")
+    );
+}
+
+#[tokio::test]
+async fn self_service_oauth_claim_flow_via_mock_resend_and_replay_protection() {
+    // Spin up a local mock Resend server capturing delivered 6-digit codes.
+    let captured_emails: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_emails);
+    let mock_resend = Router::new().route(
+        "/emails",
+        post(move |Json(payload): Json<Value>| {
+            let store = Arc::clone(&captured_clone);
+            async move {
+                store.lock().await.push(payload);
+                (StatusCode::OK, Json(json!({ "id": "re_mock_1" })))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_resend).await;
+    });
+
+    let mut extra = HashMap::new();
+    extra.insert("RESEND_API_KEY".into(), "re_test_key".into());
+    extra.insert("RESEND_API_BASE_URL".into(), format!("http://{mock_addr}"));
+    extra.insert(
+        "DONATION_EMAIL_FROM".into(),
+        "WLMN <donations@wlmn.org>".into(),
+    );
+
+    let mut state = test_state_with_overrides(extra).await;
+    // Bypass any ambient HTTP_PROXY when talking to the in-process 127.0.0.1 mock Resend server.
+    state.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let app = build_router(state.clone());
+
+    // Seed a qualifying donation record for alice@example.org.
+    let norm = normalize_email("alice@example.org").unwrap();
+    let hash = hash_donor_email(&norm, HASH_SECRET).unwrap();
+    upsert_donation_record(
+        &state.pool,
+        &UpsertDonationRecordInput {
+            guild_id: GUILD_ID,
+            provider: "givebutter".into(),
+            external_transaction_id: "tx_self_1".into(),
+            donor_email_hash: Some(hash.clone()),
+            masked_email: Some(mask_email(&norm)),
+            amount_cents: 1500,
+            refunded_cents: 0,
+            currency: "USD".into(),
+            status: "succeeded".into(),
+            is_recurring: false,
+            campaign_code: Some("wlmn".into()),
+            donated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            refunded_at: None,
+            source: "webhook".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let member_a_cookie =
+        create_signed_member_session_cookie(&state, "sess-member-a", MEMBER_A, true).await;
+    let member_b_cookie =
+        create_signed_member_session_cookie(&state, "sess-member-b", MEMBER_B, true).await;
+
+    // 1. Check member status endpoint.
+    let (st_status, body_status) = send_req(
+        &app,
+        Method::GET,
+        "/api/member/donations/status",
+        Some(&member_a_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_status, StatusCode::OK, "body={body_status}");
+    let status_json: Value = serde_json::from_str(&body_status).unwrap();
+    assert_eq!(status_json["claim_ready"], true);
+    assert_eq!(status_json["has_supporter_link"], false);
+
+    // 2. Non-matching email returns generic 202 and sends ZERO emails (no enumeration!).
+    let (st_nomatch, body_nomatch) = send_req(
+        &app,
+        Method::POST,
+        "/api/member/donations/claim/request",
+        Some(&member_a_cookie),
+        Some(json!({ "email": "nobody@example.org" })),
+    )
+    .await;
+    assert_eq!(st_nomatch, StatusCode::ACCEPTED);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_nomatch).unwrap()["accepted"],
+        true
+    );
+    assert_eq!(captured_emails.lock().await.len(), 0);
+
+    // 3. Matching email returns identical 202 and sends a 6-digit code via mock Resend.
+    let (st_req, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/member/donations/claim/request",
+        Some(&member_a_cookie),
+        Some(json!({ "email": "ALICE@Example.ORG" })),
+    )
+    .await;
+    assert_eq!(st_req, StatusCode::ACCEPTED);
+
+    let sent = captured_emails.lock().await.clone();
+    assert_eq!(sent.len(), 1);
+    let text_body = sent[0]["text"].as_str().unwrap();
+    let code_regex = regex::Regex::new(r"verification code is: (\d{6})").unwrap();
+    let code = code_regex
+        .captures(text_body)
+        .expect("6-digit verification code in email text")
+        .get(1)
+        .unwrap()
+        .as_str()
+        .to_string();
+
+    // 4. Wrong code fails (400).
+    let wrong_code = if code == "000000" { "111111" } else { "000000" };
+    let (st_wrong, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/member/donations/claim/verify",
+        Some(&member_a_cookie),
+        Some(json!({ "email": "alice@example.org", "code": wrong_code })),
+    )
+    .await;
+    assert_eq!(st_wrong, StatusCode::BAD_REQUEST);
+
+    // 5. Correct code succeeds and creates a verified self-service donor link!
+    let (st_ver, body_ver) = send_req(
+        &app,
+        Method::POST,
+        "/api/member/donations/claim/verify",
+        Some(&member_a_cookie),
+        Some(json!({ "email": "alice@example.org", "code": code })),
+    )
+    .await;
+    assert_eq!(st_ver, StatusCode::OK, "body={body_ver}");
+    let ver_json: Value = serde_json::from_str(&body_ver).unwrap();
+    assert_eq!(ver_json["verified"], true);
+    assert_eq!(ver_json["masked_email"], "a***e@e***.org");
+    let link_id = ver_json["link_id"].as_i64().unwrap();
+
+    // 6. Replaying the same code fails (400).
+    let (st_replay, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/member/donations/claim/verify",
+        Some(&member_a_cookie),
+        Some(json!({ "email": "alice@example.org", "code": code })),
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::BAD_REQUEST);
+
+    // 7. A second Discord member claiming the same email is rejected with 409 Conflict!
+    let (st_req_b, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/member/donations/claim/request",
+        Some(&member_b_cookie),
+        Some(json!({ "email": "alice@example.org" })),
+    )
+    .await;
+    assert_eq!(st_req_b, StatusCode::ACCEPTED);
+    let sent_after_b = captured_emails.lock().await.clone();
+    let code_b = code_regex
+        .captures(sent_after_b[1]["text"].as_str().unwrap())
+        .unwrap()
+        .get(1)
+        .unwrap()
+        .as_str()
+        .to_string();
+
+    let (st_conflict, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/member/donations/claim/verify",
+        Some(&member_b_cookie),
+        Some(json!({ "email": "alice@example.org", "code": code_b })),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+
+    // 8. Member B cannot delete Member A's link; Member A can unlink their own link.
+    let (st_forbid_del, _) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/api/member/donations/links/{link_id}"),
+        Some(&member_b_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_forbid_del, StatusCode::FORBIDDEN);
+
+    let (st_unlink, body_unlink) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/api/member/donations/links/{link_id}"),
+        Some(&member_a_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_unlink, StatusCode::OK, "body={body_unlink}");
+    assert!(
+        !db::donations::member_has_active_verified_link(&state.pool, GUILD_ID, MEMBER_A)
+            .await
+            .unwrap()
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn givebutter_reconciliation_sync_and_refund_revocation_against_mock_api() {
+    let mock_gb = Router::new().route(
+        "/transactions",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let page = params.get("page").map(String::as_str).unwrap_or("1");
+            if page == "1" {
+                Json(json!({
+                    "data": [
+                        {
+                            "id": "gb_tx_1",
+                            "amount": 40.0,
+                            "currency": "USD",
+                            "status": "succeeded",
+                            "is_recurring": true,
+                            "campaign_code": "wlmn",
+                            "created_at": "2026-11-28T10:00:00Z",
+                            "contact": { "email": "steady@example.com" }
+                        }
+                    ],
+                    "links": { "next": "http://mock/transactions?page=2" },
+                    "meta": { "current_page": 1, "last_page": 2 }
+                }))
+            } else {
+                Json(json!({
+                    "data": [
+                        {
+                            "id": "gb_tx_2",
+                            "amount": 20.0,
+                            "currency": "USD",
+                            "status": "refunded",
+                            "refunded": true,
+                            "created_at": "2026-11-29T10:00:00Z",
+                            "contact": { "email": "refunded@example.com" }
+                        }
+                    ],
+                    "links": { "next": null },
+                    "meta": { "current_page": 2, "last_page": 2 }
+                }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_gb).await;
+    });
+
+    let mut extra = HashMap::new();
+    extra.insert("GIVEBUTTER_API_KEY".into(), "gb_test_api_key".into());
+    extra.insert(
+        "GIVEBUTTER_API_BASE_URL".into(),
+        format!("http://{mock_addr}"),
+    );
+
+    let mut state = test_state_with_overrides(extra).await;
+    // Bypass any ambient HTTP_PROXY when talking to the in-process 127.0.0.1 mock Resend server.
+    state.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let app = build_router(state.clone());
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-gb-reconcile", ADMIN_ID, true, true, true).await;
+
+    // Pre-create a verified link for refunded@example.com to verify sync auto-revokes it.
+    let res = db::donations::create_or_reactivate_admin_link(
+        &state.pool,
+        GUILD_ID,
+        MEMBER_B,
+        "refunded@example.com",
+        ADMIN_ID,
+        true,
+        HASH_SECRET,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.link.status, "verified");
+
+    // Trigger manual reconciliation via admin API.
+    let (st_run, body_run) = send_req(
+        &app,
+        Method::POST,
+        "/api/admin/donations/reconciliation/run",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_run, StatusCode::OK, "body={body_run}");
+    let run_json: Value = serde_json::from_str(&body_run).unwrap();
+    assert_eq!(run_json["provider_count"], 2);
+    assert_eq!(run_json["ledger_count"], 2);
+    assert_eq!(run_json["records_upserted"], 2);
+    assert_eq!(run_json["refunds_processed"], 1);
+
+    // Refunded member's verified link should now be revoked.
+    let updated_link = db::donations::get_link_by_id(&state.pool, GUILD_ID, res.link.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_link.status, "revoked");
+
+    // Reconciliation history endpoint returns masked records with zero email hashes leaked.
+    let (st_hist, body_hist) = send_req(
+        &app,
+        Method::GET,
+        "/api/admin/donations/reconciliation",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_hist, StatusCode::OK);
+    assert!(!body_hist.contains("steady@example.com"));
+    assert!(!body_hist.contains("donor_email_hash"));
+    assert!(body_hist.contains("s***y@e***.com"));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn admin_donor_links_crud_settings_validation_and_rbac() {
+    let state = test_state_with_overrides(HashMap::new()).await;
+    let app = build_router(state.clone());
+
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-don-admin", ADMIN_ID, true, true, true).await;
+    let mod_cookie =
+        create_signed_session_cookie(&state, "sess-don-mod", MOD_ID, false, true, false).await;
+    let member_cookie =
+        create_signed_member_session_cookie(&state, "sess-don-mem", MEMBER_A, true).await;
+
+    // 1. RBAC: non-admin moderator and regular member are rejected (403).
+    let (st_mod, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/admin/donations/overview",
+        Some(&mod_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_mod, StatusCode::FORBIDDEN);
+
+    let (st_mem, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/admin/donations/links",
+        Some(&member_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_mem, StatusCode::FORBIDDEN);
+
+    // 2. Settings validation rejects insecure http:// donation URL.
+    let (st_bad_cfg, _) = send_req(
+        &app,
+        Method::PUT,
+        "/api/admin/donations/settings",
+        Some(&admin_cookie),
+        Some(json!({
+            "donation_url": "http://insecure.example.com",
+            "supporter_role_id": null,
+            "alert_channel_id": null,
+            "self_service_claim_enabled": true,
+            "auto_revoke_on_refund": true,
+            "send_confirmation_dm": true,
+            "code_ttl_minutes": 15,
+            "max_verify_attempts": 5
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_cfg, StatusCode::BAD_REQUEST);
+
+    // 3. Valid settings update persists cleanly.
+    let (st_good_cfg, body_cfg) = send_req(
+        &app,
+        Method::PUT,
+        "/api/admin/donations/settings",
+        Some(&admin_cookie),
+        Some(json!({
+            "donation_url": "https://givebutter.com/wlmn-2026",
+            "supporter_role_id": "999000000000000777",
+            "alert_channel_id": "999000000000000888",
+            "self_service_claim_enabled": true,
+            "auto_revoke_on_refund": true,
+            "send_confirmation_dm": false,
+            "code_ttl_minutes": 20,
+            "max_verify_attempts": 4
+        })),
+    )
+    .await;
+    assert_eq!(st_good_cfg, StatusCode::OK, "body={body_cfg}");
+    let cfg_json: Value = serde_json::from_str(&body_cfg).unwrap();
+    assert_eq!(cfg_json["donation_url"], "https://givebutter.com/wlmn-2026");
+    assert_eq!(cfg_json["supporter_role_id"], "999000000000000777");
+
+    // 4. Create pending link -> list pending -> verify by ID -> revoke by ID (zero plaintext email needed!).
+    let (st_create, body_create) = send_req(
+        &app,
+        Method::POST,
+        "/api/admin/donations/links",
+        Some(&admin_cookie),
+        Some(json!({
+            "member_id": MEMBER_A.to_string(),
+            "donor_email": "pending.supporter@example.com",
+            "auto_verify": false
+        })),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "body={body_create}");
+    let created_json: Value = serde_json::from_str(&body_create).unwrap();
+    let link_id = created_json["link"]["id"].as_i64().unwrap();
+    assert_eq!(created_json["link"]["status"], "pending");
+    assert_eq!(created_json["link"]["masked_email"], "p***r@e***.com");
+
+    let (st_list, body_list) = send_req(
+        &app,
+        Method::GET,
+        "/api/admin/donations/links?status=pending",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK);
+    let list_json: Value = serde_json::from_str(&body_list).unwrap();
+    assert_eq!(list_json["total"], 1);
+    assert!(!body_list.contains("donor_email_hash"));
+
+    let (st_ver, body_ver) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/admin/donations/links/{link_id}/verify"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_ver, StatusCode::OK, "body={body_ver}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_ver).unwrap()["link"]["status"],
+        "verified"
+    );
+
+    let (st_rev, body_rev) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/admin/donations/links/{link_id}/revoke"),
+        Some(&admin_cookie),
+        Some(json!({ "reason": "Chargeback confirmed" })),
+    )
+    .await;
+    assert_eq!(st_rev, StatusCode::OK, "body={body_rev}");
+    let rev_json: Value = serde_json::from_str(&body_rev).unwrap();
+    assert_eq!(rev_json["link"]["status"], "revoked");
+    assert_eq!(
+        rev_json["link"]["revocation_reason"],
+        "Chargeback confirmed"
+    );
+}
+
+#[tokio::test]
+async fn donations_gdpr_export_erasure_retention_and_backup_isolation() {
+    let state = test_state_with_overrides(HashMap::new()).await;
+
+    let created = db::donations::create_or_reactivate_admin_link(
+        &state.pool,
+        GUILD_ID,
+        MEMBER_A,
+        "privacy.donor@example.com",
+        ADMIN_ID,
+        true,
+        HASH_SECRET,
+    )
+    .await
+    .unwrap();
+
+    // Seed an old challenge (>90d) for retention + a recent challenge for erasure/backup tests.
+    let ch = db::donations::create_claim_challenge(
+        &state.pool,
+        GUILD_ID,
+        MEMBER_A,
+        &created.link.donor_email_hash,
+        &created.link.masked_email,
+        &"a".repeat(64),
+        &"b".repeat(64),
+        15,
+        5,
+    )
+    .await
+    .unwrap();
+    db::donations::append_claim_audit_event(
+        &state.pool,
+        GUILD_ID,
+        Some(ch.id),
+        Some(MEMBER_A),
+        "claim.request.code_sent",
+        Some(&created.link.donor_email_hash),
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    // 1. GDPR Export includes masked donor link and omits internal email hash.
+    let export = db::privacy::export_member_data(&state.pool, MEMBER_A)
+        .await
+        .unwrap();
+    let exported_links = export.sections["donor_links"].as_array().unwrap();
+    assert_eq!(exported_links.len(), 1);
+    assert_eq!(exported_links[0]["masked_email"], "p***r@e***.com");
+    assert!(exported_links[0].get("donor_email_hash").is_none());
+
+    // 2. Logical JSON backup includes donor_member_links but excludes transient donation_claim_challenges.
+    let backup_path = std::env::temp_dir().join(format!(
+        "wlm_donations_backup_test_{}_{}.json",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    db::create_online_backup(&state.pool, &backup_path)
+        .await
+        .unwrap();
+    let backup_raw = tokio::fs::read_to_string(&backup_path).await.unwrap();
+    let _ = tokio::fs::remove_file(&backup_path).await;
+    let backup_json: Value = serde_json::from_str(&backup_raw).unwrap();
+    assert!(backup_json["tables"].get("donor_member_links").is_some());
+    assert!(backup_json["tables"].get("donation_records").is_some());
+    assert!(
+        backup_json["tables"]
+            .get("donation_claim_challenges")
+            .is_none(),
+        "transient auth challenges must be excluded from logical backups"
+    );
+
+    // 3. GDPR Erasure preview + execution hard-deletes links & challenges and anonymizes audit trail.
+    let preview = db::privacy::preview_member_erasure(&state.pool, MEMBER_A)
+        .await
+        .unwrap();
+    assert!(
+        preview
+            .steps
+            .iter()
+            .any(|s| s.category == "donor_member_links" && s.row_count == 1)
+    );
+    assert!(
+        preview
+            .steps
+            .iter()
+            .any(|s| s.category == "donation_claim_challenges" && s.row_count == 1)
+    );
+
+    let erased = db::privacy::execute_member_erasure(&state.pool, MEMBER_A)
+        .await
+        .unwrap();
+    assert!(
+        erased
+            .steps
+            .iter()
+            .any(|s| s.category == "donor_member_links" && s.row_count == 1)
+    );
+    assert!(
+        db::donations::list_links_for_member(&state.pool, GUILD_ID, MEMBER_A)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (audit_with_member,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM donation_claim_audit_events WHERE member_id = $1")
+            .bind(MEMBER_A as i64)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_with_member, 0);
+
+    // 4. Retention sweep prunes challenges older than 90 days.
+    let old_ts = (Utc::now() - Duration::days(95))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let aged = db::donations::create_claim_challenge(
+        &state.pool,
+        GUILD_ID,
+        MEMBER_B,
+        &created.link.donor_email_hash,
+        &created.link.masked_email,
+        &"c".repeat(64),
+        &"d".repeat(64),
+        15,
+        5,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE donation_claim_challenges SET created_at = $2 WHERE id = $1")
+        .bind(aged.id)
+        .bind(&old_ts)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let retention = db::privacy::run_retention_cleanup(&state.pool, GUILD_ID, HASH_SECRET)
+        .await
+        .unwrap();
+    assert_eq!(retention.donation_challenges_pruned, 1);
+}

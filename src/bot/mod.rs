@@ -4,6 +4,7 @@ pub mod automod;
 pub mod busy;
 pub mod context_menus;
 pub mod core;
+pub mod donations;
 mod errors;
 pub mod flag;
 pub mod goose;
@@ -246,6 +247,8 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         levels::xp(),
         // Privacy & GDPR
         privacy::privacy(),
+        // Givebutter Donations & Supporter Role
+        donations::donate(),
         // Community Q&A
         qa::qa(),
         qa::setup_qa_panel(),
@@ -391,6 +394,7 @@ async fn handle_event(
                 automod::spawn_raid_mode_expiry_task(state.clone());
                 goose::spawn_goose_rampage_task(state.clone());
                 goose::spawn_goose_arsenal_cleanup_task(state.clone());
+                donations::spawn_donation_reconciliation_task(state.clone());
             }
 
             qa::trigger_qa_forum_reply_reconciliation(

@@ -244,6 +244,7 @@ fn render_help_hub<'a>(
              • `/ask-a-mod open|mine` · Open a private thread with moderators or view your threads\n\
              • `/qa ask|browse|search|mine` · Community Q&A questions and answers\n\
              • `/privacy info|opt-out|opt-in|consent|revoke-consent|view-consent` · Manage your data, privacy choices, and opt-outs\n\
+             • `/donate` · Support WLMN on Givebutter and optionally claim your Discord Supporter role\n\
              • `/appeal submit|status` · Appeal a moderation action on your account or check status\n\
              • `/warnings` · Check your server warnings\n\
              • `/serverinfo` · See server stats, channels, boosts, and age\n\
@@ -347,7 +348,7 @@ fn render_help_hub<'a>(
         }
         _ => {
             let mut sections: Vec<String> = vec![
-                "**🧭 Core & Profile:** `/pronouns` · `/suggest` · `/ask-a-mod` · `/qa` · `/privacy` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
+                "**🧭 Core & Profile:** `/pronouns` · `/suggest` · `/ask-a-mod` · `/qa` · `/privacy` · `/donate` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
                 "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
                 "**🍅 Tomato & 🪿 Goose Games:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/goose` · `/tomatostats` · `/tomatoleaderboard`".into(),
             ];

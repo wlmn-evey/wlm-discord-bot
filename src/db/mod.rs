@@ -2,6 +2,7 @@ pub mod activity;
 pub mod ask_mod;
 pub mod automod;
 pub mod channel_locks;
+pub mod donations;
 pub mod goose;
 pub mod graduations;
 pub mod import_sqlite;
@@ -123,6 +124,12 @@ const BACKUP_TABLES: &[&str] = &[
     "data_subject_requests",
     "dsr_compliance_archive",
     "privacy_settings",
+    "donation_settings",
+    "donation_records",
+    "donor_member_links",
+    "donation_webhook_events",
+    "donation_reconciliation_runs",
+    "donation_claim_audit_events",
 ];
 
 pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {

@@ -4,6 +4,7 @@ mod automod;
 mod community;
 mod config;
 mod config_regex;
+mod donations;
 mod entities;
 mod flags;
 mod goose;
@@ -67,6 +68,20 @@ pub use community::{
 pub use config::{ConfigResponse, ConfigUpdateRequest, PatchField, get_config, update_config};
 pub use config_regex::{
     SampleRegexCheck, TestPronounRegexRequest, TestPronounRegexResponse, test_pronoun_regex,
+};
+pub use donations::{
+    AdminDonationOverviewResponse, AdminDonationRecordDto, AdminDonorLinkDto,
+    AdminDonorLinkMutationResponse, AdminDonorLinksListResponse, AdminDonorLinksQuery,
+    AdminReconciliationOverviewResponse, AdminWebhookEventsResponse, CreateAdminDonorLinkRequest,
+    DonationSettingsDto, DonationsPaginationQuery, MemberClaimRequestPayload,
+    MemberClaimRequestResponse, MemberClaimVerifyPayload, MemberClaimVerifyResponse,
+    MemberDonationStatusResponse, MemberDonorLinkDto, MemberUnlinkResponse,
+    RevokeAdminDonorLinkRequest, UpdateDonationSettingsRequest, WebhookReceiveResponse,
+    create_admin_donor_link, get_admin_donation_overview, get_admin_donation_reconciliation,
+    get_admin_donation_settings, get_member_donation_status, list_admin_donation_webhooks,
+    list_admin_donor_links, receive_givebutter_webhook, request_member_donation_claim,
+    revoke_admin_donor_link, run_admin_donation_reconciliation, unlink_my_donor_link,
+    update_admin_donation_settings, verify_admin_donor_link, verify_member_donation_claim,
 };
 pub use entities::{ModerationLogDto, WarningDto};
 pub use flags::{

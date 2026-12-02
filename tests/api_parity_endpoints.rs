@@ -369,7 +369,7 @@ async fn parity_endpoints_enforce_rbac_validation_and_persist_state() {
     assert_eq!(ov_json["active_locks_count"].as_i64(), Some(1));
     assert_eq!(ov_json["waiting_room_count"].as_u64(), Some(0));
     let jobs = ov_json["scheduled_jobs"].as_array().unwrap();
-    assert_eq!(jobs.len(), 6);
+    assert_eq!(jobs.len(), 7);
     assert!(
         jobs.iter()
             .any(|j| j["name"] == "daily_sam_appraisal" && j["last_run_at"].is_string())
@@ -380,4 +380,5 @@ async fn parity_endpoints_enforce_rbac_validation_and_persist_state() {
     );
     assert!(jobs.iter().any(|j| j["name"] == "goose_rampage"));
     assert!(jobs.iter().any(|j| j["name"] == "goose_arsenal_cleanup"));
+    assert!(jobs.iter().any(|j| j["name"] == "donation_reconciliation"));
 }

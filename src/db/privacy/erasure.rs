@@ -214,6 +214,30 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Right to erasure",
         ),
         step(
+            "donor_member_links",
+            "Givebutter Supporter Donor Links",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM donor_member_links WHERE member_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
+            "donation_claim_challenges",
+            "Donation Claim Verification Challenges",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM donation_claim_challenges WHERE member_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
             "qa_questions",
             "Community Q&A Questions",
             "anonymize",
@@ -296,6 +320,18 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             )
             .await?,
             "Member IDs scrubbed while preserving aggregate server event history",
+        ),
+        step(
+            "donation_claim_audit_events",
+            "Donation Claim Audit Trail",
+            "anonymize",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM donation_claim_audit_events WHERE member_id = $1",
+                uid,
+            )
+            .await?,
+            "Member ID removed while retaining hash-only compliance telemetry",
         ),
         step(
             "warnings",
@@ -411,6 +447,19 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         .await?
         .rows_affected() as i64;
 
+    let del_donor_links = sqlx::query("DELETE FROM donor_member_links WHERE member_id = $1")
+        .bind(uid)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+
+    let del_donation_challenges =
+        sqlx::query("DELETE FROM donation_claim_challenges WHERE member_id = $1")
+            .bind(uid)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() as i64;
+
     // Redact & anonymize community submissions so thread structure / foreign keys remain intact
     let anon_qa_q = sqlx::query(
         r#"
@@ -510,6 +559,18 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         SET actor_id = CASE WHEN actor_id = $1 THEN NULL ELSE actor_id END,
             target_id = CASE WHEN target_id = $1 THEN NULL ELSE target_id END
         WHERE actor_id = $1 OR target_id = $1
+        "#,
+    )
+    .bind(uid)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
+
+    let anon_donation_audit = sqlx::query(
+        r#"
+        UPDATE donation_claim_audit_events
+        SET member_id = NULL
+        WHERE member_id = $1
         "#,
     )
     .bind(uid)
@@ -617,6 +678,20 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Right to erasure",
         ),
         step(
+            "donor_member_links",
+            "Givebutter Supporter Donor Links",
+            "hard_delete",
+            del_donor_links,
+            "Right to erasure",
+        ),
+        step(
+            "donation_claim_challenges",
+            "Donation Claim Verification Challenges",
+            "hard_delete",
+            del_donation_challenges,
+            "Right to erasure",
+        ),
+        step(
             "qa_questions",
             "Community Q&A Questions",
             "anonymize",
@@ -664,6 +739,13 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "anonymize",
             anon_goose_actions,
             "Member IDs scrubbed while preserving aggregate server event history",
+        ),
+        step(
+            "donation_claim_audit_events",
+            "Donation Claim Audit Trail",
+            "anonymize",
+            anon_donation_audit,
+            "Member ID removed while retaining hash-only compliance telemetry",
         ),
         step(
             "warnings",
