@@ -14,12 +14,23 @@ dist/
 # Environment
 .env
 .env.local
+.env.*
+!.env.example
 
-# Data & SQLite runtime files
+# Data, backups & SQLite runtime files
 data/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+wlm-backup-*.json
+
+# TLS & private keys
+*.pem
+*.key
 
 # macOS
 .DS_Store

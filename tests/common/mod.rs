@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
+use std::ffi::c_int;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::time::{Duration as StdDuration, Instant};
 
 use axum::http::{StatusCode, header};
 use axum_extra::extract::SignedCookieJar;
@@ -14,6 +18,195 @@ use wlm_discord_bot::db::sessions::NewSession;
 use wlm_discord_bot::state::AppState;
 
 static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+struct CleanupState {
+    dbs: Vec<(String, String)>,
+    shutdown: bool,
+    done: bool,
+}
+
+#[allow(dead_code)]
+struct CleanupCoordinator {
+    state: Mutex<CleanupState>,
+    wake_worker: Condvar,
+    wake_exit: Condvar,
+}
+
+#[allow(dead_code)]
+static CLEANUP_COORDINATOR: OnceLock<CleanupCoordinator> = OnceLock::new();
+#[allow(dead_code)]
+static CLEANUP_WORKER_STARTED: Once = Once::new();
+
+unsafe extern "C" {
+    #[allow(dead_code)]
+    fn atexit(cb: extern "C" fn()) -> c_int;
+}
+
+#[allow(dead_code)]
+fn cleanup_coordinator() -> &'static CleanupCoordinator {
+    let coord = CLEANUP_COORDINATOR.get_or_init(|| CleanupCoordinator {
+        state: Mutex::new(CleanupState {
+            dbs: Vec::new(),
+            shutdown: false,
+            done: false,
+        }),
+        wake_worker: Condvar::new(),
+        wake_exit: Condvar::new(),
+    });
+    CLEANUP_WORKER_STARTED.call_once(|| {
+        // Spawn a dedicated OS thread with intact Rust TLS before `main()` exits.
+        // At process exit, `atexit` runs after `std::rt::cleanup()` destroys the main
+        // thread's TLS (making `tokio` unusable on the main thread), so `atexit` only
+        // signals this worker thread via `Mutex`/`Condvar` and waits for completion.
+        if std::thread::Builder::new()
+            .name("wlm-test-db-reaper".to_string())
+            .spawn(move || cleanup_worker_main(coord))
+            .is_ok()
+        {
+            // SAFETY: `signal_test_db_cleanup` is a valid `extern "C" fn()` that never unwinds.
+            unsafe {
+                let _ = atexit(signal_test_db_cleanup);
+            }
+        }
+    });
+    coord
+}
+
+#[allow(dead_code)]
+fn register_test_db_for_cleanup(admin_url: String, db_name: String) {
+    let coord = cleanup_coordinator();
+    let mut state = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.dbs.push((admin_url, db_name));
+}
+
+#[allow(dead_code)]
+extern "C" fn signal_test_db_cleanup() {
+    let Some(coord) = CLEANUP_COORDINATOR.get() else {
+        return;
+    };
+    let mut state = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.dbs.is_empty() {
+        state.shutdown = true;
+        coord.wake_worker.notify_one();
+        return;
+    }
+    state.shutdown = true;
+    coord.wake_worker.notify_one();
+
+    let deadline = Instant::now() + StdDuration::from_secs(20);
+    while !state.done {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let (next_state, timeout_res) = coord
+            .wake_exit
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        state = next_state;
+        if timeout_res.timed_out() {
+            break;
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn cleanup_worker_main(coord: &'static CleanupCoordinator) {
+    struct NotifyDone<'a>(&'a CleanupCoordinator);
+    impl Drop for NotifyDone<'_> {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.done = true;
+            self.0.wake_exit.notify_all();
+        }
+    }
+
+    let entries = {
+        let mut state = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.shutdown {
+            state = coord
+                .wake_worker
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        std::mem::take(&mut state.dbs)
+    };
+
+    let _notify_done = NotifyDone(coord);
+    if entries.is_empty() {
+        return;
+    }
+
+    let _ = std::panic::catch_unwind(|| {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+
+        rt.block_on(async move {
+            let _ = tokio::time::timeout(
+                StdDuration::from_secs(15),
+                drop_registered_databases(entries),
+            )
+            .await;
+        });
+        rt.shutdown_timeout(StdDuration::from_secs(2));
+    });
+}
+
+#[allow(dead_code)]
+async fn drop_registered_databases(entries: Vec<(String, String)>) {
+    let mut by_admin: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (admin_url, db_name) in entries {
+        by_admin.entry(admin_url).or_default().push(db_name);
+    }
+
+    for (admin_url, db_names) in by_admin {
+        let Ok(base_opts) = PgConnectOptions::from_str(&admin_url) else {
+            continue;
+        };
+        let Ok(mut admin_conn) = PgConnection::connect_with(&base_opts).await else {
+            continue;
+        };
+
+        for db_name in db_names {
+            if !db_name.starts_with("wlm_test_")
+                || !db_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                continue;
+            }
+
+            let _ = sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE datname = $1 AND pid <> pg_backend_pid()",
+            )
+            .bind(&db_name)
+            .execute(&mut admin_conn)
+            .await;
+
+            let drop_force_sql = format!("DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)");
+            if sqlx::query(sqlx::AssertSqlSafe(drop_force_sql))
+                .execute(&mut admin_conn)
+                .await
+                .is_err()
+            {
+                let drop_sql = format!("DROP DATABASE IF EXISTS \"{db_name}\"");
+                let _ = sqlx::query(sqlx::AssertSqlSafe(drop_sql))
+                    .execute(&mut admin_conn)
+                    .await;
+            }
+        }
+
+        let _ = admin_conn.close().await;
+    }
+}
 
 #[allow(dead_code)]
 pub async fn test_pool() -> PgPool {
@@ -38,6 +231,7 @@ pub async fn test_pool() -> PgPool {
         .execute(&mut admin_conn)
         .await
         .expect("create isolated test database");
+    register_test_db_for_cleanup(admin_url, db_name.clone());
     let _ = admin_conn.close().await;
 
     let test_opts = base_opts.database(&db_name);

@@ -6,7 +6,10 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-wlm_bot}
       POSTGRES_USER: ${POSTGRES_USER:-wlm}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      # Generate a strong hex-only password (e.g. `openssl rand -hex 32`).
+      # Use hex/alphanumeric characters only — URL-reserved chars (`@`, `/`, `?`, `#`, `:`, `%`)
+      # are not URL-encoded when interpolated into DATABASE_URL below.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a strong hex-only POSTGRES_PASSWORD in .env}
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
     command:
       - "postgres"
@@ -21,6 +24,19 @@ services:
       - db-internal
     volumes:
       - wlm-pgdata:/var/lib/postgresql/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /run/postgresql:rw,noexec,nosuid,nodev,size=16m
+    cap_drop:
+      - ALL
+    cap_add:
+      # Minimal capabilities required by postgres:17-alpine entrypoint (chown/chmod PGDATA & /run/postgresql, gosu to postgres).
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     security_opt:
       - no-new-privileges:true
     mem_limit: 512m
@@ -59,7 +75,7 @@ services:
       - wlm-data:/app/data
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
     cap_drop:
       - ALL
     security_opt:
