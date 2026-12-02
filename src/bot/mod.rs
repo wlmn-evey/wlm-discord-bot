@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod ask_mod;
 pub mod busy;
 pub mod context_menus;
 pub mod core;
@@ -10,6 +11,7 @@ pub mod moderation;
 pub mod qa;
 pub mod sam;
 pub mod status;
+pub mod suggestions;
 pub mod tomato_game;
 pub mod ui;
 pub mod welcome_wagon;
@@ -239,6 +241,11 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         // Community Q&A
         qa::qa(),
         qa::setup_qa_panel(),
+        // Suggestion Box & Ask a Mod
+        suggestions::suggest(),
+        suggestions::setup_suggestion_panel(),
+        ask_mod::ask_a_mod(),
+        ask_mod::setup_ask_mod_panel(),
         // SAM Appraisal
         sam::sam_update(),
         sam::sam_report(),
@@ -532,6 +539,10 @@ async fn handle_event(
         FullEvent::InteractionCreate { interaction, .. } => {
             if qa::handle_qa_interaction(ctx, interaction, state).await {
                 // Handled by persistent Q&A component/modal dispatcher.
+            } else if suggestions::handle_suggestion_interaction(ctx, interaction, state).await {
+                // Handled by persistent Suggestion Box component/modal dispatcher.
+            } else if ask_mod::handle_ask_mod_interaction(ctx, interaction, state).await {
+                // Handled by persistent Ask a Mod component/modal dispatcher.
             } else if let Interaction::Component(component) = interaction
                 && component
                     .data
@@ -564,9 +575,11 @@ async fn handle_event(
             levels::on_message(ctx, new_message, state).await;
             tomato_game::on_message(ctx, new_message, state).await;
             qa::on_forum_message(ctx, new_message, state).await;
+            ask_mod::on_thread_message(ctx, new_message, state).await;
         }
         FullEvent::MessageUpdate { event, .. } => {
             qa::on_forum_message_update(ctx, &event.message, state).await;
+            ask_mod::on_thread_message_update(ctx, &event.message, state).await;
         }
         FullEvent::MessageDelete {
             channel_id,
@@ -582,6 +595,14 @@ async fn handle_event(
                 state,
             )
             .await;
+            ask_mod::on_thread_messages_deleted(
+                ctx,
+                *guild_id,
+                *channel_id,
+                &[*deleted_message_id],
+                state,
+            )
+            .await;
         }
         FullEvent::MessageDeleteBulk {
             channel_id,
@@ -590,6 +611,14 @@ async fn handle_event(
             ..
         } => {
             qa::on_forum_messages_deleted(
+                ctx,
+                *guild_id,
+                *channel_id,
+                multiple_deleted_messages_ids,
+                state,
+            )
+            .await;
+            ask_mod::on_thread_messages_deleted(
                 ctx,
                 *guild_id,
                 *channel_id,

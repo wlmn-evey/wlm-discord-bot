@@ -1,0 +1,839 @@
+use poise::serenity_prelude as serenity;
+use serenity::{
+    Color, ComponentInteraction, ComponentInteractionDataKind, CreateAllowedMentions,
+    CreateComponent, CreateInteractionResponse, CreateInteractionResponseMessage,
+    EditInteractionResponse, GuildId, Interaction, MessageFlags, ModalInteraction,
+};
+use tracing::warn;
+
+use crate::bot::moderation::member_is_staff_moderator;
+use crate::bot::ui::{ModalValues, update_v2_component};
+use crate::db;
+use crate::db::suggestions::{self, SuggestionFilter, SuggestionSort, VoteAction};
+use crate::state::AppState;
+
+use super::cards::{
+    ATTR_TOGGLE_PREFIX, BOARD_VOTE_PREFIX, BROWSE_OPEN_SELECT, BROWSE_PAGE_PREFIX,
+    BROWSE_SORT_PREFIX, BROWSE_STATUS_SELECT, DETAIL_VOTE_PREFIX, HUB_BTN_BROWSE, HUB_BTN_MINE,
+    HUB_BTN_SUBMIT, LIST_PAGE_SIZE, MINE_ATTR_SELECT, MINE_PAGE_PREFIX, MOD_ACTION_PREFIX,
+    build_browse_card, build_detail_card, build_info_card, build_mine_card, build_submitted_card,
+};
+use super::modals::{
+    FIELD_BODY, FIELD_CATEGORY, FIELD_REJECT_REASON, FIELD_SHOW_NAME, FIELD_TITLE,
+    MODAL_REJECT_PREFIX, MODAL_SUBMIT, build_reject_modal, build_submit_modal,
+};
+use super::{
+    SUG_CUSTOM_ID_PREFIX, notify_author_suggestion_updated, post_suggestion_mod_alert,
+    resolve_public_author_label, suggestion_board_url, sync_suggestion_board_post,
+    sync_suggestion_mod_alert,
+};
+
+/// Global persistent dispatcher for all `sug:*` component and modal interactions.
+pub async fn handle_suggestion_interaction(
+    ctx: &serenity::Context,
+    interaction: &Interaction,
+    state: &AppState,
+) -> bool {
+    match interaction {
+        Interaction::Component(comp) if comp.data.custom_id.starts_with(SUG_CUSTOM_ID_PREFIX) => {
+            handle_component(ctx, comp, state).await;
+            true
+        }
+        Interaction::Modal(modal) if modal.data.custom_id.starts_with(SUG_CUSTOM_ID_PREFIX) => {
+            handle_modal(ctx, modal, state).await;
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn reply_comp_ephemeral<'a>(
+    http: &serenity::Http,
+    comp: &ComponentInteraction,
+    components: Vec<CreateComponent<'a>>,
+) {
+    let _ = comp
+        .create_response(
+            http,
+            CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .flags(MessageFlags::IS_COMPONENTS_V2 | MessageFlags::EPHEMERAL)
+                    .components(components)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            ),
+        )
+        .await;
+}
+
+async fn edit_comp_deferred<'a>(
+    http: &serenity::Http,
+    comp: &ComponentInteraction,
+    components: Vec<CreateComponent<'a>>,
+) {
+    if let Err(err) = comp
+        .edit_response(
+            http,
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(components)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await
+    {
+        warn!(custom_id = %comp.data.custom_id, error = %err, "Failed to edit Suggestion Box component response");
+    }
+}
+
+async fn edit_modal_deferred<'a>(
+    http: &serenity::Http,
+    modal: &ModalInteraction,
+    components: Vec<CreateComponent<'a>>,
+) {
+    if let Err(err) = modal
+        .edit_response(
+            http,
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(components)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await
+    {
+        warn!(custom_id = %modal.data.custom_id, error = %err, "Failed to edit Suggestion Box modal response");
+    }
+}
+
+fn selected_string_value(comp: &ComponentInteraction) -> Option<&str> {
+    match &comp.data.kind {
+        ComponentInteractionDataKind::StringSelect { values } => values.first().map(|s| s.as_str()),
+        _ => None,
+    }
+}
+
+fn caller_is_staff_mod(
+    ctx: &serenity::Context,
+    guild_id: GuildId,
+    comp_member: Option<&serenity::Member>,
+    user_id: serenity::UserId,
+    state: &AppState,
+) -> bool {
+    if state.config.bot_owner_ids.contains(&user_id.get()) {
+        return true;
+    }
+    if let Some(m) = comp_member {
+        return member_is_staff_moderator(&ctx.cache, guild_id, m, state);
+    }
+    ctx.cache
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&user_id).cloned())
+        .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, &m, state))
+}
+
+async fn render_detail_card(
+    ctx: &serenity::Context,
+    state: &AppState,
+    guild_id: u64,
+    suggestion_id: i64,
+    viewer_id: u64,
+    flash_notice: Option<&str>,
+) -> Vec<CreateComponent<'static>> {
+    let Ok(Some(suggestion)) =
+        suggestions::get_suggestion(&state.pool, guild_id, suggestion_id).await
+    else {
+        return build_info_card(
+            Color::GOLD,
+            "Suggestion Not Found",
+            "That suggestion could not be found.",
+        );
+    };
+    let is_author = suggestion.author_id == viewer_id as i64;
+    if !suggestions::is_public_status(&suggestion.status) && !is_author {
+        return build_info_card(
+            Color::GOLD,
+            "Suggestion Not Available",
+            "This suggestion isn't publicly visible right now.",
+        );
+    }
+    let cfg = suggestions::get_settings(&state.pool, guild_id)
+        .await
+        .unwrap_or_else(|_| suggestions::SuggestionSettingsRow::defaults_for(guild_id));
+    let author_label = resolve_public_author_label(
+        Some(&ctx.cache),
+        guild_id,
+        suggestion.author_id,
+        suggestion.show_author_name,
+    );
+    let viewer_vote = suggestions::get_user_vote(&state.pool, suggestion_id, viewer_id)
+        .await
+        .ok()
+        .flatten();
+    let board_url = suggestion_board_url(guild_id, &suggestion);
+    build_detail_card(
+        &suggestion,
+        &author_label,
+        viewer_id,
+        viewer_vote,
+        cfg.allow_anonymous,
+        board_url.as_deref(),
+        flash_notice,
+    )
+}
+
+async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, state: &AppState) {
+    let Some(guild_id) = comp.guild_id else {
+        return;
+    };
+    let gid = guild_id.get();
+    let uid = comp.user.id.get();
+    let cid = comp.data.custom_id.as_str();
+
+    // ── Hub: Submit button -> open V2 modal immediately ─────────────────────
+    if cid == HUB_BTN_SUBMIT {
+        let Ok(cfg) = suggestions::get_settings(&state.pool, gid).await else {
+            return;
+        };
+        if !cfg.enabled {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(
+                    Color::DARK_GREY,
+                    "Suggestion Box Paused",
+                    "The Suggestion Box is currently paused by server staff.",
+                ),
+            )
+            .await;
+            return;
+        }
+        let modal = build_submit_modal(cfg.allow_anonymous, cfg.require_approval);
+        let _ = comp
+            .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+            .await;
+        return;
+    }
+
+    // ── Hub: Browse button ──────────────────────────────────────────────────
+    if cid == HUB_BTN_BROWSE {
+        let _ = comp.defer_ephemeral(&ctx.http).await;
+        let Ok(cfg) = suggestions::get_settings(&state.pool, gid).await else {
+            return;
+        };
+        if !cfg.enabled {
+            edit_comp_deferred(
+                &ctx.http,
+                comp,
+                build_info_card(
+                    Color::DARK_GREY,
+                    "Suggestion Box Paused",
+                    "The Suggestion Box is currently paused by server staff.",
+                ),
+            )
+            .await;
+            return;
+        }
+        let (items, total) = suggestions::list_suggestions(
+            &state.pool,
+            gid,
+            &SuggestionFilter {
+                public_only: true,
+                sort: Some(SuggestionSort::TopVoted),
+                limit: LIST_PAGE_SIZE,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let card = build_browse_card("all", SuggestionSort::TopVoted, &items, 1, total);
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    // ── Hub: My Suggestions button ──────────────────────────────────────────
+    if cid == HUB_BTN_MINE {
+        let _ = comp.defer_ephemeral(&ctx.http).await;
+        let cfg = suggestions::get_settings(&state.pool, gid)
+            .await
+            .unwrap_or_else(|_| suggestions::SuggestionSettingsRow::defaults_for(gid));
+        let (items, total) = suggestions::list_suggestions(
+            &state.pool,
+            gid,
+            &SuggestionFilter {
+                author_id: Some(uid),
+                sort: Some(SuggestionSort::Newest),
+                limit: LIST_PAGE_SIZE,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let card = build_mine_card(&items, 1, total, cfg.allow_anonymous, None);
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    // ── Public Board inline vote buttons (`sug:bvote:<id>:up|down`) ─────────
+    if let Some(rest) = cid.strip_prefix(BOARD_VOTE_PREFIX) {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 2 {
+            return;
+        }
+        let Ok(sid) = parts[0].parse::<i64>() else {
+            return;
+        };
+        let value = match parts[1] {
+            "up" => 1i16,
+            "down" => -1i16,
+            _ => return,
+        };
+        let _ = comp.defer_ephemeral(&ctx.http).await;
+        match suggestions::cast_vote(&state.pool, gid, sid, uid, value).await {
+            Ok(outcome) => {
+                sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid).await;
+                let msg = match (outcome.action, outcome.viewer_vote) {
+                    (VoteAction::Added, Some(1)) => {
+                        format!(
+                            "👍 Upvoted Suggestion **#{sid}**! (👍 {} / 👎 {})",
+                            outcome.suggestion.upvotes, outcome.suggestion.downvotes
+                        )
+                    }
+                    (VoteAction::Added, Some(-1)) => {
+                        format!(
+                            "👎 Downvoted Suggestion **#{sid}**. (👍 {} / 👎 {})",
+                            outcome.suggestion.upvotes, outcome.suggestion.downvotes
+                        )
+                    }
+                    (VoteAction::Switched, Some(1)) => {
+                        format!(
+                            "Switched your vote on **#{sid}** to 👍 Upvote! (👍 {} / 👎 {})",
+                            outcome.suggestion.upvotes, outcome.suggestion.downvotes
+                        )
+                    }
+                    (VoteAction::Switched, Some(-1)) => {
+                        format!(
+                            "Switched your vote on **#{sid}** to 👎 Downvote. (👍 {} / 👎 {})",
+                            outcome.suggestion.upvotes, outcome.suggestion.downvotes
+                        )
+                    }
+                    _ => format!(
+                        "Removed your vote on Suggestion **#{sid}**. (👍 {} / 👎 {})",
+                        outcome.suggestion.upvotes, outcome.suggestion.downvotes
+                    ),
+                };
+                edit_comp_deferred(
+                    &ctx.http,
+                    comp,
+                    build_info_card(Color::DARK_GREEN, "Vote Recorded", msg),
+                )
+                .await;
+            }
+            Err(err) => {
+                edit_comp_deferred(
+                    &ctx.http,
+                    comp,
+                    build_info_card(Color::GOLD, "Couldn't Vote", err.to_string()),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // ── Ephemeral Detail card vote buttons (`sug:dvote:<id>:up|down`) ───────
+    if let Some(rest) = cid.strip_prefix(DETAIL_VOTE_PREFIX) {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 2 {
+            return;
+        }
+        let Ok(sid) = parts[0].parse::<i64>() else {
+            return;
+        };
+        let value = match parts[1] {
+            "up" => 1i16,
+            "down" => -1i16,
+            _ => return,
+        };
+        let notice = match suggestions::cast_vote(&state.pool, gid, sid, uid, value).await {
+            Ok(outcome) => {
+                sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid).await;
+                match (outcome.action, outcome.viewer_vote) {
+                    (VoteAction::Removed, _) => "Removed your vote.".to_string(),
+                    (_, Some(1)) => "Recorded your 👍 upvote!".to_string(),
+                    _ => "Recorded your 👎 downvote.".to_string(),
+                }
+            }
+            Err(err) => err.to_string(),
+        };
+        let card = render_detail_card(ctx, state, gid, sid, uid, Some(&notice)).await;
+        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        return;
+    }
+
+    // ── Detail attribution toggle (`sug:attr:<id>`) ─────────────────────────
+    if let Some(raw_id) = cid.strip_prefix(ATTR_TOGGLE_PREFIX) {
+        let Ok(sid) = raw_id.parse::<i64>() else {
+            return;
+        };
+        let notice = match suggestions::get_suggestion(&state.pool, gid, sid).await {
+            Ok(Some(row)) => {
+                let next = !row.show_author_name;
+                match suggestions::set_author_visibility(&state.pool, gid, sid, uid, next).await {
+                    Ok(_) => {
+                        sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid)
+                            .await;
+                        if next {
+                            "Your server name is now shown on this suggestion.".to_string()
+                        } else {
+                            "This suggestion is now anonymous publicly.".to_string()
+                        }
+                    }
+                    Err(err) => err.to_string(),
+                }
+            }
+            _ => "Suggestion not found.".to_string(),
+        };
+        let card = render_detail_card(ctx, state, gid, sid, uid, Some(&notice)).await;
+        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        return;
+    }
+
+    // ── Browse: Open suggestion detail select ───────────────────────────────
+    if cid == BROWSE_OPEN_SELECT {
+        let Some(val) = selected_string_value(comp) else {
+            return;
+        };
+        let Ok(sid) = val.parse::<i64>() else {
+            return;
+        };
+        let _ = comp.defer_ephemeral(&ctx.http).await;
+        let card = render_detail_card(ctx, state, gid, sid, uid, None).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    // ── Browse: Status filter select (`sug:browse:status:<sort>`) ───────────
+    if let Some(sort_str) = cid.strip_prefix(BROWSE_STATUS_SELECT) {
+        let status_sel = selected_string_value(comp).unwrap_or("all");
+        let sort = SuggestionSort::from_str_opt(Some(sort_str));
+        let (items, total) = suggestions::list_suggestions(
+            &state.pool,
+            gid,
+            &SuggestionFilter {
+                status: if status_sel == "all" {
+                    None
+                } else {
+                    Some(status_sel)
+                },
+                public_only: status_sel == "all",
+                sort: Some(sort),
+                limit: LIST_PAGE_SIZE,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let card = build_browse_card(status_sel, sort, &items, 1, total);
+        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        return;
+    }
+
+    // ── Browse: Sort toggle (`sug:browse:sort:<status>:<sort>`) ─────────────
+    if let Some(rest) = cid.strip_prefix(BROWSE_SORT_PREFIX) {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 2 {
+            return;
+        }
+        let status_sel = parts[0];
+        let sort = SuggestionSort::from_str_opt(Some(parts[1]));
+        let (items, total) = suggestions::list_suggestions(
+            &state.pool,
+            gid,
+            &SuggestionFilter {
+                status: if status_sel == "all" {
+                    None
+                } else {
+                    Some(status_sel)
+                },
+                public_only: status_sel == "all",
+                sort: Some(sort),
+                limit: LIST_PAGE_SIZE,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let card = build_browse_card(status_sel, sort, &items, 1, total);
+        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        return;
+    }
+
+    // ── Browse: Pagination (`sug:browse:page:<status>:<sort>:<page>`) ───────
+    if let Some(rest) = cid.strip_prefix(BROWSE_PAGE_PREFIX) {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 {
+            return;
+        }
+        let status_sel = parts[0];
+        let sort = SuggestionSort::from_str_opt(Some(parts[1]));
+        let page = parts[2].parse::<i64>().unwrap_or(1).max(1);
+        let offset = (page - 1) * LIST_PAGE_SIZE;
+        let (items, total) = suggestions::list_suggestions(
+            &state.pool,
+            gid,
+            &SuggestionFilter {
+                status: if status_sel == "all" {
+                    None
+                } else {
+                    Some(status_sel)
+                },
+                public_only: status_sel == "all",
+                sort: Some(sort),
+                limit: LIST_PAGE_SIZE,
+                offset,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let card = build_browse_card(status_sel, sort, &items, page, total);
+        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        return;
+    }
+
+    // ── Mine: Pagination (`sug:mine:page:<page>`) ───────────────────────────
+    if let Some(raw_page) = cid.strip_prefix(MINE_PAGE_PREFIX) {
+        let page = raw_page.parse::<i64>().unwrap_or(1).max(1);
+        let offset = (page - 1) * LIST_PAGE_SIZE;
+        let cfg = suggestions::get_settings(&state.pool, gid)
+            .await
+            .unwrap_or_else(|_| suggestions::SuggestionSettingsRow::defaults_for(gid));
+        let (items, total) = suggestions::list_suggestions(
+            &state.pool,
+            gid,
+            &SuggestionFilter {
+                author_id: Some(uid),
+                sort: Some(SuggestionSort::Newest),
+                limit: LIST_PAGE_SIZE,
+                offset,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let card = build_mine_card(&items, page, total, cfg.allow_anonymous, None);
+        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        return;
+    }
+
+    // ── Mine: Visibility toggle select (`sug:mine:attr`) ────────────────────
+    if cid == MINE_ATTR_SELECT {
+        let Some(val) = selected_string_value(comp) else {
+            return;
+        };
+        let parts: Vec<&str> = val.split(':').collect();
+        let Ok(sid) = parts[0].parse::<i64>() else {
+            return;
+        };
+        let page = parts
+            .get(1)
+            .and_then(|p| p.parse::<i64>().ok())
+            .unwrap_or(1)
+            .max(1);
+
+        let notice = match suggestions::get_suggestion(&state.pool, gid, sid).await {
+            Ok(Some(row)) => {
+                let next = !row.show_author_name;
+                match suggestions::set_author_visibility(&state.pool, gid, sid, uid, next).await {
+                    Ok(_) => {
+                        sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid)
+                            .await;
+                        if next {
+                            format!("Suggestion #{sid} now shows your server name.")
+                        } else {
+                            format!("Suggestion #{sid} is now anonymous publicly.")
+                        }
+                    }
+                    Err(err) => err.to_string(),
+                }
+            }
+            _ => "Suggestion not found.".to_string(),
+        };
+
+        let cfg = suggestions::get_settings(&state.pool, gid)
+            .await
+            .unwrap_or_else(|_| suggestions::SuggestionSettingsRow::defaults_for(gid));
+        let (items, total) = suggestions::list_suggestions(
+            &state.pool,
+            gid,
+            &SuggestionFilter {
+                author_id: Some(uid),
+                sort: Some(SuggestionSort::Newest),
+                limit: LIST_PAGE_SIZE,
+                offset: (page - 1) * LIST_PAGE_SIZE,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let card = build_mine_card(&items, page, total, cfg.allow_anonymous, Some(&notice));
+        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        return;
+    }
+
+    // ── Staff mod-alert Approve / Reject buttons (`sug:mod:approve:<id>`) ───
+    if let Some(rest) = cid.strip_prefix(MOD_ACTION_PREFIX) {
+        if !caller_is_staff_mod(ctx, guild_id, comp.member.as_deref(), comp.user.id, state) {
+            reply_comp_ephemeral(
+                &ctx.http,
+                comp,
+                build_info_card(
+                    Color::RED,
+                    "Moderator Permission Required",
+                    "Only server moderators and admins can review pending suggestions.",
+                ),
+            )
+            .await;
+            return;
+        }
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 2 {
+            return;
+        }
+        let action = parts[0];
+        let Ok(sid) = parts[1].parse::<i64>() else {
+            return;
+        };
+
+        if action == "reject" {
+            let Ok(Some(row)) = suggestions::get_suggestion(&state.pool, gid, sid).await else {
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    comp,
+                    build_info_card(Color::GOLD, "Not Found", "Suggestion not found."),
+                )
+                .await;
+                return;
+            };
+            if row.status != "pending" {
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    comp,
+                    build_info_card(
+                        Color::GOLD,
+                        "Already Reviewed",
+                        format!("Suggestion #{sid} has already been reviewed."),
+                    ),
+                )
+                .await;
+                return;
+            }
+            if row.author_id == uid as i64 {
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    comp,
+                    build_info_card(
+                        Color::GOLD,
+                        "Self-Review Blocked",
+                        "You cannot approve or reject your own suggestion.",
+                    ),
+                )
+                .await;
+                return;
+            }
+            let modal = build_reject_modal(sid, &row.title);
+            let _ = comp
+                .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
+                .await;
+            return;
+        }
+
+        if action == "approve" {
+            let _ = comp.defer_ephemeral(&ctx.http).await;
+            match suggestions::moderate_suggestion(&state.pool, gid, sid, uid, true, None).await {
+                Ok(approved) => {
+                    let published =
+                        sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid)
+                            .await
+                            .unwrap_or(approved);
+                    let mod_label = comp
+                        .member
+                        .as_ref()
+                        .map(|m| m.display_name().to_string())
+                        .unwrap_or_else(|| comp.user.name.to_string());
+                    sync_suggestion_mod_alert(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        gid,
+                        &published,
+                        &mod_label,
+                    )
+                    .await;
+                    notify_author_suggestion_updated(&ctx.http, gid, &published, "approved").await;
+                    let _ = db::moderation::record_action(
+                        &state.pool,
+                        gid,
+                        "suggestion_approved",
+                        Some(published.author_id as u64),
+                        published.board_channel_id.map(|v| v as u64),
+                        uid,
+                        &format!("Approved Suggestion #{}", published.id),
+                    )
+                    .await;
+                    edit_comp_deferred(
+                        &ctx.http,
+                        comp,
+                        build_info_card(
+                            Color::DARK_GREEN,
+                            "Suggestion Approved",
+                            format!(
+                                "Approved Suggestion **#{}** and published it to the Suggestion Box.",
+                                published.id
+                            ),
+                        ),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    edit_comp_deferred(
+                        &ctx.http,
+                        comp,
+                        build_info_card(Color::GOLD, "Couldn't Approve", err.to_string()),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: &AppState) {
+    let Some(guild_id) = modal.guild_id else {
+        return;
+    };
+    let gid = guild_id.get();
+    let uid = modal.user.id.get();
+    let cid = modal.data.custom_id.as_str();
+
+    // ── Submit Suggestion modal (`sug:modal:submit`) ────────────────────────
+    if cid == MODAL_SUBMIT {
+        let _ = modal.defer_ephemeral(&ctx.http).await;
+        let vals = ModalValues::extract(&modal.data.components);
+        let category = vals
+            .select_values(FIELD_CATEGORY)
+            .first()
+            .map(String::as_str)
+            .unwrap_or("general");
+        let title = vals.text(FIELD_TITLE).unwrap_or("");
+        let body = vals.text(FIELD_BODY).unwrap_or("");
+        let show_name = vals.checkbox(FIELD_SHOW_NAME).unwrap_or(false);
+
+        match suggestions::submit_suggestion(
+            &state.pool,
+            gid,
+            uid,
+            category,
+            title,
+            body,
+            show_name,
+        )
+        .await
+        {
+            Ok(row) => {
+                let final_row = if row.status == "pending" {
+                    post_suggestion_mod_alert(&ctx.http, Some(&ctx.cache), state, gid, &row).await;
+                    row
+                } else {
+                    sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, row.id)
+                        .await
+                        .unwrap_or(row)
+                };
+                let url = suggestion_board_url(gid, &final_row);
+                edit_modal_deferred(
+                    &ctx.http,
+                    modal,
+                    build_submitted_card(&final_row, url.as_deref()),
+                )
+                .await;
+            }
+            Err(err) => {
+                edit_modal_deferred(
+                    &ctx.http,
+                    modal,
+                    build_info_card(Color::GOLD, "Couldn't Submit Suggestion", err.to_string()),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // ── Staff Reject modal (`sug:modal:reject:<id>`) ────────────────────────
+    if let Some(raw_id) = cid.strip_prefix(MODAL_REJECT_PREFIX) {
+        let Ok(sid) = raw_id.parse::<i64>() else {
+            return;
+        };
+        let _ = modal.defer_ephemeral(&ctx.http).await;
+        if !caller_is_staff_mod(ctx, guild_id, modal.member.as_deref(), modal.user.id, state) {
+            edit_modal_deferred(
+                &ctx.http,
+                modal,
+                build_info_card(
+                    Color::RED,
+                    "Moderator Permission Required",
+                    "Only server moderators and admins can reject suggestions.",
+                ),
+            )
+            .await;
+            return;
+        }
+        let vals = ModalValues::extract(&modal.data.components);
+        let reason = vals.text(FIELD_REJECT_REASON);
+
+        match suggestions::moderate_suggestion(&state.pool, gid, sid, uid, false, reason).await {
+            Ok(rejected) => {
+                let mod_label = modal
+                    .member
+                    .as_ref()
+                    .map(|m| m.display_name().to_string())
+                    .unwrap_or_else(|| modal.user.name.to_string());
+                sync_suggestion_mod_alert(&ctx.http, Some(&ctx.cache), gid, &rejected, &mod_label)
+                    .await;
+                notify_author_suggestion_updated(&ctx.http, gid, &rejected, "rejected").await;
+                let _ = db::moderation::record_action(
+                    &state.pool,
+                    gid,
+                    "suggestion_rejected",
+                    Some(rejected.author_id as u64),
+                    rejected.mod_alert_channel_id.map(|v| v as u64),
+                    uid,
+                    reason.unwrap_or("Rejected pending suggestion"),
+                )
+                .await;
+                edit_modal_deferred(
+                    &ctx.http,
+                    modal,
+                    build_info_card(
+                        Color::ORANGE,
+                        "Suggestion Rejected",
+                        format!(
+                            "Rejected Suggestion **#{}** and sent a polite DM notification to the author.",
+                            rejected.id
+                        ),
+                    ),
+                )
+                .await;
+            }
+            Err(err) => {
+                edit_modal_deferred(
+                    &ctx.http,
+                    modal,
+                    build_info_card(Color::GOLD, "Couldn't Reject", err.to_string()),
+                )
+                .await;
+            }
+        }
+    }
+}

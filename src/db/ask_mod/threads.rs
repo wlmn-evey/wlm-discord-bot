@@ -1,0 +1,749 @@
+use chrono::{DateTime, Duration, Utc};
+use sqlx::{PgPool, Postgres, QueryBuilder};
+
+use crate::serde_snowflake::truncate_chars;
+
+use super::{
+    AskModCounts, AskModError, AskModFilter, AskModMessageRow, AskModResult, AskModSettingsRow,
+    AskModThreadRow, INTERNAL_NOTE_MAX_LEN, MESSAGE_MAX_LEN, MESSAGE_MIN_LEN, NewAskModInquiry,
+    NewAskModMessage, REPLY_MAX_LEN, SEARCH_QUERY_MAX_LEN, SUBJECT_MAX_LEN, SUBJECT_MIN_LEN,
+    SUMMARY_MAX_LEN, is_active_status, is_valid_topic, settings,
+};
+
+macro_rules! inquiry_select_sql {
+    ($suffix:literal) => {
+        concat!(
+            "SELECT id, guild_id, author_id, topic, subject, initial_message, status, ",
+            "parent_channel_id, thread_id, starter_message_id, ",
+            "staff_alert_channel_id, staff_alert_message_id, ",
+            "claimed_by, claimed_at, closed_by, closed_at, close_summary, internal_note, ",
+            "message_count, last_message_at, last_message_by, last_staff_reply_at, ",
+            "created_at, updated_at ",
+            "FROM ask_mod_threads ",
+            $suffix
+        )
+    };
+}
+
+pub fn validate_inquiry_fields(
+    topic: &str,
+    subject: &str,
+    initial_message: &str,
+) -> AskModResult<(String, String, String)> {
+    let clean_topic = topic.trim().to_ascii_lowercase();
+    if !is_valid_topic(&clean_topic) {
+        return Err(AskModError::Validation(
+            "Please select a valid question topic.".to_string(),
+        ));
+    }
+
+    let clean_subject = subject.trim();
+    let subj_len = clean_subject.chars().count();
+    if !(SUBJECT_MIN_LEN..=SUBJECT_MAX_LEN).contains(&subj_len) {
+        return Err(AskModError::Validation(format!(
+            "Subject must be between {SUBJECT_MIN_LEN} and {SUBJECT_MAX_LEN} characters."
+        )));
+    }
+
+    let clean_msg = initial_message.trim();
+    let msg_len = clean_msg.chars().count();
+    if !(MESSAGE_MIN_LEN..=MESSAGE_MAX_LEN).contains(&msg_len) {
+        return Err(AskModError::Validation(format!(
+            "Question details must be between {MESSAGE_MIN_LEN} and {MESSAGE_MAX_LEN} characters."
+        )));
+    }
+
+    Ok((
+        clean_topic,
+        clean_subject.to_string(),
+        clean_msg.to_string(),
+    ))
+}
+
+/// Pre-flight guard called BEFORE creating a Discord private thread so we never orphan threads
+/// when the feature is disabled, unconfigured, or the member is at their open/cooldown limit.
+pub async fn check_can_open_inquiry(
+    pool: &PgPool,
+    guild_id: u64,
+    author_id: u64,
+) -> AskModResult<AskModSettingsRow> {
+    let cfg = settings::get_settings(pool, guild_id).await?;
+    if !cfg.enabled {
+        return Err(AskModError::Forbidden(
+            "Ask a Mod is currently paused by server staff.".to_string(),
+        ));
+    }
+    if cfg.parent_channel_id.is_none() {
+        return Err(AskModError::Conflict(
+            "Ask a Mod hasn't been configured with a host channel yet. Please let an admin know!"
+                .to_string(),
+        ));
+    }
+
+    let (open_count,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM ask_mod_threads
+        WHERE guild_id = $1
+          AND author_id = $2
+          AND status IN ('open', 'claimed')
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(author_id as i64)
+    .fetch_one(pool)
+    .await?;
+
+    if open_count >= cfg.max_open_per_user {
+        return Err(AskModError::RateLimited(format!(
+            "You already have {open_count} open Ask a Mod {} (limit: {}). Please use your existing thread or close it first.",
+            if open_count == 1 { "thread" } else { "threads" },
+            cfg.max_open_per_user
+        )));
+    }
+
+    if cfg.cooldown_minutes > 0 {
+        let last_created: Option<(String,)> = sqlx::query_as(
+            r#"
+            SELECT created_at
+            FROM ask_mod_threads
+            WHERE guild_id = $1 AND author_id = $2
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(author_id as i64)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some((ts_str,)) = last_created
+            && let Ok(parsed) = DateTime::parse_from_rfc3339(&ts_str)
+        {
+            let elapsed = Utc::now().signed_duration_since(parsed.with_timezone(&Utc));
+            let cooldown = Duration::minutes(cfg.cooldown_minutes);
+            if elapsed < cooldown {
+                let remaining_mins = (cooldown - elapsed).num_minutes().max(1);
+                return Err(AskModError::RateLimited(format!(
+                    "Please wait about {remaining_mins} more minute{} before opening another Ask a Mod thread.",
+                    if remaining_mins == 1 { "" } else { "s" }
+                )));
+            }
+        }
+    }
+
+    Ok(cfg)
+}
+
+pub async fn get_inquiry(
+    pool: &PgPool,
+    guild_id: u64,
+    inquiry_id: i64,
+) -> AskModResult<Option<AskModThreadRow>> {
+    let row: Option<AskModThreadRow> =
+        sqlx::query_as(inquiry_select_sql!("WHERE guild_id = $1 AND id = $2"))
+            .bind(guild_id as i64)
+            .bind(inquiry_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row)
+}
+
+pub async fn get_inquiry_by_thread(
+    pool: &PgPool,
+    guild_id: u64,
+    thread_id: u64,
+) -> AskModResult<Option<AskModThreadRow>> {
+    let row: Option<AskModThreadRow> = sqlx::query_as(inquiry_select_sql!(
+        "WHERE guild_id = $1 AND thread_id = $2"
+    ))
+    .bind(guild_id as i64)
+    .bind(thread_id as i64)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn create_inquiry(
+    pool: &PgPool,
+    new: &NewAskModInquiry<'_>,
+) -> AskModResult<AskModThreadRow> {
+    let (clean_topic, clean_subject, clean_message) =
+        validate_inquiry_fields(new.topic, new.subject, new.initial_message)?;
+    let clean_author_name = truncate_chars(new.author_name.trim(), 100);
+    let author_name = if clean_author_name.is_empty() {
+        format!("User {}", new.author_id)
+    } else {
+        clean_author_name
+    };
+
+    let mut tx = pool.begin().await?;
+
+    let (id,): (i64,) = sqlx::query_as(
+        r#"
+        INSERT INTO ask_mod_threads (
+            guild_id, author_id, topic, subject, initial_message, status,
+            parent_channel_id, thread_id, starter_message_id,
+            message_count, last_message_at, last_message_by
+        )
+        VALUES ($1, $2, $3, $4, $5, 'open', $6, $7, $8, 1, utc_now_iso(), $2)
+        RETURNING id
+        "#,
+    )
+    .bind(new.guild_id as i64)
+    .bind(new.author_id as i64)
+    .bind(&clean_topic)
+    .bind(&clean_subject)
+    .bind(&clean_message)
+    .bind(new.parent_channel_id as i64)
+    .bind(new.thread_id as i64)
+    .bind(new.starter_message_id.map(|v| v as i64))
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO ask_mod_messages (
+            inquiry_id, guild_id, discord_message_id, author_id, author_name,
+            is_staff, via_dashboard, content, attachments_json
+        )
+        VALUES ($1, $2, NULL, $3, $4, FALSE, FALSE, $5, '[]')
+        "#,
+    )
+    .bind(id)
+    .bind(new.guild_id as i64)
+    .bind(new.author_id as i64)
+    .bind(&author_name)
+    .bind(&clean_message)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    get_inquiry(pool, new.guild_id, id)
+        .await?
+        .ok_or_else(|| AskModError::Database("Inserted Ask a Mod thread disappeared.".to_string()))
+}
+
+fn push_filter_clauses(qb: &mut QueryBuilder<Postgres>, guild_id: u64, filter: &AskModFilter<'_>) {
+    qb.push(" WHERE guild_id = ").push_bind(guild_id as i64);
+
+    if let Some(status) = filter.status.map(str::trim).filter(|s| !s.is_empty()) {
+        match status {
+            "active" => {
+                qb.push(" AND status IN ('open', 'claimed')");
+            }
+            "closed_all" => {
+                qb.push(" AND status IN ('resolved', 'closed')");
+            }
+            "awaiting_staff" => {
+                qb.push(
+                    " AND status IN ('open', 'claimed') \
+                      AND (last_staff_reply_at IS NULL OR last_message_at > last_staff_reply_at)",
+                );
+            }
+            other => {
+                qb.push(" AND status = ").push_bind(other.to_string());
+            }
+        }
+    }
+
+    if let Some(topic) = filter.topic.map(str::trim).filter(|s| !s.is_empty()) {
+        qb.push(" AND topic = ").push_bind(topic.to_string());
+    }
+
+    if let Some(uid) = filter.author_id {
+        qb.push(" AND author_id = ").push_bind(uid as i64);
+    }
+
+    if let Some(cid) = filter.claimed_by {
+        qb.push(" AND claimed_by = ").push_bind(cid as i64);
+    }
+
+    if let Some(raw_q) = filter.search.map(str::trim).filter(|s| !s.is_empty()) {
+        let bounded = truncate_chars(raw_q, SEARCH_QUERY_MAX_LEN);
+        if let Some(id_num) = bounded
+            .strip_prefix('#')
+            .unwrap_or(&bounded)
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0)
+        {
+            let like = format!("%{bounded}%");
+            qb.push(" AND (id = ")
+                .push_bind(id_num)
+                .push(" OR subject ILIKE ")
+                .push_bind(like.clone())
+                .push(" OR initial_message ILIKE ")
+                .push_bind(like)
+                .push(")");
+        } else {
+            let like = format!("%{bounded}%");
+            qb.push(" AND (to_tsvector('english', subject || ' ' || initial_message) @@ plainto_tsquery('english', ")
+                .push_bind(bounded)
+                .push(") OR subject ILIKE ")
+                .push_bind(like.clone())
+                .push(" OR initial_message ILIKE ")
+                .push_bind(like)
+                .push(")");
+        }
+    }
+}
+
+pub async fn list_inquiries(
+    pool: &PgPool,
+    guild_id: u64,
+    filter: &AskModFilter<'_>,
+) -> AskModResult<(Vec<AskModThreadRow>, i64)> {
+    let limit = filter.limit.clamp(1, 100);
+    let offset = filter.offset.max(0);
+
+    let mut count_qb: QueryBuilder<Postgres> =
+        QueryBuilder::new("SELECT COUNT(*) FROM ask_mod_threads");
+    push_filter_clauses(&mut count_qb, guild_id, filter);
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(pool).await?;
+
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(inquiry_select_sql!(""));
+    push_filter_clauses(&mut qb, guild_id, filter);
+    qb.push(" ORDER BY CASE WHEN status IN ('open', 'claimed') THEN 0 ELSE 1 END ASC, last_message_at DESC, id DESC")
+        .push(" LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+
+    let rows: Vec<AskModThreadRow> = qb.build_query_as().fetch_all(pool).await?;
+    Ok((rows, total))
+}
+
+pub async fn count_inquiries(pool: &PgPool, guild_id: u64) -> AskModResult<AskModCounts> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        r#"
+        SELECT status, COUNT(*)
+        FROM ask_mod_threads
+        WHERE guild_id = $1
+        GROUP BY status
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_all(pool)
+    .await?;
+
+    let (awaiting_staff,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM ask_mod_threads
+        WHERE guild_id = $1
+          AND status IN ('open', 'claimed')
+          AND (last_staff_reply_at IS NULL OR last_message_at > last_staff_reply_at)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_one(pool)
+    .await?;
+
+    let mut counts = AskModCounts {
+        awaiting_staff,
+        ..Default::default()
+    };
+    for (status, n) in rows {
+        counts.total += n;
+        match status.as_str() {
+            "open" => counts.open = n,
+            "claimed" => counts.claimed = n,
+            "resolved" => counts.resolved = n,
+            "closed" => counts.closed = n,
+            _ => {}
+        }
+    }
+    counts.active = counts.open + counts.claimed;
+    Ok(counts)
+}
+
+pub async fn claim_inquiry(
+    pool: &PgPool,
+    guild_id: u64,
+    inquiry_id: i64,
+    staff_id: Option<u64>,
+) -> AskModResult<AskModThreadRow> {
+    let existing = get_inquiry(pool, guild_id, inquiry_id)
+        .await?
+        .ok_or_else(|| AskModError::NotFound("Ask a Mod inquiry not found.".to_string()))?;
+
+    if !is_active_status(&existing.status) {
+        return Err(AskModError::Conflict(
+            "Reopen this inquiry before claiming or unclaiming it.".to_string(),
+        ));
+    }
+
+    match staff_id {
+        Some(uid) => {
+            sqlx::query(
+                r#"
+                UPDATE ask_mod_threads
+                SET status = 'claimed',
+                    claimed_by = $1,
+                    claimed_at = utc_now_iso(),
+                    updated_at = utc_now_iso()
+                WHERE guild_id = $2 AND id = $3
+                "#,
+            )
+            .bind(uid as i64)
+            .bind(guild_id as i64)
+            .bind(inquiry_id)
+            .execute(pool)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                r#"
+                UPDATE ask_mod_threads
+                SET status = 'open',
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    updated_at = utc_now_iso()
+                WHERE guild_id = $1 AND id = $2
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(inquiry_id)
+            .execute(pool)
+            .await?;
+        }
+    }
+
+    get_inquiry(pool, guild_id, inquiry_id)
+        .await?
+        .ok_or_else(|| AskModError::NotFound("Ask a Mod inquiry not found.".to_string()))
+}
+
+pub async fn close_inquiry(
+    pool: &PgPool,
+    guild_id: u64,
+    inquiry_id: i64,
+    actor_id: u64,
+    resolved: bool,
+    summary: Option<&str>,
+) -> AskModResult<AskModThreadRow> {
+    let existing = get_inquiry(pool, guild_id, inquiry_id)
+        .await?
+        .ok_or_else(|| AskModError::NotFound("Ask a Mod inquiry not found.".to_string()))?;
+
+    if !is_active_status(&existing.status) {
+        return Err(AskModError::Conflict(
+            "This Ask a Mod inquiry is already closed.".to_string(),
+        ));
+    }
+
+    let next_status = if resolved { "resolved" } else { "closed" };
+    let clean_summary = summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, SUMMARY_MAX_LEN));
+
+    sqlx::query(
+        r#"
+        UPDATE ask_mod_threads
+        SET status = $1,
+            closed_by = $2,
+            closed_at = utc_now_iso(),
+            close_summary = $3,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $4 AND id = $5
+        "#,
+    )
+    .bind(next_status)
+    .bind(actor_id as i64)
+    .bind(clean_summary.as_deref())
+    .bind(guild_id as i64)
+    .bind(inquiry_id)
+    .execute(pool)
+    .await?;
+
+    get_inquiry(pool, guild_id, inquiry_id)
+        .await?
+        .ok_or_else(|| AskModError::NotFound("Ask a Mod inquiry not found.".to_string()))
+}
+
+pub async fn reopen_inquiry(
+    pool: &PgPool,
+    guild_id: u64,
+    inquiry_id: i64,
+) -> AskModResult<AskModThreadRow> {
+    let existing = get_inquiry(pool, guild_id, inquiry_id)
+        .await?
+        .ok_or_else(|| AskModError::NotFound("Ask a Mod inquiry not found.".to_string()))?;
+
+    if is_active_status(&existing.status) {
+        return Err(AskModError::Conflict(
+            "This Ask a Mod inquiry is already active.".to_string(),
+        ));
+    }
+
+    let next_status = if existing.claimed_by.is_some() {
+        "claimed"
+    } else {
+        "open"
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE ask_mod_threads
+        SET status = $1,
+            closed_by = NULL,
+            closed_at = NULL,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $2 AND id = $3
+        "#,
+    )
+    .bind(next_status)
+    .bind(guild_id as i64)
+    .bind(inquiry_id)
+    .execute(pool)
+    .await?;
+
+    get_inquiry(pool, guild_id, inquiry_id)
+        .await?
+        .ok_or_else(|| AskModError::NotFound("Ask a Mod inquiry not found.".to_string()))
+}
+
+pub async fn update_internal_note(
+    pool: &PgPool,
+    guild_id: u64,
+    inquiry_id: i64,
+    note: Option<&str>,
+) -> AskModResult<AskModThreadRow> {
+    let clean_note = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, INTERNAL_NOTE_MAX_LEN));
+
+    let res = sqlx::query(
+        r#"
+        UPDATE ask_mod_threads
+        SET internal_note = $1,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $2 AND id = $3
+        "#,
+    )
+    .bind(clean_note.as_deref())
+    .bind(guild_id as i64)
+    .bind(inquiry_id)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AskModError::NotFound(
+            "Ask a Mod inquiry not found.".to_string(),
+        ));
+    }
+
+    get_inquiry(pool, guild_id, inquiry_id)
+        .await?
+        .ok_or_else(|| AskModError::NotFound("Ask a Mod inquiry not found.".to_string()))
+}
+
+pub async fn set_starter_message(
+    pool: &PgPool,
+    guild_id: u64,
+    inquiry_id: i64,
+    message_id: u64,
+) -> AskModResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE ask_mod_threads
+        SET starter_message_id = $1,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $2 AND id = $3
+        "#,
+    )
+    .bind(message_id as i64)
+    .bind(guild_id as i64)
+    .bind(inquiry_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_staff_alert_message(
+    pool: &PgPool,
+    guild_id: u64,
+    inquiry_id: i64,
+    channel_id: u64,
+    message_id: u64,
+) -> AskModResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE ask_mod_threads
+        SET staff_alert_channel_id = $1,
+            staff_alert_message_id = $2,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $3 AND id = $4
+        "#,
+    )
+    .bind(channel_id as i64)
+    .bind(message_id as i64)
+    .bind(guild_id as i64)
+    .bind(inquiry_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn record_message(
+    pool: &PgPool,
+    msg: &NewAskModMessage<'_>,
+) -> AskModResult<Option<AskModMessageRow>> {
+    let clean_content = truncate_chars(msg.content.trim(), REPLY_MAX_LEN.max(MESSAGE_MAX_LEN));
+    if clean_content.is_empty() && msg.attachments.is_empty() {
+        return Ok(None);
+    }
+    let clean_author = truncate_chars(msg.author_name.trim(), 100);
+    let author_name = if clean_author.is_empty() {
+        format!("User {}", msg.author_id)
+    } else {
+        clean_author
+    };
+    let attachments_json =
+        serde_json::to_string(&msg.attachments).unwrap_or_else(|_| "[]".to_string());
+
+    let mut tx = pool.begin().await?;
+
+    let inserted: Option<AskModMessageRow> = sqlx::query_as(
+        r#"
+        INSERT INTO ask_mod_messages (
+            inquiry_id, guild_id, discord_message_id, author_id, author_name,
+            is_staff, via_dashboard, content, attachments_json
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        ON CONFLICT (guild_id, discord_message_id) WHERE discord_message_id IS NOT NULL
+        DO NOTHING
+        RETURNING id, inquiry_id, guild_id, discord_message_id, author_id, author_name,
+                  is_staff, via_dashboard, content, attachments_json,
+                  edited_at, deleted_at, created_at
+        "#,
+    )
+    .bind(msg.inquiry_id)
+    .bind(msg.guild_id as i64)
+    .bind(msg.discord_message_id.map(|v| v as i64))
+    .bind(msg.author_id as i64)
+    .bind(&author_name)
+    .bind(msg.is_staff)
+    .bind(msg.via_dashboard)
+    .bind(&clean_content)
+    .bind(&attachments_json)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some(ref row) = inserted {
+        sqlx::query(
+            r#"
+            UPDATE ask_mod_threads
+            SET message_count = message_count + 1,
+                last_message_at = $1,
+                last_message_by = $2,
+                last_staff_reply_at = CASE WHEN $3 THEN $1 ELSE last_staff_reply_at END,
+                updated_at = utc_now_iso()
+            WHERE guild_id = $4 AND id = $5
+            "#,
+        )
+        .bind(&row.created_at)
+        .bind(msg.author_id as i64)
+        .bind(msg.is_staff)
+        .bind(msg.guild_id as i64)
+        .bind(msg.inquiry_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+pub async fn update_recorded_message(
+    pool: &PgPool,
+    guild_id: u64,
+    discord_message_id: u64,
+    new_content: &str,
+) -> AskModResult<bool> {
+    let clean = truncate_chars(new_content.trim(), MESSAGE_MAX_LEN);
+    let res = sqlx::query(
+        r#"
+        UPDATE ask_mod_messages
+        SET content = $1,
+            edited_at = utc_now_iso()
+        WHERE guild_id = $2
+          AND discord_message_id = $3
+          AND deleted_at IS NULL
+        "#,
+    )
+    .bind(&clean)
+    .bind(guild_id as i64)
+    .bind(discord_message_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn mark_recorded_messages_deleted(
+    pool: &PgPool,
+    guild_id: u64,
+    discord_message_ids: &[u64],
+) -> AskModResult<u64> {
+    if discord_message_ids.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<i64> = discord_message_ids.iter().map(|v| *v as i64).collect();
+    let res = sqlx::query(
+        r#"
+        UPDATE ask_mod_messages
+        SET deleted_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND discord_message_id = ANY($2)
+          AND deleted_at IS NULL
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&ids)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn list_messages(
+    pool: &PgPool,
+    guild_id: u64,
+    inquiry_id: i64,
+    limit: i64,
+    offset: i64,
+) -> AskModResult<(Vec<AskModMessageRow>, i64)> {
+    let limit = limit.clamp(1, 200);
+    let offset = offset.max(0);
+
+    let (total,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM ask_mod_messages WHERE guild_id = $1 AND inquiry_id = $2",
+    )
+    .bind(guild_id as i64)
+    .bind(inquiry_id)
+    .fetch_one(pool)
+    .await?;
+
+    let rows: Vec<AskModMessageRow> = sqlx::query_as(
+        r#"
+        SELECT id, inquiry_id, guild_id, discord_message_id, author_id, author_name,
+               is_staff, via_dashboard, content, attachments_json,
+               edited_at, deleted_at, created_at
+        FROM ask_mod_messages
+        WHERE guild_id = $1 AND inquiry_id = $2
+        ORDER BY created_at ASC, id ASC
+        LIMIT $3 OFFSET $4
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(inquiry_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
+}

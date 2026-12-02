@@ -5,6 +5,8 @@ import {
   CheckCircleIcon,
   ClockIcon,
   FlagIcon,
+  InboxStackIcon,
+  LightBulbIcon,
   LockClosedIcon,
   ShieldCheckIcon,
   SparklesIcon,
@@ -276,25 +278,61 @@ function Dashboard({ user }) {
             })()}
 
             <Link
-              to="/sam-reports"
-              className="rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-teal-500/50 p-5 transition block sm:col-span-2 lg:col-span-3"
+              to="/suggestions"
+              className="rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-indigo-500/50 p-5 transition block"
             >
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div className="flex items-center gap-3">
-                  <ShieldCheckIcon className="h-7 w-7 text-teal-400 shrink-0" />
-                  <div>
-                    <p className="text-xs font-medium text-gray-400">Average Channel Health</p>
-                    <p className="text-xl font-bold text-white">
-                      {overview.avg_sam_health_score !== null && overview.avg_sam_health_score !== undefined
-                        ? `${overview.avg_sam_health_score} / 100`
-                        : 'No check run yet'}
-                    </p>
-                  </div>
-                </div>
-                <p className="text-xs text-gray-400">
-                  Tracking {pluralize(overview.sam_channels_count, 'text channel')} · View detailed breakdown →
-                </p>
+              <div className="flex items-center justify-between text-gray-400 text-xs font-medium">
+                <span>Suggestion Box Queue</span>
+                <LightBulbIcon className="h-5 w-5 text-indigo-400" />
               </div>
+              <p className="text-2xl font-bold text-white mt-2">
+                {formatNumber(overview.pending_suggestions_count ?? 0)}
+              </p>
+              <p className="text-xs text-gray-400 mt-1">
+                {(overview.pending_suggestions_count ?? 0) === 0
+                  ? 'No suggestions waiting for review'
+                  : `${pluralize(overview.pending_suggestions_count, 'suggestion')} awaiting approval`}
+              </p>
+            </Link>
+
+            {canModerate && (
+              <Link
+                to="/ask-a-mod"
+                className="rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-sky-500/50 p-5 transition block"
+              >
+                <div className="flex items-center justify-between text-gray-400 text-xs font-medium">
+                  <span>Active Ask a Mod Threads</span>
+                  <InboxStackIcon className="h-5 w-5 text-sky-400" />
+                </div>
+                <p className="text-2xl font-bold text-white mt-2">
+                  {formatNumber(overview.active_ask_mod_count ?? 0)}
+                </p>
+                <p className="text-xs text-gray-400 mt-1">
+                  {(overview.active_ask_mod_count ?? 0) === 0
+                    ? 'All private member questions resolved'
+                    : `${pluralize(overview.active_ask_mod_count, 'active thread')} open with moderators`}
+                </p>
+              </Link>
+            )}
+
+            <Link
+              to="/sam-reports"
+              className={`rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-teal-500/50 p-5 transition block ${
+                canModerate ? '' : 'sm:col-span-2'
+              }`}
+            >
+              <div className="flex items-center justify-between text-gray-400 text-xs font-medium">
+                <span>Average Channel Health</span>
+                <ShieldCheckIcon className="h-5 w-5 text-teal-400 shrink-0" />
+              </div>
+              <p className="text-2xl font-bold text-white mt-2">
+                {overview.avg_sam_health_score !== null && overview.avg_sam_health_score !== undefined
+                  ? `${overview.avg_sam_health_score} / 100`
+                  : 'No check run yet'}
+              </p>
+              <p className="text-xs text-gray-400 mt-1">
+                Tracking {pluralize(overview.sam_channels_count, 'text channel')} · View breakdown →
+              </p>
             </Link>
           </div>
 

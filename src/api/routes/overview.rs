@@ -35,6 +35,8 @@ pub struct OverviewResponse {
     pub waiting_room_count: usize,
     pub active_locks_count: i64,
     pub open_flags_count: i64,
+    pub pending_suggestions_count: i64,
+    pub active_ask_mod_count: i64,
     pub sam_channels_count: usize,
     pub avg_sam_health_score: Option<f64>,
     pub scheduled_jobs: Vec<ScheduledJobStatusDto>,
@@ -163,28 +165,46 @@ pub async fn get_overview(
             .count()
     };
 
-    let (open_flags_count, active_locks_count, recent_rows, sam_reports) =
-        if let Some(gid) = guild_id_raw {
-            let open = db::warnings::count_active_flags(&state.pool, gid)
+    let (
+        open_flags_count,
+        active_locks_count,
+        pending_suggestions_count,
+        active_ask_mod_count,
+        recent_rows,
+        sam_reports,
+    ) = if let Some(gid) = guild_id_raw {
+        let open = db::warnings::count_active_flags(&state.pool, gid)
+            .await
+            .map_err(|err| internal_db_error("count_active_flags", err))?;
+        let locks = db::channel_locks::count_locked_channels(&state.pool, gid)
+            .await
+            .unwrap_or(0);
+        let pending_sugs = db::suggestions::count_by_status(&state.pool, gid)
+            .await
+            .map(|c| c.pending)
+            .unwrap_or(0);
+        let active_modq = if staff.capabilities.can_moderate() {
+            db::ask_mod::count_inquiries(&state.pool, gid)
                 .await
-                .map_err(|err| internal_db_error("count_active_flags", err))?;
-            let locks = db::channel_locks::count_locked_channels(&state.pool, gid)
-                .await
-                .unwrap_or(0);
-            let recent = if staff.capabilities.can_moderate() {
-                db::warnings::list_recent_warnings(&state.pool, gid, 10)
-                    .await
-                    .map_err(|err| internal_db_error("list_recent_warnings", err))?
-            } else {
-                vec![]
-            };
-            let reports = db::sam::list_reports(&state.pool, gid)
-                .await
-                .map_err(|err| internal_db_error("list_reports", err))?;
-            (open, locks, recent, reports)
+                .map(|c| c.active)
+                .unwrap_or(0)
         } else {
-            (0, 0, vec![], vec![])
+            0
         };
+        let recent = if staff.capabilities.can_moderate() {
+            db::warnings::list_recent_warnings(&state.pool, gid, 10)
+                .await
+                .map_err(|err| internal_db_error("list_recent_warnings", err))?
+        } else {
+            vec![]
+        };
+        let reports = db::sam::list_reports(&state.pool, gid)
+            .await
+            .map_err(|err| internal_db_error("list_reports", err))?;
+        (open, locks, pending_sugs, active_modq, recent, reports)
+    } else {
+        (0, 0, 0, 0, vec![], vec![])
+    };
 
     let job_rows = db::jobs::list_all_runs(&state.pool)
         .await
@@ -229,6 +249,8 @@ pub async fn get_overview(
         waiting_room_count,
         active_locks_count,
         open_flags_count,
+        pending_suggestions_count,
+        active_ask_mod_count,
         sam_channels_count,
         avg_sam_health_score,
         scheduled_jobs,
