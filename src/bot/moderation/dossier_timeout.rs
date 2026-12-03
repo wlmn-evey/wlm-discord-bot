@@ -20,14 +20,61 @@ const FIELD_TIMEOUT_DM: &str = "dossier_timeout_dm";
 const FIELD_TIMEOUT_REASON: &str = "dossier_timeout_reason";
 const FIELD_UNTIMEOUT_REASON: &str = "dossier_untimeout_reason";
 
+const PRESET_DURATIONS: &[(i64, &str, &str)] = &[
+    (300, "5 Minutes", "300"),
+    (900, "15 Minutes", "900"),
+    (3_600, "1 Hour", "3600"),
+    (21_600, "6 Hours", "21600"),
+    (86_400, "24 Hours", "86400"),
+    (604_800, "7 Days", "604800"),
+    (2_419_170, "28 Days (Max)", "2419170"),
+];
+
+fn format_timeout_seconds_human(total_secs: i64) -> String {
+    match total_secs {
+        300 => "5 minutes".to_string(),
+        900 => "15 minutes".to_string(),
+        3_600 => "1 hour".to_string(),
+        21_600 => "6 hours".to_string(),
+        86_400 => "24 hours".to_string(),
+        604_800 => "7 days".to_string(),
+        2_419_170 => "28 days".to_string(),
+        s if s % 86_400 == 0 => {
+            let d = s / 86_400;
+            if d == 1 {
+                "1 day".to_string()
+            } else {
+                format!("{d} days")
+            }
+        }
+        s if s % 3_600 == 0 => {
+            let h = s / 3_600;
+            if h == 1 {
+                "1 hour".to_string()
+            } else {
+                format!("{h} hours")
+            }
+        }
+        s if s % 60 == 0 => {
+            let m = s / 60;
+            if m == 1 {
+                "1 minute".to_string()
+            } else {
+                format!("{m} minutes")
+            }
+        }
+        s => format!("{s} seconds"),
+    }
+}
+
 pub(super) fn build_dossier_timeout_modal<'a>(modal_id: &'a str, user: &User) -> CreateModal<'a> {
-    build_timeout_modal_with_defaults(modal_id, user, "3600", None, true)
+    build_timeout_modal_with_defaults(modal_id, user, None, None, true)
 }
 
 pub(super) fn build_timeout_modal_with_defaults<'a>(
     modal_id: &'a str,
     user: &User,
-    default_dur_secs: &str,
+    custom_duration: Option<(i64, String)>,
     default_reason: Option<&str>,
     default_dm: bool,
 ) -> CreateModal<'a> {
@@ -37,6 +84,25 @@ pub(super) fn build_timeout_modal_with_defaults<'a>(
     {
         *s = crate::serde_snowflake::truncate_chars(s, 450);
     }
+
+    let mut radio_options = Vec::with_capacity(PRESET_DURATIONS.len() + 1);
+    let selected_secs = custom_duration
+        .as_ref()
+        .map(|(secs, _)| *secs)
+        .unwrap_or(3_600);
+    if let Some((secs, label)) = custom_duration
+        && !PRESET_DURATIONS.iter().any(|(p, _, _)| *p == secs)
+    {
+        radio_options.push(
+            CreateRadioGroupOption::new(format!("{label} (your duration)"), secs.to_string())
+                .default_selection(true),
+        );
+    }
+    for &(secs, label, val) in PRESET_DURATIONS {
+        radio_options
+            .push(CreateRadioGroupOption::new(label, val).default_selection(selected_secs == secs));
+    }
+
     CreateModal::new(modal_id, "Timeout Member").components(vec![
         modal_note(format!(
             "Timing out **{}** (`{}`).",
@@ -47,22 +113,7 @@ pub(super) fn build_timeout_modal_with_defaults<'a>(
             "Duration",
             "How long they'll be muted from chat and voice.",
             FIELD_TIMEOUT_DUR,
-            vec![
-                CreateRadioGroupOption::new("5 Minutes", "300")
-                    .default_selection(default_dur_secs == "300"),
-                CreateRadioGroupOption::new("15 Minutes", "900")
-                    .default_selection(default_dur_secs == "900"),
-                CreateRadioGroupOption::new("1 Hour", "3600")
-                    .default_selection(default_dur_secs == "3600"),
-                CreateRadioGroupOption::new("6 Hours", "21600")
-                    .default_selection(default_dur_secs == "21600"),
-                CreateRadioGroupOption::new("24 Hours", "86400")
-                    .default_selection(default_dur_secs == "86400"),
-                CreateRadioGroupOption::new("7 Days", "604800")
-                    .default_selection(default_dur_secs == "604800"),
-                CreateRadioGroupOption::new("28 Days (Max)", "2419170")
-                    .default_selection(default_dur_secs == "2419170"),
-            ],
+            radio_options,
             true,
         ),
         modal_checkbox(
@@ -136,15 +187,13 @@ pub(super) async fn process_dossier_timeout_modal(
     }
 
     let vals = ModalValues::extract(&modal_sub.data.components);
-    let (total_secs, human_dur) = match vals.radio(FIELD_TIMEOUT_DUR) {
-        Some("300") => (300i64, "5 minutes"),
-        Some("900") => (900, "15 minutes"),
-        Some("21600") => (21_600, "6 hours"),
-        Some("86400") => (86_400, "24 hours"),
-        Some("604800") => (604_800, "7 days"),
-        Some("2419170") => (2_419_170, "28 days"),
-        _ => (3_600, "1 hour"),
-    };
+    const MAX_TIMEOUT_SECS: i64 = 28 * 86_400 - 30;
+    let total_secs = vals
+        .radio(FIELD_TIMEOUT_DUR)
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&s| (60..=MAX_TIMEOUT_SECS).contains(&s))
+        .unwrap_or(3_600);
+    let human_dur = format_timeout_seconds_human(total_secs);
     let should_dm = vals.checkbox(FIELD_TIMEOUT_DM).unwrap_or(true);
     let Some(raw_reason) = vals.text(FIELD_TIMEOUT_REASON) else {
         reply_modal(
@@ -191,6 +240,18 @@ pub(super) async fn process_dossier_timeout_modal(
         }
     };
 
+    let case_id = db::moderation::record_action(
+        &ctx.data().pool,
+        guild_id.get(),
+        "timeout",
+        Some(member.user.id.get()),
+        Some(ctx.channel_id().get()),
+        live_actor.user.id.get(),
+        &format!("{human_dur}: {safe_reason}"),
+    )
+    .await
+    .ok();
+
     let guild_name = ctx
         .cache()
         .guild(guild_id)
@@ -204,10 +265,11 @@ pub(super) async fn process_dossier_timeout_modal(
             ctx.http(),
             member.user.id,
             &guild_name,
-            human_dur,
+            &human_dur,
             until_unix,
             &safe_reason,
             privacy_url.as_deref(),
+            case_id,
         )
         .await
         {
@@ -217,18 +279,11 @@ pub(super) async fn process_dossier_timeout_modal(
         }
     };
 
-    let _ = db::moderation::record_action(
-        &ctx.data().pool,
-        guild_id.get(),
-        "timeout",
-        Some(member.user.id.get()),
-        Some(ctx.channel_id().get()),
-        live_actor.user.id.get(),
-        &format!("{human_dur}: {safe_reason}"),
-    )
-    .await;
-
-    let log_card = ModLogCard::new("🔇 Member Timed Out", Color::ORANGE)
+    let mut log_card = ModLogCard::new("🔇 Member Timed Out", Color::ORANGE);
+    if let Some(cid) = case_id {
+        log_card = log_card.field("Case ID", format!("#{cid}"));
+    }
+    let log_card = log_card
         .field("Member", format!("<@{}>", member.user.id.get()))
         .field("Duration", format!("{human_dur} (ends <t:{until_unix}:R>)"))
         .field("Moderator", format!("<@{}>", live_actor.user.id.get()))

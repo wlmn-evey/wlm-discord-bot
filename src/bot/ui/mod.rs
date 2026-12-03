@@ -18,12 +18,12 @@ use crate::bot::{BotContext, BotError};
 
 pub use modals::{
     ModalValues, modal_checkbox, modal_checkbox_group, modal_note, modal_radio, modal_select_menu,
-    modal_text_input,
+    modal_text_input, modal_text_input_with_min,
 };
 pub use v2::{
     V2_MAX_COMPONENTS, V2_MAX_TEXT_CHARS, button_row, container, disable_button_in_v2_components,
-    divider, large_divider, pagination_row, revoked_access_card, safe_v2_text, section_button,
-    section_thumb, select_row, spacer, text,
+    divider, enforce_v2_text_budget, large_divider, pagination_row, revoked_access_card,
+    safe_v2_text, section_button, section_thumb, select_row, spacer, text,
 };
 
 /// Upper bound (14m) on interactive V2 component collector lifetime, safely under Discord's

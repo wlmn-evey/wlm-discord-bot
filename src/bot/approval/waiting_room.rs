@@ -56,7 +56,12 @@ async fn collect_waiting_members(
         .map(|g| {
             g.members
                 .iter()
-                .filter(|m| !m.user.bot() && m.user.id != g.owner_id)
+                .filter(|m| {
+                    !m.user.bot()
+                        && m.user.id != g.owner_id
+                        && !m.pending()
+                        && !m.flags.contains(serenity::GuildMemberFlags::IS_GUEST)
+                })
                 .filter_map(|m| {
                     let has_unapp = unapproved_role.is_some_and(|r| m.roles.contains(&r));
                     let has_member = member_role.is_some_and(|r| m.roles.contains(&r));
@@ -64,6 +69,24 @@ async fn collect_waiting_members(
                         return None;
                     }
                     if !has_unapp && member_role.is_none() {
+                        return None;
+                    }
+                    let has_restricted = m.roles.iter().any(|rid| {
+                        g.roles
+                            .get(rid)
+                            .is_some_and(|r| super::is_restricted_role_name(&r.name))
+                    });
+                    if has_restricted {
+                        return None;
+                    }
+                    if !has_unapp
+                        && super::is_staff_member(
+                            cfg,
+                            m.user.id.get(),
+                            &m.roles,
+                            g.member_permissions(m),
+                        )
+                    {
                         return None;
                     }
                     let effective = m.nick.as_deref().or(m.user.global_name.as_deref());

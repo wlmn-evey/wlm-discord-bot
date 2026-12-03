@@ -555,12 +555,14 @@ async fn member_directory_stats_csv_and_bulk_roles_rbac_and_validation() {
         "Moderator stats must include moderation snapshot"
     );
 
-    // 2. Non-moderators cannot filter or sort by warnings/notes (prevents side-channel probing)
+    // 2. Non-moderators cannot filter or sort by warnings/notes/timeouts (prevents side-channel probing)
     for forbidden_uri in [
         "/api/members/directory?status=warned",
         "/api/members/directory?status=noted",
+        "/api/members/directory?status=timed_out",
         "/api/members/directory?sort=warnings",
         "/api/members/directory.csv?status=warned",
+        "/api/members/directory.csv?status=timed_out",
     ] {
         let (st, _) = send_json(
             &router,

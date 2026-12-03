@@ -237,6 +237,7 @@ pub async fn flags(
                     continue;
                 }
 
+                let mut acked = false;
                 let mut reopened_log: Option<(i64, ModLogCard)> = None;
                 if cid == reopen_id {
                     let selected_id = match &comp.data.kind {
@@ -260,6 +261,21 @@ pub async fn flags(
                         );
                         continue;
                     };
+                    if !can_actor_resolve_warning(ctx.cache(), &state, guild_id, caller_id, &row) {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            "You can't reopen your own warning. Ask another moderator to review it.",
+                        );
+                        continue;
+                    }
+                    let _ = comp
+                        .create_response(
+                            ctx.http(),
+                            serenity::CreateInteractionResponse::Acknowledge,
+                        )
+                        .await;
+                    acked = true;
                     if db::warnings::reopen_warning(&state.pool, guild_id.get(), fid)
                         .await
                         .unwrap_or(false)
@@ -322,21 +338,27 @@ pub async fn flags(
                         current_page = p;
                         total_pages = tp;
                         visible_rows = rows;
-                        let _ = update_v2_component(
-                            ctx.http(),
-                            &comp,
-                            updated,
-                            CreateAllowedMentions::new(),
-                        )
-                        .await;
+                        if acked {
+                            edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+                        } else {
+                            let _ = update_v2_component(
+                                ctx.http(),
+                                &comp,
+                                updated,
+                                CreateAllowedMentions::new(),
+                            )
+                            .await;
+                        }
                     }
                     Err(err) => {
                         warn!(error = %err, "Failed to render /flags page");
-                        spawn_ephemeral_click_notice(
-                            ctx.serenity_context().http.clone(),
-                            comp,
-                            "Couldn't refresh the list right now. Try again in a moment.",
-                        );
+                        if !acked {
+                            spawn_ephemeral_click_notice(
+                                ctx.serenity_context().http.clone(),
+                                comp,
+                                "Couldn't refresh the list right now. Try again in a moment.",
+                            );
+                        }
                     }
                 }
 

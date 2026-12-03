@@ -50,6 +50,8 @@ pub async fn list_notes(
     limit: i64,
     offset: i64,
 ) -> sqlx::Result<Vec<MemberNoteRow>> {
+    let limit = limit.clamp(1, 200);
+    let offset = offset.max(0);
     sqlx::query_as(
         r#"
         SELECT id, guild_id, user_id, author_id, author_name, content, created_at
@@ -163,23 +165,34 @@ pub async fn list_recent_guild_notes(
     search: Option<&str>,
     limit: i64,
 ) -> sqlx::Result<Vec<MemberNoteRow>> {
-    let q = search.map(str::trim).filter(|s| !s.is_empty());
+    let raw = search.map(str::trim).filter(|s| !s.is_empty());
+    let numeric_id = raw
+        .map(|s| s.trim_start_matches('#').trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok());
+    let q_escaped = raw.map(|s| {
+        let stripped = s.strip_prefix('#').unwrap_or(s);
+        crate::db::moderation::escape_like_pattern(stripped)
+    });
     sqlx::query_as(
         r#"
         SELECT id, guild_id, user_id, author_id, author_name, content, created_at
         FROM member_notes
         WHERE guild_id = $1
           AND ($2::text IS NULL
-               OR CAST(id AS TEXT) LIKE '%' || $2 || '%'
-               OR LOWER(content) LIKE '%' || LOWER($2) || '%'
-               OR LOWER(author_name) LIKE '%' || LOWER($2) || '%')
-        ORDER BY created_at DESC, id DESC
+               OR ($4::bigint IS NOT NULL AND id = $4)
+               OR CAST(id AS TEXT) LIKE '%' || $2 || '%' ESCAPE '\'
+               OR LOWER(content) LIKE '%' || LOWER($2) || '%' ESCAPE '\'
+               OR LOWER(author_name) LIKE '%' || LOWER($2) || '%' ESCAPE '\')
+        ORDER BY CASE WHEN $4::bigint IS NOT NULL AND id = $4 THEN 0 ELSE 1 END,
+                 created_at DESC, id DESC
         LIMIT $3
         "#,
     )
     .bind(guild_id as i64)
-    .bind(q)
+    .bind(q_escaped.as_deref())
     .bind(limit.clamp(1, 50))
+    .bind(numeric_id)
     .fetch_all(pool)
     .await
 }

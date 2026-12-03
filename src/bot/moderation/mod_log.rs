@@ -133,6 +133,7 @@ pub async fn send_warning_dm_v2(
     guild_name: &str,
     flag_type: FlagType,
     reason: &str,
+    case_id: Option<i64>,
 ) -> bool {
     let (color, title, intro) = match flag_type {
         FlagType::Yellow => (
@@ -146,15 +147,21 @@ pub async fn send_warning_dm_v2(
             format!("The staff team in **{guild_name}** sent you a serious warning."),
         ),
     };
-    let card = vec![container(
-        color,
-        vec![
-            text(format!("## {title}\n{intro}")),
-            divider(),
-            text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
-            text("-# If you have questions about this, feel free to reach out to the staff team."),
-        ],
-    )];
+    let mut children = vec![
+        text(format!("## {title}\n{intro}")),
+        divider(),
+        text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
+    ];
+    if let Some(cid) = case_id {
+        children.push(text(format!(
+            "**Case ID:** `#{cid}`\n-# If you believe this was issued in error, you can appeal in the server with `/appeal submit case_id:{cid}` or reach out to staff."
+        )));
+    } else {
+        children.push(text(
+            "-# If you have questions about this, feel free to reach out to the staff team.",
+        ));
+    }
+    let card = vec![container(color, children)];
     let Ok(dm) = user_id.create_dm_channel(http).await else {
         return false;
     };
@@ -177,6 +184,7 @@ pub async fn resolve_dm_privacy_url(state: &AppState, guild_id: u64) -> Option<S
 }
 
 /// Send a calm, humanized Components V2 timeout DM to a member.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_timeout_dm_v2(
     http: &serenity::Http,
     user_id: UserId,
@@ -185,6 +193,7 @@ pub async fn send_timeout_dm_v2(
     until_unix: i64,
     reason: &str,
     public_dsr_url: Option<&str>,
+    case_id: Option<i64>,
 ) -> bool {
     let mut children = vec![
         text(format!(
@@ -192,8 +201,16 @@ pub async fn send_timeout_dm_v2(
         )),
         divider(),
         text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
-        text("-# You'll be able to chat and join voice again once the timeout ends."),
     ];
+    if let Some(cid) = case_id {
+        children.push(text(format!(
+            "**Case ID:** `#{cid}`\n-# You'll be able to chat and join voice again once the timeout ends. To request a review, run `/appeal submit case_id:{cid}`."
+        )));
+    } else {
+        children.push(text(
+            "-# You'll be able to chat and join voice again once the timeout ends.",
+        ));
+    }
     if let Some(pointer) = crate::db::privacy::build_privacy_rights_pointer(public_dsr_url) {
         children.push(divider());
         children.push(text(safe_v2_text(&pointer, 600)));
@@ -216,6 +233,7 @@ pub async fn send_kick_dm_v2(
     guild_name: &str,
     reason: &str,
     public_dsr_url: Option<&str>,
+    case_id: Option<i64>,
 ) -> bool {
     let mut children = vec![
         text(format!(
@@ -224,6 +242,11 @@ pub async fn send_kick_dm_v2(
         divider(),
         text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
     ];
+    if let Some(cid) = case_id {
+        children.push(text(format!(
+            "**Case ID:** `#{cid}`\n-# You can reference Case `#{cid}` if you submit an appeal through the server's web portal."
+        )));
+    }
     if let Some(pointer) = crate::db::privacy::build_privacy_rights_pointer(public_dsr_url) {
         children.push(divider());
         children.push(text(safe_v2_text(&pointer, 600)));
@@ -246,6 +269,7 @@ pub async fn send_ban_dm_v2(
     guild_name: &str,
     reason: &str,
     public_dsr_url: Option<&str>,
+    case_id: Option<i64>,
 ) -> bool {
     let mut children = vec![
         text(format!(
@@ -254,6 +278,11 @@ pub async fn send_ban_dm_v2(
         divider(),
         text(safe_v2_text(&format!("**Reason**\n{reason}"), 1_500)),
     ];
+    if let Some(cid) = case_id {
+        children.push(text(format!(
+            "**Case ID:** `#{cid}`\n-# You can reference Case `#{cid}` if you submit an appeal through the server's web portal."
+        )));
+    }
     if let Some(pointer) = crate::db::privacy::build_privacy_rights_pointer(public_dsr_url) {
         children.push(divider());
         children.push(text(safe_v2_text(&pointer, 600)));

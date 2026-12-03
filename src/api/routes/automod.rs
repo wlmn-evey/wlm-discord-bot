@@ -1,14 +1,15 @@
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
-use serenity::{Color, GuildId};
+use serenity::{Color, GuildId, Permissions, UserId};
 
 use super::default_true;
 use super::flags::format_staff_actor;
 use super::validate_snowflake_vec;
-use crate::api::auth::{ApiError, ModeratorAuth};
+use crate::api::auth::{ApiError, ModeratorAuth, StaffSession};
 use crate::bot::automod::engine::{
     MessageEvalContext, NormalizedMessage, RuleMatch, evaluate_rules,
 };
@@ -18,8 +19,103 @@ use crate::db::automod::{
     self, AutomodError, AutomodRuleInput, AutomodRuleRow, EscalationTierInput, EscalationTierRow,
     MemberEscalationSummary, RaidModeRow,
 };
-use crate::serde_snowflake::parse_snowflake;
+use crate::serde_snowflake::{normalize_reason, parse_snowflake};
 use crate::state::AppState;
+
+const MAX_TEST_AUTOMOD_CONTENT_CHARS: usize = 4_000;
+
+fn required_perm_for_automod_action(action: &str) -> Option<(Permissions, &'static str)> {
+    match action {
+        "ban" => Some((
+            Permissions::BAN_MEMBERS,
+            "Administrator or Discord Ban Members permission is required to enforce a `ban` automod rule.",
+        )),
+        "kick" => Some((
+            Permissions::KICK_MEMBERS,
+            "Administrator or Discord Kick Members permission is required to enforce a `kick` automod rule.",
+        )),
+        "timeout" => Some((
+            Permissions::MODERATE_MEMBERS,
+            "Administrator or Discord Moderate Members permission is required to enforce a `timeout` automod rule.",
+        )),
+        _ => None,
+    }
+}
+
+/// Fail-closed authority check for setting a destructive (`timeout`/`kick`/`ban`) automod rule
+/// to `enforce` tier: allows server Admins / Bot Owners, or moderators with matching live Discord perms.
+async fn verify_automod_enforce_authority(
+    state: &AppState,
+    gid: u64,
+    staff: &StaffSession,
+    staff_uid: u64,
+    action: &str,
+) -> Result<(), ApiError> {
+    let Some((needed_perm, err_msg)) = required_perm_for_automod_action(action) else {
+        return Ok(());
+    };
+    if staff.capabilities.is_admin
+        || staff_uid == 0
+        || state.config.bot_owner_ids.contains(&staff_uid)
+    {
+        return Ok(());
+    }
+    let Some(handle) = state.discord_handle().await else {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            err_msg,
+        ));
+    };
+    let guild_id = GuildId::new(gid);
+    let actor_id = UserId::new(staff_uid);
+    let check = handle.cache.guild(guild_id).map(|guild| {
+        let Some(member) = guild.members.get(&actor_id) else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Could not verify your live Discord permissions right now.",
+            ));
+        };
+        let perms = guild.member_permissions(member);
+        if guild.owner_id == actor_id || perms.administrator() || perms.contains(needed_perm) {
+            Ok(())
+        } else {
+            Err((StatusCode::FORBIDDEN, "forbidden", err_msg))
+        }
+    });
+    match check {
+        Some(Ok(())) => Ok(()),
+        Some(Err((status, code, msg))) => Err(ApiError::with_code(status, code, msg)),
+        None => Err(ApiError::with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cache_unavailable",
+            "Server role cache is temporarily unavailable. Please try again in a moment.",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn log_automod_audit(
+    state: &AppState,
+    gid: u64,
+    action: &str,
+    staff: &StaffSession,
+    staff_uid: u64,
+    card_title: &str,
+    card_color: Color,
+    summary: &str,
+) {
+    let _ = db::moderation::record_action(&state.pool, gid, action, None, None, staff_uid, summary)
+        .await;
+
+    if let Some(handle) = state.discord_handle().await {
+        let card = ModLogCard::new(card_title, card_color)
+            .field("Staff", format_staff_actor(&staff.display_name, staff_uid))
+            .block("Details", summary);
+        send_mod_log_v2(&handle.http, state, GuildId::new(gid), card).await;
+    }
+}
 
 fn map_automod_error(err: AutomodError) -> ApiError {
     match err {
@@ -176,32 +272,120 @@ pub async fn create_automod_rule(
     let gid = require_guild_id(&state)?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let input = build_rule_input(payload)?;
+
+    let req_tier = input.tier.trim().to_ascii_lowercase();
+    let req_action = input.action.trim().to_ascii_lowercase();
+    if !staff.capabilities.is_admin && req_tier != "shadow" {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only server Administrators can create new automod rules outside `shadow` mode. Create the rule in `shadow` mode first, then promote it after testing.",
+        ));
+    }
+    if req_tier == "enforce" {
+        verify_automod_enforce_authority(&state, gid, &staff, staff_uid, &req_action).await?;
+    }
+
     let row = automod::create_rule(&state.pool, gid, staff_uid, &input)
         .await
         .map_err(map_automod_error)?;
+
+    let summary = format!(
+        "Created automod rule #{} `{}` (type `{}`, tier `{}`, action `{}`, enabled `{}`)",
+        row.id, row.name, row.rule_type, row.tier, row.action, row.enabled
+    );
+    log_automod_audit(
+        &state,
+        gid,
+        "automod_rule_created",
+        &staff,
+        staff_uid,
+        "🛡️ Automod Rule Created (Dashboard)",
+        Color::BLURPLE,
+        &summary,
+    )
+    .await;
+
     Ok((StatusCode::CREATED, Json(AutomodRuleDto::from(row))))
 }
 
 pub async fn update_automod_rule(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(rule_id): Path<i64>,
     Json(payload): Json<UpsertAutomodRuleRequest>,
 ) -> Result<Json<AutomodRuleDto>, ApiError> {
     let gid = require_guild_id(&state)?;
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let input = build_rule_input(payload)?;
+
+    let existing = automod::get_rule(&state.pool, gid, rule_id)
+        .await
+        .map_err(map_automod_error)?
+        .ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Automod rule #{rule_id} was not found."),
+            )
+        })?;
+
+    let req_tier = input.tier.trim().to_ascii_lowercase();
+    let req_action = input.action.trim().to_ascii_lowercase();
+    if !staff.capabilities.is_admin && existing.tier == "shadow" && req_tier == "enforce" {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Non-administrator moderators cannot jump directly from `shadow` to `enforce`. Use staged promotion instead.",
+        ));
+    }
+    if req_tier == "enforce" {
+        verify_automod_enforce_authority(&state, gid, &staff, staff_uid, &req_action).await?;
+    }
+
     let row = automod::update_rule(&state.pool, gid, rule_id, &input)
         .await
         .map_err(map_automod_error)?;
+
+    let summary = format!(
+        "Updated automod rule #{} `{}` (type `{}`, tier `{}`, action `{}`, enabled `{}`)",
+        row.id, row.name, row.rule_type, row.tier, row.action, row.enabled
+    );
+    log_automod_audit(
+        &state,
+        gid,
+        "automod_rule_updated",
+        &staff,
+        staff_uid,
+        "🛡️ Automod Rule Updated (Dashboard)",
+        Color::GOLD,
+        &summary,
+    )
+    .await;
+
     Ok(Json(AutomodRuleDto::from(row)))
 }
 
 pub async fn delete_automod_rule(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(rule_id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     let gid = require_guild_id(&state)?;
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let existing = automod::get_rule(&state.pool, gid, rule_id)
+        .await
+        .map_err(map_automod_error)?
+        .ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Automod rule #{rule_id} was not found."),
+            )
+        })?;
+    if existing.tier == "enforce" {
+        verify_automod_enforce_authority(&state, gid, &staff, staff_uid, &existing.action).await?;
+    }
     let deleted = automod::delete_rule(&state.pool, gid, rule_id)
         .await
         .map_err(map_automod_error)?;
@@ -212,6 +396,23 @@ pub async fn delete_automod_rule(
             format!("Automod rule #{rule_id} was not found."),
         ));
     }
+
+    let summary = format!(
+        "Deleted automod rule #{rule_id} `{}` (tier `{}`, action `{}`)",
+        existing.name, existing.tier, existing.action
+    );
+    log_automod_audit(
+        &state,
+        gid,
+        "automod_rule_deleted",
+        &staff,
+        staff_uid,
+        "🗑️ Automod Rule Deleted (Dashboard)",
+        Color::DARK_GREY,
+        &summary,
+    )
+    .await;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -222,22 +423,45 @@ pub async fn promote_automod_rule(
 ) -> Result<Json<AutomodRuleDto>, ApiError> {
     let gid = require_guild_id(&state)?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+
+    let existing = automod::get_rule(&state.pool, gid, rule_id)
+        .await
+        .map_err(map_automod_error)?
+        .ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Automod rule #{rule_id} was not found."),
+            )
+        })?;
+    if existing.tier == "soft" {
+        verify_automod_enforce_authority(&state, gid, &staff, staff_uid, &existing.action).await?;
+    }
+
     let row = automod::promote_rule(&state.pool, gid, rule_id)
         .await
         .map_err(map_automod_error)?;
-    let _ = db::moderation::record_action(
-        &state.pool,
+
+    let summary = format!(
+        "Promoted automod rule `{}` (#{rule_id}) from `{}` to `{}` (action `{}`)",
+        row.name, existing.tier, row.tier, row.action
+    );
+    log_automod_audit(
+        &state,
         gid,
         "automod_rule_promoted",
-        None,
-        None,
+        &staff,
         staff_uid,
-        &format!(
-            "Promoted automod rule `{}` (#{rule_id}) to `{}`",
-            row.name, row.tier
-        ),
+        "🚀 Automod Rule Promoted (Dashboard)",
+        if row.tier == "enforce" {
+            Color::ORANGE
+        } else {
+            Color::BLURPLE
+        },
+        &summary,
     )
     .await;
+
     Ok(Json(AutomodRuleDto::from(row)))
 }
 
@@ -269,6 +493,15 @@ pub async fn test_automod_rules(
     Json(payload): Json<TestAutomodRequest>,
 ) -> Result<Json<TestAutomodResponse>, ApiError> {
     let gid = require_guild_id(&state)?;
+    if payload.content.chars().count() > MAX_TEST_AUTOMOD_CONTENT_CHARS {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            format!(
+                "Test message content cannot exceed {MAX_TEST_AUTOMOD_CONTENT_CHARS} characters."
+            ),
+        ));
+    }
     let rules = automod::list_enabled_rules(&state.pool, gid)
         .await
         .map_err(map_automod_error)?;
@@ -293,6 +526,8 @@ pub async fn test_automod_rules(
         raw_content: &payload.content,
         mention_count: payload.mention_count,
         channel_id,
+        parent_channel_id: None,
+        category_id: None,
         role_ids: &role_ids,
         spam_window_counts: &counter,
     };
@@ -332,11 +567,12 @@ pub async fn list_escalation_tiers_api(
 }
 
 pub async fn create_escalation_tier_api(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Json(payload): Json<UpsertEscalationTierRequest>,
 ) -> Result<(StatusCode, Json<EscalationTierRow>), ApiError> {
     let gid = require_guild_id(&state)?;
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let row = automod::create_escalation_tier(
         &state.pool,
         gid,
@@ -351,16 +587,37 @@ pub async fn create_escalation_tier_api(
     )
     .await
     .map_err(map_automod_error)?;
+    let summary = format!(
+        "Created escalation tier #{} `{}` (track `{}`, order {}, threshold {}, action `{}`)",
+        row.id,
+        row.label,
+        row.track,
+        row.tier_order,
+        row.severity_threshold,
+        row.recommended_action
+    );
+    log_automod_audit(
+        &state,
+        gid,
+        "escalation_tier_created",
+        &staff,
+        staff_uid,
+        "📈 Escalation Tier Created (Dashboard)",
+        Color::BLURPLE,
+        &summary,
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
 pub async fn update_escalation_tier_api(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(tier_id): Path<i64>,
     Json(payload): Json<UpsertEscalationTierRequest>,
 ) -> Result<Json<EscalationTierRow>, ApiError> {
     let gid = require_guild_id(&state)?;
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let row = automod::update_escalation_tier(
         &state.pool,
         gid,
@@ -376,15 +633,36 @@ pub async fn update_escalation_tier_api(
     )
     .await
     .map_err(map_automod_error)?;
+    let summary = format!(
+        "Updated escalation tier #{} `{}` (track `{}`, order {}, threshold {}, action `{}`)",
+        row.id,
+        row.label,
+        row.track,
+        row.tier_order,
+        row.severity_threshold,
+        row.recommended_action
+    );
+    log_automod_audit(
+        &state,
+        gid,
+        "escalation_tier_updated",
+        &staff,
+        staff_uid,
+        "📈 Escalation Tier Updated (Dashboard)",
+        Color::GOLD,
+        &summary,
+    )
+    .await;
     Ok(Json(row))
 }
 
 pub async fn delete_escalation_tier_api(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(tier_id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     let gid = require_guild_id(&state)?;
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let deleted = automod::delete_escalation_tier(&state.pool, gid, tier_id)
         .await
         .map_err(map_automod_error)?;
@@ -395,6 +673,18 @@ pub async fn delete_escalation_tier_api(
             format!("Escalation tier #{tier_id} was not found."),
         ));
     }
+    let summary = format!("Deleted escalation tier #{tier_id}");
+    log_automod_audit(
+        &state,
+        gid,
+        "escalation_tier_deleted",
+        &staff,
+        staff_uid,
+        "🗑️ Escalation Tier Deleted (Dashboard)",
+        Color::DARK_GREY,
+        &summary,
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -510,16 +800,26 @@ pub async fn activate_raid_mode_api(
 pub async fn deactivate_raid_mode_api(
     ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
-    payload: Option<Json<DeactivateRaidModeRequest>>,
+    body: Bytes,
 ) -> Result<Json<RaidModeRow>, ApiError> {
+    let payload: DeactivateRaidModeRequest = if body.is_empty() {
+        DeactivateRaidModeRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid JSON body."))?
+    };
+
     let gid = require_guild_id(&state)?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let updated = automod::deactivate_raid_mode(&state.pool, gid)
         .await
         .map_err(map_automod_error)?;
     let note = payload
-        .and_then(|Json(p)| p.reason)
-        .filter(|s| !s.trim().is_empty())
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_reason(s, 300))
         .unwrap_or_else(|| "Deactivated manually via dashboard".to_string());
 
     let _ = db::moderation::record_action(

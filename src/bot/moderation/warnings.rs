@@ -106,7 +106,7 @@ pub async fn warn(
         .await
         .unwrap_or((1, 1));
 
-        db::moderation::record_action(
+        let case_id = db::moderation::record_action(
             &ctx.data().pool,
             guild_id.get(),
             &format!("warn_{}", flag_type.as_str()),
@@ -134,6 +134,7 @@ pub async fn warn(
             &guild_name,
             flag_type,
             &safe_reason,
+            Some(case_id),
         )
         .await
         {
@@ -143,6 +144,7 @@ pub async fn warn(
         };
 
         let log_card = ModLogCard::new(format!("⚠️ Member Warned (#{warn_id})"), dm_color)
+            .field("Case ID", format!("#{case_id}"))
             .field("Member", format!("<@{}>", member.user.id.get()))
             .field("Severity", flag_type.as_str().to_uppercase())
             .field("Moderator", format!("<@{}>", ctx.author().id.get()))
@@ -231,6 +233,7 @@ pub async fn warn(
 pub async fn delwarn(
     ctx: BotContext<'_>,
     #[description = "ID of the warning or flag to delete"]
+    #[min = 1]
     #[autocomplete = "autocomplete_all_flags"]
     id: i64,
     #[description = "Why you're deleting it (optional)"]

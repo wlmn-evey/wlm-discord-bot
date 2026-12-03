@@ -4,7 +4,8 @@ use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, Color, ComponentInteractionCollector, ComponentInteractionDataKind,
-    CreateAllowedMentions, CreateButton, CreateComponent, CreateSelectMenu, CreateSelectMenuKind,
+    CreateAllowedMentions, CreateButton, CreateComponent, CreateInteractionResponse,
+    CreateInteractionResponseFollowup, CreateSelectMenu, CreateSelectMenuKind,
     CreateSelectMenuOption, GuildId,
 };
 use tracing::warn;
@@ -67,7 +68,7 @@ impl SamReportView {
             Self::Quiet => "Quiet Channels (<10 msgs)",
             Self::MissingTopic => "Channels Missing a Topic",
             Self::Categories => "Category Averages",
-            Self::All => "All Checked Channels",
+            Self::All => "All Checked Channels (A–Z)",
         }
     }
 }
@@ -147,8 +148,16 @@ async fn render_sam_report_card<'a>(
         )
     } else {
         match view {
-            SamReportView::Lowest | SamReportView::All | SamReportView::Categories => {
+            SamReportView::Lowest | SamReportView::Categories => {
                 reports.sort_by_key(|r| (r.health_score, r.message_count_14d));
+            }
+            SamReportView::All => {
+                reports.sort_by(|a, b| {
+                    a.channel_name
+                        .to_lowercase()
+                        .cmp(&b.channel_name.to_lowercase())
+                        .then_with(|| a.channel_id.cmp(&b.channel_id))
+                });
             }
             SamReportView::Quiet => {
                 reports.retain(|r| r.is_underutilized);
@@ -254,7 +263,7 @@ async fn render_sam_report_card<'a>(
                             .default_selection(cur_key == "no_topic"),
                         CreateSelectMenuOption::new("📂 Category Summary", "categories")
                             .default_selection(cur_key == "categories"),
-                        CreateSelectMenuOption::new("📋 All Channels", "all")
+                        CreateSelectMenuOption::new("📋 All Channels (A–Z)", "all")
                             .default_selection(cur_key == "all"),
                     ]
                     .into(),
@@ -473,6 +482,8 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
             continue;
         }
 
+        let mut acked = false;
+        let mut exclude_feedback: Option<String> = None;
         if cid == exclude_id {
             if !is_admin {
                 spawn_ephemeral_click_notice(
@@ -482,28 +493,53 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
                 );
                 continue;
             }
+            let _ = comp
+                .create_response(ctx.http(), CreateInteractionResponse::Acknowledge)
+                .await;
+            acked = true;
             if let Some(target_cid) = inspect_cid {
-                let _ = db::settings::mutate_sam_exclusion(
+                match db::settings::mutate_sam_exclusion(
                     &state.pool,
                     guild_id.get(),
                     SamExclusionTarget::Channel,
                     target_cid,
                     true,
                 )
-                .await;
-                let _ =
-                    db::sam::delete_channel_report(&state.pool, guild_id.get(), target_cid).await;
-                let _ = db::moderation::record_action(
-                    &state.pool,
-                    guild_id.get(),
-                    "config_updated",
-                    None,
-                    Some(target_cid),
-                    actor.user.id.get(),
-                    &format!("Excluded channel {target_cid} inline from /sam-report"),
-                )
-                .await;
-                inspect_cid = None;
+                .await
+                {
+                    Ok(res) => {
+                        let _ =
+                            db::sam::delete_channel_report(&state.pool, guild_id.get(), target_cid)
+                                .await;
+                        if res.changed {
+                            let _ = db::moderation::record_action(
+                                &state.pool,
+                                guild_id.get(),
+                                "config_updated",
+                                None,
+                                Some(target_cid),
+                                actor.user.id.get(),
+                                &format!("Excluded channel {target_cid} inline from /sam-report"),
+                            )
+                            .await;
+                            exclude_feedback = Some(format!(
+                                "🚫 Excluded <#{target_cid}> from SAM checks and removed it from the current report."
+                            ));
+                        } else {
+                            exclude_feedback = Some(format!(
+                                "ℹ️ <#{target_cid}> was already on the SAM skip list."
+                            ));
+                        }
+                        inspect_cid = None;
+                    }
+                    Err(err) => {
+                        warn!(channel_id = target_cid, error = %err, "Failed to exclude channel from /sam-report");
+                        exclude_feedback = Some(
+                            "❌ Couldn't exclude that channel right now. Please try again in a moment."
+                                .to_string(),
+                        );
+                    }
+                }
             }
         } else if cid == filter_id {
             if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
@@ -541,18 +577,41 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
             Ok((updated, p, tp)) => {
                 current_page = p;
                 total_pages = tp;
-                let _ =
-                    update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
-                        .await;
+                if acked {
+                    edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+                } else {
+                    let _ = update_v2_component(
+                        ctx.http(),
+                        &comp,
+                        updated,
+                        CreateAllowedMentions::new(),
+                    )
+                    .await;
+                }
             }
             Err(err) => {
                 warn!(error = %err, "Failed to refresh /sam-report card");
-                spawn_ephemeral_click_notice(
-                    ctx.serenity_context().http.clone(),
-                    comp,
-                    "Couldn't refresh the report right now. Try again in a moment.",
-                );
+                if !acked {
+                    spawn_ephemeral_click_notice(
+                        ctx.serenity_context().http.clone(),
+                        comp,
+                        "Couldn't refresh the report right now. Try again in a moment.",
+                    );
+                    continue;
+                }
             }
+        }
+
+        if let Some(msg) = exclude_feedback {
+            let _ = comp
+                .create_followup(
+                    ctx.http(),
+                    CreateInteractionResponseFollowup::new()
+                        .content(msg)
+                        .ephemeral(true)
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await;
         }
     }
 

@@ -65,6 +65,8 @@ async fn automod_rules_crud_staged_promotion_and_live_anti_evasion_tester_work()
 
     let mod_cookie =
         create_signed_session_cookie(&state, "mod-automod-1", MOD_ID, false, true, false).await;
+    let admin_cookie =
+        create_signed_session_cookie(&state, "admin-automod-1", MOD_ID + 1, true, true, true).await;
 
     // Create a keyword rule in shadow mode with an exempt channel
     let (status, body) = send_req(
@@ -89,7 +91,8 @@ async fn automod_rules_crud_staged_promotion_and_live_anti_evasion_tester_work()
     let rule_id = created["id"].as_i64().unwrap();
     assert_eq!(created["tier"], "shadow");
 
-    // Staged promotion: shadow -> soft -> enforce -> 409 conflict
+    // Staged promotion: shadow -> soft allowed for mods; soft -> enforce for destructive action
+    // requires Admin (or live Discord perm), so non-admin mod gets 403 while Admin succeeds
     let (s1, b1) = send_req(
         &app,
         Method::POST,
@@ -101,11 +104,21 @@ async fn automod_rules_crud_staged_promotion_and_live_anti_evasion_tester_work()
     assert_eq!(s1, StatusCode::OK, "{b1}");
     assert_eq!(serde_json::from_str::<Value>(&b1).unwrap()["tier"], "soft");
 
-    let (s2, b2) = send_req(
+    let (s2_mod, b2_mod) = send_req(
         &app,
         Method::POST,
         &format!("/api/automod/rules/{rule_id}/promote"),
         Some(&mod_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(s2_mod, StatusCode::FORBIDDEN, "{b2_mod}");
+
+    let (s2, b2) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/automod/rules/{rule_id}/promote"),
+        Some(&admin_cookie),
         None,
     )
     .await;
@@ -119,7 +132,7 @@ async fn automod_rules_crud_staged_promotion_and_live_anti_evasion_tester_work()
         &app,
         Method::POST,
         &format!("/api/automod/rules/{rule_id}/promote"),
-        Some(&mod_cookie),
+        Some(&admin_cookie),
         None,
     )
     .await;
@@ -334,4 +347,145 @@ async fn escalation_ladder_time_decay_void_exclusion_and_raid_mode_expiry_work()
     assert_eq!(status, StatusCode::OK, "{body}");
     let after: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(after["active"], false);
+}
+
+#[tokio::test]
+async fn automod_hardening_rbac_config_limits_audit_logs_and_raid_mode_validation() {
+    let state = test_state().await;
+    let app = build_router(state.clone());
+
+    let mod_cookie =
+        create_signed_session_cookie(&state, "mod-am-hard", MOD_ID, false, true, false).await;
+    let admin_cookie =
+        create_signed_session_cookie(&state, "adm-am-hard", MOD_ID + 1, true, true, true).await;
+
+    // 1. Non-admin mods must start new rules in shadow tier (cannot create directly in soft/enforce)
+    let (st_soft, b_soft) = send_req(
+        &app,
+        Method::POST,
+        "/api/automod/rules",
+        Some(&mod_cookie),
+        Some(serde_json::json!({
+            "name": "Direct Soft Bypass",
+            "rule_type": "keyword",
+            "pattern": "scamlink",
+            "tier": "soft",
+            "action": "warn"
+        })),
+    )
+    .await;
+    assert_eq!(st_soft, StatusCode::FORBIDDEN, "{b_soft}");
+
+    // 2. Unknown config keys and oversized config_json (>2KB) rejected with 400
+    let (st_unknown_cfg, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/automod/rules",
+        Some(&admin_cookie),
+        Some(serde_json::json!({
+            "name": "Unknown Config Key",
+            "rule_type": "keyword",
+            "pattern": "badword",
+            "config": { "bogus_key": 123 }
+        })),
+    )
+    .await;
+    assert_eq!(st_unknown_cfg, StatusCode::BAD_REQUEST);
+
+    let big_domains: Vec<String> = (0..200)
+        .map(|i| format!("spam-domain-{i}.example.com"))
+        .collect();
+    let (st_huge_cfg, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/automod/rules",
+        Some(&admin_cookie),
+        Some(serde_json::json!({
+            "name": "Huge Config",
+            "rule_type": "link_filter",
+            "config": { "domains": big_domains }
+        })),
+    )
+    .await;
+    assert_eq!(st_huge_cfg, StatusCode::BAD_REQUEST);
+
+    // 3. Dry-run tester rejects content > 4,000 chars with 400
+    let huge_content = "a".repeat(4_001);
+    let (st_huge_test, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/automod/test",
+        Some(&mod_cookie),
+        Some(serde_json::json!({ "content": huge_content })),
+    )
+    .await;
+    assert_eq!(st_huge_test, StatusCode::BAD_REQUEST);
+
+    // 4. Malformed JSON on raid-mode deactivate returns 400 Bad Request
+    let bad_raid_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/moderation/raid-mode/deactivate")
+        .header("x-requested-with", "fetch")
+        .header(header::COOKIE, &mod_cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{invalid-json"))
+        .unwrap();
+    let bad_raid_resp = app.clone().oneshot(bad_raid_req).await.unwrap();
+    assert_eq!(bad_raid_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Rule creation writes audit log excluded from disciplinary_only
+    let (st_ok, ok_body) = send_req(
+        &app,
+        Method::POST,
+        "/api/automod/rules",
+        Some(&admin_cookie),
+        Some(serde_json::json!({
+            "name": "Audit Verified Rule",
+            "rule_type": "keyword",
+            "pattern": "phishing",
+            "tier": "shadow",
+            "action": "warn"
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::CREATED, "{ok_body}");
+    let rule_id = serde_json::from_str::<Value>(&ok_body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (all_logs, _) = db::moderation::list_actions_filtered(
+        &state.pool,
+        GUILD_ID,
+        &db::moderation::ModerationLogFilter {
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(all_logs.iter().any(|l| l.action == "automod_rule_created"));
+    let (disc_logs, _) = db::moderation::list_actions_filtered(
+        &state.pool,
+        GUILD_ID,
+        &db::moderation::ModerationLogFilter {
+            disciplinary_only: true,
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(disc_logs.iter().all(|l| !l.action.starts_with("automod_")));
+
+    // 6. Concurrent promote_rule never skips tiers
+    let (p1, p2) = tokio::join!(
+        db::automod::promote_rule(&state.pool, GUILD_ID, rule_id),
+        db::automod::promote_rule(&state.pool, GUILD_ID, rule_id),
+    );
+    let ok_tiers: Vec<String> = [p1, p2]
+        .into_iter()
+        .filter_map(|r| r.ok().map(|rule| rule.tier))
+        .collect();
+    assert!(!ok_tiers.is_empty());
+    assert!(ok_tiers.iter().all(|t| t == "soft" || t == "enforce"));
 }

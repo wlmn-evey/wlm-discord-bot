@@ -174,15 +174,17 @@ async fn render_modlogs_card<'a>(
                     (None, Some(cid)) => format!(" <#{cid}>"),
                     _ => String::new(),
                 };
-                let actor = if r.moderator_id > 0 {
-                    format!("<@{}>", r.moderator_id)
+                let actor = super::auth::format_moderator_mention(r.moderator_id);
+                let void_badge = if r.voided_at.is_some() {
+                    " `[VOIDED]`"
                 } else {
-                    "System".to_string()
+                    ""
                 };
                 format!(
-                    "**`{}`**{target} · by {actor} ({ts}): {}",
+                    "**#{}** **`{}`**{void_badge}{target} · by {actor} ({ts}): {}",
+                    r.id,
                     r.action,
-                    truncate_chars(&r.reason, 125)
+                    truncate_chars(&r.reason, 115)
                 )
             })
             .collect::<Vec<_>>()
@@ -315,7 +317,7 @@ pub async fn modlogs(
         None => "Server Moderation Logs".to_string(),
     };
 
-    let q = ModLogsQueryCtx {
+    let mut q = ModLogsQueryCtx {
         title_prefix,
         target_user_id: user.as_ref().map(|u| u.id.get()),
         moderator_id: moderator.as_ref().map(|u| u.id.get()),
@@ -407,6 +409,8 @@ pub async fn modlogs(
                 && let Some(val) = values.first()
             {
                 category = ModLogCategory::from_key(val);
+                // Clear exact `action:` override when switching categories so the category filter takes effect.
+                q.action = None;
                 current_page = 1;
             }
         } else if cid == prev_id {

@@ -21,8 +21,20 @@ async fn autocomplete_flags_by_state<'a>(
         return serenity::CreateAutocompleteResponse::new();
     }
     let trimmed = partial.trim();
-    let search = (!trimmed.is_empty() && trimmed.parse::<i64>().is_err()).then_some(trimmed);
-    let (rows, _) = db::warnings::list_warnings_filtered(
+    let stripped = trimmed.strip_prefix('#').unwrap_or(trimmed).trim();
+    let exact_id = stripped.parse::<i64>().ok().filter(|&id| id > 0);
+    let search = (!stripped.is_empty() && exact_id.is_none()).then_some(stripped);
+
+    let mut rows = Vec::new();
+    if let Some(id) = exact_id
+        && let Ok(Some(exact)) =
+            db::warnings::get_warning_by_id(&ctx.data().pool, guild_id.get(), id).await
+        && active_only.is_none_or(|a| exact.is_active == a)
+    {
+        rows.push(exact);
+    }
+
+    let (recent, _) = db::warnings::list_warnings_filtered(
         &ctx.data().pool,
         guild_id.get(),
         &WarningFilter {
@@ -35,14 +47,20 @@ async fn autocomplete_flags_by_state<'a>(
     )
     .await
     .unwrap_or_default();
-    let needle = trimmed.to_lowercase();
+    let needle = stripped.to_lowercase();
+    for w in recent {
+        if rows.iter().any(|existing| existing.id == w.id) {
+            continue;
+        }
+        if needle.is_empty()
+            || w.id.to_string().contains(&needle)
+            || w.reason.to_lowercase().contains(&needle)
+        {
+            rows.push(w);
+        }
+    }
     let choices: Vec<serenity::AutocompleteChoice<'a>> = rows
         .into_iter()
-        .filter(|w| {
-            needle.is_empty()
-                || w.id.to_string().contains(&needle)
-                || w.reason.to_lowercase().contains(&needle)
-        })
         .take(25)
         .map(|w| {
             let label = truncate_chars(
@@ -81,6 +99,7 @@ pub(super) async fn autocomplete_all_flags<'a>(
 pub async fn resolve_flag(
     ctx: BotContext<'_>,
     #[description = "ID of the active flag or warning"]
+    #[min = 1]
     #[autocomplete = "autocomplete_active_flags"]
     id: i64,
     #[description = "Optional note on how it was handled"]
@@ -201,6 +220,7 @@ pub async fn resolve_flag(
 pub async fn reopen_flag(
     ctx: BotContext<'_>,
     #[description = "ID of the resolved flag or warning"]
+    #[min = 1]
     #[autocomplete = "autocomplete_resolved_flags"]
     id: i64,
     #[description = "Why you're reopening it (optional)"]
@@ -234,6 +254,17 @@ pub async fn reopen_flag(
     } else {
         ("Flag", "flag")
     };
+    if !super::flag_resolve_modal::can_actor_resolve_warning(
+        ctx.cache(),
+        &ctx.data(),
+        guild_id,
+        ctx.author().id,
+        &existing,
+    ) {
+        ctx.say("You can't reopen your own warning. Ask another moderator to review it.")
+            .await?;
+        return Ok(());
+    }
     if existing.is_active {
         ctx.say(format!("{kind} **#{id}** is already open."))
             .await?;

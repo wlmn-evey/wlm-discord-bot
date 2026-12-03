@@ -329,9 +329,9 @@ pub async fn approve(
 )]
 pub async fn setup_waiting_room(
     ctx: BotContext<'_>,
-    #[description = "Channel to post in (defaults to the waiting room)"] channel: Option<
-        serenity::GuildChannel,
-    >,
+    #[description = "Channel to post in (defaults to the waiting room)"]
+    #[channel_types("Text", "News")]
+    channel: Option<serenity::GuildChannel>,
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
@@ -342,6 +342,56 @@ pub async fn setup_waiting_room(
     } else {
         (ctx.channel_id(), true)
     };
+
+    // Enforce target-channel authorization: caller must be guild/bot owner, Administrator,
+    // or hold VIEW_CHANNEL + SEND_MESSAGES in the destination channel.
+    if let Some(guild_id) = ctx.guild_id() {
+        let invoker_id = ctx.author().id;
+        let is_bot_owner = ctx.data().config.bot_owner_ids.contains(&invoker_id.get());
+        if !is_bot_owner {
+            let allowed = ctx.cache().guild(guild_id).map(|g| {
+                if g.owner_id == invoker_id {
+                    return Ok(());
+                }
+                let Some(member) = g.members.get(&invoker_id) else {
+                    return Err("Couldn't verify your server permissions right now.");
+                };
+                if g.member_permissions(member).administrator() {
+                    return Ok(());
+                }
+                let Some(ch) = g
+                    .viewable_channels
+                    .get(&serenity::ChannelId::new(target_channel.get()))
+                else {
+                    return Err(
+                        "I couldn't verify access to that channel. Choose a text channel you can send messages in.",
+                    );
+                };
+                let ch_perms = g.user_permissions_in(ch, member);
+                if ch_perms.contains(
+                    serenity::Permissions::VIEW_CHANNEL | serenity::Permissions::SEND_MESSAGES,
+                ) {
+                    Ok(())
+                } else {
+                    Err(
+                        "You need Administrator or View Channel + Send Messages permission in the target channel to post the waiting-room panel there.",
+                    )
+                }
+            });
+            match allowed {
+                Some(Ok(())) => {}
+                Some(Err(msg)) => {
+                    ctx.say(format!("🚫 {msg}")).await?;
+                    return Ok(());
+                }
+                None => {
+                    ctx.say("⚠️ Server cache is temporarily unavailable. Try again in a moment.")
+                        .await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
 
     let guild_name = ctx
         .guild_id()

@@ -419,6 +419,7 @@ async fn execute_red_flag(
     let mut role_pinged = false;
     let mut posted_to_mod_log = false;
 
+    let mut saved_alert_msg: Option<(ChannelId, serenity::MessageId)> = None;
     let mut saved_log_msg: Option<(ChannelId, serenity::MessageId)> = None;
     if let Some(ch) = alert_channel {
         match ch
@@ -429,9 +430,11 @@ async fn execute_red_flag(
             Ok(sent_alert) => {
                 channel_posted = true;
                 role_pinged = should_ping_roles && !mod_roles.is_empty();
-                saved_log_msg = Some((ch, sent_alert.id));
                 if Some(ch) == mod_log_channel {
+                    saved_log_msg = Some((ch, sent_alert.id));
                     posted_to_mod_log = true;
+                } else {
+                    saved_alert_msg = Some((ch, sent_alert.id));
                 }
             }
             Err(err) => {
@@ -462,6 +465,16 @@ async fn execute_red_flag(
         }
     }
 
+    if let Some((alert_ch, alert_msg)) = saved_alert_msg {
+        let _ = db::warnings::set_warning_alert_message(
+            &ctx.data().pool,
+            guild_id.get(),
+            flag_id,
+            alert_ch.get(),
+            alert_msg.get(),
+        )
+        .await;
+    }
     if let Some((log_ch, log_msg)) = saved_log_msg {
         let _ = db::warnings::set_warning_log_message(
             &ctx.data().pool,
@@ -471,6 +484,27 @@ async fn execute_red_flag(
             log_msg.get(),
         )
         .await;
+    }
+
+    if notify_ids.is_empty() {
+        return Ok(if channel_posted {
+            if role_pinged {
+                format!(
+                    "🚨 Red flag **#{flag_id}** posted in <#{}>, logged, and pinged staff in the alert channel.",
+                    target_channel.get()
+                )
+            } else {
+                format!(
+                    "🚨 Red flag **#{flag_id}** posted in <#{}> and posted in the staff channel.",
+                    target_channel.get()
+                )
+            }
+        } else {
+            format!(
+                "🚨 Red flag **#{flag_id}** posted in <#{}> and logged. ⚠️ Heads up: no staff DM recipients or staff alert channels are configured.",
+                target_channel.get()
+            )
+        });
     }
 
     let fallback_note = if channel_posted && notified < notify_ids.len() {

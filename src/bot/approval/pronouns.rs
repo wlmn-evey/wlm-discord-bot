@@ -821,6 +821,35 @@ pub(super) async fn apply_pronouns_and_approve(
         _ => false,
     };
 
+    if !already_approved {
+        if member.pending() {
+            return Err(
+                "Please accept the server's welcome screening rules first before setting your pronouns!"
+                    .to_string(),
+            );
+        }
+        if member.flags.contains(serenity::GuildMemberFlags::IS_GUEST) {
+            return Err(
+                "Temporary guest accounts cannot be self-approved for the Member role.".to_string(),
+            );
+        }
+        if super::member_has_restricted_role(&ctx.cache, guild_id, &member.roles) {
+            return Err(
+                "Your account currently has a moderation restriction role and cannot be self-approved. Please contact staff."
+                    .to_string(),
+            );
+        }
+    }
+
+    let is_staff_without_member = !already_approved
+        && !unapproved_role.is_some_and(|ur| member.roles.contains(&ur))
+        && !member.roles.is_empty()
+        && ctx.cache.guild(guild_id).is_some_and(|g| {
+            let perms = g.member_permissions(&member);
+            member.user.id == g.owner_id
+                || super::is_staff_member(&state.config, member.user.id.get(), &member.roles, perms)
+        });
+
     let (final_nick, nick_unchanged) = match guild_id
         .edit_member(&ctx.http, user_id, EditMember::new().nickname(&new_nick))
         .await
@@ -833,6 +862,7 @@ pub(super) async fn apply_pronouns_and_approve(
                 .as_deref()
                 .or(member.user.global_name.as_deref());
             if !already_approved
+                && !is_staff_without_member
                 && let Some(existing) = current_display
                 && matches_pronoun_policy(existing, &re)
             {
@@ -845,6 +875,14 @@ pub(super) async fn apply_pronouns_and_approve(
             }
         }
     };
+
+    if is_staff_without_member {
+        return Ok(PronounApplyResult {
+            nick: final_nick,
+            outcome: ApprovalOutcome::AlreadyApproved,
+            nick_unchanged,
+        });
+    }
 
     let outcome = approve_member_locked(ctx, guild_id, user_id, &member.roles, None, state).await?;
     if nick_unchanged && outcome == ApprovalOutcome::AlreadyApproved {

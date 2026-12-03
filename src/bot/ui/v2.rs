@@ -19,6 +19,32 @@ pub fn safe_v2_text(input: &str, max_chars: usize) -> String {
     truncate_chars(input, max_chars.min(V2_MAX_TEXT_CHARS))
 }
 
+/// Enforce Discord's combined `TextDisplay` character ceiling across multiple text blocks by
+/// iteratively truncating the longest block until the sum fits within `max_total_chars` (<= 4,000).
+pub fn enforce_v2_text_budget(blocks: &mut [String], max_total_chars: usize) {
+    let ceiling = max_total_chars.min(V2_MAX_TEXT_CHARS);
+    loop {
+        let total: usize = blocks.iter().map(|s| s.chars().count()).sum();
+        if total <= ceiling {
+            break;
+        }
+        let excess = total - ceiling;
+        let Some((idx, longest_len)) = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.chars().count()))
+            .max_by_key(|&(_, len)| len)
+        else {
+            break;
+        };
+        if longest_len <= 1 {
+            break;
+        }
+        let target = longest_len.saturating_sub(excess.max(1)).max(1);
+        blocks[idx] = truncate_chars(&blocks[idx], target);
+    }
+}
+
 /// Create a `TextDisplay` child for a `Container`.
 pub fn text<'a>(content: impl Into<String>) -> CreateContainerComponent<'a> {
     let raw = content.into();
@@ -375,6 +401,14 @@ mod tests {
         let long = "🍅".repeat(5_000);
         let bounded = safe_v2_text(&long, 5_000);
         assert!(bounded.chars().count() <= V2_MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn enforce_v2_text_budget_caps_combined_blocks() {
+        let mut blocks = vec!["a".repeat(2_000), "b".repeat(1_800), "c".repeat(1_000)];
+        enforce_v2_text_budget(&mut blocks, 3_800);
+        let total: usize = blocks.iter().map(|s| s.chars().count()).sum();
+        assert!(total <= 3_800);
     }
 
     #[test]

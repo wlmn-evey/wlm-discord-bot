@@ -340,7 +340,14 @@ async fn run_channel_toggle_loop(
                     update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
                         .await;
             }
-            Ok(None) => notice(comp, "No check history saved for that channel yet."),
+            Ok(None) => notice(
+                comp,
+                if next_mode {
+                    "No check history saved for that channel yet."
+                } else {
+                    "No active SAM checklist for this channel (it may be excluded or hasn't been checked yet)."
+                },
+            ),
             Err(_) => notice(
                 comp,
                 "Couldn't load that view right now. Try again in a moment.",

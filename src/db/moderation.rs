@@ -76,6 +76,62 @@ pub async fn record_action(
     .await
 }
 
+/// Reserve the next `moderation_logs.id` sequence value without inserting a row yet.
+/// Used by kick/ban flows that must send a DM (with `Case #N`) before removing the member
+/// from the guild, without leaving bogus audit rows if Discord rejects the removal.
+pub async fn reserve_case_id(pool: &PgPool) -> sqlx::Result<i64> {
+    let row: (i64,) =
+        sqlx::query_as("SELECT nextval(pg_get_serial_sequence('moderation_logs', 'id'))")
+            .fetch_one(pool)
+            .await?;
+    Ok(row.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record_case_with_id(
+    pool: &PgPool,
+    case_id: i64,
+    guild_id: u64,
+    action: &str,
+    target_user_id: Option<u64>,
+    channel_id: Option<u64>,
+    moderator_id: u64,
+    reason: &str,
+    track: &str,
+    severity_weight: i64,
+    duration_minutes: Option<i64>,
+) -> sqlx::Result<i64> {
+    let clean_track = if track == "content" {
+        "content"
+    } else {
+        "conduct"
+    };
+    let row: (i64,) = sqlx::query_as(
+        r#"
+        INSERT INTO moderation_logs (
+            id, guild_id, action, target_user_id, channel_id, moderator_id, reason,
+            track, severity_weight, duration_minutes
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        RETURNING id
+        "#,
+    )
+    .bind(case_id)
+    .bind(guild_id as i64)
+    .bind(action)
+    .bind(target_user_id.map(|id| id as i64))
+    .bind(channel_id.map(|id| id as i64))
+    .bind(moderator_id as i64)
+    .bind(reason)
+    .bind(clean_track)
+    .bind(severity_weight.max(0))
+    .bind(duration_minutes)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn record_case(
     pool: &PgPool,
@@ -119,6 +175,21 @@ pub async fn record_case(
     Ok(row.0)
 }
 
+/// Escape SQL LIKE/ILIKE wildcard metacharacters (`\`, `%`, `_`) for use with `ESCAPE '\'`.
+pub(crate) fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub async fn list_actions_filtered(
     pool: &PgPool,
     guild_id: u64,
@@ -126,7 +197,11 @@ pub async fn list_actions_filtered(
 ) -> sqlx::Result<(Vec<ModerationLogRow>, i64)> {
     let action_clean = filter.action.map(str::trim).filter(|s| !s.is_empty());
     let category_clean = filter.category.map(str::trim).filter(|s| !s.is_empty());
-    let search_clean = filter.search.map(str::trim).filter(|s| !s.is_empty());
+    let search_escaped = filter
+        .search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(escape_like_pattern);
     let from_clean = filter.from.map(str::trim).filter(|s| !s.is_empty());
     let to_clean = filter.to.map(str::trim).filter(|s| !s.is_empty());
     let limit = filter.limit.clamp(1, 200);
@@ -140,18 +215,18 @@ pub async fn list_actions_filtered(
           AND ($2::text IS NULL OR action = $2)
           AND ($3::text IS NULL OR (
                 ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
-             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided'))
+             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided', 'appeal_resolved'))
              OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))
-             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust') OR action LIKE 'qa_%'))
+             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') OR action LIKE 'qa\_%' ESCAPE '\' OR action LIKE 'automod\_%' ESCAPE '\' OR action LIKE 'escalation\_%' ESCAPE '\'))
           ))
           AND ($4::bigint IS NULL OR target_user_id = $4)
           AND ($5::bigint IS NULL OR moderator_id = $5)
           AND ($6::bigint IS NULL OR channel_id = $6)
-          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' OR LOWER(action) LIKE '%' || LOWER($7) || '%')
+          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' ESCAPE '\' OR LOWER(action) LIKE '%' || LOWER($7) || '%' ESCAPE '\')
           AND ($8::text IS NULL OR created_at >= $8)
           AND ($9::text IS NULL OR created_at <= $9)
-          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust') AND action NOT LIKE 'qa_%'))
+          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') AND action NOT LIKE 'qa\_%' ESCAPE '\' AND action NOT LIKE 'automod\_%' ESCAPE '\' AND action NOT LIKE 'escalation\_%' ESCAPE '\'))
         "#,
     )
     .bind(guild_id as i64)
@@ -160,7 +235,7 @@ pub async fn list_actions_filtered(
     .bind(filter.target_user_id.map(|id| id as i64))
     .bind(filter.moderator_id.map(|id| id as i64))
     .bind(filter.channel_id.map(|id| id as i64))
-    .bind(search_clean)
+    .bind(search_escaped.as_deref())
     .bind(from_clean)
     .bind(to_clean)
     .bind(filter.disciplinary_only)
@@ -176,18 +251,18 @@ pub async fn list_actions_filtered(
           AND ($2::text IS NULL OR action = $2)
           AND ($3::text IS NULL OR (
                 ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
-             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided'))
+             OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided', 'appeal_resolved'))
              OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))
-             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust') OR action LIKE 'qa_%'))
+             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') OR action LIKE 'qa\_%' ESCAPE '\' OR action LIKE 'automod\_%' ESCAPE '\' OR action LIKE 'escalation\_%' ESCAPE '\'))
           ))
           AND ($4::bigint IS NULL OR target_user_id = $4)
           AND ($5::bigint IS NULL OR moderator_id = $5)
           AND ($6::bigint IS NULL OR channel_id = $6)
-          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' OR LOWER(action) LIKE '%' || LOWER($7) || '%')
+          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' ESCAPE '\' OR LOWER(action) LIKE '%' || LOWER($7) || '%' ESCAPE '\')
           AND ($8::text IS NULL OR created_at >= $8)
           AND ($9::text IS NULL OR created_at <= $9)
-          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust') AND action NOT LIKE 'qa_%'))
+          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') AND action NOT LIKE 'qa\_%' ESCAPE '\' AND action NOT LIKE 'automod\_%' ESCAPE '\' AND action NOT LIKE 'escalation\_%' ESCAPE '\'))
         ORDER BY created_at DESC, id DESC
         LIMIT $11 OFFSET $12
         "#,
@@ -198,7 +273,7 @@ pub async fn list_actions_filtered(
     .bind(filter.target_user_id.map(|id| id as i64))
     .bind(filter.moderator_id.map(|id| id as i64))
     .bind(filter.channel_id.map(|id| id as i64))
-    .bind(search_clean)
+    .bind(search_escaped.as_deref())
     .bind(from_clean)
     .bind(to_clean)
     .bind(filter.disciplinary_only)

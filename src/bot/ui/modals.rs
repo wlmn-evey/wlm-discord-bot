@@ -139,9 +139,9 @@ pub fn modal_note<'a>(content: impl Into<String>) -> CreateModalComponent<'a> {
     CreateModalComponent::TextDisplay(CreateTextDisplay::new(bounded))
 }
 
-/// Build a labeled text input inside a Modals V2 dialog.
+/// Build a labeled text input inside a Modals V2 dialog with an explicit `min_length`.
 #[allow(clippy::too_many_arguments)]
-pub fn modal_text_input<'a>(
+pub fn modal_text_input_with_min<'a>(
     label: impl Into<String>,
     description: impl Into<String>,
     custom_id: impl Into<String>,
@@ -149,12 +149,18 @@ pub fn modal_text_input<'a>(
     placeholder: Option<String>,
     prefill: Option<String>,
     required: bool,
+    min_length: u16,
     max_length: u16,
 ) -> CreateModalComponent<'a> {
     let max_len = max_length.clamp(1, 4_000);
+    let min_len = if required {
+        min_length.clamp(1, max_len)
+    } else {
+        min_length.min(max_len)
+    };
     let mut input = CreateInputText::new(style, custom_id.into())
         .required(required)
-        .min_length(if required { 1 } else { 0 })
+        .min_length(min_len)
         .max_length(max_len);
     if let Some(ph) = placeholder
         && !ph.trim().is_empty()
@@ -171,6 +177,31 @@ pub fn modal_text_input<'a>(
     let lbl = CreateLabel::input_text(clamp_modal_label(label), input)
         .description(clamp_modal_desc(description));
     CreateModalComponent::Label(lbl)
+}
+
+/// Build a labeled text input inside a Modals V2 dialog.
+#[allow(clippy::too_many_arguments)]
+pub fn modal_text_input<'a>(
+    label: impl Into<String>,
+    description: impl Into<String>,
+    custom_id: impl Into<String>,
+    style: InputTextStyle,
+    placeholder: Option<String>,
+    prefill: Option<String>,
+    required: bool,
+    max_length: u16,
+) -> CreateModalComponent<'a> {
+    modal_text_input_with_min(
+        label,
+        description,
+        custom_id,
+        style,
+        placeholder,
+        prefill,
+        required,
+        if required { 1 } else { 0 },
+        max_length,
+    )
 }
 
 /// Build a labeled `RadioGroup` inside a Modals V2 dialog.
@@ -398,5 +429,26 @@ mod tests {
         assert_eq!(comps[1]["component"]["type"], 3); // StringSelect
         assert_eq!(comps[2]["type"], 18);
         assert_eq!(comps[2]["component"]["type"], 22); // CheckboxGroup
+    }
+
+    #[test]
+    fn modal_text_input_with_min_clamps_and_serializes_min_length() {
+        let modal = CreateModal::new("min_test", "Min Length Test").components(vec![
+            modal_text_input_with_min(
+                "Details",
+                "At least 10 characters.",
+                "details",
+                InputTextStyle::Paragraph,
+                None,
+                None,
+                true,
+                10,
+                500,
+            ),
+        ]);
+        let json = serde_json::to_value(&modal).expect("serialize modal with min_length");
+        assert_no_null_fields(&json);
+        assert_eq!(json["components"][0]["component"]["min_length"], 10);
+        assert_eq!(json["components"][0]["component"]["max_length"], 500);
     }
 }

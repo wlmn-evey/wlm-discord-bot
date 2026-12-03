@@ -474,9 +474,17 @@ pub async fn get_member_dossier(
         .map_err(|err| internal_db_error("list_user_warnings", err))?;
     let warnings = enrich_warning_rows(&state, warning_rows).await;
 
-    let notes = db::notes::list_notes(&state.pool, gid, uid, 50, 0)
-        .await
-        .map_err(|err| internal_db_error("list_notes", err))?;
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let hide_private_notes =
+        should_hide_dossier_notes(&state, handle.as_ref(), gid, &staff, staff_uid, uid);
+
+    let notes = if hide_private_notes {
+        vec![]
+    } else {
+        db::notes::list_notes(&state.pool, gid, uid, 50, 0)
+            .await
+            .map_err(|err| internal_db_error("list_notes", err))?
+    };
     let (log_rows, _) = db::moderation::list_actions_filtered(
         &state.pool,
         gid,
@@ -496,7 +504,11 @@ pub async fn get_member_dossier(
             p.xp,
             p.level,
             p.is_approved,
-            (!p.notes.trim().is_empty()).then_some(p.notes),
+            if hide_private_notes {
+                None
+            } else {
+                (!p.notes.trim().is_empty()).then_some(p.notes)
+            },
         ),
         None => (0, 1, false, None),
     };
@@ -546,6 +558,123 @@ pub async fn get_member_dossier(
     }))
 }
 
+/// Determine whether private staff notes on `target_uid` should be hidden from `staff`:
+/// non-admin moderators may not view private staff notes written about themselves or
+/// equal/higher-ranked staff members.
+fn should_hide_dossier_notes(
+    state: &AppState,
+    handle: Option<&crate::state::DiscordHandle>,
+    gid: u64,
+    staff: &StaffSession,
+    staff_uid: u64,
+    target_uid: u64,
+) -> bool {
+    if staff_uid == 0
+        || staff.capabilities.is_admin
+        || state.config.bot_owner_ids.contains(&staff_uid)
+    {
+        return false;
+    }
+    if staff_uid == target_uid {
+        return true;
+    }
+    let Some(h) = handle else {
+        return false;
+    };
+    let Some(guild) = h.cache.guild(GuildId::new(gid)) else {
+        return false;
+    };
+    if guild.owner_id.get() == staff_uid {
+        return false;
+    }
+    let Some(target_member) = guild.members.get(&UserId::new(target_uid)) else {
+        return false;
+    };
+    if target_member.user.bot() {
+        return false;
+    }
+    check_member_hierarchy_in_guild(
+        &guild,
+        UserId::new(staff_uid),
+        target_member,
+        &state.config.bot_owner_ids,
+    )
+    .is_err()
+}
+
+/// Block self-note and equal/higher-hierarchy staff note mutations (except guild/bot owners).
+async fn verify_note_mutation_authority(
+    state: &AppState,
+    gid: u64,
+    staff: &StaffSession,
+    staff_uid: u64,
+    target_uid: u64,
+    action_verb: &str,
+) -> Result<(), ApiError> {
+    if staff_uid == 0 || state.config.bot_owner_ids.contains(&staff_uid) {
+        return Ok(());
+    }
+    let handle = state.discord_handle().await;
+    if let Some(ref h) = handle
+        && let Some(guild) = h.cache.guild(GuildId::new(gid))
+        && guild.owner_id.get() == staff_uid
+    {
+        return Ok(());
+    }
+    if staff_uid == target_uid {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "self_note_forbidden",
+            format!("You cannot {action_verb} staff notes on your own account."),
+        ));
+    }
+    let Some(handle) = handle else {
+        if state.config.discord_bot_token.is_some() && !staff.capabilities.is_admin {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Discord bot is temporarily disconnected; staff role hierarchy cannot be verified right now.",
+            ));
+        }
+        return Ok(());
+    };
+    let guild_id = GuildId::new(gid);
+    let target_member = match guild_id.member(&handle.http, UserId::new(target_uid)).await {
+        Ok(m) => Some(m),
+        Err(serenity::Error::Http(ref e))
+            if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            None
+        }
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not verify target member role hierarchy with Discord; please try again.",
+            ));
+        }
+    };
+    if let Some(tm) = target_member {
+        let check = handle.cache.guild(guild_id).map(|guild| {
+            check_member_hierarchy_in_guild(
+                &guild,
+                UserId::new(staff_uid),
+                &tm,
+                &state.config.bot_owner_ids,
+            )
+        });
+        match check {
+            Some(Ok(())) => {}
+            Some(Err(msg)) => return Err(ApiError::new(StatusCode::FORBIDDEN, msg)),
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Server role hierarchy cache is temporarily unavailable.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn add_member_note(
     ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
@@ -570,6 +699,7 @@ pub async fn add_member_note(
     }
     let safe_text = truncate_chars(trimmed, 450);
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    verify_note_mutation_authority(&state, gid, &staff, staff_uid, uid_nz.get(), "add").await?;
 
     let row = db::notes::add_note(
         &state.pool,
@@ -610,12 +740,13 @@ pub async fn delete_member_note(
         ));
     };
 
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    verify_note_mutation_authority(&state, gid, &staff, staff_uid, uid_nz.get(), "delete").await?;
+
     let deleted = db::notes::delete_note_for_user(&state.pool, gid, uid_nz.get(), note_id)
         .await
         .map_err(|err| internal_db_error("delete_note_for_user", err))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Member note not found."))?;
-
-    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let preserved = crate::serde_snowflake::truncate_chars(&deleted.content, 300);
     let author_label = crate::serde_snowflake::from_db_id(deleted.author_id)
         .map(|id| format!("<@{}>", id.get()))
