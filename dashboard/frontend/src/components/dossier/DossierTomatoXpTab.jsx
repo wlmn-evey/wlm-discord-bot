@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
 import ConfirmDialog from '../ConfirmDialog';
+import { xpSourceBadge } from '../../utils/xp';
 
 const PLAY_MODE_LABELS = {
   full: { label: '🍅 Full Game', classes: 'bg-red-900/50 text-red-200 border-red-700/70' },
@@ -51,6 +52,29 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
   // Destructive reset confirmations
   const [confirmResetCoins, setConfirmResetCoins] = useState(false);
   const [confirmResetXp, setConfirmResetXp] = useState(false);
+
+  // Member XP ledger & UTC daily cap insights
+  const [xpDetail, setXpDetail] = useState(null);
+  const [xpDetailLoading, setXpDetailLoading] = useState(false);
+  const [xpDetailError, setXpDetailError] = useState(null);
+
+  const loadXpDetail = useCallback(async () => {
+    if (!userId) return;
+    setXpDetailLoading(true);
+    setXpDetailError(null);
+    try {
+      const res = await apiFetch(`/api/xp/members/${encodeURIComponent(userId)}?limit=12`);
+      setXpDetail(res);
+    } catch (err) {
+      setXpDetailError(err.message);
+    } finally {
+      setXpDetailLoading(false);
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    loadXpDetail();
+  }, [loadXpDetail, dossier.xp]);
 
   const runTomatoAction = async (action, reason, dmUser, onDone) => {
     try {
@@ -163,6 +187,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
       setXpReason('');
       setConfirmResetXp(false);
       onSuccess?.();
+      loadXpDetail();
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -550,6 +575,171 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
           Only Server Admins can grant Tomato Game coins, items, or lootboxes.
         </div>
       )}
+
+      {/* XP Engine Insights, UTC Daily Caps & Immutable Ledger */}
+      <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+            XP Engine Insights &amp; Audit Ledger
+          </h3>
+          {xpDetail && (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium border bg-indigo-900/50 text-indigo-200 border-indigo-700/70">
+              ⚡ {Number(xpDetail.active_multiplier ?? 1).toFixed(2)}× Role Multiplier
+            </span>
+          )}
+        </div>
+
+        {xpDetailError && (
+          <div
+            role="alert"
+            className="rounded-lg bg-red-950/50 border border-red-700/70 px-3 py-2 text-xs text-red-200"
+          >
+            Couldn&apos;t load XP ledger details: {xpDetailError}
+          </div>
+        )}
+
+        {xpDetailLoading && !xpDetail ? (
+          <p className="text-xs text-gray-400">Loading member XP caps &amp; ledger...</p>
+        ) : xpDetail ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-3 gap-2 text-xs">
+              <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2">
+                <p className="text-[10px] uppercase tracking-wider text-gray-400">All-Time Rank</p>
+                <p className="text-sm font-bold text-white mt-0.5">
+                  {xpDetail.rank ? `#${formatNumber(xpDetail.rank)}` : 'Unranked'}
+                </p>
+                <p className="text-[10px] text-gray-400">
+                  Lv {xpDetail.level} · {formatNumber(xpDetail.xp)} XP
+                </p>
+              </div>
+              <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2">
+                <p className="text-[10px] uppercase tracking-wider text-gray-400">Last 7 Days</p>
+                <p className="text-sm font-bold text-emerald-300 mt-0.5">
+                  +{formatNumber(xpDetail.period_xp_7d)} XP
+                </p>
+                <p className="text-[10px] text-gray-400">
+                  {xpDetail.rank_7d ? `Rank #${formatNumber(xpDetail.rank_7d)}` : 'No 7d rank'}
+                </p>
+              </div>
+              <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2">
+                <p className="text-[10px] uppercase tracking-wider text-gray-400">Last 30 Days</p>
+                <p className="text-sm font-bold text-indigo-300 mt-0.5">
+                  +{formatNumber(xpDetail.period_xp_30d)} XP
+                </p>
+                <p className="text-[10px] text-gray-400">
+                  {xpDetail.rank_30d ? `Rank #${formatNumber(xpDetail.rank_30d)}` : 'No 30d rank'}
+                </p>
+              </div>
+            </div>
+
+            {xpDetail.daily_usage && (
+              <div className="space-y-1.5">
+                <p className="text-[10px] uppercase tracking-wider text-gray-400">
+                  UTC Daily Cap Usage ({xpDetail.daily_usage.utc_date})
+                </p>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  {[
+                    {
+                      label: 'Message',
+                      used: xpDetail.daily_usage.message_used,
+                      cap: xpDetail.daily_usage.message_cap,
+                      bar: 'bg-indigo-500',
+                    },
+                    {
+                      label: 'Voice',
+                      used: xpDetail.daily_usage.voice_used,
+                      cap: xpDetail.daily_usage.voice_cap,
+                      bar: 'bg-emerald-500',
+                    },
+                    {
+                      label: 'Reaction',
+                      used: xpDetail.daily_usage.reaction_used,
+                      cap: xpDetail.daily_usage.reaction_cap,
+                      bar: 'bg-amber-500',
+                    },
+                    {
+                      label: 'Admin Award',
+                      used: xpDetail.daily_usage.admin_used,
+                      cap: xpDetail.daily_usage.admin_cap,
+                      bar: 'bg-purple-500',
+                    },
+                  ].map((item) => {
+                    const pct =
+                      item.cap > 0 ? Math.min(100, Math.round((item.used / item.cap) * 100)) : 0;
+                    return (
+                      <div
+                        key={item.label}
+                        className="rounded-lg bg-gray-800/70 border border-gray-700/70 p-2 space-y-1"
+                      >
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-gray-300">{item.label}</span>
+                          <span className="text-gray-400">
+                            {formatNumber(item.used)} / {item.cap > 0 ? formatNumber(item.cap) : '∞'}
+                          </span>
+                        </div>
+                        {item.cap > 0 && (
+                          <div className="h-1.5 rounded-full bg-gray-900 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${item.bar}`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-gray-400">
+                <span>Recent Immutable XP Ledger</span>
+                <span>{formatNumber(xpDetail.total_ledger_entries || 0)} total</span>
+              </div>
+              {xpDetail.ledger?.length ? (
+                <div className="max-h-48 overflow-y-auto divide-y divide-gray-800 rounded-lg border border-gray-800 bg-gray-950/50">
+                  {xpDetail.ledger.map((row) => {
+                    const badge = xpSourceBadge(row.source);
+                    const positive = row.amount >= 0;
+                    return (
+                      <div
+                        key={row.id}
+                        className="px-2.5 py-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium border shrink-0 ${badge.classes}`}
+                          >
+                            {badge.label}
+                          </span>
+                          <span className="text-gray-200 truncate" title={row.reason}>
+                            {row.reason || '—'}
+                          </span>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p
+                            className={`font-semibold ${
+                              positive ? 'text-emerald-300' : 'text-red-300'
+                            }`}
+                          >
+                            {positive ? `+${formatNumber(row.amount)}` : formatNumber(row.amount)} XP
+                          </p>
+                          <p className="text-[10px] text-gray-500">
+                            <TimeDisplay value={row.created_at} />
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-gray-400">No ledger entries recorded yet.</p>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </section>
 
       {/* Server XP Adjustment */}
       {perms.can_manage_xp && (

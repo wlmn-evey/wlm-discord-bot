@@ -321,6 +321,25 @@ pub async fn record_xp_award_and_grant(
         .saturating_add(candidate.xp_amount.max(0))
         .clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
+    let effective_gain = new_xp - old_xp;
+    if effective_gain > 0 {
+        let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let kind_str = candidate.kind.as_str();
+        let idem_key = format!("qa:{guild_id}:{kind_str}:{}", candidate.target_id);
+        let reason = format!("Community Q&A reward ({kind_str})");
+        crate::db::xp_ledger::insert_ledger_entry_in_tx(
+            &mut tx,
+            guild_id,
+            candidate.user_id,
+            effective_gain,
+            crate::db::xp_ledger::XpSource::System,
+            &reason,
+            None,
+            Some(&idem_key),
+            &now_iso,
+        )
+        .await?;
+    }
 
     sqlx::query(
         r#"

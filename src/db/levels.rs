@@ -153,7 +153,20 @@ pub async fn award_message_xp(
 
     let new_xp = current_xp.saturating_add(xp_gain).clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
-    let now_str = now.to_rfc3339();
+    let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    crate::db::xp_ledger::insert_ledger_entry_in_tx(
+        &mut tx,
+        guild_id,
+        user_id,
+        xp_gain,
+        crate::db::xp_ledger::XpSource::Message,
+        "Chat message XP",
+        None,
+        None,
+        &now_str,
+    )
+    .await?;
 
     sqlx::query(
         r#"
@@ -203,6 +216,22 @@ pub async fn set_user_xp(
 
     let new_xp = target_xp.clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
+    let delta = new_xp - old_xp;
+    if delta != 0 {
+        let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        crate::db::xp_ledger::insert_ledger_entry_in_tx(
+            &mut tx,
+            guild_id,
+            user_id,
+            delta,
+            crate::db::xp_ledger::XpSource::AdminAward,
+            "Exact XP update",
+            None,
+            None,
+            &now_iso,
+        )
+        .await?;
+    }
 
     sqlx::query(
         r#"
@@ -249,6 +278,22 @@ pub async fn adjust_user_xp(
 
     let new_xp = old_xp.saturating_add(delta).clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
+    let effective_delta = new_xp - old_xp;
+    if effective_delta != 0 {
+        let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        crate::db::xp_ledger::insert_ledger_entry_in_tx(
+            &mut tx,
+            guild_id,
+            user_id,
+            effective_delta,
+            crate::db::xp_ledger::XpSource::AdminAward,
+            "XP adjustment",
+            None,
+            None,
+            &now_iso,
+        )
+        .await?;
+    }
 
     sqlx::query(
         r#"

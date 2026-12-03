@@ -1,17 +1,28 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowDownTrayIcon,
   ArrowPathIcon,
+  ClipboardDocumentListIcon,
+  Cog6ToothIcon,
   SparklesIcon,
   TrophyIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiDownload, apiFetch } from '../api';
 import { useDossier } from '../context/DossierContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import ConfirmDialog from '../components/ConfirmDialog';
+import XpLedgerTab from '../components/community/XpLedgerTab';
+import XpSettingsTab from '../components/community/XpSettingsTab';
 
 const XP_PAGE_SIZE = 20;
+
+const XP_WINDOWS = [
+  { id: 'all_time', label: 'All Time' },
+  { id: '7d', label: 'Last 7 Days' },
+  { id: '30d', label: 'Last 30 Days' },
+];
 
 const TOMATO_CATEGORIES = [
   { id: 'thrown', label: 'Most Thrown', metric: (r) => `${formatNumber(r.thrown)} thrown` },
@@ -32,12 +43,17 @@ function Community({ user }) {
   );
   const isAdmin = Boolean(user?.capabilities && user.capabilities.is_admin);
 
+  const [activeTab, setActiveTab] = useState('leaderboards');
+  const [subTabRefreshKey, setSubTabRefreshKey] = useState(0);
+
   const [data, setData] = useState(null);
   const dataRef = useRef(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [xpOffset, setXpOffset] = useState(0);
+  const [xpWindow, setXpWindow] = useState('all_time');
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [tomatoCategory, setTomatoCategory] = useState('thrown');
 
   // Admin XP adjust modal
@@ -59,6 +75,7 @@ function Community({ user }) {
         const params = new URLSearchParams({
           xp_limit: String(XP_PAGE_SIZE),
           xp_offset: String(xpOffset),
+          xp_window: xpWindow,
           tomato_limit: '15',
           tomato_category: tomatoCategory,
         });
@@ -81,12 +98,34 @@ function Community({ user }) {
         setRefreshing(false);
       }
     },
-    [xpOffset, tomatoCategory, toast]
+    [xpOffset, xpWindow, tomatoCategory, toast]
   );
 
   useEffect(() => {
     loadStats(Boolean(dataRef.current));
-  }, [xpOffset, tomatoCategory, refreshTick, loadStats]);
+  }, [xpOffset, xpWindow, tomatoCategory, refreshTick, loadStats]);
+
+  const handleRefreshActive = () => {
+    if (activeTab === 'leaderboards') {
+      loadStats(true);
+    } else {
+      setSubTabRefreshKey((k) => k + 1);
+    }
+  };
+
+  const handleExportCsv = async () => {
+    try {
+      setExportingCsv(true);
+      const filename = await apiDownload(`/api/xp/export.csv?window=${encodeURIComponent(xpWindow)}`, {
+        filenameFallback: `wlm-xp-leaderboard-${xpWindow}.csv`,
+      });
+      toast.success(`Downloaded ${filename}.`);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setExportingCsv(false);
+    }
+  };
 
   const handleSaveXp = async () => {
     if (!xpTarget) return;
@@ -109,6 +148,7 @@ function Community({ user }) {
       setXpTarget(null);
       setXpReason('');
       await loadStats(true);
+      setSubTabRefreshKey((k) => k + 1);
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -120,17 +160,24 @@ function Community({ user }) {
     TOMATO_CATEGORIES.find((c) => c.id === tomatoCategory) || TOMATO_CATEGORIES[0];
   const economy = data?.tomato_economy;
   const tomatoBoard = data?.selected_tomato_board || data?.top_throwers || [];
+  const isPeriodWindow = xpWindow !== 'all_time';
+
+  const tabs = [
+    { id: 'leaderboards', label: 'Leaderboards', icon: TrophyIcon },
+    { id: 'ledger', label: 'XP Audit Ledger', icon: ClipboardDocumentListIcon },
+    ...(isAdmin ? [{ id: 'settings', label: 'XP Engine & Multipliers', icon: Cog6ToothIcon }] : []),
+  ];
 
   return (
     <PageGuideLayout
       pageKey="community"
       title="Community & Games"
-      subtitle="Explore server XP rankings and live Tomato Game leaderboards across every category."
+      subtitle="Explore server XP rankings across time windows, audit the immutable XP ledger, tune multipliers & caps, and browse Tomato Game leaderboards."
       actions={
         <button
           type="button"
           disabled={refreshing}
-          onClick={() => loadStats(true)}
+          onClick={handleRefreshActive}
           className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
         >
           <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
@@ -138,10 +185,47 @@ function Community({ user }) {
         </button>
       }
     >
-      {loading && !data ? (
+      {/* Sub-Navigation Tabs */}
+      <div className="flex flex-wrap gap-2 mb-6 border-b border-gray-800 pb-3">
+        {tabs.map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setActiveTab(tab.id)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border transition ${
+                active
+                  ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200'
+                  : 'bg-gray-800/80 border-gray-700 text-gray-300 hover:bg-gray-700'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {activeTab === 'ledger' ? (
+        <XpLedgerTab canModerate={canModerate} refreshKey={subTabRefreshKey + refreshTick} />
+      ) : activeTab === 'settings' && isAdmin ? (
+        <XpSettingsTab
+          refreshKey={subTabRefreshKey + refreshTick}
+          onGuildResetDone={() => {
+            loadStats(true);
+            setSubTabRefreshKey((k) => k + 1);
+          }}
+        />
+      ) : loading && !data ? (
         <div className="text-sm text-gray-400 py-8">Loading community leaderboards...</div>
       ) : error && !data ? (
-        <div className="rounded-xl bg-red-950/60 border border-red-700 p-5 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="alert"
+          className="rounded-xl bg-red-950/60 border border-red-700 p-5 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3"
+        >
           <span>Couldn&apos;t load community stats: {error}</span>
           <button
             type="button"
@@ -187,50 +271,88 @@ function Community({ user }) {
 
           {/* Server XP Leaderboard */}
           <section className="rounded-xl bg-gray-800 border border-gray-700 overflow-hidden">
-            <div className="px-5 py-4 border-b border-gray-700 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <SparklesIcon className="h-5 w-5 text-indigo-400" />
-                <div>
-                  <h3 className="text-base font-semibold text-white">Server XP Leaderboard</h3>
-                  <p className="text-xs text-gray-400">
-                    {formatNumber(data.total_ranked_users)} ranked community members
-                  </p>
+            <div className="px-5 py-4 border-b border-gray-700 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <SparklesIcon className="h-5 w-5 text-indigo-400" />
+                  <div>
+                    <h3 className="text-base font-semibold text-white">Server XP Leaderboard</h3>
+                    <p className="text-xs text-gray-400">
+                      {formatNumber(data.total_ranked_users)} ranked community members (
+                      {XP_WINDOWS.find((w) => w.id === xpWindow)?.label || 'All Time'})
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={exportingCsv}
+                    onClick={handleExportCsv}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-900 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
+                  >
+                    <ArrowDownTrayIcon className="h-3.5 w-3.5" />
+                    {exportingCsv ? 'Exporting...' : 'Export CSV'}
+                  </button>
+                  {(xpOffset > 0 || data.total_ranked_users > XP_PAGE_SIZE) && (
+                    <div className="flex items-center gap-2 text-xs">
+                      <button
+                        type="button"
+                        disabled={xpOffset === 0}
+                        onClick={() => setXpOffset((o) => Math.max(0, o - XP_PAGE_SIZE))}
+                        className="px-2.5 py-1.5 rounded bg-gray-900 border border-gray-700 text-white disabled:opacity-40"
+                      >
+                        Previous
+                      </button>
+                      <span className="text-gray-400">
+                        {data.total_ranked_users === 0
+                          ? '0 ranked'
+                          : `${Math.min(xpOffset + 1, data.total_ranked_users)}–${Math.min(
+                              xpOffset + XP_PAGE_SIZE,
+                              data.total_ranked_users
+                            )} of ${formatNumber(data.total_ranked_users)}`}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={xpOffset + XP_PAGE_SIZE >= data.total_ranked_users}
+                        onClick={() => setXpOffset((o) => o + XP_PAGE_SIZE)}
+                        className="px-2.5 py-1.5 rounded bg-gray-900 border border-gray-700 text-white disabled:opacity-40"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
-              {(xpOffset > 0 || data.total_ranked_users > XP_PAGE_SIZE) && (
-                <div className="flex items-center gap-2 text-xs">
+
+              {/* Time Window Selector */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {XP_WINDOWS.map((win) => (
                   <button
+                    key={win.id}
                     type="button"
-                    disabled={xpOffset === 0}
-                    onClick={() => setXpOffset((o) => Math.max(0, o - XP_PAGE_SIZE))}
-                    className="px-2.5 py-1.5 rounded bg-gray-900 border border-gray-700 text-white disabled:opacity-40"
+                    aria-pressed={xpWindow === win.id}
+                    onClick={() => {
+                      setXpWindow(win.id);
+                      setXpOffset(0);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                      xpWindow === win.id
+                        ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200'
+                        : 'bg-gray-900 border-gray-700 text-gray-300 hover:bg-gray-700'
+                    }`}
                   >
-                    Previous
+                    {win.label}
                   </button>
-                  <span className="text-gray-400">
-                    {data.total_ranked_users === 0
-                      ? '0 ranked'
-                      : `${Math.min(xpOffset + 1, data.total_ranked_users)}–${Math.min(
-                          xpOffset + XP_PAGE_SIZE,
-                          data.total_ranked_users
-                        )} of ${formatNumber(data.total_ranked_users)}`}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={xpOffset + XP_PAGE_SIZE >= data.total_ranked_users}
-                    onClick={() => setXpOffset((o) => o + XP_PAGE_SIZE)}
-                    className="px-2.5 py-1.5 rounded bg-gray-900 border border-gray-700 text-white disabled:opacity-40"
-                  >
-                    Next
-                  </button>
-                </div>
-              )}
+                ))}
+              </div>
             </div>
 
             <div className="overflow-x-auto">
               {data.xp_leaderboard.length === 0 ? (
                 <p className="p-8 text-center text-sm text-gray-400">
-                  No members have earned XP yet.
+                  {isPeriodWindow
+                    ? 'No members have earned XP in this time window yet.'
+                    : 'No members have earned XP yet — chat, voice, or reactions will populate this leaderboard.'}
                 </p>
               ) : (
                 <table className="w-full text-left text-sm">
@@ -239,6 +361,7 @@ function Community({ user }) {
                       <th className="py-3 px-4 w-14">Rank</th>
                       <th className="py-3 px-4">Member</th>
                       <th className="py-3 px-4">Level Progress</th>
+                      {isPeriodWindow && <th className="py-3 px-4 text-right">Window XP</th>}
                       <th className="py-3 px-4 text-right">Total XP</th>
                       {isAdmin && <th className="py-3 px-4 text-right">Admin</th>}
                     </tr>
@@ -287,6 +410,11 @@ function Community({ user }) {
                               <div className="h-full rounded-full bg-indigo-500" style={{ width: `${pct}%` }} />
                             </div>
                           </td>
+                          {isPeriodWindow && (
+                            <td className="py-3 px-4 text-right font-semibold text-emerald-300 whitespace-nowrap">
+                              +{formatNumber(row.period_xp)} XP
+                            </td>
+                          )}
                           <td className="py-3 px-4 text-right font-semibold text-indigo-200 whitespace-nowrap">
                             {formatNumber(row.xp)} XP
                           </td>
@@ -413,7 +541,7 @@ function Community({ user }) {
         open={Boolean(xpTarget)}
         variant="primary"
         title={`Adjust XP for ${xpTarget?.display_name}`}
-        description={`Current total: ${formatNumber(xpTarget?.xp || 0)} XP (Level ${xpTarget?.level || 1}). All XP changes are recorded in your moderation log.`}
+        description={`Current total: ${formatNumber(xpTarget?.xp || 0)} XP (Level ${xpTarget?.level || 1}). All XP changes are recorded in your immutable XP ledger and moderation log.`}
         confirmLabel="Save XP Change"
         busy={xpBusy}
         confirmDisabled={

@@ -31,6 +31,7 @@ mod suggestions;
 mod warnings;
 mod welcome_wagon;
 mod welcome_wagon_actions;
+mod xp_admin;
 
 use axum::http::StatusCode;
 use tracing::error;
@@ -238,6 +239,14 @@ pub use welcome_wagon::{
 pub use welcome_wagon_actions::{
     BatchGraduateRequest, BatchGraduateResponse, GraduateMemberRequest, GraduateResponse,
     UngraduateResponse, graduate_member, graduate_members_batch, ungraduate_member,
+};
+pub use xp_admin::{
+    DeleteRoleMultiplierResponse, ExecuteGuildResetRequest, ExportXpCsvQuery,
+    MemberXpDetailResponse, MemberXpQuery, UpdateXpSettingsRequest, UpsertRoleMultiplierRequest,
+    XpLedgerEntryDto, XpLedgerListResponse, XpLedgerQuery, XpRoleMultiplierDto, XpSettingsResponse,
+    delete_xp_multiplier_api, execute_guild_xp_reset_api, export_xp_leaderboard_csv_api,
+    get_member_xp_detail_api, get_xp_settings_api, list_xp_ledger_api, preview_guild_xp_reset_api,
+    update_xp_settings_api, upsert_xp_multiplier_api,
 };
 
 pub(super) fn default_true() -> bool {

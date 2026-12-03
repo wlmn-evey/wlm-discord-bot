@@ -717,7 +717,16 @@ pub async fn award_goose_xp_or_coins(
         };
     }
 
-    match db::levels::adjust_user_xp(&state.pool, uid, guild_id.get(), xp_amount).await {
+    match db::xp_ledger::award_system_xp(
+        &state.pool,
+        guild_id.get(),
+        uid,
+        xp_amount,
+        "Goose Chaos XP blessing",
+        None,
+    )
+    .await
+    {
         Ok(adj) => {
             let display_text = if adj.new_level > adj.old_level {
                 let _ = grant_level_rewards_with_handles(

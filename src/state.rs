@@ -127,6 +127,13 @@ pub struct DiscordHandle {
 
 pub type QaVoteFlipKey = (u64, &'static str, i64);
 
+#[derive(Debug, Clone)]
+pub struct VoiceXpSession {
+    pub channel_id: u64,
+    pub started_at_utc: DateTime<Utc>,
+    pub intervals_awarded: u64,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
@@ -155,6 +162,12 @@ pub struct AppState {
     pub onboarding_in_flight: Arc<DashSet<u64>>,
     /// Fast-path in-memory cooldowns to avoid unnecessary database writes on message spam.
     pub xp_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Fast-path in-memory cooldowns for reaction XP awards.
+    pub xp_reaction_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Active eligible voice sessions keyed by `(guild_id, user_id)` for interval-based Voice XP.
+    pub voice_xp_sessions: Arc<DashMap<(u64, u64), VoiceXpSession>>,
+    /// Serializes periodic voice XP settlement ticks against voice-state updates.
+    pub voice_xp_tick_lock: Arc<Mutex<()>>,
     pub tomato_msg_cooldowns: Arc<DashMap<u64, Instant>>,
     /// Prevents overlapping incoming tomatoes aimed at the same target simultaneously.
     pub tomato_targets_in_flight: Arc<DashSet<u64>>,
@@ -249,6 +262,9 @@ impl AppState {
             qa_forum_reconcile_lock: Arc::new(Mutex::new(())),
             onboarding_in_flight: Arc::new(DashSet::new()),
             xp_cooldowns: Arc::new(DashMap::new()),
+            xp_reaction_cooldowns: Arc::new(DashMap::new()),
+            voice_xp_sessions: Arc::new(DashMap::new()),
+            voice_xp_tick_lock: Arc::new(Mutex::new(())),
             tomato_msg_cooldowns: Arc::new(DashMap::new()),
             tomato_targets_in_flight: Arc::new(DashSet::new()),
             tomato_target_cooldowns: Arc::new(DashMap::new()),

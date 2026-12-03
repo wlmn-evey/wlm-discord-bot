@@ -1,17 +1,19 @@
+use chrono::Utc;
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, CreateModal, User};
+use serenity::{Color, CreateAllowedMentions, CreateModal, Role, User};
 use tracing::warn;
 
 use crate::bot::moderation::{
     ModLogCard, invoker_display_name, resolve_live_member, send_mod_log_v2,
 };
 use crate::bot::ui::{
-    ModalValues, defer_modal_ephemeral, modal_checkbox, modal_note, open_command_modal,
-    reply_modal_ephemeral,
+    ModalValues, container, defer_modal_ephemeral, divider, modal_checkbox, modal_note,
+    open_command_modal, reply_modal_ephemeral, safe_v2_text, send_v2_deferred, text,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::levels::{MAX_USER_XP, XpAdjustment};
+use crate::db::xp_ledger::XpError;
 use crate::serde_snowflake::normalize_reason;
 
 use super::exclusions::{xp_exclude, xp_settings};
@@ -137,7 +139,7 @@ async fn audit_xp_change(
     send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
 }
 
-/// Manage server XP, level rewards, no-XP channels, and level-up settings (Admin)
+/// Manage server XP, role multipliers, immutable ledger, level rewards, and settings (Admin)
 #[poise::command(
     slash_command,
     guild_only,
@@ -151,7 +153,9 @@ async fn audit_xp_change(
         "xp_settings",
         "xp_rewards",
         "xp_reward_add",
-        "xp_reward_remove"
+        "xp_reward_remove",
+        "xp_multipliers",
+        "xp_ledger"
     ),
     subcommand_required
 )]
@@ -205,8 +209,38 @@ pub async fn xp_add(
 
     ctx.defer_ephemeral().await?;
     let safe_reason = normalize_reason(reason.as_deref().unwrap_or(""), 200);
-    let adj =
-        db::levels::adjust_user_xp(&ctx.data().pool, user.id.get(), guild_id.get(), amount).await?;
+    let adj = match db::xp_ledger::admin_adjust_xp_audited(
+        &ctx.data().pool,
+        guild_id.get(),
+        user.id.get(),
+        ctx.author().id.get(),
+        amount,
+        &safe_reason,
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(adj) => adj,
+        Err(XpError::DailyCapExceeded {
+            cap,
+            used,
+            remaining,
+        }) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!(
+                        "⚠️ Daily admin XP award cap reached (`{}` XP/UTC day). Used `{}` XP today (`{}` XP remaining for this member).",
+                        format_with_commas(cap),
+                        format_with_commas(used),
+                        format_with_commas(remaining)
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let reward_note = sync_milestone_rewards_after_admin_change(ctx, guild_id, &user, &adj).await;
     let label = if amount > 0 {
         format!("add +{amount}")
@@ -267,8 +301,38 @@ pub async fn xp_set(
     ctx.defer_ephemeral().await?;
     let safe_reason = normalize_reason(reason.as_deref().unwrap_or(""), 200);
     let clamped = amount.clamp(0, MAX_USER_XP);
-    let adj =
-        db::levels::set_user_xp(&ctx.data().pool, user.id.get(), guild_id.get(), clamped).await?;
+    let adj = match db::xp_ledger::admin_set_xp_audited(
+        &ctx.data().pool,
+        guild_id.get(),
+        user.id.get(),
+        ctx.author().id.get(),
+        clamped,
+        &safe_reason,
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(adj) => adj,
+        Err(XpError::DailyCapExceeded {
+            cap,
+            used,
+            remaining,
+        }) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!(
+                        "⚠️ Daily admin XP award cap reached (`{}` XP/UTC day). Used `{}` XP today (`{}` XP remaining for this member).",
+                        format_with_commas(cap),
+                        format_with_commas(used),
+                        format_with_commas(remaining)
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let reward_note = sync_milestone_rewards_after_admin_change(ctx, guild_id, &user, &adj).await;
     audit_xp_change(
         ctx,
@@ -333,8 +397,38 @@ pub async fn xp_set_level(
     let safe_reason = normalize_reason(reason.as_deref().unwrap_or(""), 200);
     let clamped_level = level.clamp(1, db::levels::MAX_ACHIEVABLE_LEVEL);
     let target_xp = db::levels::cumulative_xp_for_level(clamped_level).clamp(0, MAX_USER_XP);
-    let adj =
-        db::levels::set_user_xp(&ctx.data().pool, user.id.get(), guild_id.get(), target_xp).await?;
+    let adj = match db::xp_ledger::admin_set_xp_audited(
+        &ctx.data().pool,
+        guild_id.get(),
+        user.id.get(),
+        ctx.author().id.get(),
+        target_xp,
+        &safe_reason,
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(adj) => adj,
+        Err(XpError::DailyCapExceeded {
+            cap,
+            used,
+            remaining,
+        }) => {
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!(
+                        "⚠️ Daily admin XP award cap reached (`{}` XP/UTC day). Used `{}` XP today (`{}` XP remaining for this member).",
+                        format_with_commas(cap),
+                        format_with_commas(used),
+                        format_with_commas(remaining)
+                    ))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let reward_note = sync_milestone_rewards_after_admin_change(ctx, guild_id, &user, &adj).await;
     audit_xp_change(
         ctx,
@@ -461,7 +555,16 @@ pub async fn xp_reset(
             .await;
             return Ok(());
         }
-        let adj = match db::levels::set_user_xp(&state.pool, user.id.get(), guild_id.get(), 0).await
+        let adj = match db::xp_ledger::admin_set_xp_audited(
+            &state.pool,
+            guild_id.get(),
+            user.id.get(),
+            ctx.author().id.get(),
+            0,
+            &safe_reason,
+            Utc::now(),
+        )
+        .await
         {
             Ok(adj) => adj,
             Err(err) => {
@@ -492,7 +595,16 @@ pub async fn xp_reset(
     }
 
     ctx.defer_ephemeral().await?;
-    let adj = db::levels::set_user_xp(&ctx.data().pool, user.id.get(), guild_id.get(), 0).await?;
+    let adj = db::xp_ledger::admin_set_xp_audited(
+        &ctx.data().pool,
+        guild_id.get(),
+        user.id.get(),
+        ctx.author().id.get(),
+        0,
+        &safe_reason,
+        Utc::now(),
+    )
+    .await?;
     let reward_note = sync_milestone_rewards_after_admin_change(ctx, guild_id, &user, &adj).await;
     audit_xp_change(ctx, guild_id, &user, "reset", &adj, &safe_reason).await;
 
@@ -507,5 +619,328 @@ pub async fn xp_reset(
             .allowed_mentions(CreateAllowedMentions::new()),
     )
     .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum XpMultiplierAction {
+    #[name = "List role XP multipliers"]
+    List,
+    #[name = "Set or update a role XP multiplier"]
+    Set,
+    #[name = "Remove a role XP multiplier"]
+    Remove,
+}
+
+/// View, add, update, or remove per-role XP multipliers (highest matching role wins) (Admin)
+#[poise::command(slash_command, guild_only, rename = "multipliers")]
+pub async fn xp_multipliers(
+    ctx: BotContext<'_>,
+    #[description = "List, set, or remove a role multiplier"] action: XpMultiplierAction,
+    #[description = "Role to configure (required for set/remove)"] role: Option<Role>,
+    #[description = "Multiplier between 0.1 and 10.0 (required for set, e.g. 1.5)"]
+    #[min = 0.1]
+    #[max = 10.0]
+    multiplier: Option<f64>,
+) -> Result<(), BotError> {
+    if !is_admin_or_owner(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only admins can manage role XP multipliers.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+
+    ctx.defer_ephemeral().await?;
+
+    match action {
+        XpMultiplierAction::List => {
+            let rows =
+                db::xp_ledger::list_role_multipliers(&ctx.data().pool, guild_id.get()).await?;
+            let body = if rows.is_empty() {
+                "No role XP multipliers are configured yet (every member earns `1.0×` base XP).\nUse `/xp multipliers action:Set role:@Role multiplier:1.5` to add one.".to_string()
+            } else {
+                rows.iter()
+                    .map(|r| format!("• <@&{}> — **`{:.2}×`**", r.role_id, r.multiplier))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let card = vec![container(
+                Color::from_rgb(99, 102, 241),
+                vec![
+                    text("## ⚡ Role XP Multipliers"),
+                    divider(),
+                    text(safe_v2_text(&body, 3_400)),
+                    text(
+                        "-# When a member holds multiple multiplier roles, the highest matching multiplier applies.",
+                    ),
+                ],
+            )];
+            send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        }
+        XpMultiplierAction::Set => {
+            let Some(role) = role else {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content("Please pick a `role` to assign a multiplier to.")
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            };
+            if role.id.get() == guild_id.get() {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content("You can't set a role multiplier on `@everyone` — adjust base XP settings in the dashboard instead.")
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+            let Some(mult) = multiplier else {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content(
+                            "Please provide a `multiplier` between `0.1` and `10.0` (e.g. `1.5`).",
+                        )
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            };
+
+            let saved = match db::xp_ledger::upsert_role_multiplier(
+                &ctx.data().pool,
+                guild_id.get(),
+                role.id.get(),
+                mult,
+            )
+            .await
+            {
+                Ok(row) => row,
+                Err(XpError::Validation(msg)) => {
+                    ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+                        .await?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            let _ = db::moderation::record_action(
+                &ctx.data().pool,
+                guild_id.get(),
+                "config_updated",
+                None,
+                None,
+                ctx.author().id.get(),
+                &format!(
+                    "Set XP multiplier for role @{} ({}) to {:.2}x",
+                    role.name,
+                    role.id.get(),
+                    saved.multiplier
+                ),
+            )
+            .await;
+
+            let actor_name = invoker_display_name(ctx).await;
+            let log_card = ModLogCard::new(
+                "⚡ Role XP Multiplier Updated",
+                Color::from_rgb(99, 102, 241),
+            )
+            .field(
+                "Admin",
+                format!("{actor_name} (<@{}>)", ctx.author().id.get()),
+            )
+            .field("Role", format!("<@&{}>", role.id.get()))
+            .field("Multiplier", format!("**{:.2}×**", saved.multiplier));
+            send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+
+            let card = vec![container(
+                Color::from_rgb(99, 102, 241),
+                vec![
+                    text("## ✅ Role XP Multiplier Saved"),
+                    divider(),
+                    text(format!(
+                        "Members with <@&{}> now earn **`{:.2}×`** passive XP (highest matching role wins).",
+                        role.id.get(),
+                        saved.multiplier
+                    )),
+                ],
+            )];
+            send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        }
+        XpMultiplierAction::Remove => {
+            let Some(role) = role else {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content("Please pick a `role` whose multiplier you want to remove.")
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            };
+            let removed = db::xp_ledger::delete_role_multiplier(
+                &ctx.data().pool,
+                guild_id.get(),
+                role.id.get(),
+            )
+            .await?;
+            if removed {
+                let _ = db::moderation::record_action(
+                    &ctx.data().pool,
+                    guild_id.get(),
+                    "config_updated",
+                    None,
+                    None,
+                    ctx.author().id.get(),
+                    &format!(
+                        "Removed XP multiplier for role @{} ({})",
+                        role.name,
+                        role.id.get()
+                    ),
+                )
+                .await;
+                let actor_name = invoker_display_name(ctx).await;
+                let log_card = ModLogCard::new(
+                    "⚡ Role XP Multiplier Removed",
+                    Color::from_rgb(99, 102, 241),
+                )
+                .field(
+                    "Admin",
+                    format!("{actor_name} (<@{}>)", ctx.author().id.get()),
+                )
+                .field("Role", format!("<@&{}>", role.id.get()));
+                send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+            }
+            let msg = if removed {
+                format!("✅ Removed the XP multiplier for <@&{}>.", role.id.get())
+            } else {
+                format!(
+                    "ℹ️ <@&{}> didn't have a custom XP multiplier.",
+                    role.id.get()
+                )
+            };
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(msg)
+                    .ephemeral(true)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Inspect a member's immutable XP ledger history and today's UTC daily cap usage (Admin)
+#[poise::command(slash_command, guild_only, rename = "ledger")]
+pub async fn xp_ledger(
+    ctx: BotContext<'_>,
+    #[description = "Member whose XP ledger to inspect"] user: User,
+    #[description = "Number of recent entries to display (1-25, default 15)"]
+    #[min = 1]
+    #[max = 25]
+    limit: Option<i64>,
+) -> Result<(), BotError> {
+    if !is_admin_or_owner(ctx).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Only admins can inspect the XP ledger.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+
+    ctx.defer_ephemeral().await?;
+    let take = limit.unwrap_or(15).clamp(1, 25);
+    let now = Utc::now();
+    let (rows, total) = db::xp_ledger::list_xp_ledger(
+        &ctx.data().pool,
+        guild_id.get(),
+        Some(user.id.get()),
+        None,
+        take,
+        0,
+    )
+    .await?;
+    let usage = db::xp_ledger::get_member_daily_xp_usage(
+        &ctx.data().pool,
+        guild_id.get(),
+        user.id.get(),
+        now,
+    )
+    .await?;
+    let profile = db::levels::get_user(&ctx.data().pool, user.id.get(), guild_id.get()).await?;
+    let target_name = resolve_target_name(ctx, guild_id, &user).await;
+
+    let cap_fmt = |used: i64, cap: i64| -> String {
+        if cap <= 0 {
+            format!("`{}` / ∞", format_with_commas(used))
+        } else {
+            format!(
+                "`{}` / `{}`",
+                format_with_commas(used),
+                format_with_commas(cap)
+            )
+        }
+    };
+
+    let summary = format!(
+        "**Total:** `{}` XP (Lv {}) · **Ledger Entries:** {}\n**UTC Daily Caps ({}):** Msg {} · Voice {} · React {} · Admin {}",
+        format_with_commas(profile.as_ref().map(|p| p.xp).unwrap_or(0)),
+        profile.as_ref().map(|p| p.level).unwrap_or(1),
+        format_with_commas(total),
+        usage.utc_date,
+        cap_fmt(usage.message_used, usage.message_cap),
+        cap_fmt(usage.voice_used, usage.voice_cap),
+        cap_fmt(usage.reaction_used, usage.reaction_cap),
+        cap_fmt(usage.admin_used, usage.admin_cap),
+    );
+
+    let history_body = if rows.is_empty() {
+        "*No ledger entries recorded for this member yet.*".to_string()
+    } else {
+        rows.iter()
+            .map(|r| {
+                let sign = if r.amount >= 0 { "+" } else { "" };
+                let ts = chrono::DateTime::parse_from_rfc3339(&r.created_at)
+                    .map(|dt| format!("<t:{}:R>", dt.timestamp()))
+                    .unwrap_or_else(|_| r.created_at.clone());
+                let reason = crate::serde_snowflake::truncate_chars(&r.reason, 80);
+                format!(
+                    "• **`{sign}{}` XP** · `{}` · {ts} — {}",
+                    format_with_commas(r.amount),
+                    r.source,
+                    if reason.is_empty() { "—" } else { &reason }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let card = vec![container(
+        Color::from_rgb(99, 102, 241),
+        vec![
+            text(format!("## 📒 XP Ledger — {target_name}")),
+            divider(),
+            text(safe_v2_text(&summary, 1_000)),
+            divider(),
+            text(safe_v2_text(&history_body, 2_800)),
+            text(
+                "-# Append-only audit log · Full filterable ledger & CSV export available in the Staff Dashboard.",
+            ),
+        ],
+    )];
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }

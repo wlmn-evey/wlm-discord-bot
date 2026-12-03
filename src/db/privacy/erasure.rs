@@ -98,6 +98,18 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Right to erasure",
         ),
         step(
+            "xp_ledger",
+            "XP Ledger History",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM xp_ledger WHERE user_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
             "activity",
             "Message Activity Counts",
             "hard_delete",
@@ -472,6 +484,19 @@ pub(crate) async fn execute_member_erasure_in_tx(
             .execute(&mut **tx)
             .await?
             .rows_affected() as i64;
+
+    // Authorize GDPR erasure purge on the append-only xp_ledger strictly for this transaction.
+    sqlx::query("SET LOCAL wlm.allow_xp_ledger_purge = 'on'")
+        .execute(&mut **tx)
+        .await?;
+    let del_xp_ledger = sqlx::query("DELETE FROM xp_ledger WHERE user_id = $1")
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected() as i64;
+    sqlx::query("SET LOCAL wlm.allow_xp_ledger_purge = 'off'")
+        .execute(&mut **tx)
+        .await?;
 
     let del_activity = sqlx::query("DELETE FROM activity WHERE user_id = $1")
         .bind(uid)
@@ -857,6 +882,13 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "Level Milestone Bonus Coin Claims",
             "hard_delete",
             del_level_coin_claims,
+            "Right to erasure",
+        ),
+        step(
+            "xp_ledger",
+            "XP Ledger History",
+            "hard_delete",
+            del_xp_ledger,
             "Right to erasure",
         ),
         step(

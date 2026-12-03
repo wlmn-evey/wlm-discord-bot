@@ -531,6 +531,23 @@ pub async fn xp_settings(
         .as_ref()
         .map(|s| s.level_up_overflow_only)
         .unwrap_or(false);
+    let xp_cfg = db::xp_ledger::get_xp_settings(&ctx.data().pool, guild_id.get())
+        .await
+        .unwrap_or_else(|_| db::xp_ledger::XpSettingsRow::defaults_for(guild_id.get()));
+    let multiplier_count = db::xp_ledger::list_role_multipliers(&ctx.data().pool, guild_id.get())
+        .await
+        .map(|rows| rows.len())
+        .unwrap_or(0);
+    let excluded_roles_count = xp_cfg.excluded_roles().len();
+
+    let cap_str = |cap: i64| -> String {
+        if cap <= 0 {
+            "unlimited".to_string()
+        } else {
+            format!("{cap} XP/UTC day")
+        }
+    };
+
     let ch_line = final_ch
         .map(|id| format!("<#{id}>"))
         .unwrap_or_else(|| "Same channel where the member chats".to_string());
@@ -544,17 +561,54 @@ pub async fn xp_settings(
     } else {
         "## ✨ Current Leveling Settings"
     };
+    let msg_line = if xp_cfg.message_xp_enabled {
+        format!(
+            "On ({}–{} XP, {}s cooldown, min {} chars, cap {})",
+            xp_cfg.message_xp_min,
+            xp_cfg.message_xp_max,
+            xp_cfg.message_cooldown_seconds,
+            xp_cfg.message_min_length,
+            cap_str(xp_cfg.message_daily_cap),
+        )
+    } else {
+        "Off".to_string()
+    };
+    let voice_line = if xp_cfg.voice_xp_enabled {
+        format!(
+            "On ({} XP / {}m, min {} humans, cap {})",
+            xp_cfg.voice_xp_per_interval,
+            xp_cfg.voice_interval_minutes,
+            xp_cfg.voice_min_channel_members,
+            cap_str(xp_cfg.voice_daily_cap),
+        )
+    } else {
+        "Off".to_string()
+    };
+    let react_line = if xp_cfg.reaction_xp_enabled {
+        format!(
+            "On ({}–{} XP, {}s cooldown, cap {})",
+            xp_cfg.reaction_xp_min,
+            xp_cfg.reaction_xp_max,
+            xp_cfg.reaction_cooldown_seconds,
+            cap_str(xp_cfg.reaction_daily_cap),
+        )
+    } else {
+        "Off".to_string()
+    };
     let card = vec![container(
         Color::from_rgb(99, 102, 241),
         vec![
             text(heading),
             divider(),
             text(format!(
-                "• **Level-Up Announcements:** {}\n• **Announcement Channel:** {ch_line}\n• **Adaptive Overflow Mode:** {overflow_line}",
-                if final_ann { "On" } else { "Off" }
+                "• **Level-Up Announcements:** {}\n• **Announcement Channel:** {ch_line}\n• **Adaptive Overflow Mode:** {overflow_line}\n• **Message XP:** {msg_line}\n• **Voice XP:** {voice_line}\n• **Reaction XP:** {react_line}\n• **Admin Award Cap:** {} XP/member/UTC day\n• **Role Multipliers:** {} configured · **Excluded Roles:** {}",
+                if final_ann { "On" } else { "Off" },
+                xp_cfg.admin_daily_award_cap,
+                multiplier_count,
+                excluded_roles_count,
             )),
             text(
-                "-# Use `/xp exclude` for no-XP channels · `/xp rewards` for level milestone roles.",
+                "-# Use `/xp exclude` for no-XP channels · `/xp multipliers` for role multipliers · `/xp ledger` for audit history · Staff Dashboard for full XP engine tuning.",
             ),
         ],
     )];

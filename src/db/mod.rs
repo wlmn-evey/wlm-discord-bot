@@ -21,6 +21,7 @@ pub mod settings;
 pub mod suggestions;
 pub mod tomato;
 pub mod warnings;
+pub mod xp_ledger;
 
 use std::path::Path;
 use std::str::FromStr;
@@ -153,6 +154,10 @@ const BACKUP_TABLES: &[&str] = &[
     "profile_birthday_settings",
     "member_profiles",
     "birthday_announcement_log",
+    "xp_ledger",
+    "xp_settings",
+    "xp_role_multipliers",
+    "xp_guild_reset_tokens",
 ];
 
 pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {
