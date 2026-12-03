@@ -72,7 +72,15 @@ function MemberTable({
 }) {
   const members = data?.members || [];
   const canBulkSelect = canModerate || canManageWelcomeWagon;
-  const selectableOnPage = members.filter((m) => !m.is_bot);
+  const isRowSelectable = (m) => {
+    if (m.is_bot) return false;
+    if (canModerate) return true;
+    return (
+      canManageWelcomeWagon &&
+      (m.onboarding_status === 'new_in_town' || m.onboarding_status === 'ready_to_graduate')
+    );
+  };
+  const selectableOnPage = members.filter(isRowSelectable);
   const allPageSelected =
     selectableOnPage.length > 0 && selectableOnPage.every((m) => selectedIds.includes(m.id));
   const totalFiltered = data?.filtered_count ?? 0;
@@ -115,10 +123,15 @@ function MemberTable({
                   <th className="py-3 pl-4 pr-2 w-8">
                     <input
                       type="checkbox"
+                      disabled={selectableOnPage.length === 0}
                       checked={allPageSelected}
                       onChange={() => onToggleSelectPage(selectableOnPage.map((m) => m.id))}
-                      aria-label="Select all human members on this page"
-                      className="rounded border-gray-600 bg-gray-900 accent-indigo-500"
+                      aria-label={
+                        canModerate
+                          ? 'Select all human members on this page'
+                          : 'Select all New In Town members on this page'
+                      }
+                      className="rounded border-gray-600 bg-gray-900 accent-indigo-500 disabled:opacity-40"
                     />
                   </th>
                 )}
@@ -154,7 +167,7 @@ function MemberTable({
                   >
                     {canBulkSelect && (
                       <td className="py-3 pl-4 pr-2 align-middle">
-                        {!m.is_bot ? (
+                        {isRowSelectable(m) ? (
                           <input
                             type="checkbox"
                             checked={isSelected}

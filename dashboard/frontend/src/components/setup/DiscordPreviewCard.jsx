@@ -1,108 +1,14 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircleIcon,
   ExclamationTriangleIcon,
   LightBulbIcon,
   ShieldCheckIcon,
 } from '@heroicons/react/24/outline';
+import { apiFetch } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { pluralize } from '../../utils/format';
 import { SETUP_STEPS, evaluateStepReadiness } from './setupSteps';
-
-const MULTI_SET_SEP_RE =
-  /\s*[,&|;+·•]\s*(?:(?:and|or)\b\s*)?|\s+[-–—]\s+|\s+(?:and|or)\s+/i;
-
-const STANDALONE_PRONOUN_KEYWORDS = new Set(['any', 'none']);
-
-function isStandalonePronounKeyword(part) {
-  return STANDALONE_PRONOUN_KEYWORDS.has(part.trim().toLowerCase());
-}
-
-function splitPreviewPronounSets(interior) {
-  const trimmed = interior.trim();
-  if (!trimmed) return null;
-  if (MULTI_SET_SEP_RE.test(trimmed)) {
-    const parts = trimmed.split(MULTI_SET_SEP_RE).map((p) => p.trim());
-    return parts.length >= 2 && parts.every(Boolean) ? parts : null;
-  }
-  const normalizedSlashes = trimmed.replace(/\s*\/\s*/g, '/');
-  const wsParts = normalizedSlashes.split(/\s+/).filter(Boolean);
-  return wsParts.length >= 2 && wsParts.every((p) => p.includes('/')) ? wsParts : null;
-}
-
-function rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, part, source, flags) {
-  const globalRe = new RegExp(source, flags.includes('g') ? flags : `${flags}g`);
-  const candidate = `${prefix}${open}${part}${close}${suffix}`;
-  const subEnd = subStart + open.length + part.length + close.length;
-  globalRe.lastIndex = 0;
-  let m;
-  while ((m = globalRe.exec(candidate)) !== null) {
-    const mEnd = m.index + m[0].length;
-    if (m.index < subEnd && mEnd > subStart) return true;
-    if (m[0].length === 0) globalRe.lastIndex += 1;
-  }
-  return false;
-}
-
-function partMatchesAtSpan(prefix, suffix, subStart, open, close, part, source, flags) {
-  if (rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, part, source, flags)) {
-    return true;
-  }
-  if (isStandalonePronounKeyword(part)) {
-    return (
-      rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, 'any', source, flags) ||
-      rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, 'Any', source, flags) ||
-      rawPartMatchesAtSpan(prefix, suffix, subStart, open, close, 'zzz/qqq', source, flags)
-    );
-  }
-  return false;
-}
-
-function evaluateClientPatternPreview(pattern, sample) {
-  if (!pattern?.trim()) return 'unknown';
-  try {
-    let source = pattern;
-    let flags = '';
-    if (source.startsWith('(?i)')) {
-      source = source.slice(4);
-      flags = 'i';
-    }
-    const re = new RegExp(source, flags);
-    if (re.test(sample)) return 'match';
-
-    // Mirror backend policy compliance: check delimited (...) or [...] groups for standalone
-    // `any`/`none` tags or multiple pronoun sets whose individual items satisfy the pattern.
-    const groupRe = /(\([^()]*\)|\[[^[\]]*\])/g;
-    let match;
-    while ((match = groupRe.exec(sample)) !== null) {
-      const full = match[0];
-      const open = full[0];
-      const close = full[full.length - 1];
-      const interior = full.slice(1, -1).trim();
-      if (!interior) continue;
-      const prefix = sample.slice(0, match.index);
-      const suffix = sample.slice(match.index + full.length);
-      const parts = splitPreviewPronounSets(interior);
-      if (parts) {
-        if (
-          parts.every((part) =>
-            partMatchesAtSpan(prefix, suffix, match.index, open, close, part, source, flags)
-          )
-        ) {
-          return 'match';
-        }
-      } else if (
-        isStandalonePronounKeyword(interior) &&
-        partMatchesAtSpan(prefix, suffix, match.index, open, close, interior, source, flags)
-      ) {
-        return 'match';
-      }
-    }
-    return 'fail';
-  } catch {
-    return 'unknown';
-  }
-}
 
 function DiscordFrame({ channelName, accentColor = '#5865f2', children }) {
   return (
@@ -145,12 +51,54 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
   const step = SETUP_STEPS.find((s) => s.id === activeStepId) || SETUP_STEPS[0];
   const readiness = evaluateStepReadiness(step.id, form, config, guildMeta);
 
+  // Evaluate pronoun pattern preview strictly on the server (Rust linear-time regex crate)
+  // with debounce and ONLY while viewing the Onboarding step to prevent client-side ReDoS.
+  const [sampleMatchState, setSampleMatchState] = useState('idle'); // 'idle' | 'checking' | 'match' | 'fail' | 'invalid'
+
+  useEffect(() => {
+    if (step.id !== 'onboarding') return undefined;
+    const pattern = (form.pronoun_regex || '').trim();
+    const nick = (sampleNick || '').trim();
+    if (!pattern || !nick) {
+      setSampleMatchState('idle');
+      return undefined;
+    }
+
+    let cancelled = false;
+    setSampleMatchState('checking');
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await apiFetch('/api/config/test-pronoun-regex', {
+          method: 'POST',
+          body: JSON.stringify({
+            pattern,
+            sample_nicknames: [nick],
+            dry_run_guild: false,
+          }),
+        });
+        if (cancelled) return;
+        if (!res.valid) {
+          setSampleMatchState('invalid');
+        } else {
+          const hit = res.sample_results?.[0]?.matches;
+          setSampleMatchState(hit ? 'match' : 'fail');
+        }
+      } catch {
+        if (!cancelled) setSampleMatchState('idle');
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [step.id, form.pronoun_regex, sampleNick]);
+
   const channelLabel = (cid, fallback) => {
     const ch = guildMeta.getChannel(cid);
     return ch ? ch.name : fallback;
   };
 
-  const sampleMatchState = evaluateClientPatternPreview(form.pronoun_regex, sampleNick);
   const thresholdNum = Math.max(1, Number(form.welcome_graduation_threshold) || 50);
 
   return (
@@ -217,10 +165,14 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
               </div>
               <div className="mt-2 pt-2 border-t border-[#3f4147] text-[11px] flex items-center justify-between gap-2">
                 <span className="text-gray-400 truncate">Sample check: {sampleNick}</span>
-                {sampleMatchState === 'match' ? (
+                {sampleMatchState === 'checking' ? (
+                  <span className="text-gray-400 font-medium shrink-0">Checking...</span>
+                ) : sampleMatchState === 'match' ? (
                   <span className="text-emerald-400 font-semibold shrink-0">✓ Matches</span>
                 ) : sampleMatchState === 'fail' ? (
                   <span className="text-red-400 font-semibold shrink-0">✗ Would fail</span>
+                ) : sampleMatchState === 'invalid' ? (
+                  <span className="text-amber-300 font-semibold shrink-0">Invalid pattern</span>
                 ) : (
                   <span className="text-indigo-300 font-medium shrink-0">Click Test to check</span>
                 )}
@@ -339,7 +291,14 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
           )}
 
           {step.id === 'sam' && (
-            <DiscordFrame channelName="staff-health-check" accentColor="#10b981">
+            <DiscordFrame
+              channelName={
+                form.sam_report_channel_id
+                  ? channelLabel(form.sam_report_channel_id, 'channel-health-digest')
+                  : 'digest-channel-not-set'
+              }
+              accentColor="#10b981"
+            >
               <p className="text-sm font-bold text-white">🛡️ Channel Health Summary</p>
               <p className="text-gray-300">
                 Skipping{' '}
@@ -357,6 +316,13 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
                 <p className="text-amber-300">⚠️ #book-club · 85/100 (missing pins, quiet)</p>
                 <p className="text-gray-400">🚫 Skipped channels won&apos;t appear here</p>
               </div>
+              <p className="text-[11px] text-gray-400 pt-1">
+                {form.sam_digest_cadence && form.sam_digest_cadence !== 'off'
+                  ? form.sam_report_channel_id
+                    ? `Automated digest (${form.sam_digest_cadence.replace('_', ' ')}) posts to #${channelLabel(form.sam_report_channel_id, 'digest')}.`
+                    : `Digest schedule is "${form.sam_digest_cadence.replace('_', ' ')}" — pick a Digest Channel to enable posting.`
+                  : 'Automated digest posts are off (reports still update in the dashboard).'}
+              </p>
             </DiscordFrame>
           )}
 
@@ -364,13 +330,13 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
             <div className="rounded-lg bg-gray-900/80 border border-gray-700 p-3.5 space-y-2 text-xs">
               <p className="font-semibold text-white">Dashboard Access Quick Reference</p>
               <p className="text-gray-300">
-                • <strong className="text-emerald-300">Welcome Wagon:</strong> Overview, Welcome Wagon, Channel Health &amp; Community
+                • <strong className="text-emerald-300">Welcome Wagon:</strong> Overview, Members (view &amp; graduate New In Town), Welcome Wagon, Channel Health, Community Q&amp;A (view), Suggestion Box (view), Community &amp; Games, Goose Events (view), and Roles &amp; Permissions (read-only)
               </p>
               <p className="text-gray-300">
-                • <strong className="text-amber-300">Moderators:</strong> Overview, Flags, Dossiers, Notes, Timeouts, Locks, Channel Health &amp; Community
+                • <strong className="text-amber-300">Moderators:</strong> Everything above (except Welcome Wagon unless also assigned), plus Member Dossiers &amp; Bulk Roles, Flags &amp; Moderation, Automod &amp; Raid Shield, Ask a Mod, and Q&amp;A / Suggestion Box moderation
               </p>
               <p className="text-gray-300">
-                • <strong className="text-indigo-300">Admins:</strong> Full access to every tab, plus Setup, Sessions, Commands &amp; Backups
+                • <strong className="text-indigo-300">Admins:</strong> Full access to every section, plus Supporters &amp; Donations, Privacy &amp; Data Requests, Roles &amp; Permissions editing, Goose/Q&amp;A/Suggestion settings, XP/Tomato adjustments, Setup &amp; Settings, Sessions, Commands &amp; Backups
               </p>
             </div>
           )}

@@ -7,21 +7,27 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
 import TimeDisplay from '../TimeDisplay';
+import { useModalEscape } from '../modalStack';
 
 function SamChannelDrawer({ report, onClose }) {
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [historyError, setHistoryError] = useState(null);
 
   useEffect(() => {
     if (!report) return undefined;
     let cancelled = false;
     setLoading(true);
+    setHistoryError(null);
     apiFetch(`/api/sam/channels/${encodeURIComponent(report.channel_id)}/history?limit=15`)
       .then((res) => {
         if (!cancelled) setHistory(res.history || []);
       })
-      .catch(() => {
-        if (!cancelled) setHistory([]);
+      .catch((err) => {
+        if (!cancelled) {
+          setHistory([]);
+          setHistoryError(err.message || 'Could not load channel check history.');
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -31,14 +37,7 @@ function SamChannelDrawer({ report, onClose }) {
     };
   }, [report]);
 
-  useEffect(() => {
-    if (!report) return undefined;
-    const onKey = (e) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [report, onClose]);
+  useModalEscape(Boolean(report), onClose, false);
 
   if (!report) return null;
 
@@ -155,6 +154,10 @@ function SamChannelDrawer({ report, onClose }) {
             </h4>
             {loading ? (
               <p className="text-xs text-gray-400">Loading history...</p>
+            ) : historyError ? (
+              <p className="text-xs text-red-300 rounded-lg bg-red-950/40 border border-red-700/60 px-3 py-2">
+                Couldn&apos;t load earlier checks: {historyError}
+              </p>
             ) : history.length === 0 ? (
               <p className="text-xs text-gray-500">No earlier checks recorded for this channel yet.</p>
             ) : (

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   SparklesIcon,
@@ -27,10 +27,13 @@ const TOMATO_CATEGORIES = [
 function Community({ user }) {
   const toast = useToast();
   const { openDossier, refreshTick } = useDossier();
-  const canModerate = !user?.capabilities || user.capabilities.is_admin || user.capabilities.is_moderator;
-  const isAdmin = !user?.capabilities || user.capabilities.is_admin;
+  const canModerate = Boolean(
+    user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
+  );
+  const isAdmin = Boolean(user?.capabilities && user.capabilities.is_admin);
 
   const [data, setData] = useState(null);
+  const dataRef = useRef(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
@@ -46,10 +49,13 @@ function Community({ user }) {
 
   const loadStats = useCallback(
     async (isRefresh = false) => {
+      const hasData = Boolean(dataRef.current);
       try {
-        if (isRefresh) setRefreshing(true);
-        else setLoading(true);
-        setError(null);
+        if (isRefresh && hasData) setRefreshing(true);
+        else {
+          setLoading(true);
+          setError(null);
+        }
         const params = new URLSearchParams({
           xp_limit: String(XP_PAGE_SIZE),
           xp_offset: String(xpOffset),
@@ -57,9 +63,18 @@ function Community({ user }) {
           tomato_category: tomatoCategory,
         });
         const res = await apiFetch(`/api/community/stats?${params.toString()}`);
+        const totalRanked = res.total_ranked_users || 0;
+        if (xpOffset > 0 && (totalRanked === 0 || xpOffset >= totalRanked)) {
+          const clampedOffset =
+            totalRanked === 0 ? 0 : Math.floor((totalRanked - 1) / XP_PAGE_SIZE) * XP_PAGE_SIZE;
+          setXpOffset(clampedOffset);
+          return;
+        }
+        dataRef.current = res;
         setData(res);
+        setError(null);
       } catch (err) {
-        if (isRefresh) toast.error(err.message);
+        if (isRefresh && hasData) toast.error(err.message);
         else setError(err.message);
       } finally {
         setLoading(false);
@@ -70,9 +85,8 @@ function Community({ user }) {
   );
 
   useEffect(() => {
-    loadStats(Boolean(data));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [xpOffset, tomatoCategory, refreshTick]);
+    loadStats(Boolean(dataRef.current));
+  }, [xpOffset, tomatoCategory, refreshTick, loadStats]);
 
   const handleSaveXp = async () => {
     if (!xpTarget) return;
@@ -404,7 +418,10 @@ function Community({ user }) {
         busy={xpBusy}
         confirmDisabled={
           xpAction !== 'reset' &&
-          (xpAmount === '' || Number.isNaN(Number(xpAmount)) || (xpAction === 'add' && Number(xpAmount) === 0))
+          (xpAmount === '' ||
+            Number.isNaN(Number(xpAmount)) ||
+            (xpAction === 'add' && Number(xpAmount) === 0) ||
+            (xpAction === 'set' && Number(xpAmount) < 0))
         }
         onConfirm={handleSaveXp}
         onCancel={() => setXpTarget(null)}
@@ -434,6 +451,7 @@ function Community({ user }) {
           {xpAction !== 'reset' && (
             <input
               type="number"
+              min={xpAction === 'set' ? 0 : undefined}
               aria-label="XP amount"
               value={xpAmount}
               onChange={(e) => setXpAmount(e.target.value)}

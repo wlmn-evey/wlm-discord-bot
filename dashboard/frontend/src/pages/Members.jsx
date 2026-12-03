@@ -31,8 +31,8 @@ function Members({ user }) {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const caps = user?.capabilities;
-  const canModerate = !caps || caps.is_admin || caps.is_moderator;
-  const canManageWelcomeWagon = !caps || caps.is_admin || caps.is_welcome_wagon;
+  const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
+  const canManageWelcomeWagon = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
 
   // Query & filter state (initialized from URL search params for deep-linking)
   const [search, setSearch] = useState(() => searchParams.get('q') || '');
@@ -109,6 +109,11 @@ function Members({ user }) {
         const params = buildFilterParams(true);
         const data = await apiFetch(`/api/members/directory?${params.toString()}`);
         if (!isCancelled()) {
+          const totalFiltered = data.filtered_count ?? 0;
+          if (offset > 0 && (totalFiltered === 0 || offset >= totalFiltered)) {
+            setOffset(totalFiltered === 0 ? 0 : Math.floor((totalFiltered - 1) / pageSize) * pageSize);
+            return;
+          }
           setDirectory(data);
           // Cache loaded member summaries so bulk actions know onboarding state across pages
           setSelectedCache((prev) => {
@@ -123,7 +128,7 @@ function Members({ user }) {
         if (!isCancelled()) setLoadingDir(false);
       }
     },
-    [buildFilterParams]
+    [buildFilterParams, offset, pageSize]
   );
 
   // Load stats on mount & after mutations
@@ -181,6 +186,7 @@ function Members({ user }) {
     setSort('display_name');
     setDir('asc');
     setOffset(0);
+    setSelectedIds([]);
   };
 
   const handleSortChange = (nextSort) => {
@@ -192,11 +198,13 @@ function Members({ user }) {
   const handleQuickFilter = (nextStatus) => {
     setStatus(nextStatus);
     setOffset(0);
+    setSelectedIds([]);
   };
 
   const handleSelectRole = (nextRoleId) => {
     setRoleId(nextRoleId);
     setOffset(0);
+    setSelectedIds([]);
   };
 
   const handleToggleSelect = (id) => {
@@ -276,7 +284,6 @@ function Members({ user }) {
       setBulkRoleOpen(false);
       setSelectedIds([]);
       notifyMutation();
-      await refreshAll();
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -288,6 +295,7 @@ function Members({ user }) {
     if (!gradModalMembers.length) return;
     try {
       setActionBusy(true);
+      const graduatedIds = gradModalMembers.map((m) => m.id);
       if (gradModalMembers.length === 1) {
         const m = gradModalMembers[0];
         const res = await apiFetch(`/api/welcome-wagon/graduate/${encodeURIComponent(m.id)}`, {
@@ -303,7 +311,7 @@ function Members({ user }) {
         const res = await apiFetch('/api/welcome-wagon/graduate/batch', {
           method: 'POST',
           body: JSON.stringify({
-            user_ids: gradModalMembers.map((m) => m.id),
+            user_ids: graduatedIds,
             announce,
             channel_id: channelId,
           }),
@@ -321,11 +329,17 @@ function Members({ user }) {
         } else {
           toast.success(`Batch graduation complete: ${parts.join(', ')}.`);
         }
-        setSelectedIds([]);
       }
+      setSelectedIds((prev) => prev.filter((id) => !graduatedIds.includes(id)));
+      setSelectedCache((prev) => {
+        const next = { ...prev };
+        for (const id of graduatedIds) {
+          delete next[id];
+        }
+        return next;
+      });
       setGradModalMembers([]);
       notifyMutation();
-      await refreshAll();
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -352,7 +366,6 @@ function Members({ user }) {
       }
       setApproveTarget(null);
       notifyMutation();
-      await refreshAll();
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -379,7 +392,6 @@ function Members({ user }) {
       );
       setIssueWarnOpen(false);
       notifyMutation();
-      await refreshAll();
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -439,6 +451,7 @@ function Members({ user }) {
           onSearchChange={(val) => {
             setSearch(val);
             setOffset(0);
+            setSelectedIds([]);
           }}
           status={status}
           onStatusChange={handleQuickFilter}
@@ -448,11 +461,13 @@ function Members({ user }) {
           onPresenceChange={(val) => {
             setPresence(val);
             setOffset(0);
+            setSelectedIds([]);
           }}
           includeBots={includeBots}
           onIncludeBotsChange={(val) => {
             setIncludeBots(val);
             setOffset(0);
+            setSelectedIds([]);
           }}
           sort={sort}
           onSortChange={handleSortChange}

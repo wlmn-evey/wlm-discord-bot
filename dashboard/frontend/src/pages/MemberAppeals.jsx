@@ -18,36 +18,71 @@ const APPEAL_BADGES = {
   overturned: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
 };
 
+const AUTH_ERROR_MESSAGES = {
+  cancelled: 'Discord sign-in was cancelled.',
+  oauth_failed: 'Discord sign-in failed or timed out. Please try again.',
+  discord_unavailable: 'Discord was temporarily unavailable while verifying your account. Please try again.',
+  unauthorized: 'Could not verify your Discord account. Please try signing in again.',
+};
+
 export default function MemberAppeals() {
   const toast = useToast();
   const [loading, setLoading] = useState(true);
   const [member, setMember] = useState(null);
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
+  const [authErrorParam] = useState(() =>
+    new URLSearchParams(window.location.search).get('auth_error')
+  );
 
   const [selectedCase, setSelectedCase] = useState(null);
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('auth_error')) {
+      params.delete('auth_error');
+      const next = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`
+      );
+    }
+  }, []);
+
+  const resetSessionState = useCallback(() => {
+    setMember(null);
+    setData(null);
+    setSelectedCase(null);
+    setReason('');
     setError(null);
+  }, []);
+
+  const loadAll = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const me = await apiFetch('/api/member/me', { suppressUnauthorized: true });
       setMember(me);
       const res = await apiFetch('/api/member/appeals', { suppressUnauthorized: true });
       setData(res);
+      setError(null);
     } catch (err) {
       if (err.status === 401 || err.status === 403) {
-        setMember(null);
-        setData(null);
-      } else {
+        resetSessionState();
+      } else if (!silent) {
         setError(err.message || 'Could not load your moderation appeals right now.');
+      } else {
+        toast.error(err.message || 'Could not refresh your moderation appeals.');
       }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }, []);
+  }, [resetSessionState, toast]);
 
   useEffect(() => {
     document.title = 'Moderation Appeals · WLM Community';
@@ -56,7 +91,7 @@ export default function MemberAppeals() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!selectedCase) return;
+    if (!selectedCase || submitting) return;
     if (reason.trim().length < 10) {
       toast.error('Please write at least 10 characters explaining your appeal.');
       return;
@@ -74,9 +109,14 @@ export default function MemberAppeals() {
       toast.success(`Appeal submitted for Case #${selectedCase.id}.`);
       setSelectedCase(null);
       setReason('');
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
-      toast.error(err.message || 'Could not submit your appeal.');
+      if (err.status === 401) {
+        resetSessionState();
+        toast.warning('Your session expired. Please sign in with Discord again.');
+      } else {
+        toast.error(err.message || 'Could not submit your appeal.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -85,8 +125,7 @@ export default function MemberAppeals() {
   const handleSignOut = async () => {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
-      setMember(null);
-      setData(null);
+      resetSessionState();
     } catch (err) {
       toast.error(err.message || 'Could not sign out.');
     }
@@ -137,6 +176,12 @@ export default function MemberAppeals() {
               </div>
             )}
           </div>
+
+          {authErrorParam && !member && (
+            <div className="p-3.5 rounded-xl bg-amber-900/40 border border-amber-600/60 text-amber-200 text-sm">
+              {AUTH_ERROR_MESSAGES[authErrorParam] || 'Discord sign-in could not be completed. Please try again.'}
+            </div>
+          )}
 
           {loading ? (
             <div className="py-12 text-center text-gray-400 text-sm">Loading your appeal records...</div>
@@ -297,8 +342,19 @@ export default function MemberAppeals() {
                             </div>
                           )}
                           <p className="text-xs text-gray-400">
-                            Submitted <TimeDisplay value={a.created_at} /> · Review window ends{' '}
-                            <TimeDisplay value={a.timeout_at} mode="local" />
+                            Submitted <TimeDisplay value={a.created_at} />
+                            {a.status === 'pending' && a.timeout_at && (
+                              <>
+                                {' · '}Review window ends{' '}
+                                <TimeDisplay value={a.timeout_at} mode="local" />
+                              </>
+                            )}
+                            {a.status !== 'pending' && a.resolved_at && (
+                              <>
+                                {' · '}Reviewed{' '}
+                                <TimeDisplay value={a.resolved_at} mode="local" />
+                              </>
+                            )}
                           </p>
                         </div>
                       ))}

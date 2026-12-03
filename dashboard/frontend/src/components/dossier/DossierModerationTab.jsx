@@ -18,6 +18,20 @@ const TEMP_BAN_OPTIONS = [
   { label: 'Temporary — 30 Days', minutes: '43200' },
 ];
 
+function formatMinutesDuration(minutesRaw) {
+  const mins = Number(minutesRaw);
+  if (!Number.isFinite(mins) || mins <= 0) return '';
+  if (mins % 1440 === 0) {
+    const days = mins / 1440;
+    return `${days} ${days === 1 ? 'day' : 'days'}`;
+  }
+  if (mins % 60 === 0) {
+    const hours = mins / 60;
+    return `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+  }
+  return `${mins.toLocaleString()} ${mins === 1 ? 'minute' : 'minutes'}`;
+}
+
 const TIMEOUT_PRESETS = [
   { label: '10 min', minutes: 10 },
   { label: '1 hour', minutes: 60 },
@@ -80,8 +94,19 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
     };
   }, []);
 
+  const isTemplateAvailable = (tpl) => {
+    if (!tpl) return false;
+    if (tpl.action === 'warn_yellow' || tpl.action === 'warn_red') return true;
+    if (tpl.action === 'timeout') return Boolean(dossier.in_guild && perms.can_timeout);
+    if (tpl.action === 'kick') return Boolean(dossier.in_guild && perms.can_kick);
+    if (tpl.action === 'ban' || tpl.action === 'tempban') return Boolean(!isBanned && perms.can_ban);
+    return false;
+  };
+
+  const availableTemplates = templates.filter(isTemplateAvailable);
+
   const applyTemplate = (tplId) => {
-    const tpl = templates.find((t) => String(t.id) === String(tplId));
+    const tpl = availableTemplates.find((t) => String(t.id) === String(tplId));
     if (!tpl) return;
     if (tpl.action === 'warn_yellow' || tpl.action === 'warn_red') {
       setSeverity(tpl.action === 'warn_red' ? 'red' : 'yellow');
@@ -102,6 +127,10 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
     }
     toast.info(`Applied template "${tpl.name}".`);
   };
+
+  const isCustomTempBan =
+    Boolean(tempBanMinutes) && !TEMP_BAN_OPTIONS.some((opt) => opt.minutes === tempBanMinutes);
+  const tempBanDurationText = formatMinutesDuration(tempBanMinutes);
 
   // Unban form
   const [unbanReason, setUnbanReason] = useState('');
@@ -275,7 +304,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
             </div>
           </div>
         )}
-      {templates.length > 0 && (
+      {availableTemplates.length > 0 && (
         <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-3 flex items-center gap-2">
           <label htmlFor="dossier-template-fill" className="text-xs text-gray-400 shrink-0">
             Quick template:
@@ -290,7 +319,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
             className="flex-1 rounded-lg bg-gray-800 border border-gray-600 px-2.5 py-1.5 text-xs text-white"
           >
             <option value="">Choose a reason template to prefill...</option>
-            {templates.map((t) => (
+            {availableTemplates.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.name} ({t.action})
               </option>
@@ -583,6 +612,11 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                       {opt.label}
                     </option>
                   ))}
+                  {isCustomTempBan && (
+                    <option value={tempBanMinutes}>
+                      Temporary — {tempBanDurationText} (from template)
+                    </option>
+                  )}
                 </select>
               </div>
               <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
@@ -613,7 +647,11 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                 disabled={busy || !banReason.trim()}
                 className="w-full py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-500 text-white disabled:opacity-50"
               >
-                {softban ? `Softban ${displayName}` : `Ban ${displayName}`}
+                {softban
+                  ? `Softban ${displayName}`
+                  : tempBanMinutes
+                    ? `Temporarily Ban ${displayName} (${tempBanDurationText})`
+                    : `Ban ${displayName}`}
               </button>
             </form>
           )}
@@ -634,13 +672,27 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
       <ConfirmDialog
         open={confirmBan}
         variant="danger"
-        title={softban ? `Softban ${displayName}?` : `Ban ${displayName}?`}
+        title={
+          softban
+            ? `Softban ${displayName}?`
+            : tempBanMinutes
+              ? `Temporarily ban ${displayName}?`
+              : `Ban ${displayName}?`
+        }
         description={
           softban
             ? `This will ban and immediately unban ${displayName} to remove them and purge selected messages. Reason: "${banReason.trim()}".`
-            : `This will permanently ban ${displayName} from the server until unbanned by staff. Reason: "${banReason.trim()}".`
+            : tempBanMinutes
+              ? `This will temporarily ban ${displayName} for ${tempBanDurationText} and automatically unban them when it expires. Reason: "${banReason.trim()}".`
+              : `This will permanently ban ${displayName} from the server until unbanned by staff. Reason: "${banReason.trim()}".`
         }
-        confirmLabel={softban ? 'Confirm Softban' : 'Confirm Ban'}
+        confirmLabel={
+          softban
+            ? 'Confirm Softban'
+            : tempBanMinutes
+              ? 'Confirm Temporary Ban'
+              : 'Confirm Permanent Ban'
+        }
         busy={busy}
         onConfirm={executeBan}
         onCancel={() => setConfirmBan(false)}

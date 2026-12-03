@@ -76,6 +76,7 @@ function Header({ status, user, onLogout, onSignedOutEverywhere, onOpenMenu }) {
                   onClick={() => setSessionsOpen(true)}
                   className="inline-flex items-center gap-1 text-xs bg-gray-700/80 hover:bg-gray-700 text-gray-200 px-2.5 py-1.5 rounded-md transition"
                   title="Manage your signed-in browsers"
+                  aria-label="Manage your signed-in browsers"
                 >
                   <ComputerDesktopIcon className="h-4 w-4" aria-hidden="true" />
                   <span className="hidden md:inline">Sessions</span>

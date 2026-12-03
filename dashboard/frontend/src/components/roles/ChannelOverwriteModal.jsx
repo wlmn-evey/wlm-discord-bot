@@ -15,6 +15,8 @@ import {
   roleColorHex,
 } from './permissionDefs';
 import { evaluateChannelCascade } from './permissionCascade';
+import ConfirmDialog from '../ConfirmDialog';
+import { useModalEscape } from '../modalStack';
 
 function stateForBit(allowBits, denyBits, bit) {
   if ((allowBits & bit) !== 0n) return 'allow';
@@ -44,20 +46,15 @@ export default function ChannelOverwriteModal({
   const [allowBits, setAllowBits] = useState(initialAllow);
   const [denyBits, setDenyBits] = useState(initialDeny);
   const [saving, setSaving] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
     setAllowBits(initialAllow);
     setDenyBits(initialDeny);
+    setConfirmReset(false);
   }, [initialAllow, initialDeny, channel?.id, role?.id]);
 
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKey = (e) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  useModalEscape(open, onClose, saving);
 
   // Live cascade evaluation for the current draft overwrite
   const liveCascade = useMemo(() => {
@@ -161,33 +158,45 @@ export default function ChannelOverwriteModal({
   };
 
   const handleSave = async () => {
+    if (saving) return;
     try {
       setSaving(true);
       await onSave(channel.id, role.id, allowBits.toString(), denyBits.toString());
       onClose();
+    } catch {
+      // Parent handler surfaces toast; keep modal open so edits aren't lost.
     } finally {
       setSaving(false);
     }
   };
 
   const handleReset = async () => {
+    if (saving) return;
     try {
       setSaving(true);
       await onReset(channel.id, role.id);
+      setConfirmReset(false);
       onClose();
+    } catch {
+      // Parent handler surfaces toast; keep dialog open so user can retry or cancel.
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Permissions for ${role.name} in ${channel.name}`}
-    >
-      <div className="fixed inset-0 bg-black/70" onClick={onClose} aria-hidden="true" />
+    <>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Permissions for ${role.name} in ${channel.name}`}
+      >
+        <div
+          className="fixed inset-0 bg-black/70"
+          onClick={() => !saving && onClose()}
+          aria-hidden="true"
+        />
       <div className="relative z-10 w-full max-w-2xl max-h-[90vh] flex flex-col bg-gray-900 border border-gray-700 rounded-2xl shadow-2xl overflow-hidden">
         <div className="flex items-start justify-between gap-4 px-5 py-4 bg-gray-800/90 border-b border-gray-700">
           <div className="min-w-0">
@@ -233,8 +242,9 @@ export default function ChannelOverwriteModal({
             )}
             <button
               type="button"
-              onClick={onClose}
-              className="text-gray-400 hover:text-white p-1 rounded-lg"
+              disabled={saving}
+              onClick={() => !saving && onClose()}
+              className="text-gray-400 hover:text-white p-1 rounded-lg disabled:opacity-50"
               aria-label="Close permission inspector"
             >
               <XMarkIcon className="h-5 w-5" />
@@ -463,7 +473,8 @@ export default function ChannelOverwriteModal({
                           type="button"
                           disabled={!editable || saving}
                           onClick={() => setPermState(perm.bit, opt.val)}
-                          title={opt.title}
+                          title={`${opt.title}: ${perm.label}`}
+                          aria-label={`${opt.title} ${perm.label}`}
                           aria-pressed={state === opt.val}
                           className={`w-8 h-7 rounded-md text-xs font-bold transition ${
                             state === opt.val
@@ -488,7 +499,7 @@ export default function ChannelOverwriteModal({
               <button
                 type="button"
                 disabled={saving}
-                onClick={handleReset}
+                onClick={() => setConfirmReset(true)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-900 border border-gray-600 text-gray-200 hover:bg-gray-700 disabled:opacity-50"
               >
                 <ArrowPathIcon className="h-3.5 w-3.5" />
@@ -499,8 +510,9 @@ export default function ChannelOverwriteModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
-              className="px-3.5 py-2 rounded-lg text-sm font-medium bg-gray-700 text-gray-200 hover:bg-gray-600"
+              disabled={saving}
+              onClick={() => !saving && onClose()}
+              className="px-3.5 py-2 rounded-lg text-sm font-medium bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
             >
               Close
             </button>
@@ -517,6 +529,18 @@ export default function ChannelOverwriteModal({
           </div>
         </div>
       </div>
-    </div>
+      </div>
+
+      <ConfirmDialog
+        open={confirmReset}
+        variant="warning"
+        title={`Reset overwrite for ${role.is_everyone ? '@everyone' : `@${role.name}`} in #${channel.name}?`}
+        description="This removes the explicit channel overwrite in Discord so this role inherits permissions from server defaults."
+        confirmLabel="Reset to Inherit"
+        busy={saving}
+        onConfirm={handleReset}
+        onCancel={() => setConfirmReset(false)}
+      />
+    </>
   );
 }

@@ -10,6 +10,8 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import TimeDisplay from '../TimeDisplay';
+import { useModalEscape } from '../modalStack';
+import { safeHttpsUrl } from '../../utils/format';
 import { PUBLIC_STATUS_OPTIONS, categoryLabel } from './constants';
 
 export function SuggestionStatusBadge({ status }) {
@@ -47,18 +49,25 @@ export function SuggestionRejectModal({ suggestion, busy, onCancel, onSubmit }) 
 
   useEffect(() => {
     setReason('');
-  }, [suggestion]);
+  }, [suggestion?.id]);
+
+  useModalEscape(Boolean(suggestion), onCancel, busy);
 
   if (!suggestion) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="sug-reject-title"
     >
-      <div className="bg-gray-900 border border-gray-700 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+      <div
+        className="fixed inset-0 bg-black/70"
+        onClick={() => !busy && onCancel?.()}
+        aria-hidden="true"
+      />
+      <div className="relative z-10 bg-gray-900 border border-gray-700 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h3 id="sug-reject-title" className="text-lg font-semibold text-white">
@@ -68,8 +77,9 @@ export function SuggestionRejectModal({ suggestion, busy, onCancel, onSubmit }) 
           </div>
           <button
             type="button"
-            onClick={onCancel}
-            className="text-gray-400 hover:text-white p-1"
+            disabled={busy}
+            onClick={() => !busy && onCancel?.()}
+            className="text-gray-400 hover:text-white p-1 disabled:opacity-50"
             aria-label="Close modal"
           >
             <XMarkIcon className="h-5 w-5" />
@@ -147,21 +157,29 @@ export function SuggestionDetailModal({
     }
   }, [suggestion]);
 
+  useModalEscape(Boolean(suggestion), onClose, busy);
+
   if (!suggestion) return null;
 
   const isPending = suggestion.status === 'pending';
   const isRejected = suggestion.status === 'rejected';
   const isSelfAuthor =
     currentUserId && String(currentUserId) !== '0' && String(suggestion.author_id) === String(currentUserId);
+  const safeBoardUrl = safeHttpsUrl(suggestion.board_url);
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="sug-detail-title"
     >
-      <div className="bg-gray-900 border border-gray-700 rounded-xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl">
+      <div
+        className="fixed inset-0 bg-black/75"
+        onClick={() => !busy && onClose?.()}
+        aria-hidden="true"
+      />
+      <div className="relative z-10 bg-gray-900 border border-gray-700 rounded-xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl">
         {/* Header */}
         <div className="flex items-start justify-between gap-4 p-5 border-b border-gray-800">
           <div className="min-w-0 space-y-1.5">
@@ -179,23 +197,30 @@ export function SuggestionDetailModal({
               {suggestion.title}
             </h3>
             <div className="flex flex-wrap items-center gap-3 text-xs text-gray-400">
-              <button
-                type="button"
-                onClick={() => onOpenDossier(suggestion.author_id)}
-                className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 font-medium"
-              >
-                <UserCircleIcon className="h-4 w-4" />
-                {suggestion.author_name}
-              </button>
+              {canModerate ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenDossier(suggestion.author_id, suggestion.author_name)}
+                  className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 font-medium"
+                >
+                  <UserCircleIcon className="h-4 w-4" />
+                  {suggestion.author_name}
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-gray-200 font-medium">
+                  <UserCircleIcon className="h-4 w-4" />
+                  {suggestion.author_name}
+                </span>
+              )}
               <span>·</span>
-              <TimeDisplay iso={suggestion.created_at} />
-              {suggestion.board_url && (
+              <TimeDisplay value={suggestion.created_at} />
+              {safeBoardUrl && (
                 <>
                   <span>·</span>
                   <a
-                    href={suggestion.board_url}
+                    href={safeBoardUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200"
                   >
                     View on Discord
@@ -207,8 +232,9 @@ export function SuggestionDetailModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            className="text-gray-400 hover:text-white p-1"
+            disabled={busy}
+            onClick={() => !busy && onClose?.()}
+            className="text-gray-400 hover:text-white p-1 disabled:opacity-50"
             aria-label="Close modal"
           >
             <XMarkIcon className="h-5 w-5" />
@@ -432,8 +458,9 @@ export function SuggestionDetailModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-lg text-sm bg-gray-800 hover:bg-gray-700 text-gray-200"
+            disabled={busy}
+            onClick={() => !busy && onClose?.()}
+            className="px-4 py-2 rounded-lg text-sm bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-50"
           >
             Close
           </button>

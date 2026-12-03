@@ -14,6 +14,14 @@ import { apiFetch, apiUrl } from '../api';
 import { useToast } from '../context/ToastContext';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
+import { safeHttpsUrl } from '../utils/format';
+
+const AUTH_ERROR_MESSAGES = {
+  cancelled: 'Discord sign-in was cancelled.',
+  oauth_failed: 'Discord sign-in failed or timed out. Please try again.',
+  discord_unavailable: 'Discord was temporarily unavailable while verifying your account. Please try again.',
+  unauthorized: 'Could not verify your Discord account. Please try signing in again.',
+};
 
 const LINK_STATUS_BADGES = {
   verified: {
@@ -50,26 +58,58 @@ export default function MemberDonateClaim() {
 
   const [unlinkTarget, setUnlinkTarget] = useState(null);
   const [unlinking, setUnlinking] = useState(false);
+  const [authErrorParam] = useState(() =>
+    new URLSearchParams(window.location.search).get('auth_error')
+  );
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('auth_error')) {
+      params.delete('auth_error');
+      const next = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`
+      );
+    }
+  }, []);
+
+  const resetSessionState = useCallback(() => {
+    setMember(null);
+    setStatusData(null);
+    setEmail('');
+    setCode('');
+    setStep('email');
+    setRequestNotice('');
+    setVerifiedBanner('');
+    setUnlinkTarget(null);
     setError(null);
+  }, []);
+
+  const loadAll = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const me = await apiFetch('/api/member/me', { suppressUnauthorized: true });
       setMember(me);
       const data = await apiFetch('/api/member/donations/status', { suppressUnauthorized: true });
       setStatusData(data);
+      setError(null);
     } catch (err) {
       if (err.status === 401 || err.status === 403) {
-        setMember(null);
-        setStatusData(null);
-      } else {
+        resetSessionState();
+      } else if (!silent) {
         setError(err.message || 'Could not load your supporter claim status right now.');
+      } else {
+        toast.error(err.message || 'Could not refresh your supporter status.');
       }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }, []);
+  }, [resetSessionState, toast]);
 
   useEffect(() => {
     document.title = 'Support WLMN & Claim Supporter Role · WLM Community';
@@ -78,6 +118,7 @@ export default function MemberDonateClaim() {
 
   const handleRequestCode = async (e) => {
     e.preventDefault();
+    if (submitting) return;
     const trimmed = email.trim();
     if (!trimmed || !trimmed.includes('@')) {
       toast.error('Please enter the email address you used on Givebutter.');
@@ -96,7 +137,12 @@ export default function MemberDonateClaim() {
       setCode('');
       toast.success('Verification code requested. Check your inbox!');
     } catch (err) {
-      toast.error(err.message || 'Could not request a verification code right now.');
+      if (err.status === 401) {
+        resetSessionState();
+        toast.warning('Your session expired. Please sign in with Discord again.');
+      } else {
+        toast.error(err.message || 'Could not request a verification code right now.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -104,6 +150,7 @@ export default function MemberDonateClaim() {
 
   const handleVerifyCode = async (e) => {
     e.preventDefault();
+    if (submitting) return;
     const trimmedEmail = email.trim();
     const cleanedCode = code.replace(/[\s-]/g, '');
     if (!/^\d{6}$/.test(cleanedCode)) {
@@ -124,19 +171,24 @@ export default function MemberDonateClaim() {
         setEmail('');
         setStep('email');
         toast.success('Supporter donation verified!');
-        await loadAll();
+        await loadAll({ silent: true });
       } else {
         toast.error(res.message || 'Verification failed.');
       }
     } catch (err) {
-      toast.error(err.message || 'Verification failed. Please check the code and try again.');
+      if (err.status === 401) {
+        resetSessionState();
+        toast.warning('Your session expired. Please sign in with Discord again.');
+      } else {
+        toast.error(err.message || 'Verification failed. Please check the code and try again.');
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleUnlinkConfirm = async () => {
-    if (!unlinkTarget) return;
+    if (!unlinkTarget || unlinking) return;
     setUnlinking(true);
     try {
       const res = await apiFetch(`/api/member/donations/links/${unlinkTarget.id}`, {
@@ -145,9 +197,14 @@ export default function MemberDonateClaim() {
       });
       toast.success(res.message || 'Donor link removed.');
       setUnlinkTarget(null);
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
-      toast.error(err.message || 'Could not remove that donor link.');
+      if (err.status === 401) {
+        resetSessionState();
+        toast.warning('Your session expired. Please sign in with Discord again.');
+      } else {
+        toast.error(err.message || 'Could not remove that donor link.');
+      }
     } finally {
       setUnlinking(false);
     }
@@ -156,14 +213,13 @@ export default function MemberDonateClaim() {
   const handleSignOut = async () => {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
-      setMember(null);
-      setStatusData(null);
+      resetSessionState();
     } catch (err) {
       toast.error(err.message || 'Could not sign out.');
     }
   };
 
-  const donationUrl = statusData?.donation_url || 'https://givebutter.com/wlmn';
+  const donationUrl = safeHttpsUrl(statusData?.donation_url) || 'https://givebutter.com/wlmn';
   const activeLinks = (statusData?.links || []).filter((l) => l.status !== 'revoked');
 
   return (
@@ -236,6 +292,12 @@ export default function MemberDonateClaim() {
               <ArrowTopRightOnSquareIcon className="h-4 w-4" />
             </a>
           </div>
+
+          {authErrorParam && !member && (
+            <div className="p-3.5 rounded-xl bg-amber-900/40 border border-amber-600/60 text-amber-200 text-sm">
+              {AUTH_ERROR_MESSAGES[authErrorParam] || 'Discord sign-in could not be completed. Please try again.'}
+            </div>
+          )}
 
           {verifiedBanner && (
             <div className="rounded-xl bg-emerald-900/40 border border-emerald-500/50 p-4 flex items-start gap-3 text-emerald-200 text-sm">

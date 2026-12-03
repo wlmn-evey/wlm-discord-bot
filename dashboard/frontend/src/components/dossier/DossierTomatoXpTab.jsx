@@ -3,6 +3,7 @@ import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
+import ConfirmDialog from '../ConfirmDialog';
 
 const PLAY_MODE_LABELS = {
   full: { label: '🍅 Full Game', classes: 'bg-red-900/50 text-red-200 border-red-700/70' },
@@ -47,6 +48,10 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
   const [xpAmount, setXpAmount] = useState('100');
   const [xpReason, setXpReason] = useState('');
 
+  // Destructive reset confirmations
+  const [confirmResetCoins, setConfirmResetCoins] = useState(false);
+  const [confirmResetXp, setConfirmResetXp] = useState(false);
+
   const runTomatoAction = async (action, reason, dmUser, onDone) => {
     try {
       setBusy(true);
@@ -84,8 +89,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
     );
   };
 
-  const handleAdjustCoins = (e) => {
-    e.preventDefault();
+  const executeAdjustCoins = () =>
     runTomatoAction(
       {
         type: 'adjust_coins',
@@ -94,8 +98,19 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
       },
       coinReason,
       coinDm,
-      () => setCoinReason('')
+      () => {
+        setCoinReason('');
+        setConfirmResetCoins(false);
+      }
     );
+
+  const handleAdjustCoins = (e) => {
+    e.preventDefault();
+    if (coinMode === 'reset') {
+      setConfirmResetCoins(true);
+      return;
+    }
+    executeAdjustCoins();
   };
 
   const handleDropLootboxes = (e) => {
@@ -130,8 +145,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
     );
   };
 
-  const handleSaveXp = async (e) => {
-    e.preventDefault();
+  const executeSaveXp = async () => {
     try {
       setBusy(true);
       const body = {
@@ -147,12 +161,22 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
         `Updated ${displayName}: ${res.old_xp.toLocaleString()} XP (Lv ${res.old_level}) → ${res.new_xp.toLocaleString()} XP (Lv ${res.new_level}).`
       );
       setXpReason('');
+      setConfirmResetXp(false);
       onSuccess?.();
     } catch (err) {
       toast.error(err.message);
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSaveXp = (e) => {
+    e.preventDefault();
+    if (xpAction === 'reset') {
+      setConfirmResetXp(true);
+      return;
+    }
+    executeSaveXp();
   };
 
   const modeBadge = PLAY_MODE_LABELS[tomato?.play_mode] || PLAY_MODE_LABELS.full;
@@ -346,6 +370,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
                 <input
                   type="number"
                   required
+                  min={coinMode === 'set' ? 0 : undefined}
                   value={coinAmount}
                   onChange={(e) => setCoinAmount(e.target.value)}
                   placeholder={coinMode === 'add' ? 'e.g. 250 or -50' : 'Exact coins'}
@@ -373,10 +398,16 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
             </label>
             <button
               type="submit"
-              disabled={busy || (coinMode !== 'reset' && (coinAmount === '' || (coinMode === 'add' && Number(coinAmount) === 0)))}
+              disabled={
+                busy ||
+                (coinMode !== 'reset' &&
+                  (coinAmount === '' ||
+                    (coinMode === 'add' && Number(coinAmount) === 0) ||
+                    (coinMode === 'set' && Number(coinAmount) < 0)))
+              }
               className="w-full py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50"
             >
-              {busy ? 'Saving Coins...' : 'Save Tomato Coins'}
+              {busy ? 'Saving Coins...' : coinMode === 'reset' ? 'Reset Coins to 0...' : 'Save Tomato Coins'}
             </button>
           </form>
 
@@ -556,6 +587,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
             <input
               type="number"
               required
+              min={xpAction === 'set' ? 0 : undefined}
               aria-label="XP amount"
               value={xpAmount}
               onChange={(e) => setXpAmount(e.target.value)}
@@ -574,13 +606,41 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
           />
           <button
             type="submit"
-            disabled={busy || (xpAction !== 'reset' && (xpAmount === '' || (xpAction === 'add' && Number(xpAmount) === 0)))}
+            disabled={
+              busy ||
+              (xpAction !== 'reset' &&
+                (xpAmount === '' ||
+                  (xpAction === 'add' && Number(xpAmount) === 0) ||
+                  (xpAction === 'set' && Number(xpAmount) < 0)))
+            }
             className="w-full py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
           >
-            {busy ? 'Saving XP...' : 'Save XP Change'}
+            {busy ? 'Saving XP...' : xpAction === 'reset' ? 'Reset XP to 0...' : 'Save XP Change'}
           </button>
         </form>
       )}
+
+      <ConfirmDialog
+        open={confirmResetCoins}
+        variant="danger"
+        title={`Reset Tomato Coins for ${displayName}?`}
+        description={`This will reset ${displayName}'s Tomato Coin balance from ${formatNumber(tomato?.coins ?? 0)}c to 0c and log the change.`}
+        confirmLabel="Reset Coins to 0"
+        busy={busy}
+        onConfirm={executeAdjustCoins}
+        onCancel={() => setConfirmResetCoins(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmResetXp}
+        variant="danger"
+        title={`Reset Server XP for ${displayName}?`}
+        description={`This will reset ${displayName}'s Server XP from ${formatNumber(dossier.xp)} XP (Level ${dossier.level}) to 0 XP and log the change.`}
+        confirmLabel="Reset XP to 0"
+        busy={busy}
+        onConfirm={executeSaveXp}
+        onCancel={() => setConfirmResetXp(false)}
+      />
     </div>
   );
 }

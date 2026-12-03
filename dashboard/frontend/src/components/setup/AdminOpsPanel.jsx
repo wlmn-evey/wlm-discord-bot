@@ -51,6 +51,7 @@ function AdminOpsPanel({ config, currentUserId }) {
   const toast = useToast();
   const [sessions, setSessions] = useState([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
+  const [sessionsError, setSessionsError] = useState(null);
   const [syncing, setSyncing] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState(null);
@@ -59,10 +60,11 @@ function AdminOpsPanel({ config, currentUserId }) {
   const loadAdminSessions = useCallback(async () => {
     try {
       setLoadingSessions(true);
+      setSessionsError(null);
       const data = await apiFetch('/api/admin/sessions');
       setSessions(data.sessions || []);
-    } catch {
-      // Non-fatal in local bypass mode
+    } catch (err) {
+      setSessionsError(err.message || 'Could not load active staff sessions.');
     } finally {
       setLoadingSessions(false);
     }
@@ -244,6 +246,17 @@ function AdminOpsPanel({ config, currentUserId }) {
         </div>
         {loadingSessions ? (
           <p className="text-xs text-gray-400">Checking signed-in staff...</p>
+        ) : sessionsError ? (
+          <div className="rounded-lg bg-red-950/40 border border-red-700/60 px-3 py-2 text-xs text-red-200 flex items-center justify-between gap-2">
+            <span>Couldn&apos;t load active sessions: {sessionsError}</span>
+            <button
+              type="button"
+              onClick={loadAdminSessions}
+              className="px-2 py-1 rounded bg-red-800 hover:bg-red-700 text-white font-semibold shrink-0"
+            >
+              Retry
+            </button>
+          </div>
         ) : sessions.length === 0 ? (
           <p className="text-xs text-gray-400">No active signed-in staff sessions right now.</p>
         ) : (
