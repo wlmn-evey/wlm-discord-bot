@@ -198,6 +198,10 @@ pub struct AppState {
     pub goose_lifecycle_lock: Arc<Mutex<()>>,
     /// Serializes Givebutter donation reconciliation sweeps (hourly worker, webhook catch-up, manual admin runs).
     pub donation_reconcile_lock: Arc<Mutex<()>>,
+    /// Serializes 1-minute scheduled announcement delivery sweeps.
+    pub scheduled_messages_lock: Arc<Mutex<()>>,
+    /// Serializes daily timezone-aware birthday announcement sweeps.
+    pub birthday_announce_lock: Arc<Mutex<()>>,
     /// Per-(member_id, action) rolling 1-hour rate limits for self-service donation claim requests & verifications.
     pub donation_claim_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
     /// Per-guild cooldown preventing repeated on-demand Givebutter API syncs during claim bursts.
@@ -266,6 +270,8 @@ impl AppState {
             goose_footprint_cooldowns: Arc::new(DashMap::new()),
             goose_lifecycle_lock: Arc::new(Mutex::new(())),
             donation_reconcile_lock: Arc::new(Mutex::new(())),
+            scheduled_messages_lock: Arc::new(Mutex::new(())),
+            birthday_announce_lock: Arc::new(Mutex::new(())),
             donation_claim_rate_limits: Arc::new(DashMap::new()),
             donation_live_sync_cooldowns: Arc::new(DashMap::new()),
             oauth_rate_limits: Arc::new(DashMap::new()),

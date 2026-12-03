@@ -21,6 +21,8 @@ pub enum RestrictionChoice {
     GameParticipation,
     #[name = "Community Q&A participation"]
     QaParticipation,
+    #[name = "Birthday announcements"]
+    BirthdayAnnouncements,
 }
 
 impl RestrictionChoice {
@@ -29,6 +31,7 @@ impl RestrictionChoice {
             Self::XpTracking => "xp_tracking",
             Self::GameParticipation => "game_participation",
             Self::QaParticipation => "qa_participation",
+            Self::BirthdayAnnouncements => "birthday_announcements",
         }
     }
 }
@@ -43,6 +46,8 @@ pub enum ConsentChoice {
     GameParticipation,
     #[name = "Community Q&A participation"]
     QaParticipation,
+    #[name = "Profile details"]
+    ProfileData,
 }
 
 impl ConsentChoice {
@@ -52,6 +57,7 @@ impl ConsentChoice {
             Self::XpTracking => "xp_tracking",
             Self::GameParticipation => "game_participation",
             Self::QaParticipation => "qa_participation",
+            Self::ProfileData => "profile_data",
         }
     }
 }

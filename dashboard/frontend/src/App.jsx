@@ -17,6 +17,8 @@ import RolesPermissions from './pages/RolesPermissions';
 import Configuration from './pages/Configuration';
 import PrivacyAdmin from './pages/PrivacyAdmin';
 import DonationsAdmin from './pages/DonationsAdmin';
+import AnnouncementsProfiles from './pages/AnnouncementsProfiles';
+import MemberProfile from './pages/MemberProfile';
 import MemberDonateClaim from './pages/MemberDonateClaim';
 import PublicPrivacyPolicy from './pages/PublicPrivacyPolicy';
 import PublicPrivacyRequest from './pages/PublicPrivacyRequest';
@@ -45,6 +47,7 @@ const PAGE_TITLES = {
   '/suggestions': 'Suggestion Box',
   '/ask-a-mod': 'Ask a Mod',
   '/roles-permissions': 'Roles & Permissions',
+  '/announcements': 'Announcements & Profiles',
   '/donations': 'Supporters & Donations',
   '/privacy-admin': 'Privacy & Data Requests',
   '/configuration': 'Setup & Settings',
@@ -155,6 +158,12 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
             <Route
               path="/roles-permissions"
               element={<RolesPermissions user={user} onDirtyChange={setHasUnsavedRoles} />}
+            />
+            <Route
+              path="/announcements"
+              element={
+                canModerate ? <AnnouncementsProfiles user={user} /> : <Navigate to="/" replace />
+              }
             />
             <Route
               path="/donations"
@@ -452,6 +461,9 @@ function AppInner() {
             <Link to="/privacy" className="hover:text-indigo-300 transition">
               My Privacy Settings
             </Link>
+            <Link to="/profile" className="hover:text-indigo-300 transition">
+              My Community Profile
+            </Link>
             <Link to="/privacy/request" className="hover:text-indigo-300 transition">
               Data Request Form
             </Link>
@@ -494,6 +506,9 @@ function AppRouter() {
   }
   if (normalizedPath === '/privacy') {
     return <MemberPrivacySettings />;
+  }
+  if (normalizedPath === '/profile') {
+    return <MemberProfile />;
   }
   if (normalizedPath === '/appeals') {
     return <MemberAppeals />;

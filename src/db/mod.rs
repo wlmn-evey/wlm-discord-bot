@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod announcements;
 pub mod ask_mod;
 pub mod automod;
 pub mod channel_locks;
@@ -12,6 +13,7 @@ pub mod moderation;
 pub mod moderation_cases;
 pub mod notes;
 pub mod privacy;
+pub mod profiles;
 pub mod qa;
 pub mod sam;
 pub mod sessions;
@@ -147,6 +149,10 @@ const BACKUP_TABLES: &[&str] = &[
     "donation_webhook_events",
     "donation_reconciliation_runs",
     "donation_claim_audit_events",
+    "scheduled_messages",
+    "profile_birthday_settings",
+    "member_profiles",
+    "birthday_announcement_log",
 ];
 
 pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {

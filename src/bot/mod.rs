@@ -1,3 +1,4 @@
+pub mod announcements;
 pub mod approval;
 pub mod ask_mod;
 pub mod automod;
@@ -203,8 +204,9 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         status::status(),
         core::sync(),
         core::shutdown(),
-        // Approval & Pronouns
+        // Approval & Pronouns & Profiles
         approval::pronouns(),
+        announcements::profile(),
         approval::approve(),
         approval::waitingroom(),
         approval::setup_waiting_room(),
@@ -395,6 +397,8 @@ async fn handle_event(
                 goose::spawn_goose_rampage_task(state.clone());
                 goose::spawn_goose_arsenal_cleanup_task(state.clone());
                 donations::spawn_donation_reconciliation_task(state.clone());
+                announcements::spawn_scheduled_messages_task(state.clone());
+                announcements::spawn_birthday_announcements_task(state.clone());
             }
 
             qa::trigger_qa_forum_reply_reconciliation(

@@ -3,6 +3,27 @@
  * Kept warm, jargon-free, and focused on what actually happens in Discord.
  */
 export const PAGE_GUIDES = {
+  announcements: {
+    title: 'How Scheduled Announcements, Birthdays & Profiles Work',
+    tagline: 'Compose scheduled Discord posts backed directly by PostgreSQL, run timezone-aware daily birthday wishes, and inspect member profiles with PII guardrails.',
+    whatYouCanDo: [
+      'Schedule Discord announcements for any Text or Announcement channel at least 1 minute in advance, with explicit mention controls and live character count.',
+      'Track pending, posted, and permanently failed deliveries (such as deleted channel Discord error 10003) and reschedule or cancel pending/failed messages cleanly.',
+      'Configure your server IANA timezone, daily birthday post hour, channel, and custom greeting template, or trigger today’s idempotent birthday check on demand.',
+      'Search community profiles by display name or Discord user ID — sensitive profile fields stay hidden in list views and only reveal when you inspect one member.',
+    ],
+    safetyNotes: [
+      'Scheduled announcements default to No Mentions so accidental @everyone pings never happen unless an admin explicitly chooses them.',
+      'Daily birthday posts strictly honor each member’s GDPR birthday_announcements opt-out, verify current guild membership, celebrate Feb 29 birthdays on Feb 28 in non-leap years, and log each date so nobody is ever announced twice.',
+      'Member profiles are private (ephemeral in Discord via /profile) and are fully included in GDPR self-service export and right-to-erasure.',
+    ],
+    discordCommands: [
+      { cmd: '/profile view', desc: 'Privately view your saved community profile and birthday opt-out status' },
+      { cmd: '/profile edit', desc: 'Open an interactive form to set display name, pronouns, bio, location, and MM/DD birthday' },
+      { cmd: '/profile timezone [tz]', desc: 'Set or clear your IANA timezone with autocomplete' },
+      { cmd: '/profile clear', desc: 'Remove your saved community profile' },
+    ],
+  },
   donations: {
     title: 'How Supporters & Givebutter Donations Work',
     tagline: 'Privacy-first donor verification that links Givebutter supporters to their Discord Supporter role without ever storing plaintext emails.',

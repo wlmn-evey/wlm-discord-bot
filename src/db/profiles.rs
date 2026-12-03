@@ -1,0 +1,568 @@
+use chrono::{Datelike, NaiveDate};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use url::Url;
+
+use crate::db::announcements::{AnnouncementError, validate_iana_timezone_db};
+use crate::db::escape_like_pattern;
+use crate::db::privacy::sanitize_control_chars;
+use crate::serde_snowflake;
+
+pub const DISPLAY_NAME_MAX_LEN: usize = 100;
+pub const PRONOUNS_MAX_LEN: usize = 50;
+pub const BIO_MAX_LEN: usize = 500;
+pub const LOCATION_MAX_LEN: usize = 100;
+pub const TIMEZONE_MAX_LEN: usize = 50;
+pub const AVATAR_URL_MAX_LEN: usize = 500;
+pub const MEMBER_SEARCH_MAX_LEN: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileError {
+    Validation(String),
+    NotFound(String),
+    Database(String),
+}
+
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Validation(m) | Self::NotFound(m) | Self::Database(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+impl From<sqlx::Error> for ProfileError {
+    fn from(err: sqlx::Error) -> Self {
+        Self::Database(err.to_string())
+    }
+}
+
+pub type ProfileResult<T> = Result<T, ProfileError>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct MemberProfileRow {
+    pub id: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub guild_id: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub user_id: i64,
+    pub display_name: String,
+    pub pronouns: Option<String>,
+    pub bio: Option<String>,
+    pub location: Option<String>,
+    pub timezone: Option<String>,
+    pub birthday_month: Option<i16>,
+    pub birthday_day: Option<i16>,
+    pub avatar_url: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// PII-hidden list summary (omits birthday, location, timezone, bio, pronouns per security rules).
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct MemberProfileListItem {
+    pub id: i64,
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub user_id: i64,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpsertMemberProfileInput {
+    pub display_name: String,
+    pub pronouns: Option<String>,
+    pub bio: Option<String>,
+    pub location: Option<String>,
+    pub timezone: Option<String>,
+    pub birthday_month: Option<i16>,
+    pub birthday_day: Option<i16>,
+    pub avatar_url: Option<String>,
+}
+
+fn clean_opt_field(
+    raw: Option<&str>,
+    max_len: usize,
+    label: &str,
+    allow_newlines: bool,
+) -> ProfileResult<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let mut cleaned = sanitize_control_chars(s);
+    if !allow_newlines {
+        cleaned = cleaned.replace(['\n', '\t'], " ").trim().to_string();
+    }
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    if cleaned.chars().count() > max_len {
+        return Err(ProfileError::Validation(format!(
+            "{label} cannot exceed {max_len} characters."
+        )));
+    }
+    Ok(Some(cleaned))
+}
+
+pub fn validate_birthday(
+    month: Option<i16>,
+    day: Option<i16>,
+) -> ProfileResult<(Option<i16>, Option<i16>)> {
+    match (month, day) {
+        (None, None) => Ok((None, None)),
+        (Some(_), None) | (None, Some(_)) => Err(ProfileError::Validation(
+            "Provide both birthday month and birthday day, or leave both blank.".to_string(),
+        )),
+        (Some(m), Some(d)) => {
+            if !(1..=12).contains(&m) {
+                return Err(ProfileError::Validation(
+                    "Birthday month must be between 1 and 12.".to_string(),
+                ));
+            }
+            let max_day = match m {
+                2 => 29,
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            if d < 1 || d > max_day {
+                return Err(ProfileError::Validation(format!(
+                    "Birthday day must be between 1 and {max_day} for month {m}."
+                )));
+            }
+            Ok((Some(m), Some(d)))
+        }
+    }
+}
+
+pub fn validate_https_avatar_url(raw: Option<&str>) -> ProfileResult<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > AVATAR_URL_MAX_LEN {
+        return Err(ProfileError::Validation(format!(
+            "Avatar URL cannot exceed {AVATAR_URL_MAX_LEN} characters."
+        )));
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        ProfileError::Validation("Avatar URL must be a valid https:// URL.".to_string())
+    })?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(ProfileError::Validation(
+            "Avatar URL must use https:// with a valid host and no embedded credentials."
+                .to_string(),
+        ));
+    }
+    Ok(Some(parsed.to_string()))
+}
+
+pub async fn validate_optional_timezone_db(
+    pool: &PgPool,
+    raw: Option<&str>,
+) -> ProfileResult<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > TIMEZONE_MAX_LEN {
+        return Err(ProfileError::Validation(format!(
+            "Timezone cannot exceed {TIMEZONE_MAX_LEN} characters."
+        )));
+    }
+    match validate_iana_timezone_db(pool, trimmed).await {
+        Ok(canonical) => Ok(Some(canonical)),
+        Err(AnnouncementError::Validation(msg)) => Err(ProfileError::Validation(msg)),
+        Err(other) => Err(ProfileError::Database(other.to_string())),
+    }
+}
+
+/// Parse a `MM/DD` or `MM-DD` string into `(month, day)` (used by Discord modal input).
+pub fn parse_birthday_mmdd(raw: &str) -> ProfileResult<(Option<i16>, Option<i16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, None));
+    }
+    let sep = if trimmed.contains('/') {
+        '/'
+    } else if trimmed.contains('-') {
+        '-'
+    } else {
+        return Err(ProfileError::Validation(
+            "Enter your birthday as MM/DD (for example `04/19`), or leave blank.".to_string(),
+        ));
+    };
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() != 2 {
+        return Err(ProfileError::Validation(
+            "Enter your birthday as MM/DD (for example `04/19`), or leave blank.".to_string(),
+        ));
+    }
+    let m: i16 = parts[0].trim().parse().map_err(|_| {
+        ProfileError::Validation("Birthday month must be a number between 1 and 12.".to_string())
+    })?;
+    let d: i16 = parts[1].trim().parse().map_err(|_| {
+        ProfileError::Validation("Birthday day must be a valid day number.".to_string())
+    })?;
+    validate_birthday(Some(m), Some(d))
+}
+
+pub fn format_birthday_display(month: i16, day: i16) -> String {
+    let month_name = match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "Unknown",
+    };
+    format!("{month_name} {day}")
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+pub async fn upsert_profile(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    input: &UpsertMemberProfileInput,
+) -> ProfileResult<MemberProfileRow> {
+    let display_name = clean_opt_field(
+        Some(&input.display_name),
+        DISPLAY_NAME_MAX_LEN,
+        "Display name",
+        false,
+    )?
+    .ok_or_else(|| ProfileError::Validation("Display name is required.".to_string()))?;
+    let pronouns = clean_opt_field(
+        input.pronouns.as_deref(),
+        PRONOUNS_MAX_LEN,
+        "Pronouns",
+        false,
+    )?;
+    let bio = clean_opt_field(input.bio.as_deref(), BIO_MAX_LEN, "Bio", true)?;
+    let location = clean_opt_field(
+        input.location.as_deref(),
+        LOCATION_MAX_LEN,
+        "Location",
+        false,
+    )?;
+    let timezone = validate_optional_timezone_db(pool, input.timezone.as_deref()).await?;
+    let (birthday_month, birthday_day) =
+        validate_birthday(input.birthday_month, input.birthday_day)?;
+    let avatar_url = validate_https_avatar_url(input.avatar_url.as_deref())?;
+
+    let row: MemberProfileRow = sqlx::query_as(
+        r#"
+        INSERT INTO member_profiles (
+            guild_id, user_id, display_name, pronouns, bio, location, timezone,
+            birthday_month, birthday_day, avatar_url, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, utc_now_iso())
+        ON CONFLICT (guild_id, user_id) DO UPDATE SET
+            display_name = EXCLUDED.display_name,
+            pronouns = EXCLUDED.pronouns,
+            bio = EXCLUDED.bio,
+            location = EXCLUDED.location,
+            timezone = EXCLUDED.timezone,
+            birthday_month = EXCLUDED.birthday_month,
+            birthday_day = EXCLUDED.birthday_day,
+            avatar_url = EXCLUDED.avatar_url,
+            updated_at = utc_now_iso()
+        RETURNING
+            id, guild_id, user_id, display_name, pronouns, bio, location, timezone,
+            birthday_month, birthday_day, avatar_url, created_at, updated_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(&display_name)
+    .bind(&pronouns)
+    .bind(&bio)
+    .bind(&location)
+    .bind(&timezone)
+    .bind(birthday_month)
+    .bind(birthday_day)
+    .bind(&avatar_url)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row)
+}
+
+pub async fn get_profile(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+) -> ProfileResult<Option<MemberProfileRow>> {
+    let row: Option<MemberProfileRow> = sqlx::query_as(
+        r#"
+        SELECT
+            id, guild_id, user_id, display_name, pronouns, bio, location, timezone,
+            birthday_month, birthday_day, avatar_url, created_at, updated_at
+        FROM member_profiles
+        WHERE guild_id = $1 AND user_id = $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn delete_profile(pool: &PgPool, guild_id: u64, user_id: u64) -> ProfileResult<bool> {
+    let res = sqlx::query("DELETE FROM member_profiles WHERE guild_id = $1 AND user_id = $2")
+        .bind(guild_id as i64)
+        .bind(user_id as i64)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Paginated, PII-hidden admin list of member profiles with optional literal-safe search on
+/// `display_name` (case-insensitive substring) OR exact `user_id` match.
+pub async fn list_profiles_admin(
+    pool: &PgPool,
+    guild_id: u64,
+    search: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> ProfileResult<(Vec<MemberProfileListItem>, i64)> {
+    let clamped_limit = limit.clamp(1, 100);
+    let clamped_offset = offset.clamp(0, 100_000);
+
+    let trimmed = search.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(term) = trimmed
+        && term.chars().count() > MEMBER_SEARCH_MAX_LEN
+    {
+        return Err(ProfileError::Validation(format!(
+            "Search query cannot exceed {MEMBER_SEARCH_MAX_LEN} characters."
+        )));
+    }
+
+    if let Some(term) = trimmed {
+        let escaped = format!("%{}%", escape_like_pattern(term));
+        let exact_uid: Option<i64> = term.parse::<u64>().ok().map(|u| u as i64);
+
+        let (total,): (i64,) = sqlx::query_as(
+            r#"
+            SELECT COUNT(*)
+            FROM member_profiles
+            WHERE guild_id = $1
+              AND (
+                  display_name ILIKE $2 ESCAPE '\'
+                  OR ($3::bigint IS NOT NULL AND user_id = $3)
+              )
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(&escaped)
+        .bind(exact_uid)
+        .fetch_one(pool)
+        .await?;
+
+        let rows: Vec<MemberProfileListItem> = sqlx::query_as(
+            r#"
+            SELECT id, user_id, display_name, avatar_url, created_at, updated_at
+            FROM member_profiles
+            WHERE guild_id = $1
+              AND (
+                  display_name ILIKE $2 ESCAPE '\'
+                  OR ($3::bigint IS NOT NULL AND user_id = $3)
+              )
+            ORDER BY LOWER(display_name) ASC, id ASC
+            LIMIT $4 OFFSET $5
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(&escaped)
+        .bind(exact_uid)
+        .bind(clamped_limit)
+        .bind(clamped_offset)
+        .fetch_all(pool)
+        .await?;
+
+        Ok((rows, total))
+    } else {
+        let (total,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM member_profiles WHERE guild_id = $1")
+                .bind(guild_id as i64)
+                .fetch_one(pool)
+                .await?;
+
+        let rows: Vec<MemberProfileListItem> = sqlx::query_as(
+            r#"
+            SELECT id, user_id, display_name, avatar_url, created_at, updated_at
+            FROM member_profiles
+            WHERE guild_id = $1
+            ORDER BY LOWER(display_name) ASC, id ASC
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(clamped_limit)
+        .bind(clamped_offset)
+        .fetch_all(pool)
+        .await?;
+
+        Ok((rows, total))
+    }
+}
+
+/// Find members whose birthday matches `local_date` (celebrating Feb 29 birthdays on Feb 28 in
+/// non-leap years), excluding anyone already announced for `local_date` and excluding anyone with
+/// an active GDPR `birthday_announcements` processing restriction.
+pub async fn find_unannounced_birthdays_for_date(
+    pool: &PgPool,
+    guild_id: u64,
+    local_date: NaiveDate,
+) -> ProfileResult<Vec<MemberProfileRow>> {
+    let month = local_date.month() as i16;
+    let day = local_date.day() as i16;
+    let include_leap_feb29 = month == 2 && day == 28 && !is_leap_year(local_date.year());
+    let date_key = local_date.format("%Y-%m-%d").to_string();
+
+    let rows: Vec<MemberProfileRow> = sqlx::query_as(
+        r#"
+        SELECT
+            mp.id, mp.guild_id, mp.user_id, mp.display_name, mp.pronouns, mp.bio,
+            mp.location, mp.timezone, mp.birthday_month, mp.birthday_day,
+            mp.avatar_url, mp.created_at, mp.updated_at
+        FROM member_profiles mp
+        WHERE mp.guild_id = $1
+          AND (
+              (mp.birthday_month = $2 AND mp.birthday_day = $3)
+              OR ($4 AND mp.birthday_month = 2 AND mp.birthday_day = 29)
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM birthday_announcement_log bal
+              WHERE bal.guild_id = mp.guild_id
+                AND bal.user_id = mp.user_id
+                AND bal.announced_date = $5
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM processing_restrictions pr
+              WHERE pr.user_id = mp.user_id
+                AND pr.restriction_type = 'birthday_announcements'
+                AND pr.lifted_at IS NULL
+          )
+        ORDER BY LOWER(mp.display_name) ASC, mp.user_id ASC
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(month)
+    .bind(day)
+    .bind(include_leap_feb29)
+    .bind(&date_key)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows)
+}
+
+/// Record that birthday announcements were sent for `user_ids` on `local_date` (idempotent).
+pub async fn record_birthdays_announced(
+    pool: &PgPool,
+    guild_id: u64,
+    user_ids: &[u64],
+    local_date: NaiveDate,
+) -> ProfileResult<u64> {
+    if user_ids.is_empty() {
+        return Ok(0);
+    }
+    let date_key = local_date.format("%Y-%m-%d").to_string();
+    let mut tx = pool.begin().await?;
+    let mut inserted = 0u64;
+    for &uid in user_ids {
+        let res = sqlx::query(
+            r#"
+            INSERT INTO birthday_announcement_log (guild_id, user_id, announced_date)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (guild_id, user_id, announced_date) DO NOTHING
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(uid as i64)
+        .bind(&date_key)
+        .execute(&mut *tx)
+        .await?;
+        inserted += res.rows_affected();
+    }
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+/// Count profiles with a birthday configured (non-PII aggregate metric for staff overview).
+pub async fn count_profiles_summary(pool: &PgPool, guild_id: u64) -> ProfileResult<(i64, i64)> {
+    let (total, with_bday): (i64, i64) = sqlx::query_as(
+        r#"
+        SELECT
+            COUNT(*),
+            COUNT(*) FILTER (WHERE birthday_month IS NOT NULL AND birthday_day IS NOT NULL)
+        FROM member_profiles
+        WHERE guild_id = $1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_one(pool)
+    .await?;
+    Ok((total, with_bday))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn birthday_validation_checks_month_lengths() {
+        assert_eq!(validate_birthday(None, None).unwrap(), (None, None));
+        assert!(validate_birthday(Some(2), None).is_err());
+        assert!(validate_birthday(None, Some(15)).is_err());
+        assert!(validate_birthday(Some(2), Some(29)).is_ok());
+        assert!(validate_birthday(Some(2), Some(30)).is_err());
+        assert!(validate_birthday(Some(4), Some(30)).is_ok());
+        assert!(validate_birthday(Some(4), Some(31)).is_err());
+        assert!(validate_birthday(Some(12), Some(31)).is_ok());
+        assert!(validate_birthday(Some(13), Some(1)).is_err());
+        assert_eq!(parse_birthday_mmdd("04/19").unwrap(), (Some(4), Some(19)));
+        assert_eq!(parse_birthday_mmdd("").unwrap(), (None, None));
+        assert!(parse_birthday_mmdd("02/30").is_err());
+    }
+
+    #[test]
+    fn avatar_url_enforces_https_only() {
+        assert_eq!(validate_https_avatar_url(None).unwrap(), None);
+        assert_eq!(validate_https_avatar_url(Some("   ")).unwrap(), None);
+        assert!(validate_https_avatar_url(Some("https://cdn.discordapp.com/a.png")).is_ok());
+        assert!(validate_https_avatar_url(Some("http://cdn.discordapp.com/a.png")).is_err());
+        assert!(validate_https_avatar_url(Some("javascript:alert(1)")).is_err());
+        assert!(validate_https_avatar_url(Some("data:image/png;base64,abc")).is_err());
+        assert!(validate_https_avatar_url(Some("/relative/path.png")).is_err());
+        assert!(validate_https_avatar_url(Some("https://user:pass@example.com/a.png")).is_err());
+    }
+}

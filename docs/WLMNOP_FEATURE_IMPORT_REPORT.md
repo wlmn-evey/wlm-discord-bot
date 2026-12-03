@@ -18,7 +18,7 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
 | 5 | Givebutter Donor Integration (`/donate` + Supporter Role Linking) | Tier 2 — High Value | **Shipped** |
 | 6 | Goose Chaos Events (`/goose`) | Tier 2 — High Value | **Shipped (PR #19)** |
 | 7 | Onboarding & Welcome Wagon Upgrades (`/roles`, Census, Queue Claiming, Check-Ins, Falling-Off) | Tier 2 — High Value | Backlog |
-| 8 | Scheduled Announcements & Member Profiles / Birthdays | Tier 2 — High Value | Backlog |
+| 8 | Scheduled Announcements & Member Profiles / Birthdays | Tier 2 — High Value | **Shipped** |
 | 9 | XP System Upgrades (Voice/Reaction XP, Multipliers, Daily Caps, Time Windows, Immutable Ledger) | Tier 3 — Targeted Polish | Backlog |
 | 10 | Unified Member Self-Service Portal (`/portal`) & Public Leaderboards | Tier 3 — Targeted Polish | Backlog |
 | 11 | Safety Flag Hardening & Dashboard Security/UX Polish (Admin Audit Log, Step-Up Auth, `Cmd+K`, Config Export/Import, Non-Color A11y Cues) | Tier 3 — Targeted Polish | Backlog |

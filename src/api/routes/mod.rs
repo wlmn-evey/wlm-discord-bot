@@ -1,4 +1,5 @@
 mod admin;
+mod announcements;
 mod ask_mod;
 mod automod;
 mod community;
@@ -42,6 +43,16 @@ use crate::state::AppState;
 pub use admin::{
     ActionResultResponse, SetupWaitingRoomRequest, action_setup_waiting_room, action_sync_commands,
     download_sqlite_backup,
+};
+pub use announcements::{
+    AdminProfileDetailResponse, AdminProfilesListResponse, AdminProfilesQuery,
+    AnnouncementSettingsResponse, CreateScheduledMessageRequest, MemberProfileSelfResponse,
+    PaginationDto, ScheduledListQuery, ScheduledMessageDto, ScheduledMessageMutationResponse,
+    ScheduledMessagesListResponse, UpdateAnnouncementSettingsRequest, UpsertMemberProfileRequest,
+    cancel_scheduled_message_api, create_scheduled_message_api, delete_my_profile,
+    get_admin_member_profile_detail, get_announcement_settings, get_my_profile,
+    list_admin_member_profiles, list_scheduled_messages_api, run_birthdays_now_api,
+    update_announcement_settings, update_scheduled_message_api, upsert_my_profile,
 };
 pub use ask_mod::{
     AskModInquiriesListResponse, AskModInquiryDetailResponse, AskModListQuery, AskModMessageDto,

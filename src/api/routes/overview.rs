@@ -221,6 +221,8 @@ pub async fn get_overview(
         ("goose_rampage", "Goose Rampage Tick (1m)"),
         ("goose_arsenal_cleanup", "Goose Ammo Cleanup (30m)"),
         ("donation_reconciliation", "Hourly Givebutter Sync"),
+        ("scheduled_messages", "Scheduled Announcements (1m)"),
+        ("birthday_announcements", "Daily Birthday Announcements"),
     ];
     let scheduled_jobs: Vec<ScheduledJobStatusDto> = known_jobs
         .into_iter()
