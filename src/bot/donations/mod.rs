@@ -21,7 +21,7 @@ use crate::serde_snowflake::from_db_id;
 pub use reconcile::{run_donation_reconciliation, spawn_donation_reconciliation_task};
 pub use roles::{
     grant_supporter_role_and_notify, is_reserved_supporter_role, member_has_role_in_cache,
-    revoke_supporter_role_and_notify, validate_supporter_role,
+    resync_supporter_role_on_join, revoke_supporter_role_and_notify, validate_supporter_role,
 };
 
 const RESYNC_BUTTON_TIMEOUT_SECS: u64 = 120;

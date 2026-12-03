@@ -86,6 +86,18 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Right to erasure",
         ),
         step(
+            "level_coin_rewards_claimed",
+            "Level Milestone Bonus Coin Claims",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM level_coin_rewards_claimed WHERE user_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
             "activity",
             "Message Activity Counts",
             "hard_delete",
@@ -429,6 +441,13 @@ pub(crate) async fn execute_member_erasure_in_tx(
         .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
+
+    let del_level_coin_claims =
+        sqlx::query("DELETE FROM level_coin_rewards_claimed WHERE user_id = $1")
+            .bind(uid)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected() as i64;
 
     let del_activity = sqlx::query("DELETE FROM activity WHERE user_id = $1")
         .bind(uid)
@@ -789,6 +808,13 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "XP, Levels & Approval State",
             "hard_delete",
             del_users,
+            "Right to erasure",
+        ),
+        step(
+            "level_coin_rewards_claimed",
+            "Level Milestone Bonus Coin Claims",
+            "hard_delete",
+            del_level_coin_claims,
             "Right to erasure",
         ),
         step(

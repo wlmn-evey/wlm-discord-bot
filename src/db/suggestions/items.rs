@@ -141,20 +141,6 @@ pub async fn submit_suggestion(
         .ok_or_else(|| SuggestionError::Database("Inserted suggestion disappeared.".to_string()))
 }
 
-fn escape_like_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn push_filter_clauses(
     qb: &mut QueryBuilder<Postgres>,
     guild_id: u64,
@@ -184,7 +170,7 @@ fn push_filter_clauses(
 
     if let Some(raw_q) = filter.search.map(str::trim).filter(|s| !s.is_empty()) {
         let bounded = truncate_chars(raw_q, SEARCH_QUERY_MAX_LEN);
-        let escaped = escape_like_pattern(&bounded);
+        let escaped = crate::db::escape_like_pattern(&bounded);
         let like = format!("%{escaped}%");
         if let Some(id_num) = bounded
             .strip_prefix('#')

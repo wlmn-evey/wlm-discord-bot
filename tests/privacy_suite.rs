@@ -733,6 +733,14 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
         .execute(&state.pool)
         .await
         .unwrap();
+    sqlx::query(
+        "INSERT INTO level_coin_rewards_claimed (guild_id, user_id, level, coins_awarded) VALUES ($1, $2, 5, 50)",
+    )
+    .bind(GUILD_ID as i64)
+    .bind(user_a as i64)
+    .execute(&state.pool)
+    .await
+    .unwrap();
     db::graduations::enqueue_graduation(&state.pool, owner_u, Some(user_a))
         .await
         .unwrap();
@@ -747,7 +755,7 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
     .await
     .unwrap();
 
-    // Export includes qa_xp_awards, temp_bans, and goose_activity with zero warnings!
+    // Export includes qa_xp_awards, temp_bans, goose_activity, and level_coin_rewards_claimed with zero warnings!
     let export_a = db::privacy::export_member_data(&state.pool, user_a)
         .await
         .unwrap();
@@ -764,11 +772,24 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
             .len(),
         1
     );
+    assert_eq!(
+        export_a.sections["level_coin_rewards_claimed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Erase user_a AND user_b -> both MUST succeed without 23505!
     let sum_a = db::privacy::execute_member_erasure(&state.pool, user_a)
         .await
         .expect("first modal answerer erasure must succeed");
+    assert!(
+        sum_a
+            .steps
+            .iter()
+            .any(|s| s.category == "level_coin_rewards_claimed" && s.row_count == 1)
+    );
     assert!(
         sum_a
             .steps

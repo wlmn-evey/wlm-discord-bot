@@ -175,21 +175,6 @@ pub async fn record_case(
     Ok(row.0)
 }
 
-/// Escape SQL LIKE/ILIKE wildcard metacharacters (`\`, `%`, `_`) for use with `ESCAPE '\'`.
-pub(crate) fn escape_like_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 pub async fn list_actions_filtered(
     pool: &PgPool,
     guild_id: u64,
@@ -201,7 +186,7 @@ pub async fn list_actions_filtered(
         .search
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(escape_like_pattern);
+        .map(crate::db::escape_like_pattern);
     let from_clean = filter.from.map(str::trim).filter(|s| !s.is_empty());
     let to_clean = filter.to.map(str::trim).filter(|s| !s.is_empty());
     let limit = filter.limit.clamp(1, 200);

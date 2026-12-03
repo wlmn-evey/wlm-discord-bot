@@ -358,7 +358,7 @@ pub async fn list_recent_voidable_cases(
         .and_then(|s| s.parse::<i64>().ok());
     let escaped = raw.map(|s| {
         let stripped = s.strip_prefix('#').unwrap_or(s);
-        moderation::escape_like_pattern(stripped)
+        crate::db::escape_like_pattern(stripped)
     });
 
     let rows: Vec<ModerationLogRow> = sqlx::query_as(

@@ -1,5 +1,8 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, Guild, GuildId, Permissions, Role, RoleId, UserId};
+use serenity::{
+    Color, CreateAllowedMentions, Guild, GuildId, GuildMemberFlags, Member, Permissions, Role,
+    RoleId, UserId,
+};
 use tracing::{info, warn};
 
 use crate::bot::ui::{container, divider, text, v2_channel_message};
@@ -137,6 +140,23 @@ pub fn member_has_role_in_cache(
 }
 
 /// Check whether the bot can safely assign/remove `role_id` in `guild_id`.
+fn supporter_role_manageable_in_cache(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    role_id: RoleId,
+    config: &AppConfig,
+    splatted_role_id: Option<u64>,
+) -> Result<(), &'static str> {
+    let bot_id = cache.current_user().id;
+    let Some(guild) = cache.guild(guild_id) else {
+        return Err("Guild is not currently cached.");
+    };
+    let Some(role) = guild.roles.get(&role_id) else {
+        return Err("Configured Supporter role was not found in this Discord server.");
+    };
+    validate_supporter_role(&guild, bot_id, role, config, splatted_role_id)
+}
+
 fn supporter_role_manageable(
     handle: &DiscordHandle,
     guild_id: GuildId,
@@ -144,14 +164,7 @@ fn supporter_role_manageable(
     config: &AppConfig,
     splatted_role_id: Option<u64>,
 ) -> Result<(), &'static str> {
-    let bot_id = handle.cache.current_user().id;
-    let Some(guild) = handle.cache.guild(guild_id) else {
-        return Err("Guild is not currently cached.");
-    };
-    let Some(role) = guild.roles.get(&role_id) else {
-        return Err("Configured Supporter role was not found in this Discord server.");
-    };
-    validate_supporter_role(&guild, bot_id, role, config, splatted_role_id)
+    supporter_role_manageable_in_cache(&handle.cache, guild_id, role_id, config, splatted_role_id)
 }
 
 async fn load_splatted_role_id(state: &AppState, guild_id: u64) -> Option<u64> {
@@ -320,6 +333,126 @@ pub async fn revoke_supporter_role_and_notify(
                 "Failed to remove Discord Supporter role"
             );
             false
+        }
+    }
+}
+
+/// Silently re-apply the configured Discord Supporter role when a verified donor rejoins the
+/// server (or completes Membership Screening after rejoining). Skips bots, guests, pending
+/// members, unsafe/unmanageable roles, and members who already hold the role.
+pub async fn resync_supporter_role_on_join(
+    ctx: &serenity::Context,
+    member: &Member,
+    state: &AppState,
+) {
+    if member.user.bot() || member.pending() || member.flags.contains(GuildMemberFlags::IS_GUEST) {
+        return;
+    }
+    let guild_id = member.guild_id.get();
+    if state.config.guild_id != Some(guild_id) {
+        return;
+    }
+    let uid = member.user.id.get();
+
+    let verified_link = match db::donations::list_links_for_member(&state.pool, guild_id, uid).await
+    {
+        Ok(links) => links.into_iter().find(|l| l.status == "verified"),
+        Err(err) => {
+            warn!(
+                guild_id,
+                user_id = uid,
+                error = %err,
+                "Failed to check verified donor links on member join"
+            );
+            return;
+        }
+    };
+    let Some(verified_link) = verified_link else {
+        return;
+    };
+
+    let settings = match db::donations::get_settings(
+        &state.pool,
+        guild_id,
+        &state.config.givebutter_donation_url,
+        state.config.supporter_role_id,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(
+                guild_id,
+                user_id = uid,
+                error = %err,
+                "Failed to load donation settings during join Supporter role re-sync"
+            );
+            return;
+        }
+    };
+    let Some(role_nz) = settings.supporter_role_id.and_then(from_db_id) else {
+        return;
+    };
+    let rid = RoleId::new(role_nz.get());
+    if member.roles.contains(&rid) {
+        return;
+    }
+
+    let splatted_role_id = load_splatted_role_id(state, guild_id).await;
+    if let Err(reason) = supporter_role_manageable_in_cache(
+        &ctx.cache,
+        member.guild_id,
+        rid,
+        &state.config,
+        splatted_role_id,
+    ) {
+        warn!(
+            guild_id,
+            user_id = uid,
+            role_id = role_nz.get(),
+            reason,
+            "Skipping Supporter role re-sync on rejoin: role is unsafe or unmanageable"
+        );
+        return;
+    }
+
+    match ctx
+        .http
+        .add_member_role(
+            member.guild_id,
+            member.user.id,
+            rid,
+            Some("Re-applied verified Supporter role on server rejoin"),
+        )
+        .await
+    {
+        Ok(()) => {
+            let _ = db::donations::mark_link_role_synced(&state.pool, verified_link.id).await;
+            info!(
+                guild_id,
+                user_id = uid,
+                role_id = role_nz.get(),
+                link_id = verified_link.id,
+                "Re-applied Discord Supporter role for returning verified donor"
+            );
+        }
+        Err(serenity::Error::Http(ref http_err))
+            if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            info!(
+                guild_id,
+                user_id = uid,
+                "Returning verified donor left server before Supporter role re-sync completed"
+            );
+        }
+        Err(err) => {
+            warn!(
+                guild_id,
+                user_id = uid,
+                role_id = role_nz.get(),
+                error = %err,
+                "Failed to re-apply Discord Supporter role on rejoin"
+            );
         }
     }
 }

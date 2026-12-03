@@ -383,7 +383,7 @@ pub async fn list_warnings_filtered(
         .search
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(crate::db::moderation::escape_like_pattern);
+        .map(crate::db::escape_like_pattern);
     let scope_clean = filter.scope.map(str::trim).filter(|s| !s.is_empty());
     let limit = filter.limit.clamp(1, 200);
     let offset = filter.offset.max(0);

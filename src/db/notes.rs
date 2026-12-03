@@ -172,7 +172,7 @@ pub async fn list_recent_guild_notes(
         .and_then(|s| s.parse::<i64>().ok());
     let q_escaped = raw.map(|s| {
         let stripped = s.strip_prefix('#').unwrap_or(s);
-        crate::db::moderation::escape_like_pattern(stripped)
+        crate::db::escape_like_pattern(stripped)
     });
     sqlx::query_as(
         r#"

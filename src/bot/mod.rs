@@ -482,6 +482,7 @@ async fn handle_event(
         FullEvent::GuildMemberAddition { new_member, .. } => {
             automod::on_member_join_raid_check(ctx, new_member, state).await;
             approval::on_member_join(ctx, new_member, state).await;
+            donations::resync_supporter_role_on_join(ctx, new_member, state).await;
             goose::on_member_join(ctx, new_member, state).await;
         }
         FullEvent::GuildMemberRemoval { guild_id, user, .. } => {
@@ -558,6 +559,9 @@ async fn handle_event(
                 }
             }
             approval::on_member_update(ctx, old_if_available.as_ref(), after, state).await;
+            if old_if_available.as_ref().is_some_and(|b| b.pending()) && !after.pending() {
+                donations::resync_supporter_role_on_join(ctx, after, state).await;
+            }
         }
         FullEvent::InteractionCreate { interaction, .. } => {
             if qa::handle_qa_interaction(ctx, interaction, state).await {

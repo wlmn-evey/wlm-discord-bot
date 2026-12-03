@@ -102,6 +102,13 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
             ) t",
         ),
         (
+            "level_coin_rewards_claimed",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, level, coins_awarded, claimed_at
+                FROM level_coin_rewards_claimed WHERE user_id = $1 ORDER BY claimed_at DESC
+            ) t",
+        ),
+        (
             "activity",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT message_count, created_at, updated_at

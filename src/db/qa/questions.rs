@@ -21,20 +21,6 @@ pub struct QuestionFilter<'a> {
     pub offset: i64,
 }
 
-fn escape_like_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 macro_rules! question_select_sql {
     ($suffix:literal) => {
         concat!(
@@ -444,7 +430,7 @@ pub async fn search_questions_filtered(
         return Ok((rows, total));
     }
 
-    let pattern = format!("%{}%", escape_like_pattern(trimmed));
+    let pattern = format!("%{}%", crate::db::escape_like_pattern(trimmed));
     let (total,): (i64,) = sqlx::query_as(
         r#"
         SELECT COUNT(*)
@@ -1113,7 +1099,7 @@ pub async fn search_public_questions(
         return Ok((rows, total));
     }
 
-    let pattern = format!("%{}%", escape_like_pattern(trimmed));
+    let pattern = format!("%{}%", crate::db::escape_like_pattern(trimmed));
     let (total,): (i64,) = sqlx::query_as(
         r#"
         SELECT COUNT(*)
