@@ -32,22 +32,24 @@ async fn hardening_https_origin_normalize_reason_and_bad_queue_row() {
 
     // 2. Graduation queue removes corrupted negative user_id rows directly
     let pool = test_pool().await;
-    sqlx::query("INSERT INTO graduation_queue (user_id) VALUES (-42)")
+    let test_guild_id: u64 = 1_382_491_029_384_756_289;
+    sqlx::query("INSERT INTO graduation_queue (guild_id, user_id) VALUES ($1, -42)")
+        .bind(test_guild_id as i64)
         .execute(&pool)
         .await
         .unwrap();
     assert_eq!(
-        db::graduations::list_pending_graduations(&pool)
+        db::graduations::list_pending_graduations(&pool, test_guild_id)
             .await
             .unwrap()
             .len(),
         1
     );
-    db::graduations::remove_from_queue(&pool, -42)
+    db::graduations::remove_from_queue(&pool, test_guild_id, -42)
         .await
         .unwrap();
     assert!(
-        db::graduations::list_pending_graduations(&pool)
+        db::graduations::list_pending_graduations(&pool, test_guild_id)
             .await
             .unwrap()
             .is_empty()

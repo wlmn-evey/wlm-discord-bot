@@ -38,11 +38,13 @@ pub(super) struct RoundResult {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_single_throw(
     ctx: BotContext<'_>,
+    gid: u64,
+    scope_key: &str,
     round: usize,
     attacker: &(UserId, String),
     defender: &(UserId, String),
     kind: TomatoKind,
-    target_lock: UserSetGuard,
+    target_lock: UserSetGuard<(u64, u64)>,
     throw_back_id: Option<&str>,
     wipe_btn_id: Option<&str>,
     caprese_mozz_id: Option<&str>,
@@ -84,7 +86,9 @@ pub(super) async fn execute_single_throw(
             Ok(m) => m,
             Err(err) => {
                 drop(target_lock);
-                let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
+                let _ =
+                    db::tomato::add_to_inventory(pool, scope_key, attacker.0.get(), item_name, 1)
+                        .await;
                 return Err(err);
             }
         }
@@ -103,7 +107,9 @@ pub(super) async fn execute_single_throw(
             Ok(m) => m,
             Err(err) => {
                 drop(target_lock);
-                let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
+                let _ =
+                    db::tomato::add_to_inventory(pool, scope_key, attacker.0.get(), item_name, 1)
+                        .await;
                 warn!(round, error = %err, "Failed to post Throw Back volley card; refunded tomato");
                 return Ok(None);
             }
@@ -122,7 +128,7 @@ pub(super) async fn execute_single_throw(
             _ = state.shutdown.cancelled() => {
                 // Graceful shutdown mid-throw: refund tomato cleanly without altering thrown stats.
                 drop(target_lock);
-                let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
+                let _ = db::tomato::add_to_inventory(pool, scope_key, attacker.0.get(), item_name, 1).await;
                 let restart_card = action_card(
                     Color::DARK_GREY,
                     format!(
@@ -168,6 +174,8 @@ pub(super) async fn execute_single_throw(
     let resolved = resolve_throw_outcome(
         ctx,
         &state,
+        gid,
+        scope_key,
         attacker,
         defender,
         kind,
@@ -181,7 +189,8 @@ pub(super) async fn execute_single_throw(
         Ok(res) => res,
         Err(err) => {
             // Best-effort refund so a transient DB error never permanently eats the player's tomato.
-            let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
+            let _ =
+                db::tomato::add_to_inventory(pool, scope_key, attacker.0.get(), item_name, 1).await;
             let err_card = action_card(
                 Color::DARK_GREY,
                 "⚠️ Something went wrong with that throw, so your tomato was returned to your bag!",
@@ -216,7 +225,7 @@ pub(super) async fn execute_single_throw(
             let next_kind = match caught_kind {
                 Some(k) => Some(k),
                 None => {
-                    super::throw::pick_fallback_tomato(pool, defender.0.get(), false)
+                    super::throw::pick_fallback_tomato(pool, scope_key, defender.0.get(), false)
                         .await
                         .0
                 }
@@ -364,9 +373,12 @@ fn format_hit_scoreboard(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_throw_outcome(
     ctx: BotContext<'_>,
     state: &AppState,
+    gid: u64,
+    scope_key: &str,
     attacker: &(UserId, String),
     defender: &(UserId, String),
     kind: TomatoKind,
@@ -375,12 +387,14 @@ async fn resolve_throw_outcome(
 ) -> Result<(String, Color, Option<TomatoKind>, bool), BotError> {
     let pool = &state.pool;
     let item_name = kind.as_str();
+    let guild_id = serenity::GuildId::new(gid);
 
     if let Some(elapsed) = dodged_elapsed {
         let elapsed_ms = elapsed.as_millis();
         if elapsed_ms <= PERFECT_CATCH_WINDOW_MS {
             let catch_res = db::tomato::record_perfect_catch(
                 pool,
+                scope_key,
                 attacker.0.get(),
                 defender.0.get(),
                 item_name,
@@ -407,9 +421,14 @@ async fn resolve_throw_outcome(
             return Ok((text, Color::GOLD, Some(kind), false));
         }
 
-        let dodge_res =
-            db::tomato::record_throw_dodge(pool, attacker.0.get(), defender.0.get(), DODGE_COINS)
-                .await?;
+        let dodge_res = db::tomato::record_throw_dodge(
+            pool,
+            scope_key,
+            attacker.0.get(),
+            defender.0.get(),
+            DODGE_COINS,
+        )
+        .await?;
         let window_ms = (dodge_secs as u128) * 1000;
         let clutch = window_ms.saturating_sub(elapsed_ms) <= CLUTCH_DODGE_REMAINING_MS;
         let mut extras = Vec::new();
@@ -448,7 +467,13 @@ async fn resolve_throw_outcome(
         if matches!(
             outcome,
             MysteryOutcome::DoubleSplat | MysteryOutcome::GoldenJackpot
-        ) && db::tomato::record_umbrella_block(pool, attacker.0.get(), defender.0.get()).await?
+        ) && db::tomato::record_umbrella_block(
+            pool,
+            scope_key,
+            attacker.0.get(),
+            defender.0.get(),
+        )
+        .await?
         {
             return Ok((
                 format!(
@@ -472,21 +497,19 @@ async fn resolve_throw_outcome(
                 };
                 let hit_res = db::tomato::record_throw_hit(
                     pool,
+                    scope_key,
                     attacker.0.get(),
                     defender.0.get(),
                     base,
                     true,
                 )
                 .await?;
-                set_target_grace_cooldown(state, defender.0.get());
-                let splat_until = if let Some(gid) = ctx.guild_id() {
-                    apply_splatted_status(ctx.http(), ctx.cache(), state, gid, defender.0)
+                set_target_grace_cooldown(state, gid, defender.0.get());
+                let splat_until =
+                    apply_splatted_status(ctx.http(), ctx.cache(), state, guild_id, defender.0)
                         .await
                         .ok()
-                        .flatten()
-                } else {
-                    None
-                };
+                        .flatten();
                 let splat_tag = splat_until
                     .map(|until| {
                         format!(
@@ -508,9 +531,15 @@ async fn resolve_throw_outcome(
                 (line, accent, splat_until.is_some())
             }
             MysteryOutcome::CoinPinata => {
-                db::tomato::record_mystery_pinata(pool, attacker.0.get(), defender.0.get(), 25)
-                    .await?;
-                set_target_grace_cooldown(state, defender.0.get());
+                db::tomato::record_mystery_pinata(
+                    pool,
+                    scope_key,
+                    attacker.0.get(),
+                    defender.0.get(),
+                    25,
+                )
+                .await?;
+                set_target_grace_cooldown(state, gid, defender.0.get());
                 (
                     mystery_outcome_line(&attacker.1, &defender.1, outcome, 25),
                     Color::GOLD,
@@ -518,10 +547,10 @@ async fn resolve_throw_outcome(
                 )
             }
             MysteryOutcome::Boomerang => {
-                db::tomato::record_boomerang(pool, attacker.0.get()).await?;
-                let splat_tag = if let Some(gid) = ctx.guild_id()
-                    && let Ok(Some(until)) =
-                        apply_splatted_status(ctx.http(), ctx.cache(), state, gid, attacker.0).await
+                db::tomato::record_boomerang(pool, scope_key, attacker.0.get()).await?;
+                let splat_tag = if let Ok(Some(until)) =
+                    apply_splatted_status(ctx.http(), ctx.cache(), state, guild_id, attacker.0)
+                        .await
                 {
                     format!(
                         "\n🍅 **{}** is now **SPLATTED** *(fades <t:{until}:R> · wipe clean with `/basil`!)*",
@@ -540,7 +569,7 @@ async fn resolve_throw_outcome(
                 )
             }
             MysteryOutcome::ConfettiDud => {
-                db::tomato::record_confetti_dud(pool, attacker.0.get(), 5).await?;
+                db::tomato::record_confetti_dud(pool, scope_key, attacker.0.get(), 5).await?;
                 (
                     mystery_outcome_line(&attacker.1, &defender.1, outcome, 5),
                     Color::PURPLE,
@@ -551,7 +580,9 @@ async fn resolve_throw_outcome(
         return Ok((text, color, None, splatted));
     }
 
-    if db::tomato::record_umbrella_block(pool, attacker.0.get(), defender.0.get()).await? {
+    if db::tomato::record_umbrella_block(pool, scope_key, attacker.0.get(), defender.0.get())
+        .await?
+    {
         return Ok((
             format!(
                 "{}\n☂️ **{}** stayed spotless (1 Umbrella used, 0 coins) · **{}**'s hit streak reset",
@@ -566,18 +597,20 @@ async fn resolve_throw_outcome(
     }
 
     let base_coins = kind.hit_coins();
-    let hit_res =
-        db::tomato::record_throw_hit(pool, attacker.0.get(), defender.0.get(), base_coins, true)
-            .await?;
-    set_target_grace_cooldown(state, defender.0.get());
-    let splat_until = if let Some(gid) = ctx.guild_id() {
-        apply_splatted_status(ctx.http(), ctx.cache(), state, gid, defender.0)
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
+    let hit_res = db::tomato::record_throw_hit(
+        pool,
+        scope_key,
+        attacker.0.get(),
+        defender.0.get(),
+        base_coins,
+        true,
+    )
+    .await?;
+    set_target_grace_cooldown(state, gid, defender.0.get());
+    let splat_until = apply_splatted_status(ctx.http(), ctx.cache(), state, guild_id, defender.0)
+        .await
+        .ok()
+        .flatten();
     let splat_tag = splat_until
         .map(|until| {
             format!(
@@ -595,7 +628,7 @@ async fn resolve_throw_outcome(
     Ok((text, kind.embed_color(), None, splat_until.is_some()))
 }
 
-fn set_target_grace_cooldown(state: &AppState, target_id: u64) {
+fn set_target_grace_cooldown(state: &AppState, guild_id: u64, target_id: u64) {
     let now = Instant::now();
     if state.tomato_target_cooldowns.len() > 1000 {
         state
@@ -603,7 +636,7 @@ fn set_target_grace_cooldown(state: &AppState, target_id: u64) {
             .retain(|_, until| *until > now);
     }
     state.tomato_target_cooldowns.insert(
-        target_id,
+        (guild_id, target_id),
         now + Duration::from_secs(TARGET_HIT_COOLDOWN_SECS),
     );
 }

@@ -7,8 +7,8 @@ use tracing::error;
 
 use super::discord::lookup_live_member_status;
 use super::{
-    ApiError, MemberSession, SESSION_COOKIE_NAME, StaffCapabilities, StaffSession,
-    constant_time_token_eq,
+    ApiError, MemberSession, RequestedGuildId, SESSION_COOKIE_NAME, StaffCapabilities,
+    StaffSession, constant_time_token_eq,
 };
 use crate::db;
 use crate::serde_snowflake::parse_snowflake;
@@ -23,12 +23,10 @@ pub struct MemberAuth(pub MemberSession);
 pub struct OptionalMemberAuth(pub Option<MemberSession>);
 
 /// Authenticated caller for external-project / member Public Q&A API writes.
-/// Supports EITHER:
-/// 1. Server-to-server `Authorization: Bearer <PUBLIC_QA_API_KEY>` + `X-WLM-User-Id: <discord_snowflake>`
-/// 2. Discord Member OAuth signed session cookie (`MemberAuth`)
 #[derive(Debug, Clone)]
 pub struct PublicQaActor {
     pub user_id: u64,
+    pub guild_id: Option<u64>,
     pub is_guild_member: bool,
     pub is_staff: bool,
     pub via_api_key: bool,
@@ -38,32 +36,126 @@ pub struct PublicQaActor {
 #[derive(Debug, Clone)]
 pub struct OptionalPublicQaActor(pub Option<PublicQaActor>);
 
-/// Base extractor: any authenticated staff member (Welcome Wagon, Moderator, or Admin).
+/// Authenticated staff session identity (not bound to a specific guild yet; used by `/api/auth/me`
+/// and `/api/auth/guilds` for the Server Picker and Switcher).
+#[derive(Debug, Clone)]
+pub struct AnyStaffSessionAuth(pub StaffSession);
+
+/// Base guild-scoped extractor: any authenticated staff member (Welcome Wagon, Moderator, or Admin)
+/// verified for the request's target `guild_id`.
 #[derive(Debug, Clone)]
 pub struct StaffAuth(pub StaffSession);
 
-/// Restricted extractor: Welcome Wagon volunteers or Admins.
+/// Restricted guild-scoped extractor: Welcome Wagon volunteers or Admins in the target guild.
 #[derive(Debug, Clone)]
 pub struct WelcomeWagonAuth(pub StaffSession);
 
-/// Restricted extractor: Moderators or Admins (flags, warnings, moderation audit logs).
+/// Restricted guild-scoped extractor: Moderators or Admins in the target guild.
 #[derive(Debug, Clone)]
 pub struct ModeratorAuth(pub StaffSession);
 
-/// Restricted extractor: Guild Administrators or Bot Owners (configuration edits, SAM refresh).
+/// Restricted guild-scoped extractor: Guild Administrators or Bot Owners in the target guild.
 #[derive(Debug, Clone)]
 pub struct AdminAuth(pub StaffSession);
+
+/// Global platform extractor: strictly restricted to Discord users in `BOT_OWNER_IDS`
+/// (or local unauthenticated loopback dev bypass).
+#[derive(Debug, Clone)]
+pub struct BotOwnerAuth(pub StaffSession);
+
+/// Unauthenticated/public guild-context extractor resolving:
+/// `/api/guilds/{guild_id}/...` -> `X-WLM-Guild-Id` -> `?guild_id=` -> primary guild.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedGuild(pub Option<u64>);
+
+/// Strict version of [`ResolvedGuild`] returning `400 guild_required` when no server exists yet.
+#[derive(Debug, Clone, Copy)]
+pub struct RequiredGuild(pub u64);
 
 struct LoadedSession {
     uid: u64,
     username: String,
     display_name: String,
     avatar_url: Option<String>,
-    live_caps: StaffCapabilities,
-    is_guild_member: bool,
+    legacy_caps: StaffCapabilities,
+    legacy_is_guild_member: bool,
     session_scope: String,
     session_id: String,
+    manageable_guilds_json: Option<String>,
     secure: bool,
+}
+
+/// Resolve the target Discord `guild_id` for this HTTP request:
+/// 1. `RequestedGuildId` extension inserted by `/api/guilds/{guild_id}/...` rewrite middleware
+/// 2. `X-WLM-Guild-Id` header (validated snowflake + allowlist check)
+/// 3. `?guild_id=` query parameter (for public/member endpoints, validated + allowlist check)
+/// 4. Primary guild (`guilds.is_primary` -> `PRIMARY_GUILD_ID`/`GUILD_ID` -> first active guild)
+pub(crate) async fn resolve_requested_guild_id(
+    parts: &Parts,
+    state: &AppState,
+) -> Result<Option<u64>, ApiError> {
+    if let Some(RequestedGuildId(gid)) = parts.extensions.get::<RequestedGuildId>().copied() {
+        if !state.is_guild_allowed(gid) {
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "guild_not_allowed",
+                "This Discord server is not enabled on this bot instance.",
+            ));
+        }
+        return Ok(Some(gid));
+    }
+
+    if let Some(hdr) = parts
+        .headers
+        .get("x-wlm-guild-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let gid = parse_snowflake(hdr)
+            .map_err(|msg| {
+                ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_guild_id",
+                    format!("Invalid X-WLM-Guild-Id header: {msg}"),
+                )
+            })?
+            .get();
+        if !state.is_guild_allowed(gid) {
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "guild_not_allowed",
+                "This Discord server is not enabled on this bot instance.",
+            ));
+        }
+        return Ok(Some(gid));
+    }
+
+    if let Some(query) = parts.uri.query() {
+        for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+            if k == "guild_id" && !v.trim().is_empty() {
+                let gid = parse_snowflake(v.trim())
+                    .map_err(|msg| {
+                        ApiError::with_code(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_guild_id",
+                            format!("Invalid guild_id parameter: {msg}"),
+                        )
+                    })?
+                    .get();
+                if !state.is_guild_allowed(gid) {
+                    return Err(ApiError::with_code(
+                        StatusCode::FORBIDDEN,
+                        "guild_not_allowed",
+                        "This Discord server is not enabled on this bot instance.",
+                    ));
+                }
+                return Ok(Some(gid));
+            }
+        }
+    }
+
+    Ok(state.primary_guild_id().await)
 }
 
 async fn load_cookie_session(
@@ -121,30 +213,6 @@ async fn load_cookie_session(
         })?
         .get();
 
-    let db_caps = StaffCapabilities {
-        is_admin: row.is_admin,
-        is_moderator: row.is_moderator,
-        is_welcome_wagon: row.is_welcome_wagon,
-    };
-    let mut live_caps = db_caps;
-    let mut is_guild_member = row.is_guild_member;
-
-    if let Some((fresh_caps, fresh_member)) = lookup_live_member_status(state, uid).await {
-        if fresh_caps != db_caps || fresh_member != row.is_guild_member {
-            let _ = db::sessions::update_user_session_capabilities(
-                &state.pool,
-                uid,
-                fresh_caps.is_admin,
-                fresh_caps.is_moderator,
-                fresh_caps.is_welcome_wagon,
-                fresh_member,
-            )
-            .await;
-        }
-        live_caps = fresh_caps;
-        is_guild_member = fresh_member;
-    }
-
     let _ = db::sessions::touch_session_last_seen(
         &state.pool,
         &session_id,
@@ -157,13 +225,94 @@ async fn load_cookie_session(
         username: row.username,
         display_name: row.display_name,
         avatar_url: row.avatar_url,
-        live_caps,
-        is_guild_member,
+        legacy_caps: StaffCapabilities {
+            is_admin: row.is_admin,
+            is_moderator: row.is_moderator,
+            is_welcome_wagon: row.is_welcome_wagon,
+        },
+        legacy_is_guild_member: row.is_guild_member,
         session_scope: row.session_scope,
-        // Store the hashed DB session ID (never carry raw bearer cookie tokens in session structs).
         session_id: row.id,
+        manageable_guilds_json: row.manageable_guilds_json,
         secure,
     })
+}
+
+/// Resolve live (or persisted) capabilities and membership for `(session, guild_id)` with strict
+/// tenant isolation:
+/// - Bot Owners always receive full capabilities on any allowed guild.
+/// - When Discord is connected, live cache/REST is authoritative and syncs `session_guild_access`.
+/// - When Discord is offline, uses `session_guild_access` for `(session_id, guild_id)`.
+/// - Only falls back to legacy `sessions` booleans when the session has ZERO `session_guild_access`
+///   rows AND `guild_id` matches the primary guild.
+async fn resolve_capabilities_for_guild(
+    state: &AppState,
+    loaded: &LoadedSession,
+    guild_id: Option<u64>,
+) -> (StaffCapabilities, bool) {
+    if state.config.is_bot_owner(loaded.uid) {
+        return (
+            StaffCapabilities {
+                is_admin: true,
+                is_moderator: true,
+                is_welcome_wagon: true,
+            },
+            true,
+        );
+    }
+
+    let Some(gid) = guild_id else {
+        return (loaded.legacy_caps, loaded.legacy_is_guild_member);
+    };
+
+    if !state.is_guild_allowed(gid) {
+        return (StaffCapabilities::default(), false);
+    }
+
+    if let Some((fresh_caps, fresh_member)) =
+        lookup_live_member_status(state, gid, loaded.uid).await
+    {
+        let _ = db::sessions::upsert_session_guild_access(
+            &state.pool,
+            &loaded.session_id,
+            gid,
+            fresh_caps.is_admin,
+            fresh_caps.is_moderator,
+            fresh_caps.is_welcome_wagon,
+            fresh_member,
+        )
+        .await;
+        return (fresh_caps, fresh_member);
+    }
+
+    if let Ok(Some(row)) =
+        db::sessions::get_session_guild_access(&state.pool, &loaded.session_id, gid).await
+    {
+        return (
+            StaffCapabilities {
+                is_admin: row.is_admin,
+                is_moderator: row.is_moderator,
+                is_welcome_wagon: row.is_welcome_wagon,
+            },
+            row.is_guild_member,
+        );
+    }
+
+    // Strict tenant isolation: if this session has explicit `session_guild_access` rows for other
+    // guilds, never leak legacy primary booleans onto an ungranted guild.
+    let existing_grants = db::sessions::list_session_guild_access(&state.pool, &loaded.session_id)
+        .await
+        .unwrap_or_default();
+    if !existing_grants.is_empty() {
+        return (StaffCapabilities::default(), false);
+    }
+
+    let primary_gid = state.primary_guild_id().await;
+    if primary_gid == Some(gid) {
+        (loaded.legacy_caps, loaded.legacy_is_guild_member)
+    } else {
+        (StaffCapabilities::default(), false)
+    }
 }
 
 impl FromRequestParts<AppState> for MemberAuth {
@@ -173,6 +322,7 @@ impl FromRequestParts<AppState> for MemberAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        let target_guild_id = resolve_requested_guild_id(parts, state).await?;
         if state.config.local_unauthenticated_bypass_enabled() {
             if has_proxy_headers(parts) || !has_loopback_or_absent_host(parts) {
                 return Err(ApiError::with_code(
@@ -193,20 +343,30 @@ impl FromRequestParts<AppState> for MemberAuth {
                     is_moderator: true,
                     is_welcome_wagon: true,
                 },
+                is_bot_owner: true,
+                guild_id: target_guild_id.map(|g| g.to_string()),
+                guild_id_u64: target_guild_id,
                 session_id: None,
+                manageable_guilds_json: None,
             }));
         }
 
         let loaded = load_cookie_session(parts, state).await?;
+        let (live_caps, is_guild_member) =
+            resolve_capabilities_for_guild(state, &loaded, target_guild_id).await;
         Ok(MemberAuth(MemberSession {
             user_id: loaded.uid.to_string(),
             username: loaded.username,
             display_name: loaded.display_name,
             avatar_url: loaded.avatar_url,
-            is_staff: loaded.live_caps.has_any_staff_access(),
-            is_guild_member: loaded.is_guild_member,
-            capabilities: loaded.live_caps,
+            is_staff: live_caps.has_any_staff_access(),
+            is_guild_member,
+            capabilities: live_caps,
+            is_bot_owner: state.config.is_bot_owner(loaded.uid),
+            guild_id: target_guild_id.map(|g| g.to_string()),
+            guild_id_u64: target_guild_id,
             session_id: Some(loaded.session_id),
+            manageable_guilds_json: loaded.manageable_guilds_json,
         }))
     }
 }
@@ -218,18 +378,29 @@ impl FromRequestParts<AppState> for OptionalMemberAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        // Avoid auto-authenticating anonymous public visitors even in local dev mode unless a cookie exists.
+        let target_guild_id = resolve_requested_guild_id(parts, state)
+            .await
+            .ok()
+            .flatten();
         match load_cookie_session(parts, state).await {
-            Ok(loaded) => Ok(OptionalMemberAuth(Some(MemberSession {
-                user_id: loaded.uid.to_string(),
-                username: loaded.username,
-                display_name: loaded.display_name,
-                avatar_url: loaded.avatar_url,
-                is_staff: loaded.live_caps.has_any_staff_access(),
-                is_guild_member: loaded.is_guild_member,
-                capabilities: loaded.live_caps,
-                session_id: Some(loaded.session_id),
-            }))),
+            Ok(loaded) => {
+                let (live_caps, is_guild_member) =
+                    resolve_capabilities_for_guild(state, &loaded, target_guild_id).await;
+                Ok(OptionalMemberAuth(Some(MemberSession {
+                    user_id: loaded.uid.to_string(),
+                    username: loaded.username,
+                    display_name: loaded.display_name,
+                    avatar_url: loaded.avatar_url,
+                    is_staff: live_caps.has_any_staff_access(),
+                    is_guild_member,
+                    capabilities: live_caps,
+                    is_bot_owner: state.config.is_bot_owner(loaded.uid),
+                    guild_id: target_guild_id.map(|g| g.to_string()),
+                    guild_id_u64: target_guild_id,
+                    session_id: Some(loaded.session_id),
+                    manageable_guilds_json: loaded.manageable_guilds_json,
+                })))
+            }
             Err(_) => Ok(OptionalMemberAuth(None)),
         }
     }
@@ -295,14 +466,18 @@ async fn resolve_bearer_qa_actor(
         })?
         .get();
 
-    // Fail closed when live guild membership cannot be verified (bot offline, GUILD_ID unset, or Discord REST error).
-    let (is_staff, is_guild_member) = match lookup_live_member_status(state, uid).await {
-        Some((caps, in_guild)) => (caps.has_any_staff_access(), in_guild),
+    let target_guild_id = resolve_requested_guild_id(parts, state).await?;
+    let (is_staff, is_guild_member) = match target_guild_id {
+        Some(gid) => match lookup_live_member_status(state, gid, uid).await {
+            Some((caps, in_guild)) => (caps.has_any_staff_access(), in_guild),
+            None => (state.config.bot_owner_ids.contains(&uid), false),
+        },
         None => (state.config.bot_owner_ids.contains(&uid), false),
     };
 
     Ok(PublicQaActor {
         user_id: uid,
+        guild_id: target_guild_id,
         is_guild_member,
         is_staff,
         via_api_key: true,
@@ -323,6 +498,7 @@ impl FromRequestParts<AppState> for PublicQaActor {
         let user_id = member.user_id.parse::<u64>().unwrap_or(0);
         Ok(PublicQaActor {
             user_id,
+            guild_id: member.guild_id_u64,
             is_guild_member: member.is_guild_member,
             is_staff: member.is_staff,
             via_api_key: false,
@@ -338,7 +514,6 @@ impl FromRequestParts<AppState> for OptionalPublicQaActor {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         if let Some(token) = extract_bearer_token(parts) {
-            // If a Bearer header is explicitly sent, validate it; only require X-WLM-User-Id if present.
             let Some(expected_key) = state
                 .config
                 .public_qa_api_key
@@ -372,11 +547,99 @@ impl FromRequestParts<AppState> for OptionalPublicQaActor {
         Ok(OptionalPublicQaActor(member.and_then(|m| {
             m.user_id.parse::<u64>().ok().map(|user_id| PublicQaActor {
                 user_id,
+                guild_id: m.guild_id_u64,
                 is_guild_member: m.is_guild_member,
                 is_staff: m.is_staff,
                 via_api_key: false,
             })
         })))
+    }
+}
+
+impl FromRequestParts<AppState> for AnyStaffSessionAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let target_guild_id = resolve_requested_guild_id(parts, state).await?;
+        if state.config.local_unauthenticated_bypass_enabled() {
+            if has_proxy_headers(parts) || !has_loopback_or_absent_host(parts) {
+                return Err(ApiError::with_code(
+                    StatusCode::UNAUTHORIZED,
+                    "local_bypass_rejected",
+                    "Local development bypass cannot be used through proxies or non-loopback hosts.",
+                ));
+            }
+            return Ok(AnyStaffSessionAuth(StaffSession {
+                user_id: "0".to_string(),
+                username: "local-dev".to_string(),
+                display_name: "Local Dev Staff".to_string(),
+                avatar_url: None,
+                capabilities: StaffCapabilities {
+                    is_admin: true,
+                    is_moderator: true,
+                    is_welcome_wagon: true,
+                },
+                is_bot_owner: true,
+                guild_id: target_guild_id.map(|g| g.to_string()),
+                guild_id_u64: target_guild_id,
+                session_id: None,
+                manageable_guilds_json: None,
+            }));
+        }
+
+        let loaded = load_cookie_session(parts, state).await?;
+        if loaded.session_scope != "staff" {
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "staff_access_required",
+                "Staff session required to access this endpoint.",
+            ));
+        }
+
+        let is_bot_owner = state.config.is_bot_owner(loaded.uid);
+        let (target_caps, _) =
+            resolve_capabilities_for_guild(state, &loaded, target_guild_id).await;
+
+        let has_manageable = loaded
+            .manageable_guilds_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<super::CachedOAuthGuild>>(raw).ok())
+            .is_some_and(|list| !list.is_empty());
+
+        let has_any_grant = is_bot_owner
+            || target_caps.has_any_staff_access()
+            || has_manageable
+            || db::sessions::list_session_guild_access(&state.pool, &loaded.session_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .any(|g| g.is_admin || g.is_moderator || g.is_welcome_wagon);
+
+        if !has_any_grant {
+            let _ = db::sessions::revoke_user_staff_sessions(&state.pool, loaded.uid).await;
+            return Err(ApiError::with_code(
+                StatusCode::UNAUTHORIZED,
+                "staff_access_revoked",
+                "Your staff access has been revoked. Please sign in again if your roles were restored.",
+            )
+            .clearing_session(loaded.secure));
+        }
+
+        Ok(AnyStaffSessionAuth(StaffSession {
+            user_id: loaded.uid.to_string(),
+            username: loaded.username,
+            display_name: loaded.display_name,
+            avatar_url: loaded.avatar_url,
+            capabilities: target_caps,
+            is_bot_owner,
+            guild_id: target_guild_id.map(|g| g.to_string()),
+            guild_id_u64: target_guild_id,
+            session_id: Some(loaded.session_id),
+            manageable_guilds_json: loaded.manageable_guilds_json,
+        }))
     }
 }
 
@@ -387,6 +650,7 @@ impl FromRequestParts<AppState> for StaffAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        let target_guild_id = resolve_requested_guild_id(parts, state).await?;
         if state.config.local_unauthenticated_bypass_enabled() {
             if has_proxy_headers(parts) || !has_loopback_or_absent_host(parts) {
                 return Err(ApiError::with_code(
@@ -405,14 +669,15 @@ impl FromRequestParts<AppState> for StaffAuth {
                     is_moderator: true,
                     is_welcome_wagon: true,
                 },
+                is_bot_owner: true,
+                guild_id: target_guild_id.map(|g| g.to_string()),
+                guild_id_u64: target_guild_id,
                 session_id: None,
+                manageable_guilds_json: None,
             }));
         }
 
         let loaded = load_cookie_session(parts, state).await?;
-
-        // Strictly isolate session scopes: member-scoped sessions can never access staff endpoints
-        // (even if the user also holds staff roles — they must authenticate via staff-mode OAuth).
         if loaded.session_scope != "staff" {
             return Err(ApiError::with_code(
                 StatusCode::FORBIDDEN,
@@ -421,8 +686,32 @@ impl FromRequestParts<AppState> for StaffAuth {
             ));
         }
 
-        if !loaded.live_caps.has_any_staff_access() {
-            // Staff-scoped session that no longer holds any staff capability -> revoke immediately & clear cookie.
+        let is_bot_owner = state.config.is_bot_owner(loaded.uid);
+        let (live_caps, _) = resolve_capabilities_for_guild(state, &loaded, target_guild_id).await;
+
+        if !live_caps.has_any_staff_access() {
+            // Check whether the user still has staff access on ANY other guild or manageable servers.
+            let has_manageable = loaded
+                .manageable_guilds_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<super::CachedOAuthGuild>>(raw).ok())
+                .is_some_and(|list| !list.is_empty());
+            let has_other_guild =
+                db::sessions::list_session_guild_access(&state.pool, &loaded.session_id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|g| {
+                        Some(g.guild_id as u64) != target_guild_id
+                            && (g.is_admin || g.is_moderator || g.is_welcome_wagon)
+                    });
+            if has_other_guild || has_manageable {
+                return Err(ApiError::with_code(
+                    StatusCode::FORBIDDEN,
+                    "guild_access_denied",
+                    "You do not have staff permissions in this Discord server.",
+                ));
+            }
             let _ = db::sessions::revoke_user_staff_sessions(&state.pool, loaded.uid).await;
             return Err(ApiError::with_code(
                 StatusCode::UNAUTHORIZED,
@@ -437,8 +726,12 @@ impl FromRequestParts<AppState> for StaffAuth {
             username: loaded.username,
             display_name: loaded.display_name,
             avatar_url: loaded.avatar_url,
-            capabilities: loaded.live_caps,
+            capabilities: live_caps,
+            is_bot_owner,
+            guild_id: target_guild_id.map(|g| g.to_string()),
+            guild_id_u64: target_guild_id,
             session_id: Some(loaded.session_id),
+            manageable_guilds_json: loaded.manageable_guilds_json,
         }))
     }
 }
@@ -497,6 +790,58 @@ impl FromRequestParts<AppState> for AdminAuth {
             ));
         }
         Ok(AdminAuth(session))
+    }
+}
+
+impl FromRequestParts<AppState> for BotOwnerAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let AnyStaffSessionAuth(session) =
+            AnyStaffSessionAuth::from_request_parts(parts, state).await?;
+        if !session.is_bot_owner {
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "bot_owner_required",
+                "Bot Owner permissions are required for platform-wide operations.",
+            ));
+        }
+        Ok(BotOwnerAuth(session))
+    }
+}
+
+impl FromRequestParts<AppState> for ResolvedGuild {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let gid = resolve_requested_guild_id(parts, state).await?;
+        Ok(ResolvedGuild(gid))
+    }
+}
+
+impl FromRequestParts<AppState> for RequiredGuild {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let gid = resolve_requested_guild_id(parts, state)
+            .await?
+            .ok_or_else(|| {
+                ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "guild_required",
+                    "No Discord server is configured or selected for this request.",
+                )
+            })?;
+        Ok(RequiredGuild(gid))
     }
 }
 

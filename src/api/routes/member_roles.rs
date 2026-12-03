@@ -20,7 +20,7 @@ use crate::bot::moderation::role_guard::evaluate_role_in_guild;
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2, send_promotion_dm_v2};
 use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
 use crate::db;
-use crate::serde_snowflake::{from_db_id, normalize_reason, parse_snowflake};
+use crate::serde_snowflake::{normalize_reason, parse_snowflake};
 use crate::state::AppState;
 
 const MAX_ROLE_OPS_PER_REQUEST: usize = 25;
@@ -72,15 +72,6 @@ pub struct PromoteMemberResponse {
     pub removed_role_ids: Vec<String>,
 }
 
-async fn resolve_splatted_role_id(state: &AppState, guild_id: u64) -> Option<u64> {
-    db::settings::get_guild_settings(&state.pool, guild_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.tomato_splatted_role_id.and_then(from_db_id))
-        .map(|nz| nz.get())
-}
-
 /// Add and/or remove server roles on a member with strict hierarchy & privilege guardrails.
 pub async fn update_member_roles(
     ModeratorAuth(staff): ModeratorAuth,
@@ -90,12 +81,8 @@ pub async fn update_member_roles(
 ) -> Result<Json<UpdateMemberRolesResponse>, ApiError> {
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
 
     if payload.add_role_ids.len() + payload.remove_role_ids.len() > MAX_ROLE_OPS_PER_REQUEST {
         return Err(ApiError::new(
@@ -166,7 +153,7 @@ pub async fn update_member_roles(
         RequiredMemberPerm::ManageRoles,
     )?;
 
-    let splatted_role_id = resolve_splatted_role_id(&state, gid).await;
+    let splatted_role_id = gcfg.tomato_splatted_role_id;
     let bot_id = handle.cache.current_user().id;
 
     struct PendingRoleOp {
@@ -194,6 +181,7 @@ pub async fn update_member_roles(
                     role,
                     splatted_role_id,
                     &state.config,
+                    &gcfg,
                 ) {
                     return Err((
                         StatusCode::FORBIDDEN,
@@ -221,6 +209,7 @@ pub async fn update_member_roles(
                     role,
                     splatted_role_id,
                     &state.config,
+                    &gcfg,
                 ) {
                     return Err((
                         StatusCode::FORBIDDEN,
@@ -454,12 +443,8 @@ pub async fn promote_member(
     }
     let is_promote = direction == "promote";
 
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
 
     let mut extra_remove_ids: Vec<u64> = Vec::new();
     for raw in payload.remove_role_ids.iter().take(10) {
@@ -502,7 +487,7 @@ pub async fn promote_member(
         RequiredMemberPerm::ManageRoles,
     )?;
 
-    let splatted_role_id = resolve_splatted_role_id(&state, gid).await;
+    let splatted_role_id = gcfg.tomato_splatted_role_id;
     let bot_id = handle.cache.current_user().id;
 
     let (role_name, guild_name, validated_channel, validated_extra_removes) = handle
@@ -523,6 +508,7 @@ pub async fn promote_member(
                 role,
                 splatted_role_id,
                 &state.config,
+                &gcfg,
             ) {
                 return Err((StatusCode::FORBIDDEN, msg.to_string()));
             }
@@ -543,6 +529,7 @@ pub async fn promote_member(
                     rm_role,
                     splatted_role_id,
                     &state.config,
+                    &gcfg,
                 ) {
                     return Err((
                         StatusCode::FORBIDDEN,

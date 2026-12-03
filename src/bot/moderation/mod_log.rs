@@ -107,6 +107,15 @@ pub fn resolve_item_button(id: i64, is_warning: bool) -> CreateButton<'static> {
         .style(ButtonStyle::Success)
 }
 
+/// Resolve effective `flag_alert_channel_id` for a guild via `ResolvedGuildConfig`
+/// (respecting DB overrides, explicit admin clearing, and never bleeding `.env` IDs into other guilds).
+pub async fn resolve_flag_alert_channel(state: &AppState, guild_id: GuildId) -> Option<ChannelId> {
+    let gcfg = state.guild_config(guild_id.get()).await;
+    gcfg.flag_alert_channel_id
+        .and_then(std::num::NonZeroU64::new)
+        .map(|nz| ChannelId::new(nz.get()))
+}
+
 /// Post a Components V2 audit card to the guild's configured `#mod-log` channel (if set),
 /// returning `(channel_id, message_id)` when posted so interactive buttons can later be synced.
 pub async fn send_mod_log_v2(

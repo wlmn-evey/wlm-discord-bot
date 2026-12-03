@@ -10,6 +10,7 @@ use super::{
 pub struct DonationSettingsRow {
     #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub guild_id: i64,
+    pub enabled: bool,
     pub donation_url: String,
     #[serde(serialize_with = "crate::serde_snowflake::serialize_opt_i64")]
     pub supporter_role_id: Option<i64>,
@@ -36,6 +37,7 @@ impl DonationSettingsRow {
         };
         Self {
             guild_id: guild_id as i64,
+            enabled: false,
             donation_url: url,
             supporter_role_id: default_supporter_role.map(|id| id as i64),
             alert_channel_id: None,
@@ -51,6 +53,7 @@ impl DonationSettingsRow {
 
 #[derive(Debug, Clone)]
 pub struct DonationSettingsUpdate {
+    pub enabled: Option<bool>,
     pub donation_url: String,
     pub supporter_role_id: Option<u64>,
     pub alert_channel_id: Option<u64>,
@@ -80,7 +83,7 @@ pub async fn get_settings(
 ) -> DonationResult<DonationSettingsRow> {
     let existing: Option<DonationSettingsRow> = sqlx::query_as(
         r#"
-        SELECT guild_id, donation_url, supporter_role_id, alert_channel_id,
+        SELECT guild_id, COALESCE(enabled, FALSE) AS enabled, donation_url, supporter_role_id, alert_channel_id,
                self_service_claim_enabled, auto_revoke_on_refund, send_confirmation_dm,
                code_ttl_minutes, max_verify_attempts, updated_at
         FROM donation_settings
@@ -121,12 +124,13 @@ pub async fn upsert_settings(
     let row: DonationSettingsRow = sqlx::query_as(
         r#"
         INSERT INTO donation_settings (
-            guild_id, donation_url, supporter_role_id, alert_channel_id,
+            guild_id, enabled, donation_url, supporter_role_id, alert_channel_id,
             self_service_claim_enabled, auto_revoke_on_refund, send_confirmation_dm,
             code_ttl_minutes, max_verify_attempts, updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, utc_now_iso())
+        VALUES ($1, COALESCE($10, TRUE), $2, $3, $4, $5, $6, $7, $8, $9, utc_now_iso())
         ON CONFLICT (guild_id) DO UPDATE SET
+            enabled                    = COALESCE($10, donation_settings.enabled),
             donation_url               = EXCLUDED.donation_url,
             supporter_role_id          = EXCLUDED.supporter_role_id,
             alert_channel_id           = EXCLUDED.alert_channel_id,
@@ -136,7 +140,7 @@ pub async fn upsert_settings(
             code_ttl_minutes           = EXCLUDED.code_ttl_minutes,
             max_verify_attempts        = EXCLUDED.max_verify_attempts,
             updated_at                 = utc_now_iso()
-        RETURNING guild_id, donation_url, supporter_role_id, alert_channel_id,
+        RETURNING guild_id, COALESCE(enabled, FALSE) AS enabled, donation_url, supporter_role_id, alert_channel_id,
                   self_service_claim_enabled, auto_revoke_on_refund, send_confirmation_dm,
                   code_ttl_minutes, max_verify_attempts, updated_at
         "#,
@@ -150,6 +154,7 @@ pub async fn upsert_settings(
     .bind(update.send_confirmation_dm)
     .bind(update.code_ttl_minutes)
     .bind(update.max_verify_attempts)
+    .bind(update.enabled)
     .fetch_one(pool)
     .await?;
 

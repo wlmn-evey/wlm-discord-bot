@@ -108,6 +108,7 @@ pub async fn sam_exclude_add(
         .await?;
         return Ok(());
     }
+    ctx.data().invalidate_guild_config(guild_id.get());
 
     if matches!(target, SamExclusionTarget::Channel) {
         let _ = db::sam::delete_channel_report(&ctx.data().pool, guild_id.get(), channel.id.get())
@@ -336,6 +337,7 @@ pub async fn sam_exclude_remove(
             .await?;
         return Ok(());
     }
+    ctx.data().invalidate_guild_config(guild_id.get());
 
     let display = match cached_name {
         Some(name) if removed_label == "channel" => format!("**#{name}** (<#{target_id}>)"),
@@ -648,6 +650,7 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                             .await
                             {
                                 Ok(res) if res.changed => {
+                                    state.invalidate_guild_config(guild_id.get());
                                     let _ = db::moderation::record_action(
                                         &state.pool,
                                         guild_id.get(),
@@ -763,6 +766,7 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                     {
                         Ok(res) if res.changed => {
                             changed += 1;
+                            state.invalidate_guild_config(guild_id.get());
                             if add && matches!(target, SamExclusionTarget::Channel) {
                                 let _ = db::sam::delete_channel_report(
                                     &state.pool,

@@ -34,8 +34,8 @@ pub use appeals_void::{
 };
 pub use auth::{
     BTN_RESOLVE_FLAG_PREFIX, cached_user_is_staff_moderator, format_moderator_mention,
-    invoker_display_name, is_staff_moderator, member_can_timeout, member_is_staff_moderator,
-    resolve_live_member, resolve_mod_log_channel,
+    guild_member_is_staff_moderator, invoker_display_name, is_staff_moderator, member_can_timeout,
+    member_is_staff_moderator, resolve_live_member, resolve_mod_log_channel,
 };
 pub(crate) use auth::{
     can_actor_manage_staff_notes_for, check_hierarchy, check_hierarchy_for_actor,
@@ -59,9 +59,9 @@ pub use locks::{
     BTN_UNLOCK_CHANNEL_PREFIX, handle_unlock_channel_button, locks, spawn_auto_unlock_task,
 };
 pub use mod_log::{
-    ModLogCard, resolve_dm_privacy_url, resolve_item_button, send_appeal_resolution_dm_v2,
-    send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2, send_promotion_dm_v2, send_timeout_dm_v2,
-    send_tomato_gift_dm_v2, send_warning_dm_v2,
+    ModLogCard, resolve_dm_privacy_url, resolve_flag_alert_channel, resolve_item_button,
+    send_appeal_resolution_dm_v2, send_ban_dm_v2, send_kick_dm_v2, send_mod_log_v2,
+    send_promotion_dm_v2, send_timeout_dm_v2, send_tomato_gift_dm_v2, send_warning_dm_v2,
 };
 pub use modlogs::modlogs;
 pub use notes::{note, notes};

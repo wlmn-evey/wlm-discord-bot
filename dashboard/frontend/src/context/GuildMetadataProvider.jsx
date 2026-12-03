@@ -2,30 +2,30 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../api';
 import { GuildMetadataContext } from './GuildMetadataContext';
 
-export function GuildMetadataProvider({ enabled, botOnline, children }) {
+export function GuildMetadataProvider({ enabled, guildId, botOnline, children }) {
   const [metadata, setMetadata] = useState(null);
   const [loading, setLoading] = useState(false);
 
   const refreshMetadata = useCallback(async () => {
-    if (!enabled) return;
+    if (!enabled || !guildId) return;
     try {
       setLoading(true);
-      const data = await apiFetch('/api/guild/metadata');
+      const data = await apiFetch('/api/guild/metadata', { guildId });
       setMetadata(data);
     } catch {
       // Non-fatal: pages still fall back gracefully when metadata isn't ready yet
     } finally {
       setLoading(false);
     }
-  }, [enabled]);
+  }, [enabled, guildId]);
 
   useEffect(() => {
-    if (enabled) {
+    if (enabled && guildId) {
       refreshMetadata();
     } else {
       setMetadata(null);
     }
-  }, [enabled, botOnline, refreshMetadata]);
+  }, [enabled, guildId, botOnline, refreshMetadata]);
 
   const value = useMemo(() => {
     const channels = metadata?.channels || [];
@@ -54,6 +54,7 @@ export function GuildMetadataProvider({ enabled, botOnline, children }) {
       metadata,
       loading,
       botConnected: Boolean(metadata?.bot_connected),
+      guildId: metadata?.guild_id || guildId || null,
       guildName: metadata?.guild_name || null,
       channels,
       textChannels,
@@ -65,7 +66,7 @@ export function GuildMetadataProvider({ enabled, botOnline, children }) {
       channelPermissionStatus,
       refreshMetadata,
     };
-  }, [metadata, loading, refreshMetadata]);
+  }, [metadata, guildId, loading, refreshMetadata]);
 
   return <GuildMetadataContext.Provider value={value}>{children}</GuildMetadataContext.Provider>;
 }

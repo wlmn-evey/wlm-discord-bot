@@ -366,7 +366,8 @@ async fn member_profiles_pii_protection_birthdays_leap_year_and_gdpr_lifecycle()
     )
     .await
     .unwrap();
-    db::privacy::add_restriction(&pool, bob_uid, "birthday_announcements", None)
+    let scope_key = db::networks::guild_scope_key(TEST_GUILD_ID);
+    db::privacy::add_restriction(&pool, &scope_key, bob_uid, "birthday_announcements", None)
         .await
         .unwrap();
 

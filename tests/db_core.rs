@@ -12,47 +12,61 @@ use common::test_pool;
 #[tokio::test]
 async fn activity_counter_persists_increments() {
     let pool = test_pool().await;
+    let guild_id = 100u64;
 
-    assert_eq!(db::activity::get_message_count(&pool, 42).await.unwrap(), 0);
     assert_eq!(
-        db::activity::increment_message_count(&pool, 42)
+        db::activity::get_message_count(&pool, guild_id, 42)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db::activity::increment_message_count(&pool, guild_id, 42)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
-        db::activity::increment_message_count(&pool, 42)
+        db::activity::increment_message_count(&pool, guild_id, 42)
             .await
             .unwrap(),
         2
     );
-    assert_eq!(db::activity::get_message_count(&pool, 42).await.unwrap(), 2);
+    assert_eq!(
+        db::activity::get_message_count(&pool, guild_id, 42)
+            .await
+            .unwrap(),
+        2
+    );
 
-    let all = db::activity::get_all_message_counts(&pool).await.unwrap();
+    let all = db::activity::get_all_message_counts(&pool, guild_id)
+        .await
+        .unwrap();
     assert_eq!(all.get(&42), Some(&2));
 }
 
 #[tokio::test]
 async fn graduation_queue_persists_until_explicitly_removed() {
     let pool = test_pool().await;
+    let guild_id = 100u64;
 
     assert!(
-        db::graduations::enqueue_graduation(&pool, 1001, Some(9001))
+        db::graduations::enqueue_graduation(&pool, guild_id, 1001, Some(9001))
             .await
             .unwrap()
     );
     assert!(
-        !db::graduations::enqueue_graduation(&pool, 1001, Some(9001))
+        !db::graduations::enqueue_graduation(&pool, guild_id, 1001, Some(9001))
             .await
             .unwrap()
     );
     assert!(
-        db::graduations::enqueue_graduation(&pool, 1002, None)
+        db::graduations::enqueue_graduation(&pool, guild_id, 1002, None)
             .await
             .unwrap()
     );
 
-    let pending = db::graduations::list_pending_graduations(&pool)
+    let pending = db::graduations::list_pending_graduations(&pool, guild_id)
         .await
         .unwrap();
     assert_eq!(pending.len(), 2);
@@ -60,10 +74,10 @@ async fn graduation_queue_persists_until_explicitly_removed() {
     assert_eq!(pending[0].requested_by, Some(9001));
 
     // Listing does not delete; explicit removal removes only the completed entry.
-    db::graduations::remove_from_queue(&pool, 1001)
+    db::graduations::remove_from_queue(&pool, guild_id, 1001)
         .await
         .unwrap();
-    let remaining = db::graduations::list_pending_graduations(&pool)
+    let remaining = db::graduations::list_pending_graduations(&pool, guild_id)
         .await
         .unwrap();
     assert_eq!(remaining.len(), 1);
@@ -73,24 +87,27 @@ async fn graduation_queue_persists_until_explicitly_removed() {
 #[tokio::test]
 async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() {
     let pool = test_pool().await;
+    let scope = "guild:100";
     let uid = 777;
 
     assert!(
-        db::tomato::claim_starter_tomatoes(&pool, uid)
+        db::tomato::claim_starter_tomatoes(&pool, scope, uid)
             .await
             .unwrap()
     );
     assert!(
-        !db::tomato::claim_starter_tomatoes(&pool, uid)
+        !db::tomato::claim_starter_tomatoes(&pool, scope, uid)
             .await
             .unwrap()
     );
 
-    let stats = db::tomato::get_or_create_stats(&pool, uid).await.unwrap();
+    let stats = db::tomato::get_or_create_stats(&pool, scope, uid)
+        .await
+        .unwrap();
     assert!(stats.claimed_starter);
     assert_eq!(stats.coins, db::tomato::STARTER_COINS);
 
-    let inv = db::tomato::get_inventory(&pool, uid).await.unwrap();
+    let inv = db::tomato::get_inventory(&pool, scope, uid).await.unwrap();
     assert_eq!(inv.len(), 2);
     assert_eq!(inv[0].item_name, "Fresh Basil");
     assert_eq!(inv[0].quantity, 2);
@@ -99,7 +116,7 @@ async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() 
 
     let now = Utc::now();
     assert_eq!(
-        db::tomato::process_daily_claim(&pool, uid, 120, now)
+        db::tomato::process_daily_claim(&pool, scope, uid, 120, now)
             .await
             .unwrap(),
         DailyClaimResult::Claimed {
@@ -112,22 +129,23 @@ async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() 
         }
     );
 
-    let cooldown = db::tomato::process_daily_claim(&pool, uid, 120, now + Duration::hours(2))
-        .await
-        .unwrap();
+    let cooldown =
+        db::tomato::process_daily_claim(&pool, scope, uid, 120, now + Duration::hours(2))
+            .await
+            .unwrap();
     assert!(matches!(
         cooldown,
         DailyClaimResult::OnCooldown { hours: 20, .. }
     ));
 
     assert_eq!(
-        db::tomato::purchase_lootbox(&pool, uid, 150, "Golden Tomato")
+        db::tomato::purchase_lootbox(&pool, scope, uid, 150, "Golden Tomato")
             .await
             .unwrap(),
         LootboxPurchaseResult::Purchased { new_balance: 20 }
     );
     assert_eq!(
-        db::tomato::purchase_lootbox(&pool, uid, 100, "Rotten Tomato")
+        db::tomato::purchase_lootbox(&pool, scope, uid, 100, "Rotten Tomato")
             .await
             .unwrap(),
         LootboxPurchaseResult::InsufficientFunds {
@@ -136,26 +154,26 @@ async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() 
     );
     // Rejects non-positive cost
     assert!(
-        db::tomato::purchase_lootbox(&pool, uid, -10, "Golden Tomato")
+        db::tomato::purchase_lootbox(&pool, scope, uid, -10, "Golden Tomato")
             .await
             .is_err()
     );
 
     assert!(
-        db::tomato::remove_from_inventory(&pool, uid, "Golden Tomato", 1)
+        db::tomato::remove_from_inventory(&pool, scope, uid, "Golden Tomato", 1)
             .await
             .unwrap()
     );
     assert!(
-        !db::tomato::remove_from_inventory(&pool, uid, "Golden Tomato", 1)
+        !db::tomato::remove_from_inventory(&pool, scope, uid, "Golden Tomato", 1)
             .await
             .unwrap()
     );
 
-    db::tomato::increment_stat(&pool, uid, TomatoStatField::TomatoesThrown, 3)
+    db::tomato::increment_stat(&pool, scope, uid, TomatoStatField::TomatoesThrown, 3)
         .await
         .unwrap();
-    let board = db::tomato::get_leaderboard(&pool, TomatoStatField::TomatoesThrown, 10)
+    let board = db::tomato::get_leaderboard(&pool, scope, TomatoStatField::TomatoesThrown, 10)
         .await
         .unwrap();
     assert_eq!(board.len(), 1);
@@ -165,13 +183,14 @@ async fn tomato_starter_daily_lootbox_and_inventory_are_atomic_and_persistent() 
 #[tokio::test]
 async fn tomato_coin_transfer_rejects_negative_self_and_overdraft() {
     let pool = test_pool().await;
-    db::tomato::increment_stat(&pool, 10, TomatoStatField::Coins, 100)
+    let scope = "guild:100";
+    db::tomato::increment_stat(&pool, scope, 10, TomatoStatField::Coins, 100)
         .await
         .unwrap();
 
     // Negative or self transfers are rejected without altering balances
     assert!(matches!(
-        db::tomato::transfer_coins(&pool, 10, 20, -50)
+        db::tomato::transfer_coins(&pool, scope, 10, 20, -50)
             .await
             .unwrap(),
         CoinTransferResult::InsufficientFunds {
@@ -179,25 +198,31 @@ async fn tomato_coin_transfer_rejects_negative_self_and_overdraft() {
         }
     ));
     assert!(matches!(
-        db::tomato::transfer_coins(&pool, 10, 10, 10).await.unwrap(),
+        db::tomato::transfer_coins(&pool, scope, 10, 10, 10)
+            .await
+            .unwrap(),
         CoinTransferResult::InsufficientFunds {
             sender_balance: 100
         }
     ));
 
     assert_eq!(
-        db::tomato::transfer_coins(&pool, 10, 20, 40).await.unwrap(),
+        db::tomato::transfer_coins(&pool, scope, 10, 20, 40)
+            .await
+            .unwrap(),
         CoinTransferResult::Transferred {
             sender_balance: 60,
             recipient_balance: 40,
         }
     );
     assert_eq!(
-        db::tomato::transfer_coins(&pool, 10, 20, 99).await.unwrap(),
+        db::tomato::transfer_coins(&pool, scope, 10, 20, 99)
+            .await
+            .unwrap(),
         CoinTransferResult::InsufficientFunds { sender_balance: 60 }
     );
 
-    let summary = db::tomato::get_economy_summary(&pool).await.unwrap();
+    let summary = db::tomato::get_economy_summary(&pool, scope).await.unwrap();
     assert_eq!(summary.total_players, 2);
     assert_eq!(summary.total_coins, 100);
 }
@@ -205,27 +230,30 @@ async fn tomato_coin_transfer_rejects_negative_self_and_overdraft() {
 #[tokio::test]
 async fn tomato_activity_milestones_persist_in_database() {
     let pool = test_pool().await;
+    let scope = "guild:100";
     let uid = 888;
 
-    let first = db::tomato::record_activity_message(&pool, uid, 2)
+    let first = db::tomato::record_activity_message(&pool, scope, uid, 2)
         .await
         .unwrap();
     assert_eq!(first.message_count, 1);
     assert!(!first.reached_milestone);
 
-    let second = db::tomato::record_activity_message(&pool, uid, 2)
+    let second = db::tomato::record_activity_message(&pool, scope, uid, 2)
         .await
         .unwrap();
     assert_eq!(second.message_count, 2);
     assert!(!second.reached_milestone);
 
-    let third = db::tomato::record_activity_message(&pool, uid, 5)
+    let third = db::tomato::record_activity_message(&pool, scope, uid, 5)
         .await
         .unwrap();
     assert_eq!(third.message_count, 3);
     assert!(third.reached_milestone);
 
-    let stats = db::tomato::get_or_create_stats(&pool, uid).await.unwrap();
+    let stats = db::tomato::get_or_create_stats(&pool, scope, uid)
+        .await
+        .unwrap();
     assert_eq!(stats.next_milestone, Some(8));
 }
 

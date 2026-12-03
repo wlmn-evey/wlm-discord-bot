@@ -9,6 +9,7 @@ import {
   Squares2X2Icon,
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../api';
+import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
@@ -26,6 +27,15 @@ import TimeDisplay from '../components/TimeDisplay';
 
 function formFromConfig(cfg) {
   return {
+    approval_enabled: Boolean(cfg.approval_enabled),
+    approval_waiting_room_channel_id: cfg.approval_waiting_room_channel_id || '',
+    approval_unapproved_role_id: cfg.approval_unapproved_role_id || '',
+    approval_member_role_id: cfg.approval_member_role_id || '',
+    welcome_wagon_enabled: Boolean(cfg.welcome_wagon_enabled),
+    welcome_wagon_role_id: cfg.welcome_wagon_role_id || '',
+    welcome_new_in_town_role_id: cfg.welcome_new_in_town_role_id || '',
+    flag_moderator_role_ids: cfg.flag_moderator_role_ids || [],
+    flag_notify_user_ids: cfg.flag_notify_user_ids || [],
     welcome_graduation_threshold: String(cfg.welcome_graduation_threshold ?? 50),
     welcome_wagon_report_channel_id: cfg.welcome_wagon_report_channel_id || '',
     welcome_celebration_channel_id: cfg.welcome_celebration_channel_id || '',
@@ -51,6 +61,7 @@ function formFromConfig(cfg) {
 
 function Configuration({ user, onDirtyChange }) {
   const toast = useToast();
+  const { refreshGuilds } = useGuilds();
   const guildMeta = useGuildMetadata();
   const [searchParams] = useSearchParams();
 
@@ -125,6 +136,15 @@ function Configuration({ user, onDirtyChange }) {
     try {
       setSaving(true);
       const payload = {
+        approval_enabled: Boolean(form.approval_enabled),
+        approval_waiting_room_channel_id: form.approval_waiting_room_channel_id || null,
+        approval_unapproved_role_id: form.approval_unapproved_role_id || null,
+        approval_member_role_id: form.approval_member_role_id || null,
+        welcome_wagon_enabled: Boolean(form.welcome_wagon_enabled),
+        welcome_wagon_role_id: form.welcome_wagon_role_id || null,
+        welcome_new_in_town_role_id: form.welcome_new_in_town_role_id || null,
+        flag_moderator_role_ids: form.flag_moderator_role_ids || [],
+        flag_notify_user_ids: form.flag_notify_user_ids || [],
         welcome_graduation_threshold: thresholdNum,
         welcome_wagon_report_channel_id: form.welcome_wagon_report_channel_id || null,
         welcome_celebration_channel_id: form.welcome_celebration_channel_id || null,
@@ -153,6 +173,7 @@ function Configuration({ user, onDirtyChange }) {
       });
       setConfig(updated);
       setForm(formFromConfig(updated));
+      refreshGuilds();
       toast.success('Settings saved! Changes are live in Discord right away.');
     } catch (err) {
       toast.error(err.message);
@@ -191,7 +212,13 @@ function Configuration({ user, onDirtyChange }) {
     if (stepId === 'sam') {
       return <SamSkipListStepPanel form={form} updateField={updateField} onFocusStep={focus} />;
     }
-    return <AdminOpsPanel config={config} currentUserId={user?.user_id} />;
+    return (
+      <AdminOpsPanel
+        config={config}
+        currentUserId={user?.user_id}
+        isBotOwner={Boolean(user?.is_bot_owner)}
+      />
+    );
   };
 
   const handleSelectStep = (stepId) => {

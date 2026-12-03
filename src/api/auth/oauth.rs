@@ -9,7 +9,7 @@ use chrono::{Duration, Utc};
 use serde::Deserialize;
 use tracing::{error, info, warn};
 
-use super::discord::{VerifyStaffError, verify_member_and_staff_capabilities};
+use super::discord::{VerifyStaffError, verify_user_across_guilds};
 use super::{
     ApiError, OAUTH_STATE_COOKIE_NAME, OAUTH_STATE_TTL_SECS, SESSION_COOKIE_NAME, SESSION_TTL_DAYS,
     random_hex_token, removal_cookie,
@@ -329,11 +329,9 @@ pub async fn callback(
     };
     let user_id_u64 = user_id_nz.get();
 
-    let (caps, is_guild_member, member_nick) =
-        match verify_member_and_staff_capabilities(&state, user_id_u64, &token_data.access_token)
-            .await
-        {
-            Ok(triple) => triple,
+    let verification =
+        match verify_user_across_guilds(&state, user_id_u64, &token_data.access_token).await {
+            Ok(v) => v,
             Err(VerifyStaffError::DiscordApiUnavailable) => {
                 warn!(
                     user_id = user_id_u64,
@@ -347,8 +345,16 @@ pub async fn callback(
             }
         };
 
-    if login_mode == LoginMode::Staff && !caps.has_any_staff_access() {
-        warn!(user_id = user_id_u64, username = %user.username, "Denied staff dashboard login: user lacks staff role");
+    let is_owner = state.config.is_bot_owner(user_id_u64);
+    let has_any_staff_grant = is_owner
+        || verification
+            .grants
+            .iter()
+            .any(|g| g.capabilities.has_any_staff_access());
+    let can_invite_any_guild = !verification.manageable_guilds.is_empty();
+
+    if login_mode == LoginMode::Staff && !has_any_staff_grant && !can_invite_any_guild {
+        warn!(user_id = user_id_u64, username = %user.username, "Denied staff dashboard login: user lacks staff role or server admin permissions");
         // Only revoke staff-scoped sessions so valid member portal sessions remain intact.
         let _ = db::sessions::revoke_user_staff_sessions(&state.pool, user_id_u64).await;
         let has_active_member_cookie = match signed_jar.get(SESSION_COOKIE_NAME) {
@@ -372,6 +378,31 @@ pub async fn callback(
             Redirect::temporary(&format!("{frontend_redirect}?auth_error=unauthorized")),
         ));
     }
+
+    let primary_gid = state.primary_guild_id().await;
+    let primary_grant = primary_gid
+        .and_then(|pg| verification.grants.iter().find(|g| g.guild_id == pg))
+        .or_else(|| {
+            verification
+                .grants
+                .iter()
+                .find(|g| g.capabilities.has_any_staff_access())
+        })
+        .or_else(|| verification.grants.first());
+
+    let summary_caps = if is_owner {
+        super::StaffCapabilities {
+            is_admin: true,
+            is_moderator: true,
+            is_welcome_wagon: true,
+        }
+    } else {
+        primary_grant.map(|g| g.capabilities).unwrap_or_default()
+    };
+    let summary_is_guild_member = is_owner || primary_grant.is_some_and(|g| g.is_guild_member);
+    let member_nick = verification
+        .primary_nick
+        .or_else(|| primary_grant.and_then(|g| g.nick.clone()));
 
     let display_name = member_nick
         .or(user.global_name)
@@ -403,10 +434,10 @@ pub async fn callback(
             username: &user.username,
             display_name: &display_name,
             avatar_url: avatar_url.as_deref(),
-            is_admin: caps.is_admin,
-            is_moderator: caps.is_moderator,
-            is_welcome_wagon: caps.is_welcome_wagon,
-            is_guild_member,
+            is_admin: summary_caps.is_admin,
+            is_moderator: summary_caps.is_moderator,
+            is_welcome_wagon: summary_caps.is_welcome_wagon,
+            is_guild_member: summary_is_guild_member,
             session_scope: login_mode.as_str(),
             user_agent: user_agent.as_deref(),
             expires_at,
@@ -422,6 +453,28 @@ pub async fn callback(
         ));
     }
 
+    let hashed_sid = db::sessions::hash_session_token(&session_id);
+    for grant in &verification.grants {
+        let _ = db::sessions::upsert_session_guild_access(
+            &state.pool,
+            &hashed_sid,
+            grant.guild_id,
+            grant.capabilities.is_admin,
+            grant.capabilities.is_moderator,
+            grant.capabilities.is_welcome_wagon,
+            grant.is_guild_member,
+        )
+        .await;
+    }
+
+    if !verification.manageable_guilds.is_empty()
+        && let Ok(json) = serde_json::to_string(&verification.manageable_guilds)
+    {
+        let _ =
+            db::sessions::set_session_manageable_guilds_json(&state.pool, &session_id, Some(&json))
+                .await;
+    }
+
     let _ = db::sessions::prune_stale_sessions(&state.pool).await;
 
     let mut session_cookie = Cookie::new(SESSION_COOKIE_NAME, session_id);
@@ -435,10 +488,9 @@ pub async fn callback(
         user_id = user_id_u64,
         username = %user.username,
         mode = login_mode.as_str(),
-        guild_member = is_guild_member,
-        admin = caps.is_admin,
-        moderator = caps.is_moderator,
-        welcome_wagon = caps.is_welcome_wagon,
+        guilds_granted = verification.grants.len(),
+        manageable_guilds = verification.manageable_guilds.len(),
+        is_owner,
         "Discord user signed in"
     );
     Ok((

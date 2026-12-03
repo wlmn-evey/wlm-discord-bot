@@ -17,8 +17,9 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
-use crate::api::auth::{ApiError, OptionalMemberAuth};
+use crate::api::auth::{ApiError, OptionalMemberAuth, RequestedGuildId};
 use crate::config::AppConfig;
+use crate::serde_snowflake::parse_snowflake;
 use crate::state::AppState;
 
 /// Infallible extractor for peer `SocketAddr` populated by
@@ -129,6 +130,7 @@ fn build_cors_layer(origins: Vec<String>) -> CorsLayer {
             header::AUTHORIZATION,
             HeaderName::from_static("x-requested-with"),
             HeaderName::from_static("x-wlm-user-id"),
+            HeaderName::from_static("x-wlm-guild-id"),
         ])
         .expose_headers([header::CONTENT_DISPOSITION])
 }
@@ -145,6 +147,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))
         .route("/member/me", get(auth::member_me))
+        .route("/member/guilds", get(auth::list_member_guilds))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/logout-all", post(auth::logout_all))
         .route("/auth/sessions", get(auth::list_my_sessions))
@@ -245,6 +248,7 @@ pub fn build_router(state: AppState) -> Router {
     // Strictly restricted to `DASHBOARD_ORIGIN` (and exact same-origin `Host`) — NEVER `PUBLIC_API_ORIGINS`.
     let staff_router = Router::new()
         .route("/auth/me", get(auth::me))
+        .route("/auth/guilds", get(auth::list_my_guilds))
         .route("/overview", get(routes::get_overview))
         .route("/guild/metadata", get(routes::get_guild_metadata))
         // Roles, Priority Hierarchy & Channel Permissions Matrix
@@ -675,6 +679,42 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             csrf_staff_middleware,
         ))
+        .layer(staff_cors.clone());
+
+    // Tier 2b: Bot Owner global platform administration (Community Networks, primary guild,
+    // cross-server sessions, global command sync, and full PostgreSQL database backup).
+    let owner_router = Router::new()
+        .route("/owner/guilds", get(routes::list_owner_guilds))
+        .route(
+            "/owner/guilds/{guild_id}/primary",
+            put(routes::set_owner_primary_guild),
+        )
+        .route(
+            "/owner/guilds/{guild_id}/network",
+            put(routes::set_owner_guild_network),
+        )
+        .route(
+            "/owner/networks",
+            get(routes::list_owner_networks).post(routes::create_owner_network),
+        )
+        .route(
+            "/owner/networks/{id}",
+            put(routes::update_owner_network).delete(routes::delete_owner_network),
+        )
+        .route(
+            "/owner/sync-commands",
+            post(routes::action_owner_sync_commands),
+        )
+        .route("/owner/sessions", get(auth::list_owner_sessions))
+        .route(
+            "/owner/sessions/user/{user_id}",
+            delete(auth::revoke_owner_user_sessions),
+        )
+        .route("/owner/backup", post(routes::download_sqlite_backup))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            csrf_staff_middleware,
+        ))
         .layer(staff_cors);
 
     // Tier 3: Givebutter webhook ingress authenticates strictly via signing secret header
@@ -686,11 +726,27 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024));
 
-    let mut router = Router::new().nest(
+    let api_inner: Router = public_member_router
+        .merge(staff_router)
+        .merge(owner_router)
+        .merge(webhook_router)
+        .with_state(state.clone());
+
+    // Mount `/api/guilds/{guild_id}/{rest}` via a dedicated proxy router whose fallback is
+    // `api_inner` (without `/guilds`) so `guild_scope_rewrite_middleware` runs BEFORE
+    // `api_inner` performs route matching. This preserves single-parameter `Path(...)`
+    // extractors across every guild-scoped route while avoiding double-registration.
+    let guild_proxy_router: Router =
+        Router::new()
+            .fallback_service(api_inner.clone())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                guild_scope_rewrite_middleware,
+            ));
+
+    let mut router: Router = Router::new().nest(
         "/api",
-        public_member_router
-            .merge(staff_router)
-            .merge(webhook_router),
+        api_inner.nest_service("/guilds", guild_proxy_router),
     );
 
     // Attach the static SPA fallback BEFORE outer middleware layers so security headers
@@ -710,7 +766,97 @@ pub fn build_router(state: AppState) -> Router {
             security_headers_middleware,
         ))
         .layer(TraceLayer::new_for_http())
-        .with_state(state)
+}
+
+/// Intercept `/api/guilds/{guild_id}/{rest}` (after `.nest("/api", ...).nest_service("/guilds", ...)`
+/// has stripped `/api/guilds`) BEFORE inner route matching, validate `{guild_id}` and
+/// `ALLOWED_GUILD_IDS`, attach [`RequestedGuildId`] to request extensions, and rewrite the URI to
+/// `/{rest}` so all existing guild-scoped handlers and single-parameter `Path(...)` extractors
+/// work uniformly across both `/api/guilds/{guild_id}/*` and backwards-compatible `/api/*` paths.
+async fn guild_scope_rewrite_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let after_prefix = path.trim_start_matches('/');
+    let Some((gid_raw, rest)) = after_prefix.split_once('/') else {
+        return ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "invalid_guild_route",
+            "Expected /api/guilds/{guild_id}/{endpoint}.",
+        )
+        .into_response();
+    };
+    let rest_trimmed = rest.trim_start_matches('/');
+    if rest_trimmed.is_empty()
+        || rest_trimmed == "owner"
+        || rest_trimmed.starts_with("owner/")
+        || rest_trimmed == "webhooks"
+        || rest_trimmed.starts_with("webhooks/")
+        || rest_trimmed == "guilds"
+        || rest_trimmed.starts_with("guilds/")
+        || rest_trimmed == "auth/login"
+        || rest_trimmed == "auth/callback"
+    {
+        return ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "invalid_guild_route",
+            "That endpoint is not guild-scoped.",
+        )
+        .into_response();
+    }
+    let gid = match parse_snowflake(gid_raw.trim()) {
+        Ok(nz) => nz.get(),
+        Err(msg) => {
+            return ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "invalid_guild_id",
+                format!("Invalid guild_id in path: {msg}"),
+            )
+            .into_response();
+        }
+    };
+    if !state.is_guild_allowed(gid) {
+        return ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "guild_not_allowed",
+            "This Discord server is not enabled on this bot instance.",
+        )
+        .into_response();
+    }
+    let new_paq = match req.uri().query() {
+        Some(q) => format!("/{rest_trimmed}?{q}"),
+        None => format!("/{rest_trimmed}"),
+    };
+    let mut parts = req.uri().clone().into_parts();
+    match new_paq.parse() {
+        Ok(paq) => {
+            parts.path_and_query = Some(paq);
+            match axum::http::Uri::from_parts(parts) {
+                Ok(new_uri) => {
+                    *req.uri_mut() = new_uri;
+                    req.extensions_mut().insert(RequestedGuildId(gid));
+                }
+                Err(_) => {
+                    return ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "Malformed guild-scoped request URI.",
+                    )
+                    .into_response();
+                }
+            }
+        }
+        Err(_) => {
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Malformed guild-scoped request URI.",
+            )
+            .into_response();
+        }
+    }
+
+    next.run(req).await
 }
 
 async fn csrf_public_member_middleware(

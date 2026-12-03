@@ -240,7 +240,7 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
         VoteTarget::Question,
         q.id,
         1,
-        || state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id),
+        || state.check_qa_vote_flip_allowed(GUILD_ID, MOD_ID, "question", q.id),
     )
     .await
     .unwrap();
@@ -257,7 +257,7 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
             VoteTarget::Question,
             q.id,
             dir,
-            || state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id),
+            || state.check_qa_vote_flip_allowed(GUILD_ID, MOD_ID, "question", q.id),
         )
         .await
         .unwrap();
@@ -271,7 +271,7 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
             VoteTarget::Question,
             q.id,
             -1,
-            || { state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id) }
+            || { state.check_qa_vote_flip_allowed(GUILD_ID, MOD_ID, "question", q.id) }
         )
         .await,
         Err(QaError::RateLimited(_))
@@ -284,7 +284,7 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
             VoteTarget::Question,
             q.id,
             1,
-            || { state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id) }
+            || { state.check_qa_vote_flip_allowed(GUILD_ID, MOD_ID, "question", q.id) }
         )
         .await,
         Err(QaError::RateLimited(_))
@@ -298,7 +298,7 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
         VoteTarget::Question,
         q.id,
         1,
-        || state.check_qa_vote_flip_allowed(ANSWERER_ID, "question", q.id),
+        || state.check_qa_vote_flip_allowed(GUILD_ID, ANSWERER_ID, "question", q.id),
     )
     .await
     .unwrap();
@@ -310,7 +310,7 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
         VoteTarget::Question,
         q.id,
         1,
-        || state.check_qa_vote_flip_allowed(ANSWERER_ID, "question", q.id),
+        || state.check_qa_vote_flip_allowed(GUILD_ID, ANSWERER_ID, "question", q.id),
     )
     .await
     .unwrap();
@@ -1786,9 +1786,15 @@ async fn qa_hardening_non_mod_redaction_tag_filter_gdpr_xp_and_tombstones() {
     .unwrap();
 
     // Opt AUTHOR_ID out of xp_tracking and upvote q_pending
-    db::privacy::add_restriction(&pool, AUTHOR_ID, "xp_tracking", None)
-        .await
-        .unwrap();
+    db::privacy::add_restriction(
+        &pool,
+        &format!("guild:{GUILD_ID}"),
+        AUTHOR_ID,
+        "xp_tracking",
+        None,
+    )
+    .await
+    .unwrap();
     qa::cast_vote(
         &pool,
         GUILD_ID,

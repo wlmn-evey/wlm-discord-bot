@@ -10,6 +10,7 @@ use tracing::warn;
 
 use crate::bot::BotContext;
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::state::AppState;
 
 pub use commands::{
@@ -36,21 +37,47 @@ pub async fn on_message(message: &Message, state: &AppState) {
     let Some(guild_id) = message.guild_id else {
         return;
     };
-    if state.config.guild_id != Some(guild_id.get()) {
+    let gid = guild_id.get();
+    if !state.is_guild_allowed(gid) {
         return;
     }
-    if state.config.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+    let gcfg = state.guild_config(gid).await;
+    if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
         return;
     }
 
     if let Err(err) =
-        db::activity::increment_message_count(&state.pool, message.author.id.get()).await
+        db::activity::increment_message_count(&state.pool, gid, message.author.id.get()).await
     {
-        warn!(user_id = message.author.id.get(), error = %err, "Failed to increment activity message count");
+        warn!(guild_id = gid, user_id = message.author.id.get(), error = %err, "Failed to increment activity message count");
     }
 }
 
+/// Check whether an explicit live `Member` holds Welcome Wagon, Administrator, or Bot Owner access
+/// using an already-resolved per-guild configuration.
+pub fn member_has_welcome_wagon_permission_with_config(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    member: &Member,
+    state: &AppState,
+    gcfg: &ResolvedGuildConfig,
+) -> bool {
+    if state.config.bot_owner_ids.contains(&member.user.id.get()) {
+        return true;
+    }
+    let is_admin = cache
+        .guild(guild_id)
+        .map(|g| g.owner_id == member.user.id || g.member_permissions(member).administrator())
+        .unwrap_or(false);
+    if is_admin {
+        return true;
+    }
+    gcfg.welcome_wagon_role_id
+        .is_some_and(|role_id| member.roles.contains(&RoleId::new(role_id)))
+}
+
 /// Check whether an explicit live `Member` holds Welcome Wagon, Administrator, or Bot Owner access.
+/// Uses the cached per-guild configuration when warm (never leaking `.env` IDs into other guilds).
 pub fn member_has_welcome_wagon_permission(
     cache: &serenity::Cache,
     guild_id: GuildId,
@@ -67,10 +94,15 @@ pub fn member_has_welcome_wagon_permission(
     if is_admin {
         return true;
     }
-    state
-        .config
-        .welcome_wagon_role_id
-        .is_some_and(|role_id| member.roles.contains(&RoleId::new(role_id)))
+    let gid = guild_id.get();
+    let role_id = if let Some(entry) = state.guild_config_cache.get(&gid) {
+        entry.1.welcome_wagon_role_id
+    } else if state.config.guild_id == Some(gid) {
+        state.config.welcome_wagon_role_id
+    } else {
+        None
+    };
+    role_id.is_some_and(|rid| member.roles.contains(&RoleId::new(rid)))
 }
 
 pub async fn has_welcome_wagon_permission(ctx: BotContext<'_>) -> bool {
@@ -88,7 +120,14 @@ pub async fn has_welcome_wagon_permission(ctx: BotContext<'_>) -> bool {
     let Some(member) = ctx.author_member().await else {
         return false;
     };
-    member_has_welcome_wagon_permission(ctx.cache(), guild_id, &member, &ctx.data())
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    member_has_welcome_wagon_permission_with_config(
+        ctx.cache(),
+        guild_id,
+        &member,
+        &ctx.data(),
+        &gcfg,
+    )
 }
 
 pub fn chunk_lines(lines: &[String], max_chars: usize) -> Vec<String> {

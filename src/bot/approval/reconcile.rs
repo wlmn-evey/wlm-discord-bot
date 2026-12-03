@@ -11,6 +11,7 @@ use tracing::{info, warn};
 
 use crate::config::AppConfig;
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::state::AppState;
 
 use super::events::{OnboardOutcome, onboard_unapproved_member};
@@ -106,9 +107,10 @@ pub fn is_member_at_or_above_bot(
     member_rank.is_some_and(|m_top| m_top >= bot_top)
 }
 
-/// Returns `true` if a member holds configured staff roles or core moderation/admin permissions.
+/// Returns `true` if a member holds configured staff roles for this guild or core moderation/admin permissions.
 pub fn is_staff_member(
     config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
     user_id: u64,
     roles: &[RoleId],
     perms: Permissions,
@@ -116,8 +118,8 @@ pub fn is_staff_member(
     config.bot_owner_ids.contains(&user_id)
         || roles
             .iter()
-            .any(|r| config.flag_moderator_role_ids.contains(&r.get()))
-        || config
+            .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get()))
+        || gcfg
             .welcome_wagon_role_id
             .is_some_and(|w| roles.contains(&RoleId::new(w)))
         || perms.intersects(
@@ -232,9 +234,24 @@ pub fn spawn_onboarding_reconcile_task(state: AppState) {
         let mut trigger = "startup_fallback";
         loop {
             if let Some(handle) = state.discord_handle().await {
-                let _ =
-                    reconcile_missed_joins_once(&handle.http, &handle.cache, &state, trigger, true)
-                        .await;
+                for gid in state.active_guild_ids().await {
+                    if state.shutdown.is_cancelled() {
+                        break;
+                    }
+                    let gcfg = state.guild_config(gid).await;
+                    if !gcfg.approval_ready() {
+                        continue;
+                    }
+                    let _ = reconcile_missed_joins_once(
+                        &handle.http,
+                        &handle.cache,
+                        &state,
+                        GuildId::new(gid),
+                        trigger,
+                        true,
+                    )
+                    .await;
+                }
                 trigger = "periodic";
             }
 
@@ -255,13 +272,18 @@ pub fn trigger_missed_join_reconciliation(
     http: Arc<serenity::Http>,
     cache: Arc<serenity::Cache>,
     state: AppState,
+    guild_id: GuildId,
     trigger: &'static str,
 ) {
     tokio::spawn(async move {
-        if state.shutdown.is_cancelled() {
+        if state.shutdown.is_cancelled() || !state.is_guild_allowed(guild_id.get()) {
             return;
         }
-        let _ = reconcile_missed_joins_once(&http, &cache, &state, trigger, true).await;
+        let gcfg = state.guild_config(guild_id.get()).await;
+        if !gcfg.approval_ready() {
+            return;
+        }
+        let _ = reconcile_missed_joins_once(&http, &cache, &state, guild_id, trigger, true).await;
     });
 }
 
@@ -306,6 +328,7 @@ struct ReconcileContext<'a> {
     member_role: RoleId,
     unapproved_role: RoleId,
     config: &'a AppConfig,
+    gcfg: &'a ResolvedGuildConfig,
     cache: &'a serenity::Cache,
 }
 
@@ -331,7 +354,13 @@ impl<'a> ReconcileContext<'a> {
             is_owner: member.user.id == self.owner_id,
             is_pending: member.pending(),
             is_guest: member.flags.contains(GuildMemberFlags::IS_GUEST),
-            is_staff: is_staff_member(self.config, member.user.id.get(), &member.roles, perms),
+            is_staff: is_staff_member(
+                self.config,
+                self.gcfg,
+                member.user.id.get(),
+                &member.roles,
+                perms,
+            ),
             above_or_equal_bot: is_member_at_or_above_bot(
                 member_rank,
                 self.bot_top_rank,
@@ -356,23 +385,32 @@ pub async fn reconcile_missed_joins_once(
     http: &serenity::Http,
     cache: &serenity::Cache,
     state: &AppState,
+    guild_id: GuildId,
     trigger: &'static str,
     allow_rest_fallback: bool,
 ) -> bool {
-    let _reconcile_guard = state.onboarding_reconcile_lock.lock().await;
+    let gid = guild_id.get();
+    if !state.is_guild_allowed(gid) {
+        return false;
+    }
+
+    let reconcile_lock = state.onboarding_reconcile_lock_for(gid);
+    let _reconcile_guard = reconcile_lock.lock().await;
     if state.shutdown.is_cancelled() {
         return false;
     }
 
-    let (Some(guild_id_raw), Some(member_role_raw), Some(unapproved_role_raw)) = (
-        state.config.guild_id,
-        state.config.approval_member_role_id,
-        state.config.approval_unapproved_role_id,
+    let gcfg = state.guild_config(gid).await;
+    if !gcfg.approval_ready() {
+        return false;
+    }
+    let (Some(member_role_raw), Some(unapproved_role_raw)) = (
+        gcfg.approval_member_role_id,
+        gcfg.approval_unapproved_role_id,
     ) else {
         return false;
     };
 
-    let guild_id = GuildId::new(guild_id_raw);
     let member_role = RoleId::new(member_role_raw);
     let unapproved_role = RoleId::new(unapproved_role_raw);
     let bot_user_id = cache.current_user().id;
@@ -412,6 +450,7 @@ pub async fn reconcile_missed_joins_once(
 
     let members: Vec<Member> = if cache_incomplete && allow_rest_fallback {
         info!(
+            guild_id = gid,
             trigger,
             cached = snapshot.cached_members.len(),
             total = snapshot.total_member_count,
@@ -422,6 +461,7 @@ pub async fn reconcile_missed_joins_once(
             Ok(live_members) => live_members,
             Err(err) => {
                 warn!(
+                    guild_id = gid,
                     trigger,
                     error = %err,
                     "Failed to fetch guild members via REST for onboarding reconciliation; will retry"
@@ -443,6 +483,7 @@ pub async fn reconcile_missed_joins_once(
 
     if !bot_is_owner && bot_top_rank.is_none() {
         warn!(
+            guild_id = gid,
             trigger,
             "Skipping onboarding reconciliation: bot member or role hierarchy is not available yet"
         );
@@ -450,7 +491,7 @@ pub async fn reconcile_missed_joins_once(
     }
 
     let (pronoun_re, _) = resolve_pronoun_config(state, guild_id).await;
-    let last_reconciled_at = db::jobs::get_last_run(&state.pool, JOB_ONBOARDING_RECONCILE)
+    let last_reconciled_at = db::jobs::get_last_run(&state.pool, gid, JOB_ONBOARDING_RECONCILE)
         .await
         .ok()
         .flatten();
@@ -466,6 +507,7 @@ pub async fn reconcile_missed_joins_once(
         member_role,
         unapproved_role,
         config: &state.config,
+        gcfg: &gcfg,
         cache,
     };
 
@@ -495,8 +537,8 @@ pub async fn reconcile_missed_joins_once(
         if state.shutdown.is_cancelled() {
             return false;
         }
-        if state.approvals_in_flight.contains(&user_id.get())
-            || state.onboarding_in_flight.contains(&user_id.get())
+        if state.approvals_in_flight.contains(&(gid, user_id.get()))
+            || state.onboarding_in_flight.contains(&(gid, user_id.get()))
         {
             continue;
         }
@@ -512,6 +554,7 @@ pub async fn reconcile_missed_joins_once(
             }
             Err(err) => {
                 warn!(
+                    guild_id = gid,
                     trigger,
                     user_id = user_id.get(),
                     error = %err,
@@ -567,6 +610,7 @@ pub async fn reconcile_missed_joins_once(
                     Ok(ApprovalOutcome::Approved { .. }) => {
                         auto_approved += 1;
                         info!(
+                            guild_id = gid,
                             trigger,
                             user = %live_member.display_name(),
                             user_id = user_id.get(),
@@ -576,6 +620,7 @@ pub async fn reconcile_missed_joins_once(
                     Ok(ApprovalOutcome::AlreadyApproved) => {}
                     Err(err) => {
                         warn!(
+                            guild_id = gid,
                             trigger,
                             user_id = user_id.get(),
                             error = %err,
@@ -590,6 +635,7 @@ pub async fn reconcile_missed_joins_once(
 
     if assigned_unapproved > 0 || auto_approved > 0 || had_failures {
         info!(
+            guild_id = gid,
             trigger,
             assigned_unapproved,
             auto_approved,
@@ -599,7 +645,7 @@ pub async fn reconcile_missed_joins_once(
     }
 
     if !had_failures && !state.shutdown.is_cancelled() {
-        let _ = db::jobs::record_run(&state.pool, JOB_ONBOARDING_RECONCILE).await;
+        let _ = db::jobs::record_run(&state.pool, gid, JOB_ONBOARDING_RECONCILE).await;
         true
     } else {
         false
@@ -912,31 +958,79 @@ mod tests {
     fn staff_detection_covers_owners_configured_roles_and_moderation_permissions() {
         let mut env = HashMap::new();
         env.insert("BOT_OWNER_IDS".into(), "100".into());
-        env.insert("FLAG_MODERATOR_ROLE_IDS".into(), "200,201".into());
-        env.insert("WELCOME_WAGON_ROLE_ID".into(), "300".into());
         let cfg = AppConfig::from_map(&env);
+        let gcfg = ResolvedGuildConfig {
+            guild_id: 1,
+            guild_name: None,
+            icon_hash: None,
+            is_active: true,
+            is_primary: true,
+            setup_completed_at: None,
+            network_id: None,
+            network_slug: None,
+            network_name: None,
+            tomato_scope_key: "guild:1".into(),
+            privacy_scope_key: "guild:1".into(),
+            share_tomato_economy: false,
+            share_privacy_preferences: false,
+            share_givebutter_supporters: true,
+            approval_enabled: true,
+            approval_waiting_room_channel_id: None,
+            approval_unapproved_role_id: None,
+            approval_member_role_id: None,
+            pronoun_regex: DEFAULT_PRONOUN_REGEX.into(),
+            pronoun_format_hint: None,
+            welcome_wagon_enabled: true,
+            welcome_wagon_role_id: Some(300),
+            welcome_new_in_town_role_id: None,
+            welcome_wagon_report_channel_id: None,
+            welcome_celebration_channel_id: None,
+            welcome_graduation_threshold: 50,
+            flag_moderator_role_ids: [200, 201].into_iter().collect(),
+            flag_notify_user_ids: Vec::new(),
+            mod_log_channel_id: None,
+            flag_alert_channel_id: None,
+            level_up_channel_id: None,
+            level_up_announcements: true,
+            level_up_overflow_only: false,
+            sam_excluded_channel_ids: std::collections::HashSet::new(),
+            sam_excluded_category_ids: std::collections::HashSet::new(),
+            sam_report_channel_id: None,
+            sam_digest_cadence: "off".into(),
+            xp_excluded_channel_ids: std::collections::HashSet::new(),
+            xp_excluded_category_ids: std::collections::HashSet::new(),
+            tomato_splatted_role_id: None,
+            tomato_splatted_role_disabled: false,
+            busy_mode: "balanced".into(),
+            busy_exempt_channel_ids: std::collections::HashSet::new(),
+            busy_exempt_category_ids: std::collections::HashSet::new(),
+        };
 
-        assert!(is_staff_member(&cfg, 100, &[], Permissions::empty()));
+        assert!(is_staff_member(&cfg, &gcfg, 100, &[], Permissions::empty()));
         assert!(is_staff_member(
             &cfg,
+            &gcfg,
             999,
             &[RoleId::new(201)],
             Permissions::empty()
         ));
         assert!(is_staff_member(
             &cfg,
+            &gcfg,
             999,
             &[RoleId::new(300)],
             Permissions::empty()
         ));
         assert!(is_staff_member(
             &cfg,
+            &gcfg,
             999,
             &[],
             Permissions::MODERATE_MEMBERS
         ));
         assert!(!is_staff_member(
             &cfg,
+            &gcfg,
             999,
             &[RoleId::new(400)],
             Permissions::SEND_MESSAGES | Permissions::VIEW_CHANNEL

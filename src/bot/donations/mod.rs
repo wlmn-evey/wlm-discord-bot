@@ -20,8 +20,10 @@ use crate::serde_snowflake::from_db_id;
 
 pub use reconcile::{run_donation_reconciliation, spawn_donation_reconciliation_task};
 pub use roles::{
-    grant_supporter_role_and_notify, is_reserved_supporter_role, member_has_role_in_cache,
-    resync_supporter_role_on_join, revoke_supporter_role_and_notify, validate_supporter_role,
+    grant_supporter_role_across_participating_guilds, grant_supporter_role_and_notify,
+    is_reserved_supporter_role, member_has_role_in_cache, resync_supporter_role_on_join,
+    revoke_supporter_role_across_participating_guilds, revoke_supporter_role_and_notify,
+    validate_supporter_role,
 };
 
 const RESYNC_BUTTON_TIMEOUT_SECS: u64 = 120;
@@ -40,34 +42,76 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
     let state = ctx.data();
-    let guild_id = ctx
-        .guild_id()
-        .map(|g| g.get())
-        .or(state.config.guild_id)
-        .unwrap_or(0);
+    let guild_id = match ctx.guild_id() {
+        Some(g) => g.get(),
+        None => state.primary_guild_id().await.unwrap_or(0),
+    };
+    if guild_id == 0 {
+        let card = container(
+            Color::GOLD,
+            vec![
+                text("## 💛 Donations Unavailable"),
+                divider(),
+                text(
+                    "Givebutter donations aren't configured for this server yet. Please run `/donate` inside a server with donations enabled.",
+                ),
+            ],
+        );
+        send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
 
+    let gcfg = state.guild_config(guild_id).await;
+    if !gcfg.share_givebutter_supporters {
+        let card = container(
+            Color::DARK_GREY,
+            vec![
+                text("## 💛 Donations Not Enabled Here"),
+                divider(),
+                text(
+                    "Givebutter donations and Supporter roles aren't enabled for this server. If you're a server admin and want to join the shared Community Network, contact the bot owner.",
+                ),
+            ],
+        );
+        send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
+    let fallback_supporter_role = if gcfg.is_primary {
+        state.config.supporter_role_id
+    } else {
+        None
+    };
     let settings = db::donations::get_settings(
         &state.pool,
         guild_id,
         &state.config.givebutter_donation_url,
-        state.config.supporter_role_id,
+        fallback_supporter_role,
     )
     .await
     .unwrap_or_else(|_| {
         db::donations::DonationSettingsRow::default_for_guild(
             guild_id,
             &state.config.givebutter_donation_url,
-            state.config.supporter_role_id,
+            fallback_supporter_role,
         )
     });
 
-    let existing_links = if guild_id > 0 {
+    let primary_guild_id = state.primary_guild_id().await;
+    let mut existing_links =
         db::donations::list_links_for_member(&state.pool, guild_id, ctx.author().id.get())
             .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+            .unwrap_or_default();
+    if !existing_links.iter().any(|l| l.status == "verified")
+        && let Some(pgid) = primary_guild_id
+        && pgid != guild_id
+    {
+        let primary_links =
+            db::donations::list_links_for_member(&state.pool, pgid, ctx.author().id.get())
+                .await
+                .unwrap_or_default();
+        existing_links.extend(primary_links);
+    }
     let active_verified = existing_links
         .iter()
         .find(|l| l.status == "verified")
@@ -84,6 +128,18 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
             .config
             .resolved_public_donate_claim_url()
             .filter(|u| is_valid_http_link(u))
+            .map(|base| {
+                if gcfg.is_primary {
+                    base
+                } else if let Ok(mut parsed) = url::Url::parse(&base) {
+                    parsed
+                        .query_pairs_mut()
+                        .append_pair("guild_id", &guild_id.to_string());
+                    parsed.to_string()
+                } else {
+                    format!("{base}?guild_id={guild_id}")
+                }
+            })
     } else {
         None
     };
@@ -218,10 +274,19 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
             .create_response(ctx.http(), CreateInteractionResponse::Acknowledge)
             .await;
 
-        let still_verified =
+        let mut still_verified =
             db::donations::member_has_active_verified_link(&state.pool, guild_id, caller_id.get())
                 .await
                 .unwrap_or(false);
+        if !still_verified
+            && let Some(pgid) = primary_guild_id
+            && pgid != guild_id
+        {
+            still_verified =
+                db::donations::member_has_active_verified_link(&state.pool, pgid, caller_id.get())
+                    .await
+                    .unwrap_or(false);
+        }
         let status_msg = if !still_verified {
             "⚠️ Your verified donor link is no longer active. Please re-claim or open `/ask-a-mod open` for help."
         } else if grant_supporter_role_and_notify(

@@ -72,7 +72,12 @@ impl IpNetwork {
 pub struct AppConfig {
     // Discord Bot
     pub discord_bot_token: Option<String>,
+    /// Optional primary guild ID (loaded from `PRIMARY_GUILD_ID` or legacy `GUILD_ID`).
+    /// Used as the default target for public portals / legacy single-guild `.env` seeding.
     pub guild_id: Option<u64>,
+    /// Optional allowlist of Discord guild IDs (`ALLOWED_GUILD_IDS`).
+    /// When empty, any server the bot is invited to is allowed.
+    pub allowed_guild_ids: HashSet<u64>,
     pub bot_owner_ids: HashSet<u64>,
 
     // Member Approval
@@ -137,6 +142,7 @@ impl fmt::Debug for AppConfig {
                 &self.discord_bot_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("guild_id", &self.guild_id)
+            .field("allowed_guild_ids", &self.allowed_guild_ids)
             .field("bot_owner_ids", &self.bot_owner_ids)
             .field("api_bind_addr", &self.api_bind_addr)
             .field("dashboard_origin", &self.dashboard_origin)
@@ -217,7 +223,14 @@ impl AppConfig {
 
         let discord_bot_token = get("DISCORD_BOT_TOKEN").filter(|t| t != "your_bot_token_here");
 
-        let guild_id = parse_valid_id(get("GUILD_ID").as_deref());
+        let guild_id = parse_valid_id(
+            get("PRIMARY_GUILD_ID")
+                .or_else(|| get("GUILD_ID"))
+                .as_deref(),
+        );
+        let allowed_guild_ids: HashSet<u64> = parse_id_list(get("ALLOWED_GUILD_IDS").as_deref())
+            .into_iter()
+            .collect();
         let bot_owner_ids: HashSet<u64> = parse_id_list(get("BOT_OWNER_IDS").as_deref())
             .into_iter()
             .collect();
@@ -306,6 +319,7 @@ impl AppConfig {
         Self {
             discord_bot_token,
             guild_id,
+            allowed_guild_ids,
             bot_owner_ids,
             approval_waiting_room_channel_id,
             approval_unapproved_role_id,
@@ -349,42 +363,34 @@ impl AppConfig {
         }
     }
 
-    /// Return a list of missing or placeholder configuration keys preventing full bot startup.
+    /// Return a list of missing or invalid global configuration keys preventing bot startup.
+    /// Per-server roles, channels, and feature toggles are now configured per guild in PostgreSQL
+    /// via the dashboard Setup Wizard (with legacy `.env` values still honored as primary-guild seeds).
     pub fn validate(&self) -> Vec<String> {
         let mut missing = Vec::new();
 
         if self.discord_bot_token.is_none() {
             missing.push("DISCORD_BOT_TOKEN".to_string());
         }
-        if self.guild_id.is_none() {
-            missing.push("GUILD_ID".to_string());
-        }
-        if self.approval_waiting_room_channel_id.is_none() {
-            missing.push("APPROVAL_WAITING_ROOM_CHANNEL_ID".to_string());
-        }
-        if self.approval_unapproved_role_id.is_none() {
-            missing.push("APPROVAL_UNAPPROVED_ROLE_ID".to_string());
-        }
-        if self.approval_member_role_id.is_none() {
-            missing.push("APPROVAL_MEMBER_ROLE_ID".to_string());
-        }
-        if self.welcome_wagon_role_id.is_none() {
-            missing.push("WELCOME_WAGON_ROLE_ID".to_string());
-        }
-        if self.welcome_new_in_town_role_id.is_none() {
-            missing.push("WELCOME_NEW_IN_TOWN_ROLE_ID".to_string());
-        }
-        if self.flag_moderator_role_ids.is_empty() {
-            missing.push("FLAG_MODERATOR_ROLE_IDS".to_string());
-        }
-        if self.flag_notify_user_ids.is_empty() {
-            missing.push("FLAG_NOTIFY_USER_IDS".to_string());
-        }
         if Regex::new(&self.pronoun_regex).is_err() {
             missing.push("PRONOUN_REGEX (invalid regex)".to_string());
         }
 
         missing
+    }
+
+    /// Returns `true` when `guild_id` is permitted to run on this bot instance.
+    /// When `ALLOWED_GUILD_IDS` is unset/empty, any invited server is allowed.
+    pub fn is_guild_allowed(&self, guild_id: u64) -> bool {
+        if self.allowed_guild_ids.is_empty() {
+            return true;
+        }
+        self.allowed_guild_ids.contains(&guild_id) || self.guild_id == Some(guild_id)
+    }
+
+    /// Returns `true` if `user_id` is listed in `BOT_OWNER_IDS`.
+    pub fn is_bot_owner(&self, user_id: u64) -> bool {
+        self.bot_owner_ids.contains(&user_id)
     }
 
     pub fn oauth_configured(&self) -> bool {
@@ -525,15 +531,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_env_reports_all_required_keys() {
+    fn empty_env_reports_missing_bot_token() {
         let cfg = AppConfig::from_map(&HashMap::new());
         let missing = cfg.validate();
-        assert!(missing.contains(&"DISCORD_BOT_TOKEN".to_string()));
-        assert!(missing.contains(&"GUILD_ID".to_string()));
-        assert!(missing.contains(&"APPROVAL_WAITING_ROOM_CHANNEL_ID".to_string()));
-        assert!(missing.contains(&"FLAG_MODERATOR_ROLE_IDS".to_string()));
-        assert!(missing.contains(&"FLAG_NOTIFY_USER_IDS".to_string()));
-        assert_eq!(missing.len(), 9);
+        assert_eq!(missing, vec!["DISCORD_BOT_TOKEN".to_string()]);
     }
 
     #[test]
@@ -545,8 +546,22 @@ mod tests {
         let cfg = AppConfig::from_map(&map);
         let missing = cfg.validate();
         assert!(missing.contains(&"DISCORD_BOT_TOKEN".to_string()));
-        assert!(missing.contains(&"GUILD_ID".to_string()));
-        assert!(missing.contains(&"FLAG_MODERATOR_ROLE_IDS".to_string()));
+        assert!(cfg.guild_id.is_none());
+        assert!(cfg.flag_moderator_role_ids.is_empty());
+    }
+
+    #[test]
+    fn allowed_guild_ids_and_primary_guild_alias_work() {
+        let mut map = HashMap::new();
+        map.insert("DISCORD_BOT_TOKEN".into(), "valid-token".into());
+        map.insert("PRIMARY_GUILD_ID".into(), "111111111111111111".into());
+        map.insert("ALLOWED_GUILD_IDS".into(), "222222222222222222".into());
+        let cfg = AppConfig::from_map(&map);
+        assert!(cfg.validate().is_empty());
+        assert_eq!(cfg.guild_id, Some(111_111_111_111_111_111));
+        assert!(cfg.is_guild_allowed(111_111_111_111_111_111));
+        assert!(cfg.is_guild_allowed(222_222_222_222_222_222));
+        assert!(!cfg.is_guild_allowed(333_333_333_333_333_333));
     }
 
     #[test]

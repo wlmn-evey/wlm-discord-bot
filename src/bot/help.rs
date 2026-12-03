@@ -80,7 +80,10 @@ impl CallerPerms {
     }
 }
 
-fn caller_roles_for_member(ctx: BotContext<'_>, member: Option<&serenity::Member>) -> CallerPerms {
+async fn caller_roles_for_member(
+    ctx: BotContext<'_>,
+    member: Option<&serenity::Member>,
+) -> CallerPerms {
     let state = ctx.data();
     let is_owner = state.config.bot_owner_ids.contains(&ctx.author().id.get());
     let guild_id = ctx.guild_id();
@@ -113,10 +116,17 @@ fn caller_roles_for_member(ctx: BotContext<'_>, member: Option<&serenity::Member
         .unwrap_or((false, false, false, false, false, false, false));
 
     let is_admin = is_owner || guild_admin;
+    let gcfg = match guild_id {
+        Some(gid) => Some(state.guild_config(gid.get()).await),
+        None => None,
+    };
     let is_mod = is_admin
         || guild_id
             .zip(member)
-            .is_some_and(|(gid, m)| member_is_staff_moderator(ctx.cache(), gid, m, &state));
+            .zip(gcfg.as_deref())
+            .is_some_and(|((gid, m), cfg)| {
+                member_is_staff_moderator(ctx.cache(), gid, m, &state, cfg)
+            });
     let is_ww = is_admin
         || guild_id.zip(member).is_some_and(|(gid, m)| {
             member_has_welcome_wagon_permission(ctx.cache(), gid, m, &state)
@@ -137,7 +147,7 @@ fn caller_roles_for_member(ctx: BotContext<'_>, member: Option<&serenity::Member
 
 async fn caller_roles(ctx: BotContext<'_>) -> CallerPerms {
     let member = ctx.author_member().await;
-    caller_roles_for_member(ctx, member.as_deref())
+    caller_roles_for_member(ctx, member.as_deref()).await
 }
 
 fn can_view_command(name: &str, p: &CallerPerms) -> bool {
@@ -614,7 +624,7 @@ pub async fn help(
             Some(gid) => resolve_live_member(ctx, gid, caller_id, comp.member.as_deref()).await,
             None => None,
         };
-        perms = caller_roles_for_member(ctx, live_member.as_ref());
+        perms = caller_roles_for_member(ctx, live_member.as_ref()).await;
 
         if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
             && let Some(val) = values.first()

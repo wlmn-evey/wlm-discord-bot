@@ -13,59 +13,71 @@ use wlm_discord_bot::db::tomato::{
 #[tokio::test]
 async fn play_modes_basil_only_and_activity_drops_work() {
     let pool = test_pool().await;
+    let guild_id = 100u64;
+    let scope = db::networks::guild_scope_key(guild_id);
     let uid = 51_001;
 
-    let m = db::tomato::set_play_mode(&pool, uid, TomatoPlayMode::BasilOnly)
+    let m = db::tomato::set_play_mode(&pool, &scope, guild_id, uid, TomatoPlayMode::BasilOnly)
         .await
         .unwrap();
     assert_eq!(m, TomatoPlayMode::BasilOnly);
 
-    let stats = db::tomato::get_stats(&pool, uid).await.unwrap().unwrap();
+    let stats = db::tomato::get_stats(&pool, &scope, uid)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stats.play_mode(), TomatoPlayMode::BasilOnly);
     assert!(stats.basil_only);
     assert!(!stats.opted_out);
 
     // Basil-only users still earn activity message milestones and report `basil_only = true`.
-    let prog = db::tomato::record_activity_message(&pool, uid, 1)
+    let prog = db::tomato::record_activity_message(&pool, &scope, uid, 1)
         .await
         .unwrap();
     assert!(prog.basil_only);
     assert_eq!(prog.message_count, 1);
 
     // Opting out pauses activity tracking and clears basil_only.
-    db::tomato::set_play_mode(&pool, uid, TomatoPlayMode::OptedOut)
+    db::tomato::set_play_mode(&pool, &scope, guild_id, uid, TomatoPlayMode::OptedOut)
         .await
         .unwrap();
-    let paused = db::tomato::record_activity_message(&pool, uid, 1)
+    let paused = db::tomato::record_activity_message(&pool, &scope, uid, 1)
         .await
         .unwrap();
     assert!(!paused.reached_milestone);
     assert_eq!(paused.message_count, 1);
 
     // `toggle_opt_out` returns cleanly to Full mode.
-    let still_out = db::tomato::toggle_opt_out(&pool, uid).await.unwrap();
+    let still_out = db::tomato::toggle_opt_out(&pool, &scope, guild_id, uid)
+        .await
+        .unwrap();
     assert!(!still_out);
-    let restored = db::tomato::get_stats(&pool, uid).await.unwrap().unwrap();
+    let restored = db::tomato::get_stats(&pool, &scope, uid)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(restored.play_mode(), TomatoPlayMode::Full);
 }
 
 #[tokio::test]
 async fn basil_garnish_buff_stacking_and_consumption_on_hit_and_dodge() {
     let pool = test_pool().await;
+    let guild_id = 100u64;
+    let scope = db::networks::guild_scope_key(guild_id);
     let alice = 52_001;
     let bob = 52_002;
 
     // Starter pack grants 2 Fresh Basil; daily claim grants +1 Fresh Basil (= 3 total).
     assert!(
-        db::tomato::claim_starter_tomatoes(&pool, alice)
+        db::tomato::claim_starter_tomatoes(&pool, &scope, alice)
             .await
             .unwrap()
     );
-    db::tomato::process_daily_claim(&pool, alice, 100, Utc::now())
+    db::tomato::process_daily_claim(&pool, &scope, alice, 100, Utc::now())
         .await
         .unwrap();
     assert_eq!(
-        db::tomato::get_item_quantity(&pool, alice, ITEM_FRESH_BASIL)
+        db::tomato::get_item_quantity(&pool, &scope, alice, ITEM_FRESH_BASIL)
             .await
             .unwrap(),
         3
@@ -74,24 +86,24 @@ async fn basil_garnish_buff_stacking_and_consumption_on_hit_and_dodge() {
     let now = Utc::now();
     // Self-garnish is rejected without consuming basil.
     assert_eq!(
-        db::tomato::record_basil_garnish(&pool, alice, alice, now)
+        db::tomato::record_basil_garnish(&pool, &scope, guild_id, alice, alice, now)
             .await
             .unwrap(),
         BasilGarnishResult::NoBasil
     );
     assert_eq!(
-        db::tomato::get_item_quantity(&pool, alice, ITEM_FRESH_BASIL)
+        db::tomato::get_item_quantity(&pool, &scope, alice, ITEM_FRESH_BASIL)
             .await
             .unwrap(),
         3
     );
 
     // Garnish Bob 3 times -> charges climb 1..=3, 4th with extra basil stays capped at 3.
-    db::tomato::add_to_inventory(&pool, alice, ITEM_FRESH_BASIL, 1)
+    db::tomato::add_to_inventory(&pool, &scope, alice, ITEM_FRESH_BASIL, 1)
         .await
         .unwrap();
     for expected_charges in 1..=BASIL_BUFF_MAX_CHARGES {
-        let res = db::tomato::record_basil_garnish(&pool, alice, bob, now)
+        let res = db::tomato::record_basil_garnish(&pool, &scope, guild_id, alice, bob, now)
             .await
             .unwrap();
         assert!(matches!(
@@ -108,7 +120,7 @@ async fn basil_garnish_buff_stacking_and_consumption_on_hit_and_dodge() {
                 && sender_coins_added == BASIL_SENDER_COINS
         ));
     }
-    let capped = db::tomato::record_basil_garnish(&pool, alice, bob, now)
+    let capped = db::tomato::record_basil_garnish(&pool, &scope, guild_id, alice, bob, now)
         .await
         .unwrap();
     assert!(matches!(
@@ -123,71 +135,85 @@ async fn basil_garnish_buff_stacking_and_consumption_on_hit_and_dodge() {
     ));
     // Now Alice is out of Fresh Basil.
     assert_eq!(
-        db::tomato::record_basil_garnish(&pool, alice, bob, now)
+        db::tomato::record_basil_garnish(&pool, &scope, guild_id, alice, bob, now)
             .await
             .unwrap(),
         BasilGarnishResult::NoBasil
     );
 
     // Bob uses 1 charge on a landed throw (+10c bonus -> 15 + 10 = 25c)
-    let hit = db::tomato::record_throw_hit(&pool, bob, alice, 15, true)
+    let hit = db::tomato::record_throw_hit(&pool, &scope, bob, alice, 15, true)
         .await
         .unwrap();
     assert_eq!(hit.basil_bonus_coins, BASIL_BUFF_BONUS_COINS);
     assert_eq!(hit.total_coins_earned, 15 + BASIL_BUFF_BONUS_COINS);
 
     // Bob uses 1 charge on a dodge (+10c bonus -> 10 + 10 = 20c)
-    let dodge = db::tomato::record_throw_dodge(&pool, alice, bob, 10)
+    let dodge = db::tomato::record_throw_dodge(&pool, &scope, alice, bob, 10)
         .await
         .unwrap();
     assert_eq!(dodge.basil_bonus_coins, BASIL_BUFF_BONUS_COINS);
     assert_eq!(dodge.total_coins_earned, 10 + BASIL_BUFF_BONUS_COINS);
 
-    let bob_stats = db::tomato::get_stats(&pool, bob).await.unwrap().unwrap();
+    let bob_stats = db::tomato::get_stats(&pool, &scope, bob)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(bob_stats.basil_buff_charges, 1);
     assert_eq!(bob_stats.basil_received, 4);
 
-    let alice_stats = db::tomato::get_stats(&pool, alice).await.unwrap().unwrap();
+    let alice_stats = db::tomato::get_stats(&pool, &scope, alice)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(alice_stats.basil_given, 4);
 }
 
 #[tokio::test]
 async fn caprese_combo_rush_payouts_and_leaderboards_work() {
     let pool = test_pool().await;
+    let guild_id = 100u64;
+    let scope = db::networks::guild_scope_key(guild_id);
     let alice = 53_001;
     let bob = 53_002;
     let sam = 53_003;
 
     // Give Alice 1 Fresh Basil Buff charge so Kitchen Rush consumes it for +10c!
-    db::tomato::add_to_inventory(&pool, sam, ITEM_FRESH_BASIL, 1)
+    db::tomato::add_to_inventory(&pool, &scope, sam, ITEM_FRESH_BASIL, 1)
         .await
         .unwrap();
-    db::tomato::record_basil_garnish(&pool, sam, alice, Utc::now())
+    db::tomato::record_basil_garnish(&pool, &scope, guild_id, sam, alice, Utc::now())
         .await
         .unwrap();
 
     // Splat-to-Caprese Combo: Alice + Sam + duplicate Alice (and target Bob excluded from chefs)
-    let combo = db::tomato::record_caprese_combo(&pool, &[alice, sam, alice, bob], bob)
-        .await
-        .unwrap();
+    let combo =
+        db::tomato::record_caprese_combo(&pool, &scope, guild_id, &[alice, sam, alice, bob], bob)
+            .await
+            .unwrap();
     assert_eq!(combo.chef_ids, vec![alice, sam]);
     assert_eq!(combo.chef_coins_each, CAPRESE_CHEF_COINS);
     assert_eq!(combo.salad_coins, CAPRESE_SALAD_COINS);
 
-    let bob_after_combo = db::tomato::get_stats(&pool, bob).await.unwrap().unwrap();
+    let bob_after_combo = db::tomato::get_stats(&pool, &scope, bob)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(bob_after_combo.coins, CAPRESE_SALAD_COINS);
     assert_eq!(bob_after_combo.caprese_plated, 0);
 
     // Kitchen Rush with 0 plates pays nothing.
-    let zero_rush = db::tomato::record_caprese_rush_payouts(&pool, &[(alice, 1)], 0, Some(alice))
-        .await
-        .unwrap();
+    let zero_rush =
+        db::tomato::record_caprese_rush_payouts(&pool, &scope, &[(alice, 1)], 0, Some(alice))
+            .await
+            .unwrap();
     assert!(zero_rush.is_empty());
 
     // Solo Kitchen Rush with 3 plates pays base coins but does NOT award co-op MVP Fresh Basil.
-    let solo_rush = db::tomato::record_caprese_rush_payouts(&pool, &[(bob, 3)], 3, Some(bob))
-        .await
-        .unwrap();
+    let solo_rush =
+        db::tomato::record_caprese_rush_payouts(&pool, &scope, &[(bob, 3)], 3, Some(bob))
+            .await
+            .unwrap();
     assert_eq!(solo_rush.len(), 1);
     assert_eq!(solo_rush[0].base_coins, 24);
     assert_eq!(solo_rush[0].teamwork_coins, 0);
@@ -198,6 +224,7 @@ async fn caprese_combo_rush_payouts_and_leaderboards_work() {
     // Sam helped on 2 plates -> 16c + 10c teamwork!
     let rush = db::tomato::record_caprese_rush_payouts(
         &pool,
+        &scope,
         &[(alice, 4), (alice, 2), (sam, 2), (99_999, 0)],
         4,
         Some(alice),
@@ -219,16 +246,17 @@ async fn caprese_combo_rush_payouts_and_leaderboards_work() {
     assert!(!rush[1].got_mvp_basil);
 
     assert_eq!(
-        db::tomato::get_item_quantity(&pool, alice, ITEM_FRESH_BASIL)
+        db::tomato::get_item_quantity(&pool, &scope, alice, ITEM_FRESH_BASIL)
             .await
             .unwrap(),
         1
     );
 
     // Leaderboards for CapresePlated & BasilGiven rank properly (alice: 5, bob: 3, sam: 3)
-    let cap_board = db::tomato::get_leaderboard_page(&pool, TomatoStatField::CapresePlated, 10, 0)
-        .await
-        .unwrap();
+    let cap_board =
+        db::tomato::get_leaderboard_page(&pool, &scope, TomatoStatField::CapresePlated, 10, 0)
+            .await
+            .unwrap();
     assert_eq!(cap_board.len(), 3);
     assert_eq!(cap_board[0].user_id, alice as i64);
     assert_eq!(cap_board[0].caprese_plated, 5); // 1 combo + 4 rush
@@ -238,7 +266,7 @@ async fn caprese_combo_rush_payouts_and_leaderboards_work() {
     assert_eq!(cap_board[2].caprese_plated, 3); // 1 combo + 2 rush
 
     assert_eq!(
-        db::tomato::get_user_rank(&pool, sam, TomatoStatField::BasilGiven)
+        db::tomato::get_user_rank(&pool, &scope, sam, TomatoStatField::BasilGiven)
             .await
             .unwrap(),
         Some(1)
@@ -248,6 +276,8 @@ async fn caprese_combo_rush_payouts_and_leaderboards_work() {
 #[tokio::test]
 async fn splatted_status_basil_wipe_hero_bonus_expiry_and_role_setting_work() {
     let pool = test_pool().await;
+    let guild_id = 100u64;
+    let scope = db::networks::guild_scope_key(guild_id);
     let alice = 54_001;
     let bob = 54_002;
     let sam = 54_003;
@@ -262,59 +292,59 @@ async fn splatted_status_basil_wipe_hero_bonus_expiry_and_role_setting_work() {
 
     // Mark Bob actively splatted and Sam expired-splatted
     assert!(
-        db::tomato::mark_user_splatted(&pool, bob, &future_iso)
+        db::tomato::mark_user_splatted(&pool, &scope, guild_id, bob, &future_iso)
             .await
             .unwrap()
     );
     assert!(
-        db::tomato::mark_user_splatted(&pool, sam, &past_iso)
+        db::tomato::mark_user_splatted(&pool, &scope, guild_id, sam, &past_iso)
             .await
             .unwrap()
     );
 
-    let active = db::tomato::list_active_splatted_users(&pool, &now_iso)
+    let active = db::tomato::list_active_splatted_users(&pool, guild_id, &now_iso)
         .await
         .unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].0, bob);
 
-    let expired = db::tomato::list_expired_splatted_users(&pool, &now_iso)
+    let expired = db::tomato::list_expired_splatted_users(&pool, guild_id, &now_iso)
         .await
         .unwrap();
     assert_eq!(expired, vec![sam]);
 
     // `clear_expired_user_splatted` refuses to clear Bob's active future splat, but clears Sam's.
     assert!(
-        !db::tomato::has_expired_splat(&pool, bob, &now_iso)
+        !db::tomato::has_expired_splat(&pool, guild_id, bob, &now_iso)
             .await
             .unwrap()
     );
     assert!(
-        !db::tomato::clear_expired_user_splatted(&pool, bob, &now_iso)
+        !db::tomato::clear_expired_user_splatted(&pool, guild_id, bob, &now_iso)
             .await
             .unwrap()
     );
     assert!(
-        db::tomato::has_expired_splat(&pool, sam, &now_iso)
+        db::tomato::has_expired_splat(&pool, guild_id, sam, &now_iso)
             .await
             .unwrap()
     );
     assert!(
-        db::tomato::clear_expired_user_splatted(&pool, sam, &now_iso)
+        db::tomato::clear_expired_user_splatted(&pool, guild_id, sam, &now_iso)
             .await
             .unwrap()
     );
 
     // Expired-but-unswept splat still sets `had_splat_record: true` without awarding hero bonus.
     assert!(
-        db::tomato::mark_user_splatted(&pool, sam, &past_iso)
+        db::tomato::mark_user_splatted(&pool, &scope, guild_id, sam, &past_iso)
             .await
             .unwrap()
     );
-    db::tomato::add_to_inventory(&pool, alice, ITEM_FRESH_BASIL, 2)
+    db::tomato::add_to_inventory(&pool, &scope, alice, ITEM_FRESH_BASIL, 2)
         .await
         .unwrap();
-    let stale_wipe = db::tomato::record_basil_garnish(&pool, alice, sam, now)
+    let stale_wipe = db::tomato::record_basil_garnish(&pool, &scope, guild_id, alice, sam, now)
         .await
         .unwrap();
     assert!(matches!(
@@ -328,26 +358,30 @@ async fn splatted_status_basil_wipe_hero_bonus_expiry_and_role_setting_work() {
     ));
 
     // Retry-pending sentinel appears in expired list (so sweeper retries) but NOT active list.
-    db::tomato::mark_splatted_retry_pending(&pool, sam)
+    db::tomato::mark_splatted_retry_pending(&pool, guild_id, sam)
         .await
         .unwrap();
     assert!(
-        db::tomato::list_active_splatted_users(&pool, &now_iso)
+        db::tomato::list_active_splatted_users(&pool, guild_id, &now_iso)
             .await
             .unwrap()
             .iter()
             .all(|(uid, _)| *uid != sam)
     );
     assert!(
-        db::tomato::list_expired_splatted_users(&pool, &now_iso)
+        db::tomato::list_expired_splatted_users(&pool, guild_id, &now_iso)
             .await
             .unwrap()
             .contains(&sam)
     );
-    assert!(db::tomato::clear_user_splatted(&pool, sam).await.unwrap());
+    assert!(
+        db::tomato::clear_user_splatted(&pool, guild_id, sam)
+            .await
+            .unwrap()
+    );
 
     // Alice wipes Bob with Fresh Basil -> wiped_splat = true, +5c hero bonus (10c total to Alice)
-    let wipe = db::tomato::record_basil_garnish(&pool, alice, bob, now)
+    let wipe = db::tomato::record_basil_garnish(&pool, &scope, guild_id, alice, bob, now)
         .await
         .unwrap();
     assert!(matches!(
@@ -362,22 +396,46 @@ async fn splatted_status_basil_wipe_hero_bonus_expiry_and_role_setting_work() {
             && target_coins_added == BASIL_TARGET_COINS
     ));
 
-    let bob_after = db::tomato::get_stats(&pool, bob).await.unwrap().unwrap();
+    let bob_after = db::tomato::get_stats(&pool, &scope, bob)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(bob_after.active_splatted_until_unix(now).is_none());
+    assert!(
+        db::tomato::get_user_splatted_until(&pool, guild_id, bob)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Switching to BasilOnly while splatted clears splatted_until AND blocks new splats.
     assert!(
-        db::tomato::mark_user_splatted(&pool, bob, &future_iso)
+        db::tomato::mark_user_splatted(&pool, &scope, guild_id, bob, &future_iso)
             .await
             .unwrap()
     );
-    db::tomato::set_play_mode(&pool, bob, TomatoPlayMode::BasilOnly)
+    assert!(
+        db::tomato::get_user_splatted_until(&pool, guild_id, bob)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    db::tomato::set_play_mode(&pool, &scope, guild_id, bob, TomatoPlayMode::BasilOnly)
         .await
         .unwrap();
-    let bob_cozy = db::tomato::get_stats(&pool, bob).await.unwrap().unwrap();
+    let bob_cozy = db::tomato::get_stats(&pool, &scope, bob)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(bob_cozy.splatted_until.is_none());
     assert!(
-        !db::tomato::mark_user_splatted(&pool, bob, &future_iso)
+        db::tomato::get_user_splatted_until(&pool, guild_id, bob)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !db::tomato::mark_user_splatted(&pool, &scope, guild_id, bob, &future_iso)
             .await
             .unwrap()
     );
@@ -404,6 +462,59 @@ async fn splatted_status_basil_wipe_hero_bonus_expiry_and_role_setting_work() {
     assert!(gs_disabled.is_field_cleared("tomato_splatted_role_id"));
 }
 
+fn resolved_guild_config_from_app(
+    guild_id: u64,
+    cfg: &wlm_discord_bot::config::AppConfig,
+) -> wlm_discord_bot::db::guilds::ResolvedGuildConfig {
+    let scope_key = db::networks::guild_scope_key(guild_id);
+    wlm_discord_bot::db::guilds::ResolvedGuildConfig {
+        guild_id,
+        guild_name: None,
+        icon_hash: None,
+        is_active: true,
+        is_primary: true,
+        setup_completed_at: None,
+        network_id: None,
+        network_slug: None,
+        network_name: None,
+        tomato_scope_key: scope_key.clone(),
+        privacy_scope_key: scope_key,
+        share_tomato_economy: false,
+        share_privacy_preferences: false,
+        share_givebutter_supporters: true,
+        approval_enabled: false,
+        approval_waiting_room_channel_id: cfg.approval_waiting_room_channel_id,
+        approval_unapproved_role_id: cfg.approval_unapproved_role_id,
+        approval_member_role_id: cfg.approval_member_role_id,
+        pronoun_regex: cfg.pronoun_regex.clone(),
+        pronoun_format_hint: None,
+        welcome_wagon_enabled: false,
+        welcome_wagon_role_id: cfg.welcome_wagon_role_id,
+        welcome_new_in_town_role_id: cfg.welcome_new_in_town_role_id,
+        welcome_wagon_report_channel_id: cfg.welcome_wagon_report_channel_id,
+        welcome_celebration_channel_id: None,
+        welcome_graduation_threshold: cfg.welcome_graduation_threshold,
+        flag_moderator_role_ids: cfg.flag_moderator_role_ids.clone(),
+        flag_notify_user_ids: cfg.flag_notify_user_ids.clone(),
+        mod_log_channel_id: cfg.mod_log_channel_id,
+        flag_alert_channel_id: cfg.flag_alert_channel_id,
+        level_up_channel_id: None,
+        level_up_announcements: true,
+        level_up_overflow_only: false,
+        sam_excluded_channel_ids: std::collections::HashSet::new(),
+        sam_excluded_category_ids: std::collections::HashSet::new(),
+        sam_report_channel_id: None,
+        sam_digest_cadence: "off".to_string(),
+        xp_excluded_channel_ids: std::collections::HashSet::new(),
+        xp_excluded_category_ids: std::collections::HashSet::new(),
+        tomato_splatted_role_id: None,
+        tomato_splatted_role_disabled: false,
+        busy_mode: "balanced".to_string(),
+        busy_exempt_channel_ids: std::collections::HashSet::new(),
+        busy_exempt_category_ids: std::collections::HashSet::new(),
+    }
+}
+
 #[test]
 fn cosmetic_splatted_role_validator_enforces_safety_and_hierarchy() {
     use serenity::model::permissions::Permissions;
@@ -422,7 +533,7 @@ fn cosmetic_splatted_role_validator_enforces_safety_and_hierarchy() {
     env.insert("WELCOME_WAGON_ROLE_ID".into(), "103".into());
     env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "104".into());
     env.insert("FLAG_MODERATOR_ROLE_IDS".into(), "105,106".into());
-    let cfg = AppConfig::from_map(&env);
+    let cfg = resolved_guild_config_from_app(guild_id, &AppConfig::from_map(&env));
 
     let bot_top = Some((10i16, Reverse(200u64)));
     let cosmetic_role_id = 500u64;
@@ -608,7 +719,7 @@ fn splatted_role_priority_overrides_cosmetic_roles_without_outranking_staff() {
     env.insert("WELCOME_WAGON_ROLE_ID".into(), "103".into());
     env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "104".into());
     env.insert("FLAG_MODERATOR_ROLE_IDS".into(), "105".into());
-    let cfg = AppConfig::from_map(&env);
+    let cfg = resolved_guild_config_from_app(guild_id, &AppConfig::from_map(&env));
 
     let role = |id: u64, position: i16, permissions: Permissions, color: u32| GuildRoleRankInfo {
         id,
@@ -811,13 +922,97 @@ fn command_registry_includes_basil_and_caprese_within_discord_limits() {
     assert!(cmds.len() <= 100);
 }
 
-#[test]
-fn is_reserved_splatted_role_protects_supporter_role() {
+#[tokio::test]
+async fn is_reserved_splatted_role_protects_supporter_role() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+
+    let pool = test_pool().await;
+    let guild_id = 111_222u64;
+    let supporter_role_id = 777_888_999u64;
+    let cosmetic_role_id = 555_666u64;
     let mut env = std::collections::HashMap::new();
-    env.insert("SUPPORTER_ROLE_ID".to_string(), "777888999".to_string());
-    let cfg = wlm_discord_bot::config::AppConfig::from_map(&env);
-    assert!(
-        wlm_discord_bot::bot::tomato_game::is_reserved_splatted_role(111_222, 777_888_999, &cfg)
+    env.insert("GUILD_ID".to_string(), guild_id.to_string());
+    env.insert(
+        "SUPPORTER_ROLE_ID".to_string(),
+        supporter_role_id.to_string(),
     );
-    assert!(!wlm_discord_bot::bot::tomato_game::is_reserved_splatted_role(111_222, 555_666, &cfg));
+    env.insert(
+        "SESSION_SECRET".to_string(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".to_string(),
+    );
+    let cfg = wlm_discord_bot::config::AppConfig::from_map(&env);
+    let mut gcfg = resolved_guild_config_from_app(guild_id, &cfg);
+    gcfg.tomato_splatted_role_id = Some(cosmetic_role_id);
+
+    // Symmetrically, Supporter role validation protects the configured Splatted role.
+    assert!(wlm_discord_bot::bot::donations::is_reserved_supporter_role(
+        guild_id,
+        cosmetic_role_id,
+        &gcfg,
+        None,
+    ));
+    assert!(
+        !wlm_discord_bot::bot::donations::is_reserved_supporter_role(
+            guild_id,
+            supporter_role_id,
+            &gcfg,
+            None,
+        )
+    );
+
+    // And PUT /api/config rejects selecting the configured Supporter role as the Splatted role.
+    let state = wlm_discord_bot::state::AppState::new(pool, cfg, vec![], CancellationToken::new());
+    let admin_cookie =
+        common::create_signed_session_cookie(&state, "sess-sup-splat", 5001, true, true, true)
+            .await;
+    let router = wlm_discord_bot::api::build_router(state);
+
+    let reject_supporter = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "welcome_graduation_threshold": 50,
+                        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+                        "tomato_splatted_role_id": supporter_role_id.to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reject_supporter.status(), StatusCode::BAD_REQUEST);
+
+    // A non-reserved cosmetic role passes reserved-role validation and reaches the offline guard (503).
+    let allow_cosmetic = router
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/config")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "welcome_graduation_threshold": 50,
+                        "pronoun_regex": r"\([^()]*\/[^()]*\)",
+                        "tomato_splatted_role_id": cosmetic_role_id.to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allow_cosmetic.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

@@ -19,6 +19,7 @@ use crate::bot::ui::{
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::{format_discord_timestamp, from_db_id, truncate_chars};
 use crate::state::AppState;
 
@@ -34,8 +35,9 @@ fn member_can_view_locks(
     guild_id: GuildId,
     member: &serenity::Member,
     state: &AppState,
+    gcfg: &ResolvedGuildConfig,
 ) -> bool {
-    if member_is_staff_moderator(cache, guild_id, member, state) {
+    if member_is_staff_moderator(cache, guild_id, member, state, gcfg) {
         return true;
     }
     cache
@@ -100,7 +102,8 @@ pub async fn autocomplete_locked_channels<'a>(
         return serenity::CreateAutocompleteResponse::new();
     };
     let state = ctx.data();
-    if !member_can_view_locks(ctx.cache(), guild_id, &actor, &state) {
+    let gcfg = state.guild_config(guild_id.get()).await;
+    if !member_can_view_locks(ctx.cache(), guild_id, &actor, &state, &gcfg) {
         return serenity::CreateAutocompleteResponse::new();
     }
     let rows = db::channel_locks::list_locked_channels(&state.pool, guild_id.get())
@@ -281,13 +284,14 @@ pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
     let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
     let Some(initial_actor) = resolve_live_member(ctx, guild_id, ctx.author().id, None).await
     else {
         ctx.say("Couldn't verify your permissions right now.")
             .await?;
         return Ok(());
     };
-    if !member_can_view_locks(ctx.cache(), guild_id, &initial_actor, &state) {
+    if !member_can_view_locks(ctx.cache(), guild_id, &initial_actor, &state, &gcfg) {
         ctx.say("Only moderators or channel managers can view active channel locks.")
             .await?;
         return Ok(());
@@ -333,10 +337,11 @@ pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
         if comp.defer_ephemeral(ctx.http()).await.is_err() {
             continue;
         }
+        let gcfg = state.guild_config(guild_id.get()).await;
         let live_actor =
             resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
         let Some(actor) =
-            live_actor.filter(|m| member_can_view_locks(ctx.cache(), guild_id, m, &state))
+            live_actor.filter(|m| member_can_view_locks(ctx.cache(), guild_id, m, &state, &gcfg))
         else {
             let _ = comp
                 .edit_response(
@@ -416,12 +421,13 @@ pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     }
 
+    let exit_gcfg = state.guild_config(guild_id.get()).await;
     let still_allowed = !revoked
         && ctx
             .cache()
             .guild(guild_id)
             .and_then(|g| g.members.get(&caller_id).cloned())
-            .is_some_and(|m| member_can_view_locks(ctx.cache(), guild_id, &m, &state));
+            .is_some_and(|m| member_can_view_locks(ctx.cache(), guild_id, &m, &state, &exit_gcfg));
     if !still_allowed {
         edit_v2_deferred(
             ctx,
@@ -446,7 +452,8 @@ async fn check_member_unlock_perm(
     if state.config.bot_owner_ids.contains(&actor.user.id.get()) {
         return Ok(());
     }
-    let is_mod = member_is_staff_moderator(cache, guild_id, actor, state);
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let is_mod = member_is_staff_moderator(cache, guild_id, actor, state, &gcfg);
     let cached_result = cache.guild(guild_id).and_then(|guild| {
         if let Some(ch) = guild.viewable_channels.get(&target_id) {
             if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
@@ -537,21 +544,20 @@ pub async fn handle_unlock_channel_button(
     let Some(cid_raw) = cid_part.parse::<u64>().ok().filter(|&v| v > 0) else {
         return;
     };
-    let Some(guild_id_raw) = state.config.guild_id else {
-        return;
-    };
-    let guild_id = GuildId::new(guild_id_raw);
-    if component.guild_id != Some(guild_id) {
+    let Some(guild_id) = component.guild_id else {
         let _ = component
             .create_response(
                 &ctx.http,
                 CreateInteractionResponse::Message(
                     CreateInteractionResponseMessage::new()
-                        .content("This button only works in its home server.")
+                        .content("This button only works inside a server.")
                         .ephemeral(true),
                 ),
             )
             .await;
+        return;
+    };
+    if !state.is_guild_allowed(guild_id.get()) {
         return;
     }
 
@@ -702,35 +708,50 @@ pub fn spawn_auto_unlock_task(state: AppState) {
 
         loop {
             let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-            if let Ok(due) = db::channel_locks::list_due_auto_unlocks(&state.pool, &now_iso).await
-                && !due.is_empty()
-                && let Some(handle) = state.discord_handle().await
-            {
-                let bot_id = handle.cache.current_user().id.get();
-                for (gid_raw, cid_raw) in due {
-                    let (Some(gid), Some(cid)) = (from_db_id(gid_raw), from_db_id(cid_raw)) else {
-                        continue;
-                    };
-                    match unlock_channel_with_handle(
-                        &handle.http,
-                        &handle.cache,
-                        &state,
-                        GuildId::new(gid.get()),
-                        ChannelId::new(cid.get()),
-                        bot_id,
-                        "Auto-Unlock Timer".to_string(),
-                        Some("Scheduled lock timer expired".to_string()),
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(()) => info!(channel_id = cid.get(), "Auto-unlocked timed channel lock"),
-                        Err(UnlockChannelError::NotLocked) => {}
-                        Err(err) => warn!(
-                            channel_id = cid.get(),
-                            error = ?err,
-                            "Auto-unlock attempt failed; will retry on next tick"
-                        ),
+            if let Some(handle) = state.discord_handle().await {
+                let active_guilds = state.active_guild_ids().await;
+                if !active_guilds.is_empty() {
+                    match db::channel_locks::list_due_auto_unlocks(&state.pool, &now_iso).await {
+                        Ok(due) if !due.is_empty() => {
+                            let bot_id = handle.cache.current_user().id.get();
+                            for gid in active_guilds {
+                                for &(_, cid_raw) in due.iter().filter(|&&(g, _)| g == gid as i64) {
+                                    let Some(cid) = from_db_id(cid_raw) else {
+                                        continue;
+                                    };
+                                    match unlock_channel_with_handle(
+                                        &handle.http,
+                                        &handle.cache,
+                                        &state,
+                                        GuildId::new(gid),
+                                        ChannelId::new(cid.get()),
+                                        bot_id,
+                                        "Auto-Unlock Timer".to_string(),
+                                        Some("Scheduled lock timer expired".to_string()),
+                                        true,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => info!(
+                                            guild_id = gid,
+                                            channel_id = cid.get(),
+                                            "Auto-unlocked timed channel lock"
+                                        ),
+                                        Err(UnlockChannelError::NotLocked) => {}
+                                        Err(err) => warn!(
+                                            guild_id = gid,
+                                            channel_id = cid.get(),
+                                            error = ?err,
+                                            "Auto-unlock attempt failed; will retry on next tick"
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, "Failed to query due channel auto-unlocks");
+                        }
                     }
                 }
             }

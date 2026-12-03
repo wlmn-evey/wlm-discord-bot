@@ -8,7 +8,6 @@ use tracing::{info, warn};
 
 use crate::bot::levels::grant_level_rewards_with_handles;
 use crate::bot::ui::{button_row, container, divider, text, unicode_emoji, v2_channel_message};
-use crate::db;
 use crate::db::qa::{self, QaQuestionRow};
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 use crate::state::AppState;
@@ -47,25 +46,44 @@ pub fn spawn_qa_xp_award_task(state: AppState) {
 }
 
 pub async fn run_qa_xp_sweep(state: &AppState) -> usize {
-    let Some(guild_id) = state.config.guild_id else {
-        return 0;
-    };
-    let Ok(cfg) = qa::get_settings(&state.pool, guild_id).await else {
-        return 0;
+    let mut total_awarded = 0usize;
+    for guild_id in state.active_guild_ids().await {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        total_awarded += run_qa_xp_sweep_for_guild(state, guild_id).await;
+    }
+    total_awarded
+}
+
+async fn run_qa_xp_sweep_for_guild(state: &AppState, guild_id: u64) -> usize {
+    let cfg = match qa::get_settings(&state.pool, guild_id).await {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            warn!(guild_id, error = %err, "Failed to load Q&A settings for XP sweep");
+            return 0;
+        }
     };
     if !cfg.enabled || !cfg.xp_awards_enabled {
         return 0;
     }
 
-    let Ok(candidates) = qa::list_xp_candidates(&state.pool, guild_id, &cfg).await else {
-        return 0;
+    let candidates = match qa::list_xp_candidates(&state.pool, guild_id, &cfg).await {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(guild_id, error = %err, "Failed to list Q&A XP candidates");
+            return 0;
+        }
     };
 
     let discord = state.discord_handle().await;
     let mut awarded_count = 0usize;
     for cand in candidates {
         // GDPR Art. 21 fail-closed enforcement: never grant or create XP rows for opted-out members.
-        if db::privacy::is_restricted_fail_closed(&state.pool, cand.user_id, "xp_tracking").await {
+        if state
+            .is_privacy_restricted(guild_id, cand.user_id, "xp_tracking")
+            .await
+        {
             continue;
         }
         match qa::record_xp_award_and_grant(&state.pool, guild_id, &cand).await {
@@ -89,6 +107,7 @@ pub async fn run_qa_xp_sweep(state: &AppState) -> usize {
             Ok(None) => {}
             Err(err) => {
                 warn!(
+                    guild_id,
                     kind = cand.kind.as_str(),
                     target_id = cand.target_id,
                     error = %err,
@@ -105,7 +124,7 @@ pub async fn run_qa_xp_sweep(state: &AppState) -> usize {
 }
 
 /// Background worker: every 30 minutes, checks for stale unanswered approved questions (24h/48h/72h)
-/// and alerts the configured helper channel/role.
+/// and alerts the configured helper channel/role across all active guilds.
 pub fn spawn_qa_stale_escalation_task(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(ESCALATION_SWEEP_INTERVAL);
@@ -124,11 +143,23 @@ pub fn spawn_qa_stale_escalation_task(state: AppState) {
 }
 
 pub async fn run_qa_escalation_sweep(state: &AppState) -> usize {
-    let Some(guild_id) = state.config.guild_id else {
-        return 0;
-    };
-    let Ok(cfg) = qa::get_settings(&state.pool, guild_id).await else {
-        return 0;
+    let mut total_escalated = 0usize;
+    for guild_id in state.active_guild_ids().await {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        total_escalated += run_qa_escalation_sweep_for_guild(state, guild_id).await;
+    }
+    total_escalated
+}
+
+async fn run_qa_escalation_sweep_for_guild(state: &AppState, guild_id: u64) -> usize {
+    let cfg = match qa::get_settings(&state.pool, guild_id).await {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            warn!(guild_id, error = %err, "Failed to load Q&A settings for escalation sweep");
+            return 0;
+        }
     };
     if !cfg.enabled || !cfg.escalation_enabled {
         return 0;
@@ -146,10 +177,20 @@ pub async fn run_qa_escalation_sweep(state: &AppState) -> usize {
 
     let mut escalated = 0usize;
     for &(level, hours, action, label) in ESCALATION_TIERS {
-        let Ok(stale) =
-            qa::find_stale_unanswered_questions(&state.pool, guild_id, hours, level, 15).await
-        else {
-            continue;
+        let stale = match qa::find_stale_unanswered_questions(
+            &state.pool,
+            guild_id,
+            hours,
+            level,
+            15,
+        )
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(guild_id, level, error = %err, "Failed to query stale Q&A questions");
+                continue;
+            }
         };
 
         for q in stale {
@@ -175,7 +216,7 @@ pub async fn run_qa_escalation_sweep(state: &AppState) -> usize {
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    warn!(question_id = q.id, level, error = %err, "Failed to record Q&A escalation");
+                    warn!(guild_id, question_id = q.id, level, error = %err, "Failed to record Q&A escalation");
                 }
             }
         }
@@ -265,7 +306,8 @@ async fn post_stale_escalation_alert(
     }
 }
 
-/// Background worker: hourly reconciliation ensuring cached `vote_score` & `answer_count` stay exact.
+/// Background worker: hourly reconciliation ensuring cached `vote_score` & `answer_count` stay exact
+/// across all active guilds.
 pub fn spawn_qa_counter_reconciliation_task(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(RECONCILE_SWEEP_INTERVAL);
@@ -276,11 +318,28 @@ pub fn spawn_qa_counter_reconciliation_task(state: AppState) {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
                 _ = ticker.tick() => {
-                    if let Some(guild_id) = state.config.guild_id
-                        && let Ok((qf, af)) = qa::reconcile_counters(&state.pool, guild_id).await
-                        && (qf > 0 || af > 0)
-                    {
-                        info!(guild_id, questions_fixed = qf, answers_fixed = af, "Reconciled Q&A counters");
+                    for guild_id in state.active_guild_ids().await {
+                        if state.shutdown.is_cancelled() {
+                            break;
+                        }
+                        match qa::reconcile_counters(&state.pool, guild_id).await {
+                            Ok((qf, af)) if qf > 0 || af > 0 => {
+                                info!(
+                                    guild_id,
+                                    questions_fixed = qf,
+                                    answers_fixed = af,
+                                    "Reconciled Q&A counters"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(
+                                    guild_id,
+                                    error = %err,
+                                    "Failed to reconcile Q&A counters for guild"
+                                );
+                            }
+                        }
                     }
                 }
             }

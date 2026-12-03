@@ -196,10 +196,11 @@ pub async fn warnings(
                 let mut just_demoted = false;
                 let mut live_actor_member = None;
                 if view.is_mod {
+                    let gcfg = state.guild_config(guild_id.get()).await;
                     live_actor_member =
                         resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
                     let live_mod = live_actor_member.as_ref().is_some_and(|m| {
-                        member_is_staff_moderator(ctx.cache(), guild_id, m, &state)
+                        member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg)
                     });
                     if !live_mod {
                         view.is_mod = false;
@@ -393,11 +394,12 @@ pub async fn warnings(
                 if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
                     continue;
                 }
+                let gcfg = state.guild_config(guild_id.get()).await;
                 let live_actor =
                     resolve_live_member(ctx, guild_id, caller_id, modal_sub.member.as_deref())
                         .await;
                 let Some(actor) = live_actor
-                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
                     .filter(|_| modal_sub.guild_id == Some(guild_id))
                 else {
                     reply_modal_ephemeral(
@@ -462,9 +464,12 @@ pub async fn warnings(
         }
     }
 
-    if view.is_mod && !cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state) {
-        view.is_mod = false;
-        revoked = true;
+    if view.is_mod {
+        let exit_gcfg = state.guild_config(guild_id.get()).await;
+        if !cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state, &exit_gcfg) {
+            view.is_mod = false;
+            revoked = true;
+        }
     }
 
     if revoked && viewing_other {

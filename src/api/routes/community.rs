@@ -69,6 +69,8 @@ pub struct CommunityStatsResponse {
     pub total_ranked_users: i64,
     pub xp_leaderboard: Vec<LevelLeaderDto>,
     pub tomato_economy: TomatoEconomySummary,
+    pub tomato_scope_shared: bool,
+    pub tomato_network_name: Option<String>,
     pub selected_tomato_category: String,
     pub selected_tomato_total: i64,
     pub selected_tomato_board: Vec<TomatoLeaderDto>,
@@ -112,10 +114,14 @@ fn parse_tomato_category(raw: Option<&str>) -> (&'static str, TomatoStatField) {
 }
 
 pub async fn get_community_stats(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<CommunityQuery>,
 ) -> Result<Json<CommunityStatsResponse>, ApiError> {
+    let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+
     let xp_limit = query.xp_limit.unwrap_or(20).clamp(1, 100);
     let xp_offset = query.xp_offset.unwrap_or(0).clamp(0, 100_000);
     let xp_window = XpLeaderboardWindow::from_raw(query.xp_window.as_deref());
@@ -124,39 +130,42 @@ pub async fn get_community_stats(
     let tomato_offset = query.tomato_offset.unwrap_or(0).clamp(0, 100_000);
     let (selected_key, selected_field) = parse_tomato_category(query.tomato_category.as_deref());
 
-    let (xp_rows, total_ranked_users) = if let Some(gid) = state.config.guild_id {
-        let rows = db::xp_ledger::get_leaderboard_window(
-            &state.pool,
-            gid,
-            xp_window,
-            xp_limit,
-            xp_offset,
-            now,
-        )
-        .await
-        .map_err(|err| internal_db_error("get_leaderboard_window", err))?;
-        let total = db::xp_ledger::count_ranked_users_window(&state.pool, gid, xp_window, now)
+    let xp_rows = db::xp_ledger::get_leaderboard_window(
+        &state.pool,
+        gid,
+        xp_window,
+        xp_limit,
+        xp_offset,
+        now,
+    )
+    .await
+    .map_err(|err| internal_db_error("get_leaderboard_window", err))?;
+    let total_ranked_users =
+        db::xp_ledger::count_ranked_users_window(&state.pool, gid, xp_window, now)
             .await
-            .unwrap_or(rows.len() as i64);
-        (rows, total)
-    } else {
-        (vec![], 0)
-    };
+            .unwrap_or(xp_rows.len() as i64);
 
-    let tomato_economy = db::tomato::get_economy_summary(&state.pool)
+    let tomato_economy = db::tomato::get_economy_summary(&state.pool, scope_key)
         .await
         .map_err(|err| internal_db_error("get_economy_summary", err))?;
 
-    let selected_rows =
-        db::tomato::get_leaderboard_page(&state.pool, selected_field, tomato_limit, tomato_offset)
+    let selected_rows = db::tomato::get_leaderboard_page(
+        &state.pool,
+        scope_key,
+        selected_field,
+        tomato_limit,
+        tomato_offset,
+    )
+    .await
+    .map_err(|err| internal_db_error("get_leaderboard_selected", err))?;
+    let selected_total =
+        db::tomato::count_leaderboard_players(&state.pool, scope_key, selected_field)
             .await
-            .map_err(|err| internal_db_error("get_leaderboard_selected", err))?;
-    let selected_total = db::tomato::count_leaderboard_players(&state.pool, selected_field)
-        .await
-        .unwrap_or(selected_rows.len() as i64);
+            .unwrap_or(selected_rows.len() as i64);
 
     let throwers = db::tomato::get_leaderboard_page(
         &state.pool,
+        scope_key,
         TomatoStatField::TomatoesThrown,
         tomato_limit,
         tomato_offset,
@@ -165,6 +174,7 @@ pub async fn get_community_stats(
     .map_err(|err| internal_db_error("get_leaderboard_thrown", err))?;
     let dodgers = db::tomato::get_leaderboard_page(
         &state.pool,
+        scope_key,
         TomatoStatField::TomatoesDodged,
         tomato_limit,
         tomato_offset,
@@ -173,6 +183,7 @@ pub async fn get_community_stats(
     .map_err(|err| internal_db_error("get_leaderboard_dodged", err))?;
     let coins_board = db::tomato::get_leaderboard_page(
         &state.pool,
+        scope_key,
         TomatoStatField::Coins,
         tomato_limit,
         tomato_offset,
@@ -190,7 +201,7 @@ pub async fn get_community_stats(
         .filter(|&id| id > 0)
         .collect();
 
-    let entities = resolve_guild_entities(&state, &needed_ids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(&state, gid, &needed_ids, &HashSet::new()).await;
 
     let xp_leaderboard: Vec<LevelLeaderDto> = xp_rows
         .into_iter()
@@ -238,6 +249,11 @@ pub async fn get_community_stats(
         total_ranked_users,
         xp_leaderboard,
         tomato_economy,
+        tomato_scope_shared: gcfg.share_tomato_economy,
+        tomato_network_name: gcfg
+            .share_tomato_economy
+            .then_some(gcfg.network_name.clone())
+            .flatten(),
         selected_tomato_category: selected_key.to_string(),
         selected_tomato_total: selected_total,
         selected_tomato_board: map_tomato(selected_rows),
@@ -269,12 +285,7 @@ pub async fn adjust_member_xp(
 ) -> Result<Json<AdjustXpResponse>, ApiError> {
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
 
     if let Some(handle) = state.discord_handle().await {
         let is_bot = handle

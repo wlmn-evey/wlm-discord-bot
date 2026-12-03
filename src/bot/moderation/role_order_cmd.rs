@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -16,6 +17,7 @@ use crate::bot::ui::{
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::{from_db_id, normalize_reason};
 
 use super::auth::invoker_display_name;
@@ -39,6 +41,7 @@ pub enum RoleMoveChoice {
 }
 
 struct LiveRoleSnapshot {
+    gcfg: Arc<ResolvedGuildConfig>,
     bot_can_manage_roles: bool,
     bot_top_role_id: Option<RoleId>,
     bot_top_rank: Option<RoleRank>,
@@ -82,28 +85,25 @@ async fn fetch_live_role_snapshot(
     let live_bot = live_bot_res.ok();
     let live_actor = live_actor_res.ok();
 
-    let settings = db::settings::get_guild_settings(&state.pool, gid)
-        .await
-        .ok()
-        .flatten();
-    let splatted_role_id = settings
-        .as_ref()
-        .filter(|s| !s.is_field_cleared("tomato_splatted_role_id"))
-        .and_then(|s| s.tomato_splatted_role_id)
-        .and_then(from_db_id)
-        .map(|nz| nz.get());
+    let gcfg = state.guild_config(gid).await;
+    let splatted_role_id = gcfg.tomato_splatted_role_id;
+    let env_supporter_fallback = if state.config.guild_id == Some(gid) {
+        state.config.supporter_role_id
+    } else {
+        None
+    };
     let supporter_role_id = db::donations::get_settings(
         &state.pool,
         gid,
         &state.config.givebutter_donation_url,
-        state.config.supporter_role_id,
+        env_supporter_fallback,
     )
     .await
     .ok()
     .and_then(|s| s.supporter_role_id)
     .and_then(from_db_id)
     .map(|nz| nz.get())
-    .or(state.config.supporter_role_id);
+    .or(env_supporter_fallback);
 
     let level_rewards = db::levels::list_level_role_rewards(&state.pool, gid)
         .await
@@ -215,11 +215,11 @@ async fn fetch_live_role_snapshot(
         let is_everyone = role.id == everyone_role_id;
         let is_bot = bot_top_role_id == Some(role.id) || bot_role_set.contains(&role.id);
         let is_staff = role.permissions.intersects(staff_perms)
-            || state.config.flag_moderator_role_ids.contains(&rid)
-            || state.config.welcome_wagon_role_id == Some(rid);
-        let is_onboarding = state.config.approval_member_role_id == Some(rid)
-            || state.config.approval_unapproved_role_id == Some(rid)
-            || state.config.welcome_new_in_town_role_id == Some(rid);
+            || gcfg.flag_moderator_role_ids.contains(&rid)
+            || gcfg.welcome_wagon_role_id == Some(rid);
+        let is_onboarding = gcfg.approval_member_role_id == Some(rid)
+            || gcfg.approval_unapproved_role_id == Some(rid)
+            || gcfg.welcome_new_in_town_role_id == Some(rid);
         let role_kind = if is_everyone {
             "everyone"
         } else if splatted_role_id == Some(rid) {
@@ -266,6 +266,7 @@ async fn fetch_live_role_snapshot(
         analyze_role_order_capacity_with_ceiling(gid, &order_infos, bot_top_rank, actor_ceiling);
 
     Ok(LiveRoleSnapshot {
+        gcfg,
         bot_can_manage_roles,
         bot_top_role_id,
         bot_top_rank,
@@ -284,7 +285,7 @@ async fn fetch_live_role_snapshot(
 fn role_tag_label(
     info: &RoleOrderInfo,
     bot_top_role_id: Option<RoleId>,
-    config: &crate::config::AppConfig,
+    gcfg: &ResolvedGuildConfig,
     splatted_role_id: Option<u64>,
     supporter_role_id: Option<u64>,
 ) -> String {
@@ -294,9 +295,9 @@ fn role_tag_label(
     } else if info.role_kind == "bot" {
         tags.push("Bot");
     }
-    if config.flag_moderator_role_ids.contains(&info.id) {
+    if gcfg.flag_moderator_role_ids.contains(&info.id) {
         tags.push("Flag Mod");
-    } else if config.welcome_wagon_role_id == Some(info.id) {
+    } else if gcfg.welcome_wagon_role_id == Some(info.id) {
         tags.push("Welcome Wagon");
     } else if info.role_kind == "staff" {
         tags.push("Staff");
@@ -307,13 +308,13 @@ fn role_tag_label(
     if supporter_role_id == Some(info.id) {
         tags.push("💖 Supporter");
     }
-    if config.approval_member_role_id == Some(info.id) {
+    if gcfg.approval_member_role_id == Some(info.id) {
         tags.push("Member");
     }
-    if config.welcome_new_in_town_role_id == Some(info.id) {
+    if gcfg.welcome_new_in_town_role_id == Some(info.id) {
         tags.push("New In Town");
     }
-    if config.approval_unapproved_role_id == Some(info.id) {
+    if gcfg.approval_unapproved_role_id == Some(info.id) {
         tags.push("Waiting Room");
     }
     if let Some(lvl) = info.max_reward_level {
@@ -360,7 +361,6 @@ pub async fn role_hierarchy(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     };
 
-    let config = &ctx.data().config;
     let bot_top_name = snap
         .bot_top_role_id
         .and_then(|rid| snap.name_by_id.get(&rid.get()))
@@ -389,7 +389,7 @@ pub async fn role_hierarchy(ctx: BotContext<'_>) -> Result<(), BotError> {
         let tags = role_tag_label(
             info,
             snap.bot_top_role_id,
-            config,
+            &snap.gcfg,
             snap.splatted_role_id,
             snap.supporter_role_id,
         );
@@ -727,7 +727,7 @@ pub async fn role_organize(
 
     let recommended_ids = compute_recommended_manageable_order(
         &manageable_infos,
-        &ctx.data().config,
+        &snap.gcfg,
         snap.splatted_role_id,
         snap.supporter_role_id,
     );
@@ -967,7 +967,7 @@ pub async fn role_organize(
         .collect();
     let fresh_rec = compute_recommended_manageable_order(
         &fresh_manageable,
-        &ctx.data().config,
+        &fresh_snap.gcfg,
         fresh_snap.splatted_role_id,
         fresh_snap.supporter_role_id,
     );

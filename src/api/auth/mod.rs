@@ -11,22 +11,32 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use discord::capabilities_from_member;
+pub use discord::{
+    CachedOAuthGuild, capabilities_from_member, capabilities_from_member_with_guild_config,
+    lookup_live_member_status,
+};
 pub use extractors::{
-    AdminAuth, MemberAuth, ModeratorAuth, OptionalMemberAuth, OptionalPublicQaActor, PublicQaActor,
-    StaffAuth, WelcomeWagonAuth,
+    AdminAuth, AnyStaffSessionAuth, BotOwnerAuth, MemberAuth, ModeratorAuth, OptionalMemberAuth,
+    OptionalPublicQaActor, PublicQaActor, RequiredGuild, ResolvedGuild, StaffAuth,
+    WelcomeWagonAuth,
 };
 pub use oauth::{CallbackQuery, LoginQuery, callback, is_valid_return_to, login};
 pub use sessions::{
-    RevokeSessionResponse, RevokeUserSessionsResponse, SessionsListResponse, list_admin_sessions,
-    list_my_sessions, logout, logout_all, me, member_me, revoke_admin_user_sessions,
-    revoke_my_session,
+    AccessibleGuildSummary, InvitableGuildSummary, MemberGuildSummary, MemberGuildsResponse,
+    MyGuildsResponse, RevokeSessionResponse, RevokeUserSessionsResponse, SessionsListResponse,
+    StaffMeResponse, list_admin_sessions, list_member_guilds, list_my_guilds, list_my_sessions,
+    list_owner_sessions, logout, logout_all, me, member_me, revoke_admin_user_sessions,
+    revoke_my_session, revoke_owner_user_sessions,
 };
 
 pub const SESSION_COOKIE_NAME: &str = "wlm_session";
 pub(super) const OAUTH_STATE_COOKIE_NAME: &str = "wlm_oauth_state";
 pub(super) const SESSION_TTL_DAYS: i64 = 7;
 pub(super) const OAUTH_STATE_TTL_SECS: i64 = 600;
+
+/// Request extension populated by the `/api/guilds/{guild_id}/...` rewrite middleware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestedGuildId(pub u64);
 
 /// Lightweight JSON error type with optional machine-readable `code`
 /// (avoids returning large `axum::response::Response` in `Result::Err`).
@@ -112,8 +122,29 @@ pub struct StaffSession {
     pub display_name: String,
     pub avatar_url: Option<String>,
     pub capabilities: StaffCapabilities,
+    #[serde(default)]
+    pub is_bot_owner: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<String>,
+    #[serde(skip)]
+    pub guild_id_u64: Option<u64>,
     #[serde(skip)]
     pub session_id: Option<String>,
+    #[serde(skip)]
+    pub manageable_guilds_json: Option<String>,
+}
+
+impl StaffSession {
+    /// Extract the validated, RBAC-checked target Discord guild ID for this request.
+    pub fn require_guild_id(&self) -> Result<u64, ApiError> {
+        self.guild_id_u64.ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "guild_required",
+                "No Discord server is selected or configured for this request.",
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,8 +156,28 @@ pub struct MemberSession {
     pub is_staff: bool,
     pub is_guild_member: bool,
     pub capabilities: StaffCapabilities,
+    #[serde(default)]
+    pub is_bot_owner: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<String>,
+    #[serde(skip)]
+    pub guild_id_u64: Option<u64>,
     #[serde(skip)]
     pub session_id: Option<String>,
+    #[serde(skip)]
+    pub manageable_guilds_json: Option<String>,
+}
+
+impl MemberSession {
+    pub fn require_guild_id(&self) -> Result<u64, ApiError> {
+        self.guild_id_u64.ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "guild_required",
+                "No Discord server is selected or configured for this request.",
+            )
+        })
+    }
 }
 
 /// Constant-time comparison of two secret tokens via SHA-256 digests so comparison timing

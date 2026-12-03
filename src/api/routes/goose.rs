@@ -39,13 +39,6 @@ fn map_goose_error(ctx: &str, err: GooseError) -> ApiError {
     }
 }
 
-fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
-    state
-        .config
-        .guild_id
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured."))
-}
-
 #[derive(Debug, Deserialize, Default)]
 pub struct GoosePaginationQuery {
     pub limit: Option<i64>,
@@ -332,10 +325,10 @@ fn map_arsenal_dto(item: GooseArsenalRow, now: chrono::DateTime<Utc>) -> GooseAr
 
 /// `GET /api/goose/active` — Active rampage + recent 10 actions + current settings.
 pub async fn get_goose_active(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Result<Json<GooseActiveResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let settings = db::goose::get_settings(&state.pool, gid)
         .await
         .map_err(|e| map_goose_error("get_goose_settings", e))?;
@@ -359,7 +352,7 @@ pub async fn get_goose_active(
     for a in &recent_rows {
         collect_action_user_ids(a, &mut user_ids);
     }
-    let entities = resolve_guild_entities(&state, &user_ids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(&state, gid, &user_ids, &HashSet::new()).await;
     let now = Utc::now();
 
     Ok(Json(GooseActiveResponse {
@@ -374,10 +367,10 @@ pub async fn get_goose_active(
 
 /// `GET /api/goose/settings` — Read current Goose settings.
 pub async fn get_goose_settings_api(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Result<Json<GooseSettingsRow>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let settings = db::goose::get_settings(&state.pool, gid)
         .await
         .map_err(|e| map_goose_error("get_goose_settings", e))?;
@@ -390,7 +383,7 @@ pub async fn update_goose_settings_api(
     State(state): State<AppState>,
     Json(payload): Json<UpdateGooseSettingsRequest>,
 ) -> Result<Json<GooseSettingsRow>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
 
     let parsed_channel: Option<Option<u64>> = match payload.channel_id {
         None => None,
@@ -458,7 +451,7 @@ pub async fn force_spawn_goose_api(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<ForceSpawnResponse>), ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let payload: ForceSpawnRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         ForceSpawnRequest::default()
     } else {
@@ -554,7 +547,7 @@ pub async fn force_spawn_goose_api(
 
     let mut user_ids = HashSet::new();
     collect_rampage_user_ids(&rampage, &mut user_ids);
-    let entities = resolve_guild_entities(&state, &user_ids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(&state, gid, &user_ids, &HashSet::new()).await;
 
     info!(
         guild_id = gid,
@@ -578,7 +571,7 @@ pub async fn force_end_goose_api(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Json<ForceEndResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let payload: ForceEndRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         ForceEndRequest::default()
     } else {
@@ -626,11 +619,11 @@ pub async fn force_end_goose_api(
 
 /// `GET /api/goose/history` — Paginated guild rampage history.
 pub async fn list_goose_history_api(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<GoosePaginationQuery>,
 ) -> Result<Json<GooseHistoryResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
 
@@ -642,7 +635,7 @@ pub async fn list_goose_history_api(
     for r in &rows {
         collect_rampage_user_ids(r, &mut user_ids);
     }
-    let entities = resolve_guild_entities(&state, &user_ids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(&state, gid, &user_ids, &HashSet::new()).await;
     let now = Utc::now();
 
     Ok(Json(GooseHistoryResponse {
@@ -658,12 +651,12 @@ pub async fn list_goose_history_api(
 
 /// `GET /api/goose/history/{rampage_id}` — Single rampage detail + paginated actions.
 pub async fn get_goose_rampage_detail_api(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     AxumPath(rampage_id): AxumPath<i64>,
     Query(query): Query<GoosePaginationQuery>,
 ) -> Result<Json<GooseRampageDetailResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
 
@@ -687,7 +680,7 @@ pub async fn get_goose_rampage_detail_api(
     for a in &actions {
         collect_action_user_ids(a, &mut user_ids);
     }
-    let entities = resolve_guild_entities(&state, &user_ids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(&state, gid, &user_ids, &HashSet::new()).await;
     let now = Utc::now();
 
     Ok(Json(GooseRampageDetailResponse {
@@ -704,11 +697,11 @@ pub async fn get_goose_rampage_detail_api(
 
 /// `GET /api/goose/arsenal/{user_id}` — Inspect a member's 72h Goose Ammo stash + lifetime stats.
 pub async fn get_goose_member_arsenal_api(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     AxumPath(user_id_str): AxumPath<String>,
 ) -> Result<Json<GooseMemberArsenalResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let uid = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user_id: {msg}")))?
         .get();
@@ -723,7 +716,7 @@ pub async fn get_goose_member_arsenal_api(
 
     let mut user_ids = HashSet::new();
     user_ids.insert(uid);
-    let entities = resolve_guild_entities(&state, &user_ids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(&state, gid, &user_ids, &HashSet::new()).await;
 
     Ok(Json(GooseMemberArsenalResponse {
         user_id: uid.to_string(),

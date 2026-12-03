@@ -5,6 +5,12 @@ use super::super::default_true;
 #[derive(Debug, Serialize)]
 pub struct ConfigResponse {
     pub guild_id: Option<String>,
+    pub network_name: Option<String>,
+    pub share_tomato_economy: bool,
+    pub share_privacy_preferences: bool,
+    pub share_givebutter_supporters: bool,
+    pub approval_enabled: bool,
+    pub welcome_wagon_enabled: bool,
     pub welcome_graduation_threshold: i64,
     pub welcome_wagon_report_channel_id: Option<String>,
     pub welcome_celebration_channel_id: Option<String>,
@@ -59,6 +65,24 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
 
 #[derive(Debug, Deserialize)]
 pub struct ConfigUpdateRequest {
+    #[serde(default)]
+    pub approval_enabled: Option<bool>,
+    #[serde(default)]
+    pub approval_waiting_room_channel_id: PatchField<String>,
+    #[serde(default)]
+    pub approval_unapproved_role_id: PatchField<String>,
+    #[serde(default)]
+    pub approval_member_role_id: PatchField<String>,
+    #[serde(default)]
+    pub welcome_wagon_enabled: Option<bool>,
+    #[serde(default)]
+    pub welcome_wagon_role_id: PatchField<String>,
+    #[serde(default)]
+    pub welcome_new_in_town_role_id: PatchField<String>,
+    #[serde(default)]
+    pub flag_moderator_role_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub flag_notify_user_ids: Option<Vec<String>>,
     pub welcome_graduation_threshold: i64,
     #[serde(default)]
     pub welcome_wagon_report_channel_id: PatchField<String>,

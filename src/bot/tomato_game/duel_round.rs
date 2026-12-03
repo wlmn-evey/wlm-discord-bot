@@ -29,6 +29,8 @@ pub(super) enum RoundOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_duel_round(
     ctx: BotContext<'_>,
+    gid: u64,
+    scope_key: &str,
     msg: &mut serenity::Message,
     round: usize,
     c_uid: UserId,
@@ -45,10 +47,12 @@ pub(super) async fn run_duel_round(
     let o_id = o_uid.get();
 
     // Re-verify privacy restrictions & play mode right before locking funds (catches mid-accept or mid-rematch changes).
-    let c_privacy_blocked =
-        db::privacy::is_restricted_fail_closed(pool, c_id, "game_participation").await;
-    let o_privacy_blocked =
-        db::privacy::is_restricted_fail_closed(pool, o_id, "game_participation").await;
+    let c_privacy_blocked = state
+        .is_privacy_restricted(gid, c_id, "game_participation")
+        .await;
+    let o_privacy_blocked = state
+        .is_privacy_restricted(gid, o_id, "game_participation")
+        .await;
     if c_privacy_blocked || o_privacy_blocked {
         let card = action_card(
             Color::DARK_GREY,
@@ -59,10 +63,10 @@ pub(super) async fn run_duel_round(
         let _ = edit_v2_message(ctx.http(), msg, card, CreateAllowedMentions::new()).await;
         return Ok(RoundOutcome::Cancelled);
     }
-    let c_blocked = db::tomato::get_stats(pool, c_id)
+    let c_blocked = db::tomato::get_stats(pool, scope_key, c_id)
         .await?
         .is_some_and(|s| s.opted_out || s.basil_only);
-    let o_blocked = db::tomato::get_stats(pool, o_id)
+    let o_blocked = db::tomato::get_stats(pool, scope_key, o_id)
         .await?
         .is_some_and(|s| s.opted_out || s.basil_only);
     if c_blocked || o_blocked {
@@ -77,7 +81,7 @@ pub(super) async fn run_duel_round(
     }
 
     // Atomically escrow wagers from BOTH duelists before Phase 2 starts (eliminates freerolls!).
-    if !db::tomato::escrow_duel_wager(pool, c_id, o_id, wager).await? {
+    if !db::tomato::escrow_duel_wager(pool, scope_key, c_id, o_id, wager).await? {
         let card = action_card(
             Color::DARK_GREY,
             format!(
@@ -121,7 +125,7 @@ pub(super) async fn run_duel_round(
     if let Err(err) =
         edit_v2_message(ctx.http(), msg, hold_card, CreateAllowedMentions::new()).await
     {
-        let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
+        let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
         return Err(err.into());
     }
 
@@ -131,7 +135,7 @@ pub(super) async fn run_duel_round(
     loop {
         let click = tokio::select! {
             _ = state.shutdown.cancelled() => {
-                let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
+                let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
                 let note = if wager > 0 { " Wagers refunded." } else { "" };
                 let card = action_card(Color::DARK_GREY, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}"), None, vec![]);
                 let _ = edit_v2_message(ctx.http(), msg, card, CreateAllowedMentions::new()).await;
@@ -162,10 +166,12 @@ pub(super) async fn run_duel_round(
             (c_id, c_name, o_id, o_name)
         };
         let settlement =
-            match db::tomato::settle_escrowed_duel(pool, winner_id, loser_id, wager).await {
+            match db::tomato::settle_escrowed_duel(pool, scope_key, winner_id, loser_id, wager)
+                .await
+            {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
+                    let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
                     let err_card = action_card(
                         Color::DARK_GREY,
                         "⚠️ Something went wrong finishing the duel, so all wagers were refunded.",
@@ -235,7 +241,7 @@ pub(super) async fn run_duel_round(
     if let Err(err) =
         edit_v2_message(ctx.http(), msg, draw_card, CreateAllowedMentions::new()).await
     {
-        let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
+        let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
         return Err(err.into());
     }
 
@@ -244,7 +250,7 @@ pub(super) async fn run_duel_round(
     loop {
         let click = tokio::select! {
             _ = state.shutdown.cancelled() => {
-                let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
+                let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
                 let note = if wager > 0 { " Wagers refunded." } else { "" };
                 let card = action_card(Color::DARK_GREY, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}"), None, vec![]);
                 let _ = edit_v2_message(ctx.http(), msg, card, CreateAllowedMentions::new()).await;
@@ -276,10 +282,12 @@ pub(super) async fn run_duel_round(
             (o_id, o_name, c_id, c_name)
         };
         let settlement =
-            match db::tomato::settle_escrowed_duel(pool, winner_id, loser_id, wager).await {
+            match db::tomato::settle_escrowed_duel(pool, scope_key, winner_id, loser_id, wager)
+                .await
+            {
                 Ok(s) => s,
                 Err(err) => {
-                    let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
+                    let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
                     let err_card = action_card(
                         Color::DARK_GREY,
                         "⚠️ Something went wrong finishing the duel, so all wagers were refunded.",
@@ -328,7 +336,7 @@ pub(super) async fn run_duel_round(
         });
     }
 
-    let _ = db::tomato::refund_duel_wager(pool, c_id, o_id, wager).await;
+    let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
     let refund_note = if wager > 0 {
         " Wagers refunded."
     } else {

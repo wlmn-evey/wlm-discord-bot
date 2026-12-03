@@ -29,6 +29,7 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     let channel_id: u64 = 987_654_321_012_345_678;
     let mut env = HashMap::new();
     env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert("BOT_OWNER_IDS".into(), "5001".into());
     env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "444444444444".into());
     env.insert("LOG_DIR".into(), tmp_log_dir.to_string_lossy().into_owned());
     env.insert(
@@ -92,7 +93,7 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     .await
     .unwrap();
 
-    db::graduations::enqueue_graduation(&pool, 666_777_888, Some(5001))
+    db::graduations::enqueue_graduation(&pool, guild_id, 666_777_888, Some(5001))
         .await
         .unwrap();
 

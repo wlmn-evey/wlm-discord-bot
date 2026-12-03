@@ -72,29 +72,24 @@ struct ChannelSnapshot {
     permissions_ok: bool,
 }
 
-/// Appraise every bot-accessible, non-excluded text/news channel in the configured guild,
-/// persist current scores and a historical snapshot run in SQLite (with automatic 180-day
+/// Appraise every bot-accessible, non-excluded text/news channel in `guild_id`,
+/// persist current scores and a historical snapshot run in PostgreSQL (with automatic 180-day
 /// retention pruning), and preserve existing reports for transiently unreachable channels.
 pub async fn run_sam_appraisal(
     http: &Http,
     cache: &Cache,
     state: &AppState,
+    guild_id: GuildId,
     triggered_by: &str,
 ) -> Result<SamAppraisalOutcome, SamError> {
-    let _guard = state
-        .sam_lock
-        .try_lock()
-        .map_err(|_| SamError::AlreadyRunning)?;
+    let guild_id_raw = guild_id.get();
+    let sam_lock = state.sam_lock_for(guild_id_raw);
+    let _guard = sam_lock.try_lock().map_err(|_| SamError::AlreadyRunning)?;
 
-    let Some(guild_id_raw) = state.config.guild_id else {
-        return Err(SamError::Other(anyhow::anyhow!(
-            "GUILD_ID is not configured"
-        )));
-    };
-    let guild_id = GuildId::new(guild_id_raw);
     let everyone_role = RoleId::new(guild_id_raw);
     let bot_user_id = cache.current_user().id;
 
+    let gcfg = state.guild_config(guild_id_raw).await;
     let settings = db::settings::get_guild_settings(&state.pool, guild_id_raw)
         .await
         .ok()
@@ -108,7 +103,7 @@ pub async fn run_sam_appraisal(
         .map(|s| s.excluded_sam_categories())
         .unwrap_or_default();
 
-    let member_role = state.config.approval_member_role_id.map(RoleId::new);
+    let member_role = gcfg.approval_member_role_id.map(RoleId::new);
 
     let snapshots: Vec<ChannelSnapshot> = cache
         .guild(guild_id)
@@ -268,9 +263,10 @@ pub async fn run_sam_appraisal(
     .await
     .map_err(|e| SamError::Other(e.into()))?;
 
-    let _ = db::jobs::record_run(&state.pool, JOB_DAILY_SAM).await;
+    let _ = db::jobs::record_run(&state.pool, guild_id_raw, JOB_DAILY_SAM).await;
 
     info!(
+        guild_id = guild_id_raw,
         channels = reports.len(),
         run_id = run.id,
         triggered_by,
@@ -357,25 +353,44 @@ pub fn spawn_daily_appraisal_task(state: AppState) {
         }
 
         loop {
-            if db::jobs::is_due(&state.pool, JOB_DAILY_SAM, ChronoDuration::hours(24))
-                .await
-                .unwrap_or(false)
-                && let Some(handle) = state.discord_handle().await
-            {
-                match run_sam_appraisal(&handle.http, &handle.cache, &state, "scheduled").await {
-                    Ok(outcome) => {
-                        if let Some(gid) = state.config.guild_id {
+            if let Some(handle) = state.discord_handle().await {
+                for gid in state.active_guild_ids().await {
+                    if state.shutdown.is_cancelled() {
+                        break;
+                    }
+                    if !db::jobs::is_due(&state.pool, gid, JOB_DAILY_SAM, ChronoDuration::hours(24))
+                        .await
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let guild_id = GuildId::new(gid);
+                    match run_sam_appraisal(
+                        &handle.http,
+                        &handle.cache,
+                        &state,
+                        guild_id,
+                        "scheduled",
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
                             super::digest::maybe_post_scheduled_sam_digest(
                                 &handle.http,
                                 &state,
-                                GuildId::new(gid),
+                                guild_id,
                                 &outcome.reports,
                             )
                             .await;
                         }
-                    }
-                    Err(err) => {
-                        error!(error = %err, "Scheduled daily SAM appraisal failed");
+                        Err(SamError::AlreadyRunning) => {}
+                        Err(err) => {
+                            error!(
+                                guild_id = gid,
+                                error = %err,
+                                "Scheduled daily SAM appraisal failed"
+                            );
+                        }
                     }
                 }
             }

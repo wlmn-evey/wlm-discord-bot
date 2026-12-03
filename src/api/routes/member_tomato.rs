@@ -113,14 +113,20 @@ pub(super) fn tomato_item_emoji(item_name: &str) -> &'static str {
 
 pub(super) async fn build_member_tomato_dossier(
     state: &AppState,
+    guild_id: u64,
     user_id: u64,
 ) -> Result<MemberTomatoDossierDto, ApiError> {
-    let stats = db::tomato::get_stats(&state.pool, user_id)
+    let scope_key = state.tomato_scope_key(guild_id).await;
+    let stats = db::tomato::get_stats(&state.pool, &scope_key, user_id)
         .await
         .map_err(|err| internal_db_error("get_tomato_stats", err))?;
-    let inv_rows = db::tomato::get_inventory(&state.pool, user_id)
+    let inv_rows = db::tomato::get_inventory(&state.pool, &scope_key, user_id)
         .await
         .map_err(|err| internal_db_error("get_tomato_inventory", err))?;
+    let splatted_raw = db::tomato::get_user_splatted_until(&state.pool, guild_id, user_id)
+        .await
+        .ok()
+        .flatten();
 
     let inv_map: HashMap<&str, i64> = inv_rows
         .iter()
@@ -136,6 +142,12 @@ pub(super) async fn build_member_tomato_dossier(
         .collect();
 
     let now = Utc::now();
+    let active_splat = splatted_raw
+        .as_deref()
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .filter(|&until| until > now)
+        .map(|dt| dt.to_rfc3339());
     let dto = match stats {
         Some(s) => {
             let play_mode = match s.play_mode() {
@@ -143,10 +155,6 @@ pub(super) async fn build_member_tomato_dossier(
                 TomatoPlayMode::BasilOnly => "basil_only",
                 TomatoPlayMode::OptedOut => "opted_out",
             };
-            let active_splat = s
-                .active_splatted_until_unix(now)
-                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
-                .map(|dt| dt.to_rfc3339());
             let effective_daily_streak = s.effective_daily_streak(now);
             MemberTomatoDossierDto {
                 coins: s.coins,
@@ -175,7 +183,7 @@ pub(super) async fn build_member_tomato_dossier(
             best_daily_streak: 0,
             lootbox_pity: 0,
             golden_pity_threshold: GOLDEN_PITY_THRESHOLD,
-            splatted_until: None,
+            splatted_until: active_splat,
             basil_buff_charges: 0,
             tomatoes_thrown: 0,
             tomatoes_landed: 0,
@@ -199,12 +207,8 @@ pub async fn manage_member_tomato(
 ) -> Result<Json<TomatoAdminResponse>, ApiError> {
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
+    let scope_key = state.tomato_scope_key(gid).await;
     let uid = uid_nz.get();
 
     let handle = state.discord_handle().await;
@@ -276,9 +280,10 @@ pub async fn manage_member_tomato(
                 CoinAdjustMode::Reset => 0,
             };
 
-            let adj = db::tomato::admin_adjust_coins(&state.pool, uid, parsed_mode, val)
-                .await
-                .map_err(|err| internal_db_error("admin_adjust_coins", err))?;
+            let adj =
+                db::tomato::admin_adjust_coins(&state.pool, &scope_key, uid, parsed_mode, val)
+                    .await
+                    .map_err(|err| internal_db_error("admin_adjust_coins", err))?;
 
             let summary = format!(
                 "Tomato Coins updated: {}c → {}c",
@@ -341,6 +346,7 @@ pub async fn manage_member_tomato(
             };
             let adj = db::tomato::admin_adjust_inventory_item(
                 &state.pool,
+                &scope_key,
                 uid,
                 canonical,
                 parsed_mode,
@@ -375,9 +381,10 @@ pub async fn manage_member_tomato(
                 ));
             }
             let rolls: Vec<f64> = (0..count).map(|_| roll_unit()).collect();
-            let grant = db::tomato::admin_grant_lootboxes_with_pity(&state.pool, uid, &rolls)
-                .await
-                .map_err(|err| internal_db_error("admin_grant_lootboxes_with_pity", err))?;
+            let grant =
+                db::tomato::admin_grant_lootboxes_with_pity(&state.pool, &scope_key, uid, &rolls)
+                    .await
+                    .map_err(|err| internal_db_error("admin_grant_lootboxes_with_pity", err))?;
 
             rolled_items = grant
                 .items
@@ -430,7 +437,7 @@ pub async fn manage_member_tomato(
                 let detail = format!("splatted applied (Dashboard): {safe_reason}");
                 (summary, dm_body, detail)
             } else {
-                let _ = db::tomato::clear_user_splatted(&state.pool, uid)
+                let _ = db::tomato::clear_user_splatted(&state.pool, gid, uid)
                     .await
                     .map_err(|err| internal_db_error("clear_user_splatted", err))?;
                 if let Some(ref h) = handle {
@@ -461,7 +468,7 @@ pub async fn manage_member_tomato(
                     ));
                 }
             };
-            db::tomato::set_play_mode(&state.pool, uid, parsed_mode)
+            db::tomato::set_play_mode(&state.pool, &scope_key, gid, uid, parsed_mode)
                 .await
                 .map_err(|err| internal_db_error("set_play_mode", err))?;
             if parsed_mode != TomatoPlayMode::Full
@@ -497,7 +504,7 @@ pub async fn manage_member_tomato(
                 ));
             }
             let (next_streak, next_best) =
-                db::tomato::admin_reset_daily(&state.pool, uid, restore_streak)
+                db::tomato::admin_reset_daily(&state.pool, &scope_key, uid, restore_streak)
                     .await
                     .map_err(|err| internal_db_error("admin_reset_daily", err))?;
             let summary = match restore_streak {
@@ -557,7 +564,7 @@ pub async fn manage_member_tomato(
         send_mod_log_v2(&h.http, &state, guild_id, card).await;
     }
 
-    let tomato = build_member_tomato_dossier(&state, uid).await?;
+    let tomato = build_member_tomato_dossier(&state, gid, uid).await?;
 
     info!(
         user_id = uid,

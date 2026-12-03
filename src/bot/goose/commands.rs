@@ -33,9 +33,7 @@ async fn ensure_goose_guild(ctx: BotContext<'_>) -> Result<Option<u64>, BotError
         .await?;
         return Ok(None);
     };
-    if let Some(expected) = ctx.data().config.guild_id
-        && expected != guild_id.get()
-    {
+    if !ctx.data().is_guild_allowed(guild_id.get()) {
         ctx.send(
             poise::CreateReply::default()
                 .content("Goose Chaos Events aren't enabled in this server.")
@@ -47,9 +45,13 @@ async fn ensure_goose_guild(ctx: BotContext<'_>) -> Result<Option<u64>, BotError
     Ok(Some(guild_id.get()))
 }
 
-async fn check_actor_game_privacy(ctx: BotContext<'_>) -> Result<bool, BotError> {
+async fn check_actor_game_privacy(ctx: BotContext<'_>, guild_id: u64) -> Result<bool, BotError> {
     let uid = ctx.author().id.get();
-    if db::privacy::is_restricted_fail_closed(&ctx.data().pool, uid, "game_participation").await {
+    if ctx
+        .data()
+        .is_privacy_restricted(guild_id, uid, "game_participation")
+        .await
+    {
         ctx.send(
             poise::CreateReply::default()
                 .content("You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to join Goose Chaos Events again.")
@@ -68,6 +70,9 @@ async fn autocomplete_goose_ammo<'a>(
     let Some(gid) = ctx.guild_id().map(|g| g.get()) else {
         return serenity::CreateAutocompleteResponse::new();
     };
+    if !ctx.data().is_guild_allowed(gid) {
+        return serenity::CreateAutocompleteResponse::new();
+    }
     let needle = partial.trim().to_ascii_lowercase();
     let owned =
         db::goose::list_player_arsenal(&ctx.data().pool, gid, ctx.author().id.get(), Utc::now())
@@ -187,7 +192,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ensure_goose_guild(ctx).await? else {
         return Ok(());
     };
-    if !check_actor_game_privacy(ctx).await? {
+    if !check_actor_game_privacy(ctx, guild_id).await? {
         return Ok(());
     }
 
@@ -257,7 +262,8 @@ async fn check_stealth_tomato_channel_permissions(
 ) -> Result<(), &'static str> {
     let state = ctx.data();
     let cid = ctx.channel_id().get();
-    if state.config.approval_waiting_room_channel_id == Some(cid) {
+    let gcfg = state.guild_config(guild_id).await;
+    if gcfg.approval_waiting_room_channel_id == Some(cid) {
         return Err("Stealth Tomatoes can't be launched in the waiting room.");
     }
     let author_member = ctx.author_member().await;
@@ -340,15 +346,17 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ensure_goose_guild(ctx).await? else {
         return Ok(());
     };
-    if !check_actor_game_privacy(ctx).await? {
+    if !check_actor_game_privacy(ctx, guild_id).await? {
         return Ok(());
     }
 
-    let pool = &ctx.data().pool;
+    let state = ctx.data();
+    let pool = &state.pool;
     let uid = ctx.author().id.get();
+    let scope_key = state.tomato_scope_key(guild_id).await;
 
     // Block opted-out Tomato players consistently with `/goose use` and crew ammo drops.
-    if db::tomato::get_stats(pool, uid)
+    if db::tomato::get_stats(pool, &scope_key, uid)
         .await?
         .is_some_and(|s| s.opted_out)
     {
@@ -541,12 +549,13 @@ pub async fn use_ammo(
         refund_user_cooldown(ctx);
         return Ok(());
     };
-    if !check_actor_game_privacy(ctx).await? {
+    if !check_actor_game_privacy(ctx, guild_id).await? {
         refund_user_cooldown(ctx);
         return Ok(());
     }
 
-    let settings = db::goose::get_settings(&ctx.data().pool, guild_id).await?;
+    let state = ctx.data();
+    let settings = db::goose::get_settings(&state.pool, guild_id).await?;
     if !settings.enabled {
         return reject_use_ammo(
             ctx,
@@ -570,10 +579,12 @@ pub async fn use_ammo(
     };
 
     let actor_id = ctx.author().id;
-    let pool = &ctx.data().pool;
+    let pool = &state.pool;
+    let gcfg = state.guild_config(guild_id).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
 
     // Actor Tomato opt-out check (cozy Basil-Only players CAN still use Golden Goose Tomato & Honkinator).
-    let actor_tomato = db::tomato::get_stats(pool, actor_id.get()).await?;
+    let actor_tomato = db::tomato::get_stats(pool, scope_key, actor_id.get()).await?;
     if actor_tomato.as_ref().is_some_and(|s| s.opted_out) {
         return reject_use_ammo(
             ctx,
@@ -671,7 +682,9 @@ pub async fn use_ammo(
         }
 
         // Fail-closed GDPR Art. 21 target check BEFORE touching arsenal stock.
-        if db::privacy::is_restricted_fail_closed(pool, t.user.id.get(), "game_participation").await
+        if state
+            .is_privacy_restricted(guild_id, t.user.id.get(), "game_participation")
+            .await
         {
             return reject_use_ammo(
                 ctx,
@@ -683,7 +696,7 @@ pub async fn use_ammo(
             .await;
         }
 
-        let t_stats = db::tomato::get_stats(pool, t.user.id.get()).await?;
+        let t_stats = db::tomato::get_stats(pool, scope_key, t.user.id.get()).await?;
         if t_stats.as_ref().is_some_and(|s| s.opted_out) {
             return reject_use_ammo(
                 ctx,
@@ -707,7 +720,7 @@ pub async fn use_ammo(
     }
 
     // Block Goose ammo inside the waiting room for all ammo types.
-    if ctx.data().config.approval_waiting_room_channel_id == Some(ctx.channel_id().get()) {
+    if gcfg.approval_waiting_room_channel_id == Some(ctx.channel_id().get()) {
         return reject_use_ammo(ctx, "Goose ammo can't be fired in the waiting room.").await;
     }
 
@@ -988,7 +1001,7 @@ pub async fn arsenal(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ensure_goose_guild(ctx).await? else {
         return Ok(());
     };
-    if !check_actor_game_privacy(ctx).await? {
+    if !check_actor_game_privacy(ctx, guild_id).await? {
         return Ok(());
     }
 
@@ -1060,7 +1073,7 @@ pub async fn me(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ensure_goose_guild(ctx).await? else {
         return Ok(());
     };
-    if !check_actor_game_privacy(ctx).await? {
+    if !check_actor_game_privacy(ctx, guild_id).await? {
         return Ok(());
     }
 
@@ -1107,7 +1120,7 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ensure_goose_guild(ctx).await? else {
         return Ok(());
     };
-    if !check_actor_game_privacy(ctx).await? {
+    if !check_actor_game_privacy(ctx, guild_id).await? {
         return Ok(());
     }
 

@@ -217,36 +217,40 @@ async fn send_leaderboard(
     initial_field: TomatoStatField,
     page: i64,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     ctx.defer_ephemeral().await?;
 
     let member_names: HashMap<i64, String> = ctx
-        .guild_id()
-        .and_then(|gid| {
-            ctx.cache().guild(gid).map(|g| {
-                g.members
-                    .iter()
-                    .map(|m| (m.user.id.get() as i64, m.display_name().to_string()))
-                    .collect()
-            })
+        .cache()
+        .guild(serenity::GuildId::new(gid))
+        .map(|g| {
+            g.members
+                .iter()
+                .map(|m| (m.user.id.get() as i64, m.display_name().to_string()))
+                .collect()
         })
         .unwrap_or_default();
 
     let ids = BoardIds::new(ctx.id());
     let state = ctx.data();
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+    let shared_net = super::shared_network_label(&gcfg);
     let caller_id = ctx.author().id;
     let mut field = initial_field;
     let mut shared = false;
     let initial = render_tomato_board(
         &state.pool,
+        scope_key,
         caller_id.get(),
         &member_names,
         field,
         page.clamp(1, 100),
         Some(ids.controls(shared)),
         None,
+        shared_net.as_deref(),
     )
     .await?;
 
@@ -296,22 +300,26 @@ async fn send_leaderboard(
             match (
                 render_tomato_board(
                     &state.pool,
+                    scope_key,
                     caller_id.get(),
                     &member_names,
                     field,
                     current_page,
                     None,
                     Some(&sharer),
+                    shared_net.as_deref(),
                 )
                 .await,
                 render_tomato_board(
                     &state.pool,
+                    scope_key,
                     caller_id.get(),
                     &member_names,
                     field,
                     current_page,
                     Some(ids.controls(true)),
                     None,
+                    shared_net.as_deref(),
                 )
                 .await,
             ) {
@@ -365,12 +373,14 @@ async fn send_leaderboard(
 
         match render_tomato_board(
             &state.pool,
+            scope_key,
             caller_id.get(),
             &member_names,
             field,
             current_page,
             Some(ids.controls(shared)),
             None,
+            shared_net.as_deref(),
         )
         .await
         {
@@ -399,12 +409,14 @@ async fn send_leaderboard(
 
     if let Ok(final_board) = render_tomato_board(
         &state.pool,
+        scope_key,
         caller_id.get(),
         &member_names,
         field,
         current_page,
         None,
         None,
+        shared_net.as_deref(),
     )
     .await
     {

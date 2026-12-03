@@ -10,7 +10,7 @@ use crate::serde_snowflake;
 
 pub use basil_caprese::{
     BasilGarnishResult, CapreseComboResult, CapreseRushChefPayout, TomatoPlayMode,
-    clear_expired_user_splatted, clear_user_splatted, has_expired_splat,
+    clear_expired_user_splatted, clear_user_splatted, get_user_splatted_until, has_expired_splat,
     list_active_splatted_users, list_expired_splatted_users, mark_splatted_retry_pending,
     mark_user_splatted, record_basil_garnish, record_caprese_combo, record_caprese_rush_payouts,
     set_play_mode, toggle_opt_out,
@@ -214,11 +214,11 @@ macro_rules! leaderboard_query {
         concat!(
             "SELECT ",
             stats_select_cols!(),
-            " FROM tomato_stats WHERE ",
+            " FROM tomato_stats WHERE scope_key = $1 AND ",
             $col,
             " > 0 ORDER BY ",
             $col,
-            " DESC, user_id ASC LIMIT $1 OFFSET $2"
+            " DESC, user_id ASC LIMIT $2 OFFSET $3"
         )
     };
 }
@@ -226,44 +226,44 @@ macro_rules! leaderboard_query {
 pub(super) const SELECT_STATS_BY_USER_SQL: &str = concat!(
     "SELECT ",
     stats_select_cols!(),
-    " FROM tomato_stats WHERE user_id = $1"
+    " FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
 );
 
 impl TomatoStatField {
     pub(super) fn increment_sql(&self) -> &'static str {
         match self {
             TomatoStatField::TomatoesThrown => {
-                "UPDATE tomato_stats SET tomatoes_thrown = tomatoes_thrown + $1, updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET tomatoes_thrown = tomatoes_thrown + $1, updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::TomatoesLanded => {
-                "UPDATE tomato_stats SET tomatoes_landed = tomatoes_landed + $1, updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET tomatoes_landed = tomatoes_landed + $1, updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::TomatoesDodged => {
-                "UPDATE tomato_stats SET tomatoes_dodged = tomatoes_dodged + $1, updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET tomatoes_dodged = tomatoes_dodged + $1, updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::TimesHit => {
-                "UPDATE tomato_stats SET times_hit = times_hit + $1, updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET times_hit = times_hit + $1, updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::Coins => {
-                "UPDATE tomato_stats SET coins = coins + $1, updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET coins = coins + $1, updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::PerfectCatches => {
-                "UPDATE tomato_stats SET perfect_catches = perfect_catches + $1, updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET perfect_catches = perfect_catches + $1, updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::BestHitStreak => {
-                "UPDATE tomato_stats SET best_hit_streak = GREATEST(best_hit_streak, $1), updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET best_hit_streak = GREATEST(best_hit_streak, $1), updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::DuelsWon => {
-                "UPDATE tomato_stats SET duels_won = duels_won + $1, updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET duels_won = duels_won + $1, updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::FastestReflex => {
-                "UPDATE tomato_stats SET fastest_dodge_ms = LEAST(COALESCE(fastest_dodge_ms, 9223372036854775807), $1), updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET fastest_dodge_ms = LEAST(COALESCE(fastest_dodge_ms, 9223372036854775807), $1), updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::BasilGiven => {
-                "UPDATE tomato_stats SET basil_given = basil_given + $1, updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET basil_given = basil_given + $1, updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
             TomatoStatField::CapresePlated => {
-                "UPDATE tomato_stats SET caprese_plated = caprese_plated + $1, updated_at = utc_now_iso() WHERE user_id = $2"
+                "UPDATE tomato_stats SET caprese_plated = caprese_plated + $1, updated_at = utc_now_iso() WHERE scope_key = $2 AND user_id = $3"
             }
         }
     }
@@ -281,7 +281,7 @@ impl TomatoStatField {
             TomatoStatField::FastestReflex => concat!(
                 "SELECT ",
                 stats_select_cols!(),
-                " FROM tomato_stats WHERE fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0 ORDER BY fastest_dodge_ms ASC, user_id ASC LIMIT $1 OFFSET $2"
+                " FROM tomato_stats WHERE scope_key = $1 AND fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0 ORDER BY fastest_dodge_ms ASC, user_id ASC LIMIT $2 OFFSET $3"
             ),
             TomatoStatField::BasilGiven => leaderboard_query!("basil_given"),
             TomatoStatField::CapresePlated => leaderboard_query!("caprese_plated"),
@@ -291,31 +291,37 @@ impl TomatoStatField {
     pub(super) fn count_sql(&self) -> &'static str {
         match self {
             TomatoStatField::TomatoesThrown => {
-                "SELECT COUNT(*) FROM tomato_stats WHERE tomatoes_thrown > 0"
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND tomatoes_thrown > 0"
             }
             TomatoStatField::TomatoesLanded => {
-                "SELECT COUNT(*) FROM tomato_stats WHERE tomatoes_landed > 0"
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND tomatoes_landed > 0"
             }
             TomatoStatField::TomatoesDodged => {
-                "SELECT COUNT(*) FROM tomato_stats WHERE tomatoes_dodged > 0"
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND tomatoes_dodged > 0"
             }
-            TomatoStatField::TimesHit => "SELECT COUNT(*) FROM tomato_stats WHERE times_hit > 0",
-            TomatoStatField::Coins => "SELECT COUNT(*) FROM tomato_stats WHERE coins > 0",
+            TomatoStatField::TimesHit => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND times_hit > 0"
+            }
+            TomatoStatField::Coins => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND coins > 0"
+            }
             TomatoStatField::PerfectCatches => {
-                "SELECT COUNT(*) FROM tomato_stats WHERE perfect_catches > 0"
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND perfect_catches > 0"
             }
             TomatoStatField::BestHitStreak => {
-                "SELECT COUNT(*) FROM tomato_stats WHERE best_hit_streak > 0"
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND best_hit_streak > 0"
             }
-            TomatoStatField::DuelsWon => "SELECT COUNT(*) FROM tomato_stats WHERE duels_won > 0",
+            TomatoStatField::DuelsWon => {
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND duels_won > 0"
+            }
             TomatoStatField::FastestReflex => {
-                "SELECT COUNT(*) FROM tomato_stats WHERE fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0"
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0"
             }
             TomatoStatField::BasilGiven => {
-                "SELECT COUNT(*) FROM tomato_stats WHERE basil_given > 0"
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND basil_given > 0"
             }
             TomatoStatField::CapresePlated => {
-                "SELECT COUNT(*) FROM tomato_stats WHERE caprese_plated > 0"
+                "SELECT COUNT(*) FROM tomato_stats WHERE scope_key = $1 AND caprese_plated > 0"
             }
         }
     }
@@ -323,31 +329,37 @@ impl TomatoStatField {
     pub(super) fn select_value_sql(&self) -> &'static str {
         match self {
             TomatoStatField::TomatoesThrown => {
-                "SELECT tomatoes_thrown FROM tomato_stats WHERE user_id = $1"
+                "SELECT tomatoes_thrown FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
             }
             TomatoStatField::TomatoesLanded => {
-                "SELECT tomatoes_landed FROM tomato_stats WHERE user_id = $1"
+                "SELECT tomatoes_landed FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
             }
             TomatoStatField::TomatoesDodged => {
-                "SELECT tomatoes_dodged FROM tomato_stats WHERE user_id = $1"
+                "SELECT tomatoes_dodged FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
             }
-            TomatoStatField::TimesHit => "SELECT times_hit FROM tomato_stats WHERE user_id = $1",
-            TomatoStatField::Coins => "SELECT coins FROM tomato_stats WHERE user_id = $1",
+            TomatoStatField::TimesHit => {
+                "SELECT times_hit FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
+            }
+            TomatoStatField::Coins => {
+                "SELECT coins FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
+            }
             TomatoStatField::PerfectCatches => {
-                "SELECT perfect_catches FROM tomato_stats WHERE user_id = $1"
+                "SELECT perfect_catches FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
             }
             TomatoStatField::BestHitStreak => {
-                "SELECT best_hit_streak FROM tomato_stats WHERE user_id = $1"
+                "SELECT best_hit_streak FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
             }
-            TomatoStatField::DuelsWon => "SELECT duels_won FROM tomato_stats WHERE user_id = $1",
+            TomatoStatField::DuelsWon => {
+                "SELECT duels_won FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
+            }
             TomatoStatField::FastestReflex => {
-                "SELECT fastest_dodge_ms FROM tomato_stats WHERE user_id = $1"
+                "SELECT fastest_dodge_ms FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
             }
             TomatoStatField::BasilGiven => {
-                "SELECT basil_given FROM tomato_stats WHERE user_id = $1"
+                "SELECT basil_given FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
             }
             TomatoStatField::CapresePlated => {
-                "SELECT caprese_plated FROM tomato_stats WHERE user_id = $1"
+                "SELECT caprese_plated FROM tomato_stats WHERE scope_key = $1 AND user_id = $2"
             }
         }
     }
@@ -355,37 +367,37 @@ impl TomatoStatField {
     pub(super) fn rank_sql(&self) -> &'static str {
         match self {
             TomatoStatField::TomatoesThrown => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE tomatoes_thrown > $1 OR (tomatoes_thrown = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (tomatoes_thrown > $2 OR (tomatoes_thrown = $2 AND user_id < $3))"
             }
             TomatoStatField::TomatoesLanded => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE tomatoes_landed > $1 OR (tomatoes_landed = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (tomatoes_landed > $2 OR (tomatoes_landed = $2 AND user_id < $3))"
             }
             TomatoStatField::TomatoesDodged => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE tomatoes_dodged > $1 OR (tomatoes_dodged = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (tomatoes_dodged > $2 OR (tomatoes_dodged = $2 AND user_id < $3))"
             }
             TomatoStatField::TimesHit => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE times_hit > $1 OR (times_hit = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (times_hit > $2 OR (times_hit = $2 AND user_id < $3))"
             }
             TomatoStatField::Coins => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE coins > $1 OR (coins = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (coins > $2 OR (coins = $2 AND user_id < $3))"
             }
             TomatoStatField::PerfectCatches => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE perfect_catches > $1 OR (perfect_catches = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (perfect_catches > $2 OR (perfect_catches = $2 AND user_id < $3))"
             }
             TomatoStatField::BestHitStreak => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE best_hit_streak > $1 OR (best_hit_streak = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (best_hit_streak > $2 OR (best_hit_streak = $2 AND user_id < $3))"
             }
             TomatoStatField::DuelsWon => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE duels_won > $1 OR (duels_won = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (duels_won > $2 OR (duels_won = $2 AND user_id < $3))"
             }
             TomatoStatField::FastestReflex => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0 AND (fastest_dodge_ms < $1 OR (fastest_dodge_ms = $1 AND user_id < $2))"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND fastest_dodge_ms IS NOT NULL AND fastest_dodge_ms > 0 AND (fastest_dodge_ms < $2 OR (fastest_dodge_ms = $2 AND user_id < $3))"
             }
             TomatoStatField::BasilGiven => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE basil_given > $1 OR (basil_given = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (basil_given > $2 OR (basil_given = $2 AND user_id < $3))"
             }
             TomatoStatField::CapresePlated => {
-                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE caprese_plated > $1 OR (caprese_plated = $1 AND user_id < $2)"
+                "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (caprese_plated > $2 OR (caprese_plated = $2 AND user_id < $3))"
             }
         }
     }
@@ -409,20 +421,25 @@ impl TomatoStatField {
 
 pub(super) async fn ensure_stats_row(
     executor: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
+    scope_key: &str,
     user_id: u64,
 ) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO tomato_stats (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
-        .bind(user_id as i64)
-        .execute(executor)
-        .await?;
+    sqlx::query(
+        "INSERT INTO tomato_stats (scope_key, user_id) VALUES ($1, $2) ON CONFLICT (scope_key, user_id) DO NOTHING",
+    )
+    .bind(scope_key)
+    .bind(user_id as i64)
+    .execute(executor)
+    .await?;
     Ok(())
 }
 
-/// Ensure every user in `user_ids` has a `tomato_stats` row and lock all of them
+/// Ensure every user in `user_ids` has a `tomato_stats` row in `scope_key` and lock all of them
 /// in ascending `user_id` order (`FOR UPDATE`) to prevent `40P01` deadlocks across
 /// concurrent multi-user transactions.
 pub(super) async fn ensure_and_lock_stats_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope_key: &str,
     user_ids: &[u64],
 ) -> sqlx::Result<()> {
     let mut sorted: Vec<u64> = user_ids.to_vec();
@@ -432,12 +449,13 @@ pub(super) async fn ensure_and_lock_stats_rows(
         return Ok(());
     }
     for &uid in &sorted {
-        ensure_stats_row(&mut **tx, uid).await?;
+        ensure_stats_row(&mut **tx, scope_key, uid).await?;
     }
     let ids_i64: Vec<i64> = sorted.into_iter().map(|u| u as i64).collect();
     let _: Vec<(i64,)> = sqlx::query_as(
-        "SELECT user_id FROM tomato_stats WHERE user_id = ANY($1) ORDER BY user_id ASC FOR UPDATE",
+        "SELECT user_id FROM tomato_stats WHERE scope_key = $1 AND user_id = ANY($2) ORDER BY user_id ASC FOR UPDATE",
     )
+    .bind(scope_key)
     .bind(&ids_i64)
     .fetch_all(&mut **tx)
     .await?;

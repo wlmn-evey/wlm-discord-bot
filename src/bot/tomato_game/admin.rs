@@ -119,9 +119,9 @@ pub async fn give_item(
     reason: Option<String>,
     #[description = "Send a friendly gift DM to the member (default: false)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
@@ -131,9 +131,7 @@ pub async fn give_item(
         .await?;
         return Ok(());
     }
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
+    let guild_id = serenity::GuildId::new(gid);
     if member.user.bot() {
         ctx.send(
             poise::CreateReply::default()
@@ -152,16 +150,24 @@ pub async fn give_item(
     );
 
     ctx.defer_ephemeral().await?;
-    let pool = &ctx.data().pool;
+    let state = ctx.data();
+    let pool = &state.pool;
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
     let raw_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let safe_reason = raw_reason
         .map(|s| normalize_reason(s, 250))
         .unwrap_or_else(|| "Admin grant via /tomato-admin".to_string());
 
     let (summary, log_detail) = if is_coins {
-        let adj =
-            db::tomato::admin_adjust_coins(pool, member.user.id.get(), CoinAdjustMode::Add, amount)
-                .await?;
+        let adj = db::tomato::admin_adjust_coins(
+            pool,
+            scope_key,
+            member.user.id.get(),
+            CoinAdjustMode::Add,
+            amount,
+        )
+        .await?;
         let actual_delta = adj.new_coins - adj.old_coins;
         let word = if actual_delta == 1 {
             "Tomato Coin"
@@ -197,6 +203,7 @@ pub async fn give_item(
         }
         let adj = db::tomato::admin_adjust_inventory_item(
             pool,
+            scope_key,
             member.user.id.get(),
             canonical,
             InventoryAdjustMode::Add,
@@ -301,9 +308,9 @@ pub async fn coins(
     #[max_length = 250]
     reason: Option<String>,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
@@ -313,9 +320,7 @@ pub async fn coins(
         .await?;
         return Ok(());
     }
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
+    let guild_id = serenity::GuildId::new(gid);
     if member.user.bot() {
         ctx.send(
             poise::CreateReply::default()
@@ -376,8 +381,17 @@ pub async fn coins(
     };
 
     ctx.defer_ephemeral().await?;
-    let pool = &ctx.data().pool;
-    let adj = db::tomato::admin_adjust_coins(pool, member.user.id.get(), mode, val).await?;
+    let state = ctx.data();
+    let pool = &state.pool;
+    let gcfg = state.guild_config(gid).await;
+    let adj = db::tomato::admin_adjust_coins(
+        pool,
+        &gcfg.tomato_scope_key,
+        member.user.id.get(),
+        mode,
+        val,
+    )
+    .await?;
     let safe_reason = reason
         .as_deref()
         .map(str::trim)
@@ -442,9 +456,9 @@ pub async fn lootbox(
     reason: Option<String>,
     #[description = "Send a DM showing what they pulled (default: false)"] notify: Option<bool>,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
@@ -454,9 +468,7 @@ pub async fn lootbox(
         .await?;
         return Ok(());
     }
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
+    let guild_id = serenity::GuildId::new(gid);
     if member.user.bot() {
         ctx.send(
             poise::CreateReply::default()
@@ -468,10 +480,15 @@ pub async fn lootbox(
     }
 
     ctx.defer_ephemeral().await?;
+    let gcfg = ctx.data().guild_config(gid).await;
     let rolls: Vec<f64> = (0..count).map(|_| roll_unit()).collect();
-    let result =
-        db::tomato::admin_grant_lootboxes_with_pity(&ctx.data().pool, member.user.id.get(), &rolls)
-            .await?;
+    let result = db::tomato::admin_grant_lootboxes_with_pity(
+        &ctx.data().pool,
+        &gcfg.tomato_scope_key,
+        member.user.id.get(),
+        &rolls,
+    )
+    .await?;
 
     let pulls_text = result
         .items
@@ -548,9 +565,9 @@ pub async fn splat(
     #[max_length = 250]
     reason: Option<String>,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     if !is_admin_or_owner(ctx).await {
         ctx.send(
             poise::CreateReply::default()
@@ -560,9 +577,7 @@ pub async fn splat(
         .await?;
         return Ok(());
     }
-    let Some(guild_id) = ctx.guild_id() else {
-        return Ok(());
-    };
+    let guild_id = serenity::GuildId::new(gid);
     if member.user.bot() {
         ctx.send(
             poise::CreateReply::default()
@@ -584,7 +599,7 @@ pub async fn splat(
 
     let (reply_msg, detail) = match action {
         AdminSplatAction::Clear => {
-            let _ = db::tomato::clear_user_splatted(pool, member.user.id.get()).await?;
+            let _ = db::tomato::clear_user_splatted(pool, gid, member.user.id.get()).await?;
             clear_splatted_role_or_queue_retry(
                 ctx.http(),
                 ctx.cache(),

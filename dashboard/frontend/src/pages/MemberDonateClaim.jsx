@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
@@ -10,11 +10,12 @@ import {
   SparklesIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, apiUrl } from '../api';
+import { apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
 import { BrandBadge } from '../components/BrandLogo';
+import MemberServerPicker from '../components/MemberServerPicker';
 import { safeHttpsUrl } from '../utils/format';
 
 const AUTH_ERROR_MESSAGES = {
@@ -45,10 +46,24 @@ const LINK_STATUS_BADGES = {
 
 export default function MemberDonateClaim() {
   const toast = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedGuildId = searchParams.get('guild_id') || null;
   const [loading, setLoading] = useState(true);
   const [member, setMember] = useState(null);
   const [statusData, setStatusData] = useState(null);
+  const [notEnabledForGuild, setNotEnabledForGuild] = useState(false);
   const [error, setError] = useState(null);
+
+  const handleSelectGuild = useCallback(
+    (gid, _guild, opts = {}) => {
+      const next = new URLSearchParams(searchParams);
+      if (gid) next.set('guild_id', gid);
+      else next.delete('guild_id');
+      setSearchParams(next, { replace: Boolean(opts.replace) });
+      setNotEnabledForGuild(false);
+    },
+    [searchParams, setSearchParams]
+  );
 
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
@@ -94,11 +109,28 @@ export default function MemberDonateClaim() {
       setError(null);
     }
     try {
-      const me = await apiFetch('/api/member/me', { suppressUnauthorized: true });
+      const me = await apiFetch('/api/member/me', {
+        suppressUnauthorized: true,
+        guildId: selectedGuildId,
+      });
       setMember(me);
-      const data = await apiFetch('/api/member/donations/status', { suppressUnauthorized: true });
-      setStatusData(data);
-      setError(null);
+      try {
+        const data = await apiFetch('/api/member/donations/status', {
+          suppressUnauthorized: true,
+          guildId: selectedGuildId,
+        });
+        setStatusData(data);
+        setNotEnabledForGuild(false);
+        setError(null);
+      } catch (donErr) {
+        if (donErr.status === 403 && donErr.code === 'donations_not_enabled_for_guild') {
+          setStatusData(null);
+          setNotEnabledForGuild(true);
+          setError(null);
+        } else {
+          throw donErr;
+        }
+      }
     } catch (err) {
       if (err.status === 401 || err.status === 403) {
         resetSessionState();
@@ -110,7 +142,7 @@ export default function MemberDonateClaim() {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [resetSessionState, toast]);
+  }, [selectedGuildId, resetSessionState, toast]);
 
   useEffect(() => {
     document.title = 'Support WLMN & Claim Supporter Role · WLM Community';
@@ -131,6 +163,7 @@ export default function MemberDonateClaim() {
       const res = await apiFetch('/api/member/donations/claim/request', {
         method: 'POST',
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
         body: JSON.stringify({ email: trimmed }),
       });
       setRequestNotice(res.message || 'Check your email for a 6-digit verification code.');
@@ -163,6 +196,7 @@ export default function MemberDonateClaim() {
       const res = await apiFetch('/api/member/donations/claim/verify', {
         method: 'POST',
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
         body: JSON.stringify({ email: trimmedEmail, code: cleanedCode }),
       });
       if (res.verified) {
@@ -195,6 +229,7 @@ export default function MemberDonateClaim() {
       const res = await apiFetch(`/api/member/donations/links/${unlinkTarget.id}`, {
         method: 'DELETE',
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
       });
       toast.success(res.message || 'Donor link removed.');
       setUnlinkTarget(null);
@@ -237,17 +272,24 @@ export default function MemberDonateClaim() {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
           <div className="flex flex-wrap items-center gap-4">
-            <Link to="/privacy" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/privacy', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               My Privacy Settings
             </Link>
-            <Link to="/privacy/request" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/privacy/request', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               Data Request Form
             </Link>
-            <Link to="/appeals" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/appeals', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               Moderation Appeals
             </Link>
           </div>
         </div>
+
+        <MemberServerPicker
+          enabled={Boolean(member)}
+          selectedGuildId={selectedGuildId}
+          onSelectGuild={handleSelectGuild}
+          filterGivebutter
+        />
 
         <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
           <div className="flex flex-wrap items-start justify-between gap-4">
@@ -335,11 +377,26 @@ export default function MemberDonateClaim() {
                 ownership of the email address you donated with using a quick 6-digit code.
               </p>
               <a
-                href={apiUrl('/api/auth/login?mode=member&return_to=/donate')}
+                href={apiUrl(
+                  `/api/auth/login?mode=member&return_to=${encodeURIComponent(
+                    withGuildQuery('/donate', selectedGuildId)
+                  )}`
+                )}
                 className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white transition"
               >
                 Sign in with Discord
               </a>
+            </div>
+          ) : notEnabledForGuild ? (
+            <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-6 text-center space-y-2">
+              <h2 className="text-base font-semibold text-white">
+                Supporter Role Claiming Not Enabled for This Server
+              </h2>
+              <p className="text-sm text-gray-400 max-w-md mx-auto">
+                Givebutter Supporter role perks are available on the primary WLM server and
+                connected Community Network servers. Use the server picker above if you belong to an
+                eligible server.
+              </p>
             </div>
           ) : statusData ? (
             <div className="space-y-6">

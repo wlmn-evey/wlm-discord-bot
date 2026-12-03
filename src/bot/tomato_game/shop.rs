@@ -9,6 +9,7 @@ use crate::db::tomato::{
     GOLDEN_PITY_THRESHOLD, ITEM_FRESH_BASIL, ITEM_TOMATO_UMBRELLA, LootboxRollResult,
     ShopPurchaseResult,
 };
+use crate::state::AppState;
 
 use super::bag::run_bag_or_shop_hub;
 use super::{LOOTBOX_COST, TomatoKind, ensure_configured_guild, roll_unit};
@@ -51,14 +52,15 @@ pub(super) struct ShopButtonIds {
 /// Render the Components V2 Tomato Shop storefront with inline per-item `Section` buy buttons.
 pub(super) async fn render_shop_card<'a>(
     pool: &sqlx::PgPool,
+    scope_key: &str,
     uid: u64,
     banner: Option<&str>,
     buttons: Option<&ShopButtonIds>,
 ) -> Result<Vec<CreateComponent<'a>>, BotError> {
-    let stats = db::tomato::get_stats(pool, uid).await?;
+    let stats = db::tomato::get_stats(pool, scope_key, uid).await?;
     let coins = stats.as_ref().map(|s| s.coins).unwrap_or(0);
     let pity = stats.as_ref().map(|s| s.lootbox_pity).unwrap_or(0);
-    let inv = db::tomato::get_inventory(pool, uid).await?;
+    let inv = db::tomato::get_inventory(pool, scope_key, uid).await?;
 
     let count_of = |name: &str| -> i64 {
         inv.iter()
@@ -219,12 +221,18 @@ pub(super) async fn render_shop_card<'a>(
 
 /// Process a single shop button click and return the status banner text.
 pub(super) async fn execute_shop_action(
-    pool: &sqlx::PgPool,
+    state: &AppState,
+    gid: u64,
+    scope_key: &str,
     uid: u64,
     cid: &str,
     ids: &ShopButtonIds,
 ) -> Result<Option<String>, BotError> {
-    if db::privacy::is_restricted_fail_closed(pool, uid, "game_participation").await {
+    let pool = &state.pool;
+    if state
+        .is_privacy_restricted(gid, uid, "game_participation")
+        .await
+    {
         return Ok(Some(
             "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.".to_string(),
         ));
@@ -237,8 +245,10 @@ pub(super) async fn execute_shop_action(
             (LOOTBOX_COST, vec![roll_unit()])
         };
         let total_cost = unit_cost * rolls.len() as i64;
-        let msg = match db::tomato::purchase_lootboxes_with_pity(pool, uid, unit_cost, &rolls)
-            .await?
+        let msg = match db::tomato::purchase_lootboxes_with_pity(
+            pool, scope_key, uid, unit_cost, &rolls,
+        )
+        .await?
         {
             LootboxRollResult::Purchased {
                 items,
@@ -296,7 +306,9 @@ pub(super) async fn execute_shop_action(
         return Ok(None);
     };
 
-    let msg = match db::tomato::purchase_shop_item(pool, uid, cost, item_name, qty, cap).await? {
+    let msg = match db::tomato::purchase_shop_item(pool, scope_key, uid, cost, item_name, qty, cap)
+        .await?
+    {
         ShopPurchaseResult::Purchased {
             new_balance,
             new_quantity,
@@ -324,13 +336,16 @@ pub async fn tomato_shop(
         ShopItemChoice,
     >,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     ctx.defer_ephemeral().await?;
     let uid = ctx.author().id.get();
     let state = ctx.data();
-    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await {
+    if state
+        .is_privacy_restricted(gid, uid, "game_participation")
+        .await
+    {
         super::refund_user_cooldown(ctx);
         ctx.say(
             "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
@@ -340,10 +355,13 @@ pub async fn tomato_shop(
     }
 
     if let Some(choice) = item {
+        let gcfg = state.guild_config(gid).await;
+        let scope_key = gcfg.tomato_scope_key.as_str();
         if matches!(choice, ShopItemChoice::GiftCrate) {
             let rolls = [roll_unit(), roll_unit()];
             match db::tomato::purchase_lootboxes_with_pity(
                 &state.pool,
+                scope_key,
                 uid,
                 SHOP_GIFT_CRATE_COST / 2,
                 &rolls,
@@ -401,7 +419,9 @@ pub async fn tomato_shop(
             ShopItemChoice::GiftCrate => unreachable!(),
         };
 
-        match db::tomato::purchase_shop_item(&state.pool, uid, cost, item_name, qty, cap).await? {
+        match db::tomato::purchase_shop_item(&state.pool, scope_key, uid, cost, item_name, qty, cap)
+            .await?
+        {
             ShopPurchaseResult::Purchased {
                 new_balance,
                 new_quantity,
@@ -435,5 +455,5 @@ pub async fn tomato_shop(
         return Ok(());
     }
 
-    run_bag_or_shop_hub(ctx, true, None).await
+    run_bag_or_shop_hub(ctx, gid, true, None).await
 }

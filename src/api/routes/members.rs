@@ -11,9 +11,10 @@ use crate::bot::moderation::role_guard::{
     evaluate_role_in_guild, is_privileged_or_staff_role, role_staff_tag, top_role_rank,
 };
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::moderation::ModerationLogFilter;
 use crate::db::notes::MemberNoteRow;
-use crate::serde_snowflake::{from_db_id, parse_snowflake, truncate_chars};
+use crate::serde_snowflake::{parse_snowflake, truncate_chars};
 use crate::state::AppState;
 
 use super::entities::{ModerationLogDto, WarningDto, enrich_mod_log_rows, enrich_warning_rows};
@@ -115,11 +116,11 @@ pub struct CreateNoteRequest {
 }
 
 pub async fn search_members(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Query(query): Query<MemberSearchQuery>,
 ) -> Result<Json<MemberSearchResponse>, ApiError> {
-    let (Some(gid), Some(handle)) = (state.config.guild_id, state.discord_handle().await) else {
+    let (Some(gid), Some(handle)) = (staff.guild_id_u64, state.discord_handle().await) else {
         return Ok(Json(MemberSearchResponse { members: vec![] }));
     };
 
@@ -176,9 +177,11 @@ pub async fn search_members(
     Ok(Json(MemberSearchResponse { members }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_dossier_permissions_and_roles(
     handle: &crate::state::DiscordHandle,
     state: &AppState,
+    gcfg: &ResolvedGuildConfig,
     guild_id: GuildId,
     staff: &StaffSession,
     target_uid: u64,
@@ -298,9 +301,8 @@ fn compute_dossier_permissions_and_roles(
 
         for r in sorted_roles {
             let assigned = tm.roles.contains(&r.id);
-            let is_privileged =
-                is_privileged_or_staff_role(r.id.get(), r.permissions, &state.config);
-            let staff_tag = role_staff_tag(r.id.get(), splatted_role_id, &state.config);
+            let is_privileged = is_privileged_or_staff_role(r.id.get(), r.permissions, gcfg);
+            let staff_tag = role_staff_tag(r.id.get(), splatted_role_id, gcfg);
 
             let eval = if !can_act_on_target {
                 Err(if target_is_bot {
@@ -323,6 +325,7 @@ fn compute_dossier_permissions_and_roles(
                     r,
                     splatted_role_id,
                     &state.config,
+                    gcfg,
                 )
             };
 
@@ -385,12 +388,8 @@ pub async fn get_member_dossier(
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let uid = uid_nz.get();
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
 
     let now_unix = chrono::Utc::now().timestamp();
     let handle = state.discord_handle().await;
@@ -430,17 +429,13 @@ pub async fn get_member_dossier(
         None
     };
 
-    let splatted_role_id = db::settings::get_guild_settings(&state.pool, gid)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.tomato_splatted_role_id.and_then(from_db_id))
-        .map(|nz| nz.get());
+    let splatted_role_id = gcfg.tomato_splatted_role_id;
 
     let (manageable_roles, promotion_targets, actor_permissions) = if let Some(ref h) = handle {
         compute_dossier_permissions_and_roles(
             h,
             &state,
+            &gcfg,
             GuildId::new(gid),
             &staff,
             uid,
@@ -465,15 +460,15 @@ pub async fn get_member_dossier(
     let rank = db::levels::get_user_rank(&state.pool, uid, gid)
         .await
         .map_err(|err| internal_db_error("get_user_rank", err))?;
-    let message_count = db::activity::get_message_count(&state.pool, uid)
+    let message_count = db::activity::get_message_count(&state.pool, gid, uid)
         .await
         .map_err(|err| internal_db_error("get_message_count", err))?;
-    let tomato = build_member_tomato_dossier(&state, uid).await?;
+    let tomato = build_member_tomato_dossier(&state, gid, uid).await?;
 
     let warning_rows = db::warnings::list_user_warnings(&state.pool, gid, uid, 50)
         .await
         .map_err(|err| internal_db_error("list_user_warnings", err))?;
-    let warnings = enrich_warning_rows(&state, warning_rows).await;
+    let warnings = enrich_warning_rows(&state, gid, warning_rows).await;
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let hide_private_notes =
@@ -498,7 +493,7 @@ pub async fn get_member_dossier(
     )
     .await
     .map_err(|err| internal_db_error("list_user_mod_logs", err))?;
-    let recent_mod_logs = enrich_mod_log_rows(&state, log_rows).await;
+    let recent_mod_logs = enrich_mod_log_rows(&state, gid, log_rows).await;
 
     let (xp, level, db_approved, legacy_notes) = match profile {
         Some(p) => (
@@ -517,8 +512,8 @@ pub async fn get_member_dossier(
     // so veterans without a DB flag aren't shown a spurious Approve button and reverted members are.
     let is_approved = match (
         &member,
-        state.config.approval_member_role_id,
-        state.config.approval_unapproved_role_id,
+        gcfg.approval_member_role_id,
+        gcfg.approval_unapproved_role_id,
     ) {
         (Some(m), Some(mr_id), Some(ur_id)) => {
             let mr_s = mr_id.to_string();
@@ -527,7 +522,7 @@ pub async fn get_member_dossier(
         }
         _ => db_approved,
     };
-    let is_new_in_town = match (&member, state.config.welcome_new_in_town_role_id) {
+    let is_new_in_town = match (&member, gcfg.welcome_new_in_town_role_id) {
         (Some(m), Some(nit_id)) => m.role_ids.contains(&nit_id.to_string()),
         _ => false,
     };
@@ -689,10 +684,10 @@ pub async fn add_member_note(
 ) -> Result<(StatusCode, Json<MemberNoteRow>), ApiError> {
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
+    let Some(gid) = staff.guild_id_u64 else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
+            "No Discord server is selected for this request.",
         ));
     };
 
@@ -739,10 +734,10 @@ pub async fn delete_member_note(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
+    let Some(gid) = staff.guild_id_u64 else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
+            "No Discord server is selected for this request.",
         ));
     };
 

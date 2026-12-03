@@ -1,5 +1,13 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { Routes, Route, Navigate, Link, useLocation, useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  Routes,
+  Route,
+  Navigate,
+  Link,
+  useLocation,
+  useNavigate,
+  useParams,
+} from 'react-router-dom';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import BrandLogo from './components/BrandLogo';
@@ -19,6 +27,8 @@ import Configuration from './pages/Configuration';
 import PrivacyAdmin from './pages/PrivacyAdmin';
 import DonationsAdmin from './pages/DonationsAdmin';
 import AnnouncementsProfiles from './pages/AnnouncementsProfiles';
+import ServerPicker from './pages/ServerPicker';
+import OwnerNetworks from './pages/OwnerNetworks';
 import MemberProfile from './pages/MemberProfile';
 import MemberDonateClaim from './pages/MemberDonateClaim';
 import PublicPrivacyPolicy from './pages/PublicPrivacyPolicy';
@@ -30,12 +40,15 @@ import ConfirmDialog from './components/ConfirmDialog';
 import MemberDossierDrawer from './components/MemberDossierDrawer';
 import { useToast } from './context/ToastContext';
 import { ToastProvider } from './context/ToastProvider';
+import { useGuilds } from './context/GuildContext';
+import { GuildProvider } from './context/GuildProvider';
 import { useGuildMetadata } from './context/GuildMetadataContext';
 import { GuildMetadataProvider } from './context/GuildMetadataProvider';
 import { DossierProvider } from './context/DossierProvider';
-import { apiFetch, apiUrl, setUnauthorizedHandler } from './api';
+import { apiFetch, apiUrl, setActiveGuildId, setUnauthorizedHandler } from './api';
 
 const PAGE_TITLES = {
+  '': 'Overview',
   '/': 'Overview',
   '/members': 'Members',
   '/welcome-wagon': 'Welcome Wagon',
@@ -54,29 +67,103 @@ const PAGE_TITLES = {
   '/configuration': 'Setup & Settings',
 };
 
-function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
+const LEGACY_STAFF_SUBPATHS = [
+  '/members',
+  '/welcome-wagon',
+  '/moderation',
+  '/automod',
+  '/sam-reports',
+  '/community',
+  '/goose',
+  '/qa',
+  '/suggestions',
+  '/ask-a-mod',
+  '/roles-permissions',
+  '/announcements',
+  '/donations',
+  '/privacy-admin',
+  '/configuration',
+];
+
+function extractGuildSubpath(pathname, guildId) {
+  const prefix = `/g/${guildId}`;
+  if (!pathname.startsWith(prefix)) return '/';
+  const rest = pathname.slice(prefix.length);
+  return rest === '' ? '/' : rest.replace(/\/+$/, '') || '/';
+}
+
+function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, children }) {
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const { connectedGuilds, isBotOwner } = useGuilds();
+
+  return (
+    <div className="flex h-screen bg-gray-900 text-white overflow-hidden">
+      <Sidebar
+        user={user}
+        guildId={null}
+        guildName={null}
+        activeGuild={null}
+        connectedGuilds={connectedGuilds}
+        isBotOwner={isBotOwner}
+        mobileOpen={mobileMenuOpen}
+        onClose={() => setMobileMenuOpen(false)}
+      />
+      <div className="flex flex-col flex-1 min-w-0">
+        <Header
+          status={status}
+          user={user}
+          activeGuild={null}
+          onLogout={onLogout}
+          onSignedOutEverywhere={onSignedOutEverywhere}
+          onOpenMenu={() => setMobileMenuOpen(true)}
+        />
+        {status && !status.logged_in && (
+          <div className="bg-amber-900/60 border-b border-amber-700 px-6 py-2 text-sm text-amber-200">
+            The bot is currently reconnecting to Discord. Some live server actions will wait until it&apos;s back online.
+          </div>
+        )}
+        <main className="flex-1 overflow-y-auto">{children}</main>
+      </div>
+    </div>
+  );
+}
+
+function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSignedOutEverywhere }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [hasUnsavedConfig, setHasUnsavedConfig] = useState(false);
   const [hasUnsavedRoles, setHasUnsavedRoles] = useState(false);
   const [pendingHref, setPendingHref] = useState(null);
   const { guildName } = useGuildMetadata();
+  const { connectedGuilds, isBotOwner } = useGuilds();
   const location = useLocation();
   const navigate = useNavigate();
 
+  const subPath = extractGuildSubpath(location.pathname, guildId);
+
+  const effectiveUser = useMemo(
+    () => ({
+      ...user,
+      guild_id: guildId,
+      capabilities: activeGuild?.capabilities || user?.capabilities,
+    }),
+    [user, guildId, activeGuild]
+  );
+
   useEffect(() => {
-    const section = PAGE_TITLES[location.pathname] || 'Dashboard';
-    document.title = `${section} · WLM Staff Dashboard`;
-    if (location.pathname !== '/configuration') {
+    const section = PAGE_TITLES[subPath] || 'Dashboard';
+    const label = activeGuild?.name || guildName || 'WLM Staff';
+    document.title = `${section} · ${label}`;
+    if (subPath !== '/configuration') {
       setHasUnsavedConfig(false);
     }
-    if (location.pathname !== '/roles-permissions') {
+    if (subPath !== '/roles-permissions') {
       setHasUnsavedRoles(false);
     }
-  }, [location.pathname]);
+  }, [subPath, activeGuild?.name, guildName]);
 
   const isDirty =
-    (hasUnsavedConfig && location.pathname === '/configuration') ||
-    (hasUnsavedRoles && location.pathname === '/roles-permissions');
+    (hasUnsavedConfig && subPath === '/configuration') ||
+    (hasUnsavedRoles && subPath === '/roles-permissions');
 
   useEffect(() => {
     if (!isDirty) return undefined;
@@ -89,14 +176,14 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
   }, [isDirty]);
 
   const handleGuardedNavigate = (href) => {
-    if (hasUnsavedConfig && location.pathname === '/configuration' && href !== '/configuration') {
+    if (hasUnsavedConfig && subPath === '/configuration' && href !== `/g/${guildId}/configuration`) {
       setPendingHref(href);
       return false;
     }
     if (
       hasUnsavedRoles &&
-      location.pathname === '/roles-permissions' &&
-      href !== '/roles-permissions'
+      subPath === '/roles-permissions' &&
+      href !== `/g/${guildId}/roles-permissions`
     ) {
       setPendingHref(href);
       return false;
@@ -104,16 +191,23 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
     return true;
   };
 
-  const caps = user?.capabilities;
+  const caps = effectiveUser?.capabilities;
   const canManageWelcomeWagon = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
   const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
   const isAdmin = Boolean(caps && caps.is_admin);
+  const donationsEnabled = Boolean(!activeGuild || activeGuild.share_givebutter_supporters);
+
+  const guildHome = `/g/${guildId}`;
 
   return (
     <div className="flex h-screen bg-gray-900 text-white overflow-hidden">
       <Sidebar
-        user={user}
+        user={effectiveUser}
+        guildId={guildId}
         guildName={guildName}
+        activeGuild={activeGuild}
+        connectedGuilds={connectedGuilds}
+        isBotOwner={isBotOwner}
         mobileOpen={mobileMenuOpen}
         onClose={() => setMobileMenuOpen(false)}
         onBeforeNavigate={handleGuardedNavigate}
@@ -121,7 +215,8 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
       <div className="flex flex-col flex-1 min-w-0">
         <Header
           status={status}
-          user={user}
+          user={effectiveUser}
+          activeGuild={activeGuild}
           onLogout={onLogout}
           onSignedOutEverywhere={onSignedOutEverywhere}
           onOpenMenu={() => setMobileMenuOpen(true)}
@@ -131,70 +226,126 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
             The bot is currently reconnecting to Discord. Some live server actions will wait until it&apos;s back online.
           </div>
         )}
+        {activeGuild && !activeGuild.setup_completed && isAdmin && subPath !== '/configuration' && (
+          <div className="bg-indigo-950/80 border-b border-indigo-600/60 px-6 py-2.5 text-sm text-indigo-100 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>{activeGuild.name}</strong> hasn&apos;t completed initial setup yet. Pick your
+              moderation channels, onboarding roles, and optional modules in the Setup Wizard.
+            </span>
+            <Link
+              to={`/g/${guildId}/configuration`}
+              className="px-3 py-1 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shrink-0 transition"
+            >
+              Open Setup Wizard
+            </Link>
+          </div>
+        )}
         <main className="flex-1 overflow-y-auto">
           <Routes>
-            <Route path="/" element={<Dashboard user={user} />} />
-            <Route path="/members" element={<Members user={user} />} />
+            <Route path="/" element={<Dashboard user={effectiveUser} />} />
+            <Route path="/members" element={<Members user={effectiveUser} />} />
             <Route
               path="/welcome-wagon"
-              element={canManageWelcomeWagon ? <WelcomeWagon user={user} /> : <Navigate to="/" replace />}
+              element={
+                canManageWelcomeWagon ? (
+                  <WelcomeWagon user={effectiveUser} />
+                ) : (
+                  <Navigate to={guildHome} replace />
+                )
+              }
             />
             <Route
               path="/moderation"
-              element={canModerate ? <Moderation user={user} /> : <Navigate to="/" replace />}
+              element={
+                canModerate ? (
+                  <Moderation user={effectiveUser} />
+                ) : (
+                  <Navigate to={guildHome} replace />
+                )
+              }
             />
             <Route
               path="/automod"
-              element={canModerate ? <AutomodShield user={user} /> : <Navigate to="/" replace />}
+              element={
+                canModerate ? (
+                  <AutomodShield user={effectiveUser} />
+                ) : (
+                  <Navigate to={guildHome} replace />
+                )
+              }
             />
-            <Route path="/sam-reports" element={<SamReports user={user} />} />
-            <Route path="/community" element={<Community user={user} />} />
-            <Route path="/goose" element={<GooseEvents user={user} />} />
-            <Route path="/qa" element={<CommunityQa user={user} />} />
-            <Route path="/suggestions" element={<SuggestionBox user={user} />} />
+            <Route path="/sam-reports" element={<SamReports user={effectiveUser} />} />
+            <Route path="/community" element={<Community user={effectiveUser} />} />
+            <Route path="/goose" element={<GooseEvents user={effectiveUser} />} />
+            <Route path="/qa" element={<CommunityQa user={effectiveUser} />} />
+            <Route path="/suggestions" element={<SuggestionBox user={effectiveUser} />} />
             <Route
               path="/ask-a-mod"
-              element={canModerate ? <AskAMod user={user} /> : <Navigate to="/" replace />}
+              element={
+                canModerate ? (
+                  <AskAMod user={effectiveUser} />
+                ) : (
+                  <Navigate to={guildHome} replace />
+                )
+              }
             />
             <Route
               path="/roles-permissions"
-              element={<RolesPermissions user={user} onDirtyChange={setHasUnsavedRoles} />}
+              element={
+                <RolesPermissions user={effectiveUser} onDirtyChange={setHasUnsavedRoles} />
+              }
             />
             <Route
               path="/announcements"
               element={
-                canModerate ? <AnnouncementsProfiles user={user} /> : <Navigate to="/" replace />
+                canModerate ? (
+                  <AnnouncementsProfiles user={effectiveUser} />
+                ) : (
+                  <Navigate to={guildHome} replace />
+                )
               }
             />
             <Route
               path="/donations"
-              element={isAdmin ? <DonationsAdmin user={user} /> : <Navigate to="/" replace />}
+              element={
+                isAdmin && donationsEnabled ? (
+                  <DonationsAdmin user={effectiveUser} />
+                ) : (
+                  <Navigate to={guildHome} replace />
+                )
+              }
             />
             <Route
               path="/privacy-admin"
-              element={isAdmin ? <PrivacyAdmin user={user} /> : <Navigate to="/" replace />}
+              element={
+                isAdmin ? (
+                  <PrivacyAdmin user={effectiveUser} />
+                ) : (
+                  <Navigate to={guildHome} replace />
+                )
+              }
             />
             <Route
               path="/configuration"
               element={
                 isAdmin ? (
-                  <Configuration user={user} onDirtyChange={setHasUnsavedConfig} />
+                  <Configuration user={effectiveUser} onDirtyChange={setHasUnsavedConfig} />
                 ) : (
-                  <Navigate to="/" replace />
+                  <Navigate to={guildHome} replace />
                 )
               }
             />
-            <Route path="*" element={<Navigate to="/" replace />} />
+            <Route path="*" element={<Navigate to={guildHome} replace />} />
           </Routes>
         </main>
       </div>
-      <MemberDossierDrawer user={user} />
+      <MemberDossierDrawer user={effectiveUser} />
       <ConfirmDialog
         open={Boolean(pendingHref)}
         variant="warning"
         title="Leave without saving changes?"
         description={
-          location.pathname === '/roles-permissions'
+          subPath === '/roles-permissions'
             ? 'You have unsaved role priority changes. If you leave now, those changes will be discarded.'
             : 'You have unsaved changes in Setup & Settings. If you leave now, those edits will be discarded.'
         }
@@ -211,6 +362,129 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
         onCancel={() => setPendingHref(null)}
       />
     </div>
+  );
+}
+
+function GuildScopedRoute({ status, user, onLogout, onSignedOutEverywhere }) {
+  const { guildId } = useParams();
+  const { connectedGuilds, loadedOnce, selectGuild } = useGuilds();
+  const validSnowflake = Boolean(guildId && /^\d{15,22}$/.test(guildId));
+
+  // Set module-level guild scope synchronously before children mount and issue fetches.
+  if (validSnowflake) {
+    setActiveGuildId(guildId);
+  }
+
+  useEffect(() => {
+    if (validSnowflake) {
+      selectGuild(guildId);
+    }
+  }, [guildId, validSnowflake, selectGuild]);
+
+  if (!validSnowflake) {
+    return <Navigate to="/servers" replace />;
+  }
+
+  const activeGuild = connectedGuilds.find((g) => g.guild_id === guildId) || null;
+  if (loadedOnce && connectedGuilds.length > 0 && !activeGuild) {
+    return <Navigate to="/servers" replace />;
+  }
+
+  return (
+    <GuildMetadataProvider
+      key={guildId}
+      enabled={Boolean(user)}
+      guildId={guildId}
+      botOnline={Boolean(status?.logged_in)}
+    >
+      <DossierProvider key={guildId}>
+        <GuildScopedInner
+          guildId={guildId}
+          status={status}
+          user={user}
+          activeGuild={activeGuild}
+          onLogout={onLogout}
+          onSignedOutEverywhere={onSignedOutEverywhere}
+        />
+      </DossierProvider>
+    </GuildMetadataProvider>
+  );
+}
+
+function LegacyGuildRedirect({ subPath = '' }) {
+  const location = useLocation();
+  const { connectedGuilds, loadedOnce, resolveDefaultGuildId } = useGuilds();
+
+  const targetGid = resolveDefaultGuildId();
+  if (targetGid) {
+    const dest = `/g/${targetGid}${subPath}${location.search || ''}`;
+    return <Navigate to={dest} replace />;
+  }
+
+  if (!loadedOnce && connectedGuilds.length === 0) {
+    return (
+      <div className="bg-gray-900 text-white h-screen flex flex-col items-center justify-center gap-3 p-6">
+        <BrandLogo className="h-16 w-auto opacity-95" />
+        <p className="text-sm text-gray-300">Loading your Discord servers...</p>
+      </div>
+    );
+  }
+
+  return <Navigate to="/servers" replace />;
+}
+
+function AuthenticatedApp({ status, user, onLogout, onSignedOutEverywhere }) {
+  const { isBotOwner } = useGuilds();
+
+  return (
+    <Routes>
+      <Route
+        path="/servers"
+        element={
+          <PlatformShell
+            status={status}
+            user={user}
+            onLogout={onLogout}
+            onSignedOutEverywhere={onSignedOutEverywhere}
+          >
+            <ServerPicker />
+          </PlatformShell>
+        }
+      />
+      <Route
+        path="/owner/networks"
+        element={
+          isBotOwner ? (
+            <PlatformShell
+              status={status}
+              user={user}
+              onLogout={onLogout}
+              onSignedOutEverywhere={onSignedOutEverywhere}
+            >
+              <OwnerNetworks />
+            </PlatformShell>
+          ) : (
+            <Navigate to="/servers" replace />
+          )
+        }
+      />
+      <Route
+        path="/g/:guildId/*"
+        element={
+          <GuildScopedRoute
+            status={status}
+            user={user}
+            onLogout={onLogout}
+            onSignedOutEverywhere={onSignedOutEverywhere}
+          />
+        }
+      />
+      <Route path="/" element={<LegacyGuildRedirect subPath="" />} />
+      {LEGACY_STAFF_SUBPATHS.map((sub) => (
+        <Route key={sub} path={sub} element={<LegacyGuildRedirect subPath={sub} />} />
+      ))}
+      <Route path="*" element={<LegacyGuildRedirect subPath="" />} />
+    </Routes>
   );
 }
 
@@ -241,6 +515,7 @@ function AppInner() {
   useEffect(() => {
     setUnauthorizedHandler((detail, code) => {
       setUser(null);
+      setActiveGuildId(null);
       if (code === 'local_bypass_rejected') {
         setLocalAuthBlockedMessage(
           detail || 'Local development bypass cannot be used through proxies or non-loopback hosts.'
@@ -273,10 +548,7 @@ function AppInner() {
         } catch (authErr) {
           if (authErr.status === 401 || authErr.status === 403) {
             setUser(null);
-            if (authErr.status === 403 && authErr.code === 'staff_access_required') {
-              setStaffAccessDenied(true);
-              setSessionExpired(false);
-            } else if (authErr.status === 403) {
+            if (authErr.status === 403) {
               setStaffAccessDenied(true);
               setSessionExpired(false);
             } else if (!statusData.auth_required) {
@@ -306,8 +578,6 @@ function AppInner() {
     loadBootstrap();
   }, [loadBootstrap]);
 
-  // Poll /api/status every 30s so online/offline state updates automatically without
-  // re-rendering the app shell when the status payload hasn't changed.
   useEffect(() => {
     const timer = window.setInterval(async () => {
       try {
@@ -329,6 +599,7 @@ function AppInner() {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
       setUser(null);
+      setActiveGuildId(null);
       setSessionExpired(false);
       setStaffAccessDenied(false);
     } catch (e) {
@@ -338,6 +609,7 @@ function AppInner() {
 
   const handleSignedOutEverywhere = () => {
     setUser(null);
+    setActiveGuildId(null);
     setSessionExpired(false);
     setStaffAccessDenied(false);
     toast.success('Signed out of all active browsers.');
@@ -406,13 +678,15 @@ function AppInner() {
           <BrandLogo className="h-24 w-auto mx-auto mb-5" />
           <h1 className="text-2xl font-bold mb-2">WLM Staff Dashboard</h1>
           <p className="text-sm text-gray-400 mb-6">
-            Sign in with your Discord staff account to help new members, review flags, check channel health, and tune server settings.
+            Sign in with Discord to manage your connected servers, invite the bot to a new server,
+            review flags, check channel health, and configure community settings.
           </p>
 
           {staffAccessDenied && (
             <div className="mb-4 p-3 rounded-lg bg-red-900/50 border border-red-500 text-red-200 text-sm">
-              Your currently signed-in Discord account does not have a staff role in this server.
-              If you are looking for member self-service portals, use the links below.
+              Your currently signed-in Discord account does not have staff or server-management
+              permissions on any eligible Discord server. Member self-service portals are linked
+              below.
             </div>
           )}
           {!staffAccessDenied && sessionExpired && (
@@ -422,7 +696,8 @@ function AppInner() {
           )}
           {authErrorParam === 'unauthorized' && (
             <div className="mb-4 p-3 rounded-lg bg-red-900/50 border border-red-500 text-red-200 text-sm">
-              Your Discord account does not have a staff role in this server.
+              Your Discord account does not have staff or server-management permissions on an
+              eligible server.
             </div>
           )}
           {authErrorParam === 'cancelled' && (
@@ -485,16 +760,14 @@ function AppInner() {
   }
 
   return (
-    <GuildMetadataProvider enabled={Boolean(user)} botOnline={Boolean(status?.logged_in)}>
-      <DossierProvider>
-        <DashboardShell
-          status={status}
-          user={user}
-          onLogout={handleLogout}
-          onSignedOutEverywhere={handleSignedOutEverywhere}
-        />
-      </DossierProvider>
-    </GuildMetadataProvider>
+    <GuildProvider user={user} enabled={Boolean(user)}>
+      <AuthenticatedApp
+        status={status}
+        user={user}
+        onLogout={handleLogout}
+        onSignedOutEverywhere={handleSignedOutEverywhere}
+      />
+    </GuildProvider>
   );
 }
 

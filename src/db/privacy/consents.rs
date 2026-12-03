@@ -30,9 +30,10 @@ fn normalize_source(source: &str) -> &'static str {
     }
 }
 
-/// Atomically record an active consent grant (idempotent via unique partial index).
+/// Atomically record an active consent grant in `scope_key` (idempotent via unique partial index).
 pub async fn grant_consent(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     consent_type: &str,
     source: &str,
@@ -43,13 +44,14 @@ pub async fn grant_consent(
     for _ in 0..2 {
         let inserted: Option<PrivacyConsentRow> = sqlx::query_as(
             r#"
-            INSERT INTO privacy_consents (user_id, consent_type, source)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (user_id, consent_type) WHERE revoked_at IS NULL
+            INSERT INTO privacy_consents (scope_key, user_id, consent_type, source)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (scope_key, user_id, consent_type) WHERE revoked_at IS NULL
             DO NOTHING
             RETURNING id, user_id, consent_type, source, granted_at, revoked_at
             "#,
         )
+        .bind(scope_key)
         .bind(user_id as i64)
         .bind(valid_type)
         .bind(clean_source)
@@ -64,10 +66,11 @@ pub async fn grant_consent(
             r#"
             SELECT id, user_id, consent_type, source, granted_at, revoked_at
             FROM privacy_consents
-            WHERE user_id = $1 AND consent_type = $2 AND revoked_at IS NULL
+            WHERE scope_key = $1 AND user_id = $2 AND consent_type = $3 AND revoked_at IS NULL
             LIMIT 1
             "#,
         )
+        .bind(scope_key)
         .bind(user_id as i64)
         .bind(valid_type)
         .fetch_optional(pool)
@@ -83,9 +86,10 @@ pub async fn grant_consent(
     ))
 }
 
-/// Revoke an active consent grant. Returns `true` if an active consent was revoked.
+/// Revoke an active consent grant in `scope_key`. Returns `true` if an active consent was revoked.
 pub async fn revoke_consent(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     consent_type: &str,
 ) -> PrivacyResult<bool> {
@@ -94,9 +98,10 @@ pub async fn revoke_consent(
         r#"
         UPDATE privacy_consents
         SET revoked_at = utc_now_iso()
-        WHERE user_id = $1 AND consent_type = $2 AND revoked_at IS NULL
+        WHERE scope_key = $1 AND user_id = $2 AND consent_type = $3 AND revoked_at IS NULL
         "#,
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .bind(valid_type)
     .execute(pool)
@@ -107,16 +112,18 @@ pub async fn revoke_consent(
 
 pub async fn list_active_consents(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
 ) -> PrivacyResult<Vec<PrivacyConsentRow>> {
     let rows: Vec<PrivacyConsentRow> = sqlx::query_as(
         r#"
         SELECT id, user_id, consent_type, source, granted_at, revoked_at
         FROM privacy_consents
-        WHERE user_id = $1 AND revoked_at IS NULL
+        WHERE scope_key = $1 AND user_id = $2 AND revoked_at IS NULL
         ORDER BY granted_at DESC, id DESC
         "#,
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .fetch_all(pool)
     .await?;

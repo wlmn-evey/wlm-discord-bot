@@ -17,9 +17,10 @@ use crate::bot::moderation::{check_member_hierarchy_in_guild, member_is_staff_mo
 use crate::bot::ui::v2_channel_message;
 use crate::bot::welcome_wagon::{
     build_batch_graduation_celebration_v2, build_graduation_celebration_v2,
-    member_has_welcome_wagon_permission,
+    member_has_welcome_wagon_permission_with_config,
 };
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::parse_snowflake;
 use crate::state::{AppState, DiscordHandle};
 
@@ -71,26 +72,10 @@ async fn resolve_announcement_channel(
     let cid_raw = match explicit {
         Some(id) => id,
         None => {
-            let settings = db::settings::get_guild_settings(&state.pool, guild_id.get())
-                .await
-                .ok()
-                .flatten();
-            let fallback = match &settings {
-                Some(s) => s
-                    .resolve_opt_u64(
-                        s.welcome_celebration_channel_id,
-                        "welcome_celebration_channel_id",
-                        None,
-                    )
-                    .or_else(|| {
-                        s.resolve_opt_u64(
-                            s.welcome_wagon_report_channel_id,
-                            "welcome_wagon_report_channel_id",
-                            state.config.welcome_wagon_report_channel_id,
-                        )
-                    }),
-                None => state.config.welcome_wagon_report_channel_id,
-            };
+            let gcfg = state.guild_config(guild_id.get()).await;
+            let fallback = gcfg
+                .welcome_celebration_channel_id
+                .or(gcfg.welcome_wagon_report_channel_id);
             fallback.ok_or_else(|| {
                 ApiError::new(
                     StatusCode::BAD_REQUEST,
@@ -166,6 +151,7 @@ async fn resolve_announcement_channel(
 fn verify_welcome_wagon_target_authority(
     handle: &DiscordHandle,
     state: &AppState,
+    gcfg: &ResolvedGuildConfig,
     guild_id: GuildId,
     nit_role_id: RoleId,
     staff: &StaffSession,
@@ -188,8 +174,14 @@ fn verify_welcome_wagon_target_authority(
     }
 
     let is_bot_owner = staff_uid.is_some_and(|id| state.config.bot_owner_ids.contains(&id));
-    let target_is_staff = member_is_staff_moderator(&handle.cache, guild_id, target, state)
-        || member_has_welcome_wagon_permission(&handle.cache, guild_id, target, state);
+    let target_is_staff = member_is_staff_moderator(&handle.cache, guild_id, target, state, gcfg)
+        || member_has_welcome_wagon_permission_with_config(
+            &handle.cache,
+            guild_id,
+            target,
+            state,
+            gcfg,
+        );
 
     let bot_id = handle.cache.current_user().id;
     let check = handle.cache.guild(guild_id).map(|guild| {
@@ -290,17 +282,19 @@ async fn verify_offline_graduation_candidate(
         ));
     }
 
+    let tomato_scope = state.tomato_scope_key(guild_id_raw).await;
     let known: bool = sqlx::query_scalar(
         r#"
         SELECT (
             EXISTS (SELECT 1 FROM users WHERE guild_id = $1 AND user_id = $2)
-            OR EXISTS (SELECT 1 FROM activity WHERE user_id = $2)
-            OR EXISTS (SELECT 1 FROM tomato_stats WHERE user_id = $2)
+            OR EXISTS (SELECT 1 FROM activity WHERE guild_id = $1 AND user_id = $2)
+            OR EXISTS (SELECT 1 FROM tomato_stats WHERE scope_key = $3 AND user_id = $2)
         )
         "#,
     )
     .bind(guild_id_raw as i64)
     .bind(user_id as i64)
+    .bind(&tomato_scope)
     .fetch_one(&state.pool)
     .await
     .map_err(|err| internal_db_error("verify_offline_graduation_candidate", err))?;
@@ -318,13 +312,16 @@ async fn verify_offline_graduation_candidate(
             r#"
             SELECT EXISTS (
                 SELECT 1
-                FROM sessions
-                WHERE user_id = $1
-                  AND (is_admin OR is_moderator OR is_welcome_wagon)
+                FROM session_guild_access sga
+                JOIN sessions s ON s.id = sga.session_id
+                WHERE s.user_id = $1
+                  AND sga.guild_id = $2
+                  AND (sga.is_admin OR sga.is_moderator OR sga.is_welcome_wagon)
             )
             "#,
         )
         .bind(user_id as i64)
+        .bind(guild_id_raw as i64)
         .fetch_one(&state.pool)
         .await
         .map_err(|err| internal_db_error("verify_offline_graduation_staff_check", err))?;
@@ -356,16 +353,12 @@ pub async fn graduate_member(
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let user_id = user_id_nz.get();
 
-    let Some(guild_id_raw) = state.config.guild_id else {
+    let guild_id_raw = staff.require_guild_id()?;
+    let gcfg = state.guild_config(guild_id_raw).await;
+    let Some(role_id_raw) = gcfg.welcome_new_in_town_role_id else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
-    let Some(role_id_raw) = state.config.welcome_new_in_town_role_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "WELCOME_NEW_IN_TOWN_ROLE_ID is not configured.",
+            "New In Town role is not configured for this server yet.",
         ));
     };
 
@@ -396,7 +389,9 @@ pub async fn graduate_member(
             Err(serenity::Error::Http(ref http_err))
                 if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
             {
-                let _ = db::graduations::remove_from_queue(&state.pool, user_id as i64).await;
+                let _ =
+                    db::graduations::remove_from_queue(&state.pool, guild_id_raw, user_id as i64)
+                        .await;
                 return Err(ApiError::new(
                     StatusCode::NOT_FOUND,
                     "Member was not found in the server.",
@@ -411,14 +406,15 @@ pub async fn graduate_member(
         };
 
         verify_welcome_wagon_target_authority(
-            &handle, &state, guild_id, role_id, &staff, staff_uid, &member, true,
+            &handle, &state, &gcfg, guild_id, role_id, &staff, staff_uid, &member, true,
         )?;
 
         let has_nit = member.roles.contains(&role_id);
         let display_name = member.display_name().to_string();
         let avatar_url = member.face();
         if !has_nit {
-            let _ = db::graduations::remove_from_queue(&state.pool, user_id as i64).await;
+            let _ =
+                db::graduations::remove_from_queue(&state.pool, guild_id_raw, user_id as i64).await;
             return Err(ApiError::with_code(
                 StatusCode::CONFLICT,
                 "not_in_program",
@@ -447,7 +443,7 @@ pub async fn graduate_member(
                 )
             })?;
 
-        let _ = db::graduations::remove_from_queue(&state.pool, user_id as i64).await;
+        let _ = db::graduations::remove_from_queue(&state.pool, guild_id_raw, user_id as i64).await;
         let _ = db::moderation::record_action(
             &state.pool,
             guild_id_raw,
@@ -487,9 +483,10 @@ pub async fn graduate_member(
 
     verify_offline_graduation_candidate(&state, guild_id_raw, user_id, &staff, staff_uid).await?;
 
-    let inserted = db::graduations::enqueue_graduation(&state.pool, user_id, staff_uid)
-        .await
-        .map_err(|err| internal_db_error("enqueue_graduation", err))?;
+    let inserted =
+        db::graduations::enqueue_graduation(&state.pool, guild_id_raw, user_id, staff_uid)
+            .await
+            .map_err(|err| internal_db_error("enqueue_graduation", err))?;
 
     Ok(Json(GraduateResponse {
         status: if inserted { "queued" } else { "already_queued" }.to_string(),
@@ -510,10 +507,11 @@ pub async fn graduate_members_batch(
         ));
     }
 
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().ok().filter(|&id| id > 0);
     let handle = state.discord_handle().await;
     let announce_channel = if payload.announce {
-        if let (Some(h), Some(gid)) = (&handle, state.config.guild_id) {
+        if let Some(h) = &handle {
             Some(
                 resolve_announcement_channel(
                     h,
@@ -567,7 +565,7 @@ pub async fn graduate_members_batch(
     }
 
     let mut announced = false;
-    if let (Some(cid), Some(h), Some(gid)) = (announce_channel, &handle, state.config.guild_id)
+    if let (Some(cid), Some(h)) = (announce_channel, &handle)
         && !graduated.is_empty()
     {
         let guild_id = GuildId::new(gid);
@@ -629,16 +627,12 @@ pub async fn ungraduate_member(
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
     let user_id = uid_nz.get();
 
-    let Some(guild_id_raw) = state.config.guild_id else {
+    let guild_id_raw = staff.require_guild_id()?;
+    let gcfg = state.guild_config(guild_id_raw).await;
+    let Some(role_id_raw) = gcfg.welcome_new_in_town_role_id else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
-    let Some(role_id_raw) = state.config.welcome_new_in_town_role_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "WELCOME_NEW_IN_TOWN_ROLE_ID is not configured.",
+            "New In Town role is not configured for this server yet.",
         ));
     };
     let Some(handle) = state.discord_handle().await else {
@@ -669,11 +663,10 @@ pub async fn ungraduate_member(
 
     let staff_uid = staff.user_id.parse::<u64>().ok().filter(|&id| id > 0);
     verify_welcome_wagon_target_authority(
-        &handle, &state, guild_id, role_id, &staff, staff_uid, &member, false,
+        &handle, &state, &gcfg, guild_id, role_id, &staff, staff_uid, &member, false,
     )?;
 
-    if state
-        .config
+    if gcfg
         .approval_unapproved_role_id
         .is_some_and(|ur| member.roles.contains(&RoleId::new(ur)))
     {
@@ -707,7 +700,7 @@ pub async fn ungraduate_member(
             )
         })?;
 
-    let _ = db::graduations::remove_from_queue(&state.pool, user_id as i64).await;
+    let _ = db::graduations::remove_from_queue(&state.pool, guild_id_raw, user_id as i64).await;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let _ = db::moderation::record_action(
         &state.pool,

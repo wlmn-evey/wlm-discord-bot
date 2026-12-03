@@ -206,10 +206,11 @@ pub async fn warn(
     }
 
     let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
     let live_actor =
         resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref()).await;
     let Some(actor) = live_actor
-        .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+        .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
         .filter(|_| modal_sub.guild_id == Some(guild_id))
     else {
         reply_modal_ephemeral(

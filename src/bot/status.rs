@@ -31,6 +31,8 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     let state = ctx.data();
     let cfg = &state.config;
+    let gid = guild_id.get();
+    let gcfg = state.guild_config(gid).await;
     let bot_id = ctx.framework().bot_id();
     let started_at = state.runtime.read().await.started_at;
     let uptime = Utc::now().signed_duration_since(started_at);
@@ -45,67 +47,21 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         None => "warming up".to_string(),
     };
 
-    let settings = db::settings::get_guild_settings(&state.pool, guild_id.get())
-        .await
-        .ok()
-        .flatten();
-
-    let resolve_ch = |db_val: Option<i64>, key: &str, env_val: Option<u64>| -> Option<u64> {
-        match &settings {
-            Some(s) => s.resolve_opt_u64(db_val, key, env_val),
-            None => env_val,
-        }
-    };
-
     let channels_to_check: Vec<(&str, Option<u64>, bool)> = vec![
-        ("Waiting Room", cfg.approval_waiting_room_channel_id, true),
         (
-            "Mod Log",
-            resolve_ch(
-                settings.as_ref().and_then(|s| s.mod_log_channel_id),
-                "mod_log_channel_id",
-                cfg.mod_log_channel_id,
-            ),
-            true,
+            "Waiting Room",
+            gcfg.approval_waiting_room_channel_id,
+            gcfg.approval_enabled,
         ),
-        (
-            "Flag Alerts",
-            resolve_ch(
-                settings.as_ref().and_then(|s| s.flag_alert_channel_id),
-                "flag_alert_channel_id",
-                cfg.flag_alert_channel_id,
-            ),
-            false,
-        ),
+        ("Mod Log", gcfg.mod_log_channel_id, true),
+        ("Flag Alerts", gcfg.flag_alert_channel_id, false),
         (
             "Welcome Suggestions",
-            resolve_ch(
-                settings
-                    .as_ref()
-                    .and_then(|s| s.welcome_wagon_report_channel_id),
-                "welcome_wagon_report_channel_id",
-                cfg.welcome_wagon_report_channel_id,
-            ),
+            gcfg.welcome_wagon_report_channel_id,
             false,
         ),
-        (
-            "Level-Up Channel",
-            resolve_ch(
-                settings.as_ref().and_then(|s| s.level_up_channel_id),
-                "level_up_channel_id",
-                None,
-            ),
-            false,
-        ),
-        (
-            "SAM Digest",
-            settings
-                .as_ref()
-                .and_then(|s| s.sam_report_channel_id)
-                .and_then(crate::serde_snowflake::from_db_id)
-                .map(|n| n.get()),
-            false,
-        ),
+        ("Level-Up Channel", gcfg.level_up_channel_id, false),
+        ("SAM Digest", gcfg.sam_report_channel_id, false),
     ];
 
     let mut issues = 0usize;
@@ -180,16 +136,36 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             .map(|bm| top_rank(&bm.roles))
             .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
 
-        for (label, opt_rid) in [
-            ("Member", cfg.approval_member_role_id),
-            ("Unapproved", cfg.approval_unapproved_role_id),
-            ("New In Town", cfg.welcome_new_in_town_role_id),
-            ("Welcome Wagon", cfg.welcome_wagon_role_id),
+        for (label, opt_rid, required) in [
+            (
+                "Member",
+                gcfg.approval_member_role_id,
+                gcfg.approval_enabled,
+            ),
+            (
+                "Unapproved",
+                gcfg.approval_unapproved_role_id,
+                gcfg.approval_enabled,
+            ),
+            (
+                "New In Town",
+                gcfg.welcome_new_in_town_role_id,
+                gcfg.welcome_wagon_enabled,
+            ),
+            (
+                "Welcome Wagon",
+                gcfg.welcome_wagon_role_id,
+                gcfg.welcome_wagon_enabled,
+            ),
         ] {
             match opt_rid {
                 None => {
-                    issues += 1;
-                    role_lines.push(format!("⚠️ **{label}:** Not configured"));
+                    if required {
+                        issues += 1;
+                        role_lines.push(format!("⚠️ **{label}:** Not configured"));
+                    } else {
+                        role_lines.push(format!("⚪ **{label}:** Not set (feature off)"));
+                    }
                 }
                 Some(rid_raw) => {
                     let rid = RoleId::new(rid_raw);
@@ -241,53 +217,59 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
             }
         }
 
-        let unapp_r = cfg.approval_unapproved_role_id.map(RoleId::new);
-        let member_r = cfg.approval_member_role_id.map(RoleId::new);
-        for m in guild.members.iter() {
-            if m.user.bot()
-                || m.user.id == guild.owner_id
-                || m.pending()
-                || m.flags.contains(serenity::GuildMemberFlags::IS_GUEST)
-            {
-                continue;
-            }
-            let has_restricted = m.roles.iter().any(|rid| {
-                guild
-                    .roles
-                    .get(rid)
-                    .is_some_and(|r| crate::bot::approval::is_restricted_role_name(&r.name))
-            });
-            if has_restricted {
-                continue;
-            }
-            if unapp_r.is_some_and(|r| m.roles.contains(&r)) {
-                waiting_count += 1;
-            } else if member_r.is_some_and(|r| !m.roles.contains(&r))
-                && !crate::bot::approval::is_staff_member(
-                    cfg,
-                    m.user.id.get(),
-                    &m.roles,
-                    guild.member_permissions(m),
-                )
-            {
-                stranded_count += 1;
+        if gcfg.approval_enabled {
+            let unapp_r = gcfg.approval_unapproved_role_id.map(RoleId::new);
+            let member_r = gcfg.approval_member_role_id.map(RoleId::new);
+            for m in guild.members.iter() {
+                if m.user.bot()
+                    || m.user.id == guild.owner_id
+                    || m.pending()
+                    || m.flags.contains(serenity::GuildMemberFlags::IS_GUEST)
+                {
+                    continue;
+                }
+                let has_restricted = m.roles.iter().any(|rid| {
+                    guild
+                        .roles
+                        .get(rid)
+                        .is_some_and(|r| crate::bot::approval::is_restricted_role_name(&r.name))
+                });
+                if has_restricted {
+                    continue;
+                }
+                if unapp_r.is_some_and(|r| m.roles.contains(&r)) {
+                    waiting_count += 1;
+                } else if member_r.is_some_and(|r| !m.roles.contains(&r))
+                    && !crate::bot::approval::is_staff_member(
+                        cfg,
+                        &gcfg,
+                        m.user.id.get(),
+                        &m.roles,
+                        guild.member_permissions(m),
+                    )
+                {
+                    stranded_count += 1;
+                }
             }
         }
     } else {
         issues += 1;
     }
 
-    let active_flags = db::warnings::count_active_flags(&state.pool, guild_id.get())
+    let active_flags = db::warnings::count_active_flags(&state.pool, gid)
         .await
         .unwrap_or(0);
-    let active_locks = db::channel_locks::count_locked_channels(&state.pool, guild_id.get())
+    let active_locks = db::channel_locks::count_locked_channels(&state.pool, gid)
         .await
         .unwrap_or(0);
-    let pending_grads = db::graduations::list_pending_graduations(&state.pool)
+    let pending_grads = db::graduations::list_pending_graduations(&state.pool, gid)
         .await
         .map(|v| v.len())
         .unwrap_or(0);
-    let job_runs = db::jobs::list_all_runs(&state.pool)
+    let tomato_summary = db::tomato::get_economy_summary(&state.pool, &gcfg.tomato_scope_key)
+        .await
+        .ok();
+    let job_runs = db::jobs::list_guild_runs(&state.pool, gid)
         .await
         .unwrap_or_default();
     let find_job = |name: &str| {
@@ -311,6 +293,21 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         (Color::ORANGE, format!("⚠️ {issues} {word} need attention"))
     };
 
+    let network_label = gcfg
+        .network_name
+        .as_deref()
+        .map(|name| format!("Network: **{name}**"))
+        .unwrap_or_else(|| "Standalone server".to_string());
+    let tomato_scope_label = if gcfg.share_tomato_economy {
+        "shared network"
+    } else {
+        "server-only"
+    };
+    let tomato_players_part = tomato_summary
+        .map(|s| format!(" ({} players)", s.total_players))
+        .unwrap_or_default();
+    let scope_line =
+        format!("🌐 {network_label} · 🍅 Tomato: **{tomato_scope_label}**{tomato_players_part}");
     let queue_line = format!(
         "🚩 **{active_flags}** open flags · 🔒 **{active_locks}** locked channels · ⏳ **{waiting_count}** waiting (+{stranded_count} roleless) · 🎓 **{pending_grads}** queued grads"
     );
@@ -319,7 +316,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         accent,
         vec![
             text(format!(
-                "## 🩺 Bot & Server Health\n{status_headline}\n**Uptime:** `{uptime_str}` · **Ping:** `{ping_str}` · **Member Sync:** {cache_line}"
+                "## 🩺 Bot & Server Health\n{status_headline}\n**Uptime:** `{uptime_str}` · **Ping:** `{ping_str}` · **Member Sync:** {cache_line}\n{scope_line}"
             )),
             divider(),
             text(format!(

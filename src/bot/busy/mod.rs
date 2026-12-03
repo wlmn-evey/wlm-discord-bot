@@ -9,7 +9,6 @@ use serenity::{ChannelId, GenericChannelId, GuildId, Message, MessageType};
 use tokio_util::sync::CancellationToken;
 
 use crate::bot::ui::unicode_emoji;
-use crate::db;
 use crate::db::settings::GuildSettingsRow;
 use crate::state::AppState;
 
@@ -103,10 +102,18 @@ pub fn record_human_message(state: &AppState, message: &Message) {
     let Some(guild_id) = message.guild_id else {
         return;
     };
-    if state.config.guild_id != Some(guild_id.get()) {
+    let gid = guild_id.get();
+    if !state.is_guild_allowed(gid) {
         return;
     }
-    if state.config.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+    let waiting_room_ch = if let Some(entry) = state.guild_config_cache.get(&gid) {
+        entry.1.approval_waiting_room_channel_id
+    } else if state.config.guild_id == Some(gid) {
+        state.config.approval_waiting_room_channel_id
+    } else {
+        None
+    };
+    if waiting_room_ch == Some(message.channel_id.get()) {
         return;
     }
     record_activity_sample(
@@ -158,19 +165,13 @@ pub fn channel_activity_counts(state: &AppState, channel_id: u64, now: Instant) 
     (msgs, speakers.len())
 }
 
-/// Check whether a channel (or its parent thread channel / category) is marked "Always Full Mode"
-/// (exempt from busy-awareness).
-pub fn is_channel_busy_exempt(
+fn is_channel_busy_exempt_sets(
     cache: &serenity::Cache,
     guild_id: GuildId,
     channel_id: GenericChannelId,
-    settings: Option<&GuildSettingsRow>,
+    exempt_channels: &HashSet<u64>,
+    exempt_categories: &HashSet<u64>,
 ) -> bool {
-    let Some(settings) = settings else {
-        return false;
-    };
-    let exempt_channels = settings.busy_exempt_channels();
-    let exempt_categories = settings.busy_exempt_categories();
     if exempt_channels.is_empty() && exempt_categories.is_empty() {
         return false;
     }
@@ -199,6 +200,28 @@ pub fn is_channel_busy_exempt(
     })
 }
 
+/// Check whether a channel (or its parent thread channel / category) is marked "Always Full Mode"
+/// (exempt from busy-awareness).
+pub fn is_channel_busy_exempt(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    channel_id: GenericChannelId,
+    settings: Option<&GuildSettingsRow>,
+) -> bool {
+    let Some(settings) = settings else {
+        return false;
+    };
+    let exempt_channels = settings.busy_exempt_channels();
+    let exempt_categories = settings.busy_exempt_categories();
+    is_channel_busy_exempt_sets(
+        cache,
+        guild_id,
+        channel_id,
+        &exempt_channels,
+        &exempt_categories,
+    )
+}
+
 /// Evaluate a channel's current busy level using already-loaded guild settings.
 pub fn channel_busy_level_from_settings(
     state: &AppState,
@@ -220,18 +243,29 @@ pub fn channel_busy_level_from_settings(
     classify_busy_level(mode, msgs, speakers)
 }
 
-/// Fetch guild settings and evaluate a channel's current busy level.
+/// Fetch resolved per-guild config and evaluate a channel's current busy level.
 pub async fn channel_busy_level(
     state: &AppState,
     cache: &serenity::Cache,
     guild_id: GuildId,
     channel_id: GenericChannelId,
 ) -> ChannelBusyLevel {
-    let settings = db::settings::get_guild_settings(&state.pool, guild_id.get())
-        .await
-        .ok()
-        .flatten();
-    channel_busy_level_from_settings(state, cache, guild_id, channel_id, settings.as_ref())
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let mode = BusyMode::from_str_lossy(&gcfg.busy_mode);
+    if mode == BusyMode::Off {
+        return ChannelBusyLevel::Quiet;
+    }
+    if is_channel_busy_exempt_sets(
+        cache,
+        guild_id,
+        channel_id,
+        &gcfg.busy_exempt_channel_ids,
+        &gcfg.busy_exempt_category_ids,
+    ) {
+        return ChannelBusyLevel::Quiet;
+    }
+    let (msgs, speakers) = channel_activity_counts(state, channel_id.get(), Instant::now());
+    classify_busy_level(mode, msgs, speakers)
 }
 
 /// Atomically claim the passive celebration slot for a busy channel (`true` = allowed to post a

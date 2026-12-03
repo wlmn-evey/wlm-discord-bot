@@ -2,7 +2,8 @@ use poise::serenity_prelude as serenity;
 use serenity::{ChannelId, GuildId, Member, Permissions, RoleId, UserId};
 
 use crate::bot::BotContext;
-use crate::db;
+use crate::config::AppConfig;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::state::AppState;
 
 pub const BTN_RESOLVE_FLAG_PREFIX: &str = "resolve_flag_";
@@ -46,6 +47,32 @@ pub fn member_can_timeout(cache: &serenity::Cache, guild_id: GuildId, member: &M
         .unwrap_or(false)
 }
 
+/// Pure check against an already-borrowed `&serenity::Guild` (safe to call while holding a
+/// cache guard, avoiding nested DashMap reads).
+pub fn guild_member_is_staff_moderator(
+    guild: &serenity::Guild,
+    member: &Member,
+    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
+) -> bool {
+    if config.bot_owner_ids.contains(&member.user.id.get()) {
+        return true;
+    }
+
+    let perms = guild.member_permissions(member);
+    if guild.owner_id == member.user.id
+        || perms.administrator()
+        || perms.contains(Permissions::MODERATE_MEMBERS)
+    {
+        return true;
+    }
+
+    member
+        .roles
+        .iter()
+        .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get()))
+}
+
 /// Check whether a user ID still holds staff moderator permissions using live guild cache,
 /// short-circuiting `bot_owner_ids` so bot owners aren't false-revoked on member cache miss.
 pub fn cached_user_is_staff_moderator(
@@ -53,14 +80,19 @@ pub fn cached_user_is_staff_moderator(
     guild_id: GuildId,
     user_id: UserId,
     state: &AppState,
+    gcfg: &ResolvedGuildConfig,
 ) -> bool {
     if state.config.bot_owner_ids.contains(&user_id.get()) {
         return true;
     }
     cache
         .guild(guild_id)
-        .and_then(|g| g.members.get(&user_id).cloned())
-        .is_some_and(|m| member_is_staff_moderator(cache, guild_id, &m, state))
+        .and_then(|g| {
+            g.members
+                .get(&user_id)
+                .map(|m| guild_member_is_staff_moderator(&g, m, &state.config, gcfg))
+        })
+        .unwrap_or(false)
 }
 
 /// Check whether a guild member is a configured moderator, Guild Owner, Administrator,
@@ -70,6 +102,7 @@ pub fn member_is_staff_moderator(
     guild_id: GuildId,
     member: &Member,
     state: &AppState,
+    gcfg: &ResolvedGuildConfig,
 ) -> bool {
     if state.config.bot_owner_ids.contains(&member.user.id.get()) {
         return true;
@@ -88,8 +121,10 @@ pub fn member_is_staff_moderator(
         return true;
     }
 
-    let allowed = &state.config.flag_moderator_role_ids;
-    member.roles.iter().any(|r| allowed.contains(&r.get()))
+    member
+        .roles
+        .iter()
+        .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get()))
 }
 
 /// Check whether the invoking user is a configured moderator or server administrator.
@@ -100,7 +135,9 @@ pub async fn is_staff_moderator(ctx: BotContext<'_>) -> bool {
     let Some(member) = ctx.author_member().await else {
         return false;
     };
-    member_is_staff_moderator(ctx.cache(), guild_id, &member, &ctx.data())
+    let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
+    member_is_staff_moderator(ctx.cache(), guild_id, &member, &state, &gcfg)
 }
 
 /// Resolve the invoker's server nickname (falling back to global display name).
@@ -369,20 +406,11 @@ pub(crate) async fn check_hierarchy(
     )
 }
 
-/// Resolve effective `mod_log_channel_id` respecting DB overrides and explicit admin clearing.
+/// Resolve effective `mod_log_channel_id` for a guild via `ResolvedGuildConfig`
+/// (respecting DB overrides, explicit admin clearing, and never bleeding `.env` IDs into other guilds).
 pub async fn resolve_mod_log_channel(state: &AppState, guild_id: GuildId) -> Option<ChannelId> {
-    let settings = db::settings::get_guild_settings(&state.pool, guild_id.get())
-        .await
-        .ok()
-        .flatten();
-    let id = match &settings {
-        Some(s) => s.resolve_opt_u64(
-            s.mod_log_channel_id,
-            "mod_log_channel_id",
-            state.config.mod_log_channel_id,
-        ),
-        None => state.config.mod_log_channel_id,
-    };
-    id.and_then(std::num::NonZeroU64::new)
+    let gcfg = state.guild_config(guild_id.get()).await;
+    gcfg.mod_log_channel_id
+        .and_then(std::num::NonZeroU64::new)
         .map(|nz| ChannelId::new(nz.get()))
 }

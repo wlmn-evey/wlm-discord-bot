@@ -44,6 +44,67 @@ pub(super) async fn grant_level_rewards(
     .await
 }
 
+/// Atomically claim a level milestone's Tomato Coin bonus once per `(guild_id, user_id, level)`
+/// and credit the coins to `tomato_stats` within `scope_key` inside one transaction.
+async fn claim_level_bonus_coins_in_scope(
+    pool: &sqlx::PgPool,
+    guild_id: u64,
+    scope_key: &str,
+    user_id: u64,
+    level: i64,
+    bonus_coins: i64,
+) -> sqlx::Result<bool> {
+    if bonus_coins <= 0 {
+        return Ok(false);
+    }
+
+    let mut tx = pool.begin().await?;
+    let inserted = sqlx::query(
+        r#"
+        INSERT INTO level_coin_rewards_claimed (guild_id, user_id, level, coins_awarded)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (guild_id, user_id, level) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(level)
+    .bind(bonus_coins)
+    .execute(&mut *tx)
+    .await?;
+
+    if inserted.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(false);
+    }
+
+    sqlx::query(
+        "INSERT INTO tomato_stats (scope_key, user_id) VALUES ($1, $2) ON CONFLICT (scope_key, user_id) DO NOTHING",
+    )
+    .bind(scope_key)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE tomato_stats
+        SET coins = LEAST(coins + $1, $2),
+            updated_at = utc_now_iso()
+        WHERE scope_key = $3 AND user_id = $4
+        "#,
+    )
+    .bind(bonus_coins)
+    .bind(db::tomato::MAX_TOMATO_COINS)
+    .bind(scope_key)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Same as `grant_level_rewards`, accepting raw `&Http` and `&Cache` so background tasks and
 /// cross-module bonus XP awards (e.g. Goose Blessings / Golden Goose Tomato) can trigger rewards.
 pub(crate) async fn grant_level_rewards_with_handles(
@@ -68,9 +129,14 @@ pub(crate) async fn grant_level_rewards_with_handles(
     };
 
     let bot_id = cache.current_user().id;
-    let game_restricted =
-        db::privacy::is_restricted_fail_closed(&state.pool, user_id.get(), "game_participation")
-            .await;
+    let game_restricted = state
+        .is_privacy_restricted(guild_id.get(), user_id.get(), "game_participation")
+        .await;
+    let tomato_scope = if !game_restricted {
+        Some(state.tomato_scope_key(guild_id.get()).await)
+    } else {
+        None
+    };
     let mut unlocked = Vec::new();
 
     for reward in rewards {
@@ -135,10 +201,13 @@ pub(crate) async fn grant_level_rewards_with_handles(
             }
         }
 
-        if reward.bonus_coins > 0 && !game_restricted {
-            match db::levels::claim_level_bonus_coins(
+        if reward.bonus_coins > 0
+            && let Some(scope) = tomato_scope.as_deref()
+        {
+            match claim_level_bonus_coins_in_scope(
                 &state.pool,
                 guild_id.get(),
+                scope,
                 user_id.get(),
                 reward.level,
                 reward.bonus_coins,

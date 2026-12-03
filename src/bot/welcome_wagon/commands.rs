@@ -42,19 +42,12 @@ pub(super) fn actor_can_send_in_channel(
     })
 }
 
-/// Resolve the default Welcome Wagon celebration channel from DB settings (if configured).
+/// Resolve the default Welcome Wagon celebration channel from per-guild config (if configured).
 pub async fn resolve_celebration_channel(state: &AppState, guild_id: GuildId) -> Option<ChannelId> {
-    db::settings::get_guild_settings(&state.pool, guild_id.get())
+    state
+        .guild_config(guild_id.get())
         .await
-        .ok()
-        .flatten()
-        .and_then(|s| {
-            s.resolve_opt_u64(
-                s.welcome_celebration_channel_id,
-                "welcome_celebration_channel_id",
-                None,
-            )
-        })
+        .welcome_celebration_channel_id
         .and_then(std::num::NonZeroU64::new)
         .map(|nz| ChannelId::new(nz.get()))
 }
@@ -179,11 +172,15 @@ pub async fn graduate(
         return Ok(());
     }
 
-    let Some(new_in_town_id) = ctx.data().config.welcome_new_in_town_role_id else {
+    let gcfg = ctx.data().guild_config(member.guild_id.get()).await;
+    let Some(new_in_town_id) = gcfg
+        .welcome_new_in_town_role_id
+        .filter(|_| gcfg.welcome_wagon_ready())
+    else {
         ctx.send(
             poise::CreateReply::default()
                 .content(
-                    "The New In Town role isn't set up yet. Ask an admin to configure it first.",
+                    "Welcome Wagon isn't configured for this server yet. Ask an admin to enable it and set the Welcome Wagon and New In Town roles in the Staff Dashboard.",
                 )
                 .ephemeral(true),
         )
@@ -253,7 +250,12 @@ pub async fn graduate(
         return Ok(());
     }
 
-    let _ = db::graduations::remove_from_queue(&ctx.data().pool, member.user.id.get() as i64).await;
+    let _ = db::graduations::remove_from_queue(
+        &ctx.data().pool,
+        member.guild_id.get(),
+        member.user.id.get() as i64,
+    )
+    .await;
     let _ = db::moderation::record_action(
         &ctx.data().pool,
         member.guild_id.get(),
@@ -373,10 +375,16 @@ pub async fn ungraduate(
         .await?;
         return Ok(());
     }
-    let Some(new_in_town_id) = ctx.data().config.welcome_new_in_town_role_id else {
+    let gcfg = ctx.data().guild_config(member.guild_id.get()).await;
+    let Some(new_in_town_id) = gcfg
+        .welcome_new_in_town_role_id
+        .filter(|_| gcfg.welcome_wagon_ready())
+    else {
         ctx.send(
             poise::CreateReply::default()
-                .content("The New In Town role isn't set up yet.")
+                .content(
+                    "Welcome Wagon isn't configured for this server yet. Ask an admin to enable it and set the Welcome Wagon and New In Town roles in the Staff Dashboard.",
+                )
                 .ephemeral(true),
         )
         .await?;
@@ -392,9 +400,7 @@ pub async fn ungraduate(
         .await?;
         return Ok(());
     }
-    if ctx
-        .data()
-        .config
+    if gcfg
         .approval_unapproved_role_id
         .is_some_and(|rid| member.roles.contains(&RoleId::new(rid)))
     {

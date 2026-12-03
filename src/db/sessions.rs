@@ -45,11 +45,23 @@ pub struct SessionRow {
     pub is_welcome_wagon: bool,
     pub is_guild_member: bool,
     pub session_scope: String,
+    pub manageable_guilds_json: Option<String>,
     pub created_at: String,
     pub last_seen_at: Option<String>,
     pub user_agent: Option<String>,
     pub expires_at: String,
     pub revoked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SessionGuildAccessRow {
+    pub session_id: String,
+    pub guild_id: i64,
+    pub is_admin: bool,
+    pub is_moderator: bool,
+    pub is_welcome_wagon: bool,
+    pub is_guild_member: bool,
+    pub updated_at: String,
 }
 
 /// Safe public session representation (NEVER exposes the raw cookie token `id`).
@@ -137,7 +149,7 @@ pub async fn get_active_session(
         SELECT
             id, public_id, user_id, username, display_name, avatar_url,
             is_admin, is_moderator, is_welcome_wagon, is_guild_member, session_scope,
-            created_at, last_seen_at, user_agent, expires_at, revoked_at
+            manageable_guilds_json, created_at, last_seen_at, user_agent, expires_at, revoked_at
         FROM sessions
         WHERE id = $1 AND revoked_at IS NULL
         "#,
@@ -234,7 +246,7 @@ pub async fn list_user_sessions(
         SELECT
             id, public_id, user_id, username, display_name, avatar_url,
             is_admin, is_moderator, is_welcome_wagon, is_guild_member, session_scope,
-            created_at, last_seen_at, user_agent, expires_at, revoked_at
+            manageable_guilds_json, created_at, last_seen_at, user_agent, expires_at, revoked_at
         FROM sessions
         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $2
         ORDER BY COALESCE(last_seen_at, created_at) DESC
@@ -280,7 +292,7 @@ pub async fn list_all_active_sessions(
         SELECT
             id, public_id, user_id, username, display_name, avatar_url,
             is_admin, is_moderator, is_welcome_wagon, is_guild_member, session_scope,
-            created_at, last_seen_at, user_agent, expires_at, revoked_at
+            manageable_guilds_json, created_at, last_seen_at, user_agent, expires_at, revoked_at
         FROM sessions
         WHERE revoked_at IS NULL AND expires_at > $1
         ORDER BY COALESCE(last_seen_at, created_at) DESC
@@ -424,4 +436,307 @@ pub async fn prune_stale_sessions(pool: &PgPool) -> sqlx::Result<u64> {
         .execute(pool)
         .await?;
     Ok(res.rows_affected())
+}
+
+/// Persist the lightweight snapshot of guilds the user can manage/invite the bot into (from OAuth login).
+pub async fn set_session_manageable_guilds_json(
+    pool: &PgPool,
+    raw_session_id: &str,
+    json: Option<&str>,
+) -> sqlx::Result<()> {
+    let hashed_id = hash_session_token(raw_session_id);
+    sqlx::query("UPDATE sessions SET manageable_guilds_json = $1 WHERE id = $2")
+        .bind(json)
+        .bind(&hashed_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Upsert per-guild access flags for an existing session row (accepts the stored hashed `session_id`).
+pub async fn upsert_session_guild_access(
+    pool: &PgPool,
+    hashed_session_id: &str,
+    guild_id: u64,
+    is_admin: bool,
+    is_moderator: bool,
+    is_welcome_wagon: bool,
+    is_guild_member: bool,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO session_guild_access (
+            session_id, guild_id, is_admin, is_moderator, is_welcome_wagon, is_guild_member, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, utc_now_iso())
+        ON CONFLICT (session_id, guild_id) DO UPDATE SET
+            is_admin = EXCLUDED.is_admin,
+            is_moderator = EXCLUDED.is_moderator,
+            is_welcome_wagon = EXCLUDED.is_welcome_wagon,
+            is_guild_member = EXCLUDED.is_guild_member,
+            updated_at = utc_now_iso()
+        "#,
+    )
+    .bind(hashed_session_id)
+    .bind(guild_id as i64)
+    .bind(is_admin)
+    .bind(is_moderator)
+    .bind(is_welcome_wagon)
+    .bind(is_guild_member)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Upsert per-guild access flags across all active sessions for `user_id`.
+pub async fn upsert_user_guild_access(
+    pool: &PgPool,
+    user_id: u64,
+    guild_id: u64,
+    is_admin: bool,
+    is_moderator: bool,
+    is_welcome_wagon: bool,
+    is_guild_member: bool,
+) -> sqlx::Result<()> {
+    let now_str = format_utc_iso(Utc::now());
+    sqlx::query(
+        r#"
+        INSERT INTO session_guild_access (
+            session_id, guild_id, is_admin, is_moderator, is_welcome_wagon, is_guild_member, updated_at
+        )
+        SELECT id, $2, $3, $4, $5, $6, utc_now_iso()
+        FROM sessions
+        WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > $7
+        ON CONFLICT (session_id, guild_id) DO UPDATE SET
+            is_admin = EXCLUDED.is_admin,
+            is_moderator = EXCLUDED.is_moderator,
+            is_welcome_wagon = EXCLUDED.is_welcome_wagon,
+            is_guild_member = EXCLUDED.is_guild_member,
+            updated_at = utc_now_iso()
+        "#,
+    )
+    .bind(user_id as i64)
+    .bind(guild_id as i64)
+    .bind(is_admin)
+    .bind(is_moderator)
+    .bind(is_welcome_wagon)
+    .bind(is_guild_member)
+    .bind(now_str)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Revoke a user's staff capabilities for a single guild without affecting sessions on other servers.
+pub async fn revoke_user_guild_staff_access(
+    pool: &PgPool,
+    user_id: u64,
+    guild_id: u64,
+) -> sqlx::Result<u64> {
+    let res = sqlx::query(
+        r#"
+        UPDATE session_guild_access
+        SET is_admin = FALSE,
+            is_moderator = FALSE,
+            is_welcome_wagon = FALSE,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND session_id IN (SELECT id FROM sessions WHERE user_id = $2 AND revoked_at IS NULL)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Remove a user's `session_guild_access` rows for a single guild (e.g., on server leave or ban).
+pub async fn revoke_user_guild_membership(
+    pool: &PgPool,
+    user_id: u64,
+    guild_id: u64,
+) -> sqlx::Result<u64> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM session_guild_access
+        WHERE guild_id = $1
+          AND session_id IN (SELECT id FROM sessions WHERE user_id = $2)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn get_session_guild_access(
+    pool: &PgPool,
+    hashed_session_id: &str,
+    guild_id: u64,
+) -> sqlx::Result<Option<SessionGuildAccessRow>> {
+    sqlx::query_as(
+        r#"
+        SELECT session_id, guild_id, is_admin, is_moderator, is_welcome_wagon, is_guild_member, updated_at
+        FROM session_guild_access
+        WHERE session_id = $1 AND guild_id = $2
+        "#,
+    )
+    .bind(hashed_session_id)
+    .bind(guild_id as i64)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn list_session_guild_access(
+    pool: &PgPool,
+    hashed_session_id: &str,
+) -> sqlx::Result<Vec<SessionGuildAccessRow>> {
+    sqlx::query_as(
+        r#"
+        SELECT session_id, guild_id, is_admin, is_moderator, is_welcome_wagon, is_guild_member, updated_at
+        FROM session_guild_access
+        WHERE session_id = $1
+        ORDER BY guild_id ASC
+        "#,
+    )
+    .bind(hashed_session_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// List active staff sessions that have access to a specific guild (for Guild Admin session management).
+pub async fn list_guild_active_sessions(
+    pool: &PgPool,
+    guild_id: u64,
+    is_primary_guild: bool,
+    current_session_id: Option<&str>,
+) -> sqlx::Result<Vec<PublicSessionDto>> {
+    let now_str = format_utc_iso(Utc::now());
+    let rows: Vec<SessionRow> = sqlx::query_as(
+        r#"
+        SELECT
+            s.id,
+            s.public_id,
+            s.user_id,
+            s.username,
+            s.display_name,
+            s.avatar_url,
+            COALESCE(g.is_admin, s.is_admin) AS is_admin,
+            COALESCE(g.is_moderator, s.is_moderator) AS is_moderator,
+            COALESCE(g.is_welcome_wagon, s.is_welcome_wagon) AS is_welcome_wagon,
+            COALESCE(g.is_guild_member, s.is_guild_member) AS is_guild_member,
+            s.session_scope,
+            s.manageable_guilds_json,
+            s.created_at,
+            s.last_seen_at,
+            s.user_agent,
+            s.expires_at,
+            s.revoked_at
+        FROM sessions s
+        LEFT JOIN session_guild_access g
+            ON g.session_id = s.id AND g.guild_id = $1
+        WHERE s.revoked_at IS NULL
+          AND s.expires_at > $2
+          AND (
+              (g.session_id IS NOT NULL AND (g.is_admin OR g.is_moderator OR g.is_welcome_wagon))
+              OR (
+                  $3 = TRUE
+                  AND g.session_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM session_guild_access any_g WHERE any_g.session_id = s.id)
+                  AND (s.is_admin OR s.is_moderator OR s.is_welcome_wagon)
+              )
+          )
+        ORDER BY COALESCE(s.last_seen_at, s.created_at) DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(now_str)
+    .bind(is_primary_guild)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let is_current = matches_current_session(current_session_id, &r.id);
+        let session_id = ensure_public_id(pool, &r.id, r.public_id).await?;
+        out.push(PublicSessionDto {
+            session_id,
+            user_id: r.user_id,
+            username: r.username,
+            display_name: r.display_name,
+            is_admin: r.is_admin,
+            is_moderator: r.is_moderator,
+            is_welcome_wagon: r.is_welcome_wagon,
+            is_guild_member: r.is_guild_member,
+            session_scope: r.session_scope,
+            created_at: r.created_at,
+            last_seen_at: r.last_seen_at,
+            expires_at: r.expires_at,
+            user_agent: r.user_agent,
+            is_current,
+        });
+    }
+    Ok(out)
+}
+
+/// Revoke a user's staff access to `guild_id`; also revokes their session row entirely if
+/// they have no remaining staff access on any other guild.
+pub async fn revoke_guild_user_sessions(
+    pool: &PgPool,
+    guild_id: u64,
+    is_primary_guild: bool,
+    user_id: u64,
+) -> sqlx::Result<u64> {
+    let mut tx = pool.begin().await?;
+
+    let removed_access = sqlx::query(
+        r#"
+        DELETE FROM session_guild_access
+        WHERE guild_id = $1
+          AND session_id IN (SELECT id FROM sessions WHERE user_id = $2 AND revoked_at IS NULL)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    // Revoke any legacy sessions (no session_guild_access rows) if this is the primary guild,
+    // or any staff session that now has zero remaining guild staff grants.
+    let revoked_sessions = sqlx::query(
+        r#"
+        UPDATE sessions s
+        SET revoked_at = utc_now_iso()
+        WHERE s.user_id = $1
+          AND s.revoked_at IS NULL
+          AND (
+              (
+                  $2 = TRUE
+                  AND NOT EXISTS (SELECT 1 FROM session_guild_access g WHERE g.session_id = s.id)
+              )
+              OR (
+                  s.session_scope = 'staff'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM session_guild_access g
+                      WHERE g.session_id = s.id
+                        AND (g.is_admin OR g.is_moderator OR g.is_welcome_wagon)
+                  )
+                  AND $3 > 0
+              )
+          )
+        "#,
+    )
+    .bind(user_id as i64)
+    .bind(is_primary_guild)
+    .bind(removed_access as i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    tx.commit().await?;
+    Ok(removed_access.max(revoked_sessions))
 }

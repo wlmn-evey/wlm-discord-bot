@@ -5,6 +5,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use serenity::model::id::GuildId;
 use tracing::{error, warn};
 
 use crate::api::auth::{AdminAuth, ApiError, StaffAuth};
@@ -56,30 +57,26 @@ pub struct SamChannelHistoryResponse {
 }
 
 pub async fn get_sam_reports(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Result<Json<SamReportsResponse>, ApiError> {
-    let (raw_reports, prev_scores, history_run_count) = if let Some(gid) = state.config.guild_id {
-        let reports = db::sam::list_reports(&state.pool, gid)
-            .await
-            .map_err(|err| internal_db_error("list_reports", err))?;
-        let prev = match db::sam::previous_channel_scores(&state.pool, gid).await {
-            Ok(scores) => scores,
-            Err(err) => {
-                warn!(error = %err, "Failed to load previous SAM scores for delta computation");
-                HashMap::new()
-            }
-        };
-        let count = match db::sam::count_appraisal_runs(&state.pool, gid).await {
-            Ok(c) => c,
-            Err(err) => {
-                warn!(error = %err, "Failed to count SAM appraisal history runs");
-                0
-            }
-        };
-        (reports, prev, count)
-    } else {
-        (vec![], HashMap::new(), 0)
+    let gid = staff.require_guild_id()?;
+    let raw_reports = db::sam::list_reports(&state.pool, gid)
+        .await
+        .map_err(|err| internal_db_error("list_reports", err))?;
+    let prev_scores = match db::sam::previous_channel_scores(&state.pool, gid).await {
+        Ok(scores) => scores,
+        Err(err) => {
+            warn!(error = %err, "Failed to load previous SAM scores for delta computation");
+            HashMap::new()
+        }
+    };
+    let history_run_count = match db::sam::count_appraisal_runs(&state.pool, gid).await {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(error = %err, "Failed to count SAM appraisal history runs");
+            0
+        }
     };
 
     let avg_score = if raw_reports.is_empty() {
@@ -90,7 +87,7 @@ pub async fn get_sam_reports(
     };
     let underutilized_count = raw_reports.iter().filter(|r| r.is_underutilized).count();
     let last_appraised_at = raw_reports.iter().map(|r| r.updated_at.clone()).max();
-    let appraisal_in_progress = state.sam_lock.try_lock().is_err();
+    let appraisal_in_progress = state.sam_lock_for(gid).try_lock().is_err();
 
     let reports: Vec<SamChannelReportDto> = raw_reports
         .into_iter()
@@ -116,40 +113,35 @@ pub async fn get_sam_reports(
 }
 
 pub async fn get_sam_history(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<SamHistoryQuery>,
 ) -> Result<Json<SamHistoryResponse>, ApiError> {
-    let runs = if let Some(gid) = state.config.guild_id {
-        db::sam::list_appraisal_runs(&state.pool, gid, query.limit.unwrap_or(30))
-            .await
-            .map_err(|err| internal_db_error("list_appraisal_runs", err))?
-    } else {
-        vec![]
-    };
+    let gid = staff.require_guild_id()?;
+    let runs = db::sam::list_appraisal_runs(&state.pool, gid, query.limit.unwrap_or(30))
+        .await
+        .map_err(|err| internal_db_error("list_appraisal_runs", err))?;
 
     Ok(Json(SamHistoryResponse { runs }))
 }
 
 pub async fn get_sam_channel_history(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     AxumPath(channel_id_str): AxumPath<String>,
     Query(query): Query<SamHistoryQuery>,
 ) -> Result<Json<SamChannelHistoryResponse>, ApiError> {
+    let gid = staff.require_guild_id()?;
     let cid_nz = parse_snowflake(&channel_id_str).map_err(|msg| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
             format!("Invalid channel ID: {msg}"),
         )
     })?;
-    let history = if let Some(gid) = state.config.guild_id {
+    let history =
         db::sam::list_channel_history(&state.pool, gid, cid_nz.get(), query.limit.unwrap_or(30))
             .await
-            .map_err(|err| internal_db_error("list_channel_history", err))?
-    } else {
-        vec![]
-    };
+            .map_err(|err| internal_db_error("list_channel_history", err))?;
 
     Ok(Json(SamChannelHistoryResponse {
         channel_id: cid_nz.get().to_string(),
@@ -158,16 +150,13 @@ pub async fn get_sam_channel_history(
 }
 
 pub async fn export_sam_reports_csv(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
-    let reports = if let Some(gid) = state.config.guild_id {
-        db::sam::list_reports(&state.pool, gid)
-            .await
-            .map_err(|err| internal_db_error("list_reports_csv", err))?
-    } else {
-        vec![]
-    };
+    let gid = staff.require_guild_id()?;
+    let reports = db::sam::list_reports(&state.pool, gid)
+        .await
+        .map_err(|err| internal_db_error("list_reports_csv", err))?;
 
     // UTF-8 BOM ensures Excel preserves Unicode/emoji channel names cleanly.
     let mut csv = String::from("\u{FEFF}");
@@ -216,6 +205,7 @@ pub async fn refresh_sam_reports(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
 ) -> Result<Json<SamRefreshResponse>, ApiError> {
+    let gid = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -224,20 +214,26 @@ pub async fn refresh_sam_reports(
     };
 
     let triggered_by = format!("dashboard:{}", staff.username);
-    let outcome = run_sam_appraisal(&handle.http, &handle.cache, &state, &triggered_by)
-        .await
-        .map_err(|err| match err {
-            SamError::AlreadyRunning => {
-                ApiError::with_code(StatusCode::CONFLICT, "sam_already_running", err.to_string())
-            }
-            SamError::Other(inner) => {
-                error!(error = %inner, "SAM appraisal failed");
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "SAM appraisal failed. Check server logs for details.",
-                )
-            }
-        })?;
+    let outcome = run_sam_appraisal(
+        &handle.http,
+        &handle.cache,
+        &state,
+        GuildId::new(gid),
+        &triggered_by,
+    )
+    .await
+    .map_err(|err| match err {
+        SamError::AlreadyRunning => {
+            ApiError::with_code(StatusCode::CONFLICT, "sam_already_running", err.to_string())
+        }
+        SamError::Other(inner) => {
+            error!(error = %inner, "SAM appraisal failed");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SAM appraisal failed. Check server logs for details.",
+            )
+        }
+    })?;
 
     Ok(Json(SamRefreshResponse {
         reports: outcome.reports,

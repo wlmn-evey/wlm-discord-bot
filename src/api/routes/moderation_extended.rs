@@ -42,16 +42,6 @@ fn map_case_error(err: ModCaseError) -> ApiError {
     }
 }
 
-fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
-    state.config.guild_id.ok_or_else(|| {
-        ApiError::with_code(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "guild_not_configured",
-            "GUILD_ID is not configured.",
-        )
-    })
-}
-
 fn required_reversal_permission(action: &str) -> Option<Permissions> {
     match action {
         "ban" | "tempban" => Some(Permissions::BAN_MEMBERS),
@@ -325,7 +315,7 @@ pub async fn list_my_appeals(
     MemberAuth(member): MemberAuth,
     State(state): State<AppState>,
 ) -> Result<Json<MemberAppealsOverviewResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = member.require_guild_id()?;
     let uid = require_real_member_id(&member.user_id)?;
 
     let cases_rows = moderation_cases::list_user_appealable_cases(&state.pool, gid, uid)
@@ -384,7 +374,7 @@ pub async fn submit_my_appeal(
     State(state): State<AppState>,
     Json(payload): Json<MemberSubmitAppealRequest>,
 ) -> Result<(StatusCode, Json<MemberAppealDto>), ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = member.require_guild_id()?;
     let uid = require_real_member_id(&member.user_id)?;
 
     let appeal =
@@ -455,14 +445,18 @@ pub struct StaffAppealDto {
     pub updated_at: String,
 }
 
-async fn enrich_comments(state: &AppState, rows: Vec<CaseCommentRow>) -> Vec<CaseCommentDto> {
+async fn enrich_comments(
+    state: &AppState,
+    guild_id: u64,
+    rows: Vec<CaseCommentRow>,
+) -> Vec<CaseCommentDto> {
     let mut uids = HashSet::new();
     for r in &rows {
         if let Some(id) = from_db_id(r.author_id) {
             uids.insert(id.get());
         }
     }
-    let entities = resolve_guild_entities(state, &uids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(state, guild_id, &uids, &HashSet::new()).await;
     rows.into_iter()
         .map(|r| CaseCommentDto {
             id: r.id,
@@ -475,7 +469,11 @@ async fn enrich_comments(state: &AppState, rows: Vec<CaseCommentRow>) -> Vec<Cas
         .collect()
 }
 
-async fn enrich_appeals(state: &AppState, rows: Vec<AppealRow>) -> Vec<StaffAppealDto> {
+async fn enrich_appeals(
+    state: &AppState,
+    guild_id: u64,
+    rows: Vec<AppealRow>,
+) -> Vec<StaffAppealDto> {
     let mut uids = HashSet::new();
     for r in &rows {
         if let Some(id) = from_db_id(r.appellant_id) {
@@ -488,7 +486,7 @@ async fn enrich_appeals(state: &AppState, rows: Vec<AppealRow>) -> Vec<StaffAppe
             uids.insert(id.get());
         }
     }
-    let entities = resolve_guild_entities(state, &uids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(state, guild_id, &uids, &HashSet::new()).await;
     rows.into_iter()
         .map(|r| StaffAppealDto {
             id: r.id,
@@ -519,11 +517,11 @@ pub struct CaseDetailResponse {
 }
 
 pub async fn get_moderation_case_detail(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(case_id): Path<i64>,
 ) -> Result<Json<CaseDetailResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let row = moderation_cases::get_case(&state.pool, gid, case_id)
         .await
         .map_err(map_case_error)?
@@ -534,19 +532,22 @@ pub async fn get_moderation_case_detail(
                 format!("Moderation case #{case_id} not found."),
             )
         })?;
-    let mut enriched_cases = enrich_mod_log_rows(&state, vec![row]).await;
+    let mut enriched_cases = enrich_mod_log_rows(&state, gid, vec![row]).await;
     let case_dto = enriched_cases.remove(0);
 
     let comment_rows = moderation_cases::list_case_comments(&state.pool, gid, case_id)
         .await
         .map_err(map_case_error)?;
-    let comments = enrich_comments(&state, comment_rows).await;
+    let comments = enrich_comments(&state, gid, comment_rows).await;
 
     let appeal = match moderation_cases::get_appeal_by_case(&state.pool, gid, case_id)
         .await
         .map_err(map_case_error)?
     {
-        Some(a) => enrich_appeals(&state, vec![a]).await.into_iter().next(),
+        Some(a) => enrich_appeals(&state, gid, vec![a])
+            .await
+            .into_iter()
+            .next(),
         None => None,
     };
 
@@ -568,13 +569,13 @@ pub async fn add_moderation_case_comment(
     Path(case_id): Path<i64>,
     Json(payload): Json<AddCaseCommentRequest>,
 ) -> Result<(StatusCode, Json<CaseCommentDto>), ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let created =
         moderation_cases::add_case_comment(&state.pool, gid, case_id, staff_uid, &payload.content)
             .await
             .map_err(map_case_error)?;
-    let mut enriched = enrich_comments(&state, vec![created]).await;
+    let mut enriched = enrich_comments(&state, gid, vec![created]).await;
     Ok((StatusCode::CREATED, Json(enriched.remove(0))))
 }
 
@@ -597,7 +598,7 @@ pub async fn void_moderation_case(
     Path(case_id): Path<i64>,
     Json(payload): Json<VoidCaseRequest>,
 ) -> Result<Json<VoidCaseResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let guild_id = GuildId::new(gid);
 
@@ -698,7 +699,7 @@ pub async fn void_moderation_case(
         send_mod_log_v2(&handle.http, &state, guild_id, card).await;
     }
 
-    let mut enriched = enrich_mod_log_rows(&state, vec![voided]).await;
+    let mut enriched = enrich_mod_log_rows(&state, gid, vec![voided]).await;
     Ok(Json(VoidCaseResponse {
         case: enriched.remove(0),
         reversal_status,
@@ -723,18 +724,18 @@ pub struct StaffAppealsListResponse {
 }
 
 pub async fn list_staff_appeals(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Query(query): Query<AppealsListQuery>,
 ) -> Result<Json<StaffAppealsListResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let (rows, total) =
         moderation_cases::list_appeals(&state.pool, gid, query.status.as_deref(), limit, offset)
             .await
             .map_err(map_case_error)?;
-    let appeals = enrich_appeals(&state, rows).await;
+    let appeals = enrich_appeals(&state, gid, rows).await;
     Ok(Json(StaffAppealsListResponse {
         appeals,
         total,
@@ -766,7 +767,7 @@ pub async fn resolve_staff_appeal(
     Path(appeal_id): Path<i64>,
     Json(payload): Json<ResolveAppealRequest>,
 ) -> Result<Json<ResolveAppealResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let guild_id = GuildId::new(gid);
 
@@ -922,7 +923,7 @@ pub async fn resolve_staff_appeal(
         send_mod_log_v2(&handle.http, &state, guild_id, card).await;
     }
 
-    let mut enriched = enrich_appeals(&state, vec![resolved]).await;
+    let mut enriched = enrich_appeals(&state, gid, vec![resolved]).await;
     Ok(Json(ResolveAppealResponse {
         appeal: enriched.remove(0),
         reversal_status,
@@ -950,7 +951,11 @@ pub struct TempBansListResponse {
     pub temp_bans: Vec<TempBanDto>,
 }
 
-async fn enrich_temp_bans(state: &AppState, rows: Vec<TempBanRow>) -> Vec<TempBanDto> {
+async fn enrich_temp_bans(
+    state: &AppState,
+    guild_id: u64,
+    rows: Vec<TempBanRow>,
+) -> Vec<TempBanDto> {
     let mut uids = HashSet::new();
     for r in &rows {
         if let Some(id) = from_db_id(r.user_id) {
@@ -960,7 +965,7 @@ async fn enrich_temp_bans(state: &AppState, rows: Vec<TempBanRow>) -> Vec<TempBa
             uids.insert(id.get());
         }
     }
-    let entities = resolve_guild_entities(state, &uids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(state, guild_id, &uids, &HashSet::new()).await;
     rows.into_iter()
         .map(|r| TempBanDto {
             id: r.id,
@@ -977,14 +982,14 @@ async fn enrich_temp_bans(state: &AppState, rows: Vec<TempBanRow>) -> Vec<TempBa
 }
 
 pub async fn list_active_temp_bans_api(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
 ) -> Result<Json<TempBansListResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let rows = moderation_cases::list_active_temp_bans(&state.pool, gid)
         .await
         .map_err(map_case_error)?;
-    let temp_bans = enrich_temp_bans(&state, rows).await;
+    let temp_bans = enrich_temp_bans(&state, gid, rows).await;
     Ok(Json(TempBansListResponse { temp_bans }))
 }
 
@@ -1000,7 +1005,7 @@ pub async fn lift_temp_ban_early(
     State(state): State<AppState>,
     Path(user_id_str): Path<String>,
 ) -> Result<Json<LiftTempBanResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let uid = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?
         .get();
@@ -1126,10 +1131,10 @@ fn default_conduct_track() -> String {
 }
 
 pub async fn list_moderation_templates(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
 ) -> Result<Json<ModerationTemplatesListResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let templates = moderation_cases::list_templates(&state.pool, gid)
         .await
         .map_err(map_case_error)?;
@@ -1141,7 +1146,7 @@ pub async fn create_moderation_template(
     State(state): State<AppState>,
     Json(payload): Json<UpsertTemplateRequest>,
 ) -> Result<(StatusCode, Json<ModerationTemplateRow>), ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let row = moderation_cases::create_template(
         &state.pool,
@@ -1179,7 +1184,7 @@ pub async fn update_moderation_template(
     Path(template_id): Path<i64>,
     Json(payload): Json<UpsertTemplateRequest>,
 ) -> Result<Json<ModerationTemplateRow>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let row = moderation_cases::update_template(
         &state.pool,
@@ -1216,7 +1221,7 @@ pub async fn delete_moderation_template(
     State(state): State<AppState>,
     Path(template_id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let deleted = moderation_cases::delete_template(&state.pool, gid, template_id)
         .await

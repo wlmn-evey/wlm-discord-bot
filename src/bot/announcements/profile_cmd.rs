@@ -98,9 +98,9 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
     let uid = ctx.author().id.get();
 
     let existing = db::profiles::get_profile(&state.pool, guild_id.get(), uid).await?;
-    let bday_opted_out = db::privacy::is_restricted(&state.pool, uid, "birthday_announcements")
-        .await
-        .unwrap_or(false);
+    let bday_opted_out = state
+        .is_privacy_restricted(guild_id.get(), uid, "birthday_announcements")
+        .await;
     let web_url = web_profile_url(&state);
 
     let Some(prof) = existing else {

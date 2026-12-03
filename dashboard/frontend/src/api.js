@@ -1,9 +1,95 @@
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 let unauthorizedHandler = null;
+let activeGuildId = null;
 
 export function setUnauthorizedHandler(handler) {
   unauthorizedHandler = handler;
+}
+
+export function setActiveGuildId(guildId) {
+  const normalized =
+    guildId !== null && guildId !== undefined && /^\d{15,22}$/.test(String(guildId).trim())
+      ? String(guildId).trim()
+      : null;
+  activeGuildId = normalized;
+}
+
+export function getActiveGuildId() {
+  return activeGuildId;
+}
+
+const UNSCOPED_API_PREFIXES = [
+  '/api/guilds/',
+  '/api/status',
+  '/api/health',
+  '/api/auth/',
+  '/api/owner/',
+  '/api/member/',
+  '/api/public/',
+  '/api/webhooks/',
+];
+
+function isUnscopedApiPath(path) {
+  return UNSCOPED_API_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(prefix) || path.startsWith(`${prefix}?`)
+  );
+}
+
+/**
+ * Append `?guild_id=` (or `&guild_id=`) to a relative URL path when `guildId` is present.
+ */
+export function withGuildQuery(path, guildId) {
+  if (!guildId || !/^\d{15,22}$/.test(String(guildId).trim())) {
+    return path;
+  }
+  const gid = String(guildId).trim();
+  const [base, hash] = path.split('#');
+  const [pathname, search = ''] = base.split('?');
+  const params = new URLSearchParams(search);
+  if (!params.has('guild_id')) {
+    params.set('guild_id', gid);
+  }
+  const qs = params.toString();
+  return `${pathname}${qs ? `?${qs}` : ''}${hash ? `#${hash}` : ''}`;
+}
+
+/**
+ * Resolve a relative API path against the currently selected Discord server when calling
+ * guild-scoped staff endpoints, or attach `?guild_id=` when an explicit `guildId` is passed
+ * for member/public portals.
+ */
+export function resolveApiPath(path, options = {}) {
+  const { guildId, skipGuildScope = false } = options;
+  const explicitGid =
+    guildId !== null && guildId !== undefined && /^\d{15,22}$/.test(String(guildId).trim())
+      ? String(guildId).trim()
+      : null;
+
+  if (skipGuildScope || !path.startsWith('/api/')) {
+    return { resolvedPath: path, headerGuildId: explicitGid };
+  }
+
+  if (isUnscopedApiPath(path)) {
+    if (explicitGid && (path.startsWith('/api/member/') || path.startsWith('/api/public/'))) {
+      return {
+        resolvedPath: withGuildQuery(path, explicitGid),
+        headerGuildId: explicitGid,
+      };
+    }
+    return { resolvedPath: path, headerGuildId: explicitGid };
+  }
+
+  const targetGid = explicitGid || activeGuildId;
+  if (!targetGid) {
+    return { resolvedPath: path, headerGuildId: null };
+  }
+
+  const rest = path.slice('/api/'.length);
+  return {
+    resolvedPath: `/api/guilds/${targetGid}/${rest}`,
+    headerGuildId: targetGid,
+  };
 }
 
 export function apiUrl(path) {
@@ -77,11 +163,16 @@ export async function apiFetch(path, options = {}) {
     headers = {},
     credentials = 'include',
     suppressUnauthorized = false,
+    guildId,
+    skipGuildScope = false,
     ...rest
   } = options;
 
+  const { resolvedPath, headerGuildId } = resolveApiPath(path, { guildId, skipGuildScope });
+
   const mergedHeaders = {
     'X-Requested-With': 'fetch',
+    ...(headerGuildId ? { 'X-WLM-Guild-Id': headerGuildId } : {}),
     ...headers,
   };
 
@@ -93,7 +184,7 @@ export async function apiFetch(path, options = {}) {
     mergedHeaders['Content-Type'] = 'application/json';
   }
 
-  const response = await fetch(apiUrl(path), {
+  const response = await fetch(apiUrl(resolvedPath), {
     ...rest,
     credentials,
     headers: mergedHeaders,
@@ -125,13 +216,18 @@ export async function apiDownload(path, options = {}) {
     headers = {},
     filenameFallback = 'download',
     suppressUnauthorized = false,
+    guildId,
+    skipGuildScope = false,
   } = options;
 
-  const response = await fetch(apiUrl(path), {
+  const { resolvedPath, headerGuildId } = resolveApiPath(path, { guildId, skipGuildScope });
+
+  const response = await fetch(apiUrl(resolvedPath), {
     method,
     credentials: 'include',
     headers: {
       'X-Requested-With': 'fetch',
+      ...(headerGuildId ? { 'X-WLM-Guild-Id': headerGuildId } : {}),
       ...headers,
     },
   });

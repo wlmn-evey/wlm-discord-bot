@@ -103,12 +103,16 @@ async fn release_advisory_lock(
         .await;
 }
 
-/// Process all due pending scheduled messages for the configured guild.
-pub async fn run_scheduled_messages_sweep(state: &AppState) -> ScheduledSweepSummary {
+/// Process all due pending scheduled messages for `guild_id`.
+pub async fn run_scheduled_messages_sweep(
+    state: &AppState,
+    guild_id: u64,
+) -> ScheduledSweepSummary {
     let mut summary = ScheduledSweepSummary::default();
-    let Some(gid) = state.config.guild_id else {
+    let gid = guild_id;
+    if !state.is_guild_allowed(gid) {
         return summary;
-    };
+    }
     let Some(handle) = state.discord_handle().await else {
         return summary;
     };
@@ -148,7 +152,7 @@ pub async fn run_scheduled_messages_sweep(state: &AppState) -> ScheduledSweepSum
             deliver_single_scheduled_message(state, &handle.http, &row, &mut summary).await;
         }
 
-        let _ = db::jobs::record_run(&state.pool, JOB_SCHEDULED_MESSAGES).await;
+        let _ = db::jobs::record_run(&state.pool, gid, JOB_SCHEDULED_MESSAGES).await;
     }
     .await;
 
@@ -236,28 +240,42 @@ pub fn spawn_scheduled_messages_task(state: AppState) {
                 }
                 _ = interval.tick() => {}
             }
-            let summary = run_scheduled_messages_sweep(&state).await;
-            if summary.posted > 0 || summary.failed > 0 {
-                info!(
-                    posted = summary.posted,
-                    failed = summary.failed,
-                    transient = summary.transient_errors,
-                    "Completed scheduled messages delivery sweep"
-                );
+            if state.discord_handle().await.is_none() {
+                continue;
+            }
+            for gid in state.active_guild_ids().await {
+                if state.shutdown.is_cancelled() {
+                    break;
+                }
+                let summary = run_scheduled_messages_sweep(&state, gid).await;
+                if summary.posted > 0 || summary.failed > 0 {
+                    info!(
+                        guild_id = gid,
+                        posted = summary.posted,
+                        failed = summary.failed,
+                        transient = summary.transient_errors,
+                        "Completed scheduled messages delivery sweep"
+                    );
+                }
             }
         }
     });
 }
 
-/// Run the timezone-aware birthday announcement check for today.
+/// Run the timezone-aware birthday announcement check for today in `guild_id`.
 /// When `force_now` is `false`, respects `birthday_announce_hour` in the guild's configured timezone.
 pub async fn run_birthday_announcements_sweep(
     state: &AppState,
+    guild_id: u64,
     force_now: bool,
 ) -> Result<BirthdaySweepSummary, String> {
-    let Some(gid) = state.config.guild_id else {
-        return Err("GUILD_ID is not configured.".to_string());
-    };
+    let gid = guild_id;
+    if !state.is_guild_allowed(gid) {
+        return Ok(BirthdaySweepSummary {
+            skipped_reason: Some("Server is not enabled for this bot.".to_string()),
+            ..Default::default()
+        });
+    }
     let Some(handle) = state.discord_handle().await else {
         return Err("Discord bot is currently offline.".to_string());
     };
@@ -328,19 +346,29 @@ pub async fn run_birthday_announcements_sweep(
                     .collect()
             });
 
-        let celebrants: Vec<u64> = candidates
-            .into_iter()
-            .filter_map(|p| from_db_id(p.user_id).map(|nz| nz.get()))
-            .filter(|uid| {
-                guild_member_ids
-                    .as_ref()
-                    .is_none_or(|members| members.contains(uid))
-            })
-            .collect();
+        let mut celebrants: Vec<u64> = Vec::new();
+        for p in candidates {
+            let Some(uid) = from_db_id(p.user_id).map(|nz| nz.get()) else {
+                continue;
+            };
+            if !guild_member_ids
+                .as_ref()
+                .is_none_or(|members| members.contains(&uid))
+            {
+                continue;
+            }
+            if state
+                .is_privacy_restricted(gid, uid, "birthday_announcements")
+                .await
+            {
+                continue;
+            }
+            celebrants.push(uid);
+        }
 
         summary.eligible_count = celebrants.len();
         if celebrants.is_empty() {
-            let _ = db::jobs::record_run(&state.pool, JOB_BIRTHDAY_ANNOUNCEMENTS).await;
+            let _ = db::jobs::record_run(&state.pool, gid, JOB_BIRTHDAY_ANNOUNCEMENTS).await;
             return Ok(summary);
         }
 
@@ -428,7 +456,7 @@ pub async fn run_birthday_announcements_sweep(
         let _ =
             db::profiles::record_birthdays_announced(&state.pool, gid, &celebrants, local_date)
                 .await;
-        let _ = db::jobs::record_run(&state.pool, JOB_BIRTHDAY_ANNOUNCEMENTS).await;
+        let _ = db::jobs::record_run(&state.pool, gid, JOB_BIRTHDAY_ANNOUNCEMENTS).await;
         summary.announced_count = celebrants.len();
         info!(
             guild_id = gid,
@@ -480,8 +508,20 @@ pub fn spawn_birthday_announcements_task(state: AppState) {
                 }
                 _ = interval.tick() => {}
             }
-            if let Err(err) = run_birthday_announcements_sweep(&state, false).await {
-                warn!(error = %err, "Birthday announcement sweep failed; will retry on next tick");
+            if state.discord_handle().await.is_none() {
+                continue;
+            }
+            for gid in state.active_guild_ids().await {
+                if state.shutdown.is_cancelled() {
+                    break;
+                }
+                if let Err(err) = run_birthday_announcements_sweep(&state, gid, false).await {
+                    warn!(
+                        guild_id = gid,
+                        error = %err,
+                        "Birthday announcement sweep failed; will retry on next tick"
+                    );
+                }
             }
         }
     });

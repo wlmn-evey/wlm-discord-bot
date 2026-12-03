@@ -287,18 +287,21 @@ impl PrivacySettingsRow {
 pub use consents::{grant_consent, list_active_consents, revoke_consent};
 pub use dsr::{
     PrivacySettingsUpdate, execute_dsr_erasure_with_audit, get_dsr, get_privacy_settings,
-    list_dsr_archive, list_dsrs, resolve_effective_dsr_url, submit_dsr, update_dsr,
-    update_dsr_with_audit, upsert_privacy_settings, verify_dsr_identity,
+    list_dsr_archive, list_dsr_archive_for_guild, list_dsrs, resolve_effective_dsr_url, submit_dsr,
+    update_dsr, update_dsr_with_audit, upsert_privacy_settings, verify_dsr_identity,
     verify_dsr_identity_with_audit,
 };
 pub use erasure::{
-    ErasureStepResult, ErasureSummary, execute_member_erasure,
-    execute_member_erasure_returning_donor_guilds, preview_member_erasure,
+    ErasureStepResult, ErasureSummary, PrivacyScope, execute_member_erasure,
+    execute_member_erasure_returning_donor_guilds, execute_member_erasure_scoped,
+    preview_member_erasure, preview_member_erasure_scoped,
 };
-pub use export::{MemberDataExport, export_member_data, render_member_export_csv};
+pub use export::{
+    MemberDataExport, export_member_data, export_member_data_scoped, render_member_export_csv,
+};
 pub use restrictions::{
-    add_restriction, is_restricted, is_restricted_fail_closed, lift_restriction,
-    list_active_restrictions,
+    add_restriction, is_restricted, is_restricted_fail_closed, is_restricted_for_guild_fail_closed,
+    lift_restriction, list_active_restrictions,
 };
 pub use retention::{RetentionRunReport, run_retention_cleanup};
 

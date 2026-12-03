@@ -231,12 +231,7 @@ pub async fn timeout_member(
 ) -> Result<Json<TimeoutMemberResponse>, ApiError> {
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     if !(1..=MAX_TIMEOUT_MINUTES).contains(&payload.duration_minutes) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -391,12 +386,7 @@ pub async fn untimeout_member(
 
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

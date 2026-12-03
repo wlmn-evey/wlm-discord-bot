@@ -415,7 +415,7 @@ pub async fn get_roles_matrix(
     State(state): State<AppState>,
 ) -> Json<RoleMatrixResponse> {
     let actor_can_edit = staff.capabilities.can_admin();
-    let Some(gid) = state.config.guild_id else {
+    let Some(gid) = staff.guild_id_u64 else {
         return Json(offline_matrix_response(None, actor_can_edit));
     };
 
@@ -423,28 +423,24 @@ pub async fn get_roles_matrix(
         return Json(offline_matrix_response(Some(gid), actor_can_edit));
     };
 
-    let settings = db::settings::get_guild_settings(&state.pool, gid)
-        .await
-        .ok()
+    let gcfg = state.guild_config(gid).await;
+    let splatted_role_id_u64 = gcfg.tomato_splatted_role_id;
+    let fallback_supporter = gcfg
+        .is_primary
+        .then_some(state.config.supporter_role_id)
         .flatten();
-    let splatted_role_id_u64 = settings
-        .as_ref()
-        .filter(|s| !s.is_field_cleared("tomato_splatted_role_id"))
-        .and_then(|s| s.tomato_splatted_role_id)
-        .and_then(from_db_id)
-        .map(|nz| nz.get());
     let supporter_role_id_u64 = db::donations::get_settings(
         &state.pool,
         gid,
         &state.config.givebutter_donation_url,
-        state.config.supporter_role_id,
+        fallback_supporter,
     )
     .await
     .ok()
     .and_then(|s| s.supporter_role_id)
     .and_then(from_db_id)
     .map(|nz| nz.get())
-    .or(state.config.supporter_role_id);
+    .or(fallback_supporter);
 
     let level_rewards = db::levels::list_level_role_rewards(&state.pool, gid)
         .await
@@ -691,7 +687,7 @@ pub async fn get_roles_matrix(
                 sid,
                 bot_top.map(|(pos, _, _)| pos),
                 &rank_infos,
-                &state.config,
+                &gcfg,
                 true,
             )
         });
@@ -703,11 +699,11 @@ pub async fn get_roles_matrix(
                 let is_everyone = role.id == everyone_role_id;
                 let is_bot_top = bot_top_role_id == Some(role.id);
                 let is_staff = role.permissions.intersects(staff_perms)
-                    || state.config.flag_moderator_role_ids.contains(&rid)
-                    || state.config.welcome_wagon_role_id == Some(rid);
-                let is_onboarding = state.config.approval_member_role_id == Some(rid)
-                    || state.config.approval_unapproved_role_id == Some(rid)
-                    || state.config.welcome_new_in_town_role_id == Some(rid);
+                    || gcfg.flag_moderator_role_ids.contains(&rid)
+                    || gcfg.welcome_wagon_role_id == Some(rid);
+                let is_onboarding = gcfg.approval_member_role_id == Some(rid)
+                    || gcfg.approval_unapproved_role_id == Some(rid)
+                    || gcfg.welcome_new_in_town_role_id == Some(rid);
                 let role_kind = if is_everyone {
                     "everyone"
                 } else if splatted_role_id_u64 == Some(rid) {
@@ -755,7 +751,7 @@ pub async fn get_roles_matrix(
             .collect();
         let recommended_role_order: Vec<String> = compute_recommended_manageable_order(
             &manageable_infos,
-            &state.config,
+            &gcfg,
             splatted_role_id_u64,
             supporter_role_id_u64,
         )
@@ -786,19 +782,19 @@ pub async fn get_roles_matrix(
                 if supporter_role_id_u64 == Some(rid) {
                     badges.push("💖 Supporter".to_string());
                 }
-                if state.config.flag_moderator_role_ids.contains(&rid) {
+                if gcfg.flag_moderator_role_ids.contains(&rid) {
                     badges.push("Flag Mod".to_string());
                 }
-                if state.config.welcome_wagon_role_id == Some(rid) {
+                if gcfg.welcome_wagon_role_id == Some(rid) {
                     badges.push("Welcome Wagon".to_string());
                 }
-                if state.config.approval_member_role_id == Some(rid) {
+                if gcfg.approval_member_role_id == Some(rid) {
                     badges.push("Member Role".to_string());
                 }
-                if state.config.approval_unapproved_role_id == Some(rid) {
+                if gcfg.approval_unapproved_role_id == Some(rid) {
                     badges.push("Waiting Room".to_string());
                 }
-                if state.config.welcome_new_in_town_role_id == Some(rid) {
+                if gcfg.welcome_new_in_town_role_id == Some(rid) {
                     badges.push("New In Town".to_string());
                 }
                 if let Some(levels) = reward_levels_by_role.get(&rid) {
@@ -857,27 +853,20 @@ pub async fn get_roles_matrix(
         let bot_top_role_id_str = bot_top_role_id.map(|r| r.get().to_string());
         let bot_top_pos_opt = bot_top.map(|(pos, _, _)| pos);
         let splatted_role_id_str = splatted_role_id_u64.map(|id| id.to_string());
-        let waiting_room_role_id_str = state
-            .config
-            .approval_unapproved_role_id
-            .map(|id| id.to_string());
-        let waiting_room_channel_id_str = state
-            .config
+        let waiting_room_role_id_str = gcfg.approval_unapproved_role_id.map(|id| id.to_string());
+        let waiting_room_channel_id_str = gcfg
             .approval_waiting_room_channel_id
             .map(|id| id.to_string());
-        let member_role_id_str = state
-            .config
-            .approval_member_role_id
-            .map(|id| id.to_string());
+        let member_role_id_str = gcfg.approval_member_role_id.map(|id| id.to_string());
 
         let mut sensitive_channel_ids = Vec::new();
-        if let Some(cid) = state.config.mod_log_channel_id {
+        if let Some(cid) = gcfg.mod_log_channel_id {
             sensitive_channel_ids.push((cid.to_string(), "Mod Log channel".to_string()));
         }
-        if let Some(cid) = state.config.flag_alert_channel_id {
+        if let Some(cid) = gcfg.flag_alert_channel_id {
             sensitive_channel_ids.push((cid.to_string(), "Flag Alert channel".to_string()));
         }
-        if let Some(cid) = state.config.welcome_wagon_report_channel_id {
+        if let Some(cid) = gcfg.welcome_wagon_report_channel_id {
             sensitive_channel_ids
                 .push((cid.to_string(), "Welcome Wagon Report channel".to_string()));
         }
@@ -961,10 +950,7 @@ pub async fn update_role_positions(
     State(state): State<AppState>,
     Json(payload): Json<UpdateRolePositionsRequest>,
 ) -> Result<Json<UpdateRolePositionsResponse>, ApiError> {
-    let gid = state
-        .config
-        .guild_id
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured."))?;
+    let gid = actor.require_guild_id()?;
     let mut parsed_updates = Vec::with_capacity(payload.positions.len());
     for item in &payload.positions {
         let rid = parse_snowflake(&item.id)
@@ -1172,10 +1158,7 @@ pub async fn update_channel_role_overwrite(
     Path((channel_id_raw, role_id_raw)): Path<(String, String)>,
     Json(payload): Json<UpdateChannelOverwriteRequest>,
 ) -> Result<Json<UpdateChannelOverwriteResponse>, ApiError> {
-    let gid = state
-        .config
-        .guild_id
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured."))?;
+    let gid = actor.require_guild_id()?;
     let channel_id = ChannelId::new(
         parse_snowflake(&channel_id_raw)
             .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Channel ID: {msg}")))?
@@ -1287,10 +1270,7 @@ pub async fn delete_channel_role_overwrite(
     State(state): State<AppState>,
     Path((channel_id_raw, role_id_raw)): Path<(String, String)>,
 ) -> Result<Json<UpdateChannelOverwriteResponse>, ApiError> {
-    let gid = state
-        .config
-        .guild_id
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured."))?;
+    let gid = actor.require_guild_id()?;
     let channel_id = ChannelId::new(
         parse_snowflake(&channel_id_raw)
             .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Channel ID: {msg}")))?

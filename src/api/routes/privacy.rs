@@ -6,13 +6,15 @@ use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
-use crate::api::auth::{AdminAuth, ApiError, MemberAuth, SESSION_COOKIE_NAME};
+use crate::api::auth::{AdminAuth, ApiError, MemberAuth, RequiredGuild, SESSION_COOKIE_NAME};
 use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
-use crate::bot::donations::revoke_supporter_role_and_notify;
+use crate::bot::donations::{
+    revoke_supporter_role_across_participating_guilds, revoke_supporter_role_and_notify,
+};
 use crate::db;
 use crate::db::privacy::{
     self, ACTIVE_CONSENT_TYPES, ACTIVE_RESTRICTION_TYPES, DSR_TYPE_METADATA, DsrArchiveRow, DsrRow,
-    ErasureSummary, OPT_OUT_PERSISTENCE_NOTICE, PrivacyConsentRow, PrivacyError,
+    ErasureSummary, OPT_OUT_PERSISTENCE_NOTICE, PrivacyConsentRow, PrivacyError, PrivacyScope,
     PrivacySettingsRow, PrivacySettingsUpdate, ProcessingRestrictionRow, RetentionRunReport,
     consent_label, dsr_type_label, mask_discord_id, restriction_label,
 };
@@ -33,28 +35,27 @@ fn map_privacy_error(err: PrivacyError) -> ApiError {
     }
 }
 
-fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
-    state.config.guild_id.ok_or_else(|| {
-        ApiError::with_code(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "guild_not_configured",
-            "GUILD_ID is not configured.",
-        )
-    })
-}
-
 async fn revoke_erased_supporter_roles(
     state: &AppState,
     user_id: u64,
     verified_donor_guilds: &[u64],
     audit_reason: &str,
 ) {
+    let mut revoke_network = false;
     for &gid in verified_donor_guilds {
+        let gcfg = state.guild_config(gid).await;
+        if gcfg.share_givebutter_supporters {
+            revoke_network = true;
+        }
+        let fallback_role = gcfg
+            .is_primary
+            .then_some(state.config.supporter_role_id)
+            .flatten();
         let settings = match db::donations::get_settings(
             &state.pool,
             gid,
             &state.config.givebutter_donation_url,
-            state.config.supporter_role_id,
+            fallback_role,
         )
         .await
         {
@@ -87,6 +88,10 @@ async fn revoke_erased_supporter_roles(
                 );
             }
         }
+    }
+    if revoke_network {
+        let _ =
+            revoke_supporter_role_across_participating_guilds(state, user_id, audit_reason).await;
     }
 }
 
@@ -242,12 +247,12 @@ pub struct PublicDsrSubmitResponse {
 }
 
 pub async fn submit_public_dsr(
+    RequiredGuild(guild_id): RequiredGuild,
     State(state): State<AppState>,
     OptionalConnectInfo(peer_addr): OptionalConnectInfo,
     headers: HeaderMap,
     Json(payload): Json<PublicDsrSubmitRequest>,
 ) -> Result<(StatusCode, Json<PublicDsrSubmitResponse>), ApiError> {
-    let guild_id = require_guild_id(&state)?;
     let client_key = extract_client_rate_limit_key(&headers, peer_addr, &state.config);
     if !state.check_public_dsr_rate_limit(&client_key) {
         return Err(ApiError::with_code(
@@ -301,6 +306,9 @@ pub struct PrivacyOptionDto {
 #[derive(Debug, Serialize)]
 pub struct MemberPrivacyStateResponse {
     pub user_id: String,
+    pub guild_id: String,
+    pub privacy_scope_shared: bool,
+    pub network_name: Option<String>,
     pub restrictions: Vec<ProcessingRestrictionRow>,
     pub restriction_options: Vec<PrivacyOptionDto>,
     pub consents: Vec<PrivacyConsentRow>,
@@ -324,11 +332,13 @@ pub async fn get_member_privacy_state(
     MemberAuth(member): MemberAuth,
     State(state): State<AppState>,
 ) -> Result<Json<MemberPrivacyStateResponse>, ApiError> {
+    let gid = member.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
     let uid = require_real_member_id(&member.user_id)?;
-    let restrictions = privacy::list_active_restrictions(&state.pool, uid)
+    let restrictions = privacy::list_active_restrictions(&state.pool, &gcfg.privacy_scope_key, uid)
         .await
         .map_err(map_privacy_error)?;
-    let consents = privacy::list_active_consents(&state.pool, uid)
+    let consents = privacy::list_active_consents(&state.pool, &gcfg.privacy_scope_key, uid)
         .await
         .map_err(map_privacy_error)?;
 
@@ -351,6 +361,12 @@ pub async fn get_member_privacy_state(
 
     Ok(Json(MemberPrivacyStateResponse {
         user_id: member.user_id,
+        guild_id: gid.to_string(),
+        privacy_scope_shared: gcfg.share_privacy_preferences,
+        network_name: gcfg
+            .share_privacy_preferences
+            .then_some(gcfg.network_name.clone())
+            .flatten(),
         restrictions,
         restriction_options,
         consents,
@@ -362,6 +378,7 @@ pub async fn get_member_privacy_state(
 #[derive(Debug, Deserialize, Default)]
 pub struct ExportFormatQuery {
     pub format: Option<String>,
+    pub scope: Option<String>,
 }
 
 pub async fn export_my_data(
@@ -370,9 +387,23 @@ pub async fn export_my_data(
     Query(query): Query<ExportFormatQuery>,
 ) -> Result<Response, ApiError> {
     let uid = require_real_member_id(&member.user_id)?;
-    let export = privacy::export_member_data(&state.pool, uid)
-        .await
-        .map_err(map_privacy_error)?;
+    let export = if query
+        .scope
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("guild"))
+        && let Some(gid) = member.guild_id_u64
+    {
+        let scope = PrivacyScope::for_guild(&state.pool, gid)
+            .await
+            .map_err(map_privacy_error)?;
+        privacy::export_member_data_scoped(&state.pool, uid, &scope)
+            .await
+            .map_err(map_privacy_error)?
+    } else {
+        privacy::export_member_data(&state.pool, uid)
+            .await
+            .map_err(map_privacy_error)?
+    };
     build_export_download(&export, query.format.as_deref(), "wlm-my-data")
 }
 
@@ -380,6 +411,8 @@ pub async fn export_my_data(
 pub struct MemberSelfDeleteRequest {
     #[serde(default)]
     pub confirm: bool,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -395,8 +428,21 @@ pub async fn delete_my_data(
     Json(payload): Json<MemberSelfDeleteRequest>,
 ) -> Result<(CookieJar, Json<MemberSelfDeleteResponse>), ApiError> {
     let uid = require_real_member_id(&member.user_id)?;
+    let guild_only = payload
+        .scope
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("guild"));
+    let target_scope = if guild_only {
+        let gid = member.require_guild_id()?;
+        PrivacyScope::for_guild(&state.pool, gid)
+            .await
+            .map_err(map_privacy_error)?
+    } else {
+        PrivacyScope::PlatformAll
+    };
+
     if !payload.confirm {
-        let preview = privacy::preview_member_erasure(&state.pool, uid)
+        let preview = privacy::preview_member_erasure_scoped(&state.pool, uid, &target_scope)
             .await
             .map_err(map_privacy_error)?;
         return Ok((
@@ -409,7 +455,7 @@ pub async fn delete_my_data(
     }
 
     let (summary, verified_donor_guilds) =
-        privacy::execute_member_erasure_returning_donor_guilds(&state.pool, uid)
+        privacy::execute_member_erasure_scoped(&state.pool, uid, &target_scope)
             .await
             .map_err(map_privacy_error)?;
 
@@ -424,7 +470,11 @@ pub async fn delete_my_data(
     .await;
 
     // Self-service audit entry is fail-open because erasure has already committed.
-    if let Some(gid) = state.config.guild_id {
+    let audit_gid = match member.guild_id_u64 {
+        Some(gid) => Some(gid),
+        None => state.primary_guild_id().await,
+    };
+    if let Some(gid) = audit_gid {
         let _ = db::moderation::record_action(
             &state.pool,
             gid,
@@ -433,11 +483,24 @@ pub async fn delete_my_data(
             None,
             uid,
             &format!(
-                "Self-service erasure completed (deleted={}, anonymized={}, exempt={})",
-                summary.total_deleted, summary.total_anonymized, summary.total_exempt
+                "Self-service erasure completed (scope={}, deleted={}, anonymized={}, exempt={})",
+                if guild_only { "guild" } else { "all" },
+                summary.total_deleted,
+                summary.total_anonymized,
+                summary.total_exempt
             ),
         )
         .await;
+    }
+
+    if guild_only {
+        return Ok((
+            plain_jar,
+            Json(MemberSelfDeleteResponse {
+                deleted: true,
+                summary,
+            }),
+        ));
     }
 
     let secure_cookie = state
@@ -480,9 +543,12 @@ pub async fn add_my_restriction(
     State(state): State<AppState>,
     Json(payload): Json<MemberRestrictionRequest>,
 ) -> Result<(StatusCode, Json<MemberRestrictionMutationResponse>), ApiError> {
+    let gid = member.require_guild_id()?;
+    let privacy_scope = state.privacy_scope_key(gid).await;
     let uid = require_real_member_id(&member.user_id)?;
     let (row, created) = privacy::add_restriction(
         &state.pool,
+        &privacy_scope,
         uid,
         &payload.restriction_type,
         payload.reason.as_deref(),
@@ -512,10 +578,13 @@ pub async fn lift_my_restriction(
     State(state): State<AppState>,
     Path(restriction_type): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let gid = member.require_guild_id()?;
+    let privacy_scope = state.privacy_scope_key(gid).await;
     let uid = require_real_member_id(&member.user_id)?;
-    let lifted = privacy::lift_restriction(&state.pool, uid, &restriction_type, uid)
-        .await
-        .map_err(map_privacy_error)?;
+    let lifted =
+        privacy::lift_restriction(&state.pool, &privacy_scope, uid, &restriction_type, uid)
+            .await
+            .map_err(map_privacy_error)?;
     Ok(Json(serde_json::json!({
         "lifted": lifted,
         "restriction_type": restriction_type,
@@ -533,11 +602,18 @@ pub async fn grant_my_consent(
     State(state): State<AppState>,
     Json(payload): Json<MemberConsentRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let gid = member.require_guild_id()?;
+    let privacy_scope = state.privacy_scope_key(gid).await;
     let uid = require_real_member_id(&member.user_id)?;
-    let (row, created) =
-        privacy::grant_consent(&state.pool, uid, &payload.consent_type, "web_dashboard")
-            .await
-            .map_err(map_privacy_error)?;
+    let (row, created) = privacy::grant_consent(
+        &state.pool,
+        &privacy_scope,
+        uid,
+        &payload.consent_type,
+        "web_dashboard",
+    )
+    .await
+    .map_err(map_privacy_error)?;
     let label = consent_label(&row.consent_type).unwrap_or("Consent");
     Ok((
         if created {
@@ -558,8 +634,10 @@ pub async fn revoke_my_consent(
     State(state): State<AppState>,
     Path(consent_type): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let gid = member.require_guild_id()?;
+    let privacy_scope = state.privacy_scope_key(gid).await;
     let uid = require_real_member_id(&member.user_id)?;
-    let revoked = privacy::revoke_consent(&state.pool, uid, &consent_type)
+    let revoked = privacy::revoke_consent(&state.pool, &privacy_scope, uid, &consent_type)
         .await
         .map_err(map_privacy_error)?;
     Ok(Json(serde_json::json!({
@@ -619,11 +697,11 @@ pub struct AdminDsrListQuery {
 }
 
 pub async fn list_admin_dsrs(
-    AdminAuth(_admin): AdminAuth,
+    AdminAuth(admin): AdminAuth,
     State(state): State<AppState>,
     Query(query): Query<AdminDsrListQuery>,
 ) -> Result<Json<AdminDsrListResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = admin.require_guild_id()?;
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let (rows, total) = privacy::list_dsrs(
@@ -652,11 +730,11 @@ pub struct AdminDsrDetailResponse {
 }
 
 pub async fn get_admin_dsr_detail(
-    AdminAuth(_admin): AdminAuth,
+    AdminAuth(admin): AdminAuth,
     State(state): State<AppState>,
     Path(dsr_id): Path<i64>,
 ) -> Result<Json<AdminDsrDetailResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = admin.require_guild_id()?;
     let row = privacy::get_dsr(&state.pool, guild_id, dsr_id)
         .await
         .map_err(map_privacy_error)?
@@ -679,7 +757,7 @@ pub async fn verify_admin_dsr_identity(
     State(state): State<AppState>,
     Path(dsr_id): Path<i64>,
 ) -> Result<Json<AdminDsrDetailResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
     // Atomically lock row (`FOR UPDATE`), update identity verification, and write audit log in one tx.
     let updated = privacy::verify_dsr_identity_with_audit(&state.pool, guild_id, dsr_id, admin_id)
@@ -699,7 +777,7 @@ pub async fn export_admin_dsr_data(
     Path(dsr_id): Path<i64>,
     Query(query): Query<ExportFormatQuery>,
 ) -> Result<Response, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
     let row = privacy::get_dsr(&state.pool, guild_id, dsr_id)
         .await
@@ -746,7 +824,10 @@ pub async fn export_admin_dsr_data(
         )
     })?;
 
-    let export = privacy::export_member_data(&state.pool, uid)
+    let scope = PrivacyScope::for_guild(&state.pool, guild_id)
+        .await
+        .map_err(map_privacy_error)?;
+    let export = privacy::export_member_data_scoped(&state.pool, uid, &scope)
         .await
         .map_err(map_privacy_error)?;
     build_export_download(
@@ -774,7 +855,7 @@ pub async fn execute_admin_dsr_erasure(
     Path(dsr_id): Path<i64>,
     Query(query): Query<ExecuteErasureQuery>,
 ) -> Result<Json<ExecuteDsrErasureResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
     let row = privacy::get_dsr(&state.pool, guild_id, dsr_id)
         .await
@@ -814,7 +895,10 @@ pub async fn execute_admin_dsr_erasure(
         .get();
 
     if !query.confirm.unwrap_or(false) {
-        let preview = privacy::preview_member_erasure(&state.pool, uid)
+        let scope = PrivacyScope::for_guild(&state.pool, guild_id)
+            .await
+            .map_err(map_privacy_error)?;
+        let preview = privacy::preview_member_erasure_scoped(&state.pool, uid, &scope)
             .await
             .map_err(map_privacy_error)?;
         return Ok(Json(ExecuteDsrErasureResponse {
@@ -858,7 +942,7 @@ pub async fn update_admin_dsr(
     Path(dsr_id): Path<i64>,
     Json(payload): Json<UpdateAdminDsrRequest>,
 ) -> Result<Json<AdminDsrDetailResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
     let updated = privacy::update_dsr_with_audit(
         &state.pool,
@@ -887,15 +971,17 @@ pub struct AdminDsrArchiveResponse {
 }
 
 pub async fn list_admin_dsr_archive(
-    AdminAuth(_admin): AdminAuth,
+    AdminAuth(admin): AdminAuth,
     State(state): State<AppState>,
     Query(query): Query<AdminDsrListQuery>,
 ) -> Result<Json<AdminDsrArchiveResponse>, ApiError> {
+    let guild_id = admin.require_guild_id()?;
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
-    let (entries, total) = privacy::list_dsr_archive(&state.pool, limit, offset)
-        .await
-        .map_err(map_privacy_error)?;
+    let (entries, total) =
+        privacy::list_dsr_archive_for_guild(&state.pool, guild_id, limit, offset)
+            .await
+            .map_err(map_privacy_error)?;
     Ok(Json(AdminDsrArchiveResponse {
         entries,
         total,
@@ -905,10 +991,10 @@ pub async fn list_admin_dsr_archive(
 }
 
 pub async fn get_admin_privacy_settings(
-    AdminAuth(_admin): AdminAuth,
+    AdminAuth(admin): AdminAuth,
     State(state): State<AppState>,
 ) -> Result<Json<PrivacySettingsRow>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = admin.require_guild_id()?;
     let mut row = privacy::get_privacy_settings(&state.pool, guild_id)
         .await
         .map_err(map_privacy_error)?;
@@ -930,7 +1016,7 @@ pub async fn update_admin_privacy_settings(
     State(state): State<AppState>,
     Json(payload): Json<UpdatePrivacySettingsRequest>,
 ) -> Result<Json<PrivacySettingsRow>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
     let updated = privacy::upsert_privacy_settings(
         &state.pool,
@@ -965,7 +1051,7 @@ pub async fn run_admin_privacy_retention(
     AdminAuth(admin): AdminAuth,
     State(state): State<AppState>,
 ) -> Result<Json<RetentionRunReport>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = admin.require_guild_id()?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
     let Some(secret) = state.config.valid_privacy_archive_hash_secret() else {
         return Err(ApiError::with_code(
@@ -979,7 +1065,12 @@ pub async fn run_admin_privacy_retention(
         .await
         .map_err(map_privacy_error)?;
 
-    let _ = db::jobs::record_run(&state.pool, crate::bot::privacy::JOB_PRIVACY_RETENTION).await;
+    let _ = db::jobs::record_run(
+        &state.pool,
+        guild_id,
+        crate::bot::privacy::JOB_PRIVACY_RETENTION,
+    )
+    .await;
     let _ = db::moderation::record_action(
         &state.pool,
         guild_id,

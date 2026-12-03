@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { CheckCircleIcon, ShieldCheckIcon, InformationCircleIcon } from '@heroicons/react/24/outline';
 import { BrandBadge } from '../components/BrandLogo';
-import { apiFetch } from '../api';
+import { apiFetch, withGuildQuery } from '../api';
 
 export default function PublicPrivacyRequest() {
+  const [searchParams] = useSearchParams();
+  const selectedGuildId = searchParams.get('guild_id') || null;
   const [schema, setSchema] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
@@ -20,7 +22,10 @@ export default function PublicPrivacyRequest() {
   useEffect(() => {
     document.title = 'Data Rights Request · WLM Community';
     let cancelled = false;
-    apiFetch('/api/public/privacy/request', { suppressUnauthorized: true })
+    apiFetch('/api/public/privacy/request', {
+      suppressUnauthorized: true,
+      guildId: selectedGuildId,
+    })
       .then((data) => {
         if (!cancelled) {
           setSchema(data);
@@ -38,7 +43,7 @@ export default function PublicPrivacyRequest() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [selectedGuildId]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -58,6 +63,7 @@ export default function PublicPrivacyRequest() {
       const resp = await apiFetch('/api/public/privacy/request', {
         method: 'POST',
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
         body: JSON.stringify({
           discord_user_id: cleanedId,
           discord_username: discordUsername.trim() || null,
@@ -90,7 +96,7 @@ export default function PublicPrivacyRequest() {
             Read Privacy Policy
           </Link>
           <div className="flex items-center gap-4">
-            <Link to="/privacy" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/privacy', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               Sign In for Instant Self-Service
             </Link>
           </div>

@@ -66,17 +66,26 @@ pub(super) async fn onboard_unapproved_member(
     if member.user.bot() || member.pending() || member.flags.contains(GuildMemberFlags::IS_GUEST) {
         return OnboardOutcome::Skipped;
     }
-    if state.config.guild_id != Some(member.guild_id.get()) {
+    let gid = member.guild_id.get();
+    if !state.is_guild_allowed(gid) {
         return OnboardOutcome::Skipped;
     }
 
-    let Some(unapproved_role_id) = state.config.approval_unapproved_role_id else {
-        error!("Approval unapproved role ID not configured.");
+    let gcfg = state.guild_config(gid).await;
+    if !gcfg.approval_ready() {
+        return OnboardOutcome::Skipped;
+    }
+
+    let Some(unapproved_role_id) = gcfg.approval_unapproved_role_id else {
+        error!(
+            guild_id = gid,
+            "Approval unapproved role ID not configured."
+        );
         return OnboardOutcome::Skipped;
     };
 
     let unapproved_role = RoleId::new(unapproved_role_id);
-    let member_role = state.config.approval_member_role_id.map(RoleId::new);
+    let member_role = gcfg.approval_member_role_id.map(RoleId::new);
     if member.roles.contains(&unapproved_role)
         || member_role.is_some_and(|mr| member.roles.contains(&mr))
     {
@@ -84,10 +93,11 @@ pub(super) async fn onboard_unapproved_member(
     }
 
     let uid = member.user.id.get();
-    if state.approvals_in_flight.contains(&uid) {
+    if state.approvals_in_flight.contains(&(gid, uid)) {
         return OnboardOutcome::Skipped;
     }
-    let Some(_guard) = ApprovalInFlightGuard::try_acquire(&state.onboarding_in_flight, uid) else {
+    let Some(_guard) = ApprovalInFlightGuard::try_acquire(&state.onboarding_in_flight, gid, uid)
+    else {
         return OnboardOutcome::Skipped;
     };
 
@@ -104,17 +114,19 @@ pub(super) async fn onboard_unapproved_member(
             && http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND)
         {
             info!(
+                guild_id = gid,
                 user_id = uid,
                 "Member left guild before unapproved role could be assigned"
             );
             return OnboardOutcome::Skipped;
         }
-        error!(user_id = uid, error = %err, "Failed to assign unapproved role");
+        error!(guild_id = gid, user_id = uid, error = %err, "Failed to assign unapproved role");
         return OnboardOutcome::Failed;
     }
 
-    let Some(waiting_room_id) = state.config.approval_waiting_room_channel_id else {
+    let Some(waiting_room_id) = gcfg.approval_waiting_room_channel_id else {
         warn!(
+            guild_id = gid,
             user_id = uid,
             "Assigned unapproved role, but approval waiting room channel ID is not configured."
         );
@@ -166,7 +178,10 @@ pub(super) async fn onboard_unapproved_member(
         .await
     {
         Ok(sent) => {
-            if let Some((_, (old_ch, old_msg, _))) = state.waiting_room_greetings.remove(&uid) {
+            let greeting_key = (gid, uid);
+            if let Some((_, (old_ch, old_msg, _))) =
+                state.waiting_room_greetings.remove(&greeting_key)
+            {
                 let _ = ChannelId::new(old_ch)
                     .widen()
                     .delete_message(
@@ -182,13 +197,13 @@ pub(super) async fn onboard_unapproved_member(
                 });
             }
             state.waiting_room_greetings.insert(
-                uid,
+                greeting_key,
                 (waiting_room_id, sent.id.get(), std::time::Instant::now()),
             );
-            info!(user = %member.user.name, user_id = uid, "Assigned unapproved role and greeted new member");
+            info!(guild_id = gid, user = %member.user.name, user_id = uid, "Assigned unapproved role and greeted new member");
         }
         Err(err) => {
-            error!(channel_id = waiting_room_id, user_id = uid, error = %err, "Failed to send waiting room greeting");
+            error!(guild_id = gid, channel_id = waiting_room_id, user_id = uid, error = %err, "Failed to send waiting room greeting");
         }
     }
 
@@ -202,10 +217,30 @@ pub async fn on_member_update(
     after: &Member,
     state: &AppState,
 ) {
-    if after.user.bot()
-        || state.config.guild_id != Some(after.guild_id.get())
-        || after.pending()
+    let gid = after.guild_id.get();
+    if after.user.bot() || !state.is_guild_allowed(gid) {
+        return;
+    }
+
+    let gcfg = state.guild_config(gid).await;
+
+    // Clear graduation queue if New In Town role was manually removed in Discord
+    // (runs even when Pronoun Approval is disabled on this guild).
+    if let Some(nit_id) = gcfg.welcome_new_in_town_role_id {
+        let nit_role = RoleId::new(nit_id);
+        if let Some(prev) = before
+            && prev.roles.contains(&nit_role)
+            && !after.roles.contains(&nit_role)
+        {
+            let _ =
+                db::graduations::remove_from_queue(&state.pool, gid, after.user.id.get() as i64)
+                    .await;
+        }
+    }
+
+    if after.pending()
         || after.flags.contains(serenity::GuildMemberFlags::IS_GUEST)
+        || !gcfg.approval_ready()
     {
         return;
     }
@@ -219,8 +254,8 @@ pub async fn on_member_update(
         || (before.is_none() && !after.pending() && after.roles.is_empty());
     if completed_screening
         && let (Some(unapproved_id), Some(member_id)) = (
-            state.config.approval_unapproved_role_id,
-            state.config.approval_member_role_id,
+            gcfg.approval_unapproved_role_id,
+            gcfg.approval_member_role_id,
         )
         && !after.roles.contains(&RoleId::new(unapproved_id))
         && !after.roles.contains(&RoleId::new(member_id))
@@ -238,23 +273,11 @@ pub async fn on_member_update(
         }
     }
 
-    let Some(member_role_id) = state.config.approval_member_role_id else {
+    let Some(member_role_id) = gcfg.approval_member_role_id else {
         return;
     };
     let member_role = RoleId::new(member_role_id);
-    let unapproved_role = state.config.approval_unapproved_role_id.map(RoleId::new);
-
-    // Clear graduation queue if New In Town role was manually removed in Discord.
-    if let Some(nit_id) = state.config.welcome_new_in_town_role_id {
-        let nit_role = RoleId::new(nit_id);
-        if let Some(prev) = before
-            && prev.roles.contains(&nit_role)
-            && !after.roles.contains(&nit_role)
-        {
-            let _ =
-                db::graduations::remove_from_queue(&state.pool, after.user.id.get() as i64).await;
-        }
-    }
+    let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
 
     // Only auto-approve members who lack the Member role (or still hold Unapproved).
     let needs_approval = !after.roles.contains(&member_role)
@@ -278,9 +301,10 @@ pub async fn on_member_update(
                 {
                     let now_inst = std::time::Instant::now();
                     let cooldown = std::time::Duration::from_secs(6 * 3600);
+                    let warn_key = (gid, after.user.id.get());
                     let on_cooldown = state
                         .pronoun_warning_cooldowns
-                        .get(&after.user.id.get())
+                        .get(&warn_key)
                         .is_some_and(|ts| now_inst.duration_since(*ts) < cooldown);
                     if !on_cooldown {
                         if state.pronoun_warning_cooldowns.len() > 1000 {
@@ -288,9 +312,7 @@ pub async fn on_member_update(
                                 .pronoun_warning_cooldowns
                                 .retain(|_, ts| now_inst.duration_since(*ts) < cooldown);
                         }
-                        state
-                            .pronoun_warning_cooldowns
-                            .insert(after.user.id.get(), now_inst);
+                        state.pronoun_warning_cooldowns.insert(warn_key, now_inst);
                         let guild_name = ctx
                             .cache
                             .guild(after.guild_id)
@@ -339,7 +361,10 @@ pub async fn on_member_update(
     }
 
     // Skip if a button / modal / `/approve` handler already holds the in-flight lock for this user.
-    if state.approvals_in_flight.contains(&after.user.id.get()) {
+    if state
+        .approvals_in_flight
+        .contains(&(gid, after.user.id.get()))
+    {
         return;
     }
 
@@ -528,7 +553,10 @@ pub async fn on_interaction_create(
 ) {
     match interaction {
         Interaction::Component(component) => {
-            if state.config.guild_id != component.guild_id.map(|g| g.get()) {
+            let Some(gid) = component.guild_id else {
+                return;
+            };
+            if !state.is_guild_allowed(gid.get()) {
                 return;
             }
             match component.data.custom_id.as_str() {
@@ -537,25 +565,15 @@ pub async fn on_interaction_create(
                 BTN_THEY_THEM => handle_pronoun_button(ctx, component, "they/them", state).await,
                 BTN_SHE_THEY => handle_pronoun_button(ctx, component, "she/they", state).await,
                 BTN_CUSTOM => {
-                    let (re, format_hint) = match component.guild_id {
-                        Some(gid) => resolve_pronoun_config(state, gid).await,
-                        None => (
-                            regex::Regex::new(&state.config.pronoun_regex).unwrap_or_else(|_| {
-                                regex::Regex::new(crate::config::DEFAULT_PRONOUN_REGEX)
-                                    .expect("default pronoun regex is valid")
-                            }),
-                            None,
-                        ),
-                    };
+                    let (re, format_hint) = resolve_pronoun_config(state, gid).await;
 
-                    let current_display = component
-                        .guild_id
-                        .and_then(|gid| {
-                            ctx.cache.guild(gid).and_then(|g| {
-                                g.members
-                                    .get(&component.user.id)
-                                    .map(|m| m.display_name().to_string())
-                            })
+                    let current_display = ctx
+                        .cache
+                        .guild(gid)
+                        .and_then(|g| {
+                            g.members
+                                .get(&component.user.id)
+                                .map(|m| m.display_name().to_string())
                         })
                         .or_else(|| {
                             component
@@ -581,7 +599,10 @@ pub async fn on_interaction_create(
             }
         }
         Interaction::Modal(modal) if modal.data.custom_id == MODAL_CUSTOM => {
-            if state.config.guild_id != modal.guild_id.map(|g| g.get()) {
+            let Some(gid) = modal.guild_id else {
+                return;
+            };
+            if !state.is_guild_allowed(gid.get()) {
                 return;
             }
             handle_pronoun_modal(ctx, modal, state).await;

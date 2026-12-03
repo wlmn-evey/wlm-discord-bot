@@ -38,17 +38,19 @@ pub struct DuelSettlement {
 /// Atomically record a landed throw.
 pub async fn record_throw_hit(
     pool: &PgPool,
+    scope_key: &str,
     thrower_id: u64,
     target_id: u64,
     base_coins: i64,
     count_target_hit: bool,
 ) -> sqlx::Result<ThrowHitOutcome> {
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[thrower_id, target_id]).await?;
 
     let (prev_streak, prev_buff): (i64, i64) = sqlx::query_as(
-        "SELECT current_hit_streak, basil_buff_charges FROM tomato_stats WHERE user_id = $1",
+        "SELECT current_hit_streak, basil_buff_charges FROM tomato_stats WHERE scope_key = $1 AND user_id = $2",
     )
+    .bind(scope_key)
     .bind(thrower_id as i64)
     .fetch_one(&mut *tx)
     .await?;
@@ -80,13 +82,14 @@ pub async fn record_throw_hit(
             best_hit_streak = GREATEST(best_hit_streak, $3),
             basil_buff_charges = $4,
             updated_at = utc_now_iso()
-        WHERE user_id = $5
+        WHERE scope_key = $5 AND user_id = $6
         "#,
     )
     .bind(total_coins_earned)
     .bind(MAX_TOMATO_COINS)
     .bind(hit_streak)
     .bind(next_buff)
+    .bind(scope_key)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -98,9 +101,10 @@ pub async fn record_throw_hit(
             SET times_hit = times_hit + 1,
                 current_dodge_streak = 0,
                 updated_at = utc_now_iso()
-            WHERE user_id = $1
+            WHERE scope_key = $1 AND user_id = $2
             "#,
         )
+        .bind(scope_key)
         .bind(target_id as i64)
         .execute(&mut *tx)
         .await?;
@@ -118,18 +122,21 @@ pub async fn record_throw_hit(
 /// Atomically record a standard dodge.
 pub async fn record_throw_dodge(
     pool: &PgPool,
+    scope_key: &str,
     thrower_id: u64,
     target_id: u64,
     dodge_coins: i64,
 ) -> sqlx::Result<DodgeOutcome> {
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[thrower_id, target_id]).await?;
 
-    let (prev_buff,): (i64,) =
-        sqlx::query_as("SELECT basil_buff_charges FROM tomato_stats WHERE user_id = $1")
-            .bind(target_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (prev_buff,): (i64,) = sqlx::query_as(
+        "SELECT basil_buff_charges FROM tomato_stats WHERE scope_key = $1 AND user_id = $2",
+    )
+    .bind(scope_key)
+    .bind(target_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
     let (basil_bonus_coins, next_buff) = if prev_buff > 0 {
         (BASIL_BUFF_BONUS_COINS, prev_buff - 1)
     } else {
@@ -149,13 +156,14 @@ pub async fn record_throw_dodge(
             best_dodge_streak = GREATEST(best_dodge_streak, current_dodge_streak + 1),
             basil_buff_charges = $3,
             updated_at = utc_now_iso()
-        WHERE user_id = $4
+        WHERE scope_key = $4 AND user_id = $5
         RETURNING current_dodge_streak, best_dodge_streak
         "#,
     )
     .bind(total_coins_earned)
     .bind(MAX_TOMATO_COINS)
     .bind(next_buff)
+    .bind(scope_key)
     .bind(target_id as i64)
     .fetch_one(&mut *tx)
     .await?;
@@ -166,9 +174,10 @@ pub async fn record_throw_dodge(
         SET tomatoes_thrown = tomatoes_thrown + 1,
             current_hit_streak = 0,
             updated_at = utc_now_iso()
-        WHERE user_id = $1
+        WHERE scope_key = $1 AND user_id = $2
         "#,
     )
+    .bind(scope_key)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -185,6 +194,7 @@ pub async fn record_throw_dodge(
 /// Atomically record a reflex Perfect Catch.
 pub async fn record_perfect_catch(
     pool: &PgPool,
+    scope_key: &str,
     thrower_id: u64,
     target_id: u64,
     item_name: &str,
@@ -192,13 +202,15 @@ pub async fn record_perfect_catch(
 ) -> sqlx::Result<PerfectCatchOutcome> {
     let clamped_ms = elapsed_ms.max(1);
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[thrower_id, target_id]).await?;
 
-    let (prev_fastest,): (Option<i64>,) =
-        sqlx::query_as("SELECT fastest_dodge_ms FROM tomato_stats WHERE user_id = $1")
-            .bind(target_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (prev_fastest,): (Option<i64>,) = sqlx::query_as(
+        "SELECT fastest_dodge_ms FROM tomato_stats WHERE scope_key = $1 AND user_id = $2",
+    )
+    .bind(scope_key)
+    .bind(target_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let is_new_pb = prev_fastest.is_none_or(|prev| clamped_ms < prev);
     let fastest_dodge_ms = prev_fastest
@@ -214,16 +226,17 @@ pub async fn record_perfect_catch(
             current_dodge_streak = current_dodge_streak + 1,
             best_dodge_streak = GREATEST(best_dodge_streak, current_dodge_streak + 1),
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE scope_key = $2 AND user_id = $3
         RETURNING current_dodge_streak
         "#,
     )
     .bind(fastest_dodge_ms)
+    .bind(scope_key)
     .bind(target_id as i64)
     .fetch_one(&mut *tx)
     .await?;
 
-    add_to_inventory_tx(&mut tx, target_id, item_name, 1).await?;
+    add_to_inventory_tx(&mut tx, scope_key, target_id, item_name, 1).await?;
 
     sqlx::query(
         r#"
@@ -231,9 +244,10 @@ pub async fn record_perfect_catch(
         SET tomatoes_thrown = tomatoes_thrown + 1,
             current_hit_streak = 0,
             updated_at = utc_now_iso()
-        WHERE user_id = $1
+        WHERE scope_key = $1 AND user_id = $2
         "#,
     )
+    .bind(scope_key)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -249,13 +263,15 @@ pub async fn record_perfect_catch(
 /// Atomically check & consume one `Tomato Umbrella` from `target_id`.
 pub async fn record_umbrella_block(
     pool: &PgPool,
+    scope_key: &str,
     thrower_id: u64,
     target_id: u64,
 ) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[thrower_id, target_id]).await?;
 
-    let consumed = remove_from_inventory_tx(&mut tx, target_id, ITEM_TOMATO_UMBRELLA, 1).await?;
+    let consumed =
+        remove_from_inventory_tx(&mut tx, scope_key, target_id, ITEM_TOMATO_UMBRELLA, 1).await?;
     if !consumed {
         tx.commit().await?;
         return Ok(false);
@@ -267,9 +283,10 @@ pub async fn record_umbrella_block(
         SET tomatoes_thrown = tomatoes_thrown + 1,
             current_hit_streak = 0,
             updated_at = utc_now_iso()
-        WHERE user_id = $1
+        WHERE scope_key = $1 AND user_id = $2
         "#,
     )
+    .bind(scope_key)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -279,18 +296,19 @@ pub async fn record_umbrella_block(
 }
 
 /// Record a Rotten Tomato backfire.
-pub async fn record_backfire(pool: &PgPool, thrower_id: u64) -> sqlx::Result<()> {
+pub async fn record_backfire(pool: &PgPool, scope_key: &str, thrower_id: u64) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, thrower_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, thrower_id).await?;
     sqlx::query(
         r#"
         UPDATE tomato_stats
         SET tomatoes_thrown = tomatoes_thrown + 1,
             current_hit_streak = 0,
             updated_at = utc_now_iso()
-        WHERE user_id = $1
+        WHERE scope_key = $1 AND user_id = $2
         "#,
     )
+    .bind(scope_key)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -299,9 +317,9 @@ pub async fn record_backfire(pool: &PgPool, thrower_id: u64) -> sqlx::Result<()>
 }
 
 /// Record a Mystery Tomato boomerang.
-pub async fn record_boomerang(pool: &PgPool, thrower_id: u64) -> sqlx::Result<()> {
+pub async fn record_boomerang(pool: &PgPool, scope_key: &str, thrower_id: u64) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, thrower_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, thrower_id).await?;
     sqlx::query(
         r#"
         UPDATE tomato_stats
@@ -309,9 +327,10 @@ pub async fn record_boomerang(pool: &PgPool, thrower_id: u64) -> sqlx::Result<()
             times_hit = times_hit + 1,
             current_hit_streak = 0,
             updated_at = utc_now_iso()
-        WHERE user_id = $1
+        WHERE scope_key = $1 AND user_id = $2
         "#,
     )
+    .bind(scope_key)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -322,11 +341,12 @@ pub async fn record_boomerang(pool: &PgPool, thrower_id: u64) -> sqlx::Result<()
 /// Record a Mystery Tomato Confetti Dud.
 pub async fn record_confetti_dud(
     pool: &PgPool,
+    scope_key: &str,
     thrower_id: u64,
     consolation_coins: i64,
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, thrower_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, thrower_id).await?;
     sqlx::query(
         r#"
         UPDATE tomato_stats
@@ -334,11 +354,12 @@ pub async fn record_confetti_dud(
             coins = LEAST(coins + $1, $2),
             current_hit_streak = 0,
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE scope_key = $3 AND user_id = $4
         "#,
     )
     .bind(consolation_coins.clamp(0, MAX_TOMATO_COINS))
     .bind(MAX_TOMATO_COINS)
+    .bind(scope_key)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -349,12 +370,13 @@ pub async fn record_confetti_dud(
 /// Record a Mystery Tomato Coin Piñata.
 pub async fn record_mystery_pinata(
     pool: &PgPool,
+    scope_key: &str,
     thrower_id: u64,
     target_id: u64,
     coins_each: i64,
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[thrower_id, target_id]).await?;
 
     let amt = coins_each.clamp(0, MAX_TOMATO_COINS);
     sqlx::query(
@@ -364,11 +386,12 @@ pub async fn record_mystery_pinata(
             tomatoes_landed = tomatoes_landed + 1,
             coins = LEAST(coins + $1, $2),
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE scope_key = $3 AND user_id = $4
         "#,
     )
     .bind(amt)
     .bind(MAX_TOMATO_COINS)
+    .bind(scope_key)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -378,11 +401,12 @@ pub async fn record_mystery_pinata(
         UPDATE tomato_stats
         SET coins = LEAST(coins + $1, $2),
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE scope_key = $3 AND user_id = $4
         "#,
     )
     .bind(amt)
     .bind(MAX_TOMATO_COINS)
+    .bind(scope_key)
     .bind(target_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -394,6 +418,7 @@ pub async fn record_mystery_pinata(
 /// Atomically escrow `wager` coins from BOTH duelists upon duel acceptance.
 pub async fn escrow_duel_wager(
     pool: &PgPool,
+    scope_key: &str,
     challenger_id: u64,
     opponent_id: u64,
     wager: i64,
@@ -408,7 +433,7 @@ pub async fn escrow_duel_wager(
     }
 
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[challenger_id, opponent_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[challenger_id, opponent_id]).await?;
 
     for uid in [challenger_id, opponent_id] {
         let updated = sqlx::query(
@@ -416,10 +441,11 @@ pub async fn escrow_duel_wager(
             UPDATE tomato_stats
             SET coins = coins - $1,
                 updated_at = utc_now_iso()
-            WHERE user_id = $2 AND coins >= $1
+            WHERE scope_key = $2 AND user_id = $3 AND coins >= $1
             "#,
         )
         .bind(wager)
+        .bind(scope_key)
         .bind(uid as i64)
         .execute(&mut *tx)
         .await?;
@@ -437,6 +463,7 @@ pub async fn escrow_duel_wager(
 /// Refund an escrowed duel wager to both duelists.
 pub async fn refund_duel_wager(
     pool: &PgPool,
+    scope_key: &str,
     challenger_id: u64,
     opponent_id: u64,
     wager: i64,
@@ -445,7 +472,7 @@ pub async fn refund_duel_wager(
         return Ok(());
     }
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[challenger_id, opponent_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[challenger_id, opponent_id]).await?;
 
     let amt = wager.min(MAX_TOMATO_COINS);
     for uid in [challenger_id, opponent_id] {
@@ -454,11 +481,12 @@ pub async fn refund_duel_wager(
             UPDATE tomato_stats
             SET coins = LEAST(coins + $1, $2),
                 updated_at = utc_now_iso()
-            WHERE user_id = $3
+            WHERE scope_key = $3 AND user_id = $4
             "#,
         )
         .bind(amt)
         .bind(MAX_TOMATO_COINS)
+        .bind(scope_key)
         .bind(uid as i64)
         .execute(&mut *tx)
         .await?;
@@ -471,6 +499,7 @@ pub async fn refund_duel_wager(
 /// Settle an already-escrowed duel.
 pub async fn settle_escrowed_duel(
     pool: &PgPool,
+    scope_key: &str,
     winner_id: u64,
     loser_id: u64,
     wager: i64,
@@ -484,17 +513,18 @@ pub async fn settle_escrowed_duel(
     let record_wl: i64 = if wager > 0 { 1 } else { 0 };
 
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[winner_id, loser_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[winner_id, loser_id]).await?;
 
     sqlx::query(
         r#"
         UPDATE tomato_stats
         SET duels_lost = duels_lost + $1,
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE scope_key = $2 AND user_id = $3
         "#,
     )
     .bind(record_wl)
+    .bind(scope_key)
     .bind(loser_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -505,13 +535,14 @@ pub async fn settle_escrowed_duel(
         SET coins = LEAST(coins + $1, $2),
             duels_won = duels_won + $3,
             updated_at = utc_now_iso()
-        WHERE user_id = $4
+        WHERE scope_key = $4 AND user_id = $5
         RETURNING coins
         "#,
     )
     .bind(pot)
     .bind(MAX_TOMATO_COINS)
     .bind(record_wl)
+    .bind(scope_key)
     .bind(winner_id as i64)
     .fetch_one(&mut *tx)
     .await?;
@@ -526,6 +557,7 @@ pub async fn settle_escrowed_duel(
 /// Atomically settle an unescrowed duel directly.
 pub async fn record_duel_result(
     pool: &PgPool,
+    scope_key: &str,
     winner_id: u64,
     loser_id: u64,
     wager: i64,
@@ -536,10 +568,11 @@ pub async fn record_duel_result(
         ));
     }
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[winner_id, loser_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[winner_id, loser_id]).await?;
 
     let (loser_balance,): (i64,) =
-        sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1")
+        sqlx::query_as("SELECT coins FROM tomato_stats WHERE scope_key = $1 AND user_id = $2")
+            .bind(scope_key)
             .bind(loser_id as i64)
             .fetch_one(&mut *tx)
             .await?;
@@ -553,11 +586,12 @@ pub async fn record_duel_result(
         SET coins = coins - $1,
             duels_lost = duels_lost + $2,
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE scope_key = $3 AND user_id = $4
         "#,
     )
     .bind(paid_amount)
     .bind(record_wl)
+    .bind(scope_key)
     .bind(loser_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -568,13 +602,14 @@ pub async fn record_duel_result(
         SET coins = LEAST(coins + $1, $2),
             duels_won = duels_won + $3,
             updated_at = utc_now_iso()
-        WHERE user_id = $4
+        WHERE scope_key = $4 AND user_id = $5
         RETURNING coins
         "#,
     )
     .bind(paid_amount.min(MAX_TOMATO_COINS))
     .bind(MAX_TOMATO_COINS)
     .bind(record_wl)
+    .bind(scope_key)
     .bind(winner_id as i64)
     .fetch_one(&mut *tx)
     .await?;

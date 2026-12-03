@@ -19,13 +19,13 @@ use super::{ChannelBusyLevel, channel_busy_level};
 const SHARE_BUTTON_TIMEOUT_SECS: u64 = 90;
 const SHARE_USER_COOLDOWN: Duration = Duration::from_secs(30);
 
-fn try_claim_share_slot(state: &AppState, user_id: u64) -> bool {
+fn try_claim_share_slot(state: &AppState, guild_id: u64, user_id: u64) -> bool {
     let now = Instant::now();
     if state.share_cooldowns.len() > 500 {
         state.share_cooldowns.retain(|_, until| *until > now);
     }
     let next = now + SHARE_USER_COOLDOWN;
-    match state.share_cooldowns.entry(user_id) {
+    match state.share_cooldowns.entry((guild_id, user_id)) {
         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
             if *occ.get() > now {
                 false
@@ -43,18 +43,19 @@ fn try_claim_share_slot(state: &AppState, user_id: u64) -> bool {
 
 /// Verify the clicking member is actually allowed to post publicly in `ctx.channel_id()`
 /// (blocks `#waiting-room`, timed-out members, `/lock`'d or read-only channels, and locked threads).
-fn check_member_can_share_in_channel(
+async fn check_member_can_share_in_channel(
     ctx: BotContext<'_>,
     comp: &ComponentInteraction,
-) -> Result<(), &'static str> {
-    let state = ctx.data();
-    let cid = ctx.channel_id().get();
-    if state.config.approval_waiting_room_channel_id == Some(cid) {
-        return Err("Cards can't be shared in the waiting room.");
-    }
+) -> Result<serenity::GuildId, &'static str> {
     let Some(guild_id) = ctx.guild_id() else {
         return Err("Cards can only be shared inside a server channel.");
     };
+    let state = ctx.data();
+    let cid = ctx.channel_id().get();
+    let gcfg = state.guild_config(guild_id.get()).await;
+    if gcfg.approval_waiting_room_channel_id == Some(cid) {
+        return Err("Cards can't be shared in the waiting room.");
+    }
     let Some(guild) = ctx.cache().guild(guild_id) else {
         return Err("I couldn't verify your channel permissions right now. Try again in a moment!");
     };
@@ -77,7 +78,7 @@ fn check_member_can_share_in_channel(
         if !perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES) {
             return Err("You don't have permission to post messages in this channel.");
         }
-        return Ok(());
+        return Ok(guild_id);
     }
 
     if let Some(th) = guild.threads.iter().find(|t| t.id.get() == cid) {
@@ -92,7 +93,7 @@ fn check_member_can_share_in_channel(
         if !perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES_IN_THREADS) {
             return Err("You don't have permission to post messages in this thread.");
         }
-        return Ok(());
+        return Ok(guild_id);
     }
 
     Err("I couldn't verify posting permissions for this channel.")
@@ -122,19 +123,19 @@ pub async fn post_shared_card(
     comp: &ComponentInteraction,
     public_card: Vec<CreateComponent<'_>>,
 ) -> Result<(), &'static str> {
-    check_member_can_share_in_channel(ctx, comp)?;
+    let guild_id = check_member_can_share_in_channel(ctx, comp).await?;
+    let gid = guild_id.get();
 
     let state = ctx.data();
-    if let Some(guild_id) = ctx.guild_id()
-        && channel_busy_level(&state, ctx.cache(), guild_id, ctx.channel_id()).await
-            == ChannelBusyLevel::VeryBusy
+    if channel_busy_level(&state, ctx.cache(), guild_id, ctx.channel_id()).await
+        == ChannelBusyLevel::VeryBusy
     {
         return Err(
             "Chat is moving super fast right now—try sharing once things calm down (or in a bot channel)!",
         );
     }
     let uid = ctx.author().id.get();
-    if !try_claim_share_slot(&state, uid) {
+    if !try_claim_share_slot(&state, gid, uid) {
         return Err("Give chat a quick breather before sharing another card (30s cooldown).");
     }
     if ctx
@@ -146,7 +147,7 @@ pub async fn post_shared_card(
         .await
         .is_err()
     {
-        state.share_cooldowns.remove(&uid);
+        state.share_cooldowns.remove(&(gid, uid));
         return Err(
             "I couldn't post in this channel—check that I have Send Messages permission here.",
         );

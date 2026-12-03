@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
-import { Bars3Icon, ComputerDesktopIcon } from '@heroicons/react/24/outline';
+import { Bars3Icon, ComputerDesktopIcon, GlobeAltIcon } from '@heroicons/react/24/outline';
 import { BrandBadge } from './BrandLogo';
 import MySessionsModal from './MySessionsModal';
 
-function roleBadges(capabilities) {
-  if (!capabilities) return [];
+function roleBadges(capabilities, isBotOwner) {
   const badges = [];
+  if (isBotOwner) {
+    badges.push({ label: 'Bot Owner', cls: 'bg-amber-900/70 text-amber-200 border-amber-600/70' });
+  }
+  if (!capabilities) return badges;
   if (capabilities.is_admin) {
     badges.push({ label: 'Admin', cls: 'bg-indigo-900/70 text-indigo-200 border-indigo-600/70' });
   }
@@ -18,10 +21,10 @@ function roleBadges(capabilities) {
   return badges;
 }
 
-function Header({ status, user, onLogout, onSignedOutEverywhere, onOpenMenu }) {
+function Header({ status, user, activeGuild, onLogout, onSignedOutEverywhere, onOpenMenu }) {
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const isOnline = Boolean(status?.logged_in);
-  const badges = roleBadges(user?.capabilities);
+  const badges = roleBadges(activeGuild?.capabilities || user?.capabilities, user?.is_bot_owner);
 
   return (
     <>
@@ -36,7 +39,15 @@ function Header({ status, user, onLogout, onSignedOutEverywhere, onOpenMenu }) {
             <Bars3Icon className="h-6 w-6" />
           </button>
           <BrandBadge size="sm" className="md:hidden" />
-          <h1 className="text-lg md:text-xl font-semibold truncate">WLM Staff Dashboard</h1>
+          <h1 className="text-lg md:text-xl font-semibold truncate">
+            {activeGuild ? activeGuild.name : 'WLM Staff Dashboard'}
+          </h1>
+          {activeGuild?.network_name && (
+            <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-900/60 text-indigo-200 border border-indigo-600/60 shrink-0">
+              <GlobeAltIcon className="h-3.5 w-3.5" />
+              {activeGuild.network_name}
+            </span>
+          )}
           <span
             className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium shrink-0 ${
               isOnline

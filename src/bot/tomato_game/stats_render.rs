@@ -80,22 +80,26 @@ pub(super) struct TomatoBoardControls<'a> {
     pub shared: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn render_tomato_board<'a>(
     pool: &sqlx::PgPool,
+    scope_key: &str,
     caller_uid: u64,
     member_names: &HashMap<i64, String>,
     field: TomatoStatField,
     page: i64,
     controls: Option<TomatoBoardControls<'a>>,
     shared_by: Option<&str>,
+    shared_network: Option<&str>,
 ) -> Result<TomatoBoardView<'a>, BotError> {
-    let total = db::tomato::count_leaderboard_players(pool, field).await?;
+    let total = db::tomato::count_leaderboard_players(pool, scope_key, field).await?;
     let total_pages = ((total + BOARD_PER_PAGE - 1) / BOARD_PER_PAGE).max(1);
     let current_page = page.clamp(1, total_pages);
     let offset = (current_page - 1) * BOARD_PER_PAGE;
 
-    let board = db::tomato::get_leaderboard_page(pool, field, BOARD_PER_PAGE, offset).await?;
-    let caller_rank = db::tomato::get_user_rank(pool, caller_uid, field)
+    let board =
+        db::tomato::get_leaderboard_page(pool, scope_key, field, BOARD_PER_PAGE, offset).await?;
+    let caller_rank = db::tomato::get_user_rank(pool, scope_key, caller_uid, field)
         .await
         .ok()
         .flatten();
@@ -169,6 +173,9 @@ pub(super) async fn render_tomato_board<'a>(
         text(body),
     ];
 
+    let net_suffix = shared_network
+        .map(|n| format!(" · {n}"))
+        .unwrap_or_default();
     if let Some(ctrl) = controls {
         let all_fields = [
             TomatoStatField::TomatoesLanded,
@@ -237,14 +244,16 @@ pub(super) async fn render_tomato_board<'a>(
             make_share_button(ctrl.share_id, "Share Board")
         });
         children.push(button_row(btns));
-        children.push(text(
-            "-# Only you can see this menu · Menu expires after 2m.",
-        ));
+        children.push(text(format!(
+            "-# Only you can see this menu · Menu expires after 2m.{net_suffix}"
+        )));
     } else {
         let footer = match shared_by {
-            Some(who) => format!("-# Page {current_page} of {total_pages} · Shared by {who}"),
+            Some(who) => {
+                format!("-# Page {current_page} of {total_pages} · Shared by {who}{net_suffix}")
+            }
             None => format!(
-                "-# Page {current_page} of {total_pages} · Run `/tomatoleaderboard` to browse again."
+                "-# Page {current_page} of {total_pages} · Run `/tomatoleaderboard` to browse again.{net_suffix}"
             ),
         };
         children.push(text(footer));

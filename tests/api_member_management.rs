@@ -479,8 +479,10 @@ async fn member_directory_stats_csv_and_bulk_roles_rbac_and_validation() {
     wlm_discord_bot::db::notes::add_note(&pool, guild_id, 7001, 5001, "Mod", "Private context")
         .await
         .unwrap();
+    let scope_key = wlm_discord_bot::db::networks::guild_scope_key(guild_id);
     wlm_discord_bot::db::tomato::admin_adjust_coins(
         &pool,
+        &scope_key,
         7001,
         wlm_discord_bot::db::tomato::CoinAdjustMode::Set,
         320,
@@ -501,9 +503,10 @@ async fn member_directory_stats_csv_and_bulk_roles_rbac_and_validation() {
         .await
         .unwrap();
     assert_eq!(*note_counts.get(&7001).unwrap(), 1);
-    let tomato_briefs = wlm_discord_bot::db::tomato::get_all_member_tomato_briefs(&pool)
-        .await
-        .unwrap();
+    let tomato_briefs =
+        wlm_discord_bot::db::tomato::get_all_member_tomato_briefs(&pool, &scope_key, guild_id)
+            .await
+            .unwrap();
     assert_eq!(tomato_briefs.get(&7001).unwrap().coins, 320);
 
     let mod_cookie =

@@ -192,13 +192,14 @@ fn render_rush_card<'a>(
 /// Start a 45-second co-op Caprese Kitchen Rush in this channel for Tomato Coins & Fresh Basil!
 #[poise::command(slash_command, guild_only, user_cooldown = 180)]
 pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     let state = ctx.data();
     let pool = &state.pool;
 
-    if db::privacy::is_restricted_fail_closed(pool, ctx.author().id.get(), "game_participation")
+    if state
+        .is_privacy_restricted(gid, ctx.author().id.get(), "game_participation")
         .await
     {
         return reject_with_cooldown_refund(
@@ -208,7 +209,10 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await;
     }
 
-    if db::tomato::get_stats(pool, ctx.author().id.get())
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+
+    if db::tomato::get_stats(pool, scope_key, ctx.author().id.get())
         .await?
         .is_some_and(|s| s.opted_out)
     {
@@ -219,9 +223,14 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await;
     }
 
-    if let Some(guild_id) = ctx.guild_id()
-        && channel_busy_level(&state, ctx.cache(), guild_id, ctx.channel_id()).await
-            == ChannelBusyLevel::VeryBusy
+    if channel_busy_level(
+        &state,
+        ctx.cache(),
+        serenity::GuildId::new(gid),
+        ctx.channel_id(),
+    )
+    .await
+        == ChannelBusyLevel::VeryBusy
     {
         return reject_with_cooldown_refund(
             ctx,
@@ -231,10 +240,7 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
     }
 
     // Scope active lock and cooldown server-wide so hopping channels or threads cannot bypass it.
-    let scope_id = ctx
-        .guild_id()
-        .map(|g| g.get())
-        .unwrap_or_else(|| ctx.channel_id().get());
+    let scope_id = gid;
     let now_inst = Instant::now();
     let remaining_cd = state
         .caprese_channel_cooldowns
@@ -316,7 +322,10 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
         let uid = comp.user.id.get();
         if !verified_chefs.contains(&uid) {
-            if db::privacy::is_restricted_fail_closed(pool, uid, "game_participation").await {
+            if state
+                .is_privacy_restricted(gid, uid, "game_participation")
+                .await
+            {
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
@@ -325,7 +334,7 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
                 );
                 continue;
             }
-            let opted_out = db::tomato::get_stats(pool, uid)
+            let opted_out = db::tomato::get_stats(pool, scope_key, uid)
                 .await
                 .ok()
                 .flatten()
@@ -446,6 +455,7 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     let (payouts, settlement_err) = match db::tomato::record_caprese_rush_payouts(
         pool,
+        scope_key,
         &participants,
         plates,
         mvp_uid,

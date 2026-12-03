@@ -3,20 +3,23 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::error;
 
-use super::PrivacyResult;
+use super::{PrivacyResult, PrivacyScope};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MemberDataExport {
     pub exported_at: String,
     pub discord_user_id: String,
+    pub scope: String,
     pub sections: serde_json::Map<String, serde_json::Value>,
     pub warnings: Vec<String>,
 }
 
-async fn query_json_array(
+async fn query_json_array_with_bind(
     tx: &mut Transaction<'_, Postgres>,
     sql: &str,
     user_id: i64,
+    extra_i64: Option<i64>,
+    extra_str: Option<&str>,
     section_name: &str,
     warnings: &mut Vec<String>,
 ) -> serde_json::Value {
@@ -35,11 +38,30 @@ async fn query_json_array(
         return serde_json::Value::Array(vec![]);
     }
 
-    match sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
-        .bind(user_id)
-        .fetch_one(&mut **tx)
-        .await
-    {
+    let res = match (extra_i64, extra_str) {
+        (Some(gid), None) => {
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .bind(user_id)
+                .bind(gid)
+                .fetch_one(&mut **tx)
+                .await
+        }
+        (None, Some(sk)) => {
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .bind(user_id)
+                .bind(sk)
+                .fetch_one(&mut **tx)
+                .await
+        }
+        _ => {
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .bind(user_id)
+                .fetch_one(&mut **tx)
+                .await
+        }
+    };
+
+    match res {
         Ok(raw) => {
             let _ = sqlx::query("RELEASE SAVEPOINT sp_privacy_export")
                 .execute(&mut **tx)
@@ -79,11 +101,18 @@ async fn query_json_array(
     }
 }
 
-/// Export all personal data held about a Discord member across the platform (GDPR Art. 15 / Art. 20)
-/// inside a single `REPEATABLE READ READ ONLY` transaction for snapshot consistency.
-/// Deliberately omits internal staff-only fields (`internal_close_note`, `internal_note`,
-/// `admin_notes`, `completed_by`, `member_notes`).
+/// Export all personal data held about a Discord member across the platform (GDPR Art. 15 / Art. 20).
 pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<MemberDataExport> {
+    export_member_data_scoped(pool, user_id, &PrivacyScope::PlatformAll).await
+}
+
+/// Export personal data held about a Discord member under an explicit `PrivacyScope`
+/// (`PlatformAll` for member self-service across all servers, or `Guild` for single-guild DSRs).
+pub async fn export_member_data_scoped(
+    pool: &PgPool,
+    user_id: u64,
+    scope: &PrivacyScope,
+) -> PrivacyResult<MemberDataExport> {
     let uid = user_id as i64;
     let mut sections = serde_json::Map::new();
     let mut warnings = Vec::new();
@@ -93,12 +122,33 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
         .execute(&mut *tx)
         .await?;
 
-    let queries: &[(&str, &str)] = &[
+    let guild_filter = match scope {
+        PrivacyScope::PlatformAll => None,
+        PrivacyScope::Guild { guild_id, .. } => Some(*guild_id as i64),
+    };
+    let (tomato_scope_filter, privacy_scope_filter) = match scope {
+        PrivacyScope::PlatformAll => (None, None),
+        PrivacyScope::Guild {
+            tomato_scope_key,
+            privacy_scope_key,
+            ..
+        } => (
+            Some(tomato_scope_key.as_str()),
+            Some(privacy_scope_key.as_str()),
+        ),
+    };
+
+    // Per-guild tables: `(section_name, platform_sql, guild_sql)`
+    let guild_queries: &[(&str, &str, &str)] = &[
         (
             "levels_and_approval",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, xp, level, is_approved, last_xp_at, created_at, updated_at
                 FROM users WHERE user_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, xp, level, is_approved, last_xp_at, created_at, updated_at
+                FROM users WHERE user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -107,18 +157,29 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                 SELECT guild_id::text AS guild_id, level, coins_awarded, claimed_at
                 FROM level_coin_rewards_claimed WHERE user_id = $1 ORDER BY claimed_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, level, coins_awarded, claimed_at
+                FROM level_coin_rewards_claimed WHERE user_id = $1 AND guild_id = $2 ORDER BY claimed_at DESC
+            ) t",
         ),
         (
             "activity",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT message_count, created_at, updated_at
+                SELECT guild_id::text AS guild_id, message_count, created_at, updated_at
                 FROM activity WHERE user_id = $1
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, message_count, created_at, updated_at
+                FROM activity WHERE user_id = $1 AND guild_id = $2
             ) t",
         ),
         (
             "graduation_queue",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT added_at FROM graduation_queue WHERE user_id = $1
+                SELECT guild_id::text AS guild_id, added_at FROM graduation_queue WHERE user_id = $1
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, added_at FROM graduation_queue WHERE user_id = $1 AND guild_id = $2
             ) t",
         ),
         (
@@ -127,12 +188,20 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                 SELECT id, guild_id::text AS guild_id, warning_type, reason, is_active, resolved_at, created_at
                 FROM warnings WHERE user_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, warning_type, reason, is_active, resolved_at, created_at
+                FROM warnings WHERE user_id = $1 AND guild_id = $2 AND deleted_at IS NULL ORDER BY created_at DESC
+            ) t",
         ),
         (
             "moderation_history",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, action, reason, voided_at, void_reason, created_at
                 FROM moderation_logs WHERE target_user_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, action, reason, voided_at, void_reason, created_at
+                FROM moderation_logs WHERE target_user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -142,6 +211,11 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                        reviewer_reason, timeout_at, resolved_at, created_at
                 FROM moderation_appeals WHERE appellant_id = $1 ORDER BY created_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, case_id, action, reason, status,
+                       reviewer_reason, timeout_at, resolved_at, created_at
+                FROM moderation_appeals WHERE appellant_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+            ) t",
         ),
         (
             "temp_bans",
@@ -150,20 +224,21 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                        lifted_at, lifted_reason, created_at
                 FROM temp_bans WHERE user_id = $1 ORDER BY created_at DESC
             ) t",
-        ),
-        (
-            "tomato_game_stats",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, coins,
-                       daily_streak, best_daily_streak, duels_won, duels_lost, opted_out,
-                       basil_only, basil_given, basil_received, caprese_plated, created_at, updated_at
-                FROM tomato_stats WHERE user_id = $1
+                SELECT id, guild_id::text AS guild_id, case_id, reason, expires_at,
+                       lifted_at, lifted_reason, created_at
+                FROM temp_bans WHERE user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
             ) t",
         ),
         (
-            "tomato_game_inventory",
+            "tomato_splatted_states",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT item_name, quantity FROM tomato_inventory WHERE user_id = $1 ORDER BY item_name ASC
+                SELECT guild_id::text AS guild_id, splatted_until, updated_at
+                FROM tomato_splatted_states WHERE user_id = $1
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, splatted_until, updated_at
+                FROM tomato_splatted_states WHERE user_id = $1 AND guild_id = $2
             ) t",
         ),
         (
@@ -173,12 +248,21 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                        expires_at, source_rampage_id, created_at, updated_at
                 FROM goose_arsenal WHERE member_id = $1 ORDER BY expires_at ASC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, ammo_type, quantity, remaining_uses,
+                       expires_at, source_rampage_id, created_at, updated_at
+                FROM goose_arsenal WHERE member_id = $1 AND guild_id = $2 ORDER BY expires_at ASC
+            ) t",
         ),
         (
             "goose_activity",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, last_active_at, counted_for_recharge
                 FROM goose_activity WHERE user_id = $1 ORDER BY last_active_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, last_active_at, counted_for_recharge
+                FROM goose_activity WHERE user_id = $1 AND guild_id = $2 ORDER BY last_active_at DESC
             ) t",
         ),
         (
@@ -191,6 +275,14 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                 WHERE actor_id = $1 OR target_id = $1
                 ORDER BY created_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, rampage_id, guild_id::text AS guild_id, action_type,
+                       CASE WHEN actor_id = $1 THEN 'actor' ELSE 'target' END AS role,
+                       detail_json, created_at
+                FROM goose_actions
+                WHERE (actor_id = $1 OR target_id = $1) AND guild_id = $2
+                ORDER BY created_at DESC
+            ) t",
         ),
         (
             "qa_questions",
@@ -200,6 +292,12 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                        created_at, updated_at
                 FROM qa_questions WHERE author_id = $1 ORDER BY created_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, title, body, status, show_author_name,
+                       vote_score, answer_count, view_count, moderation_reason, close_reason,
+                       created_at, updated_at
+                FROM qa_questions WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+            ) t",
         ),
         (
             "qa_answers",
@@ -208,12 +306,21 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                        is_accepted, vote_score, source, moderation_reason, created_at, updated_at
                 FROM qa_answers WHERE author_id = $1 ORDER BY created_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, question_id, guild_id::text AS guild_id, body, status, show_author_name,
+                       is_accepted, vote_score, source, moderation_reason, created_at, updated_at
+                FROM qa_answers WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+            ) t",
         ),
         (
             "qa_votes",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT target_type, target_id, value, created_at
+                SELECT guild_id::text AS guild_id, target_type, target_id, value, created_at
                 FROM qa_votes WHERE voter_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, target_type, target_id, value, created_at
+                FROM qa_votes WHERE voter_id = $1 AND guild_id = $2 ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -221,6 +328,10 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, award_kind, target_id, xp_amount, created_at
                 FROM qa_xp_awards WHERE user_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, award_kind, target_id, xp_amount, created_at
+                FROM qa_xp_awards WHERE user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -230,12 +341,21 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                        vote_score, staff_response, created_at, updated_at
                 FROM suggestions WHERE author_id = $1 ORDER BY created_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, category, title, body, status, show_author_name,
+                       vote_score, staff_response, created_at, updated_at
+                FROM suggestions WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+            ) t",
         ),
         (
             "suggestion_votes",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT suggestion_id, value, created_at
+                SELECT guild_id::text AS guild_id, suggestion_id, value, created_at
                 FROM suggestion_votes WHERE voter_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, suggestion_id, value, created_at
+                FROM suggestion_votes WHERE voter_id = $1 AND guild_id = $2 ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -245,34 +365,34 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                        close_summary, created_at, updated_at
                 FROM ask_mod_threads WHERE author_id = $1 ORDER BY created_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, topic, subject, initial_message, status,
+                       close_summary, created_at, updated_at
+                FROM ask_mod_threads WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+            ) t",
         ),
         (
             "ask_a_mod_messages",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, inquiry_id, content, created_at, edited_at, deleted_at
+                SELECT id, guild_id::text AS guild_id, inquiry_id, content, created_at, edited_at, deleted_at
                 FROM ask_mod_messages WHERE author_id = $1 ORDER BY created_at ASC
             ) t",
-        ),
-        (
-            "processing_restrictions",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT restriction_type, reason, created_at, lifted_at
-                FROM processing_restrictions WHERE user_id = $1 ORDER BY created_at DESC
-            ) t",
-        ),
-        (
-            "privacy_consents",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT consent_type, source, granted_at, revoked_at
-                FROM privacy_consents WHERE user_id = $1 ORDER BY granted_at DESC
+                SELECT id, guild_id::text AS guild_id, inquiry_id, content, created_at, edited_at, deleted_at
+                FROM ask_mod_messages WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at ASC
             ) t",
         ),
         (
             "data_subject_requests",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, request_type, status, identity_verified, requester_notes,
+                SELECT id, guild_id::text AS guild_id, request_type, status, identity_verified, requester_notes,
                        completed_at, created_at, updated_at
                 FROM data_subject_requests WHERE discord_user_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, request_type, status, identity_verified, requester_notes,
+                       completed_at, created_at, updated_at
+                FROM data_subject_requests WHERE discord_user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -282,6 +402,11 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                        linked_at, verified_at, revoked_at, revocation_reason, updated_at
                 FROM donor_member_links WHERE member_id = $1 ORDER BY updated_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
+                       linked_at, verified_at, revoked_at, revocation_reason, updated_at
+                FROM donor_member_links WHERE member_id = $1 AND guild_id = $2 ORDER BY updated_at DESC
+            ) t",
         ),
         (
             "member_profiles",
@@ -290,12 +415,21 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                        timezone, birthday_month, birthday_day, avatar_url, created_at, updated_at
                 FROM member_profiles WHERE user_id = $1 ORDER BY updated_at DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, display_name, pronouns, bio, location,
+                       timezone, birthday_month, birthday_day, avatar_url, created_at, updated_at
+                FROM member_profiles WHERE user_id = $1 AND guild_id = $2 ORDER BY updated_at DESC
+            ) t",
         ),
         (
             "birthday_announcements",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, announced_date, announced_at
                 FROM birthday_announcement_log WHERE user_id = $1 ORDER BY announced_date DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, announced_date, announced_at
+                FROM birthday_announcement_log WHERE user_id = $1 AND guild_id = $2 ORDER BY announced_date DESC
             ) t",
         ),
         (
@@ -304,11 +438,83 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                 SELECT id, guild_id::text AS guild_id, amount, source, reason, created_at
                 FROM xp_ledger WHERE user_id = $1 ORDER BY created_at DESC, id DESC
             ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, amount, source, reason, created_at
+                FROM xp_ledger WHERE user_id = $1 AND guild_id = $2 ORDER BY created_at DESC, id DESC
+            ) t",
         ),
     ];
 
-    for &(name, sql) in queries {
-        let value = query_json_array(&mut tx, sql, uid, name, &mut warnings).await;
+    for &(name, sql_all, sql_guild) in guild_queries {
+        let sql = if guild_filter.is_some() {
+            sql_guild
+        } else {
+            sql_all
+        };
+        let value =
+            query_json_array_with_bind(&mut tx, sql, uid, guild_filter, None, name, &mut warnings)
+                .await;
+        sections.insert(name.to_string(), value);
+    }
+
+    // Scope-keyed tables (`tomato_stats`, `tomato_inventory`, `processing_restrictions`, `privacy_consents`)
+    let scope_queries: &[(&str, &str, &str, Option<&str>)] = &[
+        (
+            "tomato_game_stats",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT scope_key, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, coins,
+                       daily_streak, best_daily_streak, duels_won, duels_lost, opted_out,
+                       basil_only, basil_given, basil_received, caprese_plated, created_at, updated_at
+                FROM tomato_stats WHERE user_id = $1
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT scope_key, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, coins,
+                       daily_streak, best_daily_streak, duels_won, duels_lost, opted_out,
+                       basil_only, basil_given, basil_received, caprese_plated, created_at, updated_at
+                FROM tomato_stats WHERE user_id = $1 AND scope_key = $2
+            ) t",
+            tomato_scope_filter,
+        ),
+        (
+            "tomato_game_inventory",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT scope_key, item_name, quantity FROM tomato_inventory WHERE user_id = $1 ORDER BY scope_key ASC, item_name ASC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT scope_key, item_name, quantity FROM tomato_inventory WHERE user_id = $1 AND scope_key = $2 ORDER BY item_name ASC
+            ) t",
+            tomato_scope_filter,
+        ),
+        (
+            "processing_restrictions",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT scope_key, restriction_type, reason, created_at, lifted_at
+                FROM processing_restrictions WHERE user_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT scope_key, restriction_type, reason, created_at, lifted_at
+                FROM processing_restrictions WHERE user_id = $1 AND scope_key = $2 ORDER BY created_at DESC
+            ) t",
+            privacy_scope_filter,
+        ),
+        (
+            "privacy_consents",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT scope_key, consent_type, source, granted_at, revoked_at
+                FROM privacy_consents WHERE user_id = $1 ORDER BY granted_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT scope_key, consent_type, source, granted_at, revoked_at
+                FROM privacy_consents WHERE user_id = $1 AND scope_key = $2 ORDER BY granted_at DESC
+            ) t",
+            privacy_scope_filter,
+        ),
+    ];
+
+    for &(name, sql_all, sql_scoped, sk) in scope_queries {
+        let sql = if sk.is_some() { sql_scoped } else { sql_all };
+        let value =
+            query_json_array_with_bind(&mut tx, sql, uid, None, sk, name, &mut warnings).await;
         sections.insert(name.to_string(), value);
     }
 
@@ -317,6 +523,7 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
     Ok(MemberDataExport {
         exported_at: Utc::now().to_rfc3339(),
         discord_user_id: user_id.to_string(),
+        scope: scope.label().to_string(),
         sections,
         warnings,
     })

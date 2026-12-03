@@ -241,9 +241,14 @@ pub(super) async fn maybe_post_scheduled_sam_digest(
     };
 
     if cadence == "weekly"
-        && !db::jobs::is_due(&state.pool, JOB_WEEKLY_SAM_DIGEST, ChronoDuration::days(7))
-            .await
-            .unwrap_or(false)
+        && !db::jobs::is_due(
+            &state.pool,
+            guild_id.get(),
+            JOB_WEEKLY_SAM_DIGEST,
+            ChronoDuration::days(7),
+        )
+        .await
+        .unwrap_or(false)
     {
         return;
     }
@@ -262,7 +267,8 @@ pub(super) async fn maybe_post_scheduled_sam_digest(
     {
         Ok(_) => {
             if cadence == "weekly" {
-                let _ = db::jobs::record_run(&state.pool, JOB_WEEKLY_SAM_DIGEST).await;
+                let _ =
+                    db::jobs::record_run(&state.pool, guild_id.get(), JOB_WEEKLY_SAM_DIGEST).await;
             }
             info!(
                 channel_id = ch_id.get(),
@@ -345,6 +351,7 @@ pub async fn sam_digest(
         }
         db::settings::update_sam_digest_settings(pool, guild_id.get(), target_ch, &target_cadence)
             .await?;
+        ctx.data().invalidate_guild_config(guild_id.get());
         let _ = db::moderation::record_action(
             pool,
             guild_id.get(),

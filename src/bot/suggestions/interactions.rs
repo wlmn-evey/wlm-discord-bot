@@ -110,7 +110,7 @@ fn selected_string_value(comp: &ComponentInteraction) -> Option<&str> {
     }
 }
 
-fn caller_is_staff_mod(
+async fn caller_is_staff_mod(
     ctx: &serenity::Context,
     guild_id: GuildId,
     comp_member: Option<&serenity::Member>,
@@ -120,13 +120,14 @@ fn caller_is_staff_mod(
     if state.config.bot_owner_ids.contains(&user_id.get()) {
         return true;
     }
+    let gcfg = state.guild_config(guild_id.get()).await;
     if let Some(m) = comp_member {
-        return member_is_staff_moderator(&ctx.cache, guild_id, m, state);
+        return member_is_staff_moderator(&ctx.cache, guild_id, m, state, &gcfg);
     }
     ctx.cache
         .guild(guild_id)
         .and_then(|g| g.members.get(&user_id).cloned())
-        .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, &m, state))
+        .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, &m, state, &gcfg))
 }
 
 async fn render_detail_card(
@@ -672,7 +673,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
 
     // ── Staff mod-alert Approve / Reject buttons (`sug:mod:approve:<id>`) ───
     if let Some(rest) = cid.strip_prefix(MOD_ACTION_PREFIX) {
-        if !caller_is_staff_mod(ctx, guild_id, comp.member.as_deref(), comp.user.id, state) {
+        if !caller_is_staff_mod(ctx, guild_id, comp.member.as_deref(), comp.user.id, state).await {
             reply_comp_ephemeral(
                 &ctx.http,
                 comp,
@@ -905,7 +906,8 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
             return;
         };
         let _ = modal.defer_ephemeral(&ctx.http).await;
-        if !caller_is_staff_mod(ctx, guild_id, modal.member.as_deref(), modal.user.id, state) {
+        if !caller_is_staff_mod(ctx, guild_id, modal.member.as_deref(), modal.user.id, state).await
+        {
             edit_modal_deferred(
                 &ctx.http,
                 modal,

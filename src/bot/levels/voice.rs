@@ -86,7 +86,10 @@ async fn settle_session_intervals(
 
     let new_intervals = total_earned_intervals - session.intervals_awarded;
     // Fail-closed GDPR opt-out enforcement
-    if db::privacy::is_restricted_fail_closed(&state.pool, user_id, "xp_tracking").await {
+    if state
+        .is_privacy_restricted(guild_id.get(), user_id, "xp_tracking")
+        .await
+    {
         session.intervals_awarded = total_earned_intervals;
         return;
     }
@@ -353,7 +356,7 @@ pub async fn on_voice_state_update(
     let Some(guild_id) = new.guild_id.or_else(|| old.and_then(|o| o.guild_id)) else {
         return;
     };
-    if state.config.guild_id != Some(guild_id.get()) {
+    if !state.is_guild_allowed(guild_id.get()) {
         return;
     }
     let old_ch = old.and_then(|o| o.channel_id);
@@ -380,15 +383,19 @@ pub fn spawn_voice_xp_tick_task(state: AppState) {
                 }
                 _ = interval.tick() => {}
             }
-            if let (Some(gid), Some(handle)) = (state.config.guild_id, state.discord_handle().await)
-            {
-                reconcile_and_settle_voice_xp(
-                    &handle.http,
-                    &handle.cache,
-                    &state,
-                    GuildId::new(gid),
-                )
-                .await;
+            if let Some(handle) = state.discord_handle().await {
+                for gid in state.active_guild_ids().await {
+                    if state.shutdown.is_cancelled() {
+                        break;
+                    }
+                    reconcile_and_settle_voice_xp(
+                        &handle.http,
+                        &handle.cache,
+                        &state,
+                        GuildId::new(gid),
+                    )
+                    .await;
+                }
             }
         }
     });

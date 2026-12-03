@@ -65,7 +65,12 @@ pub fn spawn_goose_arsenal_cleanup_task(state: AppState) {
                             warn!(error = %err, "Failed to clean up expired Goose arsenal items");
                         }
                     }
-                    let _ = db::jobs::record_run(&state.pool, JOB_GOOSE_ARSENAL_CLEANUP).await;
+                    for gid in state.active_guild_ids().await {
+                        if state.shutdown.is_cancelled() {
+                            break;
+                        }
+                        let _ = db::jobs::record_run(&state.pool, gid, JOB_GOOSE_ARSENAL_CLEANUP).await;
+                    }
                 }
             }
         }
@@ -73,15 +78,26 @@ pub fn spawn_goose_arsenal_cleanup_task(state: AppState) {
 }
 
 pub async fn run_goose_rampage_tick(state: &AppState) {
-    let Some(guild_id) = state.config.guild_id else {
-        return;
-    };
     let Some(discord) = state.discord_handle().await else {
         return;
     };
 
-    let _guard = state.goose_lifecycle_lock.lock().await;
-    let _ = db::jobs::record_run(&state.pool, JOB_GOOSE_RAMPAGE).await;
+    for guild_id in state.active_guild_ids().await {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        run_goose_rampage_tick_for_guild(state, &discord, guild_id).await;
+    }
+}
+
+async fn run_goose_rampage_tick_for_guild(
+    state: &AppState,
+    discord: &DiscordHandle,
+    guild_id: u64,
+) {
+    let lock = state.goose_lifecycle_lock_for(guild_id);
+    let _guard = lock.lock().await;
+    let _ = db::jobs::record_run(&state.pool, guild_id, JOB_GOOSE_RAMPAGE).await;
 
     let settings = match db::goose::get_settings(&state.pool, guild_id).await {
         Ok(s) => s,
@@ -104,7 +120,7 @@ pub async fn run_goose_rampage_tick(state: &AppState) {
     // Goose never leaves an active rampage wedged or leaks its temporary Discord webhook.
     let now = Utc::now();
     if active.is_expired(now) {
-        handle_expired_rampage(state, &discord, guild_id, &active, &settings).await;
+        handle_expired_rampage(state, discord, guild_id, &active, &settings).await;
         return;
     }
 
@@ -116,7 +132,7 @@ pub async fn run_goose_rampage_tick(state: &AppState) {
         return;
     }
 
-    execute_scheduled_random_action(state, &discord, guild_id, &active, &settings).await;
+    execute_scheduled_random_action(state, discord, guild_id, &active, &settings).await;
 }
 
 async fn handle_expired_rampage(
@@ -217,11 +233,15 @@ pub async fn award_crew_ammo_drops(
     expiry_hours: i64,
     now: chrono::DateTime<Utc>,
 ) {
+    let scope_key = state.tomato_scope_key(guild_id).await;
     for &uid in crew_member_ids {
-        if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await {
+        if state
+            .is_privacy_restricted(guild_id, uid, "game_participation")
+            .await
+        {
             continue;
         }
-        let tomato_stats = match db::tomato::get_stats(&state.pool, uid).await {
+        let tomato_stats = match db::tomato::get_stats(&state.pool, &scope_key, uid).await {
             Ok(s) => s,
             Err(_) => continue,
         };
@@ -272,12 +292,16 @@ async fn resolve_random_action_target(
         return None;
     }
 
+    let scope_key = state.tomato_scope_key(guild_id).await;
     let mut eligible = Vec::new();
     for uid in candidates {
-        if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await {
+        if state
+            .is_privacy_restricted(guild_id, uid, "game_participation")
+            .await
+        {
             continue;
         }
-        let tomato_stats = match db::tomato::get_stats(&state.pool, uid).await {
+        let tomato_stats = match db::tomato::get_stats(&state.pool, &scope_key, uid).await {
             Ok(s) => s,
             Err(_) => continue, // Fail-closed on DB error so opted-out/cozy players aren't hit
         };

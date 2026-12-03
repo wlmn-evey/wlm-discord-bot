@@ -185,12 +185,7 @@ pub async fn kick_member(
 ) -> Result<Json<KickMemberResponse>, ApiError> {
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     let trimmed = payload.reason.trim();
     if trimmed.is_empty() {
         return Err(ApiError::new(
@@ -335,12 +330,7 @@ pub async fn ban_member(
 ) -> Result<Json<BanMemberResponse>, ApiError> {
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     let trimmed = payload.reason.trim();
     if trimmed.is_empty() {
         return Err(ApiError::new(
@@ -533,9 +523,16 @@ pub async fn ban_member(
             unban_failed = true;
         }
     }
-    // Revoke active dashboard/member sessions whenever the user remains banned (including failed softban unban).
+    // Revoke active dashboard/member access for THIS guild whenever the user remains banned.
     if !payload.softban || unban_failed {
-        let _ = db::sessions::revoke_all_user_sessions(&state.pool, target_id.get()).await;
+        let gcfg = state.guild_config(gid).await;
+        let _ = db::sessions::revoke_guild_user_sessions(
+            &state.pool,
+            gid,
+            gcfg.is_primary,
+            target_id.get(),
+        )
+        .await;
     }
 
     let purge_label = format_purge_window(payload.delete_message_seconds);
@@ -708,12 +705,7 @@ pub async fn unban_member(
 
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -806,7 +798,8 @@ pub async fn list_guild_bans(
     State(state): State<AppState>,
     Query(query): Query<BansListQuery>,
 ) -> Result<Json<GuildBansResponse>, ApiError> {
-    let (Some(gid), Some(handle)) = (state.config.guild_id, state.discord_handle().await) else {
+    let gid = staff.require_guild_id()?;
+    let Some(handle) = state.discord_handle().await else {
         return Ok(Json(GuildBansResponse {
             bot_connected: false,
             can_unban: false,

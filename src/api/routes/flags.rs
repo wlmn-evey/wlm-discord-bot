@@ -50,17 +50,11 @@ pub struct FlagMutationResponse {
 }
 
 pub async fn get_flags(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Query(query): Query<FlagsQuery>,
 ) -> Result<Json<FlagsResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Ok(Json(FlagsResponse {
-            active_count: 0,
-            total_count: 0,
-            warnings: vec![],
-        }));
-    };
+    let gid = staff.require_guild_id()?;
 
     let user_id = parse_optional_snowflake(query.user_id.as_deref(), "user_id")?;
     let channel_id = parse_optional_snowflake(query.channel_id.as_deref(), "channel_id")?;
@@ -136,7 +130,7 @@ pub async fn get_flags(
     .await
     .map_err(|err| internal_db_error("list_warnings_filtered", err))?;
 
-    let warnings = enrich_warning_rows(&state, rows).await;
+    let warnings = enrich_warning_rows(&state, gid, rows).await;
     Ok(Json(FlagsResponse {
         active_count,
         total_count,
@@ -184,12 +178,7 @@ pub async fn resolve_flag(
     AxumPath(flag_id): AxumPath<i64>,
     body: Bytes,
 ) -> Result<Json<FlagMutationResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
 
     let payload: ResolveFlagRequest = if body.is_empty() {
         ResolveFlagRequest::default()
@@ -300,12 +289,7 @@ pub async fn reopen_flag(
     State(state): State<AppState>,
     AxumPath(flag_id): AxumPath<i64>,
 ) -> Result<Json<FlagMutationResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
 
     let existing = db::warnings::get_warning_by_id(&state.pool, gid, flag_id)
         .await
@@ -392,12 +376,7 @@ pub async fn delete_flag(
     State(state): State<AppState>,
     AxumPath(flag_id): AxumPath<i64>,
 ) -> Result<Json<FlagMutationResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
 
     let existing = db::warnings::get_warning_by_id(&state.pool, gid, flag_id)
         .await

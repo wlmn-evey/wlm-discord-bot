@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   CheckCircleIcon,
   ClockIcon,
   ScaleIcon,
   ShieldExclamationIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, apiUrl } from '../api';
+import { apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
 import TimeDisplay from '../components/TimeDisplay';
 import { BrandBadge } from '../components/BrandLogo';
+import MemberServerPicker from '../components/MemberServerPicker';
 import { humanizeAction } from '../utils/format';
 
 const APPEAL_BADGES = {
@@ -28,6 +29,8 @@ const AUTH_ERROR_MESSAGES = {
 
 export default function MemberAppeals() {
   const toast = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedGuildId = searchParams.get('guild_id') || null;
   const [loading, setLoading] = useState(true);
   const [member, setMember] = useState(null);
   const [data, setData] = useState(null);
@@ -39,6 +42,17 @@ export default function MemberAppeals() {
   const [selectedCase, setSelectedCase] = useState(null);
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const handleSelectGuild = useCallback(
+    (gid, _guild, opts = {}) => {
+      const next = new URLSearchParams(searchParams);
+      if (gid) next.set('guild_id', gid);
+      else next.delete('guild_id');
+      setSearchParams(next, { replace: Boolean(opts.replace) });
+      setSelectedCase(null);
+    },
+    [searchParams, setSearchParams]
+  );
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -67,9 +81,15 @@ export default function MemberAppeals() {
       setError(null);
     }
     try {
-      const me = await apiFetch('/api/member/me', { suppressUnauthorized: true });
+      const me = await apiFetch('/api/member/me', {
+        suppressUnauthorized: true,
+        guildId: selectedGuildId,
+      });
       setMember(me);
-      const res = await apiFetch('/api/member/appeals', { suppressUnauthorized: true });
+      const res = await apiFetch('/api/member/appeals', {
+        suppressUnauthorized: true,
+        guildId: selectedGuildId,
+      });
       setData(res);
       setError(null);
     } catch (err) {
@@ -83,7 +103,7 @@ export default function MemberAppeals() {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [resetSessionState, toast]);
+  }, [selectedGuildId, resetSessionState, toast]);
 
   useEffect(() => {
     document.title = 'Moderation Appeals · WLM Community';
@@ -102,6 +122,7 @@ export default function MemberAppeals() {
       await apiFetch('/api/member/appeals', {
         method: 'POST',
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
         body: JSON.stringify({
           case_id: selectedCase.id,
           reason: reason.trim(),
@@ -146,14 +167,20 @@ export default function MemberAppeals() {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
           <div className="flex items-center gap-4">
-            <Link to="/privacy" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/privacy', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               My Privacy Settings
             </Link>
-            <Link to="/privacy/request" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/privacy/request', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               Data Request Form
             </Link>
           </div>
         </div>
+
+        <MemberServerPicker
+          enabled={Boolean(member)}
+          selectedGuildId={selectedGuildId}
+          onSelectGuild={handleSelectGuild}
+        />
 
         <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -203,7 +230,11 @@ export default function MemberAppeals() {
                 This portal works even if you were kicked or banned from the server. Appeals are always reviewed by a different moderator within 72 hours.
               </p>
               <a
-                href={apiUrl('/api/auth/login?mode=member&return_to=/appeals')}
+                href={apiUrl(
+                  `/api/auth/login?mode=member&return_to=${encodeURIComponent(
+                    withGuildQuery('/appeals', selectedGuildId)
+                  )}`
+                )}
                 className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white transition"
               >
                 Sign in with Discord

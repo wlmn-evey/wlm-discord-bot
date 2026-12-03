@@ -75,9 +75,20 @@ pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(());
+    };
+
     ctx.defer_ephemeral().await?;
     let triggered_by = format!("discord:{}", ctx.author().name);
-    let res = run_sam_appraisal(ctx.http(), ctx.cache(), &ctx.data(), &triggered_by).await;
+    let res = run_sam_appraisal(
+        ctx.http(),
+        ctx.cache(),
+        &ctx.data(),
+        guild_id,
+        &triggered_by,
+    )
+    .await;
     ctx.say(format_sam_run_result(res, false)).await?;
     Ok(())
 }

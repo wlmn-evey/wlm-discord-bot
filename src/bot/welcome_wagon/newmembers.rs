@@ -14,15 +14,13 @@ use crate::bot::ui::{
     update_v2_component,
 };
 use crate::bot::{BotContext, BotError};
-use crate::db;
 
-use super::commands::resolve_celebration_channel;
 use super::newmembers_actions::{execute_quick_graduate_batch, load_new_member_entries};
 use super::newmembers_render::{
     FIELD_GRAD_ANNOUNCE, FIELD_GRAD_DM, FIELD_GRAD_NOTE, FIELD_GRAD_USERS, NewMemberSort,
     NewMembersControls, build_quick_graduate_modal, render_newmembers_card,
 };
-use super::{has_welcome_wagon_permission, member_has_welcome_wagon_permission};
+use super::{has_welcome_wagon_permission, member_has_welcome_wagon_permission_with_config};
 
 const NEW_MEMBERS_IDLE_SECS: u64 = 120;
 const GRAD_MODAL_WAIT_SECS: u64 = 120;
@@ -54,11 +52,15 @@ pub async fn newmembers(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-    let Some(new_in_town_id) = ctx.data().config.welcome_new_in_town_role_id else {
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let Some(new_in_town_id) = gcfg
+        .welcome_new_in_town_role_id
+        .filter(|_| gcfg.welcome_wagon_ready())
+    else {
         ctx.send(
             poise::CreateReply::default()
                 .content(
-                    "The New In Town role isn't set up yet. Ask an admin to configure it first.",
+                    "Welcome Wagon isn't configured for this server yet. Ask an admin to enable it and set the Welcome Wagon and New In Town roles in the Staff Dashboard.",
                 )
                 .ephemeral(true),
         )
@@ -68,17 +70,8 @@ pub async fn newmembers(
 
     ctx.defer_ephemeral().await?;
 
-    let settings = db::settings::get_guild_settings(&ctx.data().pool, guild_id.get())
-        .await
-        .ok()
-        .flatten();
-    let threshold = settings
-        .as_ref()
-        .and_then(|s| s.welcome_graduation_threshold)
-        .unwrap_or(ctx.data().config.welcome_graduation_threshold);
-    let default_celeb_ch = resolve_celebration_channel(&ctx.data(), guild_id)
-        .await
-        .map(|c| c.get());
+    let threshold = gcfg.welcome_graduation_threshold;
+    let default_celeb_ch = gcfg.welcome_celebration_channel_id.filter(|&id| id > 0);
 
     let role_id = RoleId::new(new_in_town_id);
     let mut enriched =
@@ -164,11 +157,18 @@ pub async fn newmembers(
                     );
                     continue;
                 }
+                let current_gcfg = state.guild_config(guild_id.get()).await;
                 let still_allowed = comp.guild_id == Some(guild_id)
                     && resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref())
                         .await
                         .is_some_and(|m| {
-                            member_has_welcome_wagon_permission(ctx.cache(), guild_id, &m, &state)
+                            member_has_welcome_wagon_permission_with_config(
+                                ctx.cache(),
+                                guild_id,
+                                &m,
+                                &state,
+                                &current_gcfg,
+                            )
                         });
                 if !still_allowed {
                     notice(
@@ -245,12 +245,19 @@ pub async fn newmembers(
                 if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
                     continue;
                 }
+                let current_gcfg = state.guild_config(guild_id.get()).await;
                 let live_actor =
                     resolve_live_member(ctx, guild_id, caller_id, modal_sub.member.as_deref())
                         .await;
                 let Some(actor) = live_actor
                     .filter(|m| {
-                        member_has_welcome_wagon_permission(ctx.cache(), guild_id, m, &state)
+                        member_has_welcome_wagon_permission_with_config(
+                            ctx.cache(),
+                            guild_id,
+                            m,
+                            &state,
+                            &current_gcfg,
+                        )
                     })
                     .filter(|_| modal_sub.guild_id == Some(guild_id))
                 else {
@@ -310,6 +317,7 @@ pub async fn newmembers(
         }
     }
 
+    let exit_gcfg = state.guild_config(guild_id.get()).await;
     let still_allowed_on_exit = !revoked
         && (state.config.bot_owner_ids.contains(&caller_id.get())
             || ctx
@@ -317,7 +325,13 @@ pub async fn newmembers(
                 .guild(guild_id)
                 .and_then(|g| g.members.get(&caller_id).cloned())
                 .is_some_and(|m| {
-                    member_has_welcome_wagon_permission(ctx.cache(), guild_id, &m, &state)
+                    member_has_welcome_wagon_permission_with_config(
+                        ctx.cache(),
+                        guild_id,
+                        &m,
+                        &state,
+                        &exit_gcfg,
+                    )
                 }));
 
     if !still_allowed_on_exit {

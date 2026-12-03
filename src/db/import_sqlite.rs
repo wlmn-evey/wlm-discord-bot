@@ -105,12 +105,42 @@ async fn pg_table_columns(
     Ok(rows.into_iter().map(|(c,)| c).collect())
 }
 
+async fn infer_sqlite_legacy_guild_id(
+    sqlite_pool: &SqlitePool,
+    existing_tables: &HashSet<String>,
+) -> i64 {
+    for table in [
+        "guild_settings",
+        "users",
+        "member_notes",
+        "warnings",
+        "moderation_logs",
+        "qa_settings",
+    ] {
+        if !existing_tables.contains(table) {
+            continue;
+        }
+        let sql = format!(
+            "SELECT guild_id FROM \"{table}\" WHERE guild_id > 0 ORDER BY guild_id ASC LIMIT 1"
+        );
+        if let Ok(Some((gid,))) = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql))
+            .fetch_optional(sqlite_pool)
+            .await
+            && gid > 0
+        {
+            return gid;
+        }
+    }
+    0
+}
+
 /// Losslessly import all application data from a legacy SQLite `bot.db` into an already-migrated
 /// PostgreSQL database inside a single transaction.
 ///
 /// - Idempotent (`ON CONFLICT DO NOTHING`)
 /// - Handles older pre-Q&A / pre-Busy-Awareness SQLite databases by intersecting columns
 /// - Converts SQLite 0/1 integer flags to native PostgreSQL `BOOLEAN`
+/// - Backfills `guild_id` and `scope_key` for newly guild/network-scoped tables from the legacy guild
 /// - Resets every `BIGSERIAL` sequence (`setval`) so future inserts never collide with imported IDs
 /// - Intentionally skips `sessions` so staff sign in cleanly on PostgreSQL
 pub async fn import_sqlite_into_postgres(
@@ -131,8 +161,24 @@ pub async fn import_sqlite_into_postgres(
         .with_context(|| format!("failed to open SQLite file {}", sqlite_path.display()))?;
 
     let existing_sqlite_tables = sqlite_existing_tables(&sqlite_pool).await?;
+    let legacy_guild_id = infer_sqlite_legacy_guild_id(&sqlite_pool, &existing_sqlite_tables).await;
+    let legacy_scope_key = format!("guild:{legacy_guild_id}");
     let mut pg_tx = pg_pool.begin().await?;
     let mut summary = ImportSummary::default();
+
+    if legacy_guild_id > 0 {
+        sqlx::query(
+            r#"
+            INSERT INTO guilds (guild_id, is_active, is_primary)
+            VALUES ($1, TRUE, NOT EXISTS (SELECT 1 FROM guilds WHERE is_primary = TRUE))
+            ON CONFLICT (guild_id) DO NOTHING
+            "#,
+        )
+        .bind(legacy_guild_id)
+        .execute(&mut *pg_tx)
+        .await
+        .context("failed registering imported legacy guild")?;
+    }
 
     for &(table, has_serial_id) in IMPORT_TABLES {
         if !existing_sqlite_tables.contains(table) {
@@ -149,12 +195,35 @@ pub async fn import_sqlite_into_postgres(
             continue;
         }
 
-        let col_list = common_cols
+        let inject_guild_id = pg_cols.contains("guild_id")
+            && !common_cols.iter().any(|c| c == "guild_id")
+            && matches!(
+                table,
+                "activity" | "graduation_queue" | "scheduled_job_runs"
+            );
+        let inject_scope_key = pg_cols.contains("scope_key")
+            && !common_cols.iter().any(|c| c == "scope_key")
+            && matches!(table, "tomato_stats" | "tomato_inventory");
+
+        let select_col_list = common_cols
             .iter()
             .map(|c| format!("\"{c}\""))
             .collect::<Vec<_>>()
             .join(", ");
-        let select_sql = format!("SELECT {col_list} FROM \"{table}\"");
+        let mut insert_cols = common_cols.clone();
+        if inject_guild_id {
+            insert_cols.push("guild_id".to_string());
+        }
+        if inject_scope_key {
+            insert_cols.push("scope_key".to_string());
+        }
+        let insert_col_list = insert_cols
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let select_sql = format!("SELECT {select_col_list} FROM \"{table}\"");
         let rows = sqlx::query(sqlx::AssertSqlSafe(select_sql))
             .fetch_all(&sqlite_pool)
             .await
@@ -162,8 +231,9 @@ pub async fn import_sqlite_into_postgres(
 
         let mut inserted_for_table = 0u64;
         for row in rows {
-            let mut qb: sqlx::QueryBuilder<sqlx::Postgres> =
-                sqlx::QueryBuilder::new(format!("INSERT INTO \"{table}\" ({col_list}) VALUES ("));
+            let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(format!(
+                "INSERT INTO \"{table}\" ({insert_col_list}) VALUES ("
+            ));
             let mut sep = qb.separated(", ");
             for (idx, col_name) in common_cols.iter().enumerate() {
                 let raw = row.try_get_raw(idx)?;
@@ -201,6 +271,12 @@ pub async fn import_sqlite_into_postgres(
                         }
                     };
                 }
+            }
+            if inject_guild_id {
+                sep.push_bind(legacy_guild_id);
+            }
+            if inject_scope_key {
+                sep.push_bind(legacy_scope_key.clone());
             }
             sep.push_unseparated(") ON CONFLICT DO NOTHING");
 

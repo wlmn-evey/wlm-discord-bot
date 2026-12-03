@@ -20,6 +20,7 @@ mod members;
 mod moderation;
 mod moderation_extended;
 mod overview;
+mod owner;
 mod privacy;
 mod public_qa;
 mod qa;
@@ -37,7 +38,6 @@ use axum::http::StatusCode;
 use tracing::error;
 
 use crate::api::auth::ApiError;
-use crate::db;
 use crate::serde_snowflake::parse_snowflake;
 use crate::state::AppState;
 
@@ -160,6 +160,13 @@ pub use moderation_extended::{
 pub use overview::{
     GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse,
     ScheduledJobStatusDto, get_guild_metadata, get_overview,
+};
+pub use owner::{
+    DeleteNetworkResponse, OwnerGuildDto, OwnerGuildsResponse, OwnerNetworkDto,
+    OwnerNetworksResponse, SetGuildNetworkRequest, SetGuildNetworkResponse,
+    SetPrimaryGuildResponse, action_owner_sync_commands, create_owner_network,
+    delete_owner_network, list_owner_guilds, list_owner_networks, set_owner_guild_network,
+    set_owner_primary_guild, update_owner_network,
 };
 pub use privacy::{
     AdminDsrArchiveResponse, AdminDsrDetailResponse, AdminDsrListItemDto, AdminDsrListQuery,
@@ -291,10 +298,8 @@ pub(super) fn validate_snowflake_vec(
 }
 
 pub(super) async fn resolve_graduation_threshold(state: &AppState, guild_id: u64) -> i64 {
-    db::settings::get_guild_settings(&state.pool, guild_id)
+    state
+        .guild_config(guild_id)
         .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.welcome_graduation_threshold)
-        .unwrap_or(state.config.welcome_graduation_threshold)
+        .welcome_graduation_threshold
 }

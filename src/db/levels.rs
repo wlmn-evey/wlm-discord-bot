@@ -630,21 +630,26 @@ pub async fn claim_level_bonus_coins(
         return Ok(false);
     }
 
-    sqlx::query("INSERT INTO tomato_stats (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
-        .bind(user_id as i64)
-        .execute(&mut *tx)
-        .await?;
+    let scope_key = crate::db::networks::resolve_tomato_scope_key(pool, guild_id).await?;
+    sqlx::query(
+        "INSERT INTO tomato_stats (scope_key, user_id) VALUES ($1, $2) ON CONFLICT (scope_key, user_id) DO NOTHING",
+    )
+    .bind(&scope_key)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query(
         r#"
         UPDATE tomato_stats
         SET coins = LEAST(coins + $1, $2),
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE scope_key = $3 AND user_id = $4
         "#,
     )
     .bind(bonus_coins)
     .bind(crate::db::tomato::MAX_TOMATO_COINS)
+    .bind(&scope_key)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;

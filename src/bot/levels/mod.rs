@@ -69,10 +69,12 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     let Some(guild_id) = message.guild_id else {
         return;
     };
-    if state.config.guild_id != Some(guild_id.get()) {
+    let gid = guild_id.get();
+    if !state.is_guild_allowed(gid) {
         return;
     }
-    if state.config.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+    let gcfg = state.guild_config(gid).await;
+    if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
         return;
     }
 
@@ -109,7 +111,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     let cooldown_secs = xp_cfg.message_cooldown_seconds.max(1) as u64;
     let cooldown_dur = Duration::from_secs(cooldown_secs);
 
-    if let Some(last) = state.xp_cooldowns.get(&uid)
+    if let Some(last) = state.xp_cooldowns.get(&(gid, uid))
         && now_inst.duration_since(*last) < cooldown_dur
     {
         return;
@@ -146,7 +148,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     }
 
     // Fail-closed GDPR opt-out enforcement: skip XP tracking when the user has opted out.
-    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "xp_tracking").await {
+    if state.is_privacy_restricted(gid, uid, "xp_tracking").await {
         return;
     }
 
@@ -192,7 +194,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     };
 
     if outcome.awarded {
-        state.xp_cooldowns.insert(uid, now_inst);
+        state.xp_cooldowns.insert((gid, uid), now_inst);
     }
 
     if !outcome.leveled_up() {
@@ -458,7 +460,7 @@ pub(crate) async fn show_rank_for_member(
         .await
         .ok()
         .flatten();
-    let msg_count = db::activity::get_message_count(pool, target_id)
+    let msg_count = db::activity::get_message_count(pool, guild_id.get(), target_id)
         .await
         .unwrap_or(0);
     let rewards = db::levels::list_level_role_rewards(pool, guild_id.get())
@@ -487,7 +489,8 @@ pub(crate) async fn show_rank_for_member(
     };
 
     let next_reward = rewards.into_iter().find(|r| r.level > level);
-    let xp_opted_out = db::privacy::is_restricted(pool, target_id, "xp_tracking")
+    let privacy_scope = ctx.data().privacy_scope_key(guild_id.get()).await;
+    let xp_opted_out = db::privacy::is_restricted(pool, &privacy_scope, target_id, "xp_tracking")
         .await
         .unwrap_or(false);
     let xp_cfg = db::xp_ledger::get_xp_settings(pool, guild_id.get())

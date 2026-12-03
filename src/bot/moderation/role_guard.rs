@@ -4,6 +4,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{Guild, Permissions, Role, RoleId, UserId};
 
 use crate::config::AppConfig;
+use crate::db::guilds::ResolvedGuildConfig;
 
 pub type RoleRank = (i16, Reverse<u64>);
 
@@ -20,29 +21,33 @@ pub fn privileged_role_permissions() -> Permissions {
 }
 
 /// Whether assigning or removing `role_id` grants/revokes elevated staff or moderation authority.
-pub fn is_privileged_or_staff_role(role_id: u64, perms: Permissions, config: &AppConfig) -> bool {
+pub fn is_privileged_or_staff_role(
+    role_id: u64,
+    perms: Permissions,
+    gcfg: &ResolvedGuildConfig,
+) -> bool {
     perms.intersects(privileged_role_permissions())
-        || config.flag_moderator_role_ids.contains(&role_id)
-        || config.welcome_wagon_role_id == Some(role_id)
+        || gcfg.flag_moderator_role_ids.contains(&role_id)
+        || gcfg.welcome_wagon_role_id == Some(role_id)
 }
 
 /// Optional semantic tag for well-known configured server roles.
 pub fn role_staff_tag(
     role_id: u64,
     splatted_role_id: Option<u64>,
-    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
 ) -> Option<&'static str> {
     if splatted_role_id == Some(role_id) {
         Some("splatted")
-    } else if config.flag_moderator_role_ids.contains(&role_id) {
+    } else if gcfg.flag_moderator_role_ids.contains(&role_id) {
         Some("moderator")
-    } else if config.welcome_wagon_role_id == Some(role_id) {
+    } else if gcfg.welcome_wagon_role_id == Some(role_id) {
         Some("welcome_wagon")
-    } else if config.approval_member_role_id == Some(role_id) {
+    } else if gcfg.approval_member_role_id == Some(role_id) {
         Some("member")
-    } else if config.welcome_new_in_town_role_id == Some(role_id) {
+    } else if gcfg.welcome_new_in_town_role_id == Some(role_id) {
         Some("new_in_town")
-    } else if config.approval_unapproved_role_id == Some(role_id) {
+    } else if gcfg.approval_unapproved_role_id == Some(role_id) {
         Some("unapproved")
     } else {
         None
@@ -79,7 +84,7 @@ pub struct RoleChangeCheckInput {
 /// Pure, unit-testable safety check for adding or removing a single role on a member.
 pub fn evaluate_role_change_permission(
     input: &RoleChangeCheckInput,
-    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
 ) -> Result<(), &'static str> {
     if input.role_id == input.guild_id {
         return Err("Cannot add or remove the @everyone role.");
@@ -111,7 +116,7 @@ pub fn evaluate_role_change_permission(
         }
     }
 
-    if is_privileged_or_staff_role(input.role_id, input.role_permissions, config)
+    if is_privileged_or_staff_role(input.role_id, input.role_permissions, gcfg)
         && !(input.actor_is_admin || input.actor_is_owner_or_bot_owner)
     {
         return Err("Only Server Admins can assign or remove privileged or staff roles.");
@@ -131,6 +136,7 @@ pub fn evaluate_role_in_guild(
     role: &Role,
     splatted_role_id: Option<u64>,
     config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
 ) -> Result<(), &'static str> {
     let bot_top_rank = guild
         .members
@@ -172,22 +178,63 @@ pub fn evaluate_role_in_guild(
             actor_is_owner_or_bot_owner,
             actor_has_manage_roles,
         },
-        config,
+        gcfg,
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::HashSet;
 
     use super::*;
 
-    fn test_config() -> AppConfig {
-        let mut env = HashMap::new();
-        env.insert("GUILD_ID".into(), "100".into());
-        env.insert("FLAG_MODERATOR_ROLE_IDS".into(), "500".into());
-        env.insert("WELCOME_WAGON_ROLE_ID".into(), "501".into());
-        AppConfig::from_map(&env)
+    fn test_guild_config() -> ResolvedGuildConfig {
+        ResolvedGuildConfig {
+            guild_id: 100,
+            guild_name: None,
+            icon_hash: None,
+            is_active: true,
+            is_primary: true,
+            setup_completed_at: None,
+            network_id: None,
+            network_slug: None,
+            network_name: None,
+            tomato_scope_key: "guild:100".to_string(),
+            privacy_scope_key: "guild:100".to_string(),
+            share_tomato_economy: false,
+            share_privacy_preferences: false,
+            share_givebutter_supporters: true,
+            approval_enabled: false,
+            approval_waiting_room_channel_id: None,
+            approval_unapproved_role_id: None,
+            approval_member_role_id: None,
+            pronoun_regex: crate::config::DEFAULT_PRONOUN_REGEX.to_string(),
+            pronoun_format_hint: None,
+            welcome_wagon_enabled: true,
+            welcome_wagon_role_id: Some(501),
+            welcome_new_in_town_role_id: None,
+            welcome_wagon_report_channel_id: None,
+            welcome_celebration_channel_id: None,
+            welcome_graduation_threshold: 50,
+            flag_moderator_role_ids: HashSet::from([500]),
+            flag_notify_user_ids: Vec::new(),
+            mod_log_channel_id: None,
+            flag_alert_channel_id: None,
+            level_up_channel_id: None,
+            level_up_announcements: true,
+            level_up_overflow_only: false,
+            sam_excluded_channel_ids: HashSet::new(),
+            sam_excluded_category_ids: HashSet::new(),
+            sam_report_channel_id: None,
+            sam_digest_cadence: "off".to_string(),
+            xp_excluded_channel_ids: HashSet::new(),
+            xp_excluded_category_ids: HashSet::new(),
+            tomato_splatted_role_id: None,
+            tomato_splatted_role_disabled: false,
+            busy_mode: "balanced".to_string(),
+            busy_exempt_channel_ids: HashSet::new(),
+            busy_exempt_category_ids: HashSet::new(),
+        }
     }
 
     fn base_input() -> RoleChangeCheckInput {
@@ -208,66 +255,66 @@ mod tests {
 
     #[test]
     fn moderator_with_manage_roles_can_toggle_regular_role_below_them() {
-        let cfg = test_config();
-        assert!(evaluate_role_change_permission(&base_input(), &cfg).is_ok());
+        let gcfg = test_guild_config();
+        assert!(evaluate_role_change_permission(&base_input(), &gcfg).is_ok());
     }
 
     #[test]
     fn rejects_everyone_managed_and_splatted_roles() {
-        let cfg = test_config();
+        let gcfg = test_guild_config();
 
         let mut everyone = base_input();
         everyone.role_id = 100;
-        assert!(evaluate_role_change_permission(&everyone, &cfg).is_err());
+        assert!(evaluate_role_change_permission(&everyone, &gcfg).is_err());
 
         let mut managed = base_input();
         managed.role_managed = true;
-        assert!(evaluate_role_change_permission(&managed, &cfg).is_err());
+        assert!(evaluate_role_change_permission(&managed, &gcfg).is_err());
 
         let mut splatted = base_input();
         splatted.role_id = 900;
-        assert!(evaluate_role_change_permission(&splatted, &cfg).is_err());
+        assert!(evaluate_role_change_permission(&splatted, &gcfg).is_err());
     }
 
     #[test]
     fn enforces_bot_and_actor_role_hierarchy() {
-        let cfg = test_config();
+        let gcfg = test_guild_config();
 
         let mut above_bot = base_input();
         above_bot.role_position = 20;
         above_bot.role_id = 5; // Lower ID wins tie in Discord
-        assert!(evaluate_role_change_permission(&above_bot, &cfg).is_err());
+        assert!(evaluate_role_change_permission(&above_bot, &gcfg).is_err());
 
         let mut above_actor = base_input();
         above_actor.role_position = 15;
         above_actor.role_id = 15;
-        assert!(evaluate_role_change_permission(&above_actor, &cfg).is_err());
+        assert!(evaluate_role_change_permission(&above_actor, &gcfg).is_err());
     }
 
     #[test]
     fn restricts_privileged_and_staff_roles_to_admins() {
-        let cfg = test_config();
+        let gcfg = test_guild_config();
 
         // Configured Moderator role rejected for non-admin mod
         let mut mod_role = base_input();
         mod_role.role_id = 500;
-        assert!(evaluate_role_change_permission(&mod_role, &cfg).is_err());
+        assert!(evaluate_role_change_permission(&mod_role, &gcfg).is_err());
 
         // Configured Welcome Wagon role rejected for non-admin mod
         let mut ww_role = base_input();
         ww_role.role_id = 501;
-        assert!(evaluate_role_change_permission(&ww_role, &cfg).is_err());
+        assert!(evaluate_role_change_permission(&ww_role, &gcfg).is_err());
 
         // Role with BAN_MEMBERS rejected for non-admin mod
         let mut ban_role = base_input();
         ban_role.role_permissions = Permissions::BAN_MEMBERS;
-        assert!(evaluate_role_change_permission(&ban_role, &cfg).is_err());
+        assert!(evaluate_role_change_permission(&ban_role, &gcfg).is_err());
 
         // Admin above the role succeeds
         ban_role.actor_is_admin = true;
-        assert!(evaluate_role_change_permission(&ban_role, &cfg).is_ok());
+        assert!(evaluate_role_change_permission(&ban_role, &gcfg).is_ok());
 
         mod_role.actor_is_admin = true;
-        assert!(evaluate_role_change_permission(&mod_role, &cfg).is_ok());
+        assert!(evaluate_role_change_permission(&mod_role, &gcfg).is_ok());
     }
 }

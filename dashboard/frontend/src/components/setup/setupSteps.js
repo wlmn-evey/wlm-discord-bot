@@ -101,10 +101,17 @@ export function evaluateStepReadiness(stepId, form, config, guildMeta) {
   const perm = (cid) => guildMeta.channelPermissionStatus(cid);
 
   if (stepId === 'onboarding') {
-    if (!config?.approval_waiting_room_channel_id) {
-      return { status: 'attention', label: 'Waiting room not linked' };
+    if (!form.approval_enabled) {
+      return { status: 'optional', label: 'Off (opt-in)' };
     }
-    const p = perm(config.approval_waiting_room_channel_id);
+    if (
+      !form.approval_waiting_room_channel_id ||
+      !form.approval_unapproved_role_id ||
+      !form.approval_member_role_id
+    ) {
+      return { status: 'attention', label: 'Finish role/channel' };
+    }
+    const p = perm(form.approval_waiting_room_channel_id);
     if (p === 'missing_view' || p === 'missing_send' || p === 'missing') {
       return { status: 'attention', label: 'Check bot permissions' };
     }
@@ -112,6 +119,12 @@ export function evaluateStepReadiness(stepId, form, config, guildMeta) {
   }
 
   if (stepId === 'welcome') {
+    if (!form.welcome_wagon_enabled) {
+      return { status: 'optional', label: 'Off (opt-in)' };
+    }
+    if (!form.welcome_wagon_role_id || !form.welcome_new_in_town_role_id) {
+      return { status: 'attention', label: 'Pick WW roles' };
+    }
     const reportPerm = perm(form.welcome_wagon_report_channel_id);
     const celebPerm = perm(form.welcome_celebration_channel_id);
     if (

@@ -49,20 +49,15 @@ pub async fn approve_member_api(
 
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
-    let (Some(unapproved_id), Some(member_id), Some(_nit_id)) = (
-        state.config.approval_unapproved_role_id,
-        state.config.approval_member_role_id,
-        state.config.welcome_new_in_town_role_id,
+    let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
+    let (Some(unapproved_id), Some(member_id)) = (
+        gcfg.approval_unapproved_role_id,
+        gcfg.approval_member_role_id,
     ) else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "Approval and Welcome Wagon roles must be configured before approving members.",
+            "Approval roles must be configured in Server Configuration before approving members.",
         ));
     };
     let Some(handle) = state.discord_handle().await else {
@@ -102,7 +97,8 @@ pub async fn approve_member_api(
 
     // Acquire ApprovalInFlightGuard BEFORE mutating nickname so GUILD_MEMBER_UPDATE cannot race
     // and steal staff attribution or suppress the #mod-log card.
-    let Some(_guard) = ApprovalInFlightGuard::try_acquire(&state.approvals_in_flight, uid_nz.get())
+    let Some(_guard) =
+        ApprovalInFlightGuard::try_acquire(&state.approvals_in_flight, gid, uid_nz.get())
     else {
         return Ok(Json(ApproveMemberResponse {
             status: "already_approved".to_string(),
