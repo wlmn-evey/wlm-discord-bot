@@ -247,8 +247,9 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
     assert_eq!(v1.new_score, 1);
     assert!(!v1.was_flip);
 
-    // 3 flips allowed, 4th flip rate-limited
-    for dir in [-1, 1, -1] {
+    // All vote state changes (insert #1 + 2 flips = 3 total) count toward the hourly budget;
+    // 4th state change (whether flip OR toggle-off) is rate-limited!
+    for dir in [-1, 1] {
         let out = qa::cast_vote(
             &pool,
             GUILD_ID,
@@ -269,6 +270,19 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
             MOD_ID,
             VoteTarget::Question,
             q.id,
+            -1,
+            || { state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id) }
+        )
+        .await,
+        Err(QaError::RateLimited(_))
+    ));
+    assert!(matches!(
+        qa::cast_vote(
+            &pool,
+            GUILD_ID,
+            MOD_ID,
+            VoteTarget::Question,
+            q.id,
             1,
             || { state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id) }
         )
@@ -276,20 +290,32 @@ async fn qa_full_lifecycle_search_voting_and_fk_protection() {
         Err(QaError::RateLimited(_))
     ));
 
-    // Toggle-off (clicking same direction -1) is still allowed even after flip budget is spent!
+    // Toggle-off works cleanly for a voter with remaining budget
+    let v_ans = qa::cast_vote(
+        &pool,
+        GUILD_ID,
+        ANSWERER_ID,
+        VoteTarget::Question,
+        q.id,
+        1,
+        || state.check_qa_vote_flip_allowed(ANSWERER_ID, "question", q.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v_ans.current_vote, Some(1));
     let off = qa::cast_vote(
         &pool,
         GUILD_ID,
-        MOD_ID,
+        ANSWERER_ID,
         VoteTarget::Question,
         q.id,
-        -1,
-        || state.check_qa_vote_flip_allowed(MOD_ID, "question", q.id),
+        1,
+        || state.check_qa_vote_flip_allowed(ANSWERER_ID, "question", q.id),
     )
     .await
     .unwrap();
     assert_eq!(off.current_vote, None);
-    assert_eq!(off.new_score, 0);
+    assert_eq!(off.new_score, 1);
 
     // 7. Editing an approved question sends it back to pending & updates tags
     let (edited, back_to_pending) = qa::edit_question(
@@ -424,7 +450,9 @@ async fn qa_workers_xp_idempotency_escalation_immutability_and_reconcile() {
         .unwrap();
     assert_eq!(answerer_profile.xp, 40); // 25 accepted + 15 highly voted
 
-    // Question 2: backdated 50 hours unanswered -> should escalate directly to Level 2 (pin_question)
+    // Question 2: backdated created_at alone does NOT qualify while moderated_at is recent;
+    // backdating moderated_at 50 hours makes it eligible, and offline/unconfigured sweeps
+    // must NOT silently burn escalation tiers!
     let q2 = qa::ask_question(
         &pool,
         GUILD_ID,
@@ -448,7 +476,40 @@ async fn qa_workers_xp_idempotency_escalation_immutability_and_reconcile() {
     .await
     .unwrap();
 
-    assert_eq!(run_qa_escalation_sweep(&state).await, 1);
+    // Still recently approved (moderated_at ~ now) -> not stale yet!
+    assert!(
+        qa::find_stale_unanswered_questions(&pool, GUILD_ID, 24, 2, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    sqlx::query(
+        "UPDATE qa_questions SET moderated_at = to_char((NOW() AT TIME ZONE 'UTC') - INTERVAL '50 hours', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') WHERE id = $1",
+    )
+    .bind(q2.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let stale = qa::find_stale_unanswered_questions(&pool, GUILD_ID, 24, 2, 10)
+        .await
+        .unwrap();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].id, q2.id);
+
+    // Offline / missing helper_channel_id sweep returns 0 without burning escalation_level!
+    assert_eq!(run_qa_escalation_sweep(&state).await, 0);
+    let q2_offline = qa::get_question(&pool, GUILD_ID, q2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q2_offline.escalation_level, 0);
+
+    // Recording escalation directly updates level and creates an immutable log entry
+    qa::record_escalation(&pool, GUILD_ID, q2.id, 2, "pin_question", "{}")
+        .await
+        .unwrap();
     let q2_after = qa::get_question(&pool, GUILD_ID, q2.id)
         .await
         .unwrap()
@@ -1444,4 +1505,306 @@ async fn qa_response_moderation_delete_warning_context_and_rbac() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn qa_hardening_non_mod_redaction_tag_filter_gdpr_xp_and_tombstones() {
+    let pool = common::test_pool().await;
+    let state = make_state(pool.clone());
+    let app = api::build_router(state.clone());
+
+    let ww_cookie =
+        common::create_signed_session_cookie(&state, "sess-ww-qa", WW_ID, false, false, true).await;
+    let mod_cookie =
+        common::create_signed_session_cookie(&state, "sess-mod-qa", MOD_ID, false, true, false)
+            .await;
+
+    let cat = qa::create_category(&pool, GUILD_ID, "General", None, 0, None, ADMIN_ID)
+        .await
+        .unwrap();
+    let tag_work = qa::create_tag(&pool, GUILD_ID, "Workplace").await.unwrap();
+    let tag_family = qa::create_tag(&pool, GUILD_ID, "Family").await.unwrap();
+
+    // Seed an active warning on AUTHOR_ID to verify non-mods cannot see warning counts.
+    db::warnings::add_user_warning(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        None,
+        MOD_ID,
+        "Confidential warning",
+        db::warnings::FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+
+    // 1. Approved anonymous question with Workplace tag, closed later with internal note
+    let q_approved = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        cat.id,
+        "How to handle workplace introductions?",
+        "Looking for practical tips for new remote jobs.",
+        &[tag_work.id],
+        false,
+    )
+    .await
+    .unwrap();
+    qa::moderate_question(
+        &pool,
+        GUILD_ID,
+        q_approved.id,
+        MOD_ID,
+        "approved",
+        Some("Internal approval note"),
+    )
+    .await
+    .unwrap();
+    // Pending answer submitted while approved (must still be hidden from non-mods after close)
+    let _pending_ans = qa::submit_answer(
+        &pool,
+        GUILD_ID,
+        q_approved.id,
+        ANSWERER_ID,
+        "Pending answer text that must not appear to Welcome Wagon.",
+        false,
+    )
+    .await
+    .unwrap();
+    qa::close_question(
+        &pool,
+        GUILD_ID,
+        q_approved.id,
+        MOD_ID,
+        "Answered thoroughly",
+        Some("SECRET INTERNAL CLOSE NOTE"),
+    )
+    .await
+    .unwrap();
+
+    // Editing a closed question is rejected inside the transaction
+    assert!(matches!(
+        qa::edit_question(
+            &pool,
+            GUILD_ID,
+            q_approved.id,
+            AUTHOR_ID,
+            "Trying to edit closed question",
+            "Updated body that must be rejected because closed.",
+            None,
+        )
+        .await,
+        Err(QaError::Conflict(_))
+    ));
+
+    // Separate pending question (must be hidden from non-mods)
+    let q_pending = qa::ask_question(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        cat.id,
+        "Pending question title for mod queue",
+        "Pending question body that must remain hidden from non-mods.",
+        &[tag_family.id],
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Non-mod list: sees only approved/closed, redacts anonymous author & sensitive fields
+    let (st, ww_list) = send_json(
+        &app,
+        "GET",
+        &format!("/api/qa/questions?tag_id={}", tag_work.id),
+        &ww_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ww_list["total"], 1);
+    let q_row = &ww_list["questions"][0];
+    assert_eq!(q_row["id"], q_approved.id);
+    assert_eq!(q_row["author_id"], "0");
+    assert_eq!(q_row["author_name"], "Anonymous");
+    assert_eq!(q_row["author_active_warnings"], 0);
+    assert!(q_row["internal_close_note"].is_null());
+    assert!(q_row["moderation_reason"].is_null());
+    assert!(q_row["moderated_by"].is_null());
+
+    // Filtering by tag_family returns 0 for non-mod (q_pending is pending) and 1 for mod!
+    let (st, ww_fam) = send_json(
+        &app,
+        "GET",
+        &format!("/api/qa/questions?tag_id={}", tag_family.id),
+        &ww_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ww_fam["total"], 0);
+
+    let (st, mod_fam) = send_json(
+        &app,
+        "GET",
+        &format!("/api/qa/questions?tag_id={}", tag_family.id),
+        &mod_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mod_fam["total"], 1);
+    assert_eq!(mod_fam["questions"][0]["id"], q_pending.id);
+
+    // Non-mod detail for pending question returns 403 Forbidden; detail for closed question hides pending answers
+    let (st, _) = send_json(
+        &app,
+        "GET",
+        &format!("/api/qa/questions/{}", q_pending.id),
+        &ww_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, ww_detail) = send_json(
+        &app,
+        "GET",
+        &format!("/api/qa/questions/{}", q_approved.id),
+        &ww_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ww_detail["question"]["author_id"], "0");
+    assert!(ww_detail["question"]["internal_close_note"].is_null());
+    assert_eq!(ww_detail["answers"].as_array().unwrap().len(), 0);
+
+    // Moderator still sees internal note, warning count, real author, and pending answer
+    let (st, mod_detail) = send_json(
+        &app,
+        "GET",
+        &format!("/api/qa/questions/{}", q_approved.id),
+        &mod_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mod_detail["question"]["author_id"], AUTHOR_ID.to_string());
+    assert_eq!(mod_detail["question"]["author_active_warnings"], 1);
+    assert_eq!(
+        mod_detail["question"]["internal_close_note"],
+        "SECRET INTERNAL CLOSE NOTE"
+    );
+    assert_eq!(mod_detail["answers"].as_array().unwrap().len(), 1);
+
+    // LIKE wildcard escaping in search_questions
+    let (_, wc_total) = qa::search_questions(&pool, GUILD_ID, "%", None, None, 20, 0)
+        .await
+        .unwrap();
+    assert_eq!(wc_total, 0);
+
+    // Closed question rejects forum reply ingestion; approved question records & tombstones deleted replies
+    assert!(
+        qa::record_forum_reply(
+            &pool,
+            GUILD_ID,
+            q_approved.id,
+            ANSWERER_ID,
+            777_888_111,
+            "Reply on closed question must be ignored.",
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Approve q_pending, record a forum reply, delete it (creating a tombstone), and ensure
+    // re-recording the same forum_message_id does NOT resurrect it!
+    qa::moderate_question(&pool, GUILD_ID, q_pending.id, MOD_ID, "approved", None)
+        .await
+        .unwrap();
+    let recorded = qa::record_forum_reply(
+        &pool,
+        GUILD_ID,
+        q_pending.id,
+        ANSWERER_ID,
+        777_888_999,
+        "Helpful forum reply that gets deleted.",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(recorded.is_some());
+    assert!(
+        qa::delete_forum_reply_by_message(&pool, GUILD_ID, 777_888_999)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        qa::record_forum_reply(
+            &pool,
+            GUILD_ID,
+            q_pending.id,
+            ANSWERER_ID,
+            777_888_999,
+            "Helpful forum reply that gets deleted.",
+            None,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // GDPR `xp_tracking` opt-out + `author_id > 0` SQL filter in Q&A XP sweep
+    qa::upsert_settings(
+        &pool,
+        GUILD_ID,
+        &QaSettingsUpdate {
+            enabled: true,
+            public_web_enabled: true,
+            mod_alert_channel_id: None,
+            helper_channel_id: None,
+            helper_role_id: None,
+            default_forum_channel_id: None,
+            forum_sync_enabled: true,
+            forum_auto_archive_on_close: true,
+            escalation_enabled: true,
+            xp_awards_enabled: true,
+            xp_accepted_answer: 25,
+            xp_highly_voted_question: 10,
+            xp_highly_voted_answer: 15,
+            highly_voted_question_threshold: 1,
+            highly_voted_answer_threshold: 1,
+            questions_per_day: 5,
+            answers_per_day: 20,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Opt AUTHOR_ID out of xp_tracking and upvote q_pending
+    db::privacy::add_restriction(&pool, AUTHOR_ID, "xp_tracking", None)
+        .await
+        .unwrap();
+    qa::cast_vote(
+        &pool,
+        GUILD_ID,
+        MOD_ID,
+        VoteTarget::Question,
+        q_pending.id,
+        1,
+        || true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(run_qa_xp_sweep(&state).await, 0);
+    assert!(
+        db::levels::get_user(&pool, AUTHOR_ID, GUILD_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

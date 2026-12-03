@@ -198,6 +198,16 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
     let pool = &state.pool;
 
+    if db::privacy::is_restricted_fail_closed(pool, ctx.author().id.get(), "game_participation")
+        .await
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to play again.",
+        )
+        .await;
+    }
+
     if db::tomato::get_stats(pool, ctx.author().id.get())
         .await?
         .is_some_and(|s| s.opted_out)
@@ -306,6 +316,15 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
         let uid = comp.user.id.get();
         if !verified_chefs.contains(&uid) {
+            if db::privacy::is_restricted_fail_closed(pool, uid, "game_participation").await {
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to join!"
+                        .to_string(),
+                );
+                continue;
+            }
             let opted_out = db::tomato::get_stats(pool, uid)
                 .await
                 .ok()
@@ -522,26 +541,33 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
     if plates > 0
         && !settlement_err
         && let Some(gid) = ctx.guild_id()
-        && let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
-            ctx.http(),
-            &ctx.data(),
-            gid.get(),
-            ctx.channel_id().get(),
-            ctx.author().id.get(),
-            crate::db::goose::GooseSpawnSource::Caprese,
-        )
-        .await
-        && banner.channel_id != ctx.channel_id().get()
     {
-        let _ = ctx
-            .channel_id()
-            .send_message(
-                ctx.http(),
-                serenity::CreateMessage::new()
-                    .content(banner.chat_shoutout(ctx.channel_id().get()))
-                    .allowed_mentions(CreateAllowedMentions::new()),
+        let http = ctx.serenity_context().http.clone();
+        let st = ctx.data().clone();
+        let ch_id = ctx.channel_id();
+        let actor_uid = ctx.author().id.get();
+        tokio::spawn(async move {
+            if let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
+                &http,
+                &st,
+                gid.get(),
+                ch_id.get(),
+                actor_uid,
+                crate::db::goose::GooseSpawnSource::Caprese,
             )
-            .await;
+            .await
+                && banner.channel_id != ch_id.get()
+            {
+                let _ = ch_id
+                    .send_message(
+                        &http,
+                        serenity::CreateMessage::new()
+                            .content(banner.chat_shoutout(ch_id.get()))
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await;
+            }
+        });
     }
     Ok(())
 }

@@ -27,6 +27,20 @@ use super::{ensure_configured_guild, reject_with_cooldown_refund};
 
 const MODE_PICKER_IDLE_SECS: u64 = 120;
 
+fn escape_basil_note_markdown(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '*' | '_' | '`' | '~' | '|' | '>' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum PlayModeChoice {
     #[name = "🍅 Full Tomato Game (splats, duels, basil & caprese)"]
@@ -77,6 +91,25 @@ pub async fn basil(
 
     let state = ctx.data();
     let pool = &state.pool;
+    if db::privacy::is_restricted_fail_closed(pool, sender.id.get(), "game_participation").await {
+        return reject_with_cooldown_refund(
+            ctx,
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to play again.",
+        )
+        .await;
+    }
+    if db::privacy::is_restricted_fail_closed(pool, target.user.id.get(), "game_participation")
+        .await
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** has opted out of game participation via privacy settings.",
+                target.display_name()
+            ),
+        )
+        .await;
+    }
     if db::tomato::get_stats(pool, sender.id.get())
         .await?
         .is_some_and(|s| s.opted_out)
@@ -100,16 +133,32 @@ pub async fn basil(
         )
         .await;
     }
+    if db::tomato::get_item_quantity(pool, sender.id.get(), db::tomato::ITEM_FRESH_BASIL).await?
+        <= 0
+    {
+        return reject_with_cooldown_refund(
+            ctx,
+            "You don't have any **🌿 Fresh Basil** right now! Claim `/daily` for a free sprig every day, or grab a 3-Pack in `/tomato-shop`.",
+        )
+        .await;
+    }
+
+    // Defer BEFORE mutating DB so slow DB/Discord latency never drops an acknowledged garnish.
+    ctx.defer().await?;
 
     match db::tomato::record_basil_garnish(pool, sender.id.get(), target.user.id.get(), Utc::now())
         .await?
     {
         BasilGarnishResult::NoBasil => {
-            return reject_with_cooldown_refund(
-                ctx,
-                "You don't have any **🌿 Fresh Basil** right now! Claim `/daily` for a free sprig every day, or grab a 3-Pack in `/tomato-shop`.",
-            )
-            .await;
+            super::refund_user_cooldown(ctx);
+            let card = vec![container(
+                Color::DARK_GREY,
+                vec![text(
+                    "You don't have any **🌿 Fresh Basil** right now! Claim `/daily` for a free sprig every day, or grab a 3-Pack in `/tomato-shop`.",
+                )],
+            )];
+            send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+            return Ok(());
         }
         BasilGarnishResult::Garnished {
             sender_remaining,
@@ -120,7 +169,6 @@ pub async fn basil(
             wiped_splat,
             had_splat_record,
         } => {
-            ctx.defer().await?;
             let cleared_cd = state
                 .tomato_target_cooldowns
                 .remove(&target.user.id.get())
@@ -132,7 +180,7 @@ pub async fn basil(
                 .as_deref()
                 .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|s| !s.is_empty())
-                .map(|s| truncate_chars(&s, 120));
+                .map(|s| escape_basil_note_markdown(&truncate_chars(&s, 120)));
 
             let busy_level = match ctx.guild_id() {
                 Some(gid) => channel_busy_level(&state, ctx.cache(), gid, ctx.channel_id()).await,
@@ -208,12 +256,13 @@ pub async fn basil(
                 };
                 vec![container(Color::from_rgb(34, 197, 94), vec![text(body)])]
             };
-            send_v2_deferred(
+            let send_res = send_v2_deferred(
                 ctx,
                 card,
                 CreateAllowedMentions::new().users(vec![target.user.id]),
             )
-            .await?;
+            .await;
+            // Always reconcile the Splatted role even if replying to the interaction failed.
             if had_splat_record && let Some(gid) = ctx.guild_id() {
                 clear_splatted_role_or_queue_retry(
                     ctx.http(),
@@ -224,27 +273,34 @@ pub async fn basil(
                 )
                 .await;
             }
-            if let Some(gid) = ctx.guild_id()
-                && let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
-                    ctx.http(),
-                    &state,
-                    gid.get(),
-                    ctx.channel_id().get(),
-                    sender.id.get(),
-                    crate::db::goose::GooseSpawnSource::Basil,
-                )
-                .await
-                && banner.channel_id != ctx.channel_id().get()
-            {
-                let _ = ctx
-                    .channel_id()
-                    .send_message(
-                        ctx.http(),
-                        serenity::CreateMessage::new()
-                            .content(banner.chat_shoutout(ctx.channel_id().get()))
-                            .allowed_mentions(CreateAllowedMentions::new()),
+            send_res?;
+            if let Some(gid) = ctx.guild_id() {
+                let http = ctx.serenity_context().http.clone();
+                let st = state.clone();
+                let ch_id = ctx.channel_id();
+                let actor_uid = sender.id.get();
+                tokio::spawn(async move {
+                    if let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
+                        &http,
+                        &st,
+                        gid.get(),
+                        ch_id.get(),
+                        actor_uid,
+                        crate::db::goose::GooseSpawnSource::Basil,
                     )
-                    .await;
+                    .await
+                        && banner.channel_id != ch_id.get()
+                    {
+                        let _ = ch_id
+                            .send_message(
+                                &http,
+                                serenity::CreateMessage::new()
+                                    .content(banner.chat_shoutout(ch_id.get()))
+                                    .allowed_mentions(CreateAllowedMentions::new()),
+                            )
+                            .await;
+                    }
+                });
             }
         }
     }
@@ -268,6 +324,7 @@ fn mode_description(mode: TomatoPlayMode) -> &'static str {
 
 fn render_play_mode_card<'a>(
     mode: TomatoPlayMode,
+    privacy_game_opted_out: bool,
     banner: Option<&str>,
     ids: Option<(&str, &str, &str)>,
 ) -> Vec<CreateComponent<'a>> {
@@ -280,6 +337,11 @@ fn render_play_mode_card<'a>(
         "## 🍅 Tomato Game Mode\n**Current setting:** {}",
         mode.label()
     );
+    if privacy_game_opted_out {
+        header.push_str(
+            "\n> ⚠️ **Privacy Opt-Out Active:** You have opted out of `game_participation` via `/privacy opt-out`. Game commands & chat drops remain paused until you run `/privacy opt-in`.",
+        );
+    }
     if let Some(note) = banner {
         header.push_str(&format!("\n> {note}"));
     }
@@ -350,10 +412,18 @@ pub async fn tomato_optout(
     let uid = ctx.author().id.get();
     let state = ctx.data();
 
+    let privacy_opted_out =
+        db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await;
+
     if let Some(choice) = mode {
         let updated = db::tomato::set_play_mode(&state.pool, uid, choice.into()).await?;
-        let card = render_play_mode_card(updated, Some("✅ Play mode updated!"), None);
-        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        let card = render_play_mode_card(
+            updated,
+            privacy_opted_out,
+            Some("✅ Play mode updated!"),
+            None,
+        );
+        let send_res = send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await;
         if updated != TomatoPlayMode::Full
             && let Some(gid) = ctx.guild_id()
         {
@@ -366,6 +436,7 @@ pub async fn tomato_optout(
             )
             .await;
         }
+        send_res?;
         return Ok(());
     }
 
@@ -379,7 +450,12 @@ pub async fn tomato_optout(
     let basil_id = format!("tmode_basil_{inv_id}");
     let out_id = format!("tmode_out_{inv_id}");
 
-    let card = render_play_mode_card(current_mode, None, Some((&full_id, &basil_id, &out_id)));
+    let card = render_play_mode_card(
+        current_mode,
+        privacy_opted_out,
+        None,
+        Some((&full_id, &basil_id, &out_id)),
+    );
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
@@ -419,17 +495,28 @@ pub async fn tomato_optout(
         } else {
             TomatoPlayMode::Full
         };
+        let latest_privacy_opted_out =
+            db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await;
         match db::tomato::set_play_mode(&state.pool, uid, next_mode).await {
             Ok(saved) => {
                 current_mode = saved;
                 let updated = render_play_mode_card(
                     current_mode,
+                    latest_privacy_opted_out,
                     Some("✅ Play mode saved!"),
                     Some((&full_id, &basil_id, &out_id)),
                 );
-                let _ =
-                    update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
-                        .await;
+                if update_v2_component(
+                    ctx.http(),
+                    &comp,
+                    updated.clone(),
+                    CreateAllowedMentions::new(),
+                )
+                .await
+                .is_err()
+                {
+                    edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+                }
                 if saved != TomatoPlayMode::Full
                     && let Some(gid) = ctx.guild_id()
                 {
@@ -454,7 +541,9 @@ pub async fn tomato_optout(
         }
     }
 
-    let final_card = render_play_mode_card(current_mode, None, None);
+    let final_privacy_opted_out =
+        db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await;
+    let final_card = render_play_mode_card(current_mode, final_privacy_opted_out, None, None);
     edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     Ok(())
 }

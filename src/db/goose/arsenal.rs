@@ -105,10 +105,38 @@ pub async fn grant_random_ammo(
     expiry_hours: i64,
     now: DateTime<Utc>,
 ) -> GooseResult<(GooseAmmoType, i64, GooseArsenalRow)> {
+    grant_random_ammo_from_pool(
+        pool,
+        guild_id,
+        member_id,
+        &GooseAmmoType::ALL,
+        source_rampage_id,
+        expiry_hours,
+        now,
+    )
+    .await
+}
+
+/// Grant a randomly selected Goose ammo type from `allowed_pool` (falls back to `ALL` if empty).
+#[allow(clippy::too_many_arguments)]
+pub async fn grant_random_ammo_from_pool(
+    pool: &PgPool,
+    guild_id: u64,
+    member_id: u64,
+    allowed_pool: &[GooseAmmoType],
+    source_rampage_id: Option<i64>,
+    expiry_hours: i64,
+    now: DateTime<Utc>,
+) -> GooseResult<(GooseAmmoType, i64, GooseArsenalRow)> {
+    let candidates = if allowed_pool.is_empty() {
+        &GooseAmmoType::ALL[..]
+    } else {
+        allowed_pool
+    };
     let (ammo_type, drop_qty) = {
         let mut rng = rand::rng();
-        let idx = rng.random_range(0..GooseAmmoType::ALL.len());
-        let ammo = GooseAmmoType::ALL[idx];
+        let idx = rng.random_range(0..candidates.len());
+        let ammo = candidates[idx];
         let qty = rng.random_range(1..=ammo.max_quantity_per_drop());
         (ammo, qty)
     };
@@ -124,6 +152,49 @@ pub async fn grant_random_ammo(
     )
     .await?;
     Ok((ammo_type, drop_qty, row))
+}
+
+/// Best-effort refund of one unit of non-boomerang ammo (e.g., when a Stealth Tomato channel send
+/// fails after atomic consumption). Restores quantity in-place to preserve the original expiry;
+/// falls back to `grant_ammo` only if the row was purged in between.
+pub async fn refund_ammo(
+    pool: &PgPool,
+    guild_id: u64,
+    member_id: u64,
+    ammo_type: GooseAmmoType,
+    fallback_expiry_hours: i64,
+    now: DateTime<Utc>,
+) -> GooseResult<()> {
+    let now_iso = format_utc_iso(now);
+    let res = sqlx::query(
+        r#"
+        UPDATE goose_arsenal
+        SET quantity = quantity + 1,
+            updated_at = $4
+        WHERE guild_id = $1 AND member_id = $2 AND ammo_type = $3
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(member_id as i64)
+    .bind(ammo_type.as_str())
+    .bind(&now_iso)
+    .execute(pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        let _ = grant_ammo(
+            pool,
+            guild_id,
+            member_id,
+            ammo_type,
+            1,
+            None,
+            fallback_expiry_hours,
+            now,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// List a player's active, non-expired Goose ammo sorted by soonest expiry first.

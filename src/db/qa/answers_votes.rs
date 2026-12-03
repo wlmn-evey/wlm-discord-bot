@@ -5,8 +5,14 @@ use crate::serde_snowflake::truncate_chars;
 
 use super::{
     BODY_MAX_LEN, BODY_MIN_LEN, MOD_REASON_MAX_LEN, QaAnswerRow, QaError, QaPendingAnswerRow,
-    QaResult, QaVoteOutcome, VoteTarget, questions, settings,
+    QaResult, QaVoteOutcome, VoteTarget, settings,
 };
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    err.as_database_error()
+        .and_then(|db_err| db_err.code())
+        .is_some_and(|code| code == "23505")
+}
 
 macro_rules! answer_select_sql {
     ($suffix:literal) => {
@@ -59,22 +65,27 @@ pub async fn submit_answer(
         ));
     }
 
-    let question = questions::get_question(pool, guild_id, question_id)
-        .await?
-        .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+    let mut tx = pool.begin().await?;
 
-    if question.status == "closed" {
+    let (q_status,): (String,) = sqlx::query_as(
+        "SELECT status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(question_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+
+    if q_status == "closed" {
         return Err(QaError::Conflict(
             "This question is closed and no longer accepting new answers.".to_string(),
         ));
     }
-    if question.status != "approved" {
+    if q_status != "approved" {
         return Err(QaError::Conflict(
             "Only approved questions can be answered.".to_string(),
         ));
     }
-
-    let mut tx = pool.begin().await?;
 
     let already: Option<(i64,)> = sqlx::query_as(
         "SELECT id FROM qa_answers WHERE question_id = $1 AND author_id = $2 AND source = 'modal'",
@@ -114,7 +125,7 @@ pub async fn submit_answer(
         )));
     }
 
-    let (answer_id,): (i64,) = sqlx::query_as(
+    let inserted: Result<(i64,), sqlx::Error> = sqlx::query_as(
         r#"
         INSERT INTO qa_answers (question_id, guild_id, author_id, show_author_name, body, status)
         VALUES ($1, $2, $3, $4, $5, 'pending')
@@ -127,7 +138,17 @@ pub async fn submit_answer(
     .bind(show_author_name)
     .bind(clean_body)
     .fetch_one(&mut *tx)
-    .await?;
+    .await;
+
+    let (answer_id,) = match inserted {
+        Ok(row) => row,
+        Err(err) if is_unique_violation(&err) => {
+            return Err(QaError::Conflict(
+                "You have already submitted an answer to this question.".to_string(),
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     tx.commit().await?;
 
@@ -225,8 +246,57 @@ pub async fn list_pending_answers(
     Ok((rows, total))
 }
 
+/// List a member's own Q&A answers across all statuses (with parent question title).
+pub async fn list_user_answers(
+    pool: &PgPool,
+    guild_id: u64,
+    author_id: u64,
+    limit: i64,
+    offset: i64,
+) -> QaResult<(Vec<QaPendingAnswerRow>, i64)> {
+    let limit = limit.clamp(1, 100);
+    let offset = offset.max(0);
+
+    let (total,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM qa_answers WHERE guild_id = $1 AND author_id = $2")
+            .bind(guild_id as i64)
+            .bind(author_id as i64)
+            .fetch_one(pool)
+            .await?;
+
+    let rows: Vec<QaPendingAnswerRow> = sqlx::query_as(
+        r#"
+        SELECT
+            a.id,
+            a.question_id,
+            q.title AS question_title,
+            a.guild_id,
+            a.author_id,
+            a.show_author_name,
+            a.body,
+            a.status,
+            a.vote_score,
+            a.created_at,
+            a.updated_at
+        FROM qa_answers a
+        INNER JOIN qa_questions q ON q.id = a.question_id
+        WHERE a.guild_id = $1 AND a.author_id = $2
+        ORDER BY a.created_at DESC, a.id DESC
+        LIMIT $3 OFFSET $4
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(author_id as i64)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
+}
+
 /// Moderator approves or rejects an answer. Enforces self-review prevention and atomically keeps
-/// `qa_questions.answer_count` synced with approved answers.
+/// `qa_questions.answer_count` synced with approved answers while locking parent question first.
 pub async fn moderate_answer(
     pool: &PgPool,
     guild_id: u64,
@@ -253,17 +323,38 @@ pub async fn moderate_answer(
         )));
     }
 
-    let existing = get_answer(pool, guild_id, answer_id)
-        .await?
-        .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
+    let mut tx = pool.begin().await?;
 
-    if existing.author_id == moderator_id as i64 {
+    // Resolve parent question ID first, then lock qa_questions before qa_answers consistently.
+    let (question_id,): (i64,) =
+        sqlx::query_as("SELECT question_id FROM qa_answers WHERE guild_id = $1 AND id = $2")
+            .bind(guild_id as i64)
+            .bind(answer_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
+
+    let _: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE")
+            .bind(question_id)
+            .bind(guild_id as i64)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let (existing_author_id,): (i64,) = sqlx::query_as(
+        "SELECT author_id FROM qa_answers WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(answer_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
+
+    if existing_author_id == moderator_id as i64 {
         return Err(QaError::Forbidden(
             "You cannot moderate your own answer. Another staff member must review it.".to_string(),
         ));
     }
-
-    let mut tx = pool.begin().await?;
 
     sqlx::query(
         r#"
@@ -290,10 +381,11 @@ pub async fn moderate_answer(
             r#"
             UPDATE qa_questions
             SET accepted_answer_id = NULL
-            WHERE id = $1 AND accepted_answer_id = $2
+            WHERE id = $1 AND guild_id = $2 AND accepted_answer_id = $3
             "#,
         )
-        .bind(existing.question_id)
+        .bind(question_id)
+        .bind(guild_id as i64)
         .bind(answer_id)
         .execute(&mut *tx)
         .await?;
@@ -307,10 +399,11 @@ pub async fn moderate_answer(
             WHERE question_id = $1 AND status = 'approved'
         ),
         updated_at = utc_now_iso()
-        WHERE id = $1
+        WHERE id = $1 AND guild_id = $2
         "#,
     )
-    .bind(existing.question_id)
+    .bind(question_id)
+    .bind(guild_id as i64)
     .execute(&mut *tx)
     .await?;
 
@@ -322,6 +415,7 @@ pub async fn moderate_answer(
 }
 
 /// Question author marks an approved answer as the accepted solution.
+/// Locks both parent `qa_questions` and target `qa_answers` inside one transaction.
 pub async fn accept_answer(
     pool: &PgPool,
     guild_id: u64,
@@ -329,42 +423,55 @@ pub async fn accept_answer(
     answer_id: i64,
     actor_id: u64,
 ) -> QaResult<QaAnswerRow> {
-    let question = questions::get_question(pool, guild_id, question_id)
-        .await?
-        .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+    let mut tx = pool.begin().await?;
 
-    if question.author_id != actor_id as i64 {
+    let (q_author_id, q_status): (i64, String) = sqlx::query_as(
+        "SELECT author_id, status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(question_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+
+    if q_author_id != actor_id as i64 {
         return Err(QaError::Forbidden(
             "Only the question author can accept an answer.".to_string(),
         ));
     }
-    if question.status != "approved" {
+    if q_status != "approved" {
         return Err(QaError::Conflict(
             "Answers can only be accepted on open, approved questions.".to_string(),
         ));
     }
 
-    let answer = get_answer(pool, guild_id, answer_id)
-        .await?
-        .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
+    let (a_question_id, a_status): (i64, String) = sqlx::query_as(
+        "SELECT question_id, status FROM qa_answers WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(answer_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
 
-    if answer.question_id != question_id {
+    if a_question_id != question_id {
         return Err(QaError::NotFound(
             "That answer does not belong to this question.".to_string(),
         ));
     }
-    if answer.status != "approved" {
+    if a_status != "approved" {
         return Err(QaError::Conflict(
             "Only approved answers can be accepted.".to_string(),
         ));
     }
 
-    let mut tx = pool.begin().await?;
-
-    sqlx::query("UPDATE qa_answers SET is_accepted = FALSE WHERE question_id = $1")
-        .bind(question_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE qa_answers SET is_accepted = FALSE WHERE question_id = $1 AND guild_id = $2",
+    )
+    .bind(question_id)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query(
         r#"
@@ -483,6 +590,27 @@ pub async fn clear_answer_forum_message(
     guild_id: u64,
     answer_id: i64,
 ) -> QaResult<()> {
+    let mut tx = pool.begin().await?;
+    let existing_mid: Option<(Option<i64>,)> = sqlx::query_as(
+        "SELECT forum_message_id FROM qa_answers WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(answer_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((Some(mid),)) = existing_mid {
+        sqlx::query(
+            r#"
+            INSERT INTO qa_deleted_forum_messages (guild_id, forum_message_id)
+            VALUES ($1, $2)
+            ON CONFLICT (guild_id, forum_message_id) DO NOTHING
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(mid)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         r#"
         UPDATE qa_answers
@@ -493,16 +621,33 @@ pub async fn clear_answer_forum_message(
     )
     .bind(answer_id)
     .bind(guild_id as i64)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
 /// Permanently delete a Q&A answer/response by ID (modal or Forum reply).
-/// Atomically clears `accepted_answer_id`, deletes its votes, removes the row,
-/// and recomputes `qa_questions.answer_count`.
+/// Atomically tombstones any linked Forum message ID, clears `accepted_answer_id`, deletes its
+/// votes, removes the row, and recomputes `qa_questions.answer_count`.
 pub async fn delete_answer(pool: &PgPool, guild_id: u64, answer_id: i64) -> QaResult<QaAnswerRow> {
     let mut tx = pool.begin().await?;
+
+    let (question_id,): (i64,) =
+        sqlx::query_as("SELECT question_id FROM qa_answers WHERE guild_id = $1 AND id = $2")
+            .bind(guild_id as i64)
+            .bind(answer_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
+
+    // Consistent lock ordering: parent question before child answer.
+    let _: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE")
+            .bind(question_id)
+            .bind(guild_id as i64)
+            .fetch_optional(&mut *tx)
+            .await?;
 
     let existing: QaAnswerRow = sqlx::query_as(answer_select_sql!(
         "WHERE guild_id = $1 AND id = $2 FOR UPDATE"
@@ -513,14 +658,29 @@ pub async fn delete_answer(pool: &PgPool, guild_id: u64, answer_id: i64) -> QaRe
     .await?
     .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
 
+    if let Some(mid) = existing.forum_message_id {
+        sqlx::query(
+            r#"
+            INSERT INTO qa_deleted_forum_messages (guild_id, forum_message_id)
+            VALUES ($1, $2)
+            ON CONFLICT (guild_id, forum_message_id) DO NOTHING
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(mid)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     sqlx::query(
         r#"
         UPDATE qa_questions
         SET accepted_answer_id = NULL
-        WHERE id = $1 AND accepted_answer_id = $2
+        WHERE id = $1 AND guild_id = $2 AND accepted_answer_id = $3
         "#,
     )
     .bind(existing.question_id)
+    .bind(guild_id as i64)
     .bind(answer_id)
     .execute(&mut *tx)
     .await?;
@@ -544,10 +704,11 @@ pub async fn delete_answer(pool: &PgPool, guild_id: u64, answer_id: i64) -> QaRe
             WHERE question_id = $1 AND status = 'approved'
         ),
         updated_at = utc_now_iso()
-        WHERE id = $1
+        WHERE id = $1 AND guild_id = $2
         "#,
     )
     .bind(existing.question_id)
+    .bind(guild_id as i64)
     .execute(&mut *tx)
     .await?;
 
@@ -589,7 +750,8 @@ pub async fn list_forum_reply_records(
 }
 
 /// Record a direct Discord Forum text reply from a member as an auto-approved Q&A answer.
-/// Idempotent on `(guild_id, forum_message_id)`: returns `Ok(None)` if the message was already recorded.
+/// Idempotent on `(guild_id, forum_message_id)`: returns `Ok(None)` if the message was already
+/// recorded, tombstoned as deleted, or if the parent question does not belong to `guild_id` / is not `approved`.
 pub async fn record_forum_reply(
     pool: &PgPool,
     guild_id: u64,
@@ -606,6 +768,35 @@ pub async fn record_forum_reply(
     let clean_body = truncate_chars(trimmed, BODY_MAX_LEN);
 
     let mut tx = pool.begin().await?;
+
+    // Lock parent question and confirm guild ownership & approved status.
+    let q_status: Option<(String,)> = sqlx::query_as(
+        "SELECT status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(question_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match q_status {
+        Some((ref s,)) if s == "approved" => {}
+        _ => {
+            tx.commit().await?;
+            return Ok(None);
+        }
+    }
+
+    // Refuse to resurrect a previously deleted Forum reply message.
+    let tombstoned: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1::bigint FROM qa_deleted_forum_messages WHERE guild_id = $1 AND forum_message_id = $2",
+    )
+    .bind(guild_id as i64)
+    .bind(forum_message_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if tombstoned.is_some() {
+        tx.commit().await?;
+        return Ok(None);
+    }
 
     let inserted_id: Option<(i64,)> = match created_at_iso {
         Some(ts) => {
@@ -666,10 +857,11 @@ pub async fn record_forum_reply(
             WHERE question_id = $1 AND status = 'approved'
         ),
         updated_at = utc_now_iso()
-        WHERE id = $1
+        WHERE id = $1 AND guild_id = $2
         "#,
     )
     .bind(question_id)
+    .bind(guild_id as i64)
     .execute(&mut *tx)
     .await?;
 
@@ -726,6 +918,33 @@ pub async fn delete_forum_reply_by_message(
 ) -> QaResult<Option<i64>> {
     let mut tx = pool.begin().await?;
 
+    let lookup: Option<(i64, i64)> = sqlx::query_as(
+        r#"
+        SELECT id, question_id
+        FROM qa_answers
+        WHERE guild_id = $1
+          AND forum_message_id = $2
+          AND source = 'forum'
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(forum_message_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((_, question_id)) = lookup else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+
+    // Consistent lock ordering: parent question before child answer.
+    let _: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE")
+            .bind(question_id)
+            .bind(guild_id as i64)
+            .fetch_optional(&mut *tx)
+            .await?;
+
     let existing: Option<(i64, i64)> = sqlx::query_as(
         r#"
         SELECT id, question_id
@@ -748,12 +967,25 @@ pub async fn delete_forum_reply_by_message(
 
     sqlx::query(
         r#"
+        INSERT INTO qa_deleted_forum_messages (guild_id, forum_message_id)
+        VALUES ($1, $2)
+        ON CONFLICT (guild_id, forum_message_id) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(forum_message_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
         UPDATE qa_questions
         SET accepted_answer_id = NULL
-        WHERE id = $1 AND accepted_answer_id = $2
+        WHERE id = $1 AND guild_id = $2 AND accepted_answer_id = $3
         "#,
     )
     .bind(question_id)
+    .bind(guild_id as i64)
     .bind(answer_id)
     .execute(&mut *tx)
     .await?;
@@ -777,10 +1009,11 @@ pub async fn delete_forum_reply_by_message(
             WHERE question_id = $1 AND status = 'approved'
         ),
         updated_at = utc_now_iso()
-        WHERE id = $1
+        WHERE id = $1 AND guild_id = $2
         "#,
     )
     .bind(question_id)
+    .bind(guild_id as i64)
     .execute(&mut *tx)
     .await?;
 
@@ -837,6 +1070,8 @@ pub async fn list_user_votes_for_question(
 }
 
 /// Cast, toggle off, or flip a vote (`+1` or `-1`) on an approved question or answer.
+/// Locks the target row `FOR UPDATE` inside the transaction and enforces the per-`(voter, target)`
+/// rate limit across all vote state changes (insert, remove, and flip).
 pub async fn cast_vote<F>(
     pool: &PgPool,
     guild_id: u64,
@@ -844,7 +1079,7 @@ pub async fn cast_vote<F>(
     target_type: VoteTarget,
     target_id: i64,
     value: i64,
-    mut check_flip_allowed: F,
+    mut check_vote_change_allowed: F,
 ) -> QaResult<QaVoteOutcome>
 where
     F: FnMut() -> bool,
@@ -862,40 +1097,54 @@ where
         ));
     }
 
+    let mut tx = pool.begin().await?;
+
+    // Lock the target question/answer row FOR UPDATE so concurrent voters cannot lose score updates
+    // and status/ownership checks are atomic with the vote write.
     match target_type {
         VoteTarget::Question => {
-            let q = questions::get_question(pool, guild_id, target_id)
-                .await?
-                .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
-            if q.status != "approved" && q.status != "closed" {
+            let (author_id, status): (i64, String) = sqlx::query_as(
+                "SELECT author_id, status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+            )
+            .bind(target_id)
+            .bind(guild_id as i64)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+
+            if status != "approved" && status != "closed" {
                 return Err(QaError::Conflict(
                     "You can only vote on approved questions.".to_string(),
                 ));
             }
-            if q.author_id == voter_id as i64 {
+            if author_id == voter_id as i64 {
                 return Err(QaError::Validation(
                     "You cannot vote on your own question.".to_string(),
                 ));
             }
         }
         VoteTarget::Answer => {
-            let a = get_answer(pool, guild_id, target_id)
-                .await?
-                .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
-            if a.status != "approved" {
+            let (author_id, status): (i64, String) = sqlx::query_as(
+                "SELECT author_id, status FROM qa_answers WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+            )
+            .bind(target_id)
+            .bind(guild_id as i64)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| QaError::NotFound("Answer not found.".to_string()))?;
+
+            if status != "approved" {
                 return Err(QaError::Conflict(
                     "You can only vote on approved answers.".to_string(),
                 ));
             }
-            if a.author_id == voter_id as i64 {
+            if author_id == voter_id as i64 {
                 return Err(QaError::Validation(
                     "You cannot vote on your own answer.".to_string(),
                 ));
             }
         }
     }
-
-    let mut tx = pool.begin().await?;
 
     let existing: Option<(i64,)> = sqlx::query_as(
         "SELECT value FROM qa_votes WHERE voter_id = $1 AND target_type = $2 AND target_id = $3 FOR UPDATE",
@@ -906,9 +1155,18 @@ where
     .fetch_optional(&mut *tx)
     .await?;
 
+    // Enforce the per-(voter, target) rate limit on ALL vote mutations (insert, remove, and flip)
+    // so callers cannot bypass VOTE_FLIPS_PER_HOUR via +1 -> toggle-off -> -1 loops.
+    if !check_vote_change_allowed() {
+        return Err(QaError::RateLimited(
+            "You've changed your vote on this item too many times in the last hour. Please wait a bit before voting again."
+                .to_string(),
+        ));
+    }
+
     let (current_vote, was_flip) = match existing {
         None => {
-            sqlx::query(
+            let insert_res = sqlx::query(
                 r#"
                 INSERT INTO qa_votes (voter_id, target_type, target_id, guild_id, value)
                 VALUES ($1, $2, $3, $4, $5)
@@ -920,7 +1178,15 @@ where
             .bind(guild_id as i64)
             .bind(value)
             .execute(&mut *tx)
-            .await?;
+            .await;
+            if let Err(err) = insert_res {
+                if is_unique_violation(&err) {
+                    return Err(QaError::Conflict(
+                        "Your vote was updated concurrently; please try again.".to_string(),
+                    ));
+                }
+                return Err(err.into());
+            }
             (Some(value), false)
         }
         Some((prev,)) if prev == value => {
@@ -935,12 +1201,6 @@ where
             (None, false)
         }
         Some(_) => {
-            if !check_flip_allowed() {
-                return Err(QaError::RateLimited(
-                    "You've changed your vote on this item too many times in the last hour. Please wait a bit before switching again."
-                        .to_string(),
-                ));
-            }
             sqlx::query(
                 r#"
                 UPDATE qa_votes
@@ -968,16 +1228,18 @@ where
 
     match target_type {
         VoteTarget::Question => {
-            sqlx::query("UPDATE qa_questions SET vote_score = $1 WHERE id = $2")
+            sqlx::query("UPDATE qa_questions SET vote_score = $1 WHERE id = $2 AND guild_id = $3")
                 .bind(new_score)
                 .bind(target_id)
+                .bind(guild_id as i64)
                 .execute(&mut *tx)
                 .await?;
         }
         VoteTarget::Answer => {
-            sqlx::query("UPDATE qa_answers SET vote_score = $1 WHERE id = $2")
+            sqlx::query("UPDATE qa_answers SET vote_score = $1 WHERE id = $2 AND guild_id = $3")
                 .bind(new_score)
                 .bind(target_id)
+                .bind(guild_id as i64)
                 .execute(&mut *tx)
                 .await?;
         }

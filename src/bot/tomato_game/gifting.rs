@@ -98,7 +98,6 @@ async fn send_gift_receipt(
     line: String,
     recipient_id: serenity::UserId,
 ) -> Result<(), BotError> {
-    ctx.defer().await?;
     let state = ctx.data();
     let busy_level = match ctx.guild_id() {
         Some(gid) => channel_busy_level(&state, ctx.cache(), gid, ctx.channel_id()).await,
@@ -124,6 +123,16 @@ async fn send_gift_receipt(
             30,
         );
     }
+    Ok(())
+}
+
+async fn send_deferred_rejection(
+    ctx: BotContext<'_>,
+    msg: impl Into<String>,
+) -> Result<(), BotError> {
+    super::refund_user_cooldown(ctx);
+    let card = vec![container(Color::DARK_GREY, vec![text(msg.into())])];
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
 
@@ -204,6 +213,109 @@ pub async fn give(
         .await;
     }
 
+    // Pre-check bounds and read-only balances/inventory BEFORE deferring publicly so ordinary
+    // validation errors stay ephemeral, then defer BEFORE mutating balances/inventory.
+    match &asset {
+        GiftAsset::Coins => {
+            let sender_balance = db::tomato::get_stats(pool, ctx.author().id.get())
+                .await?
+                .map(|s| s.coins)
+                .unwrap_or(0);
+            if sender_balance < amount {
+                let bal_word = if sender_balance == 1 {
+                    "Tomato Coin"
+                } else {
+                    "Tomato Coins"
+                };
+                return reject_with_cooldown_refund(
+                    ctx,
+                    format!(
+                        "Not enough coins! You have **{} {bal_word}** right now.",
+                        format_with_commas(sender_balance)
+                    ),
+                )
+                .await;
+            }
+        }
+        GiftAsset::Tomato(kind) => {
+            if amount > 100 {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    "You can gift up to **100** tomatoes at a time.",
+                )
+                .await;
+            }
+            let owned =
+                db::tomato::get_item_quantity(pool, ctx.author().id.get(), kind.as_str()).await?;
+            if owned < amount {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    format!(
+                        "Not enough in your bag! You have **{owned}× {}** right now.",
+                        kind.as_str()
+                    ),
+                )
+                .await;
+            }
+        }
+        GiftAsset::Basil => {
+            if amount > 100 {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    "You can gift up to **100** sprigs of Fresh Basil at a time.",
+                )
+                .await;
+            }
+            let owned =
+                db::tomato::get_item_quantity(pool, ctx.author().id.get(), ITEM_FRESH_BASIL)
+                    .await?;
+            if owned < amount {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    format!("Not enough in your bag! You have **{owned}× Fresh Basil** right now."),
+                )
+                .await;
+            }
+        }
+        GiftAsset::Umbrella => {
+            if amount > SHOP_UMBRELLA_MAX {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    format!(
+                        "Players can only hold up to **{SHOP_UMBRELLA_MAX}** Tomato Umbrellas at once."
+                    ),
+                )
+                .await;
+            }
+            let owned =
+                db::tomato::get_item_quantity(pool, ctx.author().id.get(), ITEM_TOMATO_UMBRELLA)
+                    .await?;
+            if owned < amount {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    format!(
+                        "Not enough in your bag! You have **{owned}× Tomato Umbrella** right now."
+                    ),
+                )
+                .await;
+            }
+            let recipient_owned =
+                db::tomato::get_item_quantity(pool, recipient.user.id.get(), ITEM_TOMATO_UMBRELLA)
+                    .await?;
+            if recipient_owned.saturating_add(amount) > SHOP_UMBRELLA_MAX {
+                return reject_with_cooldown_refund(
+                    ctx,
+                    format!(
+                        "☂️ **{}** already has **{recipient_owned}/{SHOP_UMBRELLA_MAX}** Tomato Umbrellas (max {SHOP_UMBRELLA_MAX}).",
+                        recipient.display_name()
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+
+    ctx.defer().await?;
     let sender_name = invoker_display_name(ctx).await;
 
     match asset {
@@ -237,7 +349,7 @@ pub async fn give(
                     } else {
                         "Tomato Coins"
                     };
-                    return reject_with_cooldown_refund(
+                    return send_deferred_rejection(
                         ctx,
                         format!(
                             "Not enough coins! You have **{} {bal_word}** right now.",
@@ -249,13 +361,6 @@ pub async fn give(
             }
         }
         GiftAsset::Tomato(kind) => {
-            if amount > 100 {
-                return reject_with_cooldown_refund(
-                    ctx,
-                    "You can gift up to **100** tomatoes at a time.",
-                )
-                .await;
-            }
             match db::tomato::transfer_item(
                 pool,
                 ctx.author().id.get(),
@@ -282,7 +387,7 @@ pub async fn give(
                     .await?;
                 }
                 ItemTransferResult::InsufficientItems { sender_owned } => {
-                    return reject_with_cooldown_refund(
+                    return send_deferred_rejection(
                         ctx,
                         format!(
                             "Not enough in your bag! You have **{sender_owned}× {}** right now.",
@@ -295,13 +400,6 @@ pub async fn give(
             }
         }
         GiftAsset::Basil => {
-            if amount > 100 {
-                return reject_with_cooldown_refund(
-                    ctx,
-                    "You can gift up to **100** sprigs of Fresh Basil at a time.",
-                )
-                .await;
-            }
             match db::tomato::transfer_item(
                 pool,
                 ctx.author().id.get(),
@@ -326,7 +424,7 @@ pub async fn give(
                     .await?;
                 }
                 ItemTransferResult::InsufficientItems { sender_owned } => {
-                    return reject_with_cooldown_refund(
+                    return send_deferred_rejection(
                         ctx,
                         format!(
                             "Not enough in your bag! You have **{sender_owned}× Fresh Basil** right now."
@@ -338,13 +436,6 @@ pub async fn give(
             }
         }
         GiftAsset::Umbrella => {
-            if amount > SHOP_UMBRELLA_MAX {
-                return reject_with_cooldown_refund(
-                    ctx,
-                    format!("Players can only hold up to **{SHOP_UMBRELLA_MAX}** Tomato Umbrellas at once."),
-                )
-                .await;
-            }
             match db::tomato::transfer_item(
                 pool,
                 ctx.author().id.get(),
@@ -374,9 +465,11 @@ pub async fn give(
                     .await?;
                 }
                 ItemTransferResult::InsufficientItems { sender_owned } => {
-                    return reject_with_cooldown_refund(
+                    return send_deferred_rejection(
                         ctx,
-                        format!("Not enough in your bag! You have **{sender_owned}× Tomato Umbrella** right now."),
+                        format!(
+                            "Not enough in your bag! You have **{sender_owned}× Tomato Umbrella** right now."
+                        ),
                     )
                     .await;
                 }
@@ -384,7 +477,7 @@ pub async fn give(
                     recipient_owned,
                     max_owned,
                 } => {
-                    return reject_with_cooldown_refund(
+                    return send_deferred_rejection(
                         ctx,
                         format!(
                             "☂️ **{}** already has **{recipient_owned}/{max_owned}** Tomato Umbrellas (max {max_owned}).",

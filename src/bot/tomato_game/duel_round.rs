@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
-    CreateInteractionResponse, UserId,
+    ButtonStyle, Color, ComponentInteraction, ComponentInteractionCollector, CreateAllowedMentions,
+    CreateButton, UserId,
 };
 
 use crate::bot::ui::unicode_emoji;
@@ -18,7 +18,11 @@ use super::throw::spawn_ephemeral_notice;
 const DRAW_TIMEOUT_SECS: u64 = 10;
 
 pub(super) enum RoundOutcome {
-    Finished { color: Color, text: String },
+    Finished {
+        color: Color,
+        text: String,
+        click: Option<Box<ComponentInteraction>>,
+    },
     Cancelled,
 }
 
@@ -40,7 +44,21 @@ pub(super) async fn run_duel_round(
     let c_id = c_uid.get();
     let o_id = o_uid.get();
 
-    // Re-verify play mode right before locking funds (catches mid-accept or mid-rematch changes).
+    // Re-verify privacy restrictions & play mode right before locking funds (catches mid-accept or mid-rematch changes).
+    let c_privacy_blocked =
+        db::privacy::is_restricted_fail_closed(pool, c_id, "game_participation").await;
+    let o_privacy_blocked =
+        db::privacy::is_restricted_fail_closed(pool, o_id, "game_participation").await;
+    if c_privacy_blocked || o_privacy_blocked {
+        let card = action_card(
+            Color::DARK_GREY,
+            "🛡️ Duel cancelled because one of the duelists opted out of game participation via privacy settings.",
+            None,
+            vec![],
+        );
+        let _ = edit_v2_message(ctx.http(), msg, card, CreateAllowedMentions::new()).await;
+        return Ok(RoundOutcome::Cancelled);
+    }
     let c_blocked = db::tomato::get_stats(pool, c_id)
         .await?
         .is_some_and(|s| s.opted_out || s.basil_only);
@@ -178,9 +196,6 @@ pub(super) async fn run_duel_round(
         } else {
             "\n🤝 Friendly duel: **0 coins** exchanged, no W–L record change".to_string()
         };
-        let _ = comp
-            .create_response(ctx.http(), CreateInteractionResponse::Acknowledge)
-            .await;
         if let Ok(Some(late)) =
             tokio::time::timeout(Duration::from_millis(50), hold_stream.next()).await
         {
@@ -195,6 +210,7 @@ pub(super) async fn run_duel_round(
             text: format!(
                 "### 🚨 FALSE START!\n**{loser_name}** flinched and dropped their tomato! **{winner_name}** wins by default!{payout_line}"
             ),
+            click: Some(Box::new(comp)),
         });
     }
 
@@ -294,10 +310,6 @@ pub(super) async fn run_duel_round(
         } else {
             "\n🤝 Friendly duel: **0 coins** exchanged, no W–L record change".to_string()
         };
-        let _ = comp
-            .create_response(ctx.http(), CreateInteractionResponse::Acknowledge)
-            .await;
-
         if let Ok(Some(late)) =
             tokio::time::timeout(Duration::from_millis(50), draw_stream.next()).await
         {
@@ -312,6 +324,7 @@ pub(super) async fn run_duel_round(
             text: format!(
                 "### 🏆 QUICKDRAW!\n**{winner_name}** splatted **{loser_name}** in **`{reaction_secs:.2}s`**!{payout_line}"
             ),
+            click: Some(Box::new(comp)),
         });
     }
 
@@ -326,5 +339,6 @@ pub(super) async fn run_duel_round(
         text: format!(
             "### 🤷 DRAW!\nNeither **{c_name}** nor **{o_name}** threw in time.{refund_note}"
         ),
+        click: None,
     })
 }

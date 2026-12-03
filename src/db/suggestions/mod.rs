@@ -80,6 +80,23 @@ pub enum SuggestionError {
     Database(String),
 }
 
+impl SuggestionError {
+    /// Safe message suitable for surfacing directly to Discord members without leaking raw SQL errors.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Validation(m)
+            | Self::NotFound(m)
+            | Self::Forbidden(m)
+            | Self::Conflict(m)
+            | Self::RateLimited(m) => m.clone(),
+            Self::Database(_) => {
+                "Something went wrong while updating the Suggestion Box. Please try again in a moment."
+                    .to_string()
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for SuggestionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

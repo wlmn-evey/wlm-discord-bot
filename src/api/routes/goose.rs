@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use chrono::Utc;
+use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -454,10 +456,21 @@ pub async fn update_goose_settings_api(
 pub async fn force_spawn_goose_api(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
-    payload: Option<Json<ForceSpawnRequest>>,
+    body: Bytes,
 ) -> Result<(StatusCode, Json<ForceSpawnResponse>), ApiError> {
     let gid = require_guild_id(&state)?;
-    let channel_override = match payload.and_then(|Json(p)| p.channel_id) {
+    let payload: ForceSpawnRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ForceSpawnRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid JSON request body: {err}"),
+            )
+        })?
+    };
+
+    let channel_override = match payload.channel_id {
         Some(raw) if !raw.trim().is_empty() => {
             let nz = parse_snowflake(raw.trim()).map_err(|msg| {
                 ApiError::new(
@@ -465,7 +478,56 @@ pub async fn force_spawn_goose_api(
                     format!("Invalid channel_id: {msg}"),
                 )
             })?;
-            Some(nz.get())
+            let target_cid = nz.get();
+            let Some(handle) = state.discord_handle().await else {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Discord bot is currently offline; cannot validate target channel.",
+                ));
+            };
+            let bot_id = handle.cache.current_user().id;
+            let validated: Result<(), ApiError> = handle
+                .cache
+                .guild(serenity::GuildId::new(gid))
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Server channel cache is not ready yet. Try again in a moment.",
+                    )
+                })
+                .and_then(|g| {
+                    let Some(ch) = g.viewable_channels.get(&serenity::ChannelId::new(target_cid))
+                    else {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "Selected channel does not belong to this server or is not viewable by the bot.",
+                        ));
+                    };
+                    if !matches!(
+                        ch.base.kind,
+                        serenity::ChannelType::Text | serenity::ChannelType::News
+                    ) {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "Target channel must be a text or announcement channel.",
+                        ));
+                    }
+                    let can_send = g.members.get(&bot_id).is_some_and(|bot_member| {
+                        g.user_permissions_in(ch, bot_member).contains(
+                            serenity::Permissions::VIEW_CHANNEL
+                                | serenity::Permissions::SEND_MESSAGES,
+                        )
+                    });
+                    if !can_send {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "The bot does not have View Channel & Send Messages permissions in that channel.",
+                        ));
+                    }
+                    Ok(())
+                });
+            validated?;
+            Some(target_cid)
         }
         _ => None,
     };
@@ -514,10 +576,20 @@ pub async fn force_spawn_goose_api(
 pub async fn force_end_goose_api(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
-    payload: Option<Json<ForceEndRequest>>,
+    body: Bytes,
 ) -> Result<Json<ForceEndResponse>, ApiError> {
     let gid = require_guild_id(&state)?;
-    let post_gazette = payload.map(|Json(p)| p.post_gazette).unwrap_or(true);
+    let payload: ForceEndRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ForceEndRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|err| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid JSON request body: {err}"),
+            )
+        })?
+    };
+    let post_gazette = payload.post_gazette;
     let gazette = force_end_rampage(&state, gid, post_gazette)
         .await
         .map_err(|e| map_goose_error("force_end_rampage", e))?;

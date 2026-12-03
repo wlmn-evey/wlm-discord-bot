@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub use arsenal::{
     GooseAmmoConsumeResult, GooseArsenalRow, cleanup_expired_arsenal, consume_ammo, grant_ammo,
-    grant_random_ammo, list_player_arsenal,
+    grant_random_ammo, grant_random_ammo_from_pool, list_player_arsenal, refund_ammo,
 };
 pub use rampage::{
     GooseActionRow, GooseActivityRechargeOutcome, GooseAwardHolder, GooseFeedOutcome,
@@ -18,7 +18,7 @@ pub use rampage::{
     force_clear_stuck_rampage, get_active_rampage, get_rampage, get_rampage_webhook,
     increment_end_failure, list_rampage_actions, list_rampage_history,
     list_recent_activity_candidates, record_activity_and_check_recharge, record_random_action,
-    set_gazette_message,
+    set_gazette_message, update_action_detail,
 };
 pub use settings::{GooseSettingsRow, UpdateGooseSettings, get_settings, upsert_settings};
 
@@ -141,6 +141,19 @@ impl std::fmt::Display for GooseError {
                 "You need to wait {}s before feeding the goose again.",
                 (*retry_after_secs).max(1)
             ),
+        }
+    }
+}
+
+impl GooseError {
+    /// Sanitized message safe to show directly to Discord members (never leaks raw SQLx internals).
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Database(_) => {
+                "Something went wrong talking to the database. Please try again in a moment."
+                    .to_string()
+            }
+            other => other.to_string(),
         }
     }
 }
@@ -325,6 +338,9 @@ impl GooseAmmoType {
         Self::StealthTomato,
         Self::Honkinator,
     ];
+
+    /// Non-offensive Goose ammo safe to drop for Basil-Only cozy players.
+    pub const NON_OFFENSIVE: [Self; 2] = [Self::GoldenTomato, Self::Honkinator];
 
     pub fn as_str(self) -> &'static str {
         match self {

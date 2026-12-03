@@ -3,13 +3,14 @@ use std::collections::{HashMap, HashSet};
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serde::Serialize;
 use serenity::model::id::{GuildId, RoleId};
 use tracing::{error, warn};
 
 use super::entities::{enrich_mod_log_rows, resolve_guild_entities};
 use super::moderation::{ModLogsQuery, ModerationLogsResponse};
-use super::{internal_db_error, resolve_graduation_threshold};
+use super::{internal_db_error, parse_optional_snowflake, resolve_graduation_threshold};
 use crate::api::auth::{ApiError, WelcomeWagonAuth};
 use crate::bot::welcome_wagon::{SuggestReportError, run_suggest_graduates_once};
 use crate::db;
@@ -226,6 +227,50 @@ pub async fn cancel_queued_graduation(
     ))
 }
 
+fn parse_history_date_bound(
+    raw: Option<&str>,
+    label: &str,
+    is_upper: bool,
+) -> Result<Option<(DateTime<Utc>, String)>, ApiError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        let raw_utc = dt.with_timezone(&Utc);
+        let mut bound_utc = raw_utc.with_nanosecond(0).unwrap_or(raw_utc);
+        if !is_upper && raw_utc.nanosecond() > 0 {
+            bound_utc += Duration::seconds(1);
+        }
+        return Ok(Some((
+            raw_utc,
+            bound_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        )));
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        let utc = naive.and_utc();
+        return Ok(Some((utc, utc.format("%Y-%m-%dT%H:%M:%SZ").to_string())));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let naive = if is_upper {
+            date.and_hms_opt(23, 59, 59)
+        } else {
+            date.and_hms_opt(0, 0, 0)
+        }
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid {label} date boundary."),
+            )
+        })?;
+        let utc = naive.and_utc();
+        return Ok(Some((utc, utc.format("%Y-%m-%dT%H:%M:%SZ").to_string())));
+    }
+    Err(ApiError::new(
+        StatusCode::BAD_REQUEST,
+        format!("Invalid {label} timestamp (use YYYY-MM-DD or RFC 3339 UTC)."),
+    ))
+}
+
 pub async fn get_graduation_history(
     _auth: WelcomeWagonAuth,
     State(state): State<AppState>,
@@ -239,6 +284,21 @@ pub async fn get_graduation_history(
         }));
     };
 
+    let target_user_id =
+        parse_optional_snowflake(query.target_user_id.as_deref(), "target_user_id")?;
+    let moderator_id = parse_optional_snowflake(query.moderator_id.as_deref(), "moderator_id")?;
+    let channel_id = parse_optional_snowflake(query.channel_id.as_deref(), "channel_id")?;
+    let from_bound = parse_history_date_bound(query.from.as_deref(), "from", false)?;
+    let to_bound = parse_history_date_bound(query.to.as_deref(), "to", true)?;
+    if let (Some((f_dt, _)), Some((t_dt, _))) = (&from_bound, &to_bound)
+        && f_dt > t_dt
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "'from' timestamp must be on or before 'to'.",
+        ));
+    }
+
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
     let (rows, total_count) = db::moderation::list_actions_filtered(
@@ -246,9 +306,16 @@ pub async fn get_graduation_history(
         gid,
         &ModerationLogFilter {
             action: Some("graduate"),
+            category: None,
+            target_user_id,
+            moderator_id,
+            channel_id,
+            search: query.q.as_deref(),
+            from: from_bound.as_ref().map(|(_, s)| s.as_str()),
+            to: to_bound.as_ref().map(|(_, s)| s.as_str()),
+            disciplinary_only: false,
             limit,
             offset,
-            ..Default::default()
         },
     )
     .await
@@ -319,7 +386,8 @@ pub async fn send_graduation_report(
         .await
         .map_err(|err| match err {
             SuggestReportError::Misconfigured(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),
-            SuggestReportError::DiscordFailed(detail) => {
+            SuggestReportError::DiscordFailed(detail)
+            | SuggestReportError::PartialDiscordFailed { detail, .. } => {
                 warn!(error = %detail, "Discord rejected graduation report post");
                 ApiError::new(
                     StatusCode::BAD_GATEWAY,

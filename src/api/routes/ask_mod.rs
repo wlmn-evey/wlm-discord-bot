@@ -201,11 +201,20 @@ async fn enrich_inquiry(
     let claimed_by_name = resolve_opt_member_name(state, guild_id, row.claimed_by).await;
     let closed_by_name = resolve_opt_member_name(state, guild_id, row.closed_by).await;
     let url = thread_url(guild_id, row.thread_id as u64);
-    let awaiting_staff = is_active_status(&row.status)
-        && match row.last_staff_reply_at.as_deref() {
+    let awaiting_staff = if !is_active_status(&row.status) {
+        false
+    } else {
+        match row.last_staff_reply_at.as_deref() {
             None => true,
-            Some(ts) => row.last_message_at.as_str() > ts,
-        };
+            Some(ts) if row.last_message_at.as_str() > ts => true,
+            Some(ts) if row.last_message_at.as_str() == ts => {
+                ask_mod::is_latest_message_non_staff(&state.pool, guild_id, row.id)
+                    .await
+                    .unwrap_or(false)
+            }
+            Some(_) => false,
+        }
+    };
 
     StaffAskModInquiryDto {
         inquiry: row,
@@ -298,7 +307,13 @@ pub async fn action_setup_ask_mod_panel(
     let target_cid = parse_optional_snowflake(Some(&payload.channel_id), "channel_id")?
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Please select a target channel."))?;
 
-    let channel_label = if let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) {
+    let channel_label = {
+        let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) else {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Guild cache is not ready yet. Please try again in a moment.",
+            ));
+        };
         let cid = ChannelId::new(target_cid);
         let Some(ch) = guild.viewable_channels.get(&cid) else {
             return Err(ApiError::new(
@@ -313,16 +328,22 @@ pub async fn action_setup_ask_mod_panel(
             ));
         }
         format!("#{}", ch.base.name)
-    } else {
-        format!("<#{target_cid}>")
     };
 
     let msg = post_ask_mod_hub_panel(&handle.http, &state, guild_id, ChannelId::new(target_cid))
         .await
         .map_err(|err| {
+            tracing::warn!(
+                guild_id,
+                channel_id = target_cid,
+                error = %err,
+                "Failed to post Ask a Mod panel"
+            );
             ApiError::new(
                 StatusCode::BAD_GATEWAY,
-                format!("Failed to post Ask a Mod panel in {channel_label}: {err}"),
+                format!(
+                    "Failed to post Ask a Mod panel in {channel_label}. Please verify the bot has View Channel and Send Messages permissions there."
+                ),
             )
         })?;
 
@@ -541,8 +562,8 @@ pub async fn close_ask_mod_inquiry(
         Some(closed.author_id as u64),
         Some(closed.thread_id as u64),
         actor_id,
-        payload
-            .summary
+        closed
+            .close_summary
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Closed Ask a Mod inquiry via dashboard"),

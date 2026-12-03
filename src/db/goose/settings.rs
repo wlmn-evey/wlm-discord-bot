@@ -88,7 +88,53 @@ pub async fn upsert_settings(
     guild_id: u64,
     patch: &UpdateGooseSettings,
 ) -> GooseResult<GooseSettingsRow> {
-    let current = get_settings(pool, guild_id).await?;
+    let mut tx = pool.begin().await?;
+    let defaults = GooseSettingsRow::default_for_guild(guild_id);
+
+    sqlx::query(
+        r#"
+        INSERT INTO goose_settings (
+            guild_id, enabled, channel_id, spawn_chance,
+            base_duration_minutes, max_duration_minutes,
+            feed_cooldown_seconds, action_interval_min_minutes,
+            action_interval_max_minutes, ammo_expiry_hours,
+            footprints_enabled, new_member_bonus_enabled, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(defaults.enabled)
+    .bind(defaults.channel_id)
+    .bind(defaults.spawn_chance)
+    .bind(defaults.base_duration_minutes)
+    .bind(defaults.max_duration_minutes)
+    .bind(defaults.feed_cooldown_seconds)
+    .bind(defaults.action_interval_min_minutes)
+    .bind(defaults.action_interval_max_minutes)
+    .bind(defaults.ammo_expiry_hours)
+    .bind(defaults.footprints_enabled)
+    .bind(defaults.new_member_bonus_enabled)
+    .execute(&mut *tx)
+    .await?;
+
+    let current: GooseSettingsRow = sqlx::query_as(
+        r#"
+        SELECT
+            guild_id, enabled, channel_id, spawn_chance,
+            base_duration_minutes, max_duration_minutes,
+            feed_cooldown_seconds, action_interval_min_minutes,
+            action_interval_max_minutes, ammo_expiry_hours,
+            footprints_enabled, new_member_bonus_enabled, updated_at
+        FROM goose_settings
+        WHERE guild_id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let enabled = patch.enabled.unwrap_or(current.enabled);
     let channel_id = match patch.channel_id {
@@ -166,27 +212,20 @@ pub async fn upsert_settings(
 
     let saved: GooseSettingsRow = sqlx::query_as(
         r#"
-        INSERT INTO goose_settings (
-            guild_id, enabled, channel_id, spawn_chance,
-            base_duration_minutes, max_duration_minutes,
-            feed_cooldown_seconds, action_interval_min_minutes,
-            action_interval_max_minutes, ammo_expiry_hours,
-            footprints_enabled, new_member_bonus_enabled, updated_at
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, utc_now_iso())
-        ON CONFLICT (guild_id) DO UPDATE SET
-            enabled = EXCLUDED.enabled,
-            channel_id = EXCLUDED.channel_id,
-            spawn_chance = EXCLUDED.spawn_chance,
-            base_duration_minutes = EXCLUDED.base_duration_minutes,
-            max_duration_minutes = EXCLUDED.max_duration_minutes,
-            feed_cooldown_seconds = EXCLUDED.feed_cooldown_seconds,
-            action_interval_min_minutes = EXCLUDED.action_interval_min_minutes,
-            action_interval_max_minutes = EXCLUDED.action_interval_max_minutes,
-            ammo_expiry_hours = EXCLUDED.ammo_expiry_hours,
-            footprints_enabled = EXCLUDED.footprints_enabled,
-            new_member_bonus_enabled = EXCLUDED.new_member_bonus_enabled,
+        UPDATE goose_settings
+        SET enabled = $2,
+            channel_id = $3,
+            spawn_chance = $4,
+            base_duration_minutes = $5,
+            max_duration_minutes = $6,
+            feed_cooldown_seconds = $7,
+            action_interval_min_minutes = $8,
+            action_interval_max_minutes = $9,
+            ammo_expiry_hours = $10,
+            footprints_enabled = $11,
+            new_member_bonus_enabled = $12,
             updated_at = utc_now_iso()
+        WHERE guild_id = $1
         RETURNING
             guild_id, enabled, channel_id, spawn_chance,
             base_duration_minutes, max_duration_minutes,
@@ -207,8 +246,9 @@ pub async fn upsert_settings(
     .bind(ammo_expiry_hours)
     .bind(footprints_enabled)
     .bind(new_member_bonus_enabled)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(saved)
 }

@@ -31,6 +31,23 @@ pub enum QaError {
     Database(String),
 }
 
+impl QaError {
+    /// Member-safe error message that hides internal `sqlx::Error` / DB details.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Validation(m)
+            | Self::NotFound(m)
+            | Self::Forbidden(m)
+            | Self::Conflict(m)
+            | Self::RateLimited(m) => m.clone(),
+            Self::Database(_) => {
+                "Something went wrong while accessing Q&A data. Please try again in a moment."
+                    .to_string()
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for QaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -270,16 +287,17 @@ pub struct QaEscalationLogRow {
 pub use answers_votes::{
     QaForumReplyRecord, accept_answer, cast_vote, clear_answer_forum_message, delete_answer,
     delete_forum_reply_by_message, get_answer, get_user_vote, list_answers,
-    list_forum_reply_records, list_pending_answers, list_user_votes_for_question, moderate_answer,
-    record_forum_reply, set_answer_attribution, set_answer_forum_message,
-    set_answer_mod_alert_message, submit_answer, update_forum_reply_body,
+    list_forum_reply_records, list_pending_answers, list_user_answers,
+    list_user_votes_for_question, moderate_answer, record_forum_reply, set_answer_attribution,
+    set_answer_forum_message, set_answer_mod_alert_message, submit_answer, update_forum_reply_body,
 };
 pub use questions::{
     PublicQuestionSort, QuestionFilter, ask_question, close_question, count_approved_questions,
     count_pending_items, edit_question, get_question, get_question_by_forum_thread,
     increment_view_count_if_approved, list_forum_linked_questions, list_public_questions,
     list_questions, moderate_question, search_public_questions, search_questions,
-    set_question_attribution, set_question_forum_post, set_question_mod_alert_message,
+    search_questions_filtered, set_question_attribution, set_question_forum_post,
+    set_question_mod_alert_message,
 };
 pub use settings::{QaSettingsUpdate, get_settings, upsert_settings};
 pub use taxonomy::{

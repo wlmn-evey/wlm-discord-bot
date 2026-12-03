@@ -417,3 +417,29 @@ pub(super) async fn ensure_stats_row(
         .await?;
     Ok(())
 }
+
+/// Ensure every user in `user_ids` has a `tomato_stats` row and lock all of them
+/// in ascending `user_id` order (`FOR UPDATE`) to prevent `40P01` deadlocks across
+/// concurrent multi-user transactions.
+pub(super) async fn ensure_and_lock_stats_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_ids: &[u64],
+) -> sqlx::Result<()> {
+    let mut sorted: Vec<u64> = user_ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return Ok(());
+    }
+    for &uid in &sorted {
+        ensure_stats_row(&mut **tx, uid).await?;
+    }
+    let ids_i64: Vec<i64> = sorted.into_iter().map(|u| u as i64).collect();
+    let _: Vec<(i64,)> = sqlx::query_as(
+        "SELECT user_id FROM tomato_stats WHERE user_id = ANY($1) ORDER BY user_id ASC FOR UPDATE",
+    )
+    .bind(&ids_i64)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(())
+}

@@ -7,13 +7,13 @@ use serenity::{
 use tracing::warn;
 
 use crate::bot::moderation::member_is_staff_moderator;
-use crate::bot::ui::{ModalValues, update_v2_component};
+use crate::bot::ui::ModalValues;
 use crate::db;
 use crate::db::suggestions::{self, SuggestionFilter, SuggestionSort, VoteAction};
 use crate::state::AppState;
 
 use super::cards::{
-    ATTR_TOGGLE_PREFIX, BOARD_VOTE_PREFIX, BROWSE_OPEN_SELECT, BROWSE_PAGE_PREFIX,
+    ATTR_TOGGLE_PREFIX, BOARD_VOTE_PREFIX, BROWSE_BACK_BTN, BROWSE_OPEN_SELECT, BROWSE_PAGE_PREFIX,
     BROWSE_SORT_PREFIX, BROWSE_STATUS_SELECT, DETAIL_VOTE_PREFIX, HUB_BTN_BROWSE, HUB_BTN_MINE,
     HUB_BTN_SUBMIT, LIST_PAGE_SIZE, MINE_ATTR_SELECT, MINE_PAGE_PREFIX, MOD_ACTION_PREFIX,
     build_browse_card, build_detail_card, build_info_card, build_mine_card, build_submitted_card,
@@ -25,7 +25,7 @@ use super::modals::{
 use super::{
     SUG_CUSTOM_ID_PREFIX, notify_author_suggestion_updated, post_suggestion_mod_alert,
     resolve_public_author_label, suggestion_board_url, sync_suggestion_board_post,
-    sync_suggestion_mod_alert,
+    sync_suggestion_board_post_with_status, sync_suggestion_mod_alert,
 };
 
 /// Global persistent dispatcher for all `sug:*` component and modal interactions.
@@ -189,8 +189,18 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
 
     // ── Hub: Submit button -> open V2 modal immediately ─────────────────────
     if cid == HUB_BTN_SUBMIT {
-        let Ok(cfg) = suggestions::get_settings(&state.pool, gid).await else {
-            return;
+        let cfg = match suggestions::get_settings(&state.pool, gid).await {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                warn!(guild_id = gid, error = %err, "Failed to load Suggestion Box settings");
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    comp,
+                    build_info_card(Color::RED, "Suggestion Box Unavailable", err.user_message()),
+                )
+                .await;
+                return;
+            }
         };
         if !cfg.enabled {
             reply_comp_ephemeral(
@@ -215,8 +225,65 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
     // ── Hub: Browse button ──────────────────────────────────────────────────
     if cid == HUB_BTN_BROWSE {
         let _ = comp.defer_ephemeral(&ctx.http).await;
-        let Ok(cfg) = suggestions::get_settings(&state.pool, gid).await else {
+        let cfg = match suggestions::get_settings(&state.pool, gid).await {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                warn!(guild_id = gid, error = %err, "Failed to load Suggestion Box settings");
+                edit_comp_deferred(
+                    &ctx.http,
+                    comp,
+                    build_info_card(Color::RED, "Suggestion Box Unavailable", err.user_message()),
+                )
+                .await;
+                return;
+            }
+        };
+        if !cfg.enabled {
+            edit_comp_deferred(
+                &ctx.http,
+                comp,
+                build_info_card(
+                    Color::DARK_GREY,
+                    "Suggestion Box Paused",
+                    "The Suggestion Box is currently paused by server staff.",
+                ),
+            )
+            .await;
             return;
+        }
+        let (items, total) = suggestions::list_suggestions(
+            &state.pool,
+            gid,
+            &SuggestionFilter {
+                public_only: true,
+                sort: Some(SuggestionSort::TopVoted),
+                limit: LIST_PAGE_SIZE,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let card = build_browse_card("all", SuggestionSort::TopVoted, &items, 1, total);
+        edit_comp_deferred(&ctx.http, comp, card).await;
+        return;
+    }
+
+    // ── Detail: Back to Browse (updates in place) ───────────────────────────
+    if cid == BROWSE_BACK_BTN {
+        let _ = comp.defer(&ctx.http).await;
+        let cfg = match suggestions::get_settings(&state.pool, gid).await {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                warn!(guild_id = gid, error = %err, "Failed to load Suggestion Box settings");
+                edit_comp_deferred(
+                    &ctx.http,
+                    comp,
+                    build_info_card(Color::RED, "Suggestion Box Unavailable", err.user_message()),
+                )
+                .await;
+                return;
+            }
         };
         if !cfg.enabled {
             edit_comp_deferred(
@@ -332,7 +399,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 edit_comp_deferred(
                     &ctx.http,
                     comp,
-                    build_info_card(Color::GOLD, "Couldn't Vote", err.to_string()),
+                    build_info_card(Color::GOLD, "Couldn't Vote", err.user_message()),
                 )
                 .await;
             }
@@ -354,6 +421,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             "down" => -1i16,
             _ => return,
         };
+        let _ = comp.defer(&ctx.http).await;
         let notice = match suggestions::cast_vote(&state.pool, gid, sid, uid, value).await {
             Ok(outcome) => {
                 sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid).await;
@@ -363,10 +431,10 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                     _ => "Recorded your 👎 downvote.".to_string(),
                 }
             }
-            Err(err) => err.to_string(),
+            Err(err) => err.user_message(),
         };
         let card = render_detail_card(ctx, state, gid, sid, uid, Some(&notice)).await;
-        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
 
@@ -375,6 +443,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let Ok(sid) = raw_id.parse::<i64>() else {
             return;
         };
+        let _ = comp.defer(&ctx.http).await;
         let notice = match suggestions::get_suggestion(&state.pool, gid, sid).await {
             Ok(Some(row)) => {
                 let next = !row.show_author_name;
@@ -388,17 +457,17 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                             "This suggestion is now anonymous publicly.".to_string()
                         }
                     }
-                    Err(err) => err.to_string(),
+                    Err(err) => err.user_message(),
                 }
             }
             _ => "Suggestion not found.".to_string(),
         };
         let card = render_detail_card(ctx, state, gid, sid, uid, Some(&notice)).await;
-        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
 
-    // ── Browse: Open suggestion detail select ───────────────────────────────
+    // ── Browse: Open suggestion detail select (updates in place) ────────────
     if cid == BROWSE_OPEN_SELECT {
         let Some(val) = selected_string_value(comp) else {
             return;
@@ -406,7 +475,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let Ok(sid) = val.parse::<i64>() else {
             return;
         };
-        let _ = comp.defer_ephemeral(&ctx.http).await;
+        let _ = comp.defer(&ctx.http).await;
         let card = render_detail_card(ctx, state, gid, sid, uid, None).await;
         edit_comp_deferred(&ctx.http, comp, card).await;
         return;
@@ -414,8 +483,14 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
 
     // ── Browse: Status filter select (`sug:browse:status:<sort>`) ───────────
     if let Some(sort_str) = cid.strip_prefix(BROWSE_STATUS_SELECT) {
-        let status_sel = selected_string_value(comp).unwrap_or("all");
+        let raw_status = selected_string_value(comp).unwrap_or("all");
+        let status_sel = if suggestions::is_public_status(raw_status) {
+            raw_status
+        } else {
+            "all"
+        };
         let sort = SuggestionSort::from_str_opt(Some(sort_str));
+        let _ = comp.defer(&ctx.http).await;
         let (items, total) = suggestions::list_suggestions(
             &state.pool,
             gid,
@@ -425,7 +500,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 } else {
                     Some(status_sel)
                 },
-                public_only: status_sel == "all",
+                public_only: true,
                 sort: Some(sort),
                 limit: LIST_PAGE_SIZE,
                 offset: 0,
@@ -435,7 +510,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         .await
         .unwrap_or_default();
         let card = build_browse_card(status_sel, sort, &items, 1, total);
-        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
 
@@ -445,8 +520,13 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         if parts.len() != 2 {
             return;
         }
-        let status_sel = parts[0];
+        let status_sel = if suggestions::is_public_status(parts[0]) {
+            parts[0]
+        } else {
+            "all"
+        };
         let sort = SuggestionSort::from_str_opt(Some(parts[1]));
+        let _ = comp.defer(&ctx.http).await;
         let (items, total) = suggestions::list_suggestions(
             &state.pool,
             gid,
@@ -456,7 +536,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 } else {
                     Some(status_sel)
                 },
-                public_only: status_sel == "all",
+                public_only: true,
                 sort: Some(sort),
                 limit: LIST_PAGE_SIZE,
                 offset: 0,
@@ -466,7 +546,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         .await
         .unwrap_or_default();
         let card = build_browse_card(status_sel, sort, &items, 1, total);
-        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
 
@@ -476,10 +556,15 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         if parts.len() != 3 {
             return;
         }
-        let status_sel = parts[0];
+        let status_sel = if suggestions::is_public_status(parts[0]) {
+            parts[0]
+        } else {
+            "all"
+        };
         let sort = SuggestionSort::from_str_opt(Some(parts[1]));
-        let page = parts[2].parse::<i64>().unwrap_or(1).max(1);
-        let offset = (page - 1) * LIST_PAGE_SIZE;
+        let page = parts[2].parse::<i64>().unwrap_or(1).clamp(1, 10_000);
+        let offset = page.saturating_sub(1).saturating_mul(LIST_PAGE_SIZE);
+        let _ = comp.defer(&ctx.http).await;
         let (items, total) = suggestions::list_suggestions(
             &state.pool,
             gid,
@@ -489,7 +574,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 } else {
                     Some(status_sel)
                 },
-                public_only: status_sel == "all",
+                public_only: true,
                 sort: Some(sort),
                 limit: LIST_PAGE_SIZE,
                 offset,
@@ -499,14 +584,15 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         .await
         .unwrap_or_default();
         let card = build_browse_card(status_sel, sort, &items, page, total);
-        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
 
     // ── Mine: Pagination (`sug:mine:page:<page>`) ───────────────────────────
     if let Some(raw_page) = cid.strip_prefix(MINE_PAGE_PREFIX) {
-        let page = raw_page.parse::<i64>().unwrap_or(1).max(1);
-        let offset = (page - 1) * LIST_PAGE_SIZE;
+        let page = raw_page.parse::<i64>().unwrap_or(1).clamp(1, 10_000);
+        let offset = page.saturating_sub(1).saturating_mul(LIST_PAGE_SIZE);
+        let _ = comp.defer(&ctx.http).await;
         let cfg = suggestions::get_settings(&state.pool, gid)
             .await
             .unwrap_or_else(|_| suggestions::SuggestionSettingsRow::defaults_for(gid));
@@ -524,7 +610,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         .await
         .unwrap_or_default();
         let card = build_mine_card(&items, page, total, cfg.allow_anonymous, None);
-        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
 
@@ -541,7 +627,8 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             .get(1)
             .and_then(|p| p.parse::<i64>().ok())
             .unwrap_or(1)
-            .max(1);
+            .clamp(1, 10_000);
+        let _ = comp.defer(&ctx.http).await;
 
         let notice = match suggestions::get_suggestion(&state.pool, gid, sid).await {
             Ok(Some(row)) => {
@@ -556,7 +643,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                             format!("Suggestion #{sid} is now anonymous publicly.")
                         }
                     }
-                    Err(err) => err.to_string(),
+                    Err(err) => err.user_message(),
                 }
             }
             _ => "Suggestion not found.".to_string(),
@@ -572,14 +659,14 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 author_id: Some(uid),
                 sort: Some(SuggestionSort::Newest),
                 limit: LIST_PAGE_SIZE,
-                offset: (page - 1) * LIST_PAGE_SIZE,
+                offset: page.saturating_sub(1).saturating_mul(LIST_PAGE_SIZE),
                 ..Default::default()
             },
         )
         .await
         .unwrap_or_default();
         let card = build_mine_card(&items, page, total, cfg.allow_anonymous, Some(&notice));
-        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
 
@@ -618,6 +705,14 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 return;
             };
             if row.status != "pending" {
+                sync_suggestion_mod_alert(
+                    &ctx.http,
+                    Some(&ctx.cache),
+                    gid,
+                    &row,
+                    "Another staff member",
+                )
+                .await;
                 reply_comp_ephemeral(
                     &ctx.http,
                     comp,
@@ -654,10 +749,15 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             let _ = comp.defer_ephemeral(&ctx.http).await;
             match suggestions::moderate_suggestion(&state.pool, gid, sid, uid, true, None).await {
                 Ok(approved) => {
-                    let published =
-                        sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid)
-                            .await
-                            .unwrap_or(approved);
+                    let (published_opt, board_synced) = sync_suggestion_board_post_with_status(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        state,
+                        gid,
+                        sid,
+                    )
+                    .await;
+                    let published = published_opt.unwrap_or(approved);
                     let mod_label = comp
                         .member
                         .as_ref()
@@ -671,7 +771,9 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                         &mod_label,
                     )
                     .await;
-                    notify_author_suggestion_updated(&ctx.http, gid, &published, "approved").await;
+                    let dm_sent =
+                        notify_author_suggestion_updated(&ctx.http, gid, &published, "approved")
+                            .await;
                     let _ = db::moderation::record_action(
                         &state.pool,
                         gid,
@@ -682,6 +784,16 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                         &format!("Approved Suggestion #{}", published.id),
                     )
                     .await;
+                    let publish_note = if board_synced {
+                        "and published it to the Suggestion Board."
+                    } else {
+                        "(status is now Open, though no board post was published — check board channel settings/permissions)."
+                    };
+                    let dm_note = if dm_sent {
+                        " The author was notified via DM."
+                    } else {
+                        " (Could not DM the author — their DMs may be closed.)"
+                    };
                     edit_comp_deferred(
                         &ctx.http,
                         comp,
@@ -689,7 +801,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                             Color::DARK_GREEN,
                             "Suggestion Approved",
                             format!(
-                                "Approved Suggestion **#{}** and published it to the Suggestion Box.",
+                                "Approved Suggestion **#{}** {publish_note}{dm_note}",
                                 published.id
                             ),
                         ),
@@ -697,10 +809,23 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                     .await;
                 }
                 Err(err) => {
+                    if matches!(err, suggestions::SuggestionError::Conflict(_))
+                        && let Ok(Some(current)) =
+                            suggestions::get_suggestion(&state.pool, gid, sid).await
+                    {
+                        sync_suggestion_mod_alert(
+                            &ctx.http,
+                            Some(&ctx.cache),
+                            gid,
+                            &current,
+                            "Another staff member",
+                        )
+                        .await;
+                    }
                     edit_comp_deferred(
                         &ctx.http,
                         comp,
-                        build_info_card(Color::GOLD, "Couldn't Approve", err.to_string()),
+                        build_info_card(Color::GOLD, "Couldn't Approve", err.user_message()),
                     )
                     .await;
                 }
@@ -762,7 +887,11 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                 edit_modal_deferred(
                     &ctx.http,
                     modal,
-                    build_info_card(Color::GOLD, "Couldn't Submit Suggestion", err.to_string()),
+                    build_info_card(
+                        Color::GOLD,
+                        "Couldn't Submit Suggestion",
+                        err.user_message(),
+                    ),
                 )
                 .await;
             }
@@ -801,7 +930,8 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                     .unwrap_or_else(|| modal.user.name.to_string());
                 sync_suggestion_mod_alert(&ctx.http, Some(&ctx.cache), gid, &rejected, &mod_label)
                     .await;
-                notify_author_suggestion_updated(&ctx.http, gid, &rejected, "rejected").await;
+                let dm_sent =
+                    notify_author_suggestion_updated(&ctx.http, gid, &rejected, "rejected").await;
                 let _ = db::moderation::record_action(
                     &state.pool,
                     gid,
@@ -809,28 +939,46 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                     Some(rejected.author_id as u64),
                     rejected.mod_alert_channel_id.map(|v| v as u64),
                     uid,
-                    reason.unwrap_or("Rejected pending suggestion"),
+                    rejected
+                        .staff_response
+                        .as_deref()
+                        .unwrap_or("Rejected pending suggestion"),
                 )
                 .await;
+                let dm_note = if dm_sent {
+                    "and sent a polite DM notification to the author."
+                } else {
+                    "(could not DM the author — their DMs may be closed)."
+                };
                 edit_modal_deferred(
                     &ctx.http,
                     modal,
                     build_info_card(
                         Color::ORANGE,
                         "Suggestion Rejected",
-                        format!(
-                            "Rejected Suggestion **#{}** and sent a polite DM notification to the author.",
-                            rejected.id
-                        ),
+                        format!("Rejected Suggestion **#{}** {dm_note}", rejected.id),
                     ),
                 )
                 .await;
             }
             Err(err) => {
+                if matches!(err, suggestions::SuggestionError::Conflict(_))
+                    && let Ok(Some(current)) =
+                        suggestions::get_suggestion(&state.pool, gid, sid).await
+                {
+                    sync_suggestion_mod_alert(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        gid,
+                        &current,
+                        "Another staff member",
+                    )
+                    .await;
+                }
                 edit_modal_deferred(
                     &ctx.http,
                     modal,
-                    build_info_card(Color::GOLD, "Couldn't Reject", err.to_string()),
+                    build_info_card(Color::GOLD, "Couldn't Reject", err.user_message()),
                 )
                 .await;
             }

@@ -574,3 +574,74 @@ async fn sam_exclusion_mutation_preserves_other_guild_settings_and_cleared_field
     assert!(rem_ch.channels.is_empty());
     assert_eq!(rem_ch.categories, vec![777_222]);
 }
+
+#[tokio::test]
+async fn tomato_hardening_coin_check_clamp_reflex_guard_and_deadlock_free_transfers() {
+    let pool = test_pool().await;
+    let u1 = 61_001u64;
+    let u2 = 61_002u64;
+
+    // 1. Coin clamping against MAX_TOMATO_COINS
+    db::tomato::increment_stat(
+        &pool,
+        u1,
+        TomatoStatField::Coins,
+        db::tomato::MAX_TOMATO_COINS + 500_000,
+    )
+    .await
+    .unwrap();
+    let capped = db::tomato::get_stats(&pool, u1)
+        .await
+        .unwrap()
+        .unwrap()
+        .coins;
+    assert_eq!(capped, db::tomato::MAX_TOMATO_COINS);
+
+    // 2. CHECK (coins >= 0) constraint rejects negative balances at DB level
+    assert!(
+        sqlx::query("UPDATE tomato_stats SET coins = -5 WHERE user_id = $1")
+            .bind(u1 as i64)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    // 3. FastestReflex guard ignores delta <= 0 so fastest_dodge_ms cannot be corrupted to 0
+    db::tomato::record_perfect_catch(&pool, u2, u1, "Regular Tomato", 450)
+        .await
+        .unwrap();
+    db::tomato::increment_stat(&pool, u1, TomatoStatField::FastestReflex, 0)
+        .await
+        .unwrap();
+    let stats_u1 = db::tomato::get_stats(&pool, u1).await.unwrap().unwrap();
+    assert_eq!(stats_u1.fastest_dodge_ms, Some(450));
+
+    // 4. Reverse-order concurrent transfers succeed cleanly without 40P01 deadlocks and conserve coins
+    let a = 62_001u64;
+    let b = 62_002u64;
+    db::tomato::increment_stat(&pool, a, TomatoStatField::Coins, 1_000)
+        .await
+        .unwrap();
+    db::tomato::increment_stat(&pool, b, TomatoStatField::Coins, 1_000)
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        let (r1, r2) = tokio::join!(
+            db::tomato::transfer_coins(&pool, a, b, 25),
+            db::tomato::transfer_coins(&pool, b, a, 25),
+        );
+        r1.unwrap();
+        r2.unwrap();
+    }
+    let a_bal = db::tomato::get_stats(&pool, a)
+        .await
+        .unwrap()
+        .unwrap()
+        .coins;
+    let b_bal = db::tomato::get_stats(&pool, b)
+        .await
+        .unwrap()
+        .unwrap()
+        .coins;
+    assert_eq!(a_bal + b_bal, 2_000);
+}

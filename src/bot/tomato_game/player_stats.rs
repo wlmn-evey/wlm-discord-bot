@@ -144,20 +144,28 @@ pub async fn tomatostats(
 
     let is_self = uid == ctx.author().id.get();
     let is_basil_only = stats_opt.as_ref().is_some_and(|s| s.basil_only);
+    let is_opted_out = stats_opt.as_ref().is_some_and(|s| s.opted_out)
+        || db::privacy::is_restricted_fail_closed(&ctx.data().pool, uid, "game_participation")
+            .await;
     let splatted_until_unix = stats_opt
         .as_ref()
         .and_then(|s| s.active_splatted_until_unix(chrono::Utc::now()));
-    let milestone_str = match next_ms {
-        Some(target) if target > msg_count => {
-            let left = target - msg_count;
-            let msg_word = if left == 1 { "message" } else { "messages" };
-            let owner_word = if is_self { "your" } else { "their" };
-            format!("{left} chat {msg_word} until {owner_word} next bonus drop")
+    let milestone_str = if is_opted_out {
+        "Chat bonus drops are paused while opted out.".to_string()
+    } else {
+        match next_ms {
+            Some(target) if target > msg_count => {
+                let left = target - msg_count;
+                let msg_word = if left == 1 { "message" } else { "messages" };
+                let owner_word = if is_self { "your" } else { "their" };
+                format!("{left} chat {msg_word} until {owner_word} next bonus drop")
+            }
+            _ if is_basil_only => {
+                "Chat with 5+ words to earn random coin and Fresh Basil drops!".to_string()
+            }
+            _ => "Chat with 5+ words to earn random coin, Fresh Basil, and lootbox drops!"
+                .to_string(),
         }
-        _ if is_basil_only => {
-            "Chat with 5+ words to earn random coin and Fresh Basil drops!".to_string()
-        }
-        _ => "Chat with 5+ words to earn random coin, Fresh Basil, and lootbox drops!".to_string(),
     };
 
     let coin_word = if coins == 1 { "Coin" } else { "Coins" };

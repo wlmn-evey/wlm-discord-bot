@@ -5,7 +5,7 @@ use tracing::warn;
 
 use crate::bot::busy::send_ephemeral_with_share;
 use crate::bot::moderation::invoker_display_name;
-use crate::bot::tomato_game::apply_splatted_status;
+use crate::bot::tomato_game::{apply_splatted_status, refund_user_cooldown};
 use crate::bot::ui::{
     container, divider, safe_v2_text, send_v2_deferred, text, v2_channel_message,
 };
@@ -219,6 +219,92 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
+/// Verify both the caller AND the bot can legally post a public message in `ctx.channel_id()`
+/// before consuming a `StealthTomato` (blocks `#waiting-room`, timed-out callers, locked/archived
+/// threads, read-only channels, and cache misses).
+async fn check_stealth_tomato_channel_permissions(
+    ctx: BotContext<'_>,
+    guild_id: u64,
+) -> Result<(), &'static str> {
+    let state = ctx.data();
+    let cid = ctx.channel_id().get();
+    if state.config.approval_waiting_room_channel_id == Some(cid) {
+        return Err("Stealth Tomatoes can't be launched in the waiting room.");
+    }
+    let author_member = ctx.author_member().await;
+    let bot_id = ctx.cache().current_user().id;
+    let Some(guild) = ctx.cache().guild(serenity::GuildId::new(guild_id)) else {
+        return Err(
+            "I couldn't verify channel posting permissions right now. Try again in a moment!",
+        );
+    };
+    let Some(caller_member) = author_member
+        .as_deref()
+        .or_else(|| guild.members.get(&ctx.author().id))
+    else {
+        return Err("I couldn't verify your server membership right now.");
+    };
+    if caller_member
+        .communication_disabled_until
+        .is_some_and(|until| until.unix_timestamp() > Utc::now().timestamp())
+    {
+        return Err("You can't launch Stealth Tomatoes while timed out.");
+    }
+    let Some(bot_member) = guild.members.get(&bot_id) else {
+        return Err("I couldn't verify my posting permissions in this channel right now.");
+    };
+
+    if let Some(ch) = guild.viewable_channels.get(&serenity::ChannelId::new(cid)) {
+        let caller_perms = guild.user_permissions_in(ch, caller_member);
+        if !caller_perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES) {
+            return Err("You don't have permission to post messages in this channel.");
+        }
+        let bot_perms = guild.user_permissions_in(ch, bot_member);
+        if !bot_perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES) {
+            return Err("I don't have permission to post Stealth Tomato cards in this channel.");
+        }
+        return Ok(());
+    }
+
+    if let Some(th) = guild.threads.iter().find(|t| t.id.get() == cid) {
+        let Some(parent) = guild.viewable_channels.get(&th.parent_id) else {
+            return Err("I couldn't verify posting permissions for this thread.");
+        };
+        let caller_perms = guild.user_permissions_in(parent, caller_member);
+        let bot_perms = guild.user_permissions_in(parent, bot_member);
+        let thread_closed = th.thread_metadata.locked() || th.thread_metadata.archived();
+        if thread_closed && !caller_perms.contains(Permissions::MANAGE_THREADS) {
+            return Err(
+                "This thread is locked or archived, so Stealth Tomatoes can't be sent here.",
+            );
+        }
+        if thread_closed && !bot_perms.contains(Permissions::MANAGE_THREADS) {
+            return Err("I can't post in this locked or archived thread.");
+        }
+        if !caller_perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES_IN_THREADS)
+        {
+            return Err("You don't have permission to post messages in this thread.");
+        }
+        if !bot_perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES_IN_THREADS) {
+            return Err("I don't have permission to post Stealth Tomato cards in this thread.");
+        }
+        return Ok(());
+    }
+
+    Err("I couldn't verify posting permissions for this channel.")
+}
+
+async fn reject_use_ammo(ctx: BotContext<'_>, message: impl Into<String>) -> Result<(), BotError> {
+    refund_user_cooldown(ctx);
+    ctx.send(
+        poise::CreateReply::default()
+            .content(message.into())
+            .ephemeral(true),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Feed the active goose to extend its rampage, escalate chaos, and join the Goose Crew
 #[poise::command(slash_command, guild_only)]
 pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
@@ -229,7 +315,26 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
-    let settings = db::goose::get_settings(&ctx.data().pool, guild_id).await?;
+    let pool = &ctx.data().pool;
+    let uid = ctx.author().id.get();
+
+    // Block opted-out Tomato players consistently with `/goose use` and crew ammo drops.
+    if db::tomato::get_stats(pool, uid)
+        .await?
+        .is_some_and(|s| s.opted_out)
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(
+                    "You're opted out of Tomato/Goose games. Run `/tomato-optout` to opt back in before feeding the goose!",
+                )
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let settings = db::goose::get_settings(pool, guild_id).await?;
     if !settings.enabled {
         ctx.send(
             poise::CreateReply::default()
@@ -240,10 +345,34 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
+    // Fast read-only pre-check so idle clicks remain ephemeral before deferring publicly.
+    let now = Utc::now();
+    let Some(active) = db::goose::get_active_rampage(pool, guild_id).await? else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("No goose is currently rampaging in this server.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    if active.is_expired(now) {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("The goose is already wrapping up its rampage!")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Defer BEFORE the DB write transaction so slow DB load never causes a 3s interaction timeout.
+    ctx.defer().await?;
+
     let outcome = match db::goose::feed_goose(
-        &ctx.data().pool,
+        pool,
         guild_id,
-        ctx.author().id.get(),
+        uid,
         Some(ctx.channel_id().get()),
         &settings,
         Utc::now(),
@@ -252,25 +381,22 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
     {
         Ok(o) => o,
         Err(GooseError::Cooldown { ready_unix, .. }) => {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "⏳ The goose is still chewing your last snack! You can feed again <t:{ready_unix}:R>."
-                    ))
-                    .ephemeral(true),
-            )
+            ctx.say(format!(
+                "⏳ The goose is still chewing your last snack! You can feed again <t:{ready_unix}:R>."
+            ))
             .await?;
             return Ok(());
         }
         Err(GooseError::NotFound(msg)) | Err(GooseError::Disabled(msg)) => {
-            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
-                .await?;
+            ctx.say(msg).await?;
             return Ok(());
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => {
+            warn!(user_id = uid, error = %err, "Failed to feed Goose via slash command");
+            ctx.say(err.user_message()).await?;
+            return Ok(());
+        }
     };
-
-    ctx.defer().await?;
 
     let feeder_name = invoker_display_name(ctx).await;
     let expires_ts = parse_utc_iso(&outcome.new_expires_at)
@@ -321,8 +447,9 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
 
-    // Announce chaos tier-up in the Goose Watch thread if we aren't already inside it.
-    if outcome.escalated && outcome.watch_thread_id != Some(ctx.channel_id().get() as i64) {
+    // Announce chaos tier-up in the Goose Watch thread if we aren't already posting in the same target channel.
+    let escalation_target = outcome.watch_thread_id.or(outcome.channel_id);
+    if outcome.escalated && escalation_target != Some(ctx.channel_id().get() as i64) {
         let notice = format!(
             "{} **CHAOS ESCALATED to {}!** <@{}> fed **{}** (feeding #{}).",
             outcome.chaos_level.emoji(),
@@ -350,27 +477,28 @@ pub async fn use_ammo(
     ctx: BotContext<'_>,
     #[description = "Which Goose ammo to use"]
     #[autocomplete = "autocomplete_goose_ammo"]
+    #[max_length = 64]
     ammo: String,
     #[description = "Primary target member"] target: Member,
     #[description = "Optional 2nd target (Splat Grenade only)"] target2: Option<Member>,
     #[description = "Optional 3rd target (Splat Grenade only)"] target3: Option<Member>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ensure_goose_guild(ctx).await? else {
+        refund_user_cooldown(ctx);
         return Ok(());
     };
     if !check_actor_game_privacy(ctx).await? {
+        refund_user_cooldown(ctx);
         return Ok(());
     }
 
     let settings = db::goose::get_settings(&ctx.data().pool, guild_id).await?;
     if !settings.enabled {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Goose Chaos Events are currently paused by server staff.")
-                .ephemeral(true),
+        return reject_use_ammo(
+            ctx,
+            "Goose Chaos Events are currently paused by server staff.",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let Some(ammo_type) = GooseAmmoType::from_str_key(&ammo) else {
@@ -379,15 +507,12 @@ pub async fn use_ammo(
             .map(|a| format!("`{}` ({})", a.as_str(), a.display_name()))
             .collect::<Vec<_>>()
             .join(", ");
-        ctx.send(
-            poise::CreateReply::default()
-                .content(format!(
-                    "I don't recognize `{ammo}`. Valid ammo types: {valid}."
-                ))
-                .ephemeral(true),
+        let safe_input = crate::serde_snowflake::truncate_chars(ammo.trim(), 64);
+        return reject_use_ammo(
+            ctx,
+            format!("I don't recognize `{safe_input}`. Valid ammo types: {valid}."),
         )
-        .await?;
-        return Ok(());
+        .await;
     };
 
     let actor_id = ctx.author().id;
@@ -396,57 +521,47 @@ pub async fn use_ammo(
     // Actor Tomato opt-out check (cozy Basil-Only players CAN still use Golden Goose Tomato & Honkinator).
     let actor_tomato = db::tomato::get_stats(pool, actor_id.get()).await?;
     if actor_tomato.as_ref().is_some_and(|s| s.opted_out) {
-        ctx.send(
-            poise::CreateReply::default()
-                .content(
-                    "You're opted out of Tomato/Goose games. Run `/tomato-optout` to opt back in.",
-                )
-                .ephemeral(true),
+        return reject_use_ammo(
+            ctx,
+            "You're opted out of Tomato/Goose games. Run `/tomato-optout` to opt back in.",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     if ammo_type.is_splat_offensive() && actor_tomato.as_ref().is_some_and(|s| s.basil_only) {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("🌿 You're in **Basil-Only** cozy mode (no splats)! You can still fire **✨ Golden Goose Tomatoes** and **🎺 The Honkinator**, or switch play mode via `/tomato-optout`.")
-                .ephemeral(true),
+        return reject_use_ammo(
+            ctx,
+            "🌿 You're in **Basil-Only** cozy mode (no splats)! You can still fire **✨ Golden Goose Tomatoes** and **🎺 The Honkinator**, or switch play mode via `/tomato-optout`.",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     // Collect & validate target list.
     let mut targets: Vec<Member> = vec![target];
     if let Some(t2) = target2 {
         if ammo_type != GooseAmmoType::SplatGrenade {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "Only **💣 Splat Grenade** can hit multiple targets — **{} {}** takes 1 target.",
-                        ammo_type.emoji(),
-                        ammo_type.display_name()
-                    ))
-                    .ephemeral(true),
+            return reject_use_ammo(
+                ctx,
+                format!(
+                    "Only **💣 Splat Grenade** can hit multiple targets — **{} {}** takes 1 target.",
+                    ammo_type.emoji(),
+                    ammo_type.display_name()
+                ),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
         targets.push(t2);
     }
     if let Some(t3) = target3 {
         if ammo_type != GooseAmmoType::SplatGrenade {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "Only **💣 Splat Grenade** can hit multiple targets — **{} {}** takes 1 target.",
-                        ammo_type.emoji(),
-                        ammo_type.display_name()
-                    ))
-                    .ephemeral(true),
+            return reject_use_ammo(
+                ctx,
+                format!(
+                    "Only **💣 Splat Grenade** can hit multiple targets — **{} {}** takes 1 target.",
+                    ammo_type.emoji(),
+                    ammo_type.display_name()
+                ),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
         targets.push(t3);
     }
@@ -455,34 +570,20 @@ pub async fn use_ammo(
     let mut seen_ids = std::collections::HashSet::new();
     for t in &targets {
         if t.user.id == actor_id {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content("You can't use Goose ammo on yourself!")
-                    .ephemeral(true),
-            )
-            .await?;
-            return Ok(());
+            return reject_use_ammo(ctx, "You can't use Goose ammo on yourself!").await;
         }
         if t.user.bot() {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content("You can't target bots with Goose ammo!")
-                    .ephemeral(true),
-            )
-            .await?;
-            return Ok(());
+            return reject_use_ammo(ctx, "You can't target bots with Goose ammo!").await;
         }
         if !seen_ids.insert(t.user.id) {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content("Pick distinct targets — you listed the same member twice!")
-                    .ephemeral(true),
+            return reject_use_ammo(
+                ctx,
+                "Pick distinct targets — you listed the same member twice!",
             )
-            .await?;
-            return Ok(());
+            .await;
         }
 
-        // Prevent sniping members who cannot see this channel.
+        // Prevent sniping members who cannot see this channel (fail closed on cache miss).
         let can_view = ctx
             .cache()
             .guild(serenity::GuildId::new(guild_id))
@@ -503,60 +604,67 @@ pub async fn use_ammo(
                         .contains(Permissions::VIEW_CHANNEL),
                 )
             })
-            .unwrap_or(true);
+            .unwrap_or(false);
         if !can_view {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "**{}** can't see this channel, so that wouldn't be fair!",
-                        t.display_name()
-                    ))
-                    .ephemeral(true),
+            return reject_use_ammo(
+                ctx,
+                format!(
+                    "**{}** can't see this channel (or channel visibility couldn't be verified), so that wouldn't be fair!",
+                    t.display_name()
+                ),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
 
         // Fail-closed GDPR Art. 21 target check BEFORE touching arsenal stock.
         if db::privacy::is_restricted_fail_closed(pool, t.user.id.get(), "game_participation").await
         {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "🛡️ **{}** has opted out of game participation via privacy settings.",
-                        t.display_name()
-                    ))
-                    .ephemeral(true),
+            return reject_use_ammo(
+                ctx,
+                format!(
+                    "🛡️ **{}** has opted out of game participation via privacy settings.",
+                    t.display_name()
+                ),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
 
         let t_stats = db::tomato::get_stats(pool, t.user.id.get()).await?;
         if t_stats.as_ref().is_some_and(|s| s.opted_out) {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "🛡️ **{}** has opted out of the Tomato & Goose games.",
-                        t.display_name()
-                    ))
-                    .ephemeral(true),
+            return reject_use_ammo(
+                ctx,
+                format!(
+                    "🛡️ **{}** has opted out of the Tomato & Goose games.",
+                    t.display_name()
+                ),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
         if ammo_type.is_splat_offensive() && t_stats.as_ref().is_some_and(|s| s.basil_only) {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content(format!(
-                        "🌿 **{}** is in **Basil-Only** cozy mode (protected from splats)! Try a **✨ Golden Goose Tomato** or **🎺 The Honkinator** instead.",
-                        t.display_name()
-                    ))
-                    .ephemeral(true),
+            return reject_use_ammo(
+                ctx,
+                format!(
+                    "🌿 **{}** is in **Basil-Only** cozy mode (protected from splats)! Try a **✨ Golden Goose Tomato** or **🎺 The Honkinator** instead.",
+                    t.display_name()
+                ),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
+    }
+
+    // For StealthTomato, enforce `#waiting-room` exclusion + caller & bot posting permissions
+    // BEFORE deferring or consuming ammo so read-only channels can never be spammed.
+    if ammo_type == GooseAmmoType::StealthTomato
+        && let Err(reason) = check_stealth_tomato_channel_permissions(ctx, guild_id).await
+    {
+        return reject_use_ammo(ctx, reason).await;
+    }
+
+    // Defer BEFORE the atomic DB write (`consume_ammo`) so slow DB load never times out the token.
+    if ammo_type == GooseAmmoType::StealthTomato {
+        ctx.defer_ephemeral().await?;
+    } else {
+        ctx.defer().await?;
     }
 
     // Atomic conditional ammo consumption.
@@ -571,11 +679,16 @@ pub async fn use_ammo(
     {
         Ok(res) => res,
         Err(GooseError::NoAmmo(msg)) | Err(GooseError::AmmoExpired(msg)) => {
-            ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
-                .await?;
+            refund_user_cooldown(ctx);
+            ctx.say(msg).await?;
             return Ok(());
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => {
+            refund_user_cooldown(ctx);
+            warn!(user_id = actor_id.get(), error = %err, "Failed to consume Goose ammo");
+            ctx.say(err.user_message()).await?;
+            return Ok(());
+        }
     };
 
     let gid = serenity::GuildId::new(guild_id);
@@ -590,19 +703,16 @@ pub async fn use_ammo(
 
     match ammo_type {
         GooseAmmoType::StealthTomato => {
-            // Truly anonymous: ephemeral confirmation to thrower + anonymous public channel card.
-            ctx.defer_ephemeral().await?;
+            // Truly anonymous: post public channel card FIRST; only splat on success, refunding
+            // ammo and reporting honestly if posting fails.
             let t = &targets[0];
-            let splat_until =
-                apply_splatted_status(ctx.http(), ctx.cache(), &ctx.data(), gid, t.user.id).await;
-            let splat_line = splat_until
-                .map(|until| {
-                    format!(
-                        "\n🍅 **{}** is now **SPLATTED** *(fades <t:{until}:R> · wipe clean with `/basil`!)*",
-                        t.display_name()
-                    )
-                })
-                .unwrap_or_default();
+            let approx_until = (Utc::now()
+                + chrono::Duration::seconds(db::tomato::SPLATTED_DURATION_SECS))
+            .timestamp();
+            let splat_line = format!(
+                "\n🍅 **{}** is now **SPLATTED** *(fades <t:{approx_until}:R> · wipe clean with `/basil`!)*",
+                t.display_name()
+            );
 
             let public_card = vec![container(
                 Color::from_rgb(55, 65, 81),
@@ -629,8 +739,29 @@ pub async fn use_ammo(
                 )
                 .await
             {
-                warn!(error = %err, "Failed to post anonymous Stealth Tomato card to channel");
+                warn!(error = %err, "Failed to post anonymous Stealth Tomato card to channel; refunding ammo");
+                let _ = db::goose::refund_ammo(
+                    pool,
+                    guild_id,
+                    actor_id.get(),
+                    GooseAmmoType::StealthTomato,
+                    settings.ammo_expiry_hours,
+                    Utc::now(),
+                )
+                .await;
+                refund_user_cooldown(ctx);
+                let err_card = vec![container(
+                    Color::RED,
+                    vec![text(
+                        "⚠️ Couldn't deliver your **🥷 Stealth Tomato** in this channel (missing bot permissions or Discord error). Your ammo has been refunded!",
+                    )],
+                )];
+                send_v2_deferred(ctx, err_card, CreateAllowedMentions::new()).await?;
+                return Ok(());
             }
+
+            let _ =
+                apply_splatted_status(ctx.http(), ctx.cache(), &ctx.data(), gid, t.user.id).await;
 
             let confirm = vec![container(
                 Color::from_rgb(55, 65, 81),
@@ -642,14 +773,15 @@ pub async fn use_ammo(
             send_v2_deferred(ctx, confirm, CreateAllowedMentions::new()).await?;
         }
         GooseAmmoType::SplatGrenade => {
-            ctx.defer().await?;
             let mut hit_lines = Vec::new();
             let mut ping_users = Vec::new();
             for t in &targets {
                 ping_users.push(t.user.id);
                 let until =
                     apply_splatted_status(ctx.http(), ctx.cache(), &ctx.data(), gid, t.user.id)
-                        .await;
+                        .await
+                        .ok()
+                        .flatten();
                 let tag = until
                     .map(|u| format!(" — **🍅 SPLATTED** *(fades <t:{u}:R>)*"))
                     .unwrap_or_default();
@@ -677,10 +809,11 @@ pub async fn use_ammo(
             send_v2_deferred(ctx, card, CreateAllowedMentions::new().users(ping_users)).await?;
         }
         GooseAmmoType::BoomerangTomato => {
-            ctx.defer().await?;
             let t = &targets[0];
-            let until =
-                apply_splatted_status(ctx.http(), ctx.cache(), &ctx.data(), gid, t.user.id).await;
+            let until = apply_splatted_status(ctx.http(), ctx.cache(), &ctx.data(), gid, t.user.id)
+                .await
+                .ok()
+                .flatten();
             let splat_line = until
                 .map(|u| {
                     format!(
@@ -708,7 +841,6 @@ pub async fn use_ammo(
             .await?;
         }
         GooseAmmoType::GoldenTomato => {
-            ctx.defer().await?;
             let t = &targets[0];
             let actor_reward = award_goose_xp_or_coins(
                 ctx.http(),
@@ -719,7 +851,8 @@ pub async fn use_ammo(
                 GOLDEN_TOMATO_XP_AWARD,
                 GOLDEN_TOMATO_FALLBACK_COINS,
             )
-            .await;
+            .await
+            .display_text;
             let target_reward = award_goose_xp_or_coins(
                 ctx.http(),
                 ctx.cache(),
@@ -729,7 +862,8 @@ pub async fn use_ammo(
                 GOLDEN_TOMATO_XP_AWARD,
                 GOLDEN_TOMATO_FALLBACK_COINS,
             )
-            .await;
+            .await
+            .display_text;
             let card = vec![container(
                 Color::GOLD,
                 vec![
@@ -755,7 +889,6 @@ pub async fn use_ammo(
             .await?;
         }
         GooseAmmoType::Honkinator => {
-            ctx.defer().await?;
             let t = &targets[0];
             let line = render_honkinator_line(&actor_name, t.user.id.get());
             let card = vec![container(
@@ -883,7 +1016,7 @@ pub async fn me(ctx: BotContext<'_>) -> Result<(), BotError> {
             children.push(divider());
             children.push(crate::bot::ui::button_row(vec![btn]));
         } else if let Some(who) = shared_by {
-            children.push(text(format!("-# Shared by {who}")));
+            children.push(text(who.to_string()));
         }
         vec![container(Color::from_rgb(139, 92, 246), children)]
     })
@@ -900,7 +1033,7 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
-    ctx.defer().await?;
+    ctx.defer_ephemeral().await?;
     let (rampages, total) =
         db::goose::list_rampage_history(&ctx.data().pool, guild_id, 10, 0).await?;
 
@@ -945,14 +1078,19 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
         lines.join("\n")
     };
 
-    let card = vec![container(
-        Color::from_rgb(139, 92, 246),
-        vec![
+    send_ephemeral_with_share(ctx, "Share in Chat", |share_btn, shared_by| {
+        let mut children = vec![
             text("## 🪿 Goose Rampage History"),
             divider(),
             text(safe_v2_text(&body, 3_500)),
-        ],
-    )];
-    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
-    Ok(())
+        ];
+        if let Some(btn) = share_btn {
+            children.push(divider());
+            children.push(crate::bot::ui::button_row(vec![btn]));
+        } else if let Some(who) = shared_by {
+            children.push(text(who.to_string()));
+        }
+        vec![container(Color::from_rgb(139, 92, 246), children)]
+    })
+    .await
 }

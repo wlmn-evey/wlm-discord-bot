@@ -275,6 +275,17 @@ pub(super) async fn run_bag_or_shop_hub(
         }
 
         let cid = comp.data.custom_id.as_str();
+        let is_mutation = cid != bag_btns.open_shop && shop_ids.view_bag.as_deref() != Some(cid);
+        if is_mutation
+            && db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await
+        {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+            );
+            continue;
+        }
         if cid == bag_btns.open_shop {
             in_shop = true;
             banner = None;
@@ -392,13 +403,17 @@ pub(super) async fn run_bag_or_shop_hub(
         };
         match rendered {
             Ok(components) => {
-                let _ = update_v2_component(
+                if update_v2_component(
                     ctx.http(),
                     &comp,
-                    components,
+                    components.clone(),
                     CreateAllowedMentions::new(),
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    edit_v2_deferred(ctx, components, CreateAllowedMentions::new()).await;
+                }
             }
             Err(err) => {
                 warn!(user_id = uid, error = %err, "Failed to render tomato bag/shop card");
@@ -437,5 +452,18 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
     ctx.defer_ephemeral().await?;
+    if db::privacy::is_restricted_fail_closed(
+        &ctx.data().pool,
+        ctx.author().id.get(),
+        "game_participation",
+    )
+    .await
+    {
+        ctx.say(
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+        )
+        .await?;
+        return Ok(());
+    }
     run_bag_or_shop_hub(ctx, false, None).await
 }

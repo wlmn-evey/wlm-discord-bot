@@ -35,7 +35,11 @@ pub async fn open(ctx: BotContext<'_>) -> Result<(), BotError> {
         ask_mod::check_can_open_inquiry(&state.pool, guild_id.get(), ctx.author().id.get()).await
     {
         ctx.defer_ephemeral().await?;
-        let card = build_info_card(Color::GOLD, "Can't Open Thread Right Now", err.to_string());
+        let card = build_info_card(
+            Color::GOLD,
+            "Can't Open Thread Right Now",
+            err.user_message(),
+        );
         send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         return Ok(());
     }
@@ -84,6 +88,7 @@ pub async fn mine(ctx: BotContext<'_>) -> Result<(), BotError> {
 pub async fn setup_ask_mod_panel(
     ctx: BotContext<'_>,
     #[description = "Channel to post the permanent Ask a Mod panel in (defaults to here)"]
+    #[channel_types("Text", "News")]
     channel: Option<serenity::GuildChannel>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
@@ -145,11 +150,17 @@ pub async fn setup_ask_mod_panel(
             send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         }
         Err(err) => {
+            tracing::warn!(
+                guild_id = guild_id.get(),
+                channel_id = target_ch.get(),
+                error = %err,
+                "Failed to post Ask a Mod panel"
+            );
             let card = build_info_card(
                 Color::RED,
                 "Couldn't Post Ask a Mod Panel",
                 format!(
-                    "Failed to post in <#{}>: {err}\nPlease check the bot has View Channel and Send Messages permissions there.",
+                    "Failed to post in <#{}>. Please check that it is a text/announcement channel and the bot has View Channel and Send Messages permissions there.",
                     target_ch.get()
                 ),
             );

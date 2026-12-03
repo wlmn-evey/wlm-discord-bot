@@ -141,6 +141,20 @@ pub async fn submit_suggestion(
         .ok_or_else(|| SuggestionError::Database("Inserted suggestion disappeared.".to_string()))
 }
 
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn push_filter_clauses(
     qb: &mut QueryBuilder<Postgres>,
     guild_id: u64,
@@ -148,10 +162,16 @@ fn push_filter_clauses(
 ) {
     qb.push(" WHERE guild_id = ").push_bind(guild_id as i64);
 
-    if let Some(status) = filter.status.map(str::trim).filter(|s| !s.is_empty()) {
-        qb.push(" AND status = ").push_bind(status.to_string());
-    } else if filter.public_only {
+    if filter.public_only {
         qb.push(" AND status IN ('open', 'under_review', 'planned', 'implemented', 'declined')");
+    }
+
+    if let Some(status) = filter.status.map(str::trim).filter(|s| !s.is_empty()) {
+        if filter.public_only && !is_public_status(status) {
+            qb.push(" AND FALSE");
+        } else {
+            qb.push(" AND status = ").push_bind(status.to_string());
+        }
     }
 
     if let Some(cat) = filter.category.map(str::trim).filter(|s| !s.is_empty()) {
@@ -164,6 +184,8 @@ fn push_filter_clauses(
 
     if let Some(raw_q) = filter.search.map(str::trim).filter(|s| !s.is_empty()) {
         let bounded = truncate_chars(raw_q, SEARCH_QUERY_MAX_LEN);
+        let escaped = escape_like_pattern(&bounded);
+        let like = format!("%{escaped}%");
         if let Some(id_num) = bounded
             .strip_prefix('#')
             .unwrap_or(&bounded)
@@ -171,25 +193,23 @@ fn push_filter_clauses(
             .ok()
             .filter(|n| *n > 0)
         {
-            let like = format!("%{bounded}%");
             qb.push(" AND (id = ")
                 .push_bind(id_num)
                 .push(" OR title ILIKE ")
                 .push_bind(like.clone())
-                .push(" OR body ILIKE ")
+                .push(" ESCAPE '\\' OR body ILIKE ")
                 .push_bind(like)
-                .push(")");
+                .push(" ESCAPE '\\')");
         } else {
-            let like = format!("%{bounded}%");
             qb.push(
                 " AND (to_tsvector('english', title || ' ' || body) @@ plainto_tsquery('english', ",
             )
             .push_bind(bounded)
             .push(") OR title ILIKE ")
             .push_bind(like.clone())
-            .push(" OR body ILIKE ")
+            .push(" ESCAPE '\\' OR body ILIKE ")
             .push_bind(like)
-            .push(")");
+            .push(" ESCAPE '\\')");
         }
     }
 }
@@ -269,9 +289,21 @@ pub async fn moderate_suggestion(
     approve: bool,
     reason: Option<&str>,
 ) -> SuggestionResult<SuggestionRow> {
-    let existing = get_suggestion(pool, guild_id, suggestion_id)
-        .await?
-        .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))?;
+    let clean_reason = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, STAFF_RESPONSE_MAX_LEN));
+    let new_status = if approve { "open" } else { "rejected" };
+
+    let mut tx = pool.begin().await?;
+    let existing: SuggestionRow = sqlx::query_as(suggestion_select_sql!(
+        "WHERE guild_id = $1 AND id = $2 FOR UPDATE"
+    ))
+    .bind(guild_id as i64)
+    .bind(suggestion_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))?;
 
     if existing.status != "pending" {
         return Err(SuggestionError::Conflict(format!(
@@ -285,42 +317,38 @@ pub async fn moderate_suggestion(
         ));
     }
 
-    let clean_reason = reason
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, STAFF_RESPONSE_MAX_LEN));
-    let new_status = if approve { "open" } else { "rejected" };
-
-    let res = sqlx::query(
-        r#"
-        UPDATE suggestions
-        SET status = $1,
-            staff_response = COALESCE($2, staff_response),
-            moderated_by = $3,
-            moderated_at = utc_now_iso(),
-            status_updated_by = $3,
-            status_updated_at = utc_now_iso(),
-            updated_at = utc_now_iso()
-        WHERE guild_id = $4 AND id = $5 AND status = 'pending'
-        "#,
-    )
+    let updated: Option<SuggestionRow> = sqlx::query_as(concat!(
+        "UPDATE suggestions ",
+        "SET status = $1, ",
+        "    staff_response = COALESCE($2, staff_response), ",
+        "    moderated_by = $3, ",
+        "    moderated_at = utc_now_iso(), ",
+        "    status_updated_by = $3, ",
+        "    status_updated_at = utc_now_iso(), ",
+        "    updated_at = utc_now_iso() ",
+        "WHERE guild_id = $4 AND id = $5 AND status = 'pending' ",
+        "RETURNING id, guild_id, author_id, show_author_name, category, title, body, status, ",
+        "upvotes, downvotes, vote_score, staff_response, internal_note, ",
+        "moderated_by, moderated_at, status_updated_by, status_updated_at, ",
+        "board_channel_id, board_message_id, board_thread_id, ",
+        "mod_alert_channel_id, mod_alert_message_id, created_at, updated_at"
+    ))
     .bind(new_status)
     .bind(clean_reason.as_deref())
     .bind(moderator_id as i64)
     .bind(guild_id as i64)
     .bind(suggestion_id)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    if res.rows_affected() == 0 {
-        return Err(SuggestionError::Conflict(
+    let updated = updated.ok_or_else(|| {
+        SuggestionError::Conflict(
             "This suggestion was already reviewed by another staff member.".to_string(),
-        ));
-    }
+        )
+    })?;
 
-    get_suggestion(pool, guild_id, suggestion_id)
-        .await?
-        .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))
+    tx.commit().await?;
+    Ok(updated)
 }
 
 pub async fn update_suggestion_status(
@@ -340,9 +368,15 @@ pub async fn update_suggestion_status(
         ));
     }
 
-    let existing = get_suggestion(pool, guild_id, suggestion_id)
-        .await?
-        .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))?;
+    let mut tx = pool.begin().await?;
+    let existing: SuggestionRow = sqlx::query_as(suggestion_select_sql!(
+        "WHERE guild_id = $1 AND id = $2 FOR UPDATE"
+    ))
+    .bind(guild_id as i64)
+    .bind(suggestion_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))?;
 
     if existing.status == "pending" || existing.status == "rejected" {
         return Err(SuggestionError::Conflict(
@@ -377,30 +411,39 @@ pub async fn update_suggestion_status(
         None => existing.internal_note.clone(),
     };
 
-    sqlx::query(
-        r#"
-        UPDATE suggestions
-        SET status = $1,
-            staff_response = $2,
-            internal_note = $3,
-            status_updated_by = $4,
-            status_updated_at = utc_now_iso(),
-            updated_at = utc_now_iso()
-        WHERE guild_id = $5 AND id = $6
-        "#,
-    )
+    let updated: Option<SuggestionRow> = sqlx::query_as(concat!(
+        "UPDATE suggestions ",
+        "SET status = $1, ",
+        "    staff_response = $2, ",
+        "    internal_note = $3, ",
+        "    status_updated_by = $4, ",
+        "    status_updated_at = utc_now_iso(), ",
+        "    updated_at = utc_now_iso() ",
+        "WHERE guild_id = $5 AND id = $6 AND status NOT IN ('pending', 'rejected') ",
+        "RETURNING id, guild_id, author_id, show_author_name, category, title, body, status, ",
+        "upvotes, downvotes, vote_score, staff_response, internal_note, ",
+        "moderated_by, moderated_at, status_updated_by, status_updated_at, ",
+        "board_channel_id, board_message_id, board_thread_id, ",
+        "mod_alert_channel_id, mod_alert_message_id, created_at, updated_at"
+    ))
     .bind(&clean_status)
     .bind(next_response.as_deref())
     .bind(next_internal.as_deref())
     .bind(staff_id as i64)
     .bind(guild_id as i64)
     .bind(suggestion_id)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    get_suggestion(pool, guild_id, suggestion_id)
-        .await?
-        .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))
+    let updated = updated.ok_or_else(|| {
+        SuggestionError::Conflict(
+            "Pending or rejected suggestions must be approved before changing public status."
+                .to_string(),
+        )
+    })?;
+
+    tx.commit().await?;
+    Ok(updated)
 }
 
 pub async fn update_internal_note(
@@ -414,29 +457,24 @@ pub async fn update_internal_note(
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, INTERNAL_NOTE_MAX_LEN));
 
-    let res = sqlx::query(
-        r#"
-        UPDATE suggestions
-        SET internal_note = $1,
-            updated_at = utc_now_iso()
-        WHERE guild_id = $2 AND id = $3
-        "#,
-    )
+    let updated: Option<SuggestionRow> = sqlx::query_as(concat!(
+        "UPDATE suggestions ",
+        "SET internal_note = $1, ",
+        "    updated_at = utc_now_iso() ",
+        "WHERE guild_id = $2 AND id = $3 ",
+        "RETURNING id, guild_id, author_id, show_author_name, category, title, body, status, ",
+        "upvotes, downvotes, vote_score, staff_response, internal_note, ",
+        "moderated_by, moderated_at, status_updated_by, status_updated_at, ",
+        "board_channel_id, board_message_id, board_thread_id, ",
+        "mod_alert_channel_id, mod_alert_message_id, created_at, updated_at"
+    ))
     .bind(clean_note.as_deref())
     .bind(guild_id as i64)
     .bind(suggestion_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
 
-    if res.rows_affected() == 0 {
-        return Err(SuggestionError::NotFound(
-            "Suggestion not found.".to_string(),
-        ));
-    }
-
-    get_suggestion(pool, guild_id, suggestion_id)
-        .await?
-        .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))
+    updated.ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))
 }
 
 pub async fn set_author_visibility(
@@ -453,9 +491,15 @@ pub async fn set_author_visibility(
         ));
     }
 
-    let existing = get_suggestion(pool, guild_id, suggestion_id)
-        .await?
-        .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))?;
+    let mut tx = pool.begin().await?;
+    let existing: SuggestionRow = sqlx::query_as(suggestion_select_sql!(
+        "WHERE guild_id = $1 AND id = $2 FOR UPDATE"
+    ))
+    .bind(guild_id as i64)
+    .bind(suggestion_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))?;
 
     if existing.author_id != author_id as i64 {
         return Err(SuggestionError::Forbidden(
@@ -463,23 +507,25 @@ pub async fn set_author_visibility(
         ));
     }
 
-    sqlx::query(
-        r#"
-        UPDATE suggestions
-        SET show_author_name = $1,
-            updated_at = utc_now_iso()
-        WHERE guild_id = $2 AND id = $3
-        "#,
-    )
+    let updated: SuggestionRow = sqlx::query_as(concat!(
+        "UPDATE suggestions ",
+        "SET show_author_name = $1, ",
+        "    updated_at = utc_now_iso() ",
+        "WHERE guild_id = $2 AND id = $3 ",
+        "RETURNING id, guild_id, author_id, show_author_name, category, title, body, status, ",
+        "upvotes, downvotes, vote_score, staff_response, internal_note, ",
+        "moderated_by, moderated_at, status_updated_by, status_updated_at, ",
+        "board_channel_id, board_message_id, board_thread_id, ",
+        "mod_alert_channel_id, mod_alert_message_id, created_at, updated_at"
+    ))
     .bind(show_author_name)
     .bind(guild_id as i64)
     .bind(suggestion_id)
-    .execute(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
-    get_suggestion(pool, guild_id, suggestion_id)
-        .await?
-        .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))
+    tx.commit().await?;
+    Ok(updated)
 }
 
 pub async fn delete_suggestion(
@@ -487,17 +533,20 @@ pub async fn delete_suggestion(
     guild_id: u64,
     suggestion_id: i64,
 ) -> SuggestionResult<SuggestionRow> {
-    let existing = get_suggestion(pool, guild_id, suggestion_id)
-        .await?
-        .ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))?;
+    let deleted: Option<SuggestionRow> = sqlx::query_as(concat!(
+        "DELETE FROM suggestions WHERE guild_id = $1 AND id = $2 ",
+        "RETURNING id, guild_id, author_id, show_author_name, category, title, body, status, ",
+        "upvotes, downvotes, vote_score, staff_response, internal_note, ",
+        "moderated_by, moderated_at, status_updated_by, status_updated_at, ",
+        "board_channel_id, board_message_id, board_thread_id, ",
+        "mod_alert_channel_id, mod_alert_message_id, created_at, updated_at"
+    ))
+    .bind(guild_id as i64)
+    .bind(suggestion_id)
+    .fetch_optional(pool)
+    .await?;
 
-    sqlx::query("DELETE FROM suggestions WHERE guild_id = $1 AND id = $2")
-        .bind(guild_id as i64)
-        .bind(suggestion_id)
-        .execute(pool)
-        .await?;
-
-    Ok(existing)
+    deleted.ok_or_else(|| SuggestionError::NotFound("Suggestion not found.".to_string()))
 }
 
 pub async fn get_user_vote(
@@ -525,6 +574,13 @@ pub async fn cast_vote(
     if value != 1 && value != -1 {
         return Err(SuggestionError::Validation(
             "Vote value must be +1 or -1.".to_string(),
+        ));
+    }
+
+    let cfg = settings::get_settings(pool, guild_id).await?;
+    if !cfg.enabled {
+        return Err(SuggestionError::Forbidden(
+            "The Suggestion Box is currently paused by server staff.".to_string(),
         ));
     }
 

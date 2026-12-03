@@ -3,6 +3,7 @@ use serenity::{
     ChannelId, Color, CreateAllowedMentions, CreateInteractionResponse,
     CreateInteractionResponseMessage, Message, MessageFlags,
 };
+use tracing::warn;
 
 use crate::bot::ui::{send_v2_deferred, v2_channel_message};
 use crate::bot::{BotContext, BotError};
@@ -86,7 +87,7 @@ pub async fn ask(ctx: BotContext<'_>) -> Result<(), BotError> {
     }
 
     ctx.defer_ephemeral().await?;
-    let card = build_ask_category_picker_card(&categories);
+    let card = build_ask_category_picker_card(&categories, 1);
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
@@ -110,7 +111,7 @@ pub async fn browse(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
 
-    let categories = qa::list_categories(&state.pool, guild_id.get(), true).await?;
+    let categories = qa::list_public_categories(&state.pool, guild_id.get()).await?;
     let (questions, total) = qa::list_questions(
         &state.pool,
         guild_id.get(),
@@ -172,7 +173,8 @@ pub async fn search(
             send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         }
         Err(err) => {
-            let card = build_info_card(Color::GOLD, "Search Issue", err.to_string());
+            warn!(guild_id = guild_id.get(), error = %err, "Q&A search failed");
+            let card = build_info_card(Color::GOLD, "Search Issue", err.user_message());
             send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         }
     }
@@ -226,6 +228,7 @@ pub async fn mine(ctx: BotContext<'_>) -> Result<(), BotError> {
 pub async fn setup_qa_panel(
     ctx: BotContext<'_>,
     #[description = "Channel to post the permanent Q&A Hub panel in (defaults to current channel)"]
+    #[channel_types("Text", "News")]
     channel: Option<serenity::GuildChannel>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
@@ -287,11 +290,12 @@ pub async fn setup_qa_panel(
             send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         }
         Err(err) => {
+            warn!(channel_id = target_ch.get(), error = %err, "Failed to post Q&A Hub panel via /setup-qa-panel");
             let card = build_info_card(
                 Color::RED,
                 "Couldn't Post Q&A Hub Panel",
                 format!(
-                    "Failed to post in <#{}>: {err}\nPlease check the bot has View Channel and Send Messages permissions there.",
+                    "Failed to post in <#{}>. Please check that the bot has View Channel and Send Messages permissions there.",
                     target_ch.get()
                 ),
             );

@@ -224,6 +224,11 @@ pub(super) async fn execute_shop_action(
     cid: &str,
     ids: &ShopButtonIds,
 ) -> Result<Option<String>, BotError> {
+    if db::privacy::is_restricted_fail_closed(pool, uid, "game_participation").await {
+        return Ok(Some(
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.".to_string(),
+        ));
+    }
     if cid == ids.buy_lootbox || cid == ids.buy_crate {
         let is_crate = cid == ids.buy_crate;
         let (unit_cost, rolls): (i64, Vec<f64>) = if is_crate {
@@ -325,6 +330,14 @@ pub async fn tomato_shop(
     ctx.defer_ephemeral().await?;
     let uid = ctx.author().id.get();
     let state = ctx.data();
+    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await {
+        super::refund_user_cooldown(ctx);
+        ctx.say(
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+        )
+        .await?;
+        return Ok(());
+    }
 
     if let Some(choice) = item {
         if matches!(choice, ShopItemChoice::GiftCrate) {

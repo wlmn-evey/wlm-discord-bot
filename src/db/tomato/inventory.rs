@@ -170,15 +170,7 @@ pub async fn transfer_item(
         return Ok(ItemTransferResult::InsufficientItems { sender_owned });
     }
     let mut tx = pool.begin().await?;
-    super::ensure_stats_row(&mut *tx, sender_id).await?;
-    super::ensure_stats_row(&mut *tx, recipient_id).await?;
-
-    // Lock recipient stats row to serialize concurrent cap checks cleanly in Postgres.
-    let _: (i64,) =
-        sqlx::query_as("SELECT user_id FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
-            .bind(recipient_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    super::ensure_and_lock_stats_rows(&mut tx, &[sender_id, recipient_id]).await?;
 
     let recipient_owned = get_item_quantity_tx(&mut tx, recipient_id, item_name).await?;
     if let Some(cap) = recipient_cap

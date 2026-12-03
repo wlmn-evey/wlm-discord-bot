@@ -167,18 +167,24 @@ async fn ensure_forum_status_tag(
 
 /// Publish a public suggestion to `board_channel_id` (supporting both Text/Announcement channels
 /// and Discord Forum channels) OR edit its existing board card in-place.
-pub async fn sync_suggestion_board_post(
+/// Returns `(Option<SuggestionRow>, bool)` where the `bool` indicates whether the Discord board
+/// post was successfully created or updated.
+pub async fn sync_suggestion_board_post_with_status(
     http: &serenity::Http,
     cache: Option<&serenity::Cache>,
     state: &AppState,
     guild_id: u64,
     suggestion_id: i64,
-) -> Option<SuggestionRow> {
-    let suggestion = suggestions::get_suggestion(&state.pool, guild_id, suggestion_id)
+) -> (Option<SuggestionRow>, bool) {
+    let Some(suggestion) = suggestions::get_suggestion(&state.pool, guild_id, suggestion_id)
         .await
-        .ok()??;
+        .ok()
+        .flatten()
+    else {
+        return (None, false);
+    };
     if !is_public_status(&suggestion.status) {
-        return Some(suggestion);
+        return (Some(suggestion), false);
     }
 
     let author_label = resolve_public_author_label(
@@ -189,7 +195,7 @@ pub async fn sync_suggestion_board_post(
     );
     let components = cards::build_board_card(&suggestion, &author_label);
 
-    // Existing board post: update card in-place (and Forum tags/archive state if Forum).
+    // Existing board post: update card in-place (and Forum tags/archive state or discussion thread lock).
     if let (Some(ch_nz), Some(msg_nz)) = (
         suggestion.board_channel_id.and_then(from_db_id),
         suggestion.board_message_id.and_then(from_db_id),
@@ -199,6 +205,7 @@ pub async fn sync_suggestion_board_post(
             .and_then(from_db_id)
             .is_some_and(|tid| tid.get() == msg_nz.get());
 
+        let mut synced = true;
         if is_forum_post {
             let tid = ThreadId::new(msg_nz.get());
             let _ = EditThread::new()
@@ -219,6 +226,7 @@ pub async fn sync_suggestion_board_post(
                 )
                 .await
             {
+                synced = false;
                 warn!(
                     suggestion_id = suggestion.id,
                     thread_id = msg_nz.get(),
@@ -237,38 +245,61 @@ pub async fn sync_suggestion_board_post(
                 edit_thread = edit_thread.locked(true).archived(true);
             }
             let _ = edit_thread.execute(http, tid).await;
-        } else if let Err(err) = ChannelId::new(ch_nz.get())
-            .widen()
-            .edit_message(
-                http,
-                MessageId::new(msg_nz.get()),
-                EditMessage::new()
-                    .flags(MessageFlags::IS_COMPONENTS_V2)
-                    .components(components)
-                    .allowed_mentions(CreateAllowedMentions::new()),
-            )
-            .await
-        {
-            warn!(
-                suggestion_id = suggestion.id,
-                channel_id = ch_nz.get(),
-                message_id = msg_nz.get(),
-                error = %err,
-                "Failed to edit Suggestion Box board message"
-            );
+        } else {
+            if let Err(err) = ChannelId::new(ch_nz.get())
+                .widen()
+                .edit_message(
+                    http,
+                    MessageId::new(msg_nz.get()),
+                    EditMessage::new()
+                        .flags(MessageFlags::IS_COMPONENTS_V2)
+                        .components(components)
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await
+            {
+                synced = false;
+                warn!(
+                    suggestion_id = suggestion.id,
+                    channel_id = ch_nz.get(),
+                    message_id = msg_nz.get(),
+                    error = %err,
+                    "Failed to edit Suggestion Box board message"
+                );
+            }
+            // Also lock & archive (or unlock/unarchive) attached discussion threads on text-channel boards.
+            if let Some(tid_nz) = suggestion.board_thread_id.and_then(from_db_id) {
+                let tid = ThreadId::new(tid_nz.get());
+                let thread_edit = if !is_votable_status(&suggestion.status) {
+                    EditThread::new().locked(true).archived(true)
+                } else {
+                    EditThread::new().archived(false).locked(false)
+                };
+                if let Err(err) = thread_edit.execute(http, tid).await {
+                    warn!(
+                        suggestion_id = suggestion.id,
+                        thread_id = tid_nz.get(),
+                        error = %err,
+                        "Failed to update Suggestion Box discussion thread lock state"
+                    );
+                }
+            }
         }
 
-        return Some(suggestion);
+        return (Some(suggestion), synced);
     }
 
     // Not yet published: check configured board channel.
-    let cfg = suggestions::get_settings(&state.pool, guild_id)
-        .await
-        .ok()?;
-    let board_cid = cfg
+    let Ok(cfg) = suggestions::get_settings(&state.pool, guild_id).await else {
+        return (Some(suggestion), false);
+    };
+    let Some(board_cid) = cfg
         .board_channel_id
         .and_then(from_db_id)
-        .map(|nz| ChannelId::new(nz.get()))?;
+        .map(|nz| ChannelId::new(nz.get()))
+    else {
+        return (Some(suggestion), false);
+    };
 
     let is_forum = match cache.and_then(|c| {
         c.guild(GuildId::new(guild_id)).and_then(|g| {
@@ -287,6 +318,7 @@ pub async fn sync_suggestion_board_post(
             .is_some_and(|g| g.base.kind == ChannelType::Forum),
     };
 
+    let mut published = false;
     if is_forum {
         let tags = ensure_forum_status_tag(http, board_cid, &suggestion.status)
             .await
@@ -311,6 +343,14 @@ pub async fn sync_suggestion_board_post(
                     Some(tid),
                 )
                 .await;
+                if !is_votable_status(&suggestion.status) {
+                    let _ = EditThread::new()
+                        .locked(true)
+                        .archived(true)
+                        .execute(http, thread.id)
+                        .await;
+                }
+                published = true;
                 info!(
                     guild_id,
                     suggestion_id = suggestion.id,
@@ -344,6 +384,13 @@ pub async fn sync_suggestion_board_post(
                         .await
                     {
                         thread_id = Some(th.id.get());
+                        if !is_votable_status(&suggestion.status) {
+                            let _ = EditThread::new()
+                                .locked(true)
+                                .archived(true)
+                                .execute(http, th.id)
+                                .await;
+                        }
                     }
                 }
                 let _ = suggestions::set_board_post(
@@ -355,6 +402,7 @@ pub async fn sync_suggestion_board_post(
                     thread_id,
                 )
                 .await;
+                published = true;
                 info!(
                     guild_id,
                     suggestion_id = suggestion.id,
@@ -374,10 +422,25 @@ pub async fn sync_suggestion_board_post(
         }
     }
 
-    suggestions::get_suggestion(&state.pool, guild_id, suggestion_id)
+    let refreshed = suggestions::get_suggestion(&state.pool, guild_id, suggestion_id)
         .await
         .ok()
         .flatten()
+        .or(Some(suggestion));
+    (refreshed, published)
+}
+
+/// Publish a public suggestion to `board_channel_id` OR edit its existing board card in-place.
+pub async fn sync_suggestion_board_post(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    state: &AppState,
+    guild_id: u64,
+    suggestion_id: i64,
+) -> Option<SuggestionRow> {
+    sync_suggestion_board_post_with_status(http, cache, state, guild_id, suggestion_id)
+        .await
+        .0
 }
 
 /// Delete the public Discord board message/thread (if any) when staff delete a suggestion.
@@ -497,17 +560,18 @@ pub async fn sync_suggestion_mod_alert(
 }
 
 /// Best-effort DM to the suggestion author when approved, rejected, or updated by staff.
+/// Returns `true` if the DM was delivered successfully.
 pub async fn notify_author_suggestion_updated(
     http: &serenity::Http,
     guild_id: u64,
     suggestion: &SuggestionRow,
     event_kind: &str,
-) {
+) -> bool {
     let Some(uid) = from_db_id(suggestion.author_id) else {
-        return;
+        return false;
     };
     let Ok(dm) = UserId::new(uid.get()).create_dm_channel(http).await else {
-        return;
+        return false;
     };
 
     let board_line = suggestion_board_url(guild_id, suggestion)
@@ -553,16 +617,16 @@ pub async fn notify_author_suggestion_updated(
                 status_label(&suggestion.status),
             ),
         ),
-        _ => return,
+        _ => return false,
     };
 
     let card = vec![container(
         accent,
         vec![text(heading), divider(), text(safe_v2_text(&body, 3_500))],
     )];
-    let _ = dm
-        .id
+    dm.id
         .widen()
         .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
-        .await;
+        .await
+        .is_ok()
 }
