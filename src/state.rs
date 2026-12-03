@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,87 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::config::AppConfig;
+
+const MAX_RATE_LIMIT_KEYS: usize = 4_096;
+const MAX_AUTOMOD_SPAM_KEYS: usize = 8_192;
+const MAX_INVALID_WEBHOOK_SIG_EVENTS_PER_GUILD: usize = 10_000;
+
+/// Enforce a hard upper bound on a `DashMap<K, VecDeque<Instant>>` without running `O(N)`
+/// scans on every request: only runs when inserting a brand-new key at capacity, first dropping
+/// expired buckets and then evicting the oldest 25% of low-activity buckets so amortized cost
+/// stays `O(1)` and active rate-limited offenders remain tracked.
+fn ensure_bounded_deque_capacity<K>(
+    map: &DashMap<K, VecDeque<Instant>>,
+    incoming_key: &K,
+    now: Instant,
+    window: Duration,
+    max_entries: usize,
+    priority_threshold: usize,
+) where
+    K: Eq + Hash + Clone,
+{
+    if map.contains_key(incoming_key) || map.len() < max_entries {
+        return;
+    }
+
+    map.retain(|_, q| {
+        q.back()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) < window)
+    });
+
+    if map.len() < max_entries {
+        return;
+    }
+
+    let target_len = (max_entries * 3) / 4;
+    let to_evict = map.len().saturating_sub(target_len).max(1);
+
+    let mut candidates: Vec<(bool, Instant, K)> = map
+        .iter()
+        .map(|entry| {
+            let q = entry.value();
+            let last_ts = q.back().copied().unwrap_or(now);
+            let is_active_offender = priority_threshold > 0 && q.len() >= priority_threshold;
+            (is_active_offender, last_ts, entry.key().clone())
+        })
+        .collect();
+
+    // Evict non-offenders and oldest-seen entries first; retain actively rate-limited offenders.
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, _, key) in candidates.into_iter().take(to_evict) {
+        map.remove(&key);
+    }
+}
+
+/// Enforce a hard upper bound on a `DashMap<K, Instant>` cooldown map with amortized `O(1)` eviction.
+fn ensure_bounded_instant_capacity<K>(
+    map: &DashMap<K, Instant>,
+    incoming_key: &K,
+    now: Instant,
+    window: Duration,
+    max_entries: usize,
+) where
+    K: Eq + Hash + Clone,
+{
+    if map.contains_key(incoming_key) || map.len() < max_entries {
+        return;
+    }
+    map.retain(|_, ts| now.saturating_duration_since(*ts) < window);
+    if map.len() < max_entries {
+        return;
+    }
+    let target_len = (max_entries * 3) / 4;
+    let to_evict = map.len().saturating_sub(target_len).max(1);
+    let mut candidates: Vec<(Instant, K)> = map
+        .iter()
+        .map(|entry| (*entry.value(), entry.key().clone()))
+        .collect();
+    candidates.sort_by_key(|(ts, _)| *ts);
+    for (_, key) in candidates.into_iter().take(to_evict) {
+        map.remove(&key);
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BotRuntimeStatus {
@@ -120,6 +202,15 @@ pub struct AppState {
     pub donation_claim_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
     /// Per-guild cooldown preventing repeated on-demand Givebutter API syncs during claim bursts.
     pub donation_live_sync_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Per-IP rolling rate limit for Discord OAuth2 `/api/auth/login` and `/api/auth/callback`.
+    pub oauth_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
+    /// Per-IP rolling rate limit for `POST /api/webhooks/givebutter`.
+    pub webhook_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
+    /// Bounded cooldown suppressing repeated PostgreSQL audit writes once a key is rate-limited.
+    pub rate_limit_audit_cooldowns: Arc<DashMap<String, Instant>>,
+    /// In-memory rolling 24h counter of rejected invalid-signature Givebutter webhook attempts
+    /// (avoids unauthenticated PostgreSQL flooding).
+    pub invalid_webhook_signatures: Arc<DashMap<u64, VecDeque<Instant>>>,
 }
 
 impl AppState {
@@ -177,6 +268,10 @@ impl AppState {
             donation_reconcile_lock: Arc::new(Mutex::new(())),
             donation_claim_rate_limits: Arc::new(DashMap::new()),
             donation_live_sync_cooldowns: Arc::new(DashMap::new()),
+            oauth_rate_limits: Arc::new(DashMap::new()),
+            webhook_rate_limits: Arc::new(DashMap::new()),
+            rate_limit_audit_cooldowns: Arc::new(DashMap::new()),
+            invalid_webhook_signatures: Arc::new(DashMap::new()),
         }
     }
 
@@ -186,18 +281,130 @@ impl AppState {
         key: &str,
         max_per_hour: usize,
     ) -> Result<(), u64> {
+        self.check_bounded_window_limit(
+            &self.donation_claim_rate_limits,
+            key,
+            Duration::from_secs(3600),
+            max_per_hour,
+            MAX_RATE_LIMIT_KEYS,
+        )
+    }
+
+    /// Enforce per-client public DSR submission rate limit (max 3 requests per rolling hour).
+    pub fn check_public_dsr_rate_limit(&self, client_key: &str) -> bool {
+        self.check_bounded_window_limit(
+            &self.public_dsr_rate_limits,
+            client_key,
+            Duration::from_secs(3600),
+            3,
+            MAX_RATE_LIMIT_KEYS,
+        )
+        .is_ok()
+    }
+
+    /// Enforce per-IP OAuth login/callback rate limit (max 30 requests per rolling 10 minutes).
+    pub fn check_oauth_rate_limit(&self, client_key: &str) -> Result<(), u64> {
+        self.check_bounded_window_limit(
+            &self.oauth_rate_limits,
+            client_key,
+            Duration::from_secs(600),
+            30,
+            MAX_RATE_LIMIT_KEYS,
+        )
+    }
+
+    /// Enforce per-IP Givebutter webhook ingress rate limit (max 120 requests per rolling minute).
+    pub fn check_webhook_rate_limit(&self, client_key: &str) -> Result<(), u64> {
+        self.check_bounded_window_limit(
+            &self.webhook_rate_limits,
+            client_key,
+            Duration::from_secs(60),
+            120,
+            MAX_RATE_LIMIT_KEYS,
+        )
+    }
+
+    /// Returns `true` at most once per 15 minutes per audit key so post-lockout bursts never flood PostgreSQL.
+    pub fn should_write_rate_limit_audit(&self, key: &str) -> bool {
         let now = Instant::now();
-        let window = Duration::from_secs(3600);
-        if self.donation_claim_rate_limits.len() > 2_000 {
-            self.donation_claim_rate_limits.retain(|_, q| {
-                q.back()
-                    .is_some_and(|ts| now.saturating_duration_since(*ts) < window)
+        let window = Duration::from_secs(900);
+        let key_owned = key.to_string();
+        ensure_bounded_instant_capacity(
+            &self.rate_limit_audit_cooldowns,
+            &key_owned,
+            now,
+            window,
+            MAX_RATE_LIMIT_KEYS,
+        );
+        let mut should_write = false;
+        self.rate_limit_audit_cooldowns
+            .entry(key_owned)
+            .and_modify(|last| {
+                if now.saturating_duration_since(*last) >= window {
+                    *last = now;
+                    should_write = true;
+                }
+            })
+            .or_insert_with(|| {
+                should_write = true;
+                now
             });
+        should_write
+    }
+
+    /// Record an unauthenticated invalid-signature webhook attempt in bounded memory (zero DB writes).
+    pub fn record_invalid_webhook_signature(&self, guild_id: u64) {
+        let now = Instant::now();
+        let window = Duration::from_secs(86_400);
+        ensure_bounded_deque_capacity(
+            &self.invalid_webhook_signatures,
+            &guild_id,
+            now,
+            window,
+            64,
+            0,
+        );
+        let mut entry = self.invalid_webhook_signatures.entry(guild_id).or_default();
+        while entry
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) >= window)
+        {
+            entry.pop_front();
         }
-        let mut entry = self
-            .donation_claim_rate_limits
-            .entry(key.to_string())
-            .or_default();
+        if entry.len() >= MAX_INVALID_WEBHOOK_SIG_EVENTS_PER_GUILD {
+            entry.pop_front();
+        }
+        entry.push_back(now);
+    }
+
+    /// Count invalid-signature webhook attempts observed in memory over the past 24 hours.
+    pub fn count_invalid_webhook_signatures_24h(&self, guild_id: u64) -> i64 {
+        let now = Instant::now();
+        let window = Duration::from_secs(86_400);
+        let Some(mut entry) = self.invalid_webhook_signatures.get_mut(&guild_id) else {
+            return 0;
+        };
+        while entry
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) >= window)
+        {
+            entry.pop_front();
+        }
+        entry.len() as i64
+    }
+
+    fn check_bounded_window_limit(
+        &self,
+        map: &DashMap<String, VecDeque<Instant>>,
+        key: &str,
+        window: Duration,
+        max_allowed: usize,
+        max_entries: usize,
+    ) -> Result<(), u64> {
+        let now = Instant::now();
+        let key_owned = key.to_string();
+        ensure_bounded_deque_capacity(map, &key_owned, now, window, max_entries, max_allowed);
+        let mut entry = map.entry(key_owned).or_default();
         while let Some(front) = entry.front() {
             if now.saturating_duration_since(*front) >= window {
                 entry.pop_front();
@@ -205,7 +412,7 @@ impl AppState {
                 break;
             }
         }
-        if entry.len() >= max_per_hour {
+        if entry.len() >= max_allowed {
             let retry_after = entry
                 .front()
                 .map(|oldest| {
@@ -221,35 +428,6 @@ impl AppState {
         Ok(())
     }
 
-    /// Enforce per-client public DSR submission rate limit (max 3 requests per rolling hour).
-    pub fn check_public_dsr_rate_limit(&self, client_key: &str) -> bool {
-        const MAX_PER_HOUR: usize = 3;
-        let now = Instant::now();
-        let window = Duration::from_secs(3600);
-        if self.public_dsr_rate_limits.len() > 2_000 {
-            self.public_dsr_rate_limits.retain(|_, q| {
-                q.back()
-                    .is_some_and(|ts| now.saturating_duration_since(*ts) < window)
-            });
-        }
-        let mut entry = self
-            .public_dsr_rate_limits
-            .entry(client_key.to_string())
-            .or_default();
-        while let Some(front) = entry.front() {
-            if now.saturating_duration_since(*front) >= window {
-                entry.pop_front();
-            } else {
-                break;
-            }
-        }
-        if entry.len() >= MAX_PER_HOUR {
-            return false;
-        }
-        entry.push_back(now);
-        true
-    }
-
     /// Enforce the Q&A vote direction-flip rate limit (max `VOTE_FLIPS_PER_HOUR` flips per
     /// `(voter, target)` within a rolling 1-hour window). Records the flip when allowed.
     pub fn check_qa_vote_flip_allowed(
@@ -260,16 +438,16 @@ impl AppState {
     ) -> bool {
         let now = Instant::now();
         let window = Duration::from_secs(3600);
-        if self.qa_vote_flips.len() > 2_000 {
-            self.qa_vote_flips.retain(|_, q| {
-                q.back()
-                    .is_some_and(|ts| now.saturating_duration_since(*ts) < window)
-            });
-        }
-        let mut entry = self
-            .qa_vote_flips
-            .entry((voter_id, target_type, target_id))
-            .or_default();
+        let key = (voter_id, target_type, target_id);
+        ensure_bounded_deque_capacity(
+            &self.qa_vote_flips,
+            &key,
+            now,
+            window,
+            MAX_RATE_LIMIT_KEYS,
+            crate::db::qa::VOTE_FLIPS_PER_HOUR,
+        );
+        let mut entry = self.qa_vote_flips.entry(key).or_default();
         while let Some(front) = entry.front() {
             if now.saturating_duration_since(*front) >= window {
                 entry.pop_front();
@@ -321,7 +499,7 @@ impl AppState {
     }
 
     /// Record a message timestamp for `(guild_id, user_id)` and return the count of messages sent
-    /// within the past `window_secs` seconds (retaining up to 5 minutes of history).
+    /// within the past `window_secs` seconds (retaining up to 5 minutes of history, bounded capacity).
     pub fn record_automod_spam_sample(
         &self,
         guild_id: u64,
@@ -331,10 +509,16 @@ impl AppState {
         let now = Instant::now();
         let max_keep = Duration::from_secs(300);
         let window = Duration::from_secs(window_secs.clamp(1, 300));
-        let mut entry = self
-            .automod_spam_windows
-            .entry((guild_id, user_id))
-            .or_default();
+        let key = (guild_id, user_id);
+        ensure_bounded_deque_capacity(
+            &self.automod_spam_windows,
+            &key,
+            now,
+            max_keep,
+            MAX_AUTOMOD_SPAM_KEYS,
+            0,
+        );
+        let mut entry = self.automod_spam_windows.entry(key).or_default();
         while entry
             .front()
             .is_some_and(|t| now.saturating_duration_since(*t) > max_keep)
@@ -368,5 +552,38 @@ fn derive_cookie_key(secret: Option<&str>) -> Key {
             Key::from(&digest[..])
         }
         _ => Key::generate(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_deque_eviction_caps_size_and_keeps_active_offenders() {
+        let map: DashMap<String, VecDeque<Instant>> = DashMap::new();
+        let now = Instant::now();
+        let window = Duration::from_secs(3600);
+        let max_entries = 16;
+
+        // Seed 1 offender at the rate limit threshold (3 hits)
+        let mut offender_q = VecDeque::new();
+        offender_q.push_back(now);
+        offender_q.push_back(now);
+        offender_q.push_back(now);
+        map.insert("offender".to_string(), offender_q);
+
+        // Flood with 40 single-hit spoofed keys
+        for i in 0..40 {
+            let key = format!("spoof-{i}");
+            ensure_bounded_deque_capacity(&map, &key, now, window, max_entries, 3);
+            let mut q = VecDeque::new();
+            q.push_back(now);
+            map.insert(key, q);
+            assert!(map.len() <= max_entries);
+        }
+
+        // The actively rate-limited offender was NOT evicted by spoofed probes.
+        assert!(map.contains_key("offender"));
     }
 }

@@ -17,14 +17,10 @@ pub const JOB_PRIVACY_RETENTION: &str = "privacy_retention_cleanup";
 pub enum RestrictionChoice {
     #[name = "XP tracking"]
     XpTracking,
-    #[name = "Game participation (Tomato Game)"]
+    #[name = "Game participation (Tomato & Goose)"]
     GameParticipation,
     #[name = "Community Q&A participation"]
     QaParticipation,
-    #[name = "Birthday announcements"]
-    BirthdayAnnouncements,
-    #[name = "Profile analytics"]
-    ProfileAnalytics,
 }
 
 impl RestrictionChoice {
@@ -33,8 +29,6 @@ impl RestrictionChoice {
             Self::XpTracking => "xp_tracking",
             Self::GameParticipation => "game_participation",
             Self::QaParticipation => "qa_participation",
-            Self::BirthdayAnnouncements => "birthday_announcements",
-            Self::ProfileAnalytics => "profile_analytics",
         }
     }
 }
@@ -49,10 +43,6 @@ pub enum ConsentChoice {
     GameParticipation,
     #[name = "Community Q&A participation"]
     QaParticipation,
-    #[name = "Profile details"]
-    ProfileData,
-    #[name = "Community census responses"]
-    CensusData,
 }
 
 impl ConsentChoice {
@@ -62,10 +52,39 @@ impl ConsentChoice {
             Self::XpTracking => "xp_tracking",
             Self::GameParticipation => "game_participation",
             Self::QaParticipation => "qa_participation",
-            Self::ProfileData => "profile_data",
-            Self::CensusData => "census_data",
         }
     }
+}
+
+fn is_dashboard_origin_url(url: &url::Url, state: &AppState) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let origin = match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    };
+    if state
+        .config
+        .dashboard_origins()
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+    {
+        return true;
+    }
+    if let Some(redirect) = state.config.discord_redirect_uri.as_deref()
+        && let Ok(parsed_redirect) = url::Url::parse(redirect)
+        && let Some(r_host) = parsed_redirect.host_str()
+    {
+        let redirect_origin = match parsed_redirect.port() {
+            Some(port) => format!("{}://{r_host}:{port}", parsed_redirect.scheme()),
+            None => format!("{}://{r_host}", parsed_redirect.scheme()),
+        };
+        if redirect_origin.eq_ignore_ascii_case(&origin) {
+            return true;
+        }
+    }
+    false
 }
 
 fn format_discord_rel_time(iso: &str) -> String {
@@ -212,11 +231,16 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
             "You can download a copy of your data, manage opt-outs, or delete your account data directly from Privacy Settings, or submit a request via the public form (which works even if you leave or are removed from the server).",
         ),
     ];
-    if let Some(url) = dsr_url {
-        let mut buttons = vec![CreateButton::new_link(url.clone()).label("Open Data Rights Form")];
-        if let Ok(mut parsed) = url::Url::parse(&url) {
+    if let Some(url) = dsr_url
+        && let Ok(mut parsed) = url::Url::parse(url.trim())
+        && matches!(parsed.scheme(), "https" | "http")
+    {
+        let mut buttons =
+            vec![CreateButton::new_link(parsed.to_string()).label("Open Data Rights Form")];
+        if is_dashboard_origin_url(&parsed, &state) {
             parsed.set_path("/privacy");
             parsed.set_query(None);
+            parsed.set_fragment(None);
             buttons.insert(
                 0,
                 CreateButton::new_link(parsed.to_string()).label("Privacy Settings"),
@@ -362,8 +386,8 @@ pub async fn revoke_consent(
             Color::ORANGE,
             format!("### ✅ Consent Revoked — {label}"),
             format!(
-                "Your consent for **{label}** has been revoked.\n\n\
-                 -# Note: revoking consent stops future consent-gated processing. To pause optional features like XP or games immediately, use `/privacy opt-out`."
+                "Your recorded consent for **{label}** has been revoked.\n\n\
+                 -# Note: consent records are kept for transparency and accountability. To immediately pause XP tracking, Tomato/Goose games, or Community Q&A collection, run `/privacy opt-out`."
             ),
         )
     } else {
@@ -436,11 +460,18 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                 .await
                 .unwrap_or(false)
             {
-                let secret = state
-                    .config
-                    .session_secret
-                    .as_deref()
-                    .unwrap_or("wlm-default-archive-salt");
+                let Some(secret) = state.config.valid_privacy_archive_hash_secret() else {
+                    warn!(
+                        "Skipping daily GDPR privacy retention sweep: PRIVACY_ARCHIVE_HASH_SECRET (min 32 chars) is not configured"
+                    );
+                    tokio::select! {
+                        _ = state.shutdown.cancelled() => {
+                            info!("Stopping daily privacy retention task");
+                            break;
+                        }
+                        _ = interval.tick() => continue,
+                    }
+                };
                 match privacy::run_retention_cleanup(&state.pool, gid, secret).await {
                     Ok(report) => {
                         info!(

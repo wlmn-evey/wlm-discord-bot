@@ -3,15 +3,36 @@ pub mod givebutter;
 pub mod reconcile;
 pub mod roles;
 
+use std::time::Duration;
+
+use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, CreateButton};
+use serenity::{
+    ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
+    CreateInteractionResponse, CreateInteractionResponseFollowup, EditInteractionResponse, GuildId,
+    MessageFlags, RoleId,
+};
 
 use crate::bot::ui::{button_row, container, divider, send_v2_deferred, text, unicode_emoji};
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::serde_snowflake::from_db_id;
 
 pub use reconcile::{run_donation_reconciliation, spawn_donation_reconciliation_task};
-pub use roles::{grant_supporter_role_and_notify, revoke_supporter_role_and_notify};
+pub use roles::{
+    grant_supporter_role_and_notify, is_reserved_supporter_role, member_has_role_in_cache,
+    revoke_supporter_role_and_notify, validate_supporter_role,
+};
+
+const RESYNC_BUTTON_TIMEOUT_SECS: u64 = 120;
+
+fn is_valid_http_link(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    match url::Url::parse(trimmed) {
+        Ok(parsed) => matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+        Err(_) => false,
+    }
+}
 
 /// Support WLMN on Givebutter and optionally claim your Discord Supporter role
 #[poise::command(slash_command)]
@@ -47,78 +68,200 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
     } else {
         Vec::new()
     };
-    let active_verified = existing_links.iter().find(|l| l.status == "verified");
+    let active_verified = existing_links
+        .iter()
+        .find(|l| l.status == "verified")
+        .cloned();
+
+    let safe_donation_url = if is_valid_http_link(&settings.donation_url) {
+        settings.donation_url.trim().to_string()
+    } else {
+        db::donations::DEFAULT_DONATION_URL.to_string()
+    };
 
     let claim_url = if settings.self_service_claim_enabled {
-        state.config.resolved_public_donate_claim_url()
+        state
+            .config
+            .resolved_public_donate_claim_url()
+            .filter(|u| is_valid_http_link(u))
     } else {
         None
     };
 
-    let mut children = vec![
-        text("## 💛 Support the Wanna Learn More Network"),
-        divider(),
-        text(
-            "Your donation helps sustain the community and fund programs that support our members.\n\
-             *Donating anonymously is always welcome — claiming the Discord Supporter role is 100% optional.*",
-        ),
-    ];
+    let missing_supporter_role = if active_verified.is_some()
+        && guild_id > 0
+        && let Some(role_nz) = settings.supporter_role_id.and_then(from_db_id)
+        && let Some(handle) = state.discord_handle().await
+    {
+        member_has_role_in_cache(
+            &handle,
+            GuildId::new(guild_id),
+            ctx.author().id,
+            RoleId::new(role_nz.get()),
+        ) == Some(false)
+    } else {
+        false
+    };
 
-    if let Some(link) = active_verified {
+    let resync_custom_id = format!("donate_resync_{}_{}", ctx.id(), ctx.author().id.get());
+
+    let build_card = |show_resync_button: bool, resync_status: Option<&str>| {
+        let mut children = vec![
+            text("## 💛 Support the Wanna Learn More Network"),
+            divider(),
+            text(
+                "Your donation helps sustain the community and fund programs that support our members.\n\
+                 *Donating anonymously is always welcome — claiming the Discord Supporter role is 100% optional.*",
+            ),
+        ];
+
+        if let Some(ref link) = active_verified {
+            children.push(divider());
+            let mut verified_line = format!(
+                "✅ **You're already a verified Supporter!** Linked privately via `{}`.",
+                link.masked_email
+            );
+            if let Some(status_msg) = resync_status {
+                verified_line.push_str("\n\n");
+                verified_line.push_str(status_msg);
+            } else if show_resync_button {
+                verified_line.push_str(
+                    "\n\n⚠️ Your Supporter role isn't currently applied in this server (for example, if you left and rejoined). Click **Re-sync Supporter Role** below to re-apply it.",
+                );
+            }
+            children.push(text(verified_line));
+        }
+
         children.push(divider());
-        children.push(text(format!(
-            "✅ **You're already a verified Supporter!** Linked privately via `{}`.",
-            link.masked_email
-        )));
-    }
-
-    children.push(divider());
-    if let Some(ref url) = claim_url {
-        let email_ready = state.config.donation_email_provider() != "unconfigured"
-            && state.config.valid_donation_hash_secret().is_some();
-        let instructions = if email_ready {
-            format!(
-                "**How to claim your Supporter role (optional):**\n\
-                 1. Donate any amount (one-time or recurring) using **Donate via Givebutter** below.\n\
-                 2. Open **Claim Supporter Role** and sign in with Discord.\n\
-                 3. Enter the **exact email address** you used on Givebutter — we'll email you a **6-digit verification code** (valid for {} minutes).\n\
-                 4. Enter your 6-digit code to apply your Supporter role automatically!\n\n\
-                 -# 🔒 Privacy first: we never save your plaintext email — only an irreversible cryptographic hash. Need help? Open `/ask-a-mod`.",
-                settings.code_ttl_minutes
-            )
+        if let Some(ref url) = claim_url {
+            let email_ready = state.config.donation_email_provider() != "unconfigured"
+                && state.config.valid_donation_hash_secret().is_some();
+            let instructions = if email_ready {
+                format!(
+                    "**How to claim your Supporter role (optional):**\n\
+                     1. Donate any amount (one-time or recurring) using **Donate via Givebutter** below.\n\
+                     2. Open **Claim Supporter Role** and sign in with Discord.\n\
+                     3. Enter the **exact email address** you used on Givebutter — we'll email you a **6-digit verification code** (valid for {} minutes).\n\
+                     4. Enter your 6-digit code to apply your Supporter role automatically!\n\n\
+                     -# 🔒 Privacy first: we never save your plaintext email — only an irreversible cryptographic hash. Need help? Open `/ask-a-mod open`.",
+                    settings.code_ttl_minutes
+                )
+            } else {
+                format!(
+                    "**How to claim your Supporter role (optional):**\n\
+                     1. Donate any amount using **Donate via Givebutter** below.\n\
+                     2. Visit **Claim Supporter Role** ({url}) or reach out via `/ask-a-mod open` with the email you donated with so an admin can verify your Supporter role.\n\n\
+                     -# 🔒 Privacy first: we never store plaintext donor emails — only a one-way cryptographic hash."
+                )
+            };
+            children.push(text(instructions));
         } else {
-            format!(
+            children.push(text(
                 "**How to claim your Supporter role (optional):**\n\
                  1. Donate any amount using **Donate via Givebutter** below.\n\
-                 2. Visit **Claim Supporter Role** ({url}) or reach out via `/ask-a-mod` with the email you donated with so an admin can verify your Supporter role.\n\n\
-                 -# 🔒 Privacy first: we never store plaintext donor emails — only a one-way cryptographic hash."
-            )
+                 2. Open `/ask-a-mod open` and share the email address you donated with so an admin can confirm and apply your Supporter role.\n\n\
+                 -# 🔒 Privacy first: we never store plaintext donor emails — only a one-way cryptographic hash.",
+            ));
+        }
+
+        let mut buttons = vec![
+            CreateButton::new_link(&safe_donation_url)
+                .label("Donate via Givebutter")
+                .emoji(unicode_emoji("💛")),
+        ];
+        if let Some(ref url) = claim_url {
+            buttons.push(
+                CreateButton::new_link(url)
+                    .label("Claim Supporter Role")
+                    .emoji(unicode_emoji("✨")),
+            );
+        }
+        if show_resync_button {
+            buttons.push(
+                CreateButton::new(&resync_custom_id)
+                    .label("Re-sync Supporter Role")
+                    .style(ButtonStyle::Primary)
+                    .emoji(unicode_emoji("🔄")),
+            );
+        }
+        children.push(button_row(buttons));
+
+        container(Color::GOLD, children)
+    };
+
+    let initial_card = build_card(missing_supporter_role, None);
+    send_v2_deferred(ctx, vec![initial_card], CreateAllowedMentions::new()).await?;
+
+    if !missing_supporter_role {
+        return Ok(());
+    }
+    let Some(verified_link) = active_verified.as_ref() else {
+        return Ok(());
+    };
+
+    let caller_id = ctx.author().id;
+    let filter_id = resync_custom_id.clone();
+    let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .filter(move |i| i.data.custom_id.as_str() == filter_id)
+        .timeout(Duration::from_secs(RESYNC_BUTTON_TIMEOUT_SECS))
+        .stream();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(RESYNC_BUTTON_TIMEOUT_SECS);
+    while let Some(comp) = tokio::select! {
+        _ = state.shutdown.cancelled() => None,
+        res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+    } {
+        if comp.user.id != caller_id {
+            continue;
+        }
+        let _ = comp
+            .create_response(ctx.http(), CreateInteractionResponse::Acknowledge)
+            .await;
+
+        let still_verified =
+            db::donations::member_has_active_verified_link(&state.pool, guild_id, caller_id.get())
+                .await
+                .unwrap_or(false);
+        let status_msg = if !still_verified {
+            "⚠️ Your verified donor link is no longer active. Please re-claim or open `/ask-a-mod open` for help."
+        } else if grant_supporter_role_and_notify(
+            &state,
+            guild_id,
+            caller_id.get(),
+            verified_link.id,
+            &settings,
+            "Member re-synced verified Supporter role via /donate",
+        )
+        .await
+        {
+            "✅ **Supporter role re-applied!** Welcome back and thank you for supporting WLMN."
+        } else {
+            "⚠️ Couldn't re-apply the Supporter role right now (the role may be misconfigured or above the bot). Please open `/ask-a-mod open` so staff can help."
         };
-        children.push(text(instructions));
-    } else {
-        children.push(text(
-            "**How to claim your Supporter role (optional):**\n\
-             1. Donate any amount using **Donate via Givebutter** below.\n\
-             2. Open `/ask-a-mod` and share the email address you donated with so an admin can confirm and apply your Supporter role.\n\n\
-             -# 🔒 Privacy first: we never store plaintext donor emails — only a one-way cryptographic hash.",
-        ));
+
+        let updated_card = build_card(false, Some(status_msg));
+        if comp
+            .edit_response(
+                ctx.http(),
+                EditInteractionResponse::new()
+                    .flags(MessageFlags::IS_COMPONENTS_V2)
+                    .components(vec![updated_card])
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await
+            .is_err()
+        {
+            let _ = comp
+                .create_followup(
+                    ctx.http(),
+                    CreateInteractionResponseFollowup::new()
+                        .content(status_msg)
+                        .ephemeral(true),
+                )
+                .await;
+        }
+        break;
     }
 
-    let mut buttons = vec![
-        CreateButton::new_link(&settings.donation_url)
-            .label("Donate via Givebutter")
-            .emoji(unicode_emoji("💛")),
-    ];
-    if let Some(ref url) = claim_url {
-        buttons.push(
-            CreateButton::new_link(url)
-                .label("Claim Supporter Role")
-                .emoji(unicode_emoji("✨")),
-        );
-    }
-    children.push(button_row(buttons));
-
-    let card = container(Color::GOLD, children);
-    send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
     Ok(())
 }

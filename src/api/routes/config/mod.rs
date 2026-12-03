@@ -348,12 +348,26 @@ pub async fn update_config(
             }
         }
     };
+    let configured_supporter_role_id = db::donations::get_settings(
+        &state.pool,
+        gid,
+        &state.config.givebutter_donation_url,
+        state.config.supporter_role_id,
+    )
+    .await
+    .ok()
+    .and_then(|d| d.supporter_role_id)
+    .and_then(from_db_id)
+    .map(|n| n.get())
+    .or(state.config.supporter_role_id);
+
     if let Some(rid) = tomato_splatted_role_id
-        && is_reserved_splatted_role(gid, rid, &state.config)
+        && (is_reserved_splatted_role(gid, rid, &state.config)
+            || configured_supporter_role_id == Some(rid))
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "Pick a separate cosmetic server role (not @everyone or a staff/onboarding role).",
+            "Pick a separate cosmetic server role (not @everyone, the Supporter role, or a staff/onboarding role).",
         ));
     }
 

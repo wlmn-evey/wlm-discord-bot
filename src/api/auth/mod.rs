@@ -134,11 +134,7 @@ pub struct MemberSession {
 pub fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
     let a = Sha256::digest(provided.as_bytes());
     let b = Sha256::digest(expected.as_bytes());
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::db::donations::crypto::constant_time_eq_bytes(&a, &b)
 }
 
 pub(super) fn removal_cookie(name: &'static str, secure: bool) -> Cookie<'static> {

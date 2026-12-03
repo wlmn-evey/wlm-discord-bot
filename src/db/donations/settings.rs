@@ -8,9 +8,12 @@ use super::{
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct DonationSettingsRow {
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub guild_id: i64,
     pub donation_url: String,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_opt_i64")]
     pub supporter_role_id: Option<i64>,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_opt_i64")]
     pub alert_channel_id: Option<i64>,
     pub self_service_claim_enabled: bool,
     pub auto_revoke_on_refund: bool,

@@ -244,65 +244,52 @@ pub async fn upsert_guild_settings(
         .map(|s| normalize_busy_mode(Some(s)));
     let cleared_json = serde_json::to_string(&update.cleared_fields).ok();
 
+    let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
-        INSERT INTO guild_settings (
-            guild_id,
-            welcome_graduation_threshold,
-            welcome_wagon_report_channel_id,
-            welcome_celebration_channel_id,
-            pronoun_regex,
-            pronoun_format_hint,
-            mod_log_channel_id,
-            flag_alert_channel_id,
-            level_up_channel_id,
-            level_up_announcements,
-            level_up_overflow_only,
-            sam_excluded_channel_ids,
-            sam_excluded_category_ids,
-            sam_report_channel_id,
-            sam_digest_cadence,
-            xp_excluded_channel_ids,
-            xp_excluded_category_ids,
-            tomato_splatted_role_id,
-            busy_mode,
-            busy_exempt_channel_ids,
-            busy_exempt_category_ids,
-            cleared_fields,
-            updated_at
-        )
-        VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-            COALESCE($11, FALSE),
-            $12, $13, $14, COALESCE($15, 'off'), $16, $17, $18,
-            COALESCE($19, 'balanced'),
-            COALESCE($20, '[]'),
-            COALESCE($21, '[]'),
-            $22, utc_now_iso()
-        )
-        ON CONFLICT(guild_id) DO UPDATE SET
-            welcome_graduation_threshold = EXCLUDED.welcome_graduation_threshold,
-            welcome_wagon_report_channel_id = EXCLUDED.welcome_wagon_report_channel_id,
-            welcome_celebration_channel_id = EXCLUDED.welcome_celebration_channel_id,
-            pronoun_regex = EXCLUDED.pronoun_regex,
-            pronoun_format_hint = EXCLUDED.pronoun_format_hint,
-            mod_log_channel_id = EXCLUDED.mod_log_channel_id,
-            flag_alert_channel_id = EXCLUDED.flag_alert_channel_id,
-            level_up_channel_id = EXCLUDED.level_up_channel_id,
-            level_up_announcements = EXCLUDED.level_up_announcements,
+        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
+        VALUES ($1, TRUE, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    // Acquire a row-level lock before writing so concurrent atomic mutations
+    // (update_sam_digest_settings, update_level_up_settings, set_tomato_splatted_role_id, etc.)
+    // serialize cleanly against full-settings updates.
+    sqlx::query("SELECT guild_id FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
+        .bind(guild_id as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE guild_settings SET
+            welcome_graduation_threshold = $2,
+            welcome_wagon_report_channel_id = $3,
+            welcome_celebration_channel_id = $4,
+            pronoun_regex = $5,
+            pronoun_format_hint = $6,
+            mod_log_channel_id = $7,
+            flag_alert_channel_id = $8,
+            level_up_channel_id = $9,
+            level_up_announcements = $10,
             level_up_overflow_only = COALESCE($11, guild_settings.level_up_overflow_only),
-            sam_excluded_channel_ids = COALESCE(EXCLUDED.sam_excluded_channel_ids, guild_settings.sam_excluded_channel_ids),
-            sam_excluded_category_ids = COALESCE(EXCLUDED.sam_excluded_category_ids, guild_settings.sam_excluded_category_ids),
-            sam_report_channel_id = EXCLUDED.sam_report_channel_id,
+            sam_excluded_channel_ids = COALESCE($12, guild_settings.sam_excluded_channel_ids),
+            sam_excluded_category_ids = COALESCE($13, guild_settings.sam_excluded_category_ids),
+            sam_report_channel_id = $14,
             sam_digest_cadence = COALESCE($15, guild_settings.sam_digest_cadence),
-            xp_excluded_channel_ids = COALESCE(EXCLUDED.xp_excluded_channel_ids, guild_settings.xp_excluded_channel_ids),
-            xp_excluded_category_ids = COALESCE(EXCLUDED.xp_excluded_category_ids, guild_settings.xp_excluded_category_ids),
-            tomato_splatted_role_id = EXCLUDED.tomato_splatted_role_id,
+            xp_excluded_channel_ids = COALESCE($16, guild_settings.xp_excluded_channel_ids),
+            xp_excluded_category_ids = COALESCE($17, guild_settings.xp_excluded_category_ids),
+            tomato_splatted_role_id = $18,
             busy_mode = COALESCE($19, guild_settings.busy_mode),
             busy_exempt_channel_ids = COALESCE($20, guild_settings.busy_exempt_channel_ids),
             busy_exempt_category_ids = COALESCE($21, guild_settings.busy_exempt_category_ids),
-            cleared_fields = EXCLUDED.cleared_fields,
+            cleared_fields = $22,
             updated_at = utc_now_iso()
+        WHERE guild_id = $1
         "#,
     )
     .bind(guild_id as i64)
@@ -327,8 +314,10 @@ pub async fn upsert_guild_settings(
     .bind(&busy_ex_ch)
     .bind(&busy_ex_cat)
     .bind(&cleared_json)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     get_guild_settings(pool, guild_id)
         .await?

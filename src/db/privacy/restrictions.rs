@@ -39,39 +39,47 @@ pub async fn add_restriction(
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(&s, NOTES_MAX_LEN));
 
-    let inserted: Option<ProcessingRestrictionRow> = sqlx::query_as(
-        r#"
-        INSERT INTO processing_restrictions (user_id, restriction_type, reason)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (user_id, restriction_type) WHERE lifted_at IS NULL
-        DO NOTHING
-        RETURNING id, user_id, restriction_type, reason, created_at, lifted_at, lifted_by
-        "#,
-    )
-    .bind(user_id as i64)
-    .bind(valid_type)
-    .bind(&clean_reason)
-    .fetch_optional(pool)
-    .await?;
+    for _ in 0..2 {
+        let inserted: Option<ProcessingRestrictionRow> = sqlx::query_as(
+            r#"
+            INSERT INTO processing_restrictions (user_id, restriction_type, reason)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (user_id, restriction_type) WHERE lifted_at IS NULL
+            DO NOTHING
+            RETURNING id, user_id, restriction_type, reason, created_at, lifted_at, lifted_by
+            "#,
+        )
+        .bind(user_id as i64)
+        .bind(valid_type)
+        .bind(&clean_reason)
+        .fetch_optional(pool)
+        .await?;
 
-    if let Some(row) = inserted {
-        return Ok((row, true));
+        if let Some(row) = inserted {
+            return Ok((row, true));
+        }
+
+        let existing: Option<ProcessingRestrictionRow> = sqlx::query_as(
+            r#"
+            SELECT id, user_id, restriction_type, reason, created_at, lifted_at, lifted_by
+            FROM processing_restrictions
+            WHERE user_id = $1 AND restriction_type = $2 AND lifted_at IS NULL
+            LIMIT 1
+            "#,
+        )
+        .bind(user_id as i64)
+        .bind(valid_type)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some(row) = existing {
+            return Ok((row, false));
+        }
     }
 
-    let existing: ProcessingRestrictionRow = sqlx::query_as(
-        r#"
-        SELECT id, user_id, restriction_type, reason, created_at, lifted_at, lifted_by
-        FROM processing_restrictions
-        WHERE user_id = $1 AND restriction_type = $2 AND lifted_at IS NULL
-        LIMIT 1
-        "#,
-    )
-    .bind(user_id as i64)
-    .bind(valid_type)
-    .fetch_one(pool)
-    .await?;
-
-    Ok((existing, false))
+    Err(PrivacyError::Conflict(
+        "Opt-out state changed concurrently; please try again.".to_string(),
+    ))
 }
 
 /// Lift an active processing restriction. Returns `true` if a restriction was lifted.

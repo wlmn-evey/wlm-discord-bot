@@ -94,6 +94,19 @@ async fn warnings_sam_reports_and_guild_settings_persist() {
     assert_eq!(updated.welcome_graduation_threshold, Some(75));
     assert_eq!(updated.mod_log_channel_id, Some(888));
     assert!(!updated.level_up_announcements);
+
+    // update_sam_digest_settings maintains "sam_report_channel_id" in cleared_fields atomically.
+    let sam_set = db::settings::update_sam_digest_settings(&pool, guild_id, Some(444), "daily")
+        .await
+        .unwrap();
+    assert_eq!(sam_set.sam_report_channel_id, Some(444));
+    assert!(!sam_set.is_field_cleared("sam_report_channel_id"));
+
+    let sam_cleared = db::settings::update_sam_digest_settings(&pool, guild_id, None, "off")
+        .await
+        .unwrap();
+    assert!(sam_cleared.sam_report_channel_id.is_none());
+    assert!(sam_cleared.is_field_cleared("sam_report_channel_id"));
 }
 
 #[tokio::test]
@@ -269,6 +282,19 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
         rand::random::<u32>()
     ));
     db::create_online_backup(&pool, &backup_path).await.unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&backup_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "online backup file must be created with 0o600 permissions"
+        );
+    }
     let raw = std::fs::read_to_string(&backup_path).unwrap();
     let _ = std::fs::remove_file(&backup_path);
     let parsed: serde_json::Value = serde_json::from_str(&raw).expect("backup should be JSON");

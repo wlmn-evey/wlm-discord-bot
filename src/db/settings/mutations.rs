@@ -124,7 +124,7 @@ pub async fn update_level_up_settings(
 }
 
 /// Atomically update only the SAM automated digest channel and cadence without disturbing
-/// other guild settings.
+/// other guild settings, maintaining `"sam_report_channel_id"` in `cleared_fields` under lock.
 pub async fn update_sam_digest_settings(
     pool: &PgPool,
     guild_id: u64,
@@ -144,17 +144,38 @@ pub async fn update_sam_digest_settings(
     .execute(&mut *tx)
     .await?;
 
+    let (raw_cleared,): (Option<String>,) =
+        sqlx::query_as("SELECT cleared_fields FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
+            .bind(guild_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut cleared: BTreeSet<String> = raw_cleared
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if report_channel_id.is_none() {
+        cleared.insert("sam_report_channel_id".to_string());
+    } else {
+        cleared.remove("sam_report_channel_id");
+    }
+    let cleared_vec: Vec<String> = cleared.into_iter().collect();
+    let cleared_json = serde_json::to_string(&cleared_vec).ok();
+
     sqlx::query(
         r#"
         UPDATE guild_settings
         SET sam_report_channel_id = $1,
             sam_digest_cadence = $2,
+            cleared_fields = $3,
             updated_at = utc_now_iso()
-        WHERE guild_id = $3
+        WHERE guild_id = $4
         "#,
     )
     .bind(report_channel_id.map(|id| id as i64))
     .bind(norm)
+    .bind(&cleared_json)
     .bind(guild_id as i64)
     .execute(&mut *tx)
     .await?;

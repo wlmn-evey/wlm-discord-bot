@@ -35,7 +35,7 @@ pub use links::{
     attempt_verify_latest_challenge, create_claim_challenge, create_or_reactivate_admin_link,
     get_link_by_id, list_links_for_member, list_links_paginated, mark_link_role_synced,
     member_has_active_verified_link, revoke_link_by_id, revoke_links_for_refunded_email,
-    verify_link_by_id, verify_self_service_link,
+    search_links_paginated, verify_link_by_id, verify_self_service_link,
 };
 pub use records::{
     DonationOverviewStats, DonationReconciliationRunRow, DonationRecordRow,

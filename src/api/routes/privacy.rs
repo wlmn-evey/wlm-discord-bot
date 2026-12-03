@@ -4,14 +4,16 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::api::auth::{AdminAuth, ApiError, MemberAuth, SESSION_COOKIE_NAME};
+use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
+use crate::bot::donations::revoke_supporter_role_and_notify;
 use crate::db;
 use crate::db::privacy::{
-    self, CONSENT_TYPES, DSR_TYPE_METADATA, DsrArchiveRow, DsrRow, ErasureSummary,
-    OPT_OUT_PERSISTENCE_NOTICE, PrivacyConsentRow, PrivacyError, PrivacySettingsRow,
-    PrivacySettingsUpdate, ProcessingRestrictionRow, RESTRICTION_TYPES, RetentionRunReport,
+    self, ACTIVE_CONSENT_TYPES, ACTIVE_RESTRICTION_TYPES, DSR_TYPE_METADATA, DsrArchiveRow, DsrRow,
+    ErasureSummary, OPT_OUT_PERSISTENCE_NOTICE, PrivacyConsentRow, PrivacyError,
+    PrivacySettingsRow, PrivacySettingsUpdate, ProcessingRestrictionRow, RetentionRunReport,
     consent_label, dsr_type_label, mask_discord_id, restriction_label,
 };
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
@@ -41,30 +43,51 @@ fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
     })
 }
 
-fn extract_client_rate_limit_key(headers: &HeaderMap) -> String {
-    // Use the right-most proxy hop if present (single trusted reverse proxy) or fall back to user-agent.
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next_back())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return format!("ip:{xff}");
+async fn revoke_erased_supporter_roles(
+    state: &AppState,
+    user_id: u64,
+    verified_donor_guilds: &[u64],
+    audit_reason: &str,
+) {
+    for &gid in verified_donor_guilds {
+        let settings = match db::donations::get_settings(
+            &state.pool,
+            gid,
+            &state.config.givebutter_donation_url,
+            state.config.supporter_role_id,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    user_id,
+                    error = %err,
+                    "Failed loading donation settings to revoke Supporter role after GDPR erasure"
+                );
+                continue;
+            }
+        };
+        if settings.supporter_role_id.is_some() {
+            let removed = revoke_supporter_role_and_notify(
+                state,
+                gid,
+                user_id,
+                &settings,
+                audit_reason,
+                false,
+            )
+            .await;
+            if !removed {
+                warn!(
+                    guild_id = gid,
+                    user_id,
+                    "Member erased active verified donor link, but Discord Supporter role could not be removed automatically (bot offline or role unmanageable); manual role check recommended"
+                );
+            }
+        }
     }
-    if let Some(real_ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return format!("ip:{real_ip}");
-    }
-    let ua = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown");
-    format!("ua:{}", &ua[..ua.len().min(80)])
 }
 
 fn build_export_download(
@@ -220,11 +243,12 @@ pub struct PublicDsrSubmitResponse {
 
 pub async fn submit_public_dsr(
     State(state): State<AppState>,
+    OptionalConnectInfo(peer_addr): OptionalConnectInfo,
     headers: HeaderMap,
     Json(payload): Json<PublicDsrSubmitRequest>,
 ) -> Result<(StatusCode, Json<PublicDsrSubmitResponse>), ApiError> {
     let guild_id = require_guild_id(&state)?;
-    let client_key = extract_client_rate_limit_key(&headers);
+    let client_key = extract_client_rate_limit_key(&headers, peer_addr, &state.config);
     if !state.check_public_dsr_rate_limit(&client_key) {
         return Err(ApiError::with_code(
             StatusCode::TOO_MANY_REQUESTS,
@@ -308,7 +332,7 @@ pub async fn get_member_privacy_state(
         .await
         .map_err(map_privacy_error)?;
 
-    let restriction_options = RESTRICTION_TYPES
+    let restriction_options = ACTIVE_RESTRICTION_TYPES
         .iter()
         .map(|&(key, label)| PrivacyOptionDto {
             key,
@@ -316,7 +340,7 @@ pub async fn get_member_privacy_state(
             active: restrictions.iter().any(|r| r.restriction_type == key),
         })
         .collect();
-    let consent_options = CONSENT_TYPES
+    let consent_options = ACTIVE_CONSENT_TYPES
         .iter()
         .map(|&(key, label)| PrivacyOptionDto {
             key,
@@ -384,9 +408,20 @@ pub async fn delete_my_data(
         ));
     }
 
-    let summary = privacy::execute_member_erasure(&state.pool, uid)
-        .await
-        .map_err(map_privacy_error)?;
+    let (summary, verified_donor_guilds) =
+        privacy::execute_member_erasure_returning_donor_guilds(&state.pool, uid)
+            .await
+            .map_err(map_privacy_error)?;
+
+    // Revoke Discord Supporter role if the member held any active verified donor links so
+    // erasing donor_member_links cannot be used to bypass future refund revocation.
+    revoke_erased_supporter_roles(
+        &state,
+        uid,
+        &verified_donor_guilds,
+        "Member self-service GDPR data erasure",
+    )
+    .await;
 
     // Self-service audit entry is fail-open because erasure has already committed.
     if let Some(gid) = state.config.guild_id {
@@ -646,28 +681,10 @@ pub async fn verify_admin_dsr_identity(
 ) -> Result<Json<AdminDsrDetailResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
-    let updated = privacy::verify_dsr_identity(&state.pool, guild_id, dsr_id, admin_id)
+    // Atomically lock row (`FOR UPDATE`), update identity verification, and write audit log in one tx.
+    let updated = privacy::verify_dsr_identity_with_audit(&state.pool, guild_id, dsr_id, admin_id)
         .await
         .map_err(map_privacy_error)?;
-
-    // Fail-closed GDPR accountability audit write
-    db::moderation::record_action(
-        &state.pool,
-        guild_id,
-        "privacy_dsr_verify_identity",
-        from_db_id(updated.discord_user_id).map(|n| n.get()),
-        None,
-        admin_id,
-        &format!("Verified identity for DSR #{dsr_id}"),
-    )
-    .await
-    .map_err(|err| {
-        error!(error = %err, dsr_id, "Fail-closed: failed to write DSR verification audit log");
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Audit logging failed; verification state requires review.",
-        )
-    })?;
 
     let label = dsr_type_label(&updated.request_type).unwrap_or("Data request");
     Ok(Json(AdminDsrDetailResponse {
@@ -807,42 +824,20 @@ pub async fn execute_admin_dsr_erasure(
         }));
     }
 
-    let summary = privacy::execute_member_erasure(&state.pool, uid)
-        .await
-        .map_err(map_privacy_error)?;
+    let (_updated, summary, verified_donor_guilds) =
+        privacy::execute_dsr_erasure_with_audit(&state.pool, guild_id, dsr_id, admin_id)
+            .await
+            .map_err(map_privacy_error)?;
 
-    let summary_note = format!(
-        "Executed platform-wide erasure (deleted={}, anonymized={}, exempt={}).",
-        summary.total_deleted, summary.total_anonymized, summary.total_exempt
-    );
-    let _ = privacy::dsr::mark_erasure_dsr_completed(
-        &state.pool,
-        guild_id,
-        dsr_id,
-        admin_id,
-        &summary_note,
+    // Revoke Discord Supporter role if the member held any active verified donor links so
+    // erasing donor_member_links cannot be used to bypass future refund revocation.
+    revoke_erased_supporter_roles(
+        &state,
+        uid,
+        &verified_donor_guilds,
+        &format!("Admin DSR #{dsr_id} GDPR data erasure"),
     )
-    .await
-    .map_err(map_privacy_error)?;
-
-    // Fail-closed GDPR accountability audit write
-    db::moderation::record_action(
-        &state.pool,
-        guild_id,
-        "privacy_dsr_erasure_executed",
-        Some(uid),
-        None,
-        admin_id,
-        &format!("DSR #{dsr_id}: {summary_note}"),
-    )
-    .await
-    .map_err(|err| {
-        error!(error = %err, dsr_id, "Fail-closed: failed to write DSR erasure audit log");
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Erasure ran, but audit log write failed.",
-        )
-    })?;
+    .await;
 
     Ok(Json(ExecuteDsrErasureResponse {
         executed: true,
@@ -865,7 +860,7 @@ pub async fn update_admin_dsr(
 ) -> Result<Json<AdminDsrDetailResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
-    let updated = privacy::update_dsr(
+    let updated = privacy::update_dsr_with_audit(
         &state.pool,
         guild_id,
         dsr_id,
@@ -875,22 +870,6 @@ pub async fn update_admin_dsr(
     )
     .await
     .map_err(map_privacy_error)?;
-
-    // Audit records that status/notes changed without copying note text into the audit log
-    db::moderation::record_action(
-        &state.pool,
-        guild_id,
-        "privacy_dsr_updated",
-        from_db_id(updated.discord_user_id).map(|n| n.get()),
-        None,
-        admin_id,
-        &format!("Updated DSR #{dsr_id} (status={})", updated.status),
-    )
-    .await
-    .map_err(|err| {
-        error!(error = %err, dsr_id, "Fail-closed: failed to write DSR update audit log");
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Audit log write failed.")
-    })?;
 
     let label = dsr_type_label(&updated.request_type).unwrap_or("Data request");
     Ok(Json(AdminDsrDetailResponse {
@@ -988,11 +967,13 @@ pub async fn run_admin_privacy_retention(
 ) -> Result<Json<RetentionRunReport>, ApiError> {
     let guild_id = require_guild_id(&state)?;
     let admin_id = admin.user_id.parse::<u64>().unwrap_or(0);
-    let secret = state
-        .config
-        .session_secret
-        .as_deref()
-        .unwrap_or("wlm-default-archive-salt");
+    let Some(secret) = state.config.valid_privacy_archive_hash_secret() else {
+        return Err(ApiError::with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "archive_secret_not_configured",
+            "PRIVACY_ARCHIVE_HASH_SECRET (minimum 32 characters) must be configured before running privacy retention archiving.",
+        ));
+    };
 
     let report = privacy::run_retention_cleanup(&state.pool, guild_id, secret)
         .await

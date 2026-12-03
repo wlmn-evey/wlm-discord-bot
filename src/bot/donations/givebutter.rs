@@ -187,20 +187,14 @@ pub fn parse_transaction_value(
             .or_else(|| nested_tx.and_then(|t| read_str(t, &["id", "number"])))?
     };
 
-    let amount_cents = if is_refund_event {
+    let known_original_amount = if is_refund_event {
         nested_tx
             .and_then(|t| parse_money_cents(t, &["amount_cents"], &["amount", "donated"]))
-            .or_else(|| {
-                parse_money_cents(
-                    data,
-                    &["original_amount_cents", "amount_cents"],
-                    &["original_amount", "amount", "donated"],
-                )
-            })
-            .unwrap_or(0)
+            .or_else(|| parse_money_cents(data, &["original_amount_cents"], &["original_amount"]))
     } else {
-        parse_money_cents(data, &["amount_cents"], &["amount", "donated"]).unwrap_or(0)
+        parse_money_cents(data, &["amount_cents"], &["amount", "donated"])
     };
+    let amount_cents = known_original_amount.unwrap_or(0);
 
     let explicit_refunded_cents = parse_money_cents(
         data,
@@ -221,10 +215,23 @@ pub fn parse_transaction_value(
         let refund_amt = explicit_refunded_cents
             .or_else(|| parse_money_cents(data, &["amount_cents"], &["amount"]))
             .unwrap_or(amount_cents);
-        if amount_cents == 0 || refund_amt >= amount_cents {
-            ("refunded".to_string(), amount_cents.max(refund_amt))
-        } else {
+        if let Some(orig_amt) = known_original_amount {
+            if orig_amt == 0 || refund_amt >= orig_amt {
+                ("refunded".to_string(), orig_amt.max(refund_amt))
+            } else {
+                ("partially_refunded".to_string(), refund_amt)
+            }
+        } else if refunded_flag
+            || matches!(raw_status.as_str(), "refunded" | "disputed" | "chargeback")
+        {
+            ("refunded".to_string(), refund_amt)
+        } else if refund_amt > 0 {
+            // Original transaction amount was not embedded in this refund event; preserve any
+            // higher stored `amount_cents` during DB upsert and let PostgreSQL promote to
+            // `refunded` when `refunded_cents >= amount_cents`.
             ("partially_refunded".to_string(), refund_amt)
+        } else {
+            ("refunded".to_string(), 0)
         }
     } else if refunded_flag
         || raw_status == "refunded"
@@ -245,14 +252,29 @@ pub fn parse_transaction_value(
         }
     } else if matches!(
         raw_status.as_str(),
-        "failed" | "declined" | "canceled" | "cancelled"
+        "failed" | "declined" | "canceled" | "cancelled" | "voided" | "abandoned" | "expired"
     ) || hint_lower.ends_with(".failed")
+        || hint_lower.ends_with(".canceled")
+        || hint_lower.ends_with(".cancelled")
     {
         ("failed".to_string(), 0)
-    } else if matches!(raw_status.as_str(), "pending" | "processing") {
-        ("pending".to_string(), 0)
-    } else {
+    } else if matches!(
+        raw_status.as_str(),
+        "succeeded" | "completed" | "paid" | "active"
+    ) || (raw_status.is_empty()
+        && matches!(
+            hint_lower.as_str(),
+            "transaction.succeeded"
+                | "transaction.completed"
+                | "donation.succeeded"
+                | "donation.completed"
+        ))
+    {
         ("succeeded".to_string(), 0)
+    } else {
+        // Fail closed on unrecognized or unsettled statuses so non-paid transactions
+        // never qualify for the Supporter role.
+        ("pending".to_string(), 0)
     };
 
     let currency = read_str(data, &["currency"])
@@ -323,7 +345,12 @@ pub fn parse_webhook_payload(raw_body: &[u8]) -> Result<ParsedGivebutterWebhook,
     let event_id = read_str(&payload, &["id", "event_id", "webhook_id"])
         .or_else(|| {
             let data_id = read_str(data, &["id", "transaction_id"])?;
-            Some(format!("{event_type}:{data_id}"))
+            let digest = Sha256::digest(raw_body);
+            let mut short_hex = String::with_capacity(16);
+            for b in &digest[..8] {
+                short_hex.push_str(&format!("{b:02x}"));
+            }
+            Some(format!("{event_type}:{data_id}:{short_hex}"))
         })
         .unwrap_or_else(|| {
             let digest = Sha256::digest(raw_body);
@@ -435,7 +462,13 @@ mod tests {
 
         let parsed = parse_webhook_payload(raw).unwrap();
         assert_eq!(parsed.event_type, "transaction.succeeded");
-        assert_eq!(parsed.event_id, "transaction.succeeded:tx_abc123");
+        assert!(
+            parsed
+                .event_id
+                .starts_with("transaction.succeeded:tx_abc123:"),
+            "fallback event_id should include payload digest: {}",
+            parsed.event_id
+        );
         let tx = parsed.transaction.unwrap();
         assert_eq!(tx.external_transaction_id, "tx_abc123");
         assert_eq!(
@@ -486,5 +519,56 @@ mod tests {
         let parsed = parse_webhook_payload(raw).unwrap();
         assert_eq!(parsed.event_type, "contact.updated");
         assert!(parsed.transaction.is_none());
+    }
+
+    #[test]
+    fn unknown_transaction_status_fails_closed_as_pending() {
+        for status in [
+            "requires_action",
+            "in_review",
+            "scheduled",
+            "unknown_future_state",
+            "",
+        ] {
+            let raw = serde_json::json!({
+                "id": "tx_pending_1",
+                "amount": 25.0,
+                "status": status,
+                "email": "donor@example.org"
+            });
+            let parsed = parse_transaction_value(&raw, None).unwrap();
+            assert_eq!(
+                parsed.status, "pending",
+                "status={status:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_refund_without_nested_tx_does_not_force_full_refund() {
+        let raw = br#"{
+            "id": "evt_part_ref_1",
+            "event": "refund.created",
+            "data": {
+                "id": "ref_partial_1",
+                "transaction_id": "tx_orig_50",
+                "amount": 10.00
+            }
+        }"#;
+        let parsed = parse_webhook_payload(raw).unwrap();
+        let tx = parsed.transaction.unwrap();
+        assert_eq!(tx.external_transaction_id, "tx_orig_50");
+        assert_eq!(tx.amount_cents, 0);
+        assert_eq!(tx.refunded_cents, 1000);
+        assert_eq!(tx.status, "partially_refunded");
+    }
+
+    #[test]
+    fn fallback_event_id_distinguishes_distinct_updates_for_same_transaction() {
+        let raw_a = br#"{"event":"transaction.updated","data":{"id":"tx_1","status":"pending","amount":20}}"#;
+        let raw_b = br#"{"event":"transaction.updated","data":{"id":"tx_1","status":"succeeded","amount":20}}"#;
+        let parsed_a = parse_webhook_payload(raw_a).unwrap();
+        let parsed_b = parse_webhook_payload(raw_b).unwrap();
+        assert_ne!(parsed_a.event_id, parsed_b.event_id);
     }
 }

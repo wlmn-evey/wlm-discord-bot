@@ -2,6 +2,7 @@
 name = "wlm-discord-bot"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.95"
 description = "WLM Network Discord Bot & Staff Dashboard in Rust"
 
 [dependencies]
@@ -13,12 +14,16 @@ cookie = "0.18"
 dashmap = "6"
 dotenvy = "0.15"
 futures-util = "0.3"
+hmac = "0.12"
 poise = { git = "https://github.com/serenity-rs/poise", rev = "851528796475c07bac8505599af59b8139daa526" }
 rand = "0.9"
 regex = "1"
 reqwest = { version = "0.13", features = ["json", "form", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Must match poise's `branch = "next"` specifier so Cargo unifies `serenity` types with
+# `poise::serenity_prelude`; exact commit `f586701e3021b866204d6dbbc6b11810fd9489bf` is pinned
+# in `Cargo.lock` and enforced via `--locked`.
 serenity = { git = "https://github.com/serenity-rs/serenity", branch = "next", default-features = false, features = [
     "builder",
     "cache",
@@ -32,6 +37,7 @@ serenity = { git = "https://github.com/serenity-rs/serenity", branch = "next", d
 ] }
 sha2 = "0.10"
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "sqlite", "migrate", "chrono"] }
+subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
@@ -40,6 +46,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"
+zeroize = "1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
