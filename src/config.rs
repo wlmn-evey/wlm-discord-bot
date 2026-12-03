@@ -1,11 +1,72 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use regex::Regex;
 
 pub const PLACEHOLDER_ID: u64 = 1_234_567_890;
 pub const DEFAULT_PRONOUN_REGEX: &str = r"\([^()]*\/[^()]*\)";
+
+/// IPv4 or IPv6 address / CIDR block for `TRUSTED_PROXY_IPS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNetwork {
+    network: IpAddr,
+    prefix_len: u8,
+}
+
+impl IpNetwork {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+            let ip: IpAddr = ip_part.trim().parse().ok()?;
+            let prefix_len: u8 = prefix_part.trim().parse().ok()?;
+            let max_bits = match ip {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            if prefix_len > max_bits {
+                return None;
+            }
+            Some(Self {
+                network: ip,
+                prefix_len,
+            })
+        } else {
+            let ip: IpAddr = trimmed.parse().ok()?;
+            let prefix_len = match ip {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            Some(Self {
+                network: ip,
+                prefix_len,
+            })
+        }
+    }
+
+    pub fn contains(&self, candidate: IpAddr) -> bool {
+        match (self.network, candidate) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                if self.prefix_len == 0 {
+                    return true;
+                }
+                let mask = u32::MAX << (32 - self.prefix_len);
+                (u32::from(net) & mask) == (u32::from(ip) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                if self.prefix_len == 0 {
+                    return true;
+                }
+                let mask = u128::MAX << (128 - self.prefix_len);
+                (u128::from(net) & mask) == (u128::from(ip) & mask)
+            }
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -40,8 +101,10 @@ pub struct AppConfig {
     pub api_bind_addr: SocketAddr,
     pub dashboard_origin: String,
     pub public_api_origins: Vec<String>,
+    pub trusted_proxy_ips: Vec<IpNetwork>,
     pub public_qa_api_key: Option<String>,
     pub public_dsr_form_url: Option<String>,
+    pub privacy_archive_hash_secret: Option<String>,
     pub static_frontend_dir: Option<String>,
 
     // Dashboard Discord OAuth2 Auth
@@ -78,9 +141,17 @@ impl fmt::Debug for AppConfig {
             .field("api_bind_addr", &self.api_bind_addr)
             .field("dashboard_origin", &self.dashboard_origin)
             .field("public_api_origins", &self.public_api_origins)
+            .field("trusted_proxy_ips", &self.trusted_proxy_ips)
             .field(
                 "public_qa_api_key",
                 &self.public_qa_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "privacy_archive_hash_secret",
+                &self
+                    .privacy_archive_hash_secret
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
             )
             .field("discord_client_id", &self.discord_client_id)
             .field(
@@ -193,8 +264,14 @@ impl AppConfig {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        let trusted_proxy_ips: Vec<IpNetwork> = get("TRUSTED_PROXY_IPS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(IpNetwork::parse)
+            .collect();
         let public_qa_api_key = get("PUBLIC_QA_API_KEY");
         let public_dsr_form_url = get("PUBLIC_DSR_FORM_URL");
+        let privacy_archive_hash_secret = get("PRIVACY_ARCHIVE_HASH_SECRET");
         let static_frontend_dir = get("STATIC_FRONTEND_DIR");
 
         let discord_client_id = get("DISCORD_CLIENT_ID");
@@ -247,8 +324,10 @@ impl AppConfig {
             api_bind_addr,
             dashboard_origin,
             public_api_origins,
+            trusted_proxy_ips,
             public_qa_api_key,
             public_dsr_form_url,
+            privacy_archive_hash_secret,
             static_frontend_dir,
             discord_client_id,
             discord_client_secret,
@@ -325,14 +404,29 @@ impl AppConfig {
             && self.is_loopback_bind()
     }
 
-    /// Combined list of configured dashboard origins and optional public API origins.
-    pub fn all_allowed_origins(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
+    /// Configured Staff Dashboard origins (the ONLY cross-origins allowed on privileged staff/admin routes).
+    pub fn dashboard_origins(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for origin in self
             .dashboard_origin
             .split(',')
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
-            .collect();
+        {
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&origin))
+            {
+                out.push(origin);
+            }
+        }
+        out
+    }
+
+    /// Combined list of configured dashboard origins and optional public API origins
+    /// (mounted strictly on `/api/public/*`, `/api/member/*`, and member session/logout routes).
+    pub fn all_allowed_origins(&self) -> Vec<String> {
+        let mut out = self.dashboard_origins();
         for origin in &self.public_api_origins {
             if !out
                 .iter()
@@ -342,6 +436,21 @@ impl AppConfig {
             }
         }
         out
+    }
+
+    /// True if `peer_ip` belongs to a configured `TRUSTED_PROXY_IPS` entry.
+    pub fn is_trusted_proxy(&self, peer_ip: IpAddr) -> bool {
+        self.trusted_proxy_ips
+            .iter()
+            .any(|net| net.contains(peer_ip))
+    }
+
+    /// Return the configured `PRIVACY_ARCHIVE_HASH_SECRET` only if it meets the 32-char minimum.
+    pub fn valid_privacy_archive_hash_secret(&self) -> Option<&str> {
+        self.privacy_archive_hash_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() >= 32)
     }
 
     /// Return the configured `DONATION_CLAIM_HASH_SECRET` only if it meets the 32-char minimum.

@@ -40,39 +40,47 @@ pub async fn grant_consent(
     let valid_type = validate_consent_type(consent_type)?;
     let clean_source = normalize_source(source);
 
-    let inserted: Option<PrivacyConsentRow> = sqlx::query_as(
-        r#"
-        INSERT INTO privacy_consents (user_id, consent_type, source)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (user_id, consent_type) WHERE revoked_at IS NULL
-        DO NOTHING
-        RETURNING id, user_id, consent_type, source, granted_at, revoked_at
-        "#,
-    )
-    .bind(user_id as i64)
-    .bind(valid_type)
-    .bind(clean_source)
-    .fetch_optional(pool)
-    .await?;
+    for _ in 0..2 {
+        let inserted: Option<PrivacyConsentRow> = sqlx::query_as(
+            r#"
+            INSERT INTO privacy_consents (user_id, consent_type, source)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (user_id, consent_type) WHERE revoked_at IS NULL
+            DO NOTHING
+            RETURNING id, user_id, consent_type, source, granted_at, revoked_at
+            "#,
+        )
+        .bind(user_id as i64)
+        .bind(valid_type)
+        .bind(clean_source)
+        .fetch_optional(pool)
+        .await?;
 
-    if let Some(row) = inserted {
-        return Ok((row, true));
+        if let Some(row) = inserted {
+            return Ok((row, true));
+        }
+
+        let existing: Option<PrivacyConsentRow> = sqlx::query_as(
+            r#"
+            SELECT id, user_id, consent_type, source, granted_at, revoked_at
+            FROM privacy_consents
+            WHERE user_id = $1 AND consent_type = $2 AND revoked_at IS NULL
+            LIMIT 1
+            "#,
+        )
+        .bind(user_id as i64)
+        .bind(valid_type)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some(row) = existing {
+            return Ok((row, false));
+        }
     }
 
-    let existing: PrivacyConsentRow = sqlx::query_as(
-        r#"
-        SELECT id, user_id, consent_type, source, granted_at, revoked_at
-        FROM privacy_consents
-        WHERE user_id = $1 AND consent_type = $2 AND revoked_at IS NULL
-        LIMIT 1
-        "#,
-    )
-    .bind(user_id as i64)
-    .bind(valid_type)
-    .fetch_one(pool)
-    .await?;
-
-    Ok((existing, false))
+    Err(PrivacyError::Conflict(
+        "Consent state changed concurrently; please try again.".to_string(),
+    ))
 }
 
 /// Revoke an active consent grant. Returns `true` if an active consent was revoked.

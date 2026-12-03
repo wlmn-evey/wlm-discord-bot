@@ -71,7 +71,9 @@ pub async fn test_pronoun_regex(
         }
     };
 
-    let samples = if payload.sample_nicknames.is_empty() {
+    const MAX_SAMPLE_NICKNAME_CHARS: usize = 128;
+
+    let samples: Vec<String> = if payload.sample_nicknames.is_empty() {
         vec![
             "Alex (they/them)".to_string(),
             "Evey (she/her)".to_string(),
@@ -82,7 +84,23 @@ pub async fn test_pronoun_regex(
             "NoPronouns".to_string(),
         ]
     } else {
-        payload.sample_nicknames.into_iter().take(20).collect()
+        let capped: Vec<String> = payload.sample_nicknames.into_iter().take(20).collect();
+        if capped
+            .iter()
+            .any(|s| s.chars().count() > MAX_SAMPLE_NICKNAME_CHARS)
+        {
+            return Json(TestPronounRegexResponse {
+                valid: false,
+                error: Some(format!(
+                    "Each sample nickname must be {MAX_SAMPLE_NICKNAME_CHARS} characters or fewer."
+                )),
+                sample_results: vec![],
+                guild_checked: 0,
+                guild_would_fail_count: 0,
+                sample_failing_members: vec![],
+            });
+        }
+        capped
     };
 
     let sample_results: Vec<SampleRegexCheck> = samples

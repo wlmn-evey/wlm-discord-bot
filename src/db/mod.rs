@@ -28,7 +28,24 @@ use anyhow::Context;
 use chrono::Utc;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::io::AsyncWriteExt;
 use url::Url;
+
+/// Escape SQL `LIKE` / `ILIKE` pattern metacharacters (`\`, `%`, `_`) using `\` as the escape char.
+/// Pair with `ESCAPE '\'` in SQL predicates.
+pub fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
 
 /// Mask credentials in a `postgres://` URL before logging.
 pub fn redact_database_url(raw: &str) -> String {
@@ -149,8 +166,8 @@ pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Re
             .fetch_one(&mut *tx)
             .await
             .with_context(|| format!("failed to export table `{table}`"))?;
-        let parsed: serde_json::Value =
-            serde_json::from_str(&raw_json).unwrap_or_else(|_| serde_json::Value::Array(vec![]));
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json)
+            .with_context(|| format!("failed to parse JSON export for table `{table}`"))?;
         tables.insert(table.to_string(), parsed);
     }
 
@@ -163,15 +180,79 @@ pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Re
         "tables": tables,
     });
     let bytes = serde_json::to_vec_pretty(&payload)?;
-    tokio::fs::write(dest_path, &bytes)
-        .await
-        .with_context(|| format!("failed to write backup file {:?}", dest_path))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600)).await;
+    // Write atomically to a sibling temp file created directly with 0o600 permissions so
+    // PII-containing snapshots are never world-readable even briefly (no chmod TOCTOU).
+    let parent_dir = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wlm-backup.json");
+    let tmp_path = parent_dir.join(format!(
+        ".{file_name}.tmp.{}.{:08x}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+
+    let write_result: anyhow::Result<()> = async {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .await
+            .with_context(|| format!("failed to create backup temp file {:?}", tmp_path))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await
+                .with_context(|| format!("failed to enforce 0600 permissions on {:?}", tmp_path))?;
+        }
+
+        file.write_all(&bytes)
+            .await
+            .with_context(|| format!("failed to write backup data to {:?}", tmp_path))?;
+        file.sync_all()
+            .await
+            .with_context(|| format!("failed to flush backup temp file {:?}", tmp_path))?;
+        drop(file);
+
+        tokio::fs::rename(&tmp_path, dest_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to atomically move backup file {:?} to {:?}",
+                    tmp_path, dest_path
+                )
+            })?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = write_result {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_like_pattern;
+
+    #[test]
+    fn escape_like_pattern_neutralizes_wildcards_and_escape_char() {
+        assert_eq!(escape_like_pattern("plain"), "plain");
+        assert_eq!(escape_like_pattern(r"100%_a\b"), r"100\%\_a\\b");
+        assert_eq!(escape_like_pattern("%the%"), r"\%the\%");
+    }
 }

@@ -6,20 +6,22 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
-use rand::Rng;
 use serde::{Deserialize, Serialize};
-use serenity::model::id::GuildId;
-use tracing::{info, warn};
+use serenity::model::channel::ChannelType;
+use serenity::model::id::{ChannelId, GuildId, RoleId};
+use tracing::{error, info, warn};
 
 use super::entities::resolve_guild_entities;
 use super::{internal_db_error, parse_optional_snowflake};
 use crate::api::auth::{AdminAuth, ApiError, MemberAuth};
+use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
 use crate::bot::donations::email::send_claim_verification_email;
 use crate::bot::donations::givebutter::{
     is_supported_donation_webhook_event, parse_webhook_payload,
 };
 use crate::bot::donations::{
-    grant_supporter_role_and_notify, revoke_supporter_role_and_notify, run_donation_reconciliation,
+    grant_supporter_role_and_notify, is_reserved_supporter_role, revoke_supporter_role_and_notify,
+    run_donation_reconciliation, validate_supporter_role,
 };
 use crate::db;
 use crate::db::donations::{
@@ -315,16 +317,6 @@ fn map_donation_error(err: DonationError) -> ApiError {
     }
 }
 
-fn random_hex_12() -> String {
-    let mut rng = rand::rng();
-    let mut out = String::with_capacity(24);
-    for _ in 0..12 {
-        let b: u8 = rng.random();
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 fn webhook_endpoint_display_url(state: &AppState) -> String {
     if let Some(claim) = state.config.resolved_public_donate_claim_url()
         && let Ok(parsed) = url::Url::parse(&claim)
@@ -390,9 +382,18 @@ async fn enrich_donor_links(
 
 pub async fn receive_givebutter_webhook(
     State(state): State<AppState>,
+    OptionalConnectInfo(peer_addr): OptionalConnectInfo,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<WebhookReceiveResponse>), ApiError> {
+    let client_key = extract_client_rate_limit_key(&headers, peer_addr, &state.config);
+    if state.check_webhook_rate_limit(&client_key).is_err() {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many webhook requests. Please retry shortly.",
+        ));
+    }
+
     let guild_id = require_guild_id(&state)?;
 
     let Some(webhook_secret) = state
@@ -421,20 +422,12 @@ pub async fn receive_givebutter_webhook(
         .unwrap_or("");
 
     if !verify_givebutter_signature(sig_header, webhook_secret) {
-        let invalid_key = format!("givebutter:invalid:{}", random_hex_12());
-        let _ = db::donations::record_webhook_event_if_new(
-            &state.pool,
-            guild_id,
-            "givebutter",
-            &invalid_key,
-            "unknown",
-            None,
-            "invalid_signature",
-            r#"{"reason":"signature_mismatch"}"#,
-        )
-        .await;
+        // Never write PostgreSQL rows for unauthenticated invalid-signature requests;
+        // track them via bounded in-memory counters + structured logs to prevent DB flooding.
+        state.record_invalid_webhook_signature(guild_id);
         warn!(
             guild_id,
+            client_key = %client_key,
             "Rejected Givebutter webhook with invalid signature"
         );
         return Err(ApiError::new(
@@ -490,7 +483,7 @@ pub async fn receive_givebutter_webhook(
         &idempotency_key,
         &parsed.event_type,
         tx_id_opt.as_deref(),
-        "processed",
+        "processing",
         r#"{"stage":"claimed"}"#,
     )
     .await
@@ -558,14 +551,26 @@ pub async fn receive_givebutter_webhook(
     if outcome.record.is_fully_refunded()
         && let Some(ref email_hash) = outcome.record.donor_email_hash
     {
-        let settings = db::donations::get_settings(
+        let settings = match db::donations::get_settings(
             &state.pool,
             guild_id,
             &state.config.givebutter_donation_url,
             state.config.supporter_role_id,
         )
         .await
-        .map_err(map_donation_error)?;
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = db::donations::update_webhook_event_status(
+                    &state.pool,
+                    event_row.id,
+                    "failed",
+                    r#"{"reason":"settings_load_failed"}"#,
+                )
+                .await;
+                return Err(map_donation_error(err));
+            }
+        };
 
         if settings.auto_revoke_on_refund {
             match db::donations::revoke_links_for_refunded_email(
@@ -611,6 +616,14 @@ pub async fn receive_givebutter_webhook(
                 }
                 Err(err) => {
                     warn!(error = %err, "Failed auto-revoking donor links on refund webhook");
+                    let _ = db::donations::update_webhook_event_status(
+                        &state.pool,
+                        event_row.id,
+                        "failed",
+                        r#"{"reason":"refund_revoke_failed"}"#,
+                    )
+                    .await;
+                    return Err(map_donation_error(err));
                 }
             }
         }
@@ -722,7 +735,7 @@ pub async fn request_member_donation_claim(
     if !settings.self_service_claim_enabled {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "Self-service Supporter claiming is currently disabled. Please open /ask-a-mod in Discord for admin assistance.",
+            "Self-service Supporter claiming is currently disabled. Please open /ask-a-mod open in Discord for admin assistance.",
         ));
     }
 
@@ -736,7 +749,7 @@ pub async fn request_member_donation_claim(
     if state.config.donation_email_provider() == "unconfigured" {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Verification email delivery is not configured yet. Please open /ask-a-mod in Discord so an admin can link your donation.",
+            "Verification email delivery is not configured yet. Please open /ask-a-mod open in Discord so an admin can link your donation.",
         ));
     }
 
@@ -752,25 +765,33 @@ pub async fn request_member_donation_claim(
     let source_hash =
         hash_source_id(&format!("member:{member_uid}"), hash_secret).map_err(map_donation_error)?;
 
-    let per_pair_key = format!("req:{member_uid}:{email_hash}");
+    // Enforce global per-member and per-email_hash quotas BEFORE inserting a per-pair key
+    // so attackers cannot churn arbitrary `(member, email_hash)` keys once rate-limited.
     let per_member_key = format!("req_member:{member_uid}");
+    let per_email_key = format!("req_email:{email_hash}");
+    let per_pair_key = format!("req:{member_uid}:{email_hash}");
     if state
-        .check_donation_claim_rate_limit(&per_pair_key, 5)
+        .check_donation_claim_rate_limit(&per_member_key, 10)
         .is_err()
         || state
-            .check_donation_claim_rate_limit(&per_member_key, 10)
+            .check_donation_claim_rate_limit(&per_email_key, 10)
+            .is_err()
+        || state
+            .check_donation_claim_rate_limit(&per_pair_key, 5)
             .is_err()
     {
-        let _ = db::donations::append_claim_audit_event(
-            &state.pool,
-            guild_id,
-            None,
-            Some(member_uid),
-            "claim.request.rate_limited",
-            Some(&email_hash),
-            serde_json::json!({}),
-        )
-        .await;
+        if state.should_write_rate_limit_audit(&format!("audit_req:{member_uid}")) {
+            let _ = db::donations::append_claim_audit_event(
+                &state.pool,
+                guild_id,
+                None,
+                Some(member_uid),
+                "claim.request.rate_limited",
+                Some(&email_hash),
+                serde_json::json!({}),
+            )
+            .await;
+        }
         // Return identical generic 202 response to prevent email enumeration.
         return Ok((
             StatusCode::ACCEPTED,
@@ -781,110 +802,149 @@ pub async fn request_member_donation_claim(
         ));
     }
 
-    let mut has_qualifying =
-        db::donations::email_hash_has_qualifying_donation(&state.pool, guild_id, &email_hash)
-            .await
-            .map_err(map_donation_error)?;
-
-    // If not in ledger yet and Givebutter API is configured, perform a rate-limited on-demand sync
-    // (at most once per 60s per guild) so brand-new donors don't wait for the hourly job.
-    if !has_qualifying && state.config.givebutter_api_key.is_some() {
-        let should_sync = state
-            .donation_live_sync_cooldowns
-            .get(&guild_id)
-            .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(60));
-        if should_sync {
-            state
-                .donation_live_sync_cooldowns
-                .insert(guild_id, Instant::now());
-            let _ = run_donation_reconciliation(&state, guild_id, "claim_sync").await;
-            has_qualifying = db::donations::email_hash_has_qualifying_donation(
-                &state.pool,
-                guild_id,
-                &email_hash,
-            )
-            .await
-            .unwrap_or(false);
-        }
-    }
-
-    if !has_qualifying {
-        let _ = db::donations::append_claim_audit_event(
-            &state.pool,
+    // Offload ledger lookup, cooldown-guarded Givebutter sync, challenge persistence, and
+    // outbound email delivery to a background task so HTTP latency is uniform whether or not
+    // the submitted email matches a donor (eliminating the timing side-channel).
+    let bg_state = state.clone();
+    let bg_hash_secret = hash_secret.to_string();
+    tokio::spawn(async move {
+        let mut has_qualifying = match db::donations::email_hash_has_qualifying_donation(
+            &bg_state.pool,
             guild_id,
-            None,
+            &email_hash,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(guild_id, error = %err, "Failed checking qualifying donation in claim worker");
+                return;
+            }
+        };
+
+        // If not in ledger yet and Givebutter API is configured, perform a cooldown-guarded
+        // on-demand sync (at most once per 60s per guild) using atomic DashMap entry locking.
+        if !has_qualifying && bg_state.config.givebutter_api_key.is_some() {
+            let should_sync = match bg_state.donation_live_sync_cooldowns.entry(guild_id) {
+                dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                    if occ.get().elapsed() >= Duration::from_secs(60) {
+                        occ.insert(Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                dashmap::mapref::entry::Entry::Vacant(vac) => {
+                    vac.insert(Instant::now());
+                    true
+                }
+            };
+            if should_sync {
+                let _ = run_donation_reconciliation(&bg_state, guild_id, "claim_sync").await;
+                has_qualifying = db::donations::email_hash_has_qualifying_donation(
+                    &bg_state.pool,
+                    guild_id,
+                    &email_hash,
+                )
+                .await
+                .unwrap_or(false);
+            }
+        }
+
+        if !has_qualifying {
+            let _ = db::donations::append_claim_audit_event(
+                &bg_state.pool,
+                guild_id,
+                None,
+                Some(member_uid),
+                "claim.request.challenge_skipped",
+                Some(&email_hash),
+                serde_json::json!({"reason": "no_qualifying_donation"}),
+            )
+            .await;
+            return;
+        }
+
+        let code = generate_verification_code();
+        let Ok(code_hash) = hash_claim_code(&email_hash, &code, &bg_hash_secret) else {
+            warn!(
+                guild_id,
+                "Failed hashing claim verification code in claim worker"
+            );
+            return;
+        };
+
+        let challenge = match db::donations::create_claim_challenge(
+            &bg_state.pool,
+            guild_id,
+            member_uid,
+            &email_hash,
+            &masked,
+            &source_hash,
+            &code_hash,
+            settings.code_ttl_minutes,
+            settings.max_verify_attempts,
+        )
+        .await
+        {
+            Ok(ch) => ch,
+            Err(err) => {
+                warn!(guild_id, error = %err, "Failed creating donation claim challenge");
+                return;
+            }
+        };
+
+        let _ = db::donations::append_claim_audit_event(
+            &bg_state.pool,
+            guild_id,
+            Some(challenge.id),
             Some(member_uid),
-            "claim.request.challenge_skipped",
+            "claim.request.challenge_created",
             Some(&email_hash),
-            serde_json::json!({"reason": "no_qualifying_donation"}),
+            serde_json::json!({}),
         )
         .await;
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(MemberClaimRequestResponse {
-                accepted: true,
-                message: GENERIC_CLAIM_REQUEST_MSG.to_string(),
-            }),
-        ));
-    }
 
-    let code = generate_verification_code();
-    let code_hash = hash_claim_code(&email_hash, &code, hash_secret).map_err(map_donation_error)?;
-
-    let challenge = db::donations::create_claim_challenge(
-        &state.pool,
-        guild_id,
-        member_uid,
-        &email_hash,
-        &masked,
-        &source_hash,
-        &code_hash,
-        settings.code_ttl_minutes,
-        settings.max_verify_attempts,
-    )
-    .await
-    .map_err(map_donation_error)?;
-
-    let _ = db::donations::append_claim_audit_event(
-        &state.pool,
-        guild_id,
-        Some(challenge.id),
-        Some(member_uid),
-        "claim.request.challenge_created",
-        Some(&email_hash),
-        serde_json::json!({}),
-    )
-    .await;
-
-    match send_claim_verification_email(&state, &normalized_email, &code, settings.code_ttl_minutes)
+        match send_claim_verification_email(
+            &bg_state,
+            &normalized_email,
+            &code,
+            settings.code_ttl_minutes,
+        )
         .await
-    {
-        Ok(provider) => {
-            let _ = db::donations::append_claim_audit_event(
-                &state.pool,
-                guild_id,
-                Some(challenge.id),
-                Some(member_uid),
-                "claim.request.code_sent",
-                Some(&email_hash),
-                serde_json::json!({"provider": provider}),
-            )
-            .await;
+        {
+            Ok(provider) => {
+                let _ = db::donations::append_claim_audit_event(
+                    &bg_state.pool,
+                    guild_id,
+                    Some(challenge.id),
+                    Some(member_uid),
+                    "claim.request.code_sent",
+                    Some(&email_hash),
+                    serde_json::json!({"provider": provider}),
+                )
+                .await;
+            }
+            Err(err) => {
+                warn!(
+                    guild_id,
+                    challenge_id = challenge.id,
+                    error = %err,
+                    "Donation claim verification email delivery failed"
+                );
+                let _ = db::donations::append_claim_audit_event(
+                    &bg_state.pool,
+                    guild_id,
+                    Some(challenge.id),
+                    Some(member_uid),
+                    "claim.request.delivery_failed",
+                    Some(&email_hash),
+                    serde_json::json!({"reason": "delivery_error"}),
+                )
+                .await;
+            }
         }
-        Err(err) => {
-            warn!(guild_id, challenge_id = challenge.id, error = %err, "Donation claim verification email delivery failed");
-            let _ = db::donations::append_claim_audit_event(
-                &state.pool,
-                guild_id,
-                Some(challenge.id),
-                Some(member_uid),
-                "claim.request.delivery_failed",
-                Some(&email_hash),
-                serde_json::json!({"reason": "delivery_error"}),
-            )
-            .await;
-        }
-    }
+    });
 
     Ok((
         StatusCode::ACCEPTED,
@@ -949,16 +1009,18 @@ pub async fn verify_member_donation_claim(
         .check_donation_claim_rate_limit(&rate_key, 15)
         .is_err()
     {
-        let _ = db::donations::append_claim_audit_event(
-            &state.pool,
-            guild_id,
-            None,
-            Some(member_uid),
-            "claim.verify.rate_limited",
-            Some(&email_hash),
-            serde_json::json!({}),
-        )
-        .await;
+        if state.should_write_rate_limit_audit(&format!("audit_ver:{member_uid}")) {
+            let _ = db::donations::append_claim_audit_event(
+                &state.pool,
+                guild_id,
+                None,
+                Some(member_uid),
+                "claim.verify.rate_limited",
+                Some(&email_hash),
+                serde_json::json!({}),
+            )
+            .await;
+        }
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
             Json(MemberClaimVerifyResponse {
@@ -1258,9 +1320,12 @@ pub async fn get_admin_donation_overview(
     State(state): State<AppState>,
 ) -> Result<Json<AdminDonationOverviewResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
-    let stats = db::donations::get_overview_stats(&state.pool, guild_id)
+    let mut stats = db::donations::get_overview_stats(&state.pool, guild_id)
         .await
         .map_err(map_donation_error)?;
+    stats.failed_webhooks_24h = stats
+        .failed_webhooks_24h
+        .saturating_add(state.count_invalid_webhook_signatures_24h(guild_id));
     let settings = db::donations::get_settings(
         &state.pool,
         guild_id,
@@ -1314,6 +1379,92 @@ pub async fn update_admin_donation_settings(
     let alert_channel_id =
         parse_optional_snowflake(req.alert_channel_id.as_deref(), "alert_channel_id")?;
 
+    let prev_settings = db::donations::get_settings(
+        &state.pool,
+        guild_id,
+        &state.config.givebutter_donation_url,
+        state.config.supporter_role_id,
+    )
+    .await
+    .map_err(map_donation_error)?;
+    let prev_supporter_role_id = prev_settings
+        .supporter_role_id
+        .and_then(from_db_id)
+        .map(|nz| nz.get());
+
+    let splatted_role_id = db::settings::get_guild_settings(&state.pool, guild_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| {
+            s.resolve_opt_u64(s.tomato_splatted_role_id, "tomato_splatted_role_id", None)
+        });
+
+    if let Some(rid) = supporter_role_id
+        && is_reserved_supporter_role(guild_id, rid, &state.config, splatted_role_id)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "That role is reserved for @everyone, staff, onboarding, or Tomato Splatted. Pick a dedicated cosmetic Supporter role.",
+        ));
+    }
+
+    let mut validated_supporter_role = false;
+    if let Some(handle) = state.discord_handle().await
+        && let Some(guild) = handle.cache.guild(GuildId::new(guild_id))
+    {
+        if let Some(rid) = supporter_role_id {
+            let bot_id = handle.cache.current_user().id;
+            let Some(role) = guild.roles.get(&RoleId::new(rid)) else {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("Supporter role (`{rid}`) was not found in this Discord server."),
+                ));
+            };
+            if let Err(reason) =
+                validate_supporter_role(&guild, bot_id, role, &state.config, splatted_role_id)
+            {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, reason));
+            }
+            validated_supporter_role = true;
+        }
+
+        if let Some(cid) = alert_channel_id {
+            let ch_id = ChannelId::new(cid);
+            let Some(ch) = guild.viewable_channels.get(&ch_id) else {
+                let msg = if guild.obfuscated_channels.contains_key(&ch_id) {
+                    format!(
+                        "The bot cannot view the donation alert channel (`{cid}`). Grant View Channel permission first."
+                    )
+                } else {
+                    format!(
+                        "Donation alert channel (`{cid}`) was not found in this Discord server."
+                    )
+                };
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
+            };
+            if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Donation alert channel (`#{}`) must be a Text or Announcement channel.",
+                        ch.base.name
+                    ),
+                ));
+            }
+        }
+    }
+
+    if supporter_role_id.is_some()
+        && supporter_role_id != prev_supporter_role_id
+        && !validated_supporter_role
+    {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Discord bot is currently offline; reconnect the bot before changing the Supporter role so its permissions and hierarchy can be verified.",
+        ));
+    }
+
     let saved = db::donations::upsert_settings(
         &state.pool,
         guild_id,
@@ -1355,9 +1506,9 @@ pub async fn list_admin_donor_links(
     Query(query): Query<AdminDonorLinksQuery>,
 ) -> Result<Json<AdminDonorLinksListResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
-    let page = query.page.unwrap_or(1).max(1);
+    let page = query.page.unwrap_or(1).clamp(1, 100_000);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let offset = page.saturating_sub(1).saturating_mul(limit);
 
     let search_raw = query
         .search
@@ -1365,71 +1516,52 @@ pub async fn list_admin_donor_links(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // If search is a valid snowflake, filter directly in SQL; otherwise if non-empty text,
-    // match against resolved member display names/usernames or masked emails.
+    // If search is a valid snowflake, filter directly by exact member_id; otherwise collect
+    // cached guild member IDs matching the username/display name and run SQL-backed pagination
+    // across the full table (no 100-row ceiling).
     let direct_member_id = search_raw.and_then(|s| parse_snowflake(s).ok().map(|nz| nz.get()));
 
     if let Some(needle) = search_raw
         && direct_member_id.is_none()
     {
         let needle_lower = needle.to_ascii_lowercase();
-        let all = db::donations::list_links_paginated(
+        let candidate_member_ids: Vec<i64> = if let Some(handle) = state.discord_handle().await {
+            handle
+                .cache
+                .guild(GuildId::new(guild_id))
+                .map(|g| {
+                    g.members
+                        .iter()
+                        .filter(|m| {
+                            m.user.name.to_ascii_lowercase().contains(&needle_lower)
+                                || m.display_name()
+                                    .to_ascii_lowercase()
+                                    .contains(&needle_lower)
+                        })
+                        .map(|m| m.user.id.get() as i64)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let list = db::donations::search_links_paginated(
             &state.pool,
             guild_id,
             query.status.as_deref(),
-            None,
-            100,
-            0,
+            &candidate_member_ids,
+            needle,
+            limit,
+            offset,
         )
         .await
         .map_err(map_donation_error)?;
 
-        let enriched = enrich_donor_links(&state, all.links).await;
-        // Also check cached guild usernames when available.
-        let matching_member_ids: HashSet<String> =
-            if let Some(handle) = state.discord_handle().await {
-                handle
-                    .cache
-                    .guild(GuildId::new(guild_id))
-                    .map(|g| {
-                        g.members
-                            .iter()
-                            .filter(|m| {
-                                m.user.name.to_ascii_lowercase().contains(&needle_lower)
-                                    || m.display_name()
-                                        .to_ascii_lowercase()
-                                        .contains(&needle_lower)
-                            })
-                            .map(|m| m.user.id.get().to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                HashSet::new()
-            };
-
-        let filtered: Vec<AdminDonorLinkDto> = enriched
-            .into_iter()
-            .filter(|dto| {
-                dto.member_name.to_ascii_lowercase().contains(&needle_lower)
-                    || dto.member_id.contains(&needle_lower)
-                    || dto
-                        .masked_email
-                        .to_ascii_lowercase()
-                        .contains(&needle_lower)
-                    || matching_member_ids.contains(&dto.member_id)
-            })
-            .collect();
-        let total = filtered.len() as i64;
-        let paged = filtered
-            .into_iter()
-            .skip(offset as usize)
-            .take(limit as usize)
-            .collect();
-
+        let links = enrich_donor_links(&state, list.links).await;
         return Ok(Json(AdminDonorLinksListResponse {
-            links: paged,
-            total,
+            links,
+            total: list.total,
             page,
             limit,
         }));
@@ -1763,9 +1895,9 @@ pub async fn list_admin_donation_webhooks(
     Query(query): Query<DonationsPaginationQuery>,
 ) -> Result<Json<AdminWebhookEventsResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
-    let page = query.page.unwrap_or(1).max(1);
+    let page = query.page.unwrap_or(1).clamp(1, 100_000);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let offset = page.saturating_sub(1).saturating_mul(limit);
 
     let (events, total) = db::donations::list_webhook_events(&state.pool, guild_id, limit, offset)
         .await
@@ -1785,9 +1917,9 @@ pub async fn get_admin_donation_reconciliation(
     Query(query): Query<DonationsPaginationQuery>,
 ) -> Result<Json<AdminReconciliationOverviewResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
-    let page = query.page.unwrap_or(1).max(1);
+    let page = query.page.unwrap_or(1).clamp(1, 100_000);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let offset = page.saturating_sub(1).saturating_mul(limit);
 
     let runs = db::donations::list_reconciliation_runs(&state.pool, guild_id, 20)
         .await
@@ -1816,7 +1948,13 @@ pub async fn run_admin_donation_reconciliation(
     let guild_id = require_guild_id(&state)?;
     let run = run_donation_reconciliation(&state, guild_id, "manual")
         .await
-        .map_err(|msg| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg))?;
+        .map_err(|msg| {
+            error!(guild_id, error = %msg, "Manual Givebutter reconciliation failed");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Givebutter reconciliation failed. Check server logs for details.",
+            )
+        })?;
 
     let admin_uid = admin.user_id.parse::<u64>().unwrap_or(0);
     let _ = db::moderation::record_action(

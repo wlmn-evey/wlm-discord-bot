@@ -3,20 +3,33 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
 use super::crypto::{constant_time_eq_bytes, hash_donor_email, mask_email, normalize_email};
-use super::records::email_hash_has_qualifying_donation;
+use super::records::email_hash_has_qualifying_donation_exec;
 use super::{DonationError, DonationResult};
+
+fn map_sqlx_unique_conflict(err: sqlx::Error, conflict_msg: &str) -> DonationError {
+    if err.as_database_error().and_then(|d| d.code()).as_deref() == Some("23505") {
+        DonationError::Conflict(conflict_msg.to_string())
+    } else {
+        DonationError::Db(err)
+    }
+}
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct DonorMemberLinkRow {
     pub id: i64,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub guild_id: i64,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub member_id: i64,
     pub donor_email_hash: String,
     pub masked_email: String,
     pub status: String,
     pub verification_method: String,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_opt_i64")]
     pub linked_by: Option<i64>,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_opt_i64")]
     pub verified_by: Option<i64>,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_opt_i64")]
     pub revoked_by: Option<i64>,
     pub revocation_reason: Option<String>,
     pub linked_at: String,
@@ -42,7 +55,9 @@ pub struct DonorLinkListResult {
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct ClaimChallengeRow {
     pub id: i64,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub guild_id: i64,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub member_id: i64,
     pub email_hash: String,
     pub masked_email: String,
@@ -60,8 +75,10 @@ pub struct ClaimChallengeRow {
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct DonorLinkAuditRow {
     pub id: i64,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub guild_id: i64,
     pub challenge_id: Option<i64>,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_opt_i64")]
     pub member_id: Option<i64>,
     pub event_type: String,
     pub email_hash: Option<String>,
@@ -214,6 +231,91 @@ pub async fn list_links_paginated(
     Ok(DonorLinkListResult { links, total })
 }
 
+/// SQL-backed search across ALL guild donor links (no 100-row ceiling), matching either
+/// pre-resolved cached member IDs (`candidate_member_ids`), masked email substrings, or
+/// numeric member ID substrings using an escaped `ILIKE` pattern.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_links_paginated(
+    pool: &PgPool,
+    guild_id: u64,
+    status_filter: Option<&str>,
+    candidate_member_ids: &[i64],
+    search_needle: &str,
+    limit: i64,
+    offset: i64,
+) -> DonationResult<DonorLinkListResult> {
+    let lim = limit.clamp(1, 100);
+    let off = offset.max(0);
+    let status_norm = status_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
+    if let Some(ref st) = status_norm
+        && !matches!(st.as_str(), "pending" | "verified" | "expired" | "revoked")
+    {
+        return Err(DonationError::Validation(format!(
+            "Invalid status filter: {st}"
+        )));
+    }
+    let pattern = format!("%{}%", crate::db::escape_like_pattern(search_needle.trim()));
+
+    let (total,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM donor_member_links
+        WHERE guild_id = $1
+          AND ($2::text IS NULL OR status = $2)
+          AND (
+              member_id = ANY($3::bigint[])
+              OR masked_email ILIKE $4 ESCAPE '\'
+              OR CAST(member_id AS TEXT) ILIKE $4 ESCAPE '\'
+          )
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&status_norm)
+    .bind(candidate_member_ids)
+    .bind(&pattern)
+    .fetch_one(pool)
+    .await?;
+
+    let links: Vec<DonorMemberLinkRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, member_id, donor_email_hash, masked_email, status,
+               verification_method, linked_by, verified_by, revoked_by, revocation_reason,
+               linked_at, verified_at, revoked_at, role_synced_at, updated_at
+        FROM donor_member_links
+        WHERE guild_id = $1
+          AND ($2::text IS NULL OR status = $2)
+          AND (
+              member_id = ANY($3::bigint[])
+              OR masked_email ILIKE $4 ESCAPE '\'
+              OR CAST(member_id AS TEXT) ILIKE $4 ESCAPE '\'
+          )
+        ORDER BY
+            CASE status
+                WHEN 'pending' THEN 0
+                WHEN 'verified' THEN 1
+                WHEN 'revoked' THEN 2
+                ELSE 3
+            END ASC,
+            updated_at DESC,
+            id DESC
+        LIMIT $5 OFFSET $6
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&status_norm)
+    .bind(candidate_member_ids)
+    .bind(&pattern)
+    .bind(lim)
+    .bind(off)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(DonorLinkListResult { links, total })
+}
+
 /// Admin manual link creation (or reactivation of revoked/expired link).
 /// Plaintext email is normalized, HMAC-SHA256 hashed, and masked before touching PostgreSQL.
 pub async fn create_or_reactivate_admin_link(
@@ -309,7 +411,13 @@ pub async fn create_or_reactivate_admin_link(
         .bind(admin_id as i64)
         .bind(auto_verify)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(|err| {
+            map_sqlx_unique_conflict(
+                err,
+                "That donor email is already actively verified on a different Discord account. Revoke the existing link first.",
+            )
+        })?;
 
         tx.commit().await?;
         return Ok(UpsertAdminLinkResult {
@@ -345,7 +453,13 @@ pub async fn create_or_reactivate_admin_link(
     .bind(admin_id as i64)
     .bind(auto_verify)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        map_sqlx_unique_conflict(
+            err,
+            "That donor email is already linked or actively verified on another Discord account.",
+        )
+    })?;
 
     tx.commit().await?;
     Ok(UpsertAdminLinkResult {
@@ -430,7 +544,13 @@ pub async fn verify_link_by_id(
     .bind(row.id)
     .bind(admin_id as i64)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        map_sqlx_unique_conflict(
+            err,
+            "Another Discord account already holds a verified link for this donor email. Revoke it first.",
+        )
+    })?;
 
     tx.commit().await?;
     Ok((updated, true))
@@ -496,7 +616,13 @@ pub async fn verify_self_service_link(
     .bind(email_hash)
     .bind(masked_email)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        map_sqlx_unique_conflict(
+            err,
+            "This donation email is already linked to another Discord account. Ask an admin if you need to transfer it.",
+        )
+    })?;
 
     tx.commit().await?;
     Ok(row)
@@ -557,20 +683,22 @@ pub async fn revoke_link_by_id(
         .await?
     };
 
-    let still_verified: bool = sqlx::query_scalar(
+    let still_verified = sqlx::query_scalar::<_, i64>(
         r#"
-        SELECT EXISTS(
-            SELECT 1 FROM donor_member_links
-            WHERE guild_id = $1
-              AND member_id = $2
-              AND status = 'verified'
-        )
+        SELECT id
+        FROM donor_member_links
+        WHERE guild_id = $1
+          AND member_id = $2
+          AND status = 'verified'
+        LIMIT 1
+        FOR UPDATE
         "#,
     )
     .bind(guild_id as i64)
     .bind(updated.member_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .is_some();
 
     tx.commit().await?;
     Ok((updated, still_verified))
@@ -593,11 +721,21 @@ pub async fn revoke_links_for_refunded_email(
     donor_email_hash: &str,
     reason: &str,
 ) -> DonationResult<Vec<(DonorMemberLinkRow, bool)>> {
-    if email_hash_has_qualifying_donation(pool, guild_id, donor_email_hash).await? {
+    let mut tx = pool.begin().await?;
+
+    // Serialize concurrent refund/new-donation revocations for the same (guild_id, email_hash).
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('donor_refund:' || $1::text), hashtext($2))",
+    )
+    .bind(guild_id as i64)
+    .bind(donor_email_hash)
+    .execute(&mut *tx)
+    .await?;
+
+    if email_hash_has_qualifying_donation_exec(&mut *tx, guild_id, donor_email_hash).await? {
+        tx.commit().await?;
         return Ok(Vec::new());
     }
-
-    let mut tx = pool.begin().await?;
 
     let revoked_rows: Vec<DonorMemberLinkRow> = sqlx::query_as(
         r#"
@@ -623,20 +761,22 @@ pub async fn revoke_links_for_refunded_email(
 
     let mut out = Vec::with_capacity(revoked_rows.len());
     for link in revoked_rows {
-        let still_verified: bool = sqlx::query_scalar(
+        let still_verified = sqlx::query_scalar::<_, i64>(
             r#"
-            SELECT EXISTS(
-                SELECT 1 FROM donor_member_links
-                WHERE guild_id = $1
-                  AND member_id = $2
-                  AND status = 'verified'
-            )
+            SELECT id
+            FROM donor_member_links
+            WHERE guild_id = $1
+              AND member_id = $2
+              AND status = 'verified'
+            LIMIT 1
+            FOR UPDATE
             "#,
         )
         .bind(guild_id as i64)
         .bind(link.member_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
         out.push((link, still_verified));
     }
 

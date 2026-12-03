@@ -1,39 +1,21 @@
+use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 use super::{DonationError, DonationResult, MIN_HASH_SECRET_LEN};
 
-const HMAC_BLOCK_SIZE: usize = 64;
+type HmacSha256 = Hmac<Sha256>;
 
 /// RFC 2104 HMAC-SHA256 returning the raw 32-byte authentication tag.
 pub fn hmac_sha256_bytes(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; HMAC_BLOCK_SIZE];
-    if key.len() > HMAC_BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; HMAC_BLOCK_SIZE];
-    let mut opad = [0x5cu8; HMAC_BLOCK_SIZE];
-    for i in 0..HMAC_BLOCK_SIZE {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    let outer_digest = outer.finalize();
-
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any length");
+    mac.update(message);
+    let mut result = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
-    out.copy_from_slice(&outer_digest);
+    out.copy_from_slice(&result);
+    result.zeroize();
     out
 }
 
@@ -48,21 +30,17 @@ fn to_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Constant-time comparison for equal-length byte slices.
+/// Constant-time comparison for byte slices backed by `subtle::ConstantTimeEq`.
 pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    bool::from(a.ct_eq(b))
 }
 
 /// RFC 2104 HMAC-SHA256 encoded as 64 lowercase hexadecimal characters.
 pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
-    to_lower_hex(&hmac_sha256_bytes(key, message))
+    let mut bytes = hmac_sha256_bytes(key, message);
+    let hex = to_lower_hex(&bytes);
+    bytes.zeroize();
+    hex
 }
 
 /// Verify an incoming Givebutter webhook `Signature` header.
@@ -77,9 +55,12 @@ pub fn verify_givebutter_signature(header_value: &str, secret: &str) -> bool {
     if secret.is_empty() {
         return false;
     }
-    let provided = Sha256::digest(header_value.trim().as_bytes());
-    let expected = Sha256::digest(secret.as_bytes());
-    constant_time_eq_bytes(&provided, &expected)
+    let mut provided = Sha256::digest(header_value.trim().as_bytes());
+    let mut expected = Sha256::digest(secret.as_bytes());
+    let matched = constant_time_eq_bytes(&provided, &expected);
+    provided.zeroize();
+    expected.zeroize();
+    matched
 }
 
 /// Validate and normalize an email address (trimmed, lowercased, <=254 chars, valid local@domain).

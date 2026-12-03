@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::SocketAddr;
 
 use anyhow::Context;
 use tokio::net::TcpListener;
@@ -68,13 +69,16 @@ async fn main() -> anyhow::Result<()> {
     info!(addr = %config.api_bind_addr, "Dashboard API listening");
 
     let server_shutdown = shutdown.clone();
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            server_shutdown.cancelled().await;
-            info!("Shutting down Dashboard API server...");
-        })
-        .await
-        .context("API server exited with error")?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        server_shutdown.cancelled().await;
+        info!("Shutting down Dashboard API server...");
+    })
+    .await
+    .context("API server exited with error")?;
 
     if let Some(handle) = bot_handle {
         let _ = handle.await;

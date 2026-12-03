@@ -160,7 +160,8 @@ async fn load_cookie_session(
         live_caps,
         is_guild_member,
         session_scope: row.session_scope,
-        session_id,
+        // Store the hashed DB session ID (never carry raw bearer cookie tokens in session structs).
+        session_id: row.id,
         secure,
     })
 }
@@ -294,9 +295,10 @@ async fn resolve_bearer_qa_actor(
         })?
         .get();
 
+    // Fail closed when live guild membership cannot be verified (bot offline, GUILD_ID unset, or Discord REST error).
     let (is_staff, is_guild_member) = match lookup_live_member_status(state, uid).await {
         Some((caps, in_guild)) => (caps.has_any_staff_access(), in_guild),
-        None => (state.config.bot_owner_ids.contains(&uid), true),
+        None => (state.config.bot_owner_ids.contains(&uid), false),
     };
 
     Ok(PublicQaActor {
@@ -409,15 +411,17 @@ impl FromRequestParts<AppState> for StaffAuth {
 
         let loaded = load_cookie_session(parts, state).await?;
 
+        // Strictly isolate session scopes: member-scoped sessions can never access staff endpoints
+        // (even if the user also holds staff roles — they must authenticate via staff-mode OAuth).
+        if loaded.session_scope != "staff" {
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "staff_access_required",
+                "Staff session required to access this endpoint.",
+            ));
+        }
+
         if !loaded.live_caps.has_any_staff_access() {
-            if loaded.session_scope == "member" {
-                // Non-staff community member session -> deny staff access without revoking their member session.
-                return Err(ApiError::with_code(
-                    StatusCode::FORBIDDEN,
-                    "staff_access_required",
-                    "Staff role required to access this endpoint.",
-                ));
-            }
             // Staff-scoped session that no longer holds any staff capability -> revoke immediately & clear cookie.
             let _ = db::sessions::revoke_user_staff_sessions(&state.pool, loaded.uid).await;
             return Err(ApiError::with_code(
