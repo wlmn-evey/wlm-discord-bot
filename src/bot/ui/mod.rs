@@ -260,3 +260,123 @@ pub async fn reply_modal_ephemeral(
         )
         .await;
 }
+
+#[derive(serde::Serialize)]
+struct V2FollowupPayload<'a> {
+    components: Vec<CreateComponent<'a>>,
+    flags: MessageFlags,
+    allowed_mentions: CreateAllowedMentions<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct TextFollowupPayload<'a> {
+    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flags: Option<MessageFlags>,
+    allowed_mentions: CreateAllowedMentions<'a>,
+}
+
+/// Send a Components V2 interaction followup message (public or ephemeral) without relying on
+/// Serenity's `CreateInteractionResponseFollowup`, whose pinned revision serializes `"embeds": null`
+/// (which Discord rejects with HTTP 400 / 50035 when `IS_COMPONENTS_V2` is set).
+pub async fn send_v2_followup<'a>(
+    http: &serenity::Http,
+    interaction_token: &str,
+    components: Vec<CreateComponent<'a>>,
+    allowed_mentions: CreateAllowedMentions<'a>,
+    ephemeral: bool,
+) -> Result<Message, serenity::Error> {
+    let flags = if ephemeral {
+        MessageFlags::IS_COMPONENTS_V2 | MessageFlags::EPHEMERAL
+    } else {
+        MessageFlags::IS_COMPONENTS_V2
+    };
+    let payload = V2FollowupPayload {
+        components,
+        flags,
+        allowed_mentions,
+    };
+    let res = http
+        .create_followup_message(interaction_token, &payload, Vec::new())
+        .await;
+    if let Err(ref err) = res {
+        warn!(ephemeral, error = %err, "Failed to send Components V2 interaction followup");
+    }
+    res
+}
+
+/// Send a plain-text interaction followup message (public or ephemeral) while omitting `embeds`
+/// cleanly from the serialized JSON body.
+pub async fn send_text_followup<'a>(
+    http: &serenity::Http,
+    interaction_token: &str,
+    content: &'a str,
+    allowed_mentions: CreateAllowedMentions<'a>,
+    ephemeral: bool,
+) -> Result<Message, serenity::Error> {
+    let payload = TextFollowupPayload {
+        content,
+        flags: ephemeral.then_some(MessageFlags::EPHEMERAL),
+        allowed_mentions,
+    };
+    let res = http
+        .create_followup_message(interaction_token, &payload, Vec::new())
+        .await;
+    if let Err(ref err) = res {
+        warn!(ephemeral, error = %err, "Failed to send text interaction followup");
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::serenity::Color;
+    use super::*;
+
+    #[test]
+    fn v2_followup_payload_omits_legacy_fields() {
+        let payload = V2FollowupPayload {
+            components: vec![container(Color::BLUE, vec![text("Hello Goose!")])],
+            flags: MessageFlags::IS_COMPONENTS_V2,
+            allowed_mentions: CreateAllowedMentions::new(),
+        };
+        let json = serde_json::to_value(&payload).expect("serialize V2 followup payload");
+        let obj = json.as_object().expect("JSON object");
+        assert!(!obj.contains_key("embeds"), "V2 followup must omit embeds");
+        assert!(
+            !obj.contains_key("content"),
+            "V2 followup must omit content"
+        );
+        assert!(
+            !obj.contains_key("attachments"),
+            "V2 followup must omit empty attachments"
+        );
+        assert_eq!(obj["flags"], MessageFlags::IS_COMPONENTS_V2.bits());
+        assert!(obj["components"].is_array());
+    }
+
+    #[test]
+    fn text_followup_payload_omits_embeds_and_sets_ephemeral_flag() {
+        let eph = TextFollowupPayload {
+            content: "Cooldown active",
+            flags: Some(MessageFlags::EPHEMERAL),
+            allowed_mentions: CreateAllowedMentions::new(),
+        };
+        let json = serde_json::to_value(&eph).expect("serialize text followup payload");
+        let obj = json.as_object().expect("JSON object");
+        assert!(
+            !obj.contains_key("embeds"),
+            "text followup must omit embeds"
+        );
+        assert_eq!(obj["content"], "Cooldown active");
+        assert_eq!(obj["flags"], MessageFlags::EPHEMERAL.bits());
+
+        let pub_msg = TextFollowupPayload {
+            content: "Public followup",
+            flags: None,
+            allowed_mentions: CreateAllowedMentions::new(),
+        };
+        let pub_json = serde_json::to_value(&pub_msg).expect("serialize public text followup");
+        assert!(!pub_json.as_object().unwrap().contains_key("flags"));
+    }
+}

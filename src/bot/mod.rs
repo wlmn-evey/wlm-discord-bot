@@ -491,6 +491,8 @@ async fn handle_event(
                 let _ = crate::db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
                 let _ = crate::db::graduations::remove_from_queue(&state.pool, uid as i64).await;
                 let _ = crate::db::tomato::clear_user_splatted(&state.pool, uid).await;
+                let _ =
+                    crate::db::goose::clear_user_activity(&state.pool, guild_id.get(), uid).await;
                 approval::cleanup_waiting_room_greeting(&ctx.http, state, uid).await;
             }
         }
@@ -504,6 +506,8 @@ async fn handle_event(
                 let _ = crate::db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
                 let _ = crate::db::graduations::remove_from_queue(&state.pool, uid as i64).await;
                 let _ = crate::db::tomato::clear_user_splatted(&state.pool, uid).await;
+                let _ =
+                    crate::db::goose::clear_user_activity(&state.pool, guild_id.get(), uid).await;
                 approval::cleanup_waiting_room_greeting(&ctx.http, state, uid).await;
                 moderation::spawn_native_ban_audit_log(
                     ctx.http.clone(),
@@ -561,6 +565,7 @@ async fn handle_event(
             approval::on_member_update(ctx, old_if_available.as_ref(), after, state).await;
             if old_if_available.as_ref().is_some_and(|b| b.pending()) && !after.pending() {
                 donations::resync_supporter_role_on_join(ctx, after, state).await;
+                goose::on_member_join(ctx, after, state).await;
             }
         }
         FullEvent::InteractionCreate { interaction, .. } => {

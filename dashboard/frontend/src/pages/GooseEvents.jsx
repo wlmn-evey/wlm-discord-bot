@@ -395,11 +395,17 @@ function GooseEvents({ user }) {
           {isAdmin && !active && (
             <button
               type="button"
+              disabled={settings && !settings.enabled}
+              title={
+                settings && !settings.enabled
+                  ? 'Enable Goose Chaos Events in Settings before force-spawning'
+                  : undefined
+              }
               onClick={() => {
                 setSpawnChannelOverride(settings?.channel_id || '');
                 setSpawnDialogOpen(true);
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <SparklesIcon className="h-4 w-4" />
               Force Spawn
@@ -906,7 +912,8 @@ function GooseEvents({ user }) {
                             </span>
                             {item.remaining_uses != null && (
                               <span className="text-xs px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-500/30">
-                                {item.remaining_uses} uses left
+                                {item.remaining_uses}{' '}
+                                {item.remaining_uses === 1 ? 'use' : 'uses'} left
                               </span>
                             )}
                           </div>

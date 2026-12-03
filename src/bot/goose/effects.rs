@@ -1,9 +1,9 @@
 use poise::serenity_prelude as serenity;
 use rand::Rng;
 use serenity::{
-    ButtonStyle, ChannelId, ChannelType, Color, CreateAllowedMentions, CreateButton,
-    CreateComponent, CreateThread, CreateWebhook, EditMessage, ExecuteWebhook, GuildId,
-    MessageFlags, ThreadId, UserId, WebhookId,
+    ButtonStyle, ChannelId, Color, CreateAllowedMentions, CreateButton, CreateComponent,
+    CreateThread, CreateWebhook, EditMessage, ExecuteWebhook, GuildId, MessageFlags, ThreadId,
+    UserId, WebhookId,
 };
 use tracing::{info, warn};
 
@@ -14,8 +14,8 @@ use crate::bot::ui::{
 use crate::db;
 use crate::db::goose::{
     GooseAmmoType, GooseChaosLevel, GooseGazetteData, GooseRampageRow, GooseRampageWebhook,
-    GooseRandomActionType, GooseSpawnSource, format_duration_minutes, parse_utc_iso,
-    render_goose_gazette_markdown,
+    GooseRandomActionType, GooseSettingsRow, GooseSpawnSource, format_cooldown_short,
+    format_duration_minutes, parse_utc_iso, render_goose_gazette_markdown_with_expiry,
 };
 use crate::db::tomato::TomatoStatField;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
@@ -115,6 +115,7 @@ pub fn render_spawn_alert_card<'a>(
     rampage: &GooseRampageRow,
     source: GooseSpawnSource,
     base_duration_minutes: i64,
+    ammo_expiry_hours: i64,
     has_watch_thread: bool,
 ) -> Vec<CreateComponent<'a>> {
     let chaos = rampage.parsed_chaos_level();
@@ -144,11 +145,12 @@ pub fn render_spawn_alert_card<'a>(
                      • **Summoned by:** {summoner} *({})*\n\
                      • **Chaos Level:** {} **{}**\n\
                      • **Duration:** {} *(ends {expires_ts})*\n\n\
-                     Team up to feed the goose and escalate chaos to **✨ LEGENDARY** for boosted Gift & XP Blessing odds — everyone who feeds joins the **Goose Crew** and earns 72h special ammo when the rampage wraps!",
+                     Team up to feed the goose and escalate chaos to **✨ LEGENDARY** for boosted Gift & XP Blessing odds — everyone who feeds joins the **Goose Crew** and earns {}h special ammo when the rampage wraps!",
                     source.friendly_label(),
                     chaos.emoji(),
                     chaos.label(),
                     format_duration_minutes(base_duration_minutes),
+                    ammo_expiry_hours.max(1),
                 ),
                 3_200,
             )),
@@ -159,7 +161,11 @@ pub fn render_spawn_alert_card<'a>(
     )]
 }
 
-pub fn render_status_card<'a>(rampage: &GooseRampageRow) -> Vec<CreateComponent<'a>> {
+pub fn render_status_card<'a>(
+    rampage: &GooseRampageRow,
+    feed_cooldown_seconds: i64,
+    ammo_expiry_hours: i64,
+) -> Vec<CreateComponent<'a>> {
     let chaos = rampage.parsed_chaos_level();
     let expires_ts = parse_utc_iso(&rampage.expires_at)
         .map(|dt| format!("<t:{}:R> (<t:{}:t>)", dt.timestamp(), dt.timestamp()))
@@ -196,9 +202,11 @@ pub fn render_status_card<'a>(rampage: &GooseRampageRow) -> Vec<CreateComponent<
             )),
             divider(),
             button_row(vec![make_feed_button(rampage.id)]),
-            text(
-                "-# Feed every 5m to extend the rampage and join the Goose Crew for 72h ammo drops!",
-            ),
+            text(format!(
+                "-# Feed every {} to extend the rampage and join the Goose Crew for {}h ammo drops!",
+                format_cooldown_short(feed_cooldown_seconds),
+                ammo_expiry_hours.max(1),
+            )),
         ],
     )]
 }
@@ -212,9 +220,15 @@ pub async fn announce_spawn_and_setup_thread(
     rampage: &GooseRampageRow,
     channel_id: ChannelId,
     source: GooseSpawnSource,
-    base_duration_minutes: i64,
+    settings: &GooseSettingsRow,
 ) -> (Option<u64>, bool) {
-    let card = render_spawn_alert_card(rampage, source, base_duration_minutes, true);
+    let card = render_spawn_alert_card(
+        rampage,
+        source,
+        settings.base_duration_minutes,
+        settings.ammo_expiry_hours,
+        true,
+    );
     let sent_msg = match channel_id
         .widen()
         .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
@@ -233,10 +247,10 @@ pub async fn announce_spawn_and_setup_thread(
     };
 
     // Create a dedicated public Goose Watch thread so periodic chaos actions stay tidy.
+    // Message-attached threads automatically inherit PublicThread (text) or NewsThread (announcement).
     let thread_name = truncate_chars(&format!("🪿 {} — Goose Watch", rampage.goose_name), 100);
     let watch_thread_id = if let Some(ref msg) = sent_msg {
         match CreateThread::new(thread_name)
-            .kind(ChannelType::PublicThread)
             .audit_log_reason("Goose Chaos Event Watch Thread")
             .execute(http, channel_id, Some(msg.id))
             .await
@@ -250,8 +264,13 @@ pub async fn announce_spawn_and_setup_thread(
                     "Could not create Goose Watch thread; periodic actions will post in parent channel"
                 );
                 // Update Spawn Alert footer so it honestly reflects parent-channel fallback.
-                let updated_card =
-                    render_spawn_alert_card(rampage, source, base_duration_minutes, false);
+                let updated_card = render_spawn_alert_card(
+                    rampage,
+                    source,
+                    settings.base_duration_minutes,
+                    settings.ammo_expiry_hours,
+                    false,
+                );
                 let _ = channel_id
                     .widen()
                     .edit_message(
@@ -323,10 +342,11 @@ pub async fn announce_spawn_and_setup_thread(
         }
     }
 
-    // Drop a welcome line inside the Watch Thread so members know what to expect.
+    // Drop a welcome card with a live Feed button inside the Watch Thread so members can feed
+    // directly without leaving the thread.
     if let Some(tid) = watch_thread_id {
         let intro = format!(
-            "🪿 **{}** is prowling this thread! Chaos actions unfold here every few minutes — use `/goose feed` (or tap **Feed the Goose!** above) to push chaos higher!",
+            "🪿 **{}** is prowling this thread! Chaos actions unfold here every few minutes — tap **Feed the Goose!** below (or run `/goose feed`) to push chaos higher!",
             rampage.goose_name
         );
         let _ = ThreadId::new(tid)
@@ -336,7 +356,11 @@ pub async fn announce_spawn_and_setup_thread(
                 v2_channel_message(
                     vec![container(
                         chaos_color(GooseChaosLevel::Normal),
-                        vec![text(intro)],
+                        vec![
+                            text(intro),
+                            divider(),
+                            button_row(vec![make_feed_button(rampage.id)]),
+                        ],
                     )],
                     CreateAllowedMentions::new(),
                 ),
@@ -517,6 +541,7 @@ pub async fn post_gazette(
     state: &AppState,
     data: &GooseGazetteData,
     fallback_channel_id: Option<u64>,
+    ammo_expiry_hours: i64,
 ) {
     let target_cid = fallback_channel_id.or_else(|| {
         data.rampage
@@ -532,16 +557,17 @@ pub async fn post_gazette(
         return;
     };
 
-    let body = render_goose_gazette_markdown(data);
+    let expiry = ammo_expiry_hours.max(1);
+    let body = render_goose_gazette_markdown_with_expiry(data, expiry);
     let card = vec![container(
         chaos_color(data.peak_chaos_level),
         vec![
             text("## 📰 The Goose Gazette"),
             divider(),
             text(safe_v2_text(&body, 3_600)),
-            text(
-                "-# Run `/goose arsenal` to check your 72h special ammo · `/goose history` to browse past rampages.",
-            ),
+            text(format!(
+                "-# Run `/goose arsenal` to check your {expiry}h special ammo · `/goose history` to browse past rampages."
+            )),
         ],
     )];
 
@@ -733,5 +759,70 @@ pub fn format_ammo_gift_detail(ammo: GooseAmmoType, qty: i64) -> String {
         format!("**{} {} ×{qty}**", ammo.emoji(), ammo.display_name())
     } else {
         format!("**{} {}**", ammo.emoji(), ammo.display_name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::serenity::Component;
+    use super::*;
+    use crate::bot::ui::disable_button_in_v2_components;
+
+    fn sample_rampage(id: i64) -> GooseRampageRow {
+        GooseRampageRow {
+            id,
+            guild_id: 1,
+            goose_name: "Sir Bartholomew the Magnificent".to_string(),
+            chaos_level: "normal".to_string(),
+            harvester_id: 42,
+            spawn_source: "tomato_throw".to_string(),
+            total_feedings: 1,
+            total_actions: 2,
+            nemesis_id: None,
+            champion_id: None,
+            channel_id: Some(100),
+            watch_thread_id: Some(200),
+            started_at: "2026-12-02T20:00:00Z".to_string(),
+            expires_at: "2026-12-02T22:00:00Z".to_string(),
+            last_action_at: Some("2026-12-02T20:10:00Z".to_string()),
+            next_action_at: "2026-12-02T20:20:00Z".to_string(),
+            ended_at: None,
+            end_reason: None,
+            end_failure_count: 0,
+            gazette_channel_id: None,
+            gazette_message_id: None,
+            created_at: "2026-12-02T20:00:00Z".to_string(),
+            updated_at: "2026-12-02T20:10:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn spawn_and_status_cards_embed_feed_button_and_disable_cleanly() {
+        let rampage = sample_rampage(77);
+        let spawn_card =
+            render_spawn_alert_card(&rampage, GooseSpawnSource::TomatoThrow, 120, 48, true);
+        let spawn_json = serde_json::to_string(&spawn_card).expect("serialize spawn card");
+        assert!(spawn_json.contains("goose_feed:77"));
+        assert!(spawn_json.contains("48h special ammo"));
+
+        let parsed_spawn: Vec<Component> =
+            serde_json::from_str(&spawn_json).expect("deserialize spawn card components");
+        let disabled = disable_button_in_v2_components(
+            &parsed_spawn,
+            "goose_feed:77",
+            "goose_feed:77_done",
+            "Goose Departed",
+            Some(Color::DARK_GREY),
+        )
+        .expect("spawn card feed button should disable");
+        let disabled_json = serde_json::to_string(&disabled).expect("serialize disabled card");
+        assert!(disabled_json.contains("goose_feed:77_done"));
+        assert!(disabled_json.contains("Goose Departed"));
+
+        let status_card = render_status_card(&rampage, 90, 48);
+        let status_json = serde_json::to_string(&status_card).expect("serialize status card");
+        assert!(status_json.contains("goose_feed:77"));
+        assert!(status_json.contains("1m 30s"));
+        assert!(status_json.contains("48h ammo drops"));
     }
 }

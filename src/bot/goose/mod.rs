@@ -9,13 +9,15 @@ use poise::serenity_prelude as serenity;
 use rand::Rng;
 use serenity::{
     ChannelId, ChannelType, Color, CreateAllowedMentions, CreateInteractionResponse,
-    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, GuildId, Interaction,
-    Member, Message, MessageFlags, MessageType, PermissionOverwriteType, Permissions, RoleId,
+    CreateInteractionResponseMessage, EditInteractionResponse, GuildId, Interaction, Member,
+    Message, MessageFlags, MessageType, PermissionOverwriteType, Permissions, RoleId,
 };
 use tracing::{info, warn};
 
 use crate::bot::busy::react_emoji_silent;
-use crate::bot::ui::{container, divider, text};
+use crate::bot::ui::{
+    container, disable_button_in_v2_components, divider, send_text_followup, send_v2_followup, text,
+};
 use crate::db;
 use crate::db::goose::{
     GooseError, GooseGazetteData, GooseRampageRow, GooseResult, GooseSpawnSource,
@@ -110,6 +112,16 @@ async fn resolve_public_spawn_channel(
         }
         parent
     };
+
+    // Ensure the bot itself can post the Spawn Alert card in this fallback channel.
+    let bot_id = handle.cache.current_user().id;
+    if let Some(bot_member) = guild.members.get(&bot_id)
+        && !guild
+            .user_permissions_in(target_channel, bot_member)
+            .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
+    {
+        return None;
+    }
 
     let everyone_role_id = RoleId::new(guild_id);
     let find_ow = |rid: RoleId| {
@@ -226,7 +238,7 @@ pub async fn maybe_trigger_natural_spawn(
         &rampage,
         ChannelId::new(target_channel_id),
         source,
-        settings.base_duration_minutes,
+        &settings,
     )
     .await;
 
@@ -256,6 +268,12 @@ pub async fn force_spawn_rampage(
 ) -> GooseResult<GooseRampageRow> {
     let _guard = state.goose_lifecycle_lock.lock().await;
     let settings = db::goose::get_settings(&state.pool, guild_id).await?;
+    if !settings.enabled {
+        return Err(GooseError::Disabled(
+            "Goose Chaos Events are currently paused. Enable them in Settings before force-spawning."
+                .to_string(),
+        ));
+    }
     let target_channel_id =
         channel_override.or_else(|| settings.channel_id.and_then(from_db_id).map(|n| n.get()));
 
@@ -285,7 +303,7 @@ pub async fn force_spawn_rampage(
             &rampage,
             ChannelId::new(cid),
             GooseSpawnSource::AdminForce,
-            settings.base_duration_minutes,
+            &settings,
         )
         .await;
     }
@@ -324,7 +342,14 @@ pub async fn force_end_rampage(
     if let Some(handle) = state.discord_handle().await {
         if should_post_gazette {
             let configured_ch = settings.channel_id.and_then(from_db_id).map(|n| n.get());
-            post_gazette(&handle.http, state, &gazette, configured_ch).await;
+            post_gazette(
+                &handle.http,
+                state,
+                &gazette,
+                configured_ch,
+                settings.ammo_expiry_hours,
+            )
+            .await;
         }
         cleanup_webhook_best_effort(&handle.http, webhook).await;
     }
@@ -332,7 +357,7 @@ pub async fn force_end_rampage(
     Ok(gazette)
 }
 
-/// Persistent button handler for the `🍅 Feed the Goose!` button on Spawn Alert & Status cards.
+/// Persistent button handler for the `🍅 Feed the Goose!` button on Spawn Alert, Watch Thread, & Status cards.
 pub async fn handle_goose_interaction(
     ctx: &serenity::Context,
     interaction: &Interaction,
@@ -361,9 +386,23 @@ pub async fn handle_goose_interaction(
 
     // ACK immediately before any DB queries/mutations so clicks never hit the 3s timeout, while
     // allowing ephemeral followups for rejections and public V2 cards for successful feeds.
-    let _ = comp
+    if let Err(err) = comp
         .create_response(&ctx.http, CreateInteractionResponse::Acknowledge)
-        .await;
+        .await
+    {
+        warn!(
+            custom_id = %comp.data.custom_id,
+            user_id = comp.user.id.get(),
+            error = %err,
+            "Failed to acknowledge Goose feed button interaction"
+        );
+        return true;
+    }
+
+    let Ok(clicked_id) = raw_rampage_id.parse::<i64>() else {
+        followup_component_ephemeral(&ctx.http, comp, "This Feed button is no longer valid.").await;
+        return true;
+    };
 
     let feeder_id = comp.user.id.get();
     if db::privacy::is_restricted_fail_closed(&state.pool, feeder_id, "game_participation").await {
@@ -401,7 +440,8 @@ pub async fn handle_goose_interaction(
 
     let settings = match db::goose::get_settings(&state.pool, guild_id).await {
         Ok(s) => s,
-        Err(_) => {
+        Err(err) => {
+            warn!(guild_id, error = %err, "Failed to load Goose settings on button click");
             followup_component_ephemeral(
                 &ctx.http,
                 comp,
@@ -412,23 +452,66 @@ pub async fn handle_goose_interaction(
         }
     };
 
-    // Guard against clicking an old Spawn Alert button from a completed rampage.
-    if let Ok(clicked_id) = raw_rampage_id.parse::<i64>()
-        && let Ok(Some(active)) = db::goose::get_active_rampage(&state.pool, guild_id).await
-        && active.id != clicked_id
-    {
+    if !settings.enabled {
         followup_component_ephemeral(
             &ctx.http,
             comp,
-            "That goose has already departed! Run `/goose status` to see the current visitor.",
+            "Goose Chaos Events are currently paused by server staff.",
         )
         .await;
         return true;
     }
 
-    match db::goose::feed_goose(
+    // Guard against clicking an old Spawn Alert / Watch Thread / Status button from a departed goose.
+    let now = Utc::now();
+    match db::goose::get_active_rampage(&state.pool, guild_id).await {
+        Ok(Some(active)) if active.id == clicked_id && !active.is_expired(now) => {}
+        Ok(Some(active)) if active.id == clicked_id => {
+            disable_stale_feed_button(&ctx.http, comp, "Goose Departing").await;
+            followup_component_ephemeral(
+                &ctx.http,
+                comp,
+                "The goose is already wrapping up its rampage! Watch for **The Goose Gazette** shortly.",
+            )
+            .await;
+            return true;
+        }
+        Ok(Some(_)) => {
+            disable_stale_feed_button(&ctx.http, comp, "Goose Departed").await;
+            followup_component_ephemeral(
+                &ctx.http,
+                comp,
+                "That goose has already departed! Run `/goose status` to see the current visitor.",
+            )
+            .await;
+            return true;
+        }
+        Ok(None) => {
+            disable_stale_feed_button(&ctx.http, comp, "Goose Departed").await;
+            followup_component_ephemeral(
+                &ctx.http,
+                comp,
+                "That goose has already waddled off! Play `/tomato`, `/basil`, or `/caprese` for a chance to summon the next one.",
+            )
+            .await;
+            return true;
+        }
+        Err(err) => {
+            warn!(guild_id, error = %err, "Failed to check active Goose rampage on button click");
+            followup_component_ephemeral(
+                &ctx.http,
+                comp,
+                "Couldn't check the active goose right now. Try `/goose feed` in a moment!",
+            )
+            .await;
+            return true;
+        }
+    }
+
+    match db::goose::feed_goose_for_rampage(
         &state.pool,
         guild_id,
+        clicked_id,
         feeder_id,
         Some(comp.channel_id.get()),
         &settings,
@@ -447,6 +530,11 @@ pub async fn handle_goose_interaction(
                 .unwrap_or_else(|| outcome.new_expires_at.clone());
             let ext_line = if outcome.capped_at_max && outcome.actual_added_minutes == 0 {
                 "⏱️ Rampage is at its maximum duration cap!".to_string()
+            } else if outcome.capped_at_max {
+                format!(
+                    "⏱️ **+{}** added *(max cap reached · ends {expires_ts})*",
+                    format_duration_minutes(outcome.actual_added_minutes.max(1))
+                )
             } else {
                 format!(
                     "⏱️ **+{}** added *(ends {expires_ts})*",
@@ -478,17 +566,20 @@ pub async fn handle_goose_interaction(
                         outcome.chaos_level.label(),
                         render_chaos_progress_line(outcome.chaos_level, outcome.total_feedings)
                     )),
+                    text(format!(
+                        "-# You're on the Goose Crew for this rampage and will earn a {}h special ammo drop when the goose departs!",
+                        settings.ammo_expiry_hours.max(1)
+                    )),
                 ],
             )];
-            let _ = comp
-                .create_followup(
-                    &ctx.http,
-                    CreateInteractionResponseFollowup::new()
-                        .flags(MessageFlags::IS_COMPONENTS_V2)
-                        .components(card)
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
-                .await;
+            let _ = send_v2_followup(
+                &ctx.http,
+                &comp.token,
+                card,
+                CreateAllowedMentions::new(),
+                false,
+            )
+            .await;
 
             // Avoid posting a duplicate escalation card into the same channel when no Watch Thread exists.
             let escalation_target = outcome.watch_thread_id.or(outcome.channel_id);
@@ -520,6 +611,10 @@ pub async fn handle_goose_interaction(
             )
             .await;
         }
+        Err(GooseError::NotFound(msg)) => {
+            disable_stale_feed_button(&ctx.http, comp, "Goose Departed").await;
+            followup_component_ephemeral(&ctx.http, comp, &msg).await;
+        }
         Err(err) => {
             warn!(user_id = feeder_id, error = %err, "Failed to feed Goose from button");
             followup_component_ephemeral(&ctx.http, comp, &err.user_message()).await;
@@ -529,21 +624,59 @@ pub async fn handle_goose_interaction(
     true
 }
 
+async fn disable_stale_feed_button(
+    http: &serenity::Http,
+    comp: &serenity::ComponentInteraction,
+    label: &str,
+) {
+    let done_id = format!("{}_done", comp.data.custom_id);
+    if let Some(updated) = disable_button_in_v2_components(
+        &comp.message.components,
+        &comp.data.custom_id,
+        &done_id,
+        label,
+        Some(Color::DARK_GREY),
+    ) && let Err(err) = comp
+        .edit_response(
+            http,
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(updated)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await
+    {
+        warn!(
+            custom_id = %comp.data.custom_id,
+            error = %err,
+            "Failed to disable stale Goose feed button on card"
+        );
+    }
+}
+
 async fn reply_component_ephemeral(
     http: &serenity::Http,
     comp: &serenity::ComponentInteraction,
     content: &str,
 ) {
-    let _ = comp
+    if let Err(err) = comp
         .create_response(
             http,
             CreateInteractionResponse::Message(
                 CreateInteractionResponseMessage::new()
                     .content(content)
-                    .ephemeral(true),
+                    .ephemeral(true)
+                    .allowed_mentions(CreateAllowedMentions::new()),
             ),
         )
-        .await;
+        .await
+    {
+        warn!(
+            custom_id = %comp.data.custom_id,
+            error = %err,
+            "Failed to send ephemeral Goose component reply"
+        );
+    }
 }
 
 async fn followup_component_ephemeral(
@@ -551,14 +684,14 @@ async fn followup_component_ephemeral(
     comp: &serenity::ComponentInteraction,
     content: &str,
 ) {
-    let _ = comp
-        .create_followup(
-            http,
-            CreateInteractionResponseFollowup::new()
-                .content(content)
-                .ephemeral(true),
-        )
-        .await;
+    let _ = send_text_followup(
+        http,
+        &comp.token,
+        content,
+        CreateAllowedMentions::new(),
+        true,
+    )
+    .await;
 }
 
 /// Guild message listener: records 5-minute-deduped human activity for Goose activity recharges
@@ -635,13 +768,20 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                 .get(&cid)
                 .is_none_or(|last| now_inst.duration_since(*last) >= FOOTPRINT_CHANNEL_COOLDOWN);
             if can_react {
-                if state.goose_footprint_cooldowns.len() > 500 {
-                    state
-                        .goose_footprint_cooldowns
-                        .retain(|_, ts| now_inst.duration_since(*ts) < FOOTPRINT_CHANNEL_COOLDOWN);
+                let tomato_opted_out = db::tomato::get_stats(&state.pool, uid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.opted_out);
+                if !tomato_opted_out {
+                    if state.goose_footprint_cooldowns.len() > 500 {
+                        state.goose_footprint_cooldowns.retain(|_, ts| {
+                            now_inst.duration_since(*ts) < FOOTPRINT_CHANNEL_COOLDOWN
+                        });
+                    }
+                    state.goose_footprint_cooldowns.insert(cid, now_inst);
+                    react_emoji_silent(&ctx.http, message, "🪿").await;
                 }
-                state.goose_footprint_cooldowns.insert(cid, now_inst);
-                react_emoji_silent(&ctx.http, message, "🪿").await;
             }
         }
     }

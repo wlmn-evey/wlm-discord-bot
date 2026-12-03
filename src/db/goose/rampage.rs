@@ -368,12 +368,85 @@ pub async fn delete_rampage_webhook(pool: &PgPool, rampage_id: i64) -> GooseResu
     Ok(())
 }
 
+/// Fast read-only check returning `Some(ready_unix)` if `feeder_id` is still on feed cooldown for
+/// `rampage_id` (used before publicly deferring `/goose feed` so cooldown rejections stay ephemeral;
+/// `feed_goose` still enforces the cooldown atomically under a `FOR UPDATE` row lock).
+pub async fn get_user_feed_cooldown_ready_unix(
+    pool: &PgPool,
+    rampage_id: i64,
+    feeder_id: u64,
+    feed_cooldown_seconds: i64,
+    now: DateTime<Utc>,
+) -> GooseResult<Option<i64>> {
+    let last_feed: Option<(String,)> = sqlx::query_as(
+        r#"
+        SELECT created_at
+        FROM goose_actions
+        WHERE rampage_id = $1 AND action_type = 'feed' AND actor_id = $2
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(rampage_id)
+    .bind(feeder_id as i64)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some((last_iso,)) = last_feed
+        && let Some(last_dt) = parse_utc_iso(&last_iso)
+    {
+        let elapsed = now.signed_duration_since(last_dt).num_seconds();
+        if elapsed < feed_cooldown_seconds {
+            let remaining = (feed_cooldown_seconds - elapsed).max(1);
+            return Ok(Some((now + Duration::seconds(remaining)).timestamp()));
+        }
+    }
+
+    Ok(None)
+}
+
 /// Atomically feed the active goose: verifies cooldown, increments feed count, escalates chaos,
 /// extends `expires_at` with diminishing returns (capped at `max_duration_minutes`), and logs the
 /// `feed` action in a single row-locked PostgreSQL transaction.
 pub async fn feed_goose(
     pool: &PgPool,
     guild_id: u64,
+    feeder_id: u64,
+    channel_id: Option<u64>,
+    settings: &GooseSettingsRow,
+    now: DateTime<Utc>,
+) -> GooseResult<GooseFeedOutcome> {
+    feed_goose_inner(pool, guild_id, None, feeder_id, channel_id, settings, now).await
+}
+
+/// Same as `feed_goose`, additionally verifying atomically under `FOR UPDATE` that the active
+/// rampage matches `expected_rampage_id` (guards Spawn Alert / Status card buttons against races
+/// with rampage turnover).
+pub async fn feed_goose_for_rampage(
+    pool: &PgPool,
+    guild_id: u64,
+    expected_rampage_id: i64,
+    feeder_id: u64,
+    channel_id: Option<u64>,
+    settings: &GooseSettingsRow,
+    now: DateTime<Utc>,
+) -> GooseResult<GooseFeedOutcome> {
+    feed_goose_inner(
+        pool,
+        guild_id,
+        Some(expected_rampage_id),
+        feeder_id,
+        channel_id,
+        settings,
+        now,
+    )
+    .await
+}
+
+async fn feed_goose_inner(
+    pool: &PgPool,
+    guild_id: u64,
+    expected_rampage_id: Option<i64>,
     feeder_id: u64,
     channel_id: Option<u64>,
     settings: &GooseSettingsRow,
@@ -398,6 +471,15 @@ pub async fn feed_goose(
             "No goose is currently rampaging in this server.".to_string(),
         ));
     };
+
+    if let Some(expected) = expected_rampage_id
+        && rampage.id != expected
+    {
+        return Err(GooseError::NotFound(
+            "That goose has already departed! Run `/goose status` to see the current visitor."
+                .to_string(),
+        ));
+    }
 
     if rampage.is_expired(now) {
         return Err(GooseError::NotFound(
@@ -807,8 +889,20 @@ pub async fn record_activity_and_check_recharge(
     })
 }
 
+/// Remove a departed or banned member from `goose_activity` so random Goose actions never target
+/// someone who has left the server.
+pub async fn clear_user_activity(pool: &PgPool, guild_id: u64, user_id: u64) -> GooseResult<u64> {
+    let res = sqlx::query("DELETE FROM goose_activity WHERE guild_id = $1 AND user_id = $2")
+        .bind(guild_id as i64)
+        .bind(user_id as i64)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
 /// Return recent active member IDs (last 30 minutes) plus feeders of the current rampage so random
-/// goose actions have fresh candidates even right after an activity recharge batch clears.
+/// goose actions always include active participants (even when recent chatters are Basil-Only or
+/// opted out of Tomato games).
 pub async fn list_recent_activity_candidates(
     pool: &PgPool,
     guild_id: u64,
@@ -838,25 +932,23 @@ pub async fn list_recent_activity_candidates(
         }
     }
 
-    if out.is_empty() {
-        let feeder_rows: Vec<(Option<i64>,)> = sqlx::query_as(
-            r#"
-            SELECT DISTINCT actor_id
-            FROM goose_actions
-            WHERE rampage_id = $1 AND action_type = 'feed' AND actor_id IS NOT NULL AND actor_id > 0
-            LIMIT 50
-            "#,
-        )
-        .bind(rampage_id)
-        .fetch_all(pool)
-        .await?;
-        for (maybe_uid,) in feeder_rows {
-            if let Some(uid) = maybe_uid
-                && uid > 0
-                && seen.insert(uid as u64)
-            {
-                out.push(uid as u64);
-            }
+    let feeder_rows: Vec<(Option<i64>,)> = sqlx::query_as(
+        r#"
+        SELECT DISTINCT actor_id
+        FROM goose_actions
+        WHERE rampage_id = $1 AND action_type = 'feed' AND actor_id IS NOT NULL AND actor_id > 0
+        LIMIT 50
+        "#,
+    )
+    .bind(rampage_id)
+    .fetch_all(pool)
+    .await?;
+    for (maybe_uid,) in feeder_rows {
+        if let Some(uid) = maybe_uid
+            && uid > 0
+            && seen.insert(uid as u64)
+        {
+            out.push(uid as u64);
         }
     }
 

@@ -7,18 +7,20 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 pub use arsenal::{
-    GooseAmmoConsumeResult, GooseArsenalRow, cleanup_expired_arsenal, consume_ammo, grant_ammo,
-    grant_random_ammo, grant_random_ammo_from_pool, list_player_arsenal, refund_ammo,
+    GooseAmmoConsumeResult, GooseArsenalRow, check_ammo_available, cleanup_expired_arsenal,
+    consume_ammo, grant_ammo, grant_random_ammo, grant_random_ammo_from_pool, list_player_arsenal,
+    refund_ammo,
 };
 pub use rampage::{
     GooseActionRow, GooseActivityRechargeOutcome, GooseAwardHolder, GooseFeedOutcome,
     GooseGazetteData, GooseNewMemberBonusOutcome, GoosePlayerStats, GooseRampageRow,
-    GooseRampageWebhook, apply_new_member_bonus, attach_broadcast_targets, compute_player_stats,
-    create_rampage, delete_rampage_webhook, feed_goose, finalize_rampage,
-    force_clear_stuck_rampage, get_active_rampage, get_rampage, get_rampage_webhook,
-    increment_end_failure, list_rampage_actions, list_rampage_history,
-    list_recent_activity_candidates, record_activity_and_check_recharge, record_random_action,
-    set_gazette_message, update_action_detail,
+    GooseRampageWebhook, apply_new_member_bonus, attach_broadcast_targets, clear_user_activity,
+    compute_player_stats, create_rampage, delete_rampage_webhook, feed_goose,
+    feed_goose_for_rampage, finalize_rampage, force_clear_stuck_rampage, get_active_rampage,
+    get_rampage, get_rampage_webhook, get_user_feed_cooldown_ready_unix, increment_end_failure,
+    list_rampage_actions, list_rampage_history, list_recent_activity_candidates,
+    record_activity_and_check_recharge, record_random_action, set_gazette_message,
+    update_action_detail,
 };
 pub use settings::{GooseSettingsRow, UpdateGooseSettings, get_settings, upsert_settings};
 
@@ -531,8 +533,34 @@ pub fn format_duration_minutes(minutes: i64) -> String {
     }
 }
 
-/// Render a formatted markdown body for **The Goose Gazette**.
+/// Format a cooldown duration in seconds compactly (e.g. `45s`, `5m`, `1m 30s`, `1h`).
+pub fn format_cooldown_short(seconds: i64) -> String {
+    let secs = seconds.max(1);
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    if secs % 3600 == 0 {
+        return format!("{}h", secs / 3600);
+    }
+    let mins = secs / 60;
+    let rem_secs = secs % 60;
+    if rem_secs == 0 {
+        format!("{mins}m")
+    } else {
+        format!("{mins}m {rem_secs}s")
+    }
+}
+
+/// Render a formatted markdown body for **The Goose Gazette** using the default 72h ammo expiry label.
 pub fn render_goose_gazette_markdown(data: &GooseGazetteData) -> String {
+    render_goose_gazette_markdown_with_expiry(data, DEFAULT_AMMO_EXPIRY_HOURS)
+}
+
+/// Render a formatted markdown body for **The Goose Gazette** using the guild's configured ammo expiry.
+pub fn render_goose_gazette_markdown_with_expiry(
+    data: &GooseGazetteData,
+    ammo_expiry_hours: i64,
+) -> String {
     let peak = data.peak_chaos_level;
     let mut lines = vec![
         format!("**{}** visited the server!", data.rampage.goose_name),
@@ -597,7 +625,8 @@ pub fn render_goose_gazette_markdown(data: &GooseGazetteData) -> String {
         };
         lines.push(String::new());
         lines.push(format!(
-            "### 🤝 The Goose Crew\nBrave souls who fed the goose (and earned 72h special ammo!): {crew}{overflow}"
+            "### 🤝 The Goose Crew\nBrave souls who fed the goose (and earned {}h special ammo!): {crew}{overflow}",
+            ammo_expiry_hours.max(1)
         ));
     }
 
@@ -692,5 +721,14 @@ mod tests {
         assert_eq!(format_duration_minutes(60), "1 hour");
         assert_eq!(format_duration_minutes(120), "2 hours");
         assert_eq!(format_duration_minutes(135), "2h 15m");
+    }
+
+    #[test]
+    fn format_cooldown_short_formats_compactly() {
+        assert_eq!(format_cooldown_short(30), "30s");
+        assert_eq!(format_cooldown_short(60), "1m");
+        assert_eq!(format_cooldown_short(90), "1m 30s");
+        assert_eq!(format_cooldown_short(300), "5m");
+        assert_eq!(format_cooldown_short(3600), "1h");
     }
 }
