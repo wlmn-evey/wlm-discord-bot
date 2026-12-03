@@ -140,7 +140,14 @@ async fn handle_expired_rampage(
             .await;
 
             let configured_ch = settings.channel_id.and_then(from_db_id).map(|n| n.get());
-            post_gazette(&discord.http, state, &gazette, configured_ch).await;
+            post_gazette(
+                &discord.http,
+                state,
+                &gazette,
+                configured_ch,
+                settings.ammo_expiry_hours,
+            )
+            .await;
             cleanup_webhook_best_effort(&discord.http, webhook).await;
             info!(
                 guild_id,

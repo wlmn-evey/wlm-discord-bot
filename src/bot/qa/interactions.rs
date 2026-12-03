@@ -1,9 +1,8 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
     Color, ComponentInteraction, ComponentInteractionDataKind, CreateAllowedMentions,
-    CreateComponent, CreateInteractionResponse, CreateInteractionResponseFollowup,
-    CreateInteractionResponseMessage, EditInteractionResponse, GuildId, Interaction, MessageFlags,
-    ModalInteraction,
+    CreateComponent, CreateInteractionResponse, CreateInteractionResponseMessage,
+    EditInteractionResponse, GuildId, Interaction, MessageFlags, ModalInteraction,
 };
 use tracing::warn;
 
@@ -61,15 +60,14 @@ async fn followup_comp_ephemeral<'a>(
     comp: &ComponentInteraction,
     components: Vec<CreateComponent<'a>>,
 ) {
-    let _ = comp
-        .create_followup(
-            http,
-            CreateInteractionResponseFollowup::new()
-                .flags(MessageFlags::IS_COMPONENTS_V2 | MessageFlags::EPHEMERAL)
-                .components(components)
-                .allowed_mentions(CreateAllowedMentions::new()),
-        )
-        .await;
+    let _ = crate::bot::ui::send_v2_followup(
+        http,
+        &comp.token,
+        components,
+        CreateAllowedMentions::new(),
+        true,
+    )
+    .await;
 }
 
 /// Global persistent dispatcher for all `qa:*` component and modal interactions.

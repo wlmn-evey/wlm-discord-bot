@@ -222,6 +222,40 @@ pub async fn list_player_arsenal(
     Ok(rows)
 }
 
+/// Fast read-only pre-check confirming whether `member_id` currently owns at least one non-expired
+/// unit of `ammo_type` (used before publicly deferring `/goose use` so missing/expired rejections
+/// stay cleanly ephemeral; `consume_ammo` still enforces stock atomically).
+pub async fn check_ammo_available(
+    pool: &PgPool,
+    guild_id: u64,
+    member_id: u64,
+    ammo_type: GooseAmmoType,
+    now: DateTime<Utc>,
+) -> GooseResult<()> {
+    let now_iso = format_utc_iso(now);
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT quantity, expires_at FROM goose_arsenal WHERE guild_id = $1 AND member_id = $2 AND ammo_type = $3",
+    )
+    .bind(guild_id as i64)
+    .bind(member_id as i64)
+    .bind(ammo_type.as_str())
+    .fetch_optional(pool)
+    .await?;
+
+    match existing {
+        Some((qty, exp)) if qty > 0 && exp > now_iso => Ok(()),
+        Some((qty, exp)) if qty > 0 && exp <= now_iso => Err(GooseError::AmmoExpired(format!(
+            "Your **{}** expired before you could use it!",
+            ammo_type.display_name()
+        ))),
+        _ => Err(GooseError::NoAmmo(format!(
+            "You don't have any **{} {}** in your Goose Arsenal.",
+            ammo_type.emoji(),
+            ammo_type.display_name()
+        ))),
+    }
+}
+
 /// Atomically consume one use of `ammo_type` for `member_id` in `guild_id`.
 /// Uses a single conditional `UPDATE` guarded by `quantity > 0 AND expires_at > $now` so
 /// concurrent commands can never double-spend the final unit.

@@ -12,8 +12,9 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::goose::{
-    GOLDEN_TOMATO_FALLBACK_COINS, GOLDEN_TOMATO_XP_AWARD, GooseAmmoType, GooseChaosLevel,
-    GooseError, SPLAT_GRENADE_MAX_TARGETS, format_duration_minutes, parse_utc_iso,
+    DEFAULT_AMMO_EXPIRY_HOURS, DEFAULT_FEED_COOLDOWN_SECONDS, GOLDEN_TOMATO_FALLBACK_COINS,
+    GOLDEN_TOMATO_XP_AWARD, GooseAmmoType, GooseChaosLevel, GooseError, SPLAT_GRENADE_MAX_TARGETS,
+    format_cooldown_short, format_duration_minutes, parse_utc_iso,
 };
 use crate::serde_snowflake::from_db_id;
 
@@ -86,7 +87,7 @@ async fn autocomplete_goose_ammo<'a>(
         }
         let uses_note = item
             .remaining_uses
-            .map(|u| format!(" · {u} uses left"))
+            .map(|u| format!(" · {u} {} left", if u == 1 { "use" } else { "uses" }))
             .unwrap_or_default();
         let label = format!(
             "{} {} (×{}{uses_note})",
@@ -128,42 +129,52 @@ pub async fn goose(_ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
-/// Learn how Goose Chaos Events, chaos tiers, and 72-hour special ammo work
+/// Learn how Goose Chaos Events, chaos tiers, and special ammo work
 #[poise::command(slash_command)]
 pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
-    let body = "\
-        A mischievous royal goose occasionally waddles into the server during Tomato Game play (**`/tomato`**, **`/basil`**, or **`/caprese`**) and unleashes 2–6 hours of collaborative chaos!\n\n\
-        **What You Can Do**\n\
-        • `/goose status` · See the active goose, chaos progress, countdown, and Watch Thread\n\
-        • `/goose feed` · Feed the goose (5m cooldown) to extend its stay, escalate chaos, and join the **Goose Crew**\n\
-        • `/goose use` · Fire 72-hour Goose Ammo earned from rampages\n\
-        • `/goose arsenal` · Check your current special ammo stash and expiry timers\n\
-        • `/goose me` · View your personal Goose stats, Nemesis count, and Champion crowns\n\
-        • `/goose history` · Browse past server rampages\n\n\
-        **Chaos Levels** *(Feeding is collaborative!)*\n\
-        🪿 **Normal** (0–2 feeds) → ⚡ **Energized** (3–7) → 🔥 **Rampage** (8–14) → ✨ **LEGENDARY** (15+)\n\
-        At **✨ LEGENDARY**, the goose becomes *more generous* (35% Gifts · 30% Blessings · 30% Splats · 5% Honks)!\n\n\
-        **72-Hour Goose Ammo Types**\n\
-        • 💣 **Splat Grenade** · Splats up to 3 targets at once (`target`, `target2`, `target3`)\n\
-        • ✨ **Golden Goose Tomato** · Awards **+10 XP** to both thrower and target\n\
-        • 🪃 **Boomerang Tomato** · Reusable up to 3 throws\n\
-        • 🥷 **Stealth Tomato** · Truly anonymous channel splat\n\
-        • 🎺 **The Honkinator** · Unleashes a loud cosmetic HONK at someone\n\n\
-        **Cozy & Privacy Protections**\n\
-        • **🌿 Basil-Only** players are shielded from Goose splats and offensive ammo while staying eligible for Gifts, Blessings, and Honks.\n\
-        • Members opted out via `/privacy opt-out` (`game_participation`) are fully excluded.";
+    let (feed_cd_secs, expiry_hrs) = match ctx.guild_id() {
+        Some(gid) => match db::goose::get_settings(&ctx.data().pool, gid.get()).await {
+            Ok(s) => (s.feed_cooldown_seconds, s.ammo_expiry_hours.max(1)),
+            Err(_) => (DEFAULT_FEED_COOLDOWN_SECONDS, DEFAULT_AMMO_EXPIRY_HOURS),
+        },
+        None => (DEFAULT_FEED_COOLDOWN_SECONDS, DEFAULT_AMMO_EXPIRY_HOURS),
+    };
+    let feed_cd_label = format_cooldown_short(feed_cd_secs);
+
+    let body = format!(
+        "A mischievous royal goose occasionally waddles into the server during Tomato Game play (**`/tomato`**, **`/basil`**, or **`/caprese`**) and unleashes 2–6 hours of collaborative chaos!\n\n\
+         **What You Can Do**\n\
+         • `/goose status` · See the active goose, chaos progress, countdown, and Watch Thread\n\
+         • `/goose feed` · Feed the goose ({feed_cd_label} cooldown) to extend its stay, escalate chaos, and join the **Goose Crew**\n\
+         • `/goose use` · Fire {expiry_hrs}-hour Goose Ammo earned from rampages\n\
+         • `/goose arsenal` · Check your current special ammo stash and expiry timers\n\
+         • `/goose me` · View your personal Goose stats, Nemesis count, and Champion crowns\n\
+         • `/goose history` · Browse past server rampages\n\n\
+         **Chaos Levels** *(Feeding is collaborative!)*\n\
+         🪿 **Normal** (0–2 feeds) → ⚡ **Energized** (3–7) → 🔥 **Rampage** (8–14) → ✨ **LEGENDARY** (15+)\n\
+         At **✨ LEGENDARY**, the goose becomes *more generous* (35% Gifts · 30% Blessings · 30% Splats · 5% Honks)!\n\n\
+         **{expiry_hrs}-Hour Goose Ammo Types**\n\
+         • 💣 **Splat Grenade** · Splats up to 3 targets at once (`target`, `target2`, `target3`)\n\
+         • ✨ **Golden Goose Tomato** · Awards **+10 XP** to both thrower and target\n\
+         • 🪃 **Boomerang Tomato** · Reusable up to 3 throws\n\
+         • 🥷 **Stealth Tomato** · Truly anonymous channel splat\n\
+         • 🎺 **The Honkinator** · Unleashes a loud cosmetic HONK at someone\n\n\
+         **Cozy & Privacy Protections**\n\
+         • **🌿 Basil-Only** players are shielded from Goose splats and offensive ammo while staying eligible for Gifts, Blessings, and Honks.\n\
+         • Members opted out via `/privacy opt-out` (`game_participation`) are fully excluded."
+    );
 
     let card = vec![container(
         Color::from_rgb(139, 92, 246),
         vec![
             text("## 🪿 What Is the Goose Chaos Event?"),
             divider(),
-            text(safe_v2_text(body, 3_600)),
-            text(
-                "-# When a rampage ends, The Goose Gazette crowns the server's Nemesis & Champion Feeder and drops 72h ammo to the Goose Crew!",
-            ),
+            text(safe_v2_text(&body, 3_600)),
+            text(format!(
+                "-# When a rampage ends, The Goose Gazette crowns the server's Nemesis & Champion Feeder and drops {expiry_hrs}h ammo to the Goose Crew!"
+            )),
         ],
     )];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
@@ -193,9 +204,27 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     let active = db::goose::get_active_rampage(&ctx.data().pool, guild_id).await?;
     match active {
+        Some(rampage) if rampage.is_expired(Utc::now()) => {
+            ctx.defer_ephemeral().await?;
+            let card = vec![container(
+                Color::GOLD,
+                vec![
+                    text(format!("## 🪿 {} Is Wrapping Up!", rampage.goose_name)),
+                    divider(),
+                    text(
+                        "The rampage has just finished and **The Goose Gazette** is going to press — check the Goose channel in a moment for the final recap and Goose Crew ammo drops!",
+                    ),
+                ],
+            )];
+            send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        }
         Some(rampage) => {
             ctx.defer().await?;
-            let card = render_status_card(&rampage);
+            let card = render_status_card(
+                &rampage,
+                settings.feed_cooldown_seconds,
+                settings.ammo_expiry_hours,
+            );
             send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         }
         None => {
@@ -365,6 +394,25 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await?;
         return Ok(());
     }
+    if let Some(ready_unix) = db::goose::get_user_feed_cooldown_ready_unix(
+        pool,
+        active.id,
+        uid,
+        settings.feed_cooldown_seconds,
+        now,
+    )
+    .await?
+    {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(format!(
+                    "⏳ The goose is still chewing your last snack! You can feed again <t:{ready_unix}:R>."
+                ))
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
 
     // Defer BEFORE the DB write transaction so slow DB load never causes a 3s interaction timeout.
     ctx.defer().await?;
@@ -404,6 +452,11 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
         .unwrap_or_else(|| outcome.new_expires_at.clone());
     let ext_line = if outcome.capped_at_max && outcome.actual_added_minutes == 0 {
         "⏱️ Rampage is already at its maximum duration cap!".to_string()
+    } else if outcome.capped_at_max {
+        format!(
+            "⏱️ **+{}** added *(max cap reached · rampage now ends {expires_ts})*",
+            format_duration_minutes(outcome.actual_added_minutes.max(1))
+        )
     } else {
         format!(
             "⏱️ **+{}** added *(rampage now ends {expires_ts})*",
@@ -439,9 +492,10 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
                 outcome.chaos_level.label(),
                 render_chaos_progress_line(outcome.chaos_level, outcome.total_feedings),
             )),
-            text(
-                "-# You're on the Goose Crew for this rampage and will earn a 72h special ammo drop when the goose departs!",
-            ),
+            text(format!(
+                "-# You're on the Goose Crew for this rampage and will earn a {}h special ammo drop when the goose departs!",
+                settings.ammo_expiry_hours.max(1)
+            )),
         ],
     )];
 
@@ -652,12 +706,25 @@ pub async fn use_ammo(
         }
     }
 
-    // For StealthTomato, enforce `#waiting-room` exclusion + caller & bot posting permissions
-    // BEFORE deferring or consuming ammo so read-only channels can never be spammed.
+    // Block Goose ammo inside the waiting room for all ammo types.
+    if ctx.data().config.approval_waiting_room_channel_id == Some(ctx.channel_id().get()) {
+        return reject_use_ammo(ctx, "Goose ammo can't be fired in the waiting room.").await;
+    }
+
+    // For StealthTomato, enforce caller & bot posting permissions BEFORE deferring or consuming
+    // ammo so read-only channels can never be spammed.
     if ammo_type == GooseAmmoType::StealthTomato
         && let Err(reason) = check_stealth_tomato_channel_permissions(ctx, guild_id).await
     {
         return reject_use_ammo(ctx, reason).await;
+    }
+
+    // Fast read-only stock/expiry pre-check BEFORE publicly deferring so missing/expired rejections
+    // remain cleanly ephemeral (`consume_ammo` still enforces stock atomically).
+    if let Err(err) =
+        db::goose::check_ammo_available(pool, guild_id, actor_id.get(), ammo_type, Utc::now()).await
+    {
+        return reject_use_ammo(ctx, err.user_message()).await;
     }
 
     // Defer BEFORE the atomic DB write (`consume_ammo`) so slow DB load never times out the token.
@@ -695,7 +762,10 @@ pub async fn use_ammo(
     let actor_name = invoker_display_name(ctx).await;
     let remaining_note = match (consumed.remaining_quantity, consumed.remaining_uses) {
         (q, Some(uses)) if q > 0 => {
-            format!("🪃 Returned to your bag! **{uses} uses left** on this boomerang (×{q} owned).")
+            let use_word = if uses == 1 { "use" } else { "uses" };
+            format!(
+                "🪃 Returned to your bag! **{uses} {use_word} left** on this boomerang (×{q} owned)."
+            )
         }
         (q, None) if q > 0 => format!("Remaining in arsenal: **×{q}**."),
         _ => "That was your last one!".to_string(),
@@ -924,12 +994,18 @@ pub async fn arsenal(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     ctx.defer_ephemeral().await?;
     let now = Utc::now();
+    let expiry_hrs = db::goose::get_settings(&ctx.data().pool, guild_id)
+        .await
+        .map(|s| s.ammo_expiry_hours.max(1))
+        .unwrap_or(DEFAULT_AMMO_EXPIRY_HOURS);
     let items =
         db::goose::list_player_arsenal(&ctx.data().pool, guild_id, ctx.author().id.get(), now)
             .await?;
 
     let body = if items.is_empty() {
-        "Your Goose Arsenal is empty right now!\n\nFeed an active goose with `/goose feed` to join the **Goose Crew** (earning a 72h ammo drop at the end of the rampage) or chat while a goose is loose for random Gift drops!".to_string()
+        format!(
+            "Your Goose Arsenal is empty right now!\n\nFeed an active goose with `/goose feed` to join the **Goose Crew** (earning a {expiry_hrs}h ammo drop at the end of the rampage) or chat while a goose is loose for random Gift drops!"
+        )
     } else {
         let mut lines = Vec::new();
         for item in &items {
@@ -938,7 +1014,7 @@ pub async fn arsenal(ctx: BotContext<'_>) -> Result<(), BotError> {
             };
             let uses_str = item
                 .remaining_uses
-                .map(|u| format!(" *({u} uses left)*"))
+                .map(|u| format!(" *({u} {} left)*", if u == 1 { "use" } else { "uses" }))
                 .unwrap_or_default();
             let (exp_str, soon_badge) = match parse_utc_iso(&item.expires_at) {
                 Some(dt) => {
@@ -969,7 +1045,9 @@ pub async fn arsenal(ctx: BotContext<'_>) -> Result<(), BotError> {
             text("## 🪿 Your Goose Arsenal"),
             divider(),
             text(safe_v2_text(&body, 3_400)),
-            text("-# Fire any item with `/goose use` · Unused Goose ammo expires after 72 hours."),
+            text(format!(
+                "-# Fire any item with `/goose use` · Unused Goose ammo expires after {expiry_hrs} hours."
+            )),
         ],
     )];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;

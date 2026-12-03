@@ -16,11 +16,13 @@ use wlm_discord_bot::db;
 use wlm_discord_bot::db::goose::{
     BOOMERANG_MAX_USES, GooseAmmoType, GooseChaosLevel, GooseError, GooseRandomActionType,
     GooseSpawnSource, UpdateGooseSettings, apply_new_member_bonus, attach_broadcast_targets,
-    cleanup_expired_arsenal, compute_player_stats, consume_ammo, create_rampage, feed_goose,
-    finalize_rampage, force_clear_stuck_rampage, get_active_rampage, get_rampage_webhook,
-    get_settings, grant_ammo, increment_end_failure, list_player_arsenal, list_rampage_actions,
-    list_rampage_history, list_recent_activity_candidates, record_activity_and_check_recharge,
-    record_random_action, render_goose_gazette_markdown, upsert_settings,
+    check_ammo_available, cleanup_expired_arsenal, clear_user_activity, compute_player_stats,
+    consume_ammo, create_rampage, feed_goose, feed_goose_for_rampage, finalize_rampage,
+    force_clear_stuck_rampage, get_active_rampage, get_rampage_webhook, get_settings,
+    get_user_feed_cooldown_ready_unix, grant_ammo, increment_end_failure, list_player_arsenal,
+    list_rampage_actions, list_rampage_history, list_recent_activity_candidates,
+    record_activity_and_check_recharge, record_random_action, render_goose_gazette_markdown,
+    upsert_settings,
 };
 use wlm_discord_bot::state::AppState;
 
@@ -993,4 +995,200 @@ async fn goose_hardening_recharge_dedup_scoping_atomic_settings_and_api_validati
     )
     .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn goose_feed_button_guard_prechecks_candidates_cleanup_and_paused_spawn() {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let app = build_router(state.clone());
+    let settings = get_settings(&pool, GUILD_ID).await.unwrap();
+    let t0 = Utc::now();
+
+    // 1. Create rampage #1, verify feed_goose_for_rampage accepts matching ID and rejects stale IDs.
+    let r1 = create_rampage(
+        &pool,
+        GUILD_ID,
+        "Lady Tabitha the Chaotic",
+        USER_A,
+        GooseSpawnSource::TomatoThrow,
+        Some(CHANNEL_ID),
+        &settings,
+        t0,
+        0.5,
+    )
+    .await
+    .unwrap();
+
+    let wrong = feed_goose_for_rampage(
+        &pool,
+        GUILD_ID,
+        r1.id + 999,
+        USER_A,
+        Some(CHANNEL_ID),
+        &settings,
+        t0,
+    )
+    .await;
+    assert!(matches!(wrong, Err(GooseError::NotFound(_))));
+
+    // No cooldown before first feed.
+    assert!(
+        get_user_feed_cooldown_ready_unix(&pool, r1.id, USER_A, settings.feed_cooldown_seconds, t0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let ok = feed_goose_for_rampage(
+        &pool,
+        GUILD_ID,
+        r1.id,
+        USER_A,
+        Some(CHANNEL_ID),
+        &settings,
+        t0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.rampage_id, r1.id);
+    assert_eq!(ok.total_feedings, 1);
+
+    // Cooldown pre-check returns Some(ready_unix) during cooldown and None once elapsed.
+    assert!(
+        get_user_feed_cooldown_ready_unix(
+            &pool,
+            r1.id,
+            USER_A,
+            settings.feed_cooldown_seconds,
+            t0 + Duration::seconds(10),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        get_user_feed_cooldown_ready_unix(
+            &pool,
+            r1.id,
+            USER_A,
+            settings.feed_cooldown_seconds,
+            t0 + Duration::seconds(settings.feed_cooldown_seconds + 5),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // 2. Feeders are always merged into activity candidates even when another chatter exists,
+    //    and clear_user_activity removes departed/banned members immediately.
+    record_activity_and_check_recharge(&pool, GUILD_ID, USER_B, &settings, t0)
+        .await
+        .unwrap();
+    let candidates = list_recent_activity_candidates(&pool, GUILD_ID, r1.id, t0)
+        .await
+        .unwrap();
+    assert!(candidates.contains(&USER_A), "feeder should be included");
+    assert!(candidates.contains(&USER_B), "chatter should be included");
+
+    let cleared = clear_user_activity(&pool, GUILD_ID, USER_B).await.unwrap();
+    assert_eq!(cleared, 1);
+    let after_clear = list_recent_activity_candidates(&pool, GUILD_ID, r1.id, t0)
+        .await
+        .unwrap();
+    assert!(after_clear.contains(&USER_A));
+    assert!(!after_clear.contains(&USER_B));
+
+    // Finalize r1 and spawn r2; stale button from r1 is atomically rejected against r2.
+    finalize_rampage(&pool, GUILD_ID, "force_ended", t0 + Duration::minutes(5))
+        .await
+        .unwrap();
+    let r2 = create_rampage(
+        &pool,
+        GUILD_ID,
+        "Lord Mortimer the Flamboyant",
+        USER_B,
+        GooseSpawnSource::Basil,
+        Some(CHANNEL_ID),
+        &settings,
+        t0 + Duration::minutes(6),
+        0.5,
+    )
+    .await
+    .unwrap();
+    let stale_against_r2 = feed_goose_for_rampage(
+        &pool,
+        GUILD_ID,
+        r1.id,
+        USER_C,
+        Some(CHANNEL_ID),
+        &settings,
+        t0 + Duration::minutes(7),
+    )
+    .await;
+    assert!(matches!(stale_against_r2, Err(GooseError::NotFound(_))));
+    assert_ne!(r1.id, r2.id);
+
+    finalize_rampage(&pool, GUILD_ID, "force_ended", t0 + Duration::minutes(8))
+        .await
+        .unwrap();
+
+    // 3. Read-only ammo pre-check distinguishes missing, valid, and expired ammo cleanly.
+    assert!(matches!(
+        check_ammo_available(&pool, GUILD_ID, USER_C, GooseAmmoType::SplatGrenade, t0).await,
+        Err(GooseError::NoAmmo(_))
+    ));
+    grant_ammo(
+        &pool,
+        GUILD_ID,
+        USER_C,
+        GooseAmmoType::SplatGrenade,
+        1,
+        None,
+        24,
+        t0,
+    )
+    .await
+    .unwrap();
+    assert!(
+        check_ammo_available(&pool, GUILD_ID, USER_C, GooseAmmoType::SplatGrenade, t0)
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        check_ammo_available(
+            &pool,
+            GUILD_ID,
+            USER_C,
+            GooseAmmoType::SplatGrenade,
+            t0 + Duration::hours(25),
+        )
+        .await,
+        Err(GooseError::AmmoExpired(_))
+    ));
+
+    // 4. Force-spawn via API is blocked while Goose Chaos Events are paused (`enabled = false`).
+    let admin_cookie =
+        create_signed_session_cookie(&state, "admin-goose-paused", ADMIN_ID, true, true, true)
+            .await;
+    let (st, body) = send_req(
+        &app,
+        Method::PUT,
+        "/api/goose/settings",
+        Some(&admin_cookie),
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/goose/force-spawn",
+        Some(&admin_cookie),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert!(get_active_rampage(&pool, GUILD_ID).await.unwrap().is_none());
 }
