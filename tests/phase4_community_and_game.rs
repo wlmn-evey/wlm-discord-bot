@@ -171,21 +171,22 @@ async fn level_role_rewards_crud_range_and_xp_rank_gaps() {
 #[tokio::test]
 async fn tomato_item_gifting_enforces_inventory_and_umbrella_cap() {
     let pool = test_pool().await;
+    let scope = "guild:100";
     let sender = 2001u64;
     let recipient = 2002u64;
 
-    db::tomato::add_to_inventory(&pool, sender, "Spicy Tomato", 3)
+    db::tomato::add_to_inventory(&pool, scope, sender, "Spicy Tomato", 3)
         .await
         .unwrap();
-    db::tomato::add_to_inventory(&pool, sender, ITEM_TOMATO_UMBRELLA, 2)
+    db::tomato::add_to_inventory(&pool, scope, sender, ITEM_TOMATO_UMBRELLA, 2)
         .await
         .unwrap();
-    db::tomato::add_to_inventory(&pool, recipient, ITEM_TOMATO_UMBRELLA, 2)
+    db::tomato::add_to_inventory(&pool, scope, recipient, ITEM_TOMATO_UMBRELLA, 2)
         .await
         .unwrap();
 
     // Transfer 2 Spicy Tomatoes cleanly
-    let ok = db::tomato::transfer_item(&pool, sender, recipient, "Spicy Tomato", 2, None)
+    let ok = db::tomato::transfer_item(&pool, scope, sender, recipient, "Spicy Tomato", 2, None)
         .await
         .unwrap();
     assert_eq!(
@@ -197,7 +198,7 @@ async fn tomato_item_gifting_enforces_inventory_and_umbrella_cap() {
     );
 
     // Overdraft rejected cleanly
-    let oob = db::tomato::transfer_item(&pool, sender, recipient, "Spicy Tomato", 5, None)
+    let oob = db::tomato::transfer_item(&pool, scope, sender, recipient, "Spicy Tomato", 5, None)
         .await
         .unwrap();
     assert_eq!(
@@ -206,10 +207,17 @@ async fn tomato_item_gifting_enforces_inventory_and_umbrella_cap() {
     );
 
     // Umbrella cap (max 3) rejects sending 2 umbrellas to recipient holding 2
-    let capped =
-        db::tomato::transfer_item(&pool, sender, recipient, ITEM_TOMATO_UMBRELLA, 2, Some(3))
-            .await
-            .unwrap();
+    let capped = db::tomato::transfer_item(
+        &pool,
+        scope,
+        sender,
+        recipient,
+        ITEM_TOMATO_UMBRELLA,
+        2,
+        Some(3),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         capped,
         ItemTransferResult::RecipientCapReached {
@@ -219,10 +227,17 @@ async fn tomato_item_gifting_enforces_inventory_and_umbrella_cap() {
     );
 
     // Sending 1 umbrella succeeds (2 + 1 == 3)
-    let ok_umb =
-        db::tomato::transfer_item(&pool, sender, recipient, ITEM_TOMATO_UMBRELLA, 1, Some(3))
-            .await
-            .unwrap();
+    let ok_umb = db::tomato::transfer_item(
+        &pool,
+        scope,
+        sender,
+        recipient,
+        ITEM_TOMATO_UMBRELLA,
+        1,
+        Some(3),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         ok_umb,
         ItemTransferResult::Transferred {
@@ -235,69 +250,73 @@ async fn tomato_item_gifting_enforces_inventory_and_umbrella_cap() {
 #[tokio::test]
 async fn tomato_fastest_reflex_and_duel_wins_leaderboards() {
     let pool = test_pool().await;
+    let guild_id = 100u64;
+    let scope = "guild:100";
 
     // Record perfect catches with different reaction times (lower ms is better!)
-    db::tomato::record_perfect_catch(&pool, 9001, 3001, "Regular Tomato", 950)
+    db::tomato::record_perfect_catch(&pool, scope, 9001, 3001, "Regular Tomato", 950)
         .await
         .unwrap();
-    db::tomato::record_perfect_catch(&pool, 9001, 3002, "Spicy Tomato", 320)
+    db::tomato::record_perfect_catch(&pool, scope, 9001, 3002, "Spicy Tomato", 320)
         .await
         .unwrap();
     // Unranked player (no perfect catch)
-    db::tomato::claim_starter_tomatoes(&pool, 3003)
+    db::tomato::claim_starter_tomatoes(&pool, scope, 3003)
         .await
         .unwrap();
 
-    let count = db::tomato::count_leaderboard_players(&pool, TomatoStatField::FastestReflex)
+    let count = db::tomato::count_leaderboard_players(&pool, scope, TomatoStatField::FastestReflex)
         .await
         .unwrap();
     assert_eq!(count, 2);
 
-    let board = db::tomato::get_leaderboard_page(&pool, TomatoStatField::FastestReflex, 10, 0)
-        .await
-        .unwrap();
+    let board =
+        db::tomato::get_leaderboard_page(&pool, scope, TomatoStatField::FastestReflex, 10, 0)
+            .await
+            .unwrap();
     assert_eq!(board.len(), 2);
     assert_eq!(board[0].user_id, 3002);
     assert_eq!(board[0].fastest_dodge_ms, Some(320));
     assert_eq!(board[1].user_id, 3001);
 
     assert_eq!(
-        db::tomato::get_user_rank(&pool, 3002, TomatoStatField::FastestReflex)
+        db::tomato::get_user_rank(&pool, scope, 3002, TomatoStatField::FastestReflex)
             .await
             .unwrap(),
         Some(1)
     );
     assert_eq!(
-        db::tomato::get_user_rank(&pool, 3001, TomatoStatField::FastestReflex)
+        db::tomato::get_user_rank(&pool, scope, 3001, TomatoStatField::FastestReflex)
             .await
             .unwrap(),
         Some(2)
     );
     assert_eq!(
-        db::tomato::get_user_rank(&pool, 3003, TomatoStatField::FastestReflex)
+        db::tomato::get_user_rank(&pool, scope, 3003, TomatoStatField::FastestReflex)
             .await
             .unwrap(),
         None
     );
 
     // DuelsWon leaderboard
-    db::tomato::increment_stat(&pool, 3001, TomatoStatField::DuelsWon, 4)
+    db::tomato::increment_stat(&pool, scope, 3001, TomatoStatField::DuelsWon, 4)
         .await
         .unwrap();
-    db::tomato::increment_stat(&pool, 3002, TomatoStatField::DuelsWon, 1)
+    db::tomato::increment_stat(&pool, scope, 3002, TomatoStatField::DuelsWon, 1)
         .await
         .unwrap();
-    let duel_board = db::tomato::get_leaderboard_page(&pool, TomatoStatField::DuelsWon, 10, 0)
-        .await
-        .unwrap();
+    let duel_board =
+        db::tomato::get_leaderboard_page(&pool, scope, TomatoStatField::DuelsWon, 10, 0)
+            .await
+            .unwrap();
     assert_eq!(duel_board[0].user_id, 3001);
     assert_eq!(duel_board[0].duels_won, 4);
 
     // Activity snapshots expose updated_at
-    db::activity::increment_message_count(&pool, 3001)
+    db::activity::increment_message_count(&pool, guild_id, 3001)
         .await
         .unwrap();
-    let snaps = db::activity::get_all_activity_snapshots(&pool)
+    let snaps = db::activity::get_all_activity_snapshots(&pool, guild_id)
         .await
         .unwrap();
     let s = snaps.get(&3001).expect("activity snapshot");
@@ -321,7 +340,10 @@ async fn levels_and_welcome_wagon_hardening_guards() {
         .await
         .unwrap();
     assert!(!second);
-    let stats = db::tomato::get_stats(&pool, uid).await.unwrap().unwrap();
+    let stats = db::tomato::get_stats(&pool, &format!("guild:{gid}"), uid)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stats.coins, 250);
 
     // 2. Non-positive xp_gain returns awarded: false and does not mutate XP

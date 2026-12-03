@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use poise::serenity_prelude as serenity;
 use serenity::Permissions;
 
-use crate::config::AppConfig;
+use crate::db::guilds::ResolvedGuildConfig;
 
 pub use super::role_guard::RoleRank;
 
@@ -192,7 +192,7 @@ pub fn analyze_role_order_capacity(
 /// (smaller values sit higher in Discord).
 fn recommended_tier_key(
     role: &RoleOrderInfo,
-    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
     splatted_role_id: Option<u64>,
     supporter_role_id: Option<u64>,
 ) -> (u8, Reverse<i64>, Reverse<RoleRank>) {
@@ -207,14 +207,10 @@ fn recommended_tier_key(
 
     let (tier, sub) = if role.permissions.administrator() {
         (0u8, 0i64)
-    } else if config.flag_moderator_role_ids.contains(&rid)
-        || role.permissions.intersects(mod_perms)
+    } else if gcfg.flag_moderator_role_ids.contains(&rid) || role.permissions.intersects(mod_perms)
     {
-        (
-            1u8,
-            i64::from(config.flag_moderator_role_ids.contains(&rid)),
-        )
-    } else if config.welcome_wagon_role_id == Some(rid) {
+        (1u8, i64::from(gcfg.flag_moderator_role_ids.contains(&rid)))
+    } else if gcfg.welcome_wagon_role_id == Some(rid) {
         (2u8, 0i64)
     } else if role.role_kind == "staff" {
         (2u8, -1i64)
@@ -230,11 +226,11 @@ fn recommended_tier_key(
         (5u8, 0i64)
     } else if supporter_role_id == Some(rid) || role.role_kind == "booster" {
         (6u8, i64::from(supporter_role_id == Some(rid)))
-    } else if config.approval_member_role_id == Some(rid) {
+    } else if gcfg.approval_member_role_id == Some(rid) {
         (8u8, 3i64)
-    } else if config.welcome_new_in_town_role_id == Some(rid) {
+    } else if gcfg.welcome_new_in_town_role_id == Some(rid) {
         (8u8, 2i64)
-    } else if config.approval_unapproved_role_id == Some(rid) {
+    } else if gcfg.approval_unapproved_role_id == Some(rid) {
         (8u8, 1i64)
     } else if role.role_kind == "onboarding" {
         (8u8, 0i64)
@@ -256,13 +252,13 @@ fn recommended_tier_key(
 /// 7. Onboarding roles (`@Member` -> `@New In Town` -> `@Unapproved`)
 pub fn compute_recommended_manageable_order(
     manageable_roles: &[RoleOrderInfo],
-    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
     splatted_role_id: Option<u64>,
     supporter_role_id: Option<u64>,
 ) -> Vec<u64> {
     let mut sorted: Vec<&RoleOrderInfo> =
         manageable_roles.iter().filter(|r| !r.is_everyone).collect();
-    sorted.sort_by_key(|r| recommended_tier_key(r, config, splatted_role_id, supporter_role_id));
+    sorted.sort_by_key(|r| recommended_tier_key(r, gcfg, splatted_role_id, supporter_role_id));
     sorted.into_iter().map(|r| r.id).collect()
 }
 
@@ -396,15 +392,53 @@ pub fn allocate_positions_for_order(
 mod tests {
     use super::*;
 
-    fn test_config() -> AppConfig {
-        let mut env = HashMap::new();
-        env.insert("GUILD_ID".into(), "100".into());
-        env.insert("FLAG_MODERATOR_ROLE_IDS".into(), "500".into());
-        env.insert("WELCOME_WAGON_ROLE_ID".into(), "450".into());
-        env.insert("APPROVAL_MEMBER_ROLE_ID".into(), "300".into());
-        env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "250".into());
-        env.insert("APPROVAL_UNAPPROVED_ROLE_ID".into(), "200".into());
-        AppConfig::from_map(&env)
+    fn test_guild_config() -> ResolvedGuildConfig {
+        ResolvedGuildConfig {
+            guild_id: 100,
+            guild_name: None,
+            icon_hash: None,
+            is_active: true,
+            is_primary: true,
+            setup_completed_at: None,
+            network_id: None,
+            network_slug: None,
+            network_name: None,
+            tomato_scope_key: "guild:100".to_string(),
+            privacy_scope_key: "guild:100".to_string(),
+            share_tomato_economy: false,
+            share_privacy_preferences: false,
+            share_givebutter_supporters: true,
+            approval_enabled: true,
+            approval_waiting_room_channel_id: None,
+            approval_unapproved_role_id: Some(200),
+            approval_member_role_id: Some(300),
+            pronoun_regex: crate::config::DEFAULT_PRONOUN_REGEX.to_string(),
+            pronoun_format_hint: None,
+            welcome_wagon_enabled: true,
+            welcome_wagon_role_id: Some(450),
+            welcome_new_in_town_role_id: Some(250),
+            welcome_wagon_report_channel_id: None,
+            welcome_celebration_channel_id: None,
+            welcome_graduation_threshold: 50,
+            flag_moderator_role_ids: HashSet::from([500]),
+            flag_notify_user_ids: Vec::new(),
+            mod_log_channel_id: None,
+            flag_alert_channel_id: None,
+            level_up_channel_id: None,
+            level_up_announcements: true,
+            level_up_overflow_only: false,
+            sam_excluded_channel_ids: HashSet::new(),
+            sam_excluded_category_ids: HashSet::new(),
+            sam_report_channel_id: None,
+            sam_digest_cadence: "off".to_string(),
+            xp_excluded_channel_ids: HashSet::new(),
+            xp_excluded_category_ids: HashSet::new(),
+            tomato_splatted_role_id: None,
+            tomato_splatted_role_disabled: false,
+            busy_mode: "balanced".to_string(),
+            busy_exempt_channel_ids: HashSet::new(),
+            busy_exempt_category_ids: HashSet::new(),
+        }
     }
 
     fn mk_role(
@@ -595,13 +629,13 @@ mod tests {
         assert!(cap.can_normalize_uniquely);
         assert!(cap.manageable_has_ties);
 
-        let cfg = test_config();
+        let gcfg = test_guild_config();
         let manageable_infos: Vec<RoleOrderInfo> = roles
             .iter()
             .filter(|r| cap.manageable_role_ids.contains(&r.id))
             .cloned()
             .collect();
-        let rec = compute_recommended_manageable_order(&manageable_infos, &cfg, Some(600), None);
+        let rec = compute_recommended_manageable_order(&manageable_infos, &gcfg, Some(600), None);
         assert_eq!(rec, vec![500, 450, 600, 300, 200]);
 
         let pos_map: HashMap<u64, i16> = roles.iter().map(|r| (r.id, r.position)).collect();
@@ -617,7 +651,7 @@ mod tests {
 
     #[test]
     fn recommended_order_places_staff_splatted_rewards_supporter_cosmetics_onboarding() {
-        let cfg = test_config();
+        let gcfg = test_guild_config();
         let roles = vec![
             mk_role(
                 200,
@@ -729,7 +763,7 @@ mod tests {
             ),
         ];
 
-        let rec = compute_recommended_manageable_order(&roles, &cfg, Some(600), Some(330));
+        let rec = compute_recommended_manageable_order(&roles, &gcfg, Some(600), Some(330));
         assert_eq!(
             rec,
             vec![

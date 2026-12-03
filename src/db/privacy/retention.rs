@@ -73,14 +73,15 @@ pub async fn run_retention_cleanup(
         let inserted: Option<(i64,)> = sqlx::query_as(
             r#"
             INSERT INTO dsr_compliance_archive (
-                original_dsr_id, user_id_hash, request_type, final_status,
+                guild_id, original_dsr_id, user_id_hash, request_type, final_status,
                 identity_verified, requested_at, completed_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT (original_dsr_id) DO NOTHING
             RETURNING id
             "#,
         )
+        .bind(row.guild_id)
         .bind(row.id)
         .bind(&user_hash)
         .bind(&row.request_type)
@@ -140,7 +141,10 @@ pub async fn run_retention_cleanup(
         report.dsrs_archived += 1;
     }
 
-    // 2. Anonymize lifted_by on lifted restrictions older than 365 days
+    // 2. Anonymize lifted_by on lifted restrictions older than 365 days within this guild's privacy scope
+    let privacy_scope = crate::db::networks::resolve_privacy_scope_key(pool, guild_id)
+        .await
+        .unwrap_or_else(|_| crate::db::networks::guild_scope_key(guild_id));
     let restriction_cutoff = (Utc::now() - Duration::days(365))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
@@ -148,10 +152,11 @@ pub async fn run_retention_cleanup(
         r#"
         UPDATE processing_restrictions
         SET lifted_by = NULL
-        WHERE lifted_at IS NOT NULL AND lifted_at < $1 AND lifted_by IS NOT NULL
+        WHERE scope_key = $2 AND lifted_at IS NOT NULL AND lifted_at < $1 AND lifted_by IS NOT NULL
         "#,
     )
     .bind(&restriction_cutoff)
+    .bind(&privacy_scope)
     .execute(pool)
     .await?
     .rows_affected() as i64;
@@ -164,10 +169,11 @@ pub async fn run_retention_cleanup(
         r#"
         UPDATE privacy_consents
         SET user_id = 0
-        WHERE revoked_at IS NOT NULL AND revoked_at < $1 AND user_id <> 0
+        WHERE scope_key = $2 AND revoked_at IS NOT NULL AND revoked_at < $1 AND user_id <> 0
         "#,
     )
     .bind(&consent_cutoff)
+    .bind(&privacy_scope)
     .execute(pool)
     .await?
     .rows_affected() as i64;

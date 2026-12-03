@@ -20,6 +20,7 @@ use crate::db::ask_mod::{
     self, AskModAttachment, AskModError, AskModSettingsRow, AskModThreadRow, NewAskModInquiry,
     NewAskModMessage,
 };
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 use crate::state::AppState;
 
@@ -44,18 +45,14 @@ pub fn auto_archive_duration_from_minutes(minutes: i64) -> AutoArchiveDuration {
 }
 
 /// Resolve the moderator role IDs to invite/ping into new Ask a Mod threads.
-/// Uses `ask_mod_settings.ping_role_ids` when configured, falling back to `FLAG_MODERATOR_ROLE_IDS`.
-pub fn resolve_ping_roles(state: &AppState, cfg: &AskModSettingsRow) -> Vec<RoleId> {
+/// Uses `ask_mod_settings.ping_role_ids` when configured, falling back to the guild's configured
+/// `flag_moderator_role_ids`.
+pub fn resolve_ping_roles(gcfg: &ResolvedGuildConfig, cfg: &AskModSettingsRow) -> Vec<RoleId> {
     let custom = cfg.parsed_ping_role_ids();
     let ids: Vec<u64> = if !custom.is_empty() {
         custom
     } else {
-        state
-            .config
-            .flag_moderator_role_ids
-            .iter()
-            .copied()
-            .collect()
+        gcfg.flag_moderator_role_ids.iter().copied().collect()
     };
     ids.into_iter().map(RoleId::new).collect()
 }
@@ -237,7 +234,8 @@ pub async fn open_ask_mod_inquiry(
     };
 
     // Post opening Components V2 card with member + mod role pings so mods are added & notified.
-    let ping_roles = resolve_ping_roles(state, &cfg);
+    let gcfg = state.guild_config(guild_id).await;
+    let ping_roles = resolve_ping_roles(&gcfg, &cfg);
     let role_mentions = ping_roles
         .iter()
         .map(|r| format!("<@&{}>", r.get()))
@@ -607,6 +605,23 @@ pub async fn apply_reopen_to_discord(
         .await;
 }
 
+fn resolve_cached_thread_guild_id(
+    cache: &serenity::Cache,
+    channel_id: u64,
+    state: &AppState,
+) -> Option<u64> {
+    cache.guilds().into_iter().find_map(|gid| {
+        let raw = gid.get();
+        if !state.is_guild_allowed(raw) {
+            return None;
+        }
+        cache
+            .guild(gid)
+            .is_some_and(|g| g.threads.iter().any(|t| t.id.get() == channel_id))
+            .then_some(raw)
+    })
+}
+
 /// Live message sync: record human messages posted directly inside any tracked Ask a Mod thread.
 pub async fn on_thread_message(ctx: &serenity::Context, msg: &Message, state: &AppState) {
     if msg.author.bot() {
@@ -615,10 +630,10 @@ pub async fn on_thread_message(ctx: &serenity::Context, msg: &Message, state: &A
     if !matches!(msg.kind, MessageType::Regular | MessageType::InlineReply) {
         return;
     }
-    let Some(guild_id) = msg.guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+    let Some(guild_id) = msg.guild_id.map(|g| g.get()) else {
         return;
     };
-    if state.config.guild_id != Some(guild_id) {
+    if !state.is_guild_allowed(guild_id) {
         return;
     }
 
@@ -633,6 +648,7 @@ pub async fn on_thread_message(ctx: &serenity::Context, msg: &Message, state: &A
     };
 
     let uid = msg.author.id;
+    let gcfg = state.guild_config(guild_id).await;
     let cached_member = ctx
         .cache
         .guild(gid)
@@ -644,13 +660,13 @@ pub async fn on_thread_message(ctx: &serenity::Context, msg: &Message, state: &A
 
     let (author_name, is_staff) = if let Some(member) = resolved_member {
         let staff = state.config.bot_owner_ids.contains(&uid.get())
-            || member_is_staff_moderator(&ctx.cache, gid, &member, state);
+            || member_is_staff_moderator(&ctx.cache, gid, &member, state, &gcfg);
         (member.display_name().to_string(), staff)
     } else {
         let partial_has_mod_role = msg.member.as_deref().is_some_and(|pm| {
             pm.roles
                 .iter()
-                .any(|r| state.config.flag_moderator_role_ids.contains(&r.get()))
+                .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get()))
         });
         let staff = state.config.bot_owner_ids.contains(&uid.get()) || partial_has_mod_role;
         let name = msg
@@ -703,10 +719,14 @@ pub async fn on_thread_message_update(ctx: &serenity::Context, msg: &Message, st
     if msg.author.bot() {
         return;
     }
-    let Some(guild_id) = msg.guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+    let Some(guild_id) = msg
+        .guild_id
+        .map(|g| g.get())
+        .or_else(|| resolve_cached_thread_guild_id(&ctx.cache, msg.channel_id.get(), state))
+    else {
         return;
     };
-    if state.config.guild_id != Some(guild_id) {
+    if !state.is_guild_allowed(guild_id) {
         return;
     }
     if is_known_non_thread_channel(&ctx.cache, GuildId::new(guild_id), msg.channel_id.get()) {
@@ -724,10 +744,16 @@ pub async fn on_thread_messages_deleted(
     deleted_ids: &[MessageId],
     state: &AppState,
 ) {
-    let Some(gid) = guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+    if deleted_ids.is_empty() {
+        return;
+    }
+    let Some(gid) = guild_id
+        .map(|g| g.get())
+        .or_else(|| resolve_cached_thread_guild_id(&ctx.cache, channel_id.get(), state))
+    else {
         return;
     };
-    if state.config.guild_id != Some(gid) || deleted_ids.is_empty() {
+    if !state.is_guild_allowed(gid) {
         return;
     }
     if is_known_non_thread_channel(&ctx.cache, GuildId::new(gid), channel_id.get()) {

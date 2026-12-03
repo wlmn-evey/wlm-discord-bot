@@ -128,16 +128,6 @@ fn map_automod_error(err: AutomodError) -> ApiError {
     }
 }
 
-fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
-    state.config.guild_id.ok_or_else(|| {
-        ApiError::with_code(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "guild_not_configured",
-            "GUILD_ID is not configured.",
-        )
-    })
-}
-
 // ── Automod Rules CRUD, Promotion & Live Dry-Run Tester ─────────────────────
 
 #[derive(Debug, Serialize)]
@@ -252,10 +242,10 @@ fn build_rule_input(payload: UpsertAutomodRuleRequest) -> Result<AutomodRuleInpu
 }
 
 pub async fn list_automod_rules(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
 ) -> Result<Json<AutomodRulesListResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let rows = automod::list_rules(&state.pool, gid)
         .await
         .map_err(map_automod_error)?;
@@ -269,7 +259,7 @@ pub async fn create_automod_rule(
     State(state): State<AppState>,
     Json(payload): Json<UpsertAutomodRuleRequest>,
 ) -> Result<(StatusCode, Json<AutomodRuleDto>), ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let input = build_rule_input(payload)?;
 
@@ -315,7 +305,7 @@ pub async fn update_automod_rule(
     Path(rule_id): Path<i64>,
     Json(payload): Json<UpsertAutomodRuleRequest>,
 ) -> Result<Json<AutomodRuleDto>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let input = build_rule_input(payload)?;
 
@@ -371,7 +361,7 @@ pub async fn delete_automod_rule(
     State(state): State<AppState>,
     Path(rule_id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let existing = automod::get_rule(&state.pool, gid, rule_id)
         .await
@@ -421,7 +411,7 @@ pub async fn promote_automod_rule(
     State(state): State<AppState>,
     Path(rule_id): Path<i64>,
 ) -> Result<Json<AutomodRuleDto>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
 
     let existing = automod::get_rule(&state.pool, gid, rule_id)
@@ -488,11 +478,11 @@ pub struct TestAutomodResponse {
 }
 
 pub async fn test_automod_rules(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Json(payload): Json<TestAutomodRequest>,
 ) -> Result<Json<TestAutomodResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     if payload.content.chars().count() > MAX_TEST_AUTOMOD_CONTENT_CHARS {
         return Err(ApiError::with_code(
             StatusCode::BAD_REQUEST,
@@ -556,10 +546,10 @@ pub struct UpsertEscalationTierRequest {
 }
 
 pub async fn list_escalation_tiers_api(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
 ) -> Result<Json<EscalationTiersListResponse>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let tiers = automod::list_escalation_tiers(&state.pool, gid)
         .await
         .map_err(map_automod_error)?;
@@ -571,7 +561,7 @@ pub async fn create_escalation_tier_api(
     State(state): State<AppState>,
     Json(payload): Json<UpsertEscalationTierRequest>,
 ) -> Result<(StatusCode, Json<EscalationTierRow>), ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let row = automod::create_escalation_tier(
         &state.pool,
@@ -616,7 +606,7 @@ pub async fn update_escalation_tier_api(
     Path(tier_id): Path<i64>,
     Json(payload): Json<UpsertEscalationTierRequest>,
 ) -> Result<Json<EscalationTierRow>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let row = automod::update_escalation_tier(
         &state.pool,
@@ -661,7 +651,7 @@ pub async fn delete_escalation_tier_api(
     State(state): State<AppState>,
     Path(tier_id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let deleted = automod::delete_escalation_tier(&state.pool, gid, tier_id)
         .await
@@ -689,11 +679,11 @@ pub async fn delete_escalation_tier_api(
 }
 
 pub async fn get_user_escalation_preview(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(user_id_str): Path<String>,
 ) -> Result<Json<MemberEscalationSummary>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let uid = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?
         .get();
@@ -726,10 +716,10 @@ pub struct DeactivateRaidModeRequest {
 }
 
 pub async fn get_raid_mode_api(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
 ) -> Result<Json<RaidModeRow>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     // Opportunistically expire if overdue before returning live state.
     let _ = automod::expire_raid_mode_if_due(&state.pool, gid).await;
     let row = automod::get_raid_mode(&state.pool, gid)
@@ -743,7 +733,7 @@ pub async fn activate_raid_mode_api(
     State(state): State<AppState>,
     Json(payload): Json<ActivateRaidModeRequest>,
 ) -> Result<Json<RaidModeRow>, ApiError> {
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let updated = automod::activate_raid_mode(
         &state.pool,
@@ -809,7 +799,7 @@ pub async fn deactivate_raid_mode_api(
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid JSON body."))?
     };
 
-    let gid = require_guild_id(&state)?;
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let updated = automod::deactivate_raid_mode(&state.pool, gid)
         .await

@@ -164,11 +164,12 @@ pub async fn ctx_quick_warn(ctx: BotContext<'_>, user: User) -> Result<(), BotEr
         return Ok(());
     }
     let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
     let Some(actor) =
         resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
             .await
             .filter(|_| modal_sub.guild_id == Some(guild_id))
-            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
     else {
         reply_modal_ephemeral(
             ctx.http(),
@@ -231,11 +232,12 @@ pub async fn ctx_add_staff_note(ctx: BotContext<'_>, user: User) -> Result<(), B
         return Ok(());
     }
     let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
     let Some(actor) =
         resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
             .await
             .filter(|_| modal_sub.guild_id == Some(guild_id))
-            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
     else {
         reply_modal_ephemeral(
             ctx.http(),
@@ -386,11 +388,12 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
     }
 
     let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
     let Some(actor) =
         resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
             .await
             .filter(|_| modal_sub.guild_id == Some(guild_id))
-            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
     else {
         reply_modal_ephemeral(
             ctx.http(),

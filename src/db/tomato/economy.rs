@@ -45,26 +45,39 @@ pub struct ActivityMilestoneProgress {
     pub basil_only: bool,
 }
 
-/// Read-only lookup of a user's `tomato_stats` row (returns `None` if user hasn't played yet).
-pub async fn get_stats(pool: &PgPool, user_id: u64) -> sqlx::Result<Option<TomatoStats>> {
+/// Read-only lookup of a user's `tomato_stats` row in `scope_key`.
+pub async fn get_stats(
+    pool: &PgPool,
+    scope_key: &str,
+    user_id: u64,
+) -> sqlx::Result<Option<TomatoStats>> {
     sqlx::query_as(SELECT_STATS_BY_USER_SQL)
+        .bind(scope_key)
         .bind(user_id as i64)
         .fetch_optional(pool)
         .await
 }
 
-/// Fetch or create a user's `tomato_stats` row.
-pub async fn get_or_create_stats(pool: &PgPool, user_id: u64) -> sqlx::Result<TomatoStats> {
-    ensure_stats_row(pool, user_id).await?;
-    get_stats(pool, user_id)
+/// Fetch or create a user's `tomato_stats` row in `scope_key`.
+pub async fn get_or_create_stats(
+    pool: &PgPool,
+    scope_key: &str,
+    user_id: u64,
+) -> sqlx::Result<TomatoStats> {
+    ensure_stats_row(pool, scope_key, user_id).await?;
+    get_stats(pool, scope_key, user_id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)
 }
 
-/// Atomically claim the starter pack (5 Regular Tomatoes + 2 Fresh Basil + 50 Coins, once per user).
-pub async fn claim_starter_tomatoes(pool: &PgPool, user_id: u64) -> sqlx::Result<bool> {
+/// Atomically claim the starter pack (5 Regular Tomatoes + 2 Fresh Basil + 50 Coins, once per scope).
+pub async fn claim_starter_tomatoes(
+    pool: &PgPool,
+    scope_key: &str,
+    user_id: u64,
+) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
     let updated = sqlx::query(
         r#"
@@ -72,11 +85,12 @@ pub async fn claim_starter_tomatoes(pool: &PgPool, user_id: u64) -> sqlx::Result
         SET claimed_starter = TRUE,
             coins = LEAST(coins + $1, $2),
             updated_at = utc_now_iso()
-        WHERE user_id = $3 AND claimed_starter = FALSE
+        WHERE scope_key = $3 AND user_id = $4 AND claimed_starter = FALSE
         "#,
     )
     .bind(STARTER_COINS)
     .bind(MAX_TOMATO_COINS)
+    .bind(scope_key)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -86,8 +100,8 @@ pub async fn claim_starter_tomatoes(pool: &PgPool, user_id: u64) -> sqlx::Result
         return Ok(false);
     }
 
-    add_to_inventory_tx(&mut tx, user_id, "Regular Tomato", 5).await?;
-    add_to_inventory_tx(&mut tx, user_id, ITEM_FRESH_BASIL, 2).await?;
+    add_to_inventory_tx(&mut tx, scope_key, user_id, "Regular Tomato", 5).await?;
+    add_to_inventory_tx(&mut tx, scope_key, user_id, ITEM_FRESH_BASIL, 2).await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -95,22 +109,24 @@ pub async fn claim_starter_tomatoes(pool: &PgPool, user_id: u64) -> sqlx::Result
 /// Atomically check the 22-hour cooldown and grant base coins + daily streak bonus.
 pub async fn process_daily_claim(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     base_reward_coins: i64,
     now: DateTime<Utc>,
 ) -> sqlx::Result<DailyClaimResult> {
-    process_daily_claim_with_bonus(pool, user_id, base_reward_coins, now, 0.25).await
+    process_daily_claim_with_bonus(pool, scope_key, user_id, base_reward_coins, now, 0.25).await
 }
 
 pub async fn process_daily_claim_with_bonus(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     base_reward_coins: i64,
     now: DateTime<Utc>,
     weekly_bonus_roll: f64,
 ) -> sqlx::Result<DailyClaimResult> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
     let (last_claim, current_coins, prev_streak, prev_best, prev_pity): (
         Option<String>,
@@ -119,8 +135,9 @@ pub async fn process_daily_claim_with_bonus(
         i64,
         i64,
     ) = sqlx::query_as(
-        "SELECT last_daily_claim, coins, daily_streak, best_daily_streak, lootbox_pity FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
+        "SELECT last_daily_claim, coins, daily_streak, best_daily_streak, lootbox_pity FROM tomato_stats WHERE scope_key = $1 AND user_id = $2 FOR UPDATE",
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .fetch_one(&mut *tx)
     .await?;
@@ -162,13 +179,13 @@ pub async fn process_daily_claim_with_bonus(
 
     let (weekly_bonus_item, new_pity) = if next_streak % 7 == 0 {
         let (item, updated_pity) = roll_lootbox_with_pity(prev_pity, weekly_bonus_roll);
-        add_to_inventory_tx(&mut tx, user_id, item, 1).await?;
+        add_to_inventory_tx(&mut tx, scope_key, user_id, item, 1).await?;
         (Some(item), updated_pity)
     } else {
         (None, prev_pity)
     };
 
-    add_to_inventory_tx(&mut tx, user_id, ITEM_FRESH_BASIL, 1).await?;
+    add_to_inventory_tx(&mut tx, scope_key, user_id, ITEM_FRESH_BASIL, 1).await?;
 
     sqlx::query(
         r#"
@@ -179,7 +196,7 @@ pub async fn process_daily_claim_with_bonus(
             best_daily_streak = $4,
             lootbox_pity = $5,
             updated_at = utc_now_iso()
-        WHERE user_id = $6
+        WHERE scope_key = $6 AND user_id = $7
         "#,
     )
     .bind(new_balance)
@@ -187,6 +204,7 @@ pub async fn process_daily_claim_with_bonus(
     .bind(next_streak)
     .bind(best_streak)
     .bind(new_pity)
+    .bind(scope_key)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -205,6 +223,7 @@ pub async fn process_daily_claim_with_bonus(
 /// Atomically increment one of the whitelisted numeric stat columns.
 pub async fn increment_stat(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     field: TomatoStatField,
     delta: i64,
@@ -214,12 +233,11 @@ pub async fn increment_stat(
             "stat increment delta must be non-negative".into(),
         ));
     }
-    // Never overwrite a FastestReflex personal best with 0 ms (would drop the player from leaderboards).
     if field == TomatoStatField::FastestReflex && delta == 0 {
         return Ok(());
     }
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
     if field == TomatoStatField::Coins {
         sqlx::query(
@@ -227,17 +245,19 @@ pub async fn increment_stat(
             UPDATE tomato_stats
             SET coins = LEAST(coins + $1, $2),
                 updated_at = utc_now_iso()
-            WHERE user_id = $3
+            WHERE scope_key = $3 AND user_id = $4
             "#,
         )
         .bind(delta.min(MAX_TOMATO_COINS))
         .bind(MAX_TOMATO_COINS)
+        .bind(scope_key)
         .bind(user_id as i64)
         .execute(&mut *tx)
         .await?;
     } else {
         sqlx::query(field.increment_sql())
             .bind(delta)
+            .bind(scope_key)
             .bind(user_id as i64)
             .execute(&mut *tx)
             .await?;
@@ -250,15 +270,17 @@ pub async fn increment_stat(
 /// Increment `message_count` and evaluate/update the persisted `next_milestone`.
 pub async fn record_activity_message(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     next_gap: i64,
 ) -> sqlx::Result<ActivityMilestoneProgress> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
     let (opted_out, basil_only, prev_count): (bool, bool, i64) = sqlx::query_as(
-        "SELECT opted_out, basil_only, message_count FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
+        "SELECT opted_out, basil_only, message_count FROM tomato_stats WHERE scope_key = $1 AND user_id = $2 FOR UPDATE",
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .fetch_one(&mut *tx)
     .await?;
@@ -277,29 +299,36 @@ pub async fn record_activity_message(
         UPDATE tomato_stats
         SET message_count = message_count + 1,
             updated_at = utc_now_iso()
-        WHERE user_id = $1
+        WHERE scope_key = $1 AND user_id = $2
         RETURNING message_count, next_milestone
         "#,
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .fetch_one(&mut *tx)
     .await?;
 
     let reached_milestone = match milestone {
         None => {
-            sqlx::query("UPDATE tomato_stats SET next_milestone = $1 WHERE user_id = $2")
-                .bind(count + next_gap)
-                .bind(user_id as i64)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE tomato_stats SET next_milestone = $1 WHERE scope_key = $2 AND user_id = $3",
+            )
+            .bind(count + next_gap)
+            .bind(scope_key)
+            .bind(user_id as i64)
+            .execute(&mut *tx)
+            .await?;
             false
         }
         Some(target) if count >= target => {
-            sqlx::query("UPDATE tomato_stats SET next_milestone = $1 WHERE user_id = $2")
-                .bind(count + next_gap)
-                .bind(user_id as i64)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE tomato_stats SET next_milestone = $1 WHERE scope_key = $2 AND user_id = $3",
+            )
+            .bind(count + next_gap)
+            .bind(scope_key)
+            .bind(user_id as i64)
+            .execute(&mut *tx)
+            .await?;
             true
         }
         Some(_) => false,
@@ -315,37 +344,49 @@ pub async fn record_activity_message(
 
 pub async fn get_leaderboard(
     pool: &PgPool,
+    scope_key: &str,
     field: TomatoStatField,
     limit: i64,
 ) -> sqlx::Result<Vec<TomatoStats>> {
-    get_leaderboard_page(pool, field, limit, 0).await
+    get_leaderboard_page(pool, scope_key, field, limit, 0).await
 }
 
 pub async fn get_leaderboard_page(
     pool: &PgPool,
+    scope_key: &str,
     field: TomatoStatField,
     limit: i64,
     offset: i64,
 ) -> sqlx::Result<Vec<TomatoStats>> {
     sqlx::query_as(field.leaderboard_sql())
+        .bind(scope_key)
         .bind(limit.clamp(1, 100))
         .bind(offset.max(0))
         .fetch_all(pool)
         .await
 }
 
-pub async fn count_leaderboard_players(pool: &PgPool, field: TomatoStatField) -> sqlx::Result<i64> {
-    let (count,): (i64,) = sqlx::query_as(field.count_sql()).fetch_one(pool).await?;
+pub async fn count_leaderboard_players(
+    pool: &PgPool,
+    scope_key: &str,
+    field: TomatoStatField,
+) -> sqlx::Result<i64> {
+    let (count,): (i64,) = sqlx::query_as(field.count_sql())
+        .bind(scope_key)
+        .fetch_one(pool)
+        .await?;
     Ok(count)
 }
 
-/// 1-based leaderboard rank for a user on a given `TomatoStatField` (`None` if value is 0 or unranked).
+/// 1-based leaderboard rank for a user on a given `TomatoStatField` in `scope_key`.
 pub async fn get_user_rank(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     field: TomatoStatField,
 ) -> sqlx::Result<Option<i64>> {
     let Some((Some(val),)) = sqlx::query_as::<_, (Option<i64>,)>(field.select_value_sql())
+        .bind(scope_key)
         .bind(user_id as i64)
         .fetch_optional(pool)
         .await?
@@ -356,6 +397,7 @@ pub async fn get_user_rank(
         return Ok(None);
     }
     let (rank,): (i64,) = sqlx::query_as(field.rank_sql())
+        .bind(scope_key)
         .bind(val)
         .bind(user_id as i64)
         .fetch_one(pool)
@@ -363,38 +405,41 @@ pub async fn get_user_rank(
     Ok(Some(rank))
 }
 
-/// Atomically transfer Tomato Coins from `sender_id` to `recipient_id`.
+/// Atomically transfer Tomato Coins from `sender_id` to `recipient_id` within `scope_key`.
 pub async fn transfer_coins(
     pool: &PgPool,
+    scope_key: &str,
     sender_id: u64,
     recipient_id: u64,
     amount: i64,
 ) -> sqlx::Result<CoinTransferResult> {
     if amount <= 0 || sender_id == recipient_id {
-        let sender_balance = get_stats(pool, sender_id)
+        let sender_balance = get_stats(pool, scope_key, sender_id)
             .await?
             .map(|s| s.coins)
             .unwrap_or(0);
         return Ok(CoinTransferResult::InsufficientFunds { sender_balance });
     }
     let mut tx = pool.begin().await?;
-    ensure_and_lock_stats_rows(&mut tx, &[sender_id, recipient_id]).await?;
+    ensure_and_lock_stats_rows(&mut tx, scope_key, &[sender_id, recipient_id]).await?;
 
     let updated = sqlx::query(
         r#"
         UPDATE tomato_stats
         SET coins = coins - $1,
             updated_at = utc_now_iso()
-        WHERE user_id = $2 AND coins >= $1
+        WHERE scope_key = $2 AND user_id = $3 AND coins >= $1
         "#,
     )
     .bind(amount)
+    .bind(scope_key)
     .bind(sender_id as i64)
     .execute(&mut *tx)
     .await?;
 
     let (sender_balance,): (i64,) =
-        sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1")
+        sqlx::query_as("SELECT coins FROM tomato_stats WHERE scope_key = $1 AND user_id = $2")
+            .bind(scope_key)
             .bind(sender_id as i64)
             .fetch_one(&mut *tx)
             .await?;
@@ -409,12 +454,13 @@ pub async fn transfer_coins(
         UPDATE tomato_stats
         SET coins = LEAST(coins + $1, $2),
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE scope_key = $3 AND user_id = $4
         RETURNING coins
         "#,
     )
     .bind(amount.min(MAX_TOMATO_COINS))
     .bind(MAX_TOMATO_COINS)
+    .bind(scope_key)
     .bind(recipient_id as i64)
     .fetch_one(&mut *tx)
     .await?;
@@ -426,8 +472,11 @@ pub async fn transfer_coins(
     })
 }
 
-/// Aggregate summary of the Tomato Game economy for the dashboard.
-pub async fn get_economy_summary(pool: &PgPool) -> sqlx::Result<TomatoEconomySummary> {
+/// Aggregate summary of the Tomato Game economy for a scope.
+pub async fn get_economy_summary(
+    pool: &PgPool,
+    scope_key: &str,
+) -> sqlx::Result<TomatoEconomySummary> {
     sqlx::query_as(
         r#"
         SELECT
@@ -440,8 +489,10 @@ pub async fn get_economy_summary(pool: &PgPool) -> sqlx::Result<TomatoEconomySum
             COALESCE(SUM(perfect_catches), 0)::bigint AS total_perfect_catches,
             COALESCE(SUM(duels_won), 0)::bigint AS total_duels
         FROM tomato_stats
+        WHERE scope_key = $1
         "#,
     )
+    .bind(scope_key)
     .fetch_one(pool)
     .await
 }
@@ -464,18 +515,21 @@ pub struct CoinAdjustment {
 /// Atomically add/subtract, set, or reset a member's Tomato Coins balance (Admin).
 pub async fn admin_adjust_coins(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     mode: CoinAdjustMode,
     amount: i64,
 ) -> sqlx::Result<CoinAdjustment> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
-    let (old_coins,): (i64,) =
-        sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
-            .bind(user_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (old_coins,): (i64,) = sqlx::query_as(
+        "SELECT coins FROM tomato_stats WHERE scope_key = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(scope_key)
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let new_coins = match mode {
         CoinAdjustMode::Add => old_coins.saturating_add(amount).clamp(0, MAX_TOMATO_COINS),
@@ -488,10 +542,11 @@ pub async fn admin_adjust_coins(
         UPDATE tomato_stats
         SET coins = $1,
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE scope_key = $2 AND user_id = $3
         "#,
     )
     .bind(new_coins)
+    .bind(scope_key)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -506,15 +561,17 @@ pub async fn admin_adjust_coins(
 /// Clear a member's `/daily` cooldown so they can claim immediately (and optionally set their streak).
 pub async fn admin_reset_daily(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     restore_streak: Option<i64>,
 ) -> sqlx::Result<(i64, i64)> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
     let (prev_streak, prev_best): (i64, i64) = sqlx::query_as(
-        "SELECT daily_streak, best_daily_streak FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
+        "SELECT daily_streak, best_daily_streak FROM tomato_stats WHERE scope_key = $1 AND user_id = $2 FOR UPDATE",
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .fetch_one(&mut *tx)
     .await?;
@@ -523,9 +580,6 @@ pub async fn admin_reset_daily(
         .map(|s| s.clamp(0, 3_650))
         .unwrap_or(prev_streak);
     let next_best = prev_best.max(next_streak);
-    // If restoring a streak >= 1 while letting them claim immediately, set last_daily_claim to
-    // 23 hours ago (past the 22h cooldown, well inside the 48h grace window) so the next `/daily`
-    // increments their restored streak cleanly rather than resetting to 1!
     let next_last_claim: Option<String> = if next_streak > 0 {
         Some((Utc::now() - Duration::hours(DAILY_COOLDOWN_HOURS + 1)).to_rfc3339())
     } else {
@@ -539,12 +593,13 @@ pub async fn admin_reset_daily(
             daily_streak = $2,
             best_daily_streak = $3,
             updated_at = utc_now_iso()
-        WHERE user_id = $4
+        WHERE scope_key = $4 AND user_id = $5
         "#,
     )
     .bind(next_last_claim)
     .bind(next_streak)
     .bind(next_best)
+    .bind(scope_key)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -572,16 +627,30 @@ struct MemberTomatoBriefRow {
     splatted_until: Option<String>,
 }
 
-/// Bulk-load lightweight Tomato Game summary fields per user for the member directory.
+/// Bulk-load lightweight Tomato Game summary fields per user for a guild's member directory
+/// (wallet/stats from `scope_key`, active cosmetic splat from `tomato_splatted_states` for `guild_id`).
 pub async fn get_all_member_tomato_briefs(
     pool: &PgPool,
+    scope_key: &str,
+    guild_id: u64,
 ) -> sqlx::Result<HashMap<u64, MemberTomatoBrief>> {
     let rows: Vec<MemberTomatoBriefRow> = sqlx::query_as(
         r#"
-        SELECT user_id, coins, tomatoes_thrown, opted_out, basil_only, splatted_until
-        FROM tomato_stats
+        SELECT
+            t.user_id,
+            t.coins,
+            t.tomatoes_thrown,
+            t.opted_out,
+            t.basil_only,
+            s.splatted_until
+        FROM tomato_stats t
+        LEFT JOIN tomato_splatted_states s
+            ON s.guild_id = $2 AND s.user_id = t.user_id
+        WHERE t.scope_key = $1
         "#,
     )
+    .bind(scope_key)
+    .bind(guild_id as i64)
     .fetch_all(pool)
     .await?;
 

@@ -567,117 +567,117 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
                 _ = interval.tick() => {
-                    let Some(gid) = state.config.guild_id else {
-                        continue;
-                    };
                     let Some(handle) = state.discord_handle().await else {
                         continue;
                     };
-                    let due = match moderation_cases::list_due_temp_bans(&state.pool, gid).await {
-                        Ok(rows) => rows,
-                        Err(err) => {
-                            warn!(error = %err, "Temp-ban expiry check failed");
+                    let active_guilds = state.active_guild_ids().await;
+                    for gid in active_guilds {
+                        let due = match moderation_cases::list_due_temp_bans(&state.pool, gid).await {
+                            Ok(rows) => rows,
+                            Err(err) => {
+                                warn!(guild_id = gid, error = %err, "Temp-ban expiry check failed");
+                                continue;
+                            }
+                        };
+                        let _ = db::jobs::record_run(&state.pool, gid, JOB_TEMP_BAN_EXPIRY).await;
+                        if due.is_empty() {
                             continue;
                         }
-                    };
-                    let _ = db::jobs::record_run(&state.pool, JOB_TEMP_BAN_EXPIRY).await;
-                    if due.is_empty() {
-                        continue;
-                    }
-                    let guild_id = GuildId::new(gid);
-                    for tb in due {
-                        let Some(uid_nz) = from_db_id(tb.user_id) else {
-                            continue;
-                        };
-                        let uid = UserId::new(uid_nz.get());
-                        mark_bot_ban_event(&state, gid, uid.get(), false);
-                        match handle
-                            .http
-                            .remove_ban(guild_id, uid, Some("Temporary ban expired"))
-                            .await
-                        {
-                            Ok(()) => {
-                                let marked = moderation_cases::mark_temp_ban_lifted_by_id(
-                                    &state.pool,
-                                    gid,
-                                    tb.id,
-                                    "Temporary ban expired automatically",
-                                )
+                        let guild_id = GuildId::new(gid);
+                        for tb in due {
+                            let Some(uid_nz) = from_db_id(tb.user_id) else {
+                                continue;
+                            };
+                            let uid = UserId::new(uid_nz.get());
+                            mark_bot_ban_event(&state, gid, uid.get(), false);
+                            match handle
+                                .http
+                                .remove_ban(guild_id, uid, Some("Temporary ban expired"))
                                 .await
-                                .unwrap_or(false);
-                                if marked {
-                                    let _ = db::moderation::record_action(
-                                        &state.pool,
-                                        gid,
-                                        "unban",
-                                        Some(uid.get()),
-                                        None,
-                                        0,
-                                        &format!("Temporary ban #{} expired (Unbanned automatically)", tb.id),
-                                    )
-                                    .await;
-                                    let card = ModLogCard::new("⏳ Temporary Ban Expired", Color::DARK_GREEN)
-                                        .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
-                                        .field("Status", "Unbanned automatically")
-                                        .block("Original Ban Reason", &tb.reason);
-                                    send_mod_log_v2(&handle.http, &state, guild_id, card).await;
-                                    info!(user_id = uid.get(), temp_ban_id = tb.id, "Processed expired temp ban");
-                                }
-                            }
-                            Err(serenity::Error::Http(ref e))
-                                if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
                             {
-                                clear_bot_ban_event(&state, gid, uid.get(), false);
-                                let marked = moderation_cases::mark_temp_ban_lifted_by_id(
-                                    &state.pool,
-                                    gid,
-                                    tb.id,
-                                    "Temporary ban expired (already unbanned in Discord)",
-                                )
-                                .await
-                                .unwrap_or(false);
-                                if marked {
-                                    let _ = db::moderation::record_action(
+                                Ok(()) => {
+                                    let marked = moderation_cases::mark_temp_ban_lifted_by_id(
                                         &state.pool,
                                         gid,
-                                        "unban",
-                                        Some(uid.get()),
-                                        None,
-                                        0,
-                                        &format!("Temporary ban #{} expired (Already unbanned)", tb.id),
+                                        tb.id,
+                                        "Temporary ban expired automatically",
                                     )
-                                    .await;
-                                    let card = ModLogCard::new("⏳ Temporary Ban Expired", Color::DARK_GREEN)
-                                        .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
-                                        .field("Status", "Already unbanned in Discord")
-                                        .block("Original Ban Reason", &tb.reason);
-                                    send_mod_log_v2(&handle.http, &state, guild_id, card).await;
-                                    info!(user_id = uid.get(), temp_ban_id = tb.id, "Marked expired temp ban already unbanned");
+                                    .await
+                                    .unwrap_or(false);
+                                    if marked {
+                                        let _ = db::moderation::record_action(
+                                            &state.pool,
+                                            gid,
+                                            "unban",
+                                            Some(uid.get()),
+                                            None,
+                                            0,
+                                            &format!("Temporary ban #{} expired (Unbanned automatically)", tb.id),
+                                        )
+                                        .await;
+                                        let card = ModLogCard::new("⏳ Temporary Ban Expired", Color::DARK_GREEN)
+                                            .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
+                                            .field("Status", "Unbanned automatically")
+                                            .block("Original Ban Reason", &tb.reason);
+                                        send_mod_log_v2(&handle.http, &state, guild_id, card).await;
+                                        info!(guild_id = gid, user_id = uid.get(), temp_ban_id = tb.id, "Processed expired temp ban");
+                                    }
                                 }
-                            }
-                            Err(err) => {
-                                clear_bot_ban_event(&state, gid, uid.get(), false);
-                                warn!(user_id = uid.get(), temp_ban_id = tb.id, error = %err, "Failed to auto-unban expired temp ban; scheduling retry");
-                                let attempts = moderation_cases::record_temp_ban_retry_failure(
-                                    &state.pool,
-                                    gid,
-                                    tb.id,
-                                )
-                                .await
-                                .unwrap_or(1);
-                                // Alert staff on first failure (and every 5th retry) in RED without logging a false "unban".
-                                if attempts == 1 || attempts % 5 == 0 {
-                                    let card = ModLogCard::new(
-                                        "⚠️ Temporary Ban Auto-Unban Failed (Will Retry)",
-                                        Color::RED,
+                                Err(serenity::Error::Http(ref e))
+                                    if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                                {
+                                    clear_bot_ban_event(&state, gid, uid.get(), false);
+                                    let marked = moderation_cases::mark_temp_ban_lifted_by_id(
+                                        &state.pool,
+                                        gid,
+                                        tb.id,
+                                        "Temporary ban expired (already unbanned in Discord)",
                                     )
-                                    .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
-                                    .field(
-                                        "Status",
-                                        format!("Discord API error (attempt #{attempts}); scheduled automatic retry with backoff"),
+                                    .await
+                                    .unwrap_or(false);
+                                    if marked {
+                                        let _ = db::moderation::record_action(
+                                            &state.pool,
+                                            gid,
+                                            "unban",
+                                            Some(uid.get()),
+                                            None,
+                                            0,
+                                            &format!("Temporary ban #{} expired (Already unbanned)", tb.id),
+                                        )
+                                        .await;
+                                        let card = ModLogCard::new("⏳ Temporary Ban Expired", Color::DARK_GREEN)
+                                            .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
+                                            .field("Status", "Already unbanned in Discord")
+                                            .block("Original Ban Reason", &tb.reason);
+                                        send_mod_log_v2(&handle.http, &state, guild_id, card).await;
+                                        info!(guild_id = gid, user_id = uid.get(), temp_ban_id = tb.id, "Marked expired temp ban already unbanned");
+                                    }
+                                }
+                                Err(err) => {
+                                    clear_bot_ban_event(&state, gid, uid.get(), false);
+                                    warn!(guild_id = gid, user_id = uid.get(), temp_ban_id = tb.id, error = %err, "Failed to auto-unban expired temp ban; scheduling retry");
+                                    let attempts = moderation_cases::record_temp_ban_retry_failure(
+                                        &state.pool,
+                                        gid,
+                                        tb.id,
                                     )
-                                    .block("Original Ban Reason", &tb.reason);
-                                    send_mod_log_v2(&handle.http, &state, guild_id, card).await;
+                                    .await
+                                    .unwrap_or(1);
+                                    // Alert staff on first failure (and every 5th retry) in RED without logging a false "unban".
+                                    if attempts == 1 || attempts % 5 == 0 {
+                                        let card = ModLogCard::new(
+                                            "⚠️ Temporary Ban Auto-Unban Failed (Will Retry)",
+                                            Color::RED,
+                                        )
+                                        .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
+                                        .field(
+                                            "Status",
+                                            format!("Discord API error (attempt #{attempts}); scheduled automatic retry with backoff"),
+                                        )
+                                        .block("Original Ban Reason", &tb.reason);
+                                        send_mod_log_v2(&handle.http, &state, guild_id, card).await;
+                                    }
                                 }
                             }
                         }
@@ -697,57 +697,57 @@ pub fn spawn_appeal_timeout_task(state: AppState) {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
                 _ = interval.tick() => {
-                    let Some(gid) = state.config.guild_id else {
-                        continue;
-                    };
                     // Require an online Discord handle BEFORE expiring appeals so appellant DMs
                     // and #mod-log notices are never silently dropped during bot downtime.
                     let Some(handle) = state.discord_handle().await else {
                         continue;
                     };
-                    let expired = match moderation_cases::expire_overdue_appeals(&state.pool, gid).await {
-                        Ok(rows) => rows,
-                        Err(err) => {
-                            warn!(error = %err, "Appeal timeout sweep failed");
+                    let active_guilds = state.active_guild_ids().await;
+                    for gid in active_guilds {
+                        let expired = match moderation_cases::expire_overdue_appeals(&state.pool, gid).await {
+                            Ok(rows) => rows,
+                            Err(err) => {
+                                warn!(guild_id = gid, error = %err, "Appeal timeout sweep failed");
+                                continue;
+                            }
+                        };
+                        let _ = db::jobs::record_run(&state.pool, gid, JOB_APPEAL_TIMEOUT).await;
+                        if expired.is_empty() {
                             continue;
                         }
-                    };
-                    let _ = db::jobs::record_run(&state.pool, JOB_APPEAL_TIMEOUT).await;
-                    if expired.is_empty() {
-                        continue;
-                    }
-                    let guild_id = GuildId::new(gid);
-                    let guild_name = handle
-                        .cache
-                        .guild(guild_id)
-                        .map(|g| g.name.to_string())
-                        .unwrap_or_else(|| "the server".to_string());
-                    let privacy_url = resolve_dm_privacy_url(&state, gid).await;
+                        let guild_id = GuildId::new(gid);
+                        let guild_name = handle
+                            .cache
+                            .guild(guild_id)
+                            .map(|g| g.name.to_string())
+                            .unwrap_or_else(|| "the server".to_string());
+                        let privacy_url = resolve_dm_privacy_url(&state, gid).await;
 
-                    for appeal in expired {
-                        if let Some(uid_nz) = from_db_id(appeal.appellant_id) {
-                            let _ = send_appeal_resolution_dm_v2(
-                                &handle.http,
-                                UserId::new(uid_nz.get()),
-                                &guild_name,
-                                appeal.id,
-                                appeal.case_id,
-                                &appeal.action,
-                                "upheld",
-                                appeal.reviewer_reason.as_deref().unwrap_or(
-                                    "The 72-hour review window elapsed without a staff decision.",
-                                ),
-                                privacy_url.as_deref(),
+                        for appeal in expired {
+                            if let Some(uid_nz) = from_db_id(appeal.appellant_id) {
+                                let _ = send_appeal_resolution_dm_v2(
+                                    &handle.http,
+                                    UserId::new(uid_nz.get()),
+                                    &guild_name,
+                                    appeal.id,
+                                    appeal.case_id,
+                                    &appeal.action,
+                                    "upheld",
+                                    appeal.reviewer_reason.as_deref().unwrap_or(
+                                        "The 72-hour review window elapsed without a staff decision.",
+                                    ),
+                                    privacy_url.as_deref(),
+                                )
+                                .await;
+                            }
+                            let card = ModLogCard::new(
+                                format!("⏰ Appeal #{} Auto-Upheld (72h Window Elapsed)", appeal.id),
+                                Color::ORANGE,
                             )
-                            .await;
+                            .field("Case", format!("#{} (`{}`)", appeal.case_id, appeal.action))
+                            .field("Member", format!("<@{}> (`{}`)", appeal.appellant_id, appeal.appellant_id));
+                            send_mod_log_v2(&handle.http, &state, guild_id, card).await;
                         }
-                        let card = ModLogCard::new(
-                            format!("⏰ Appeal #{} Auto-Upheld (72h Window Elapsed)", appeal.id),
-                            Color::ORANGE,
-                        )
-                        .field("Case", format!("#{} (`{}`)", appeal.case_id, appeal.action))
-                        .field("Member", format!("<@{}> (`{}`)", appeal.appellant_id, appeal.appellant_id));
-                        send_mod_log_v2(&handle.http, &state, guild_id, card).await;
                     }
                 }
             }

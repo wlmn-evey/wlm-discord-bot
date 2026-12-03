@@ -171,6 +171,7 @@ pub async fn xp_exclude(
         .await?;
         let verb = if add { "Added" } else { "Removed" };
         if res.changed {
+            ctx.data().invalidate_guild_config(guild_id.get());
             let kind_label = match target {
                 SamExclusionTarget::Category => "category",
                 SamExclusionTarget::Channel => "channel",
@@ -374,6 +375,7 @@ pub async fn xp_exclude(
     let verb = if add { "Added" } else { "Removed" };
     let prep = if add { "to" } else { "from" };
     if res.changed {
+        state.invalidate_guild_config(guild_id.get());
         let kind_label = match target_kind {
             SamExclusionTarget::Category => "category",
             SamExclusionTarget::Channel => "channel",
@@ -506,6 +508,7 @@ pub async fn xp_settings(
         };
         db::settings::update_level_up_settings(&ctx.data().pool, guild_id.get(), next_ann, next_ch)
             .await?;
+        ctx.data().invalidate_guild_config(guild_id.get());
 
         let actor_name = invoker_display_name(ctx).await;
         let ch_desc = next_ch

@@ -309,10 +309,13 @@ async fn run_channel_toggle_loop(
             );
             continue;
         }
+        let gcfg = state.guild_config(guild_id.get()).await;
         let still_mod = comp.guild_id == Some(guild_id)
             && resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref())
                 .await
-                .is_some_and(|m| member_is_staff_moderator(ctx.cache(), guild_id, &m, &state));
+                .is_some_and(|m| {
+                    member_is_staff_moderator(ctx.cache(), guild_id, &m, &state, &gcfg)
+                });
         if !still_mod {
             notice(
                 comp,
@@ -355,8 +358,9 @@ async fn run_channel_toggle_loop(
         }
     }
 
-    let still_mod_on_exit =
-        !revoked && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state);
+    let exit_gcfg = state.guild_config(guild_id.get()).await;
+    let still_mod_on_exit = !revoked
+        && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state, &exit_gcfg);
 
     if !still_mod_on_exit {
         edit_v2_deferred(

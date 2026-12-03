@@ -10,11 +10,44 @@ import {
 import { apiFetch } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
-import { pluralize } from '../../utils/format';
+import { pluralize, roleColorHex } from '../../utils/format';
 import BusyAwarenessPanel from './BusyAwarenessPanel';
 import ChannelPicker from './ChannelPicker';
 import SplattedRolePicker from './SplattedRolePicker';
 import { PRONOUN_PRESETS } from './setupSteps';
+
+function RolePickerField({ id, label, value, onChange, onFocusField, emptyLabel, helperText }) {
+  const { roles, botConnected } = useGuildMetadata();
+  const selectable = roles.filter((r) => !r.managed || r.id === value);
+  const currentKnown = !value || selectable.some((r) => r.id === value);
+
+  return (
+    <div className="space-y-1.5" onFocus={onFocusField}>
+      <label htmlFor={id} className="block text-sm font-medium text-gray-200">
+        {label}
+      </label>
+      <select
+        id={id}
+        value={value || ''}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+      >
+        <option value="">{emptyLabel || 'Not assigned'}</option>
+        {!currentKnown && value && (
+          <option value={value}>
+            {botConnected ? `Missing role (${value})` : `Role ${value}`}
+          </option>
+        )}
+        {selectable.map((r) => (
+          <option key={r.id} value={r.id}>
+            @{r.name}
+          </option>
+        ))}
+      </select>
+      {helperText && <p className="text-xs text-gray-400">{helperText}</p>}
+    </div>
+  );
+}
 
 export function OnboardingStepPanel({
   form,
@@ -32,7 +65,9 @@ export function OnboardingStepPanel({
   const [testResult, setTestResult] = useState(null);
   const [postingPanel, setPostingPanel] = useState(false);
 
-  const waitingChannel = getChannel(config?.approval_waiting_room_channel_id);
+  const waitingChannelId =
+    form.approval_waiting_room_channel_id || config?.approval_waiting_room_channel_id;
+  const waitingChannel = getChannel(waitingChannelId);
   const activePreset =
     PRONOUN_PRESETS.find(
       (p) => p.regex === form.pronoun_regex || p.legacyRegex === form.pronoun_regex
@@ -86,17 +121,67 @@ export function OnboardingStepPanel({
 
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
+      <label className="flex items-start gap-3 rounded-xl bg-gray-900/70 border border-gray-700 p-4 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={Boolean(form.approval_enabled)}
+          onChange={(e) => updateField('approval_enabled', e.target.checked)}
+          className="mt-1 h-4 w-4 rounded border-gray-600 bg-gray-800 accent-indigo-500"
+        />
+        <div>
+          <span className="text-sm font-semibold text-white block">
+            Enable Pronoun Approval &amp; Waiting Room
+          </span>
+          <span className="text-xs text-gray-400">
+            Opt-in module. When enabled, newcomers are held in the Waiting Room until their
+            nickname includes pronouns, then automatically granted the Member role.
+          </span>
+        </div>
+      </label>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="md:col-span-2">
+          <ChannelPicker
+            id="cfg-waiting-room-channel"
+            label="Waiting Room Channel"
+            value={form.approval_waiting_room_channel_id}
+            onChange={(v) => updateField('approval_waiting_room_channel_id', v)}
+            onFocusField={onFocusStep}
+            emptyLabel="Not assigned"
+            helperText="Channel where new joins are greeted and the pronoun picker card is posted."
+          />
+        </div>
+        <RolePickerField
+          id="cfg-unapproved-role"
+          label="Waiting Room / Unapproved Role"
+          value={form.approval_unapproved_role_id}
+          onChange={(v) => updateField('approval_unapproved_role_id', v)}
+          onFocusField={onFocusStep}
+          emptyLabel="Not assigned"
+          helperText="Assigned to newcomers while they wait to set pronouns."
+        />
+        <RolePickerField
+          id="cfg-member-role"
+          label="Approved Member Role"
+          value={form.approval_member_role_id}
+          onChange={(v) => updateField('approval_member_role_id', v)}
+          onFocusField={onFocusStep}
+          emptyLabel="Not assigned"
+          helperText="Granted automatically once a newcomer sets valid pronouns."
+        />
+      </div>
+
       <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="text-sm font-semibold text-white">Waiting Room Pronoun Panel</p>
           <p className="text-xs text-gray-400 mt-0.5">
             {waitingChannel
               ? `Configured channel: #${waitingChannel.name}`
-              : 'Waiting room channel is set in your server .env file.'}
+              : 'Pick a Waiting Room channel above and save before posting the panel.'}
           </p>
           {isDirty && (
             <p className="text-[11px] text-amber-300 mt-1">
-              Tip: Save your settings first if you want the posted panel to include your updated format tip.
+              Tip: Save your settings first so the posted panel uses your updated channel and format tip.
             </p>
           )}
         </div>
@@ -283,6 +368,45 @@ export function OnboardingStepPanel({
 export function WelcomeWagonStepPanel({ form, updateField, onFocusStep }) {
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
+      <label className="flex items-start gap-3 rounded-xl bg-gray-900/70 border border-gray-700 p-4 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={Boolean(form.welcome_wagon_enabled)}
+          onChange={(e) => updateField('welcome_wagon_enabled', e.target.checked)}
+          className="mt-1 h-4 w-4 rounded border-gray-600 bg-gray-800 accent-indigo-500"
+        />
+        <div>
+          <span className="text-sm font-semibold text-white block">
+            Enable Welcome Wagon &amp; Newcomer Graduations
+          </span>
+          <span className="text-xs text-gray-400">
+            Opt-in module. Tracks message milestones for New In Town members and powers daily
+            graduation suggestions and Welcome Wagon dashboard access.
+          </span>
+        </div>
+      </label>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <RolePickerField
+          id="cfg-ww-role"
+          label="Welcome Wagon Staff Role"
+          value={form.welcome_wagon_role_id}
+          onChange={(v) => updateField('welcome_wagon_role_id', v)}
+          onFocusField={onFocusStep}
+          emptyLabel="Not assigned"
+          helperText="Members with this role can manage newcomer graduations in Discord and this dashboard."
+        />
+        <RolePickerField
+          id="cfg-nit-role"
+          label="New In Town Role"
+          value={form.welcome_new_in_town_role_id}
+          onChange={(v) => updateField('welcome_new_in_town_role_id', v)}
+          onFocusField={onFocusStep}
+          emptyLabel="Not assigned"
+          helperText="Role given to recently approved newcomers until staff graduate them."
+        />
+      </div>
+
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <label htmlFor="cfg-grad-threshold" className="text-sm font-medium text-gray-200">
@@ -342,6 +466,46 @@ export function WelcomeWagonStepPanel({ form, updateField, onFocusStep }) {
 }
 
 export function ModerationStepPanel({ form, updateField, onFocusStep }) {
+  const { roles, getRole, botConnected } = useGuildMetadata();
+  const toast = useToast();
+  const [pickModRole, setPickModRole] = useState('');
+  const [notifyUserInput, setNotifyUserInput] = useState('');
+
+  const modRoles = form.flag_moderator_role_ids || [];
+  const notifyUsers = form.flag_notify_user_ids || [];
+
+  const addModRole = () => {
+    if (!pickModRole || modRoles.includes(pickModRole)) return;
+    updateField('flag_moderator_role_ids', [...modRoles, pickModRole]);
+    setPickModRole('');
+  };
+
+  const removeModRole = (rid) => {
+    updateField(
+      'flag_moderator_role_ids',
+      modRoles.filter((id) => id !== rid)
+    );
+  };
+
+  const addNotifyUser = () => {
+    const cleaned = notifyUserInput.trim();
+    if (!/^\d{15,22}$/.test(cleaned)) {
+      toast.error('Enter a valid numeric Discord User ID (15–22 digits).');
+      return;
+    }
+    if (!notifyUsers.includes(cleaned)) {
+      updateField('flag_notify_user_ids', [...notifyUsers, cleaned]);
+    }
+    setNotifyUserInput('');
+  };
+
+  const removeNotifyUser = (uid) => {
+    updateField(
+      'flag_notify_user_ids',
+      notifyUsers.filter((id) => id !== uid)
+    );
+  };
+
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
       <ChannelPicker
@@ -363,6 +527,116 @@ export function ModerationStepPanel({ form, updateField, onFocusStep }) {
         emptyLabel="Not assigned (flag alerts disabled)"
         helperText="Receives live Yellow and Red alerts when staff flag a heated channel with /yellow or /red."
       />
+
+      <div className="space-y-2.5">
+        <label htmlFor="cfg-mod-roles" className="block text-sm font-medium text-gray-200">
+          Moderator Roles (Dashboard &amp; Flag Access)
+        </label>
+        <p className="text-xs text-gray-400">
+          Server Administrators always have full access. Add any additional Moderator roles that
+          should receive flag pings and unlock Moderator dashboard tabs.
+        </p>
+        <div className="flex gap-2">
+          <select
+            id="cfg-mod-roles"
+            value={pickModRole}
+            onChange={(e) => setPickModRole(e.target.value)}
+            className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+          >
+            <option value="">Choose a Moderator role to add...</option>
+            {roles
+              .filter((r) => !r.managed && !modRoles.includes(r.id))
+              .map((r) => (
+                <option key={r.id} value={r.id}>
+                  @{r.name}
+                </option>
+              ))}
+          </select>
+          <button
+            type="button"
+            disabled={!pickModRole}
+            onClick={addModRole}
+            className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+          >
+            <PlusIcon className="h-4 w-4" />
+            Add
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {modRoles.length === 0 ? (
+            <span className="text-xs text-gray-500">Server Administrators only.</span>
+          ) : (
+            modRoles.map((rid) => {
+              const role = getRole(rid);
+              return (
+                <span
+                  key={rid}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
+                >
+                  <span
+                    className="h-2 w-2 rounded-full shrink-0"
+                    style={{ backgroundColor: roleColorHex(role?.color) }}
+                  />
+                  @{role ? role.name : botConnected ? 'Removed role' : `Role ${rid}`}
+                  <button
+                    type="button"
+                    onClick={() => removeModRole(rid)}
+                    className="text-gray-400 hover:text-red-300"
+                    aria-label={`Remove moderator role ${role ? role.name : rid}`}
+                  >
+                    <XMarkIcon className="h-3.5 w-3.5" />
+                  </button>
+                </span>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      <div className="space-y-2.5">
+        <label htmlFor="cfg-flag-notify-uid" className="block text-sm font-medium text-gray-200">
+          Direct-Message Flag Alert Recipients (Optional User IDs)
+        </label>
+        <div className="flex gap-2">
+          <input
+            id="cfg-flag-notify-uid"
+            type="text"
+            value={notifyUserInput}
+            onChange={(e) => setNotifyUserInput(e.target.value)}
+            placeholder="Discord User ID (e.g. 123456789012345678)"
+            className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white font-mono placeholder-gray-500"
+          />
+          <button
+            type="button"
+            disabled={!notifyUserInput.trim()}
+            onClick={addNotifyUser}
+            className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+          >
+            <PlusIcon className="h-4 w-4" />
+            Add
+          </button>
+        </div>
+        {notifyUsers.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {notifyUsers.map((uid) => (
+              <span
+                key={uid}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono bg-gray-900 border border-gray-700 text-gray-200"
+              >
+                {uid}
+                <button
+                  type="button"
+                  onClick={() => removeNotifyUser(uid)}
+                  className="text-gray-400 hover:text-red-300"
+                  aria-label={`Remove user ${uid}`}
+                >
+                  <XMarkIcon className="h-3.5 w-3.5" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

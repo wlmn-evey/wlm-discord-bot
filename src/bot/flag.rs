@@ -7,7 +7,7 @@ use tracing::{error, warn};
 
 use crate::bot::moderation::{
     ModLogCard, invoker_display_name, is_staff_moderator, member_is_staff_moderator,
-    resolve_item_button, resolve_live_member, resolve_mod_log_channel, send_mod_log_v2,
+    resolve_item_button, resolve_live_member, send_mod_log_v2,
 };
 use crate::bot::ui::{
     ModalValues, button_row, container, defer_modal_ephemeral, divider, modal_checkbox, modal_note,
@@ -143,10 +143,11 @@ async fn prompt_flag_modal(
     }
 
     let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
     let still_mod = modal_sub.guild_id == Some(guild_id)
         && resolve_live_member(ctx, guild_id, ctx.author().id, modal_sub.member.as_deref())
             .await
-            .is_some_and(|m| member_is_staff_moderator(ctx.cache(), guild_id, &m, &state));
+            .is_some_and(|m| member_is_staff_moderator(ctx.cache(), guild_id, &m, &state, &gcfg));
     if !still_mod {
         reply_modal_ephemeral(
             ctx.http(),
@@ -341,8 +342,9 @@ async fn execute_red_flag(
         )
     };
 
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
     let mut notified = 0usize;
-    let notify_ids = ctx.data().config.flag_notify_user_ids.clone();
+    let notify_ids = gcfg.flag_notify_user_ids.clone();
     for uid in &notify_ids {
         match UserId::new(*uid).create_dm_channel(ctx.http()).await {
             Ok(dm) => {
@@ -369,25 +371,16 @@ async fn execute_red_flag(
         }
     }
 
-    let settings = db::settings::get_guild_settings(&ctx.data().pool, guild_id.get())
-        .await
-        .ok()
-        .flatten();
-    let alert_channel = match &settings {
-        Some(s) => s.resolve_opt_u64(
-            s.flag_alert_channel_id,
-            "flag_alert_channel_id",
-            ctx.data().config.flag_alert_channel_id,
-        ),
-        None => ctx.data().config.flag_alert_channel_id,
-    }
-    .and_then(std::num::NonZeroU64::new)
-    .map(|nz| ChannelId::new(nz.get()));
-    let mod_log_channel = resolve_mod_log_channel(&ctx.data(), guild_id).await;
+    let alert_channel = gcfg
+        .flag_alert_channel_id
+        .and_then(std::num::NonZeroU64::new)
+        .map(|nz| ChannelId::new(nz.get()));
+    let mod_log_channel = gcfg
+        .mod_log_channel_id
+        .and_then(std::num::NonZeroU64::new)
+        .map(|nz| ChannelId::new(nz.get()));
 
-    let mod_roles: Vec<RoleId> = ctx
-        .data()
-        .config
+    let mod_roles: Vec<RoleId> = gcfg
         .flag_moderator_role_ids
         .iter()
         .copied()

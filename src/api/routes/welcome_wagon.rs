@@ -81,24 +81,20 @@ struct CachedNewMember {
 }
 
 pub async fn get_new_members(
-    _auth: WelcomeWagonAuth,
+    WelcomeWagonAuth(staff): WelcomeWagonAuth,
     State(state): State<AppState>,
 ) -> Result<Json<WelcomeWagonResponse>, ApiError> {
-    let Some(guild_id_raw) = state.config.guild_id else {
+    let guild_id_raw = staff.require_guild_id()?;
+    let gcfg = state.guild_config(guild_id_raw).await;
+    let Some(role_id_raw) = gcfg.welcome_new_in_town_role_id else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
-    let Some(role_id_raw) = state.config.welcome_new_in_town_role_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "WELCOME_NEW_IN_TOWN_ROLE_ID is not configured.",
+            "New In Town role is not configured for this server yet.",
         ));
     };
 
     let threshold = resolve_graduation_threshold(&state, guild_id_raw).await;
-    let queued_rows = db::graduations::list_pending_graduations(&state.pool)
+    let queued_rows = db::graduations::list_pending_graduations(&state.pool, guild_id_raw)
         .await
         .map_err(|err| internal_db_error("list_pending_graduations", err))?;
 
@@ -111,7 +107,8 @@ pub async fn get_new_members(
             queue_user_ids.insert(req.get());
         }
     }
-    let queue_entities = resolve_guild_entities(&state, &queue_user_ids, &HashSet::new()).await;
+    let queue_entities =
+        resolve_guild_entities(&state, guild_id_raw, &queue_user_ids, &HashSet::new()).await;
     let queued_map: HashMap<u64, (&str, Option<String>)> = queued_rows
         .iter()
         .filter_map(|q| {
@@ -163,7 +160,7 @@ pub async fn get_new_members(
         })
         .unwrap_or_default();
 
-    let counts = db::activity::get_all_message_counts(&state.pool)
+    let counts = db::activity::get_all_message_counts(&state.pool, guild_id_raw)
         .await
         .map_err(|err| internal_db_error("get_all_message_counts", err))?;
 
@@ -207,13 +204,14 @@ pub async fn get_new_members(
 }
 
 pub async fn cancel_queued_graduation(
-    _auth: WelcomeWagonAuth,
+    WelcomeWagonAuth(staff): WelcomeWagonAuth,
     State(state): State<AppState>,
     AxumPath(user_id_str): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let gid = staff.require_guild_id()?;
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let removed = db::graduations::remove_from_queue(&state.pool, uid_nz.get() as i64)
+    let removed = db::graduations::remove_from_queue(&state.pool, gid, uid_nz.get() as i64)
         .await
         .map_err(|err| internal_db_error("remove_from_queue", err))?;
     if !removed {
@@ -272,17 +270,11 @@ fn parse_history_date_bound(
 }
 
 pub async fn get_graduation_history(
-    _auth: WelcomeWagonAuth,
+    WelcomeWagonAuth(staff): WelcomeWagonAuth,
     State(state): State<AppState>,
     Query(query): Query<ModLogsQuery>,
 ) -> Result<Json<ModerationLogsResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Ok(Json(ModerationLogsResponse {
-            total_count: 0,
-            available_actions: vec!["graduate".into()],
-            logs: vec![],
-        }));
-    };
+    let gid = staff.require_guild_id()?;
 
     let target_user_id =
         parse_optional_snowflake(query.target_user_id.as_deref(), "target_user_id")?;
@@ -321,7 +313,7 @@ pub async fn get_graduation_history(
     .await
     .map_err(|err| internal_db_error("list_graduation_history", err))?;
 
-    let logs = enrich_mod_log_rows(&state, rows).await;
+    let logs = enrich_mod_log_rows(&state, gid, rows).await;
     Ok(Json(ModerationLogsResponse {
         total_count,
         available_actions: vec!["graduate".into()],
@@ -330,12 +322,19 @@ pub async fn get_graduation_history(
 }
 
 pub async fn get_waiting_room_members(
-    _auth: WelcomeWagonAuth,
+    WelcomeWagonAuth(staff): WelcomeWagonAuth,
     State(state): State<AppState>,
 ) -> Json<WaitingRoomResponse> {
-    let (Some(gid), Some(unapproved_id), Some(handle)) = (
-        state.config.guild_id,
-        state.config.approval_unapproved_role_id,
+    let Some(gid) = staff.guild_id_u64 else {
+        return Json(WaitingRoomResponse {
+            bot_connected: false,
+            count: 0,
+            members: vec![],
+        });
+    };
+    let gcfg = state.guild_config(gid).await;
+    let (Some(unapproved_id), Some(handle)) = (
+        gcfg.approval_unapproved_role_id,
         state.discord_handle().await,
     ) else {
         return Json(WaitingRoomResponse {
@@ -373,16 +372,17 @@ pub async fn get_waiting_room_members(
 }
 
 pub async fn send_graduation_report(
-    _auth: WelcomeWagonAuth,
+    WelcomeWagonAuth(staff): WelcomeWagonAuth,
     State(state): State<AppState>,
 ) -> Result<Json<SendReportResponse>, ApiError> {
+    let gid = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "Bot is not connected to Discord yet.",
         ));
     };
-    let suggested_count = run_suggest_graduates_once(&handle.http, &handle.cache, &state)
+    let suggested_count = run_suggest_graduates_once(&handle.http, &handle.cache, &state, gid)
         .await
         .map_err(|err| match err {
             SuggestReportError::Misconfigured(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),

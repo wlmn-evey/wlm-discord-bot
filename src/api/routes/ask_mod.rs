@@ -32,15 +32,6 @@ fn map_ask_mod_error(err: AskModError) -> ApiError {
     }
 }
 
-fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
-    state.config.guild_id.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "GUILD_ID is not configured.",
-        )
-    })
-}
-
 fn staff_actor_id(staff: &StaffSession) -> u64 {
     staff.user_id.parse::<u64>().unwrap_or(0)
 }
@@ -166,14 +157,18 @@ pub struct UpdateAskModNoteRequest {
     pub internal_note: Option<String>,
 }
 
-fn to_settings_response(state: &AppState, row: AskModSettingsRow) -> AskModSettingsResponse {
+async fn to_settings_response(
+    state: &AppState,
+    guild_id: u64,
+    row: AskModSettingsRow,
+) -> AskModSettingsResponse {
     let ping_role_ids_list: Vec<String> = row
         .parsed_ping_role_ids()
         .into_iter()
         .map(|id| id.to_string())
         .collect();
-    let fallback_mod_role_ids: Vec<String> = state
-        .config
+    let gcfg = state.guild_config(guild_id).await;
+    let fallback_mod_role_ids: Vec<String> = gcfg
         .flag_moderator_role_ids
         .iter()
         .map(|id| id.to_string())
@@ -238,14 +233,14 @@ fn to_message_dto(row: AskModMessageRow) -> AskModMessageDto {
 }
 
 pub async fn get_ask_mod_settings(
-    ModeratorAuth(_staff): ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
 ) -> Result<Json<AskModSettingsResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let row = ask_mod::get_settings(&state.pool, guild_id)
         .await
         .map_err(map_ask_mod_error)?;
-    Ok(Json(to_settings_response(&state, row)))
+    Ok(Json(to_settings_response(&state, guild_id, row).await))
 }
 
 pub async fn update_ask_mod_settings(
@@ -253,7 +248,7 @@ pub async fn update_ask_mod_settings(
     State(state): State<AppState>,
     Json(payload): Json<UpdateAskModSettingsRequest>,
 ) -> Result<Json<AskModSettingsResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let parent_channel_id =
         parse_optional_snowflake(payload.parent_channel_id.as_deref(), "parent_channel_id")?;
     let staff_alert_channel_id = parse_optional_snowflake(
@@ -288,7 +283,7 @@ pub async fn update_ask_mod_settings(
     )
     .await;
 
-    Ok(Json(to_settings_response(&state, saved)))
+    Ok(Json(to_settings_response(&state, guild_id, saved).await))
 }
 
 pub async fn action_setup_ask_mod_panel(
@@ -296,7 +291,7 @@ pub async fn action_setup_ask_mod_panel(
     State(state): State<AppState>,
     Json(payload): Json<SetupAskModPanelRequest>,
 ) -> Result<Json<ActionResultResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -368,11 +363,11 @@ pub async fn action_setup_ask_mod_panel(
 }
 
 pub async fn list_ask_mod_inquiries(
-    ModeratorAuth(_staff): ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Query(query): Query<AskModListQuery>,
 ) -> Result<Json<AskModInquiriesListResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let claimed_by = parse_optional_snowflake(query.claimed_by.as_deref(), "claimed_by")?;
@@ -411,11 +406,11 @@ pub async fn list_ask_mod_inquiries(
 }
 
 pub async fn get_ask_mod_inquiry_detail(
-    ModeratorAuth(_staff): ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<AskModInquiryDetailResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let row = ask_mod::get_inquiry(&state.pool, guild_id, id)
         .await
         .map_err(map_ask_mod_error)?
@@ -437,7 +432,7 @@ pub async fn claim_ask_mod_inquiry(
     Path(id): Path<i64>,
     Json(payload): Json<ClaimAskModRequest>,
 ) -> Result<Json<StaffAskModInquiryDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
     let next_claim = if payload.claim { Some(actor_id) } else { None };
 
@@ -491,7 +486,7 @@ pub async fn reply_ask_mod_inquiry(
     Path(id): Path<i64>,
     Json(payload): Json<ReplyAskModRequest>,
 ) -> Result<Json<AskModMessageDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let inquiry = ask_mod::get_inquiry(&state.pool, guild_id, id)
         .await
         .map_err(map_ask_mod_error)?
@@ -525,7 +520,7 @@ pub async fn close_ask_mod_inquiry(
     Path(id): Path<i64>,
     Json(payload): Json<CloseAskModRequest>,
 ) -> Result<Json<StaffAskModInquiryDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
 
     let closed = ask_mod::close_inquiry(
@@ -578,7 +573,7 @@ pub async fn reopen_ask_mod_inquiry(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<StaffAskModInquiryDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
 
     let reopened = ask_mod::reopen_inquiry(&state.pool, guild_id, id)
@@ -612,12 +607,12 @@ pub async fn reopen_ask_mod_inquiry(
 }
 
 pub async fn update_ask_mod_note(
-    ModeratorAuth(_staff): ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(payload): Json<UpdateAskModNoteRequest>,
 ) -> Result<Json<StaffAskModInquiryDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let updated =
         ask_mod::update_internal_note(&state.pool, guild_id, id, payload.internal_note.as_deref())
             .await

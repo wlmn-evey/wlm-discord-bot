@@ -266,10 +266,11 @@ fn parse_rfc3339_utc(raw: Option<&str>) -> Option<DateTime<Utc>> {
 
 async fn load_guild_snapshot(
     state: &AppState,
+    guild_id_opt: Option<u64>,
     include_moderation_counts: bool,
     now: DateTime<Utc>,
 ) -> Result<GuildSnapshotBundle, ApiError> {
-    let Some(gid) = state.config.guild_id else {
+    let Some(gid) = guild_id_opt else {
         return Ok(GuildSnapshotBundle {
             bot_connected: false,
             guild_name: None,
@@ -281,11 +282,12 @@ async fn load_guild_snapshot(
         });
     };
 
+    let gcfg = state.guild_config(gid).await;
     let threshold = resolve_graduation_threshold(state, gid).await;
     let Some(handle) = state.discord_handle().await else {
         return Ok(GuildSnapshotBundle {
             bot_connected: false,
-            guild_name: None,
+            guild_name: gcfg.guild_name.clone(),
             total_guild_members: 0,
             cached_members: 0,
             graduation_threshold: threshold,
@@ -301,13 +303,13 @@ async fn load_guild_snapshot(
     let profiles = db::levels::get_all_guild_user_profiles(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_all_guild_user_profiles", err))?;
-    let activity = db::activity::get_all_activity_snapshots(&state.pool)
+    let activity = db::activity::get_all_activity_snapshots(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_all_activity_snapshots", err))?;
-    let tomato = db::tomato::get_all_member_tomato_briefs(&state.pool)
+    let tomato = db::tomato::get_all_member_tomato_briefs(&state.pool, &gcfg.tomato_scope_key, gid)
         .await
         .map_err(|err| internal_db_error("get_all_member_tomato_briefs", err))?;
-    let queued_set: HashSet<u64> = db::graduations::list_pending_graduations(&state.pool)
+    let queued_set: HashSet<u64> = db::graduations::list_pending_graduations(&state.pool, gid)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -327,10 +329,10 @@ async fn load_guild_snapshot(
     };
 
     let now_unix = now.timestamp();
-    let unapproved_role = state.config.approval_unapproved_role_id.map(RoleId::new);
-    let member_role = state.config.approval_member_role_id.map(RoleId::new);
-    let new_in_town_role = state.config.welcome_new_in_town_role_id.map(RoleId::new);
-    let ww_role = state.config.welcome_wagon_role_id.map(RoleId::new);
+    let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
+    let member_role = gcfg.approval_member_role_id.map(RoleId::new);
+    let new_in_town_role = gcfg.welcome_new_in_town_role_id.map(RoleId::new);
+    let ww_role = gcfg.welcome_wagon_role_id.map(RoleId::new);
 
     let extracted = handle.cache.guild(guild_id).map(|g| {
         let mut roles_map: HashMap<u64, RoleSnapshot> = HashMap::with_capacity(g.roles.len());
@@ -345,7 +347,7 @@ async fn load_guild_snapshot(
                     name: r.name.to_string(),
                     color: r.colour.0,
                     position: r.position,
-                    is_staff: is_privileged_or_staff_role(r.id.get(), r.permissions, &state.config),
+                    is_staff: is_privileged_or_staff_role(r.id.get(), r.permissions, &gcfg),
                 },
             );
         }
@@ -393,7 +395,7 @@ async fn load_guild_snapshot(
             let is_moderator_member = !is_bot
                 && m.roles
                     .iter()
-                    .any(|r| state.config.flag_moderator_role_ids.contains(&r.get()));
+                    .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get()));
             let is_welcome_wagon_member =
                 !is_bot && ww_role.is_some_and(|wr| m.roles.contains(&wr));
 
@@ -1367,7 +1369,7 @@ pub async fn get_member_directory(
     let _ = validate_directory_query(&query, can_moderate)?;
 
     let now = Utc::now();
-    let bundle = load_guild_snapshot(&state, can_moderate, now).await?;
+    let bundle = load_guild_snapshot(&state, staff.guild_id_u64, can_moderate, now).await?;
 
     let limit = query.limit.unwrap_or(25).clamp(1, MAX_DIRECTORY_LIMIT);
     let offset = query.offset.unwrap_or(0);
@@ -1405,7 +1407,7 @@ pub async fn get_member_stats(
 ) -> Result<Json<MemberStatsResponse>, ApiError> {
     let can_moderate = staff.capabilities.can_moderate();
     let now = Utc::now();
-    let bundle = load_guild_snapshot(&state, can_moderate, now).await?;
+    let bundle = load_guild_snapshot(&state, staff.guild_id_u64, can_moderate, now).await?;
 
     let stats = compute_member_stats(&bundle, can_moderate, now);
     Ok(Json(stats))
@@ -1421,7 +1423,7 @@ pub async fn export_member_directory_csv(
     let _ = validate_directory_query(&query, can_moderate)?;
 
     let now = Utc::now();
-    let bundle = load_guild_snapshot(&state, can_moderate, now).await?;
+    let bundle = load_guild_snapshot(&state, staff.guild_id_u64, can_moderate, now).await?;
     let filtered =
         filter_and_sort_members(&bundle.members, &bundle.roles, &query, can_moderate, now)?;
 

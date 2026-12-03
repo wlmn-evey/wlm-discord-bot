@@ -155,12 +155,21 @@ pub async fn approve(
     }
 
     let guild_id = member.guild_id;
-    let member_role = ctx.data().config.approval_member_role_id.map(RoleId::new);
-    let unapproved_role = ctx
-        .data()
-        .config
-        .approval_unapproved_role_id
-        .map(RoleId::new);
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    if !gcfg.approval_ready() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(
+                    "Pronoun approval isn't configured for this server yet. Enable it and set the Waiting Room, Unapproved, and Member roles in the Staff Dashboard first.",
+                )
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let member_role = gcfg.approval_member_role_id.map(RoleId::new);
+    let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
 
     // Check AlreadyApproved BEFORE mutating the target member's nickname.
     if let (Some(mr), Some(ur)) = (member_role, unapproved_role)
@@ -211,9 +220,11 @@ pub async fn approve(
 
     // Acquire the in-flight guard BEFORE calling `edit_member` so `GUILD_MEMBER_UPDATE`
     // does not race `/approve` or steal moderator attribution in `moderation_logs`.
-    let Some(_guard) =
-        ApprovalInFlightGuard::try_acquire(&ctx.data().approvals_in_flight, member.user.id.get())
-    else {
+    let Some(_guard) = ApprovalInFlightGuard::try_acquire(
+        &ctx.data().approvals_in_flight,
+        guild_id.get(),
+        member.user.id.get(),
+    ) else {
         ctx.say("⏳ I'm already approving this member. Give it a second!")
             .await?;
         return Ok(());
@@ -335,9 +346,18 @@ pub async fn setup_waiting_room(
 ) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
+    let configured_waiting_room = match ctx.guild_id() {
+        Some(gid) => {
+            ctx.data()
+                .guild_config(gid.get())
+                .await
+                .approval_waiting_room_channel_id
+        }
+        None => None,
+    };
     let (target_channel, fell_back) = if let Some(ch) = channel {
         (ch.id.widen(), false)
-    } else if let Some(configured) = ctx.data().config.approval_waiting_room_channel_id {
+    } else if let Some(configured) = configured_waiting_room {
         (ChannelId::new(configured).widen(), false)
     } else {
         (ctx.channel_id(), true)

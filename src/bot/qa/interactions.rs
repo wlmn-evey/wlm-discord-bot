@@ -45,8 +45,10 @@ fn qa_opt_out_card() -> Vec<CreateComponent<'static>> {
     )
 }
 
-async fn is_qa_restricted(state: &AppState, user_id: u64) -> bool {
-    db::privacy::is_restricted_fail_closed(&state.pool, user_id, "qa_participation").await
+async fn is_qa_restricted(state: &AppState, guild_id: u64, user_id: u64) -> bool {
+    state
+        .is_privacy_restricted(guild_id, user_id, "qa_participation")
+        .await
 }
 
 fn log_qa_error(context: &str, err: &qa::QaError) {
@@ -295,7 +297,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
 
     // 1. Modal-opening interactions MUST NOT defer before create_response(Modal).
     if cid == HUB_BTN_ASK {
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             reply_comp_ephemeral(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -335,7 +337,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
     if let Some(page_str) = cid.strip_prefix(ASK_CAT_PAGE_PREFIX) {
         let page = page_str.parse::<i64>().unwrap_or(1).max(1);
         let _ = comp.defer(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             edit_comp_deferred(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -365,7 +367,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
     }
 
     if cid == ASK_CAT_PICK {
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             reply_comp_ephemeral(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -396,7 +398,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
     }
 
     if let Some(qid_str) = cid.strip_prefix(ANSWER_BTN_PREFIX) {
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             reply_comp_ephemeral(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -439,7 +441,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
     }
 
     if let Some(qid_str) = cid.strip_prefix(EDIT_BTN_PREFIX) {
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             reply_comp_ephemeral(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -603,7 +605,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let show_name = parts[1] == "1";
         let page = parts[2].parse::<i64>().unwrap_or(1).clamp(1, 10_000);
         let _ = comp.defer(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             edit_comp_deferred(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -804,7 +806,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             _ => return,
         };
         let _ = comp.defer(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             followup_comp_ephemeral(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -815,7 +817,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             VoteTarget::Question,
             qid,
             value,
-            || state.check_qa_vote_flip_allowed(uid, "question", qid),
+            || state.check_qa_vote_flip_allowed(gid, uid, "question", qid),
         )
         .await
         {
@@ -863,7 +865,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             _ => return,
         };
         let _ = comp.defer(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             followup_comp_ephemeral(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -874,7 +876,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             VoteTarget::Answer,
             aid,
             value,
-            || state.check_qa_vote_flip_allowed(uid, "answer", aid),
+            || state.check_qa_vote_flip_allowed(gid, uid, "answer", aid),
         )
         .await
         {
@@ -915,7 +917,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             return;
         };
         let _ = comp.defer(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             followup_comp_ephemeral(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -953,7 +955,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         };
         let show_name = flag_str == "1";
         let _ = comp.defer(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             followup_comp_ephemeral(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -988,7 +990,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         };
         let show_name = flag_str == "1";
         let _ = comp.defer(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             followup_comp_ephemeral(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -1043,7 +1045,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             return;
         };
         let _ = comp.defer_ephemeral(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             edit_comp_deferred(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -1054,7 +1056,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             VoteTarget::Question,
             qid,
             value,
-            || state.check_qa_vote_flip_allowed(uid, "question", qid),
+            || state.check_qa_vote_flip_allowed(gid, uid, "question", qid),
         )
         .await
         {
@@ -1105,7 +1107,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             return;
         };
         let _ = comp.defer_ephemeral(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             edit_comp_deferred(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -1116,7 +1118,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             VoteTarget::Answer,
             aid,
             value,
-            || state.check_qa_vote_flip_allowed(uid, "answer", aid),
+            || state.check_qa_vote_flip_allowed(gid, uid, "answer", aid),
         )
         .await
         {
@@ -1157,7 +1159,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             return;
         };
         let _ = comp.defer_ephemeral(&ctx.http).await;
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             edit_comp_deferred(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
@@ -1229,10 +1231,11 @@ async fn handle_staff_mod_button(
                 .guild(guild_id)
                 .and_then(|g| g.members.get(&actor_id).cloned())
         });
+        let gcfg = state.guild_config(gid).await;
         let is_mod = state.config.bot_owner_ids.contains(&actor_id.get())
             || fast_member
                 .as_ref()
-                .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, m, state));
+                .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, m, state, &gcfg));
         if !is_mod {
             reply_comp_ephemeral(
                 &ctx.http,
@@ -1357,9 +1360,10 @@ async fn handle_staff_mod_button(
         Ok(m) => Some(m),
         Err(_) => comp.member.as_deref().cloned(),
     };
+    let gcfg = state.guild_config(gid).await;
     let is_mod = member
         .as_ref()
-        .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, m, state));
+        .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, m, state, &gcfg));
 
     if !is_mod {
         followup_comp_ephemeral(
@@ -1600,7 +1604,7 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
 
     // 1. Ask Question submit (one-form or step-2).
     if cid == MODAL_ASK || cid.starts_with(MODAL_ASK_CAT_PREFIX) {
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             edit_modal_deferred(&ctx.http, modal, qa_opt_out_card()).await;
             return;
         }
@@ -1677,7 +1681,7 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
 
     // 2. Answer submit.
     if let Some(qid_str) = cid.strip_prefix(MODAL_ANSWER_PREFIX) {
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             edit_modal_deferred(&ctx.http, modal, qa_opt_out_card()).await;
             return;
         }
@@ -1742,7 +1746,7 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
 
     // 3. Edit question submit.
     if let Some(qid_str) = cid.strip_prefix(MODAL_EDIT_PREFIX) {
-        if is_qa_restricted(state, uid).await {
+        if is_qa_restricted(state, gid, uid).await {
             edit_modal_deferred(&ctx.http, modal, qa_opt_out_card()).await;
             return;
         }
@@ -1824,9 +1828,10 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
             Ok(m) => Some(m),
             Err(_) => modal.member.as_deref().cloned(),
         };
+        let gcfg = state.guild_config(gid).await;
         let is_mod = member
             .as_ref()
-            .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, m, state));
+            .is_some_and(|m| member_is_staff_moderator(&ctx.cache, guild_id, m, state, &gcfg));
         if !is_mod {
             edit_modal_deferred(
                 &ctx.http,

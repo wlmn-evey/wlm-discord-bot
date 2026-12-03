@@ -8,7 +8,7 @@ use crate::bot::ui::{
     button_row, container, divider, section_thumb, select_row, send_v2_deferred, text,
     unicode_emoji,
 };
-use crate::bot::welcome_wagon::member_has_welcome_wagon_permission;
+use crate::bot::welcome_wagon::member_has_welcome_wagon_permission_with_config;
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::warnings::WarningRow;
@@ -34,7 +34,7 @@ pub(super) async fn build_dossier_card<'a>(
 ) -> Result<(Vec<CreateComponent<'a>>, Vec<WarningRow>), BotError> {
     let uid = user.id.get();
     let gid = guild_id.get();
-    let cfg = &ctx.data().config;
+    let gcfg = ctx.data().guild_config(gid).await;
 
     struct CachedMemberInfo {
         display_name: String,
@@ -114,13 +114,13 @@ pub(super) async fn build_dossier_card<'a>(
             avatar_url: m.face(),
             joined_unix: m.joined_at.map(|ts| ts.unix_timestamp()),
             timeout_unix,
-            has_member_role: cfg
+            has_member_role: gcfg
                 .approval_member_role_id
                 .is_some_and(|r| m.roles.contains(&RoleId::new(r))),
-            has_unapproved_role: cfg
+            has_unapproved_role: gcfg
                 .approval_unapproved_role_id
                 .is_some_and(|r| m.roles.contains(&RoleId::new(r))),
-            has_new_in_town: cfg
+            has_new_in_town: gcfg
                 .welcome_new_in_town_role_id
                 .is_some_and(|r| m.roles.contains(&RoleId::new(r))),
             role_mentions,
@@ -130,7 +130,7 @@ pub(super) async fn build_dossier_card<'a>(
     let pool = &ctx.data().pool;
     let profile = db::levels::get_user(pool, uid, gid).await?;
     let rank = db::levels::get_user_rank(pool, uid, gid).await?;
-    let message_count = db::activity::get_message_count(pool, uid).await?;
+    let message_count = db::activity::get_message_count(pool, gid, uid).await?;
     let (total_warns, active_warns) = db::warnings::count_user_warnings(pool, gid, uid)
         .await
         .unwrap_or((0, 0));
@@ -338,9 +338,7 @@ pub(super) async fn build_dossier_card<'a>(
             .cache()
             .guild(guild_id)
             .is_some_and(|g| g.owner_id == user.id);
-        let approval_configured = cfg.approval_member_role_id.is_some()
-            && cfg.approval_unapproved_role_id.is_some()
-            && cfg.welcome_new_in_town_role_id.is_some();
+        let approval_configured = gcfg.approval_ready();
         let needs_approval = approval_configured
             && !user.bot()
             && user.id != ctx.author().id
@@ -405,12 +403,19 @@ pub(crate) async fn open_dossier_workstation(
     ctx.defer_ephemeral().await?;
 
     let inv_id = ctx.id();
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
     let author_member = ctx.author_member().await;
     let allow_timeout = author_member
         .as_deref()
         .is_some_and(|m| member_can_timeout(ctx.cache(), guild_id, m));
     let allow_graduate = author_member.as_deref().is_some_and(|m| {
-        member_has_welcome_wagon_permission(ctx.cache(), guild_id, m, &ctx.data())
+        member_has_welcome_wagon_permission_with_config(
+            ctx.cache(),
+            guild_id,
+            m,
+            &ctx.data(),
+            &gcfg,
+        )
     });
     let buttons = DossierActionButtons {
         tab_id: format!("dossier_tab_{inv_id}"),

@@ -32,9 +32,9 @@ pub async fn tomato_duel(
     #[max = 500]
     wager: Option<i64>,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     let challenger = ctx.author();
     let wager = wager.unwrap_or(50).clamp(0, 500);
 
@@ -50,7 +50,8 @@ pub async fn tomato_duel(
         .await;
     }
 
-    if let Some(guild_id) = ctx.guild_id() {
+    let guild_id = serenity::GuildId::new(gid);
+    {
         let can_view = ctx
             .cache()
             .guild(guild_id)
@@ -78,9 +79,8 @@ pub async fn tomato_duel(
     }
 
     let state = ctx.data();
-    if let Some(guild_id) = ctx.guild_id()
-        && channel_busy_level(&state, ctx.cache(), guild_id, ctx.channel_id()).await
-            == ChannelBusyLevel::VeryBusy
+    if channel_busy_level(&state, ctx.cache(), guild_id, ctx.channel_id()).await
+        == ChannelBusyLevel::VeryBusy
     {
         return reject_with_cooldown_refund(
             ctx,
@@ -91,14 +91,20 @@ pub async fn tomato_duel(
     let pool = &state.pool;
     let c_id = challenger.id.get();
     let o_id = opponent.user.id.get();
-    if db::privacy::is_restricted_fail_closed(pool, c_id, "game_participation").await {
+    if state
+        .is_privacy_restricted(gid, c_id, "game_participation")
+        .await
+    {
         return reject_with_cooldown_refund(
             ctx,
             "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to duel again.",
         )
         .await;
     }
-    if db::privacy::is_restricted_fail_closed(pool, o_id, "game_participation").await {
+    if state
+        .is_privacy_restricted(gid, o_id, "game_participation")
+        .await
+    {
         return reject_with_cooldown_refund(
             ctx,
             format!(
@@ -108,8 +114,10 @@ pub async fn tomato_duel(
         )
         .await;
     }
-    let c_stats = db::tomato::get_stats(pool, c_id).await?;
-    let o_stats = db::tomato::get_stats(pool, o_id).await?;
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+    let c_stats = db::tomato::get_stats(pool, scope_key, c_id).await?;
+    let o_stats = db::tomato::get_stats(pool, scope_key, o_id).await?;
 
     if c_stats.as_ref().is_some_and(|s| s.opted_out) {
         return reject_with_cooldown_refund(
@@ -167,7 +175,8 @@ pub async fn tomato_duel(
         .await;
     }
 
-    let Some(_duel_guard) = UserSetGuard::try_acquire_pair(&state.tomato_active_duels, c_id, o_id)
+    let Some(_duel_guard) =
+        UserSetGuard::try_acquire_pair(&state.tomato_active_duels, (gid, c_id), (gid, o_id))
     else {
         return reject_with_cooldown_refund(
             ctx,
@@ -287,6 +296,8 @@ pub async fn tomato_duel(
     for round in 1..=MAX_DUEL_ROUNDS {
         let outcome = run_duel_round(
             ctx,
+            gid,
+            scope_key,
             &mut msg,
             round,
             challenger.id,
@@ -304,16 +315,18 @@ pub async fn tomato_duel(
         };
 
         let can_rematch = if round < MAX_DUEL_ROUNDS {
-            let c_ok = !db::privacy::is_restricted_fail_closed(pool, c_id, "game_participation")
+            let c_ok = !state
+                .is_privacy_restricted(gid, c_id, "game_participation")
                 .await
-                && db::tomato::get_stats(pool, c_id)
+                && db::tomato::get_stats(pool, scope_key, c_id)
                     .await
                     .ok()
                     .flatten()
                     .is_some_and(|s| !s.opted_out && !s.basil_only && s.coins >= wager);
-            let o_ok = !db::privacy::is_restricted_fail_closed(pool, o_id, "game_participation")
+            let o_ok = !state
+                .is_privacy_restricted(gid, o_id, "game_participation")
                 .await
-                && db::tomato::get_stats(pool, o_id)
+                && db::tomato::get_stats(pool, scope_key, o_id)
                     .await
                     .ok()
                     .flatten()

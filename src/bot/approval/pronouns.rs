@@ -10,7 +10,6 @@ use tracing::warn;
 
 use crate::bot::ui::{container, divider, text, unicode_emoji, v2_channel_message};
 use crate::config::DEFAULT_PRONOUN_REGEX;
-use crate::db;
 use crate::state::AppState;
 
 use super::{
@@ -661,33 +660,25 @@ pub async fn resolve_pronoun_config(
     state: &AppState,
     guild_id: GuildId,
 ) -> (Regex, Option<String>) {
-    if let Ok(Some(settings)) = db::settings::get_guild_settings(&state.pool, guild_id.get()).await
-    {
-        let hint = settings
-            .pronoun_format_hint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if let Some(pattern) = settings.pronoun_regex
-            && pattern.len() <= 256
-            && let Ok(re) = RegexBuilder::new(&pattern)
-                .size_limit(1 << 20)
-                .dfa_size_limit(1 << 20)
-                .build()
-        {
-            return (re, hint);
-        }
-        let fallback_re = Regex::new(&state.config.pronoun_regex).unwrap_or_else(|_| {
-            Regex::new(DEFAULT_PRONOUN_REGEX).expect("default pronoun regex is valid")
-        });
-        return (fallback_re, hint);
-    }
-
-    let re = Regex::new(&state.config.pronoun_regex).unwrap_or_else(|_| {
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let hint = gcfg
+        .pronoun_format_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let re = if gcfg.pronoun_regex.len() <= 256 {
+        RegexBuilder::new(&gcfg.pronoun_regex)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+            .unwrap_or_else(|_| {
+                Regex::new(DEFAULT_PRONOUN_REGEX).expect("default pronoun regex is valid")
+            })
+    } else {
         Regex::new(DEFAULT_PRONOUN_REGEX).expect("default pronoun regex is valid")
-    });
-    (re, None)
+    };
+    (re, hint)
 }
 
 /// Post the permanent waiting-room pronoun panel as a Components V2 card (usable from both `/setup-waiting-room` and Dashboard API).
@@ -802,20 +793,39 @@ pub(super) async fn apply_pronouns_and_approve(
 
     // Acquire the in-flight guard BEFORE calling `edit_member` so the resulting `GUILD_MEMBER_UPDATE`
     // gateway event does not race this handler or steal approval/error reporting.
-    let _guard = ApprovalInFlightGuard::try_acquire(&state.approvals_in_flight, user_id.get())
-        .ok_or_else(|| {
-            "Hang tight, I'm already updating your roles! Give it a second and try again if needed."
-                .to_string()
-        })?;
+    let _guard = ApprovalInFlightGuard::try_acquire(
+        &state.approvals_in_flight,
+        guild_id.get(),
+        user_id.get(),
+    )
+    .ok_or_else(|| {
+        "Hang tight, I'm already updating your roles! Give it a second and try again if needed."
+            .to_string()
+    })?;
 
-    let member_role = state
-        .config
-        .approval_member_role_id
-        .map(serenity::RoleId::new);
-    let unapproved_role = state
-        .config
-        .approval_unapproved_role_id
-        .map(serenity::RoleId::new);
+    let gcfg = state.guild_config(guild_id.get()).await;
+    if !gcfg.approval_ready() {
+        return match guild_id
+            .edit_member(&ctx.http, user_id, EditMember::new().nickname(&new_nick))
+            .await
+        {
+            Ok(_) => Ok(PronounApplyResult {
+                nick: new_nick,
+                outcome: ApprovalOutcome::AlreadyApproved,
+                nick_unchanged: false,
+            }),
+            Err(err) => {
+                warn!(guild_id = guild_id.get(), user_id = user_id.get(), error = %err, "Failed to update member nickname");
+                Err(
+                    "I don't have permission to change your nickname (usually because you're the server owner or have a higher role). You can edit your server nickname manually instead!"
+                        .to_string(),
+                )
+            }
+        };
+    }
+
+    let member_role = gcfg.approval_member_role_id.map(serenity::RoleId::new);
+    let unapproved_role = gcfg.approval_unapproved_role_id.map(serenity::RoleId::new);
     let already_approved = match (member_role, unapproved_role) {
         (Some(mr), Some(ur)) => member.roles.contains(&mr) && !member.roles.contains(&ur),
         _ => false,
@@ -847,7 +857,13 @@ pub(super) async fn apply_pronouns_and_approve(
         && ctx.cache.guild(guild_id).is_some_and(|g| {
             let perms = g.member_permissions(&member);
             member.user.id == g.owner_id
-                || super::is_staff_member(&state.config, member.user.id.get(), &member.roles, perms)
+                || super::is_staff_member(
+                    &state.config,
+                    &gcfg,
+                    member.user.id.get(),
+                    &member.roles,
+                    perms,
+                )
         });
 
     let (final_nick, nick_unchanged) = match guild_id

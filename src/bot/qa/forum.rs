@@ -756,6 +756,20 @@ fn is_known_non_thread_channel(
     })
 }
 
+fn resolve_guild_id_from_cache(cache: &serenity::Cache, channel_id: u64) -> Option<u64> {
+    cache.guilds().into_iter().find_map(|gid| {
+        let g = cache.guild(gid)?;
+        if g.threads.iter().any(|t| t.id.get() == channel_id)
+            || g.viewable_channels
+                .contains_key(&ChannelId::new(channel_id))
+        {
+            Some(gid.get())
+        } else {
+            None
+        }
+    })
+}
+
 /// Record direct human text replies posted inside a Q&A Forum thread into `qa_answers`.
 pub async fn on_forum_message(ctx: &serenity::Context, msg: &Message, state: &AppState) {
     if msg.author.bot() || msg.webhook_id.is_some() {
@@ -768,11 +782,7 @@ pub async fn on_forum_message(ctx: &serenity::Context, msg: &Message, state: &Ap
         return;
     };
     let gid = guild_id.get();
-    if state
-        .config
-        .guild_id
-        .is_some_and(|configured| configured != gid)
-    {
+    if !state.is_guild_allowed(gid) {
         return;
     }
     let channel_id = msg.channel_id.get();
@@ -799,7 +809,8 @@ pub async fn on_forum_message(ctx: &serenity::Context, msg: &Message, state: &Ap
     }
 
     // GDPR Art. 21 fail-closed enforcement: never ingest replies from members opted out of Q&A.
-    if db::privacy::is_restricted_fail_closed(&state.pool, msg.author.id.get(), "qa_participation")
+    if state
+        .is_privacy_restricted(gid, msg.author.id.get(), "qa_participation")
         .await
     {
         return;
@@ -856,14 +867,14 @@ pub async fn on_forum_message_update(ctx: &serenity::Context, updated: &Message,
     if updated.author.bot() || updated.webhook_id.is_some() {
         return;
     }
-    let Some(gid) = updated.guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+    let Some(gid) = updated
+        .guild_id
+        .map(|g| g.get())
+        .or_else(|| resolve_guild_id_from_cache(&ctx.cache, updated.channel_id.get()))
+    else {
         return;
     };
-    if state
-        .config
-        .guild_id
-        .is_some_and(|configured| configured != gid)
-    {
+    if !state.is_guild_allowed(gid) {
         return;
     }
     let channel_id = updated.channel_id.get();
@@ -918,14 +929,13 @@ pub async fn on_forum_messages_deleted(
     if message_ids.is_empty() {
         return;
     }
-    let Some(gid) = guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+    let Some(gid) = guild_id
+        .map(|g| g.get())
+        .or_else(|| resolve_guild_id_from_cache(&ctx.cache, channel_id.get()))
+    else {
         return;
     };
-    if state
-        .config
-        .guild_id
-        .is_some_and(|configured| configured != gid)
-    {
+    if !state.is_guild_allowed(gid) {
         return;
     }
     let cid = channel_id.get();
@@ -1087,7 +1097,13 @@ pub async fn reconcile_forum_thread_snapshot(
             }
         } else if allow_new_inserts {
             // GDPR Art. 21 fail-closed enforcement: never ingest replies from opted-out authors.
-            if db::privacy::is_restricted_fail_closed(pool, msg.author_id, "qa_participation").await
+            if db::privacy::is_restricted_for_guild_fail_closed(
+                pool,
+                guild_id,
+                msg.author_id,
+                "qa_participation",
+            )
+            .await
             {
                 continue;
             }
@@ -1239,24 +1255,24 @@ pub async fn reconcile_forum_thread_replies(
     stats
 }
 
-/// Catch up all Discord Forum-linked Q&A questions (missed replies, edits, and deletions while
-/// offline or during gateway hiccups). Serialized via `state.qa_forum_reconcile_lock`.
+/// Catch up all Discord Forum-linked Q&A questions for `guild_id` (missed replies, edits, and
+/// deletions while offline or during gateway hiccups). Serialized per guild via
+/// `state.qa_forum_reconcile_lock_for(guild_id)`.
 pub async fn reconcile_all_forum_replies_once(
     http: &serenity::Http,
     cache: &serenity::Cache,
     state: &AppState,
+    guild_id: u64,
     trigger: &'static str,
     include_closed: bool,
 ) -> ForumReconcileSummary {
-    let _guard = state.qa_forum_reconcile_lock.lock().await;
+    let lock = state.qa_forum_reconcile_lock_for(guild_id);
+    let _guard = lock.lock().await;
     let mut summary = ForumReconcileSummary::default();
     if state.shutdown.is_cancelled() {
         return summary;
     }
 
-    let Some(guild_id) = state.config.guild_id else {
-        return summary;
-    };
     let Ok(cfg) = qa::get_settings(&state.pool, guild_id).await else {
         return summary;
     };
@@ -1345,18 +1361,20 @@ pub async fn reconcile_all_forum_replies_once(
     }
 
     if !summary.had_failures && !state.shutdown.is_cancelled() {
-        let _ = db::jobs::record_run(&state.pool, JOB_QA_FORUM_RECONCILE).await;
+        let _ = db::jobs::record_run(&state.pool, guild_id, JOB_QA_FORUM_RECONCILE).await;
     }
 
     summary
 }
 
-/// Spawn a non-blocking Forum reply catch-up sweep (called immediately on `Ready` and `Resume`
-/// so restarts, deploys, and gateway reconnects never drop comments posted while offline).
+/// Spawn a non-blocking Forum reply catch-up sweep for `guild_id` (called immediately on `Ready`,
+/// `GuildCreate`, and `Resume` so restarts, deploys, and gateway reconnects never drop comments
+/// posted while offline).
 pub fn trigger_qa_forum_reply_reconciliation(
     http: Arc<serenity::Http>,
     cache: Arc<serenity::Cache>,
     state: AppState,
+    guild_id: u64,
     trigger: &'static str,
     include_closed: bool,
 ) {
@@ -1364,13 +1382,20 @@ pub fn trigger_qa_forum_reply_reconciliation(
         if state.shutdown.is_cancelled() {
             return;
         }
-        let _ =
-            reconcile_all_forum_replies_once(&http, &cache, &state, trigger, include_closed).await;
+        let _ = reconcile_all_forum_replies_once(
+            &http,
+            &cache,
+            &state,
+            guild_id,
+            trigger,
+            include_closed,
+        )
+        .await;
     });
 }
 
-/// Ongoing periodic safety-net worker that reconciles all open Q&A Forum threads every 15 minutes
-/// so even silently dropped gateway events are always caught up.
+/// Ongoing periodic safety-net worker that reconciles all open Q&A Forum threads across every
+/// active guild every 15 minutes so even silently dropped gateway events are always caught up.
 pub fn spawn_qa_forum_reply_reconcile_task(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(PERIODIC_FORUM_RECONCILE_INTERVAL);
@@ -1386,14 +1411,20 @@ pub fn spawn_qa_forum_reply_reconcile_task(state: AppState) {
                 }
                 _ = ticker.tick() => {
                     if let Some(handle) = state.discord_handle().await {
-                        let _ = reconcile_all_forum_replies_once(
-                            &handle.http,
-                            &handle.cache,
-                            &state,
-                            "periodic",
-                            false,
-                        )
-                        .await;
+                        for gid in state.active_guild_ids().await {
+                            if state.shutdown.is_cancelled() {
+                                break;
+                            }
+                            let _ = reconcile_all_forum_replies_once(
+                                &handle.http,
+                                &handle.cache,
+                                &state,
+                                gid,
+                                "periodic",
+                                false,
+                            )
+                            .await;
+                        }
                     }
                 }
             }

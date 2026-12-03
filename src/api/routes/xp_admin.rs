@@ -212,6 +212,7 @@ fn parse_excluded_role_strings(settings: &XpSettingsRow) -> Vec<String> {
 
 async fn enrich_ledger_rows(
     state: &AppState,
+    guild_id: u64,
     rows: Vec<db::xp_ledger::XpLedgerRow>,
 ) -> Vec<XpLedgerEntryDto> {
     let needed_ids: HashSet<u64> = rows
@@ -223,7 +224,7 @@ async fn enrich_ledger_rows(
         })
         .flatten()
         .collect();
-    let entities = resolve_guild_entities(state, &needed_ids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(state, guild_id, &needed_ids, &HashSet::new()).await;
 
     rows.into_iter()
         .map(|row| {
@@ -251,15 +252,10 @@ async fn enrich_ledger_rows(
 
 /// Admin: fetch guild XP engine settings and configured per-role XP multipliers.
 pub async fn get_xp_settings_api(
-    _auth: AdminAuth,
+    AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
 ) -> Result<Json<XpSettingsResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
 
     let settings = db::xp_ledger::get_xp_settings(&state.pool, gid)
         .await
@@ -283,12 +279,7 @@ pub async fn update_xp_settings_api(
     State(state): State<AppState>,
     Json(payload): Json<UpdateXpSettingsRequest>,
 ) -> Result<Json<XpSettingsResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
 
     let clean_excluded_roles =
         validate_snowflake_vec(&payload.excluded_role_ids, "excluded_role_ids")?;
@@ -358,12 +349,7 @@ pub async fn upsert_xp_multiplier_api(
     AxumPath(role_id_str): AxumPath<String>,
     Json(payload): Json<UpsertRoleMultiplierRequest>,
 ) -> Result<Json<XpRoleMultiplierDto>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     let role_nz = parse_snowflake(&role_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid role ID: {msg}")))?;
     if role_nz.get() == gid {
@@ -420,12 +406,7 @@ pub async fn delete_xp_multiplier_api(
     State(state): State<AppState>,
     AxumPath(role_id_str): AxumPath<String>,
 ) -> Result<Json<DeleteRoleMultiplierResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     let role_nz = parse_snowflake(&role_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid role ID: {msg}")))?;
 
@@ -467,18 +448,11 @@ pub async fn delete_xp_multiplier_api(
 
 /// Staff: query the paginated immutable guild XP ledger with optional user & source filters.
 pub async fn list_xp_ledger_api(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<XpLedgerQuery>,
 ) -> Result<Json<XpLedgerListResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Ok(Json(XpLedgerListResponse {
-            entries: vec![],
-            total: 0,
-            limit: 50,
-            offset: 0,
-        }));
-    };
+    let gid = staff.require_guild_id()?;
 
     let user_filter = match query
         .user_id
@@ -519,7 +493,7 @@ pub async fn list_xp_ledger_api(
             .await
             .map_err(|err| map_xp_error("list_xp_ledger", err))?;
 
-    let entries = enrich_ledger_rows(&state, rows).await;
+    let entries = enrich_ledger_rows(&state, gid, rows).await;
     Ok(Json(XpLedgerListResponse {
         entries,
         total,
@@ -530,19 +504,14 @@ pub async fn list_xp_ledger_api(
 
 /// Staff: inspect a single member's XP profile, active role multiplier, UTC daily caps, and ledger.
 pub async fn get_member_xp_detail_api(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     AxumPath(user_id_str): AxumPath<String>,
     Query(query): Query<MemberXpQuery>,
 ) -> Result<Json<MemberXpDetailResponse>, ApiError> {
     let uid_nz = parse_snowflake(&user_id_str)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
 
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).clamp(0, 100_000);
@@ -612,10 +581,10 @@ pub async fn get_member_xp_detail_api(
             .await
             .map_err(|err| map_xp_error("list_member_xp_ledger", err))?;
 
-    let ledger = enrich_ledger_rows(&state, ledger_rows).await;
+    let ledger = enrich_ledger_rows(&state, gid, ledger_rows).await;
     let mut ids = HashSet::new();
     ids.insert(uid_nz.get());
-    let entities = resolve_guild_entities(&state, &ids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(&state, gid, &ids, &HashSet::new()).await;
 
     Ok(Json(MemberXpDetailResponse {
         user_id: uid_nz.get().to_string(),
@@ -642,12 +611,7 @@ pub async fn preview_guild_xp_reset_api(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
 ) -> Result<Json<GuildResetPreview>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let preview =
         db::xp_ledger::create_guild_reset_preview(&state.pool, gid, staff_uid, Utc::now())
@@ -663,12 +627,7 @@ pub async fn execute_guild_xp_reset_api(
     State(state): State<AppState>,
     Json(payload): Json<ExecuteGuildResetRequest>,
 ) -> Result<Json<GuildResetExecution>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let safe_reason = normalize_reason(payload.reason.as_deref().unwrap_or(""), 200);
 
@@ -722,27 +681,24 @@ pub async fn execute_guild_xp_reset_api(
 
 /// Staff: export ranked server XP leaderboard as CSV with spreadsheet formula neutralization.
 pub async fn export_xp_leaderboard_csv_api(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<ExportXpCsvQuery>,
 ) -> Result<Response, ApiError> {
+    let gid = staff.require_guild_id()?;
     let window = XpLeaderboardWindow::from_raw(query.window.as_deref());
     let now = Utc::now();
 
-    let rows = if let Some(gid) = state.config.guild_id {
-        db::xp_ledger::get_leaderboard_window(&state.pool, gid, window, 500, 0, now)
-            .await
-            .map_err(|err| map_xp_error("export_xp_csv", err))?
-    } else {
-        vec![]
-    };
+    let rows = db::xp_ledger::get_leaderboard_window(&state.pool, gid, window, 500, 0, now)
+        .await
+        .map_err(|err| map_xp_error("export_xp_csv", err))?;
 
     let needed_ids: HashSet<u64> = rows
         .iter()
         .filter(|r| r.user_id > 0)
         .map(|r| r.user_id as u64)
         .collect();
-    let entities = resolve_guild_entities(&state, &needed_ids, &HashSet::new()).await;
+    let entities = resolve_guild_entities(&state, gid, &needed_ids, &HashSet::new()).await;
 
     let mut csv = String::from("rank,user_id,display_name,level,total_xp,period_xp,window\r\n");
     for (idx, row) in rows.iter().enumerate() {

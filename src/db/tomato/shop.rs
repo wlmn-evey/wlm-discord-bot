@@ -41,16 +41,18 @@ pub enum ShopPurchaseResult {
 /// Atomically deduct `cost` coins and add `chosen_item` to inventory in a single transaction.
 pub async fn purchase_lootbox(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     cost: i64,
     chosen_item: &str,
 ) -> sqlx::Result<LootboxPurchaseResult> {
-    purchase_lootboxes_bulk(pool, user_id, cost, &[(chosen_item, 1)]).await
+    purchase_lootboxes_bulk(pool, scope_key, user_id, cost, &[(chosen_item, 1)]).await
 }
 
 /// Atomically deduct `total_cost` coins and add multiple rolled items in one transaction.
 pub async fn purchase_lootboxes_bulk(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     total_cost: i64,
     items: &[(&str, i64)],
@@ -61,25 +63,28 @@ pub async fn purchase_lootboxes_bulk(
         ));
     }
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
     let updated = sqlx::query(
         r#"
         UPDATE tomato_stats
         SET coins = coins - $1,
             updated_at = utc_now_iso()
-        WHERE user_id = $2 AND coins >= $1
+        WHERE scope_key = $2 AND user_id = $3 AND coins >= $1
         "#,
     )
     .bind(total_cost)
+    .bind(scope_key)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
 
-    let (balance,): (i64,) = sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1")
-        .bind(user_id as i64)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (balance,): (i64,) =
+        sqlx::query_as("SELECT coins FROM tomato_stats WHERE scope_key = $1 AND user_id = $2")
+            .bind(scope_key)
+            .bind(user_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
 
     if updated.rows_affected() == 0 {
         tx.commit().await?;
@@ -90,7 +95,7 @@ pub async fn purchase_lootboxes_bulk(
 
     for (item_name, qty) in items {
         if *qty > 0 {
-            add_to_inventory_tx(&mut tx, user_id, item_name, *qty).await?;
+            add_to_inventory_tx(&mut tx, scope_key, user_id, item_name, *qty).await?;
         }
     }
     tx.commit().await?;
@@ -103,6 +108,7 @@ pub async fn purchase_lootboxes_bulk(
 /// persist updated `lootbox_pity`, and grant all rolled items in a single transaction.
 pub async fn purchase_lootboxes_with_pity(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     unit_cost: i64,
     unit_rolls: &[f64],
@@ -116,26 +122,29 @@ pub async fn purchase_lootboxes_with_pity(
         .checked_mul(unit_rolls.len() as i64)
         .ok_or_else(|| sqlx::Error::Protocol("lootbox total cost overflow".into()))?;
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
     let updated = sqlx::query(
         r#"
         UPDATE tomato_stats
         SET coins = coins - $1,
             updated_at = utc_now_iso()
-        WHERE user_id = $2 AND coins >= $1
+        WHERE scope_key = $2 AND user_id = $3 AND coins >= $1
         "#,
     )
     .bind(total_cost)
+    .bind(scope_key)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
 
-    let (balance, mut pity): (i64, i64) =
-        sqlx::query_as("SELECT coins, lootbox_pity FROM tomato_stats WHERE user_id = $1")
-            .bind(user_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (balance, mut pity): (i64, i64) = sqlx::query_as(
+        "SELECT coins, lootbox_pity FROM tomato_stats WHERE scope_key = $1 AND user_id = $2",
+    )
+    .bind(scope_key)
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     if updated.rows_affected() == 0 {
         tx.commit().await?;
@@ -151,15 +160,16 @@ pub async fn purchase_lootboxes_with_pity(
         *counts.entry(item).or_insert(0) += 1;
     }
 
-    sqlx::query("UPDATE tomato_stats SET lootbox_pity = $1 WHERE user_id = $2")
+    sqlx::query("UPDATE tomato_stats SET lootbox_pity = $1 WHERE scope_key = $2 AND user_id = $3")
         .bind(pity)
+        .bind(scope_key)
         .bind(user_id as i64)
         .execute(&mut *tx)
         .await?;
 
     let items: Vec<(&'static str, i64)> = counts.into_iter().collect();
     for &(item_name, qty) in &items {
-        add_to_inventory_tx(&mut tx, user_id, item_name, qty).await?;
+        add_to_inventory_tx(&mut tx, scope_key, user_id, item_name, qty).await?;
     }
 
     tx.commit().await?;
@@ -173,6 +183,7 @@ pub async fn purchase_lootboxes_with_pity(
 /// Atomically purchase a catalog item from `/tomato-shop`, enforcing optional inventory cap.
 pub async fn purchase_shop_item(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     cost: i64,
     item_name: &str,
@@ -185,15 +196,17 @@ pub async fn purchase_shop_item(
         ));
     }
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
-    let _: (i64,) =
-        sqlx::query_as("SELECT user_id FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
-            .bind(user_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let _: (i64,) = sqlx::query_as(
+        "SELECT user_id FROM tomato_stats WHERE scope_key = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(scope_key)
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
-    let current_qty = get_item_quantity_tx(&mut tx, user_id, item_name).await?;
+    let current_qty = get_item_quantity_tx(&mut tx, scope_key, user_id, item_name).await?;
     let next_qty = current_qty.saturating_add(quantity);
     if let Some(cap) = max_owned
         && next_qty > cap
@@ -210,18 +223,21 @@ pub async fn purchase_shop_item(
         UPDATE tomato_stats
         SET coins = coins - $1,
             updated_at = utc_now_iso()
-        WHERE user_id = $2 AND coins >= $1
+        WHERE scope_key = $2 AND user_id = $3 AND coins >= $1
         "#,
     )
     .bind(cost)
+    .bind(scope_key)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
 
-    let (balance,): (i64,) = sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1")
-        .bind(user_id as i64)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (balance,): (i64,) =
+        sqlx::query_as("SELECT coins FROM tomato_stats WHERE scope_key = $1 AND user_id = $2")
+            .bind(scope_key)
+            .bind(user_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
 
     if updated.rows_affected() == 0 {
         tx.commit().await?;
@@ -230,7 +246,7 @@ pub async fn purchase_shop_item(
         });
     }
 
-    add_to_inventory_tx(&mut tx, user_id, item_name, quantity).await?;
+    add_to_inventory_tx(&mut tx, scope_key, user_id, item_name, quantity).await?;
     tx.commit().await?;
     Ok(ShopPurchaseResult::Purchased {
         new_balance: balance,
@@ -244,10 +260,10 @@ pub struct AdminLootboxGrantResult {
     pub new_pity: i64,
 }
 
-/// Atomically grant `unit_rolls.len()` free lootboxes to `user_id`, respecting and updating their
-/// 15-box Golden pity counter without charging coins (Admin).
+/// Atomically grant `unit_rolls.len()` free lootboxes to `user_id` without charging coins (Admin).
 pub async fn admin_grant_lootboxes_with_pity(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     unit_rolls: &[f64],
 ) -> sqlx::Result<AdminLootboxGrantResult> {
@@ -257,13 +273,15 @@ pub async fn admin_grant_lootboxes_with_pity(
         ));
     }
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, user_id).await?;
+    ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
-    let (mut pity,): (i64,) =
-        sqlx::query_as("SELECT lootbox_pity FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
-            .bind(user_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (mut pity,): (i64,) = sqlx::query_as(
+        "SELECT lootbox_pity FROM tomato_stats WHERE scope_key = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(scope_key)
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let mut counts: BTreeMap<&'static str, i64> = BTreeMap::new();
     for &roll in unit_rolls {
@@ -277,17 +295,18 @@ pub async fn admin_grant_lootboxes_with_pity(
         UPDATE tomato_stats
         SET lootbox_pity = $1,
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE scope_key = $2 AND user_id = $3
         "#,
     )
     .bind(pity)
+    .bind(scope_key)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
 
     let items: Vec<(&'static str, i64)> = counts.into_iter().collect();
     for &(item_name, qty) in &items {
-        add_to_inventory_tx(&mut tx, user_id, item_name, qty).await?;
+        add_to_inventory_tx(&mut tx, scope_key, user_id, item_name, qty).await?;
     }
 
     tx.commit().await?;

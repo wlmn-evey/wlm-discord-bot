@@ -162,25 +162,28 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
 
     // 2. Persistent scheduled job runs (including onboarding_reconcile downtime watermark)
     assert!(
-        db::jobs::is_due(&pool, "daily_sam", Duration::hours(24))
+        db::jobs::is_due(&pool, guild_id, "daily_sam", Duration::hours(24))
             .await
             .unwrap()
     );
-    db::jobs::record_run(&pool, "daily_sam").await.unwrap();
+    db::jobs::record_run(&pool, guild_id, "daily_sam")
+        .await
+        .unwrap();
     assert!(
-        db::jobs::get_last_run(&pool, "daily_sam")
+        db::jobs::get_last_run(&pool, guild_id, "daily_sam")
             .await
             .unwrap()
             .is_some()
     );
     assert!(
-        !db::jobs::is_due(&pool, "daily_sam", Duration::hours(24))
+        !db::jobs::is_due(&pool, guild_id, "daily_sam", Duration::hours(24))
             .await
             .unwrap()
     );
     assert!(
         db::jobs::get_last_run(
             &pool,
+            guild_id,
             wlm_discord_bot::bot::approval::JOB_ONBOARDING_RECONCILE
         )
         .await
@@ -189,6 +192,7 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
     );
     db::jobs::record_run(
         &pool,
+        guild_id,
         wlm_discord_bot::bot::approval::JOB_ONBOARDING_RECONCILE,
     )
     .await
@@ -196,6 +200,7 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
     assert!(
         db::jobs::get_last_run(
             &pool,
+            guild_id,
             wlm_discord_bot::bot::approval::JOB_ONBOARDING_RECONCILE
         )
         .await
@@ -229,11 +234,13 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
     );
 
     // 4. Bulk lootbox purchase atomicity + pagination
-    db::tomato::increment_stat(&pool, user_id, TomatoStatField::Coins, 250)
+    let scope = format!("guild:{guild_id}");
+    db::tomato::increment_stat(&pool, &scope, user_id, TomatoStatField::Coins, 250)
         .await
         .unwrap();
     let failed_bulk = db::tomato::purchase_lootboxes_bulk(
         &pool,
+        &scope,
         user_id,
         300,
         &[("Regular Tomato", 2), ("Golden Tomato", 1)],
@@ -247,7 +254,7 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
         }
     );
     assert!(
-        db::tomato::get_inventory(&pool, user_id)
+        db::tomato::get_inventory(&pool, &scope, user_id)
             .await
             .unwrap()
             .is_empty()
@@ -255,6 +262,7 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
 
     let ok_bulk = db::tomato::purchase_lootboxes_bulk(
         &pool,
+        &scope,
         user_id,
         200,
         &[("Regular Tomato", 1), ("Golden Tomato", 1)],
@@ -266,7 +274,7 @@ async fn migration_0004_notes_jobs_bulk_lootbox_and_online_backup() {
         LootboxPurchaseResult::Purchased { new_balance: 50 }
     );
     assert_eq!(
-        db::tomato::count_leaderboard_players(&pool, TomatoStatField::Coins)
+        db::tomato::count_leaderboard_players(&pool, &scope, TomatoStatField::Coins)
             .await
             .unwrap(),
         1

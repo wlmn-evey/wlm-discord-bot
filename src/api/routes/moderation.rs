@@ -93,17 +93,11 @@ fn parse_date_bound(
 }
 
 pub async fn get_moderation_logs(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Query(query): Query<ModLogsQuery>,
 ) -> Result<Json<ModerationLogsResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Ok(Json(ModerationLogsResponse {
-            total_count: 0,
-            available_actions: vec![],
-            logs: vec![],
-        }));
-    };
+    let gid = staff.require_guild_id()?;
 
     let target_user_id =
         parse_optional_snowflake(query.target_user_id.as_deref(), "target_user_id")?;
@@ -143,7 +137,7 @@ pub async fn get_moderation_logs(
     let available_actions = db::moderation::list_distinct_actions(&state.pool, gid)
         .await
         .unwrap_or_default();
-    let logs = enrich_mod_log_rows(&state, rows).await;
+    let logs = enrich_mod_log_rows(&state, gid, rows).await;
 
     Ok(Json(ModerationLogsResponse {
         total_count,
@@ -186,15 +180,10 @@ pub struct UnlockChannelResponse {
 
 /// List all channels currently locked via `/lock` in this server.
 pub async fn get_channel_locks(
-    _auth: ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
 ) -> Result<Json<ChannelLocksResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Ok(Json(ChannelLocksResponse {
-            bot_connected: false,
-            locks: vec![],
-        }));
-    };
+    let gid = staff.require_guild_id()?;
     let bot_connected = state.discord_handle().await.is_some();
     let rows = db::channel_locks::list_locked_channels(&state.pool, gid)
         .await
@@ -210,7 +199,7 @@ pub async fn get_channel_locks(
             channel_ids.insert(cid.get());
         }
     }
-    let entities = resolve_guild_entities(&state, &user_ids, &channel_ids).await;
+    let entities = resolve_guild_entities(&state, gid, &user_ids, &channel_ids).await;
 
     let locks = rows
         .into_iter()
@@ -255,12 +244,8 @@ pub async fn unlock_channel(
             format!("Invalid channel ID: {msg}"),
         )
     })?;
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -305,7 +290,7 @@ pub async fn unlock_channel(
                 let is_mod_role = actor_member
                     .roles
                     .iter()
-                    .any(|r| state.config.flag_moderator_role_ids.contains(&r.get()))
+                    .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get()))
                     || guild
                         .member_permissions(actor_member)
                         .contains(Permissions::MODERATE_MEMBERS);

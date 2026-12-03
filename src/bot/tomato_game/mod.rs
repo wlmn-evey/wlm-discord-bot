@@ -18,6 +18,7 @@ mod stats;
 mod stats_render;
 mod throw;
 
+use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,7 @@ use crate::bot::busy::{
     try_claim_busy_notice_slot,
 };
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::tomato::{ITEM_FRESH_BASIL, TomatoStatField, roll_lootbox_with_pity};
 use crate::state::AppState;
 
@@ -211,14 +213,14 @@ impl TomatoKind {
     }
 }
 
-/// RAII lock guard for per-user in-flight sets (`tomato_targets_in_flight`, `tomato_active_duels`).
-pub(super) struct UserSetGuard {
-    set: Arc<DashSet<u64>>,
-    ids: Vec<u64>,
+/// RAII lock guard for in-flight sets (`tomato_targets_in_flight`, `tomato_active_duels`, `caprese_active_channels`).
+pub(super) struct UserSetGuard<K: Eq + Hash + Copy> {
+    set: Arc<DashSet<K>>,
+    ids: Vec<K>,
 }
 
-impl UserSetGuard {
-    pub(super) fn try_acquire_one(set: &Arc<DashSet<u64>>, id: u64) -> Option<Self> {
+impl<K: Eq + Hash + Copy> UserSetGuard<K> {
+    pub(super) fn try_acquire_one(set: &Arc<DashSet<K>>, id: K) -> Option<Self> {
         if set.insert(id) {
             Some(Self {
                 set: set.clone(),
@@ -229,7 +231,10 @@ impl UserSetGuard {
         }
     }
 
-    pub(super) fn try_acquire_pair(set: &Arc<DashSet<u64>>, a: u64, b: u64) -> Option<Self> {
+    pub(super) fn try_acquire_pair(set: &Arc<DashSet<K>>, a: K, b: K) -> Option<Self>
+    where
+        K: Ord,
+    {
         let (first, second) = if a <= b { (a, b) } else { (b, a) };
         if !set.insert(first) {
             return None;
@@ -249,12 +254,30 @@ impl UserSetGuard {
     }
 }
 
-impl Drop for UserSetGuard {
+impl<K: Eq + Hash + Copy> Drop for UserSetGuard<K> {
     fn drop(&mut self) {
         for id in &self.ids {
             self.set.remove(id);
         }
     }
+}
+
+/// Optional subtle footer label shown when a guild shares its Tomato economy across a Community Network.
+pub(super) fn shared_network_label(gcfg: &ResolvedGuildConfig) -> Option<String> {
+    if !gcfg.share_tomato_economy {
+        return None;
+    }
+    Some(
+        match gcfg
+            .network_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => format!("🌐 Shared across {name}"),
+            None => "🌐 Shared across your Community Network".to_string(),
+        },
+    )
 }
 
 /// Deterministic weighted roll mapper (pity = 0):
@@ -281,24 +304,30 @@ pub(super) fn roll_chance(probability: f64) -> bool {
     roll_unit() < probability
 }
 
-/// Check that a slash command is running in the configured guild, replying ephemerally if not.
+/// Check that a slash command is running in an allowed guild, replying ephemerally if not.
+/// Returns `Ok(Some(guild_id))` when allowed, or `Ok(None)` after replying.
 pub(super) async fn ensure_configured_guild(
     ctx: BotContext<'_>,
-) -> Result<bool, crate::bot::BotError> {
-    let ok = match (ctx.data().config.guild_id, ctx.guild_id()) {
-        (Some(expected), Some(actual)) => expected == actual.get(),
-        (None, Some(_)) => true,
-        _ => false,
+) -> Result<Option<u64>, crate::bot::BotError> {
+    let Some(gid) = ctx.guild_id().map(|g| g.get()) else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("The Tomato Game only works inside a server.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(None);
     };
-    if !ok {
+    if !ctx.data().is_guild_allowed(gid) {
         ctx.send(
             poise::CreateReply::default()
                 .content("The Tomato Game isn't enabled in this server.")
                 .ephemeral(true),
         )
         .await?;
+        return Ok(None);
     }
-    Ok(ok)
+    Ok(Some(gid))
 }
 
 /// Grant occasional coin or free lootbox rewards for active chatting outside `#waiting-room` (5+ words, 45s cooldown).
@@ -315,13 +344,15 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     let Some(guild_id) = message.guild_id else {
         return;
     };
-    if state.config.guild_id != Some(guild_id.get()) {
-        return;
-    }
-    if state.config.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+    let gid = guild_id.get();
+    if !state.is_guild_allowed(gid) {
         return;
     }
     if message.content.split_whitespace().count() < 5 {
+        return;
+    }
+    let gcfg = state.guild_config(gid).await;
+    if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
         return;
     }
 
@@ -331,7 +362,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             .contains_key(&serenity::ChannelId::new(message.channel_id.get()))
     });
     if !is_known_top_level_channel
-        && db::ask_mod::get_inquiry_by_thread(&state.pool, guild_id.get(), message.channel_id.get())
+        && db::ask_mod::get_inquiry_by_thread(&state.pool, gid, message.channel_id.get())
             .await
             .ok()
             .flatten()
@@ -341,12 +372,16 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     }
 
     let user_id = message.author.id.get();
-    if db::privacy::is_restricted_fail_closed(&state.pool, user_id, "game_participation").await {
+    if state
+        .is_privacy_restricted(gid, user_id, "game_participation")
+        .await
+    {
         return;
     }
     let now_inst = Instant::now();
     let cooldown_dur = Duration::from_secs(TOMATO_MSG_COOLDOWN_SECS);
-    if let Some(last) = state.tomato_msg_cooldowns.get(&user_id)
+    let cd_key = (gid, user_id);
+    if let Some(last) = state.tomato_msg_cooldowns.get(&cd_key)
         && now_inst.duration_since(*last) < cooldown_dur
     {
         return;
@@ -356,14 +391,22 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             .tomato_msg_cooldowns
             .retain(|_, ts| now_inst.duration_since(*ts) < cooldown_dur);
     }
-    state.tomato_msg_cooldowns.insert(user_id, now_inst);
+    state.tomato_msg_cooldowns.insert(cd_key, now_inst);
 
+    let scope_key = gcfg.tomato_scope_key.as_str();
     let next_gap = roll_range(15, 30);
 
-    let progress = match db::tomato::record_activity_message(&state.pool, user_id, next_gap).await {
+    let progress = match db::tomato::record_activity_message(
+        &state.pool,
+        scope_key,
+        user_id,
+        next_gap,
+    )
+    .await
+    {
         Ok(p) => p,
         Err(err) => {
-            warn!(user_id, error = %err, "Failed to update tomato activity progress");
+            warn!(guild_id = gid, user_id, error = %err, "Failed to update tomato activity progress");
             return;
         }
     };
@@ -384,16 +427,21 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
 
     let (notification, delete_after_secs, reaction_emoji, is_golden) = if roll_chance(0.80) {
         let reward_amount = roll_range(15, 35);
-        if let Err(err) =
-            db::tomato::increment_stat(&state.pool, user_id, TomatoStatField::Coins, reward_amount)
-                .await
+        if let Err(err) = db::tomato::increment_stat(
+            &state.pool,
+            scope_key,
+            user_id,
+            TomatoStatField::Coins,
+            reward_amount,
+        )
+        .await
         {
-            warn!(user_id, error = %err, "Failed to award milestone coins");
+            warn!(guild_id = gid, user_id, error = %err, "Failed to award milestone coins");
             return;
         }
         info!(
-            user_id,
-            reward_amount, "Granted tomato activity coin milestone"
+            guild_id = gid,
+            user_id, reward_amount, "Granted tomato activity coin milestone"
         );
         (
             format!(
@@ -405,12 +453,15 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         )
     } else if progress.basil_only || roll_chance(0.15) {
         if let Err(err) =
-            db::tomato::add_to_inventory(&state.pool, user_id, ITEM_FRESH_BASIL, 1).await
+            db::tomato::add_to_inventory(&state.pool, scope_key, user_id, ITEM_FRESH_BASIL, 1).await
         {
-            warn!(user_id, error = %err, "Failed to award milestone Fresh Basil");
+            warn!(guild_id = gid, user_id, error = %err, "Failed to award milestone Fresh Basil");
             return;
         }
-        info!(user_id, "Granted tomato activity Fresh Basil milestone");
+        info!(
+            guild_id = gid,
+            user_id, "Granted tomato activity Fresh Basil milestone"
+        );
         (
             format!(
                 "🌿 **{display_name}** picked up a fresh sprig of **Fresh Basil** while chatting!"
@@ -424,13 +475,15 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         let emoji = TomatoKind::from_item_name(chosen_item)
             .map(|k| k.emoji())
             .unwrap_or("🍅");
-        if let Err(err) = db::tomato::add_to_inventory(&state.pool, user_id, chosen_item, 1).await {
-            warn!(user_id, error = %err, "Failed to award milestone lootbox");
+        if let Err(err) =
+            db::tomato::add_to_inventory(&state.pool, scope_key, user_id, chosen_item, 1).await
+        {
+            warn!(guild_id = gid, user_id, error = %err, "Failed to award milestone lootbox");
             return;
         }
         info!(
-            user_id,
-            chosen_item, "Granted tomato activity lootbox milestone"
+            guild_id = gid,
+            user_id, chosen_item, "Granted tomato activity lootbox milestone"
         );
         let golden = chosen_item == "Golden Tomato";
         let ttl = if golden { 60 } else { 25 };

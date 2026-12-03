@@ -2,11 +2,11 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
-use serenity::{ChannelId, Color, CreateAllowedMentions, GuildId};
+use serenity::{ChannelId, Color, CreateAllowedMentions};
 use tracing::{error, info, warn};
 
 use super::givebutter::fetch_givebutter_transactions;
-use super::roles::revoke_supporter_role_and_notify;
+use super::roles::{revoke_supporter_role_across_participating_guilds, send_refund_revocation_dm};
 use crate::bot::ui::{container, divider, text, v2_channel_message};
 use crate::db;
 use crate::db::donations::DonationReconciliationRunRow;
@@ -52,7 +52,12 @@ pub async fn run_donation_reconciliation(
         )
         .await
         .map_err(|e| format!("Failed to finalize skipped reconciliation run: {e}"))?;
-        let _ = db::jobs::record_run(&state.pool, "donation_reconciliation").await;
+        let _ = db::jobs::record_run(
+            &state.pool,
+            db::jobs::GLOBAL_JOB_GUILD_ID,
+            "donation_reconciliation",
+        )
+        .await;
         return Ok(completed);
     };
 
@@ -71,15 +76,26 @@ pub async fn run_donation_reconciliation(
         )
         .await
         .map_err(|e| format!("Failed to finalize skipped reconciliation run: {e}"))?;
-        let _ = db::jobs::record_run(&state.pool, "donation_reconciliation").await;
+        let _ = db::jobs::record_run(
+            &state.pool,
+            db::jobs::GLOBAL_JOB_GUILD_ID,
+            "donation_reconciliation",
+        )
+        .await;
         return Ok(completed);
     };
 
+    let gcfg = state.guild_config(guild_id).await;
+    let fallback_supporter_role = if gcfg.is_primary {
+        state.config.supporter_role_id
+    } else {
+        None
+    };
     let settings = db::donations::get_settings(
         &state.pool,
         guild_id,
         &state.config.givebutter_donation_url,
-        state.config.supporter_role_id,
+        fallback_supporter_role,
     )
     .await
     .map_err(|e| format!("Failed to load donation settings: {e}"))?;
@@ -109,7 +125,12 @@ pub async fn run_donation_reconciliation(
             )
             .await
             .map_err(|e| format!("Failed to record failed reconciliation run: {e}"))?;
-            let _ = db::jobs::record_run(&state.pool, "donation_reconciliation").await;
+            let _ = db::jobs::record_run(
+                &state.pool,
+                db::jobs::GLOBAL_JOB_GUILD_ID,
+                "donation_reconciliation",
+            )
+            .await;
             notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
             return Ok(completed);
         }
@@ -182,17 +203,17 @@ pub async fn run_donation_reconciliation(
                         )
                         .await;
                         if !still_has_other_verified && let Some(uid) = from_db_id(link.member_id) {
-                            let removed = revoke_supporter_role_and_notify(
+                            let removed = revoke_supporter_role_across_participating_guilds(
                                 state,
-                                guild_id,
                                 uid.get(),
-                                &settings,
                                 "Auto-revoked after full Givebutter refund/chargeback",
-                                true,
                             )
                             .await;
-                            if removed {
-                                roles_revoked += 1;
+                            if removed > 0 {
+                                roles_revoked += removed as i64;
+                                if settings.send_confirmation_dm {
+                                    send_refund_revocation_dm(state, uid.get()).await;
+                                }
                             }
                         }
                     }
@@ -229,7 +250,12 @@ pub async fn run_donation_reconciliation(
     .await
     .map_err(|e| format!("Failed to finalize reconciliation run: {e}"))?;
 
-    let _ = db::jobs::record_run(&state.pool, "donation_reconciliation").await;
+    let _ = db::jobs::record_run(
+        &state.pool,
+        db::jobs::GLOBAL_JOB_GUILD_ID,
+        "donation_reconciliation",
+    )
+    .await;
 
     info!(
         guild_id,
@@ -311,13 +337,10 @@ async fn notify_reconciliation_alert(
     }
 }
 
-/// Spawn the hourly Givebutter donation reconciliation background task.
+/// Spawn the hourly Givebutter donation reconciliation background task (runs against the primary
+/// guild ledger and fans out refund revocations across all participating networked guilds).
 pub fn spawn_donation_reconciliation_task(state: AppState) {
     tokio::spawn(async move {
-        let Some(guild_id) = state.config.guild_id else {
-            return;
-        };
-
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(RECONCILE_STARTUP_DELAY_SECS)) => {}
@@ -330,8 +353,11 @@ pub fn spawn_donation_reconciliation_task(state: AppState) {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
                 _ = interval.tick() => {
+                    let Some(guild_id) = state.primary_guild_id().await else {
+                        continue;
+                    };
                     if let Err(err) = run_donation_reconciliation(&state, guild_id, "scheduler").await {
-                        warn!(guild_id = GuildId::new(guild_id).get(), error = %err, "Scheduled donation reconciliation error");
+                        warn!(guild_id, error = %err, "Scheduled donation reconciliation error");
                     }
                 }
             }

@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   CakeIcon,
   GlobeAltIcon,
   IdentificationIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, apiUrl } from '../api';
+import { apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
 import ConfirmDialog from '../components/ConfirmDialog';
 import { BrandBadge } from '../components/BrandLogo';
+import MemberServerPicker from '../components/MemberServerPicker';
 
 const MONTHS = [
   { value: '', label: 'Month...' },
@@ -56,6 +57,8 @@ const COMMON_TIMEZONES = [
 
 export default function MemberProfile() {
   const toast = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedGuildId = searchParams.get('guild_id') || null;
   const [loading, setLoading] = useState(true);
   const [member, setMember] = useState(null);
   const [meta, setMeta] = useState(null);
@@ -64,6 +67,16 @@ export default function MemberProfile() {
   const [optOutBusy, setOptOutBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  const handleSelectGuild = useCallback(
+    (gid, _guild, opts = {}) => {
+      const next = new URLSearchParams(searchParams);
+      if (gid) next.set('guild_id', gid);
+      else next.delete('guild_id');
+      setSearchParams(next, { replace: Boolean(opts.replace) });
+    },
+    [searchParams, setSearchParams]
+  );
 
   // Form state
   const [displayName, setDisplayName] = useState('');
@@ -90,9 +103,15 @@ export default function MemberProfile() {
     setLoading(true);
     setError(null);
     try {
-      const me = await apiFetch('/api/member/me', { suppressUnauthorized: true });
+      const me = await apiFetch('/api/member/me', {
+        suppressUnauthorized: true,
+        guildId: selectedGuildId,
+      });
       setMember(me);
-      const data = await apiFetch('/api/member/profile', { suppressUnauthorized: true });
+      const data = await apiFetch('/api/member/profile', {
+        suppressUnauthorized: true,
+        guildId: selectedGuildId,
+      });
       setMeta(data);
       hydrateForm(data.profile, me);
     } catch (err) {
@@ -105,7 +124,7 @@ export default function MemberProfile() {
     } finally {
       setLoading(false);
     }
-  }, [hydrateForm]);
+  }, [selectedGuildId, hydrateForm]);
 
   useEffect(() => {
     document.title = 'My Community Profile · WLM Community';
@@ -122,6 +141,7 @@ export default function MemberProfile() {
       const res = await apiFetch('/api/member/profile', {
         method: 'PUT',
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
         body: JSON.stringify({
           display_name: displayName,
           pronouns: pronouns || null,
@@ -151,12 +171,14 @@ export default function MemberProfile() {
         await apiFetch('/api/member/privacy/restrictions/birthday_announcements', {
           method: 'DELETE',
           suppressUnauthorized: true,
+          guildId: selectedGuildId,
         });
         toast.success('Birthday announcements resumed.');
       } else {
         await apiFetch('/api/member/privacy/restrictions', {
           method: 'POST',
           suppressUnauthorized: true,
+          guildId: selectedGuildId,
           body: JSON.stringify({ restriction_type: 'birthday_announcements' }),
         });
         toast.success('Paused birthday announcements for your account.');
@@ -175,6 +197,7 @@ export default function MemberProfile() {
       await apiFetch('/api/member/profile', {
         method: 'DELETE',
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
       });
       toast.success('Removed your community profile.');
       setConfirmDelete(false);
@@ -212,17 +235,23 @@ export default function MemberProfile() {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
           <div className="flex items-center gap-4">
-            <Link to="/privacy" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/privacy', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               My Privacy Settings
             </Link>
-            <Link to="/appeals" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/appeals', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               Moderation Appeals
             </Link>
-            <Link to="/donate" className="text-amber-300 hover:text-amber-200">
+            <Link to={withGuildQuery('/donate', selectedGuildId)} className="text-amber-300 hover:text-amber-200">
               Support &amp; Claim Role
             </Link>
           </div>
         </div>
+
+        <MemberServerPicker
+          enabled={Boolean(member)}
+          selectedGuildId={selectedGuildId}
+          onSelectGuild={handleSelectGuild}
+        />
 
         <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
           <div className="flex items-center gap-3.5">
@@ -266,7 +295,11 @@ export default function MemberProfile() {
                 under Privacy Settings.
               </p>
               <a
-                href={apiUrl('/api/auth/login?mode=member&return_to=/profile')}
+                href={apiUrl(
+                  `/api/auth/login?mode=member&return_to=${encodeURIComponent(
+                    withGuildQuery('/profile', selectedGuildId)
+                  )}`
+                )}
                 className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white transition"
               >
                 Sign in with Discord

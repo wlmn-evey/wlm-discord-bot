@@ -2,7 +2,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 
-use super::erasure::{ErasureSummary, execute_member_erasure_in_tx};
+use super::erasure::{ErasureSummary, PrivacyScope, execute_member_erasure_in_tx};
 use super::{
     DSR_TYPE_METADATA, DsrArchiveRow, DsrRow, NOTES_MAX_LEN, PrivacyError, PrivacyResult,
     PrivacySettingsRow, USERNAME_MAX_LEN, sanitize_control_chars,
@@ -574,12 +574,16 @@ pub async fn execute_dsr_erasure_with_audit(
         .ok_or_else(|| PrivacyError::Validation("Invalid subject Discord user ID.".to_string()))?
         .get();
 
-    let (summary, verified_donor_guilds) = execute_member_erasure_in_tx(&mut tx, uid).await?;
+    // Enforce strict guild-scoped erasure for Guild Admin DSRs so one server cannot erase
+    // a member's data from another server.
+    let scope = PrivacyScope::for_guild(pool, guild_id).await?;
+    let (summary, verified_donor_guilds) =
+        execute_member_erasure_in_tx(&mut tx, uid, &scope).await?;
 
     let summary_note = truncate_chars(
         &sanitize_control_chars(&format!(
-            "Executed platform-wide erasure (deleted={}, anonymized={}, exempt={}).",
-            summary.total_deleted, summary.total_anonymized, summary.total_exempt
+            "Executed {} erasure (deleted={}, anonymized={}, exempt={}).",
+            summary.scope, summary.total_deleted, summary.total_anonymized, summary.total_exempt
         )),
         NOTES_MAX_LEN,
     );
@@ -635,25 +639,72 @@ pub async fn list_dsr_archive(
     limit: i64,
     offset: i64,
 ) -> PrivacyResult<(Vec<DsrArchiveRow>, i64)> {
+    list_dsr_archive_scoped(pool, None, limit, offset).await
+}
+
+pub async fn list_dsr_archive_for_guild(
+    pool: &PgPool,
+    guild_id: u64,
+    limit: i64,
+    offset: i64,
+) -> PrivacyResult<(Vec<DsrArchiveRow>, i64)> {
+    list_dsr_archive_scoped(pool, Some(guild_id), limit, offset).await
+}
+
+async fn list_dsr_archive_scoped(
+    pool: &PgPool,
+    guild_id: Option<u64>,
+    limit: i64,
+    offset: i64,
+) -> PrivacyResult<(Vec<DsrArchiveRow>, i64)> {
     let limit = limit.clamp(1, 100);
     let offset = offset.max(0);
-    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM dsr_compliance_archive")
-        .fetch_one(pool)
-        .await?;
-    let rows: Vec<DsrArchiveRow> = sqlx::query_as(
-        r#"
-        SELECT
-            id, original_dsr_id, user_id_hash, request_type, final_status,
-            identity_verified, requested_at, completed_at, archived_at
-        FROM dsr_compliance_archive
-        ORDER BY archived_at DESC, id DESC
-        LIMIT $1 OFFSET $2
-        "#,
-    )
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?;
+    let (total, rows): (i64, Vec<DsrArchiveRow>) = match guild_id {
+        Some(gid) => {
+            let (total,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM dsr_compliance_archive WHERE guild_id = $1")
+                    .bind(gid as i64)
+                    .fetch_one(pool)
+                    .await?;
+            let rows: Vec<DsrArchiveRow> = sqlx::query_as(
+                r#"
+                SELECT
+                    id, original_dsr_id, user_id_hash, request_type, final_status,
+                    identity_verified, requested_at, completed_at, archived_at
+                FROM dsr_compliance_archive
+                WHERE guild_id = $1
+                ORDER BY archived_at DESC, id DESC
+                LIMIT $2 OFFSET $3
+                "#,
+            )
+            .bind(gid as i64)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?;
+            (total, rows)
+        }
+        None => {
+            let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM dsr_compliance_archive")
+                .fetch_one(pool)
+                .await?;
+            let rows: Vec<DsrArchiveRow> = sqlx::query_as(
+                r#"
+                SELECT
+                    id, original_dsr_id, user_id_hash, request_type, final_status,
+                    identity_verified, requested_at, completed_at, archived_at
+                FROM dsr_compliance_archive
+                ORDER BY archived_at DESC, id DESC
+                LIMIT $1 OFFSET $2
+                "#,
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(pool)
+            .await?;
+            (total, rows)
+        }
+    };
     Ok((rows, total))
 }
 

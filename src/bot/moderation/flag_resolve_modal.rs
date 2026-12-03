@@ -316,6 +316,7 @@ async fn resolve_staff_member(
 ) -> Option<serenity::Member> {
     let member = if let Some(m) = interaction_member
         && m.user.id == user_id
+        && m.guild_id == guild_id
     {
         m.clone()
     } else if let Some(cached) = ctx
@@ -327,7 +328,20 @@ async fn resolve_staff_member(
     } else {
         guild_id.member(&ctx.http, user_id).await.ok()?
     };
-    member_is_staff_moderator(&ctx.cache, guild_id, &member, state).then_some(member)
+    let gcfg = state.guild_config(guild_id.get()).await;
+    member_is_staff_moderator(&ctx.cache, guild_id, &member, state, &gcfg).then_some(member)
+}
+
+async fn find_warning_in_active_guilds(
+    state: &AppState,
+    flag_id: i64,
+) -> Result<Option<(GuildId, WarningRow)>, sqlx::Error> {
+    for gid in state.active_guild_ids().await {
+        if let Some(row) = db::warnings::get_warning_by_id(&state.pool, gid, flag_id).await? {
+            return Ok(Some((GuildId::new(gid), row)));
+        }
+    }
+    Ok(None)
 }
 
 async fn reply_comp_ephemeral(
@@ -366,63 +380,92 @@ pub async fn handle_resolve_flag_button(
         reply_comp_ephemeral(&ctx.http, component, "That button isn't valid anymore.").await;
         return;
     };
-    let Some(guild_id_raw) = state.config.guild_id else {
-        reply_comp_ephemeral(
-            &ctx.http,
-            component,
-            "This server isn't fully set up to resolve flags yet.",
+
+    let (guild_id, existing) = if let Some(guild_id) = component.guild_id {
+        if !state.is_guild_allowed(guild_id.get()) {
+            return;
+        }
+        if resolve_staff_member(
+            ctx,
+            guild_id,
+            component.user.id,
+            component.member.as_deref(),
+            state,
         )
-        .await;
-        return;
-    };
-    let guild_id = GuildId::new(guild_id_raw);
-
-    // Allow clicks in the configured guild OR in staff DMs (`None`), but reject foreign guilds.
-    if component.guild_id.is_some_and(|g| g != guild_id) {
-        reply_comp_ephemeral(&ctx.http, component, "This flag belongs to another server.").await;
-        return;
-    }
-
-    if resolve_staff_member(
-        ctx,
-        guild_id,
-        component.user.id,
-        component.member.as_deref(),
-        state,
-    )
-    .await
-    .is_none()
-    {
-        reply_comp_ephemeral(
-            &ctx.http,
-            component,
-            "Only moderators can resolve flags or warnings.",
-        )
-        .await;
-        return;
-    }
-
-    let existing = match db::warnings::get_warning_by_id(&state.pool, guild_id_raw, flag_id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => {
+        .await
+        .is_none()
+        {
             reply_comp_ephemeral(
                 &ctx.http,
                 component,
-                format!("Couldn't find flag or warning `#{flag_id}`."),
+                "Only moderators can resolve flags or warnings.",
             )
             .await;
             return;
         }
-        Err(err) => {
-            error!(error = %err, "Failed to load flag during button resolve");
+
+        let row = match db::warnings::get_warning_by_id(&state.pool, guild_id.get(), flag_id).await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    component,
+                    format!("Couldn't find flag or warning `#{flag_id}`."),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                error!(error = %err, "Failed to load flag during button resolve");
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    component,
+                    "Couldn't load that right now. Try again in a moment.",
+                )
+                .await;
+                return;
+            }
+        };
+        (guild_id, row)
+    } else {
+        // Staff DM click from `/red` alert: resolve owning guild across active servers,
+        // then verify live staff permissions in that guild before disclosing anything.
+        let found = match find_warning_in_active_guilds(state, flag_id).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    component,
+                    format!("Couldn't find flag or warning `#{flag_id}`."),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                error!(error = %err, "Failed to load flag during DM button resolve");
+                reply_comp_ephemeral(
+                    &ctx.http,
+                    component,
+                    "Couldn't load that right now. Try again in a moment.",
+                )
+                .await;
+                return;
+            }
+        };
+        if resolve_staff_member(ctx, found.0, component.user.id, None, state)
+            .await
+            .is_none()
+        {
             reply_comp_ephemeral(
                 &ctx.http,
                 component,
-                "Couldn't load that right now. Try again in a moment.",
+                "Only moderators can resolve flags or warnings.",
             )
             .await;
             return;
         }
+        found
     };
 
     let kind = if existing.user_id.is_some() {
@@ -452,8 +495,10 @@ pub async fn handle_resolve_flag_button(
         return;
     }
 
-    let modal =
-        build_resolve_flag_modal(format!("{MODAL_RESOLVE_FLAG_PREFIX}{flag_id}"), &existing);
+    let modal = build_resolve_flag_modal(
+        format!("{MODAL_RESOLVE_FLAG_PREFIX}{}_{flag_id}", guild_id.get()),
+        &existing,
+    );
 
     if let Err(err) = component
         .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
@@ -463,7 +508,7 @@ pub async fn handle_resolve_flag_button(
     }
 }
 
-/// Handle submissions from the V2 `resolve_flag_modal_<id>` dialog.
+/// Handle submissions from the V2 `resolve_flag_modal_<guild_id>_<id>` (or legacy `resolve_flag_modal_<id>`) dialog.
 pub async fn handle_resolve_flag_modal(
     ctx: &serenity::Context,
     modal: &ModalInteraction,
@@ -491,27 +536,74 @@ pub async fn handle_resolve_flag_modal(
             .allowed_mentions(CreateAllowedMentions::new())
     };
 
-    let Some(flag_id) = id_str.parse::<i64>().ok().filter(|&id| id > 0) else {
-        let _ = modal
-            .edit_response(
-                &ctx.http,
-                edit_reply("That form isn't valid anymore.".into()),
-            )
-            .await;
-        return;
+    let (encoded_guild_id, flag_id) = match id_str.split_once('_') {
+        Some((gid_part, fid_part)) => {
+            let gid = gid_part.parse::<u64>().ok().filter(|&v| v > 0);
+            let fid = fid_part.parse::<i64>().ok().filter(|&id| id > 0);
+            match (gid, fid) {
+                (Some(g), Some(f)) => (Some(GuildId::new(g)), f),
+                _ => {
+                    let _ = modal
+                        .edit_response(
+                            &ctx.http,
+                            edit_reply("That form isn't valid anymore.".into()),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
+        None => match id_str.parse::<i64>().ok().filter(|&id| id > 0) {
+            Some(f) => (None, f),
+            None => {
+                let _ = modal
+                    .edit_response(
+                        &ctx.http,
+                        edit_reply("That form isn't valid anymore.".into()),
+                    )
+                    .await;
+                return;
+            }
+        },
     };
-    let Some(guild_id_raw) = state.config.guild_id else {
-        let _ = modal
-            .edit_response(
-                &ctx.http,
-                edit_reply("This server isn't fully set up to resolve flags yet.".into()),
-            )
-            .await;
-        return;
-    };
-    let guild_id = GuildId::new(guild_id_raw);
 
-    if modal.guild_id.is_some_and(|g| g != guild_id) {
+    let guild_id = match (modal.guild_id, encoded_guild_id) {
+        (Some(modal_gid), Some(enc_gid)) if modal_gid != enc_gid => {
+            let _ = modal
+                .edit_response(
+                    &ctx.http,
+                    edit_reply("This flag belongs to another server.".into()),
+                )
+                .await;
+            return;
+        }
+        (Some(modal_gid), _) => modal_gid,
+        (None, Some(enc_gid)) => enc_gid,
+        (None, None) => match find_warning_in_active_guilds(state, flag_id).await {
+            Ok(Some((gid, _))) => gid,
+            Ok(None) => {
+                let _ = modal
+                    .edit_response(
+                        &ctx.http,
+                        edit_reply(format!("Couldn't find flag or warning `#{flag_id}`.")),
+                    )
+                    .await;
+                return;
+            }
+            Err(err) => {
+                error!(flag_id, error = %err, "Failed to resolve guild for DM flag modal");
+                let _ = modal
+                    .edit_response(
+                        &ctx.http,
+                        edit_reply("Couldn't resolve that right now. Please try again.".into()),
+                    )
+                    .await;
+                return;
+            }
+        },
+    };
+
+    if !state.is_guild_allowed(guild_id.get()) {
         let _ = modal
             .edit_response(
                 &ctx.http,

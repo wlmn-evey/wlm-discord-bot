@@ -56,14 +56,17 @@ async fn parity_endpoints_enforce_rbac_validation_and_persist_state() {
     )
     .await
     .unwrap();
-    db::jobs::record_run(&pool, "daily_sam_appraisal")
+    db::jobs::record_run(&pool, guild_id, "daily_sam_appraisal")
         .await
         .unwrap();
-    db::tomato::toggle_opt_out(&pool, 888_001).await.unwrap();
-    db::tomato::record_perfect_catch(&pool, target_uid, 420, "Regular Tomato", 15)
+    let scope_key = db::networks::guild_scope_key(guild_id);
+    db::tomato::toggle_opt_out(&pool, &scope_key, guild_id, 888_001)
         .await
         .unwrap();
-    db::tomato::record_duel_result(&pool, target_uid, 888_002, 10)
+    db::tomato::record_perfect_catch(&pool, &scope_key, target_uid, 420, "Regular Tomato", 15)
+        .await
+        .unwrap();
+    db::tomato::record_duel_result(&pool, &scope_key, target_uid, 888_002, 10)
         .await
         .unwrap();
 

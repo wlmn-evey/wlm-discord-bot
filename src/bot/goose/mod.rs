@@ -76,7 +76,8 @@ async fn resolve_public_spawn_channel(
     guild_id: u64,
     trigger_channel_id: u64,
 ) -> Option<u64> {
-    if state.config.approval_waiting_room_channel_id == Some(trigger_channel_id) {
+    let gcfg = state.guild_config(guild_id).await;
+    if gcfg.approval_waiting_room_channel_id == Some(trigger_channel_id) {
         return None;
     }
     if db::ask_mod::get_inquiry_by_thread(&state.pool, guild_id, trigger_channel_id)
@@ -147,7 +148,7 @@ async fn resolve_public_spawn_channel(
 
     // On waiting-room servers where regular channels are visible to the approved Member role
     // rather than @everyone, allow spawning if approved members can view the channel.
-    if let Some(member_role_u64) = state.config.approval_member_role_id {
+    if let Some(member_role_u64) = gcfg.approval_member_role_id {
         let member_role_id = RoleId::new(member_role_u64);
         let member_base = guild
             .roles
@@ -181,6 +182,9 @@ pub async fn maybe_trigger_natural_spawn(
     harvester_id: u64,
     source: GooseSpawnSource,
 ) -> Option<GooseSpawnBanner> {
+    if !state.is_guild_allowed(guild_id) {
+        return None;
+    }
     let settings = db::goose::get_settings(&state.pool, guild_id).await.ok()?;
     if !settings.enabled || settings.spawn_chance <= 0.0 {
         return None;
@@ -208,7 +212,8 @@ pub async fn maybe_trigger_natural_spawn(
         None => resolve_public_spawn_channel(state, guild_id, trigger_channel_id).await?,
     };
 
-    let _guard = state.goose_lifecycle_lock.lock().await;
+    let lock = state.goose_lifecycle_lock_for(guild_id);
+    let _guard = lock.lock().await;
 
     let goose_name = generate_goose_name();
     let rampage = match db::goose::create_rampage(
@@ -266,7 +271,8 @@ pub async fn force_spawn_rampage(
     admin_id: u64,
     channel_override: Option<u64>,
 ) -> GooseResult<GooseRampageRow> {
-    let _guard = state.goose_lifecycle_lock.lock().await;
+    let lock = state.goose_lifecycle_lock_for(guild_id);
+    let _guard = lock.lock().await;
     let settings = db::goose::get_settings(&state.pool, guild_id).await?;
     if !settings.enabled {
         return Err(GooseError::Disabled(
@@ -322,7 +328,8 @@ pub async fn force_end_rampage(
     guild_id: u64,
     should_post_gazette: bool,
 ) -> GooseResult<GooseGazetteData> {
-    let _guard = state.goose_lifecycle_lock.lock().await;
+    let lock = state.goose_lifecycle_lock_for(guild_id);
+    let _guard = lock.lock().await;
     let settings = db::goose::get_settings(&state.pool, guild_id).await?;
     let now = Utc::now();
 
@@ -375,11 +382,7 @@ pub async fn handle_goose_interaction(
         reply_component_ephemeral(&ctx.http, comp, "Feeding only works inside a server.").await;
         return true;
     };
-    if state
-        .config
-        .guild_id
-        .is_some_and(|expected| expected != guild_id)
-    {
+    if !state.is_guild_allowed(guild_id) {
         reply_component_ephemeral(&ctx.http, comp, "Goose Chaos Events aren't active here.").await;
         return true;
     }
@@ -405,7 +408,10 @@ pub async fn handle_goose_interaction(
     };
 
     let feeder_id = comp.user.id.get();
-    if db::privacy::is_restricted_fail_closed(&state.pool, feeder_id, "game_participation").await {
+    if state
+        .is_privacy_restricted(guild_id, feeder_id, "game_participation")
+        .await
+    {
         followup_component_ephemeral(
             &ctx.http,
             comp,
@@ -415,7 +421,8 @@ pub async fn handle_goose_interaction(
         return true;
     }
 
-    match db::tomato::get_stats(&state.pool, feeder_id).await {
+    let scope_key = state.tomato_scope_key(guild_id).await;
+    match db::tomato::get_stats(&state.pool, &scope_key, feeder_id).await {
         Ok(Some(stats)) if stats.opted_out => {
             followup_component_ephemeral(
                 &ctx.http,
@@ -709,10 +716,11 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     let Some(guild_id) = message.guild_id.map(|g| g.get()) else {
         return;
     };
-    if state.config.guild_id != Some(guild_id) {
+    if !state.is_guild_allowed(guild_id) {
         return;
     }
-    if state.config.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+    let gcfg = state.guild_config(guild_id).await;
+    if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
         return;
     }
 
@@ -750,7 +758,10 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
 
     // Fail-closed GDPR Art. 21 check BEFORE footprints AND activity tracking so opted-out users
     // never receive Goose reactions or get added to the candidate pool.
-    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await {
+    if state
+        .is_privacy_restricted(guild_id, uid, "game_participation")
+        .await
+    {
         return;
     }
 
@@ -768,11 +779,12 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                 .get(&cid)
                 .is_none_or(|last| now_inst.duration_since(*last) >= FOOTPRINT_CHANNEL_COOLDOWN);
             if can_react {
-                let tomato_opted_out = db::tomato::get_stats(&state.pool, uid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|s| s.opted_out);
+                let tomato_opted_out =
+                    db::tomato::get_stats(&state.pool, &gcfg.tomato_scope_key, uid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.opted_out);
                 if !tomato_opted_out {
                     if state.goose_footprint_cooldowns.len() > 500 {
                         state.goose_footprint_cooldowns.retain(|_, ts| {
@@ -847,7 +859,7 @@ pub async fn on_member_join(ctx: &serenity::Context, new_member: &Member, state:
         return;
     }
     let guild_id = new_member.guild_id.get();
-    if state.config.guild_id != Some(guild_id) {
+    if !state.is_guild_allowed(guild_id) {
         return;
     }
 

@@ -10,6 +10,7 @@ use tracing::{info, warn};
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::ui::{container, divider, text, v2_channel_message};
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::state::AppState;
 
 use super::pronouns::{matches_pronoun_policy, pronoun_buttons_row, resolve_pronoun_config};
@@ -33,17 +34,35 @@ pub fn spawn_enforce_pronouns_task(state: AppState) {
         }
 
         loop {
-            if db::jobs::is_due(
-                &state.pool,
-                JOB_ENFORCE_PRONOUNS,
-                chrono::Duration::hours(1),
-            )
-            .await
-            .unwrap_or(false)
-                && let Some(handle) = state.discord_handle().await
-                && run_pronoun_enforcement_once(&handle.http, &handle.cache, &state).await
-            {
-                let _ = db::jobs::record_run(&state.pool, JOB_ENFORCE_PRONOUNS).await;
+            if let Some(handle) = state.discord_handle().await {
+                for gid in state.active_guild_ids().await {
+                    if state.shutdown.is_cancelled() {
+                        break;
+                    }
+                    let gcfg = state.guild_config(gid).await;
+                    if !gcfg.approval_ready() {
+                        continue;
+                    }
+                    if db::jobs::is_due(
+                        &state.pool,
+                        gid,
+                        JOB_ENFORCE_PRONOUNS,
+                        chrono::Duration::hours(1),
+                    )
+                    .await
+                    .unwrap_or(false)
+                        && run_pronoun_enforcement_once(
+                            &handle.http,
+                            &handle.cache,
+                            &state,
+                            GuildId::new(gid),
+                            &gcfg,
+                        )
+                        .await
+                    {
+                        let _ = db::jobs::record_run(&state.pool, gid, JOB_ENFORCE_PRONOUNS).await;
+                    }
+                }
             }
 
             tokio::select! {
@@ -62,24 +81,29 @@ async fn run_pronoun_enforcement_once(
     http: &serenity::Http,
     cache: &serenity::Cache,
     state: &AppState,
+    guild_id: GuildId,
+    gcfg: &ResolvedGuildConfig,
 ) -> bool {
-    let (Some(guild_id_raw), Some(member_role_raw), Some(unapproved_role_raw)) = (
-        state.config.guild_id,
-        state.config.approval_member_role_id,
-        state.config.approval_unapproved_role_id,
+    if !gcfg.approval_ready() {
+        return false;
+    }
+    let (Some(member_role_raw), Some(unapproved_role_raw)) = (
+        gcfg.approval_member_role_id,
+        gcfg.approval_unapproved_role_id,
     ) else {
         return false;
     };
 
-    let guild_id = GuildId::new(guild_id_raw);
+    let gid = guild_id.get();
     let member_role = RoleId::new(member_role_raw);
     let unapproved_role = RoleId::new(unapproved_role_raw);
-    let new_in_town_role = state.config.welcome_new_in_town_role_id.map(RoleId::new);
+    let new_in_town_role = gcfg.welcome_new_in_town_role_id.map(RoleId::new);
     let bot_user_id = cache.current_user().id;
     let (re, _) = resolve_pronoun_config(state, guild_id).await;
 
     // Reconcile any missed downtime joins before checking approved members for missing pronouns.
-    let _ = reconcile_missed_joins_once(http, cache, state, "hourly_enforcement", false).await;
+    let _ = reconcile_missed_joins_once(http, cache, state, guild_id, "hourly_enforcement", false)
+        .await;
 
     struct EnforcementSweep {
         guild_name: String,
@@ -138,19 +162,22 @@ async fn run_pronoun_enforcement_once(
 
     if !sweep.revert_targets.is_empty() {
         info!(
+            guild_id = gid,
             count = sweep.revert_targets.len(),
             "Enforcing pronoun policy on members missing pronouns"
         );
     }
 
-    let waiting_room_mention = state
-        .config
+    let waiting_room_mention = gcfg
         .approval_waiting_room_channel_id
         .map(|cid| format!("<#{cid}>"))
         .unwrap_or_else(|| "the waiting room".to_string());
 
     // Sweep 2: Revert approved members whose nickname no longer includes pronouns.
     for (user_id, display_name, has_nit) in sweep.revert_targets {
+        if state.shutdown.is_cancelled() {
+            return false;
+        }
         if let Err(err) = http
             .add_member_role(
                 guild_id,
@@ -233,7 +260,7 @@ async fn run_pronoun_enforcement_once(
         };
 
         // Fallback to waiting-room ping if member has DMs disabled so they aren't silently locked out.
-        if !dm_sent && let Some(wr_id) = state.config.approval_waiting_room_channel_id {
+        if !dm_sent && let Some(wr_id) = gcfg.approval_waiting_room_channel_id {
             let card = container(
                 Color::ORANGE,
                 vec![
@@ -256,8 +283,9 @@ async fn run_pronoun_enforcement_once(
                 )
                 .await
             {
+                let greeting_key = (gid, user_id.get());
                 if let Some((_, (old_ch, old_msg, _))) =
-                    state.waiting_room_greetings.remove(&user_id.get())
+                    state.waiting_room_greetings.remove(&greeting_key)
                 {
                     let _ = ChannelId::new(old_ch)
                         .widen()
@@ -274,7 +302,7 @@ async fn run_pronoun_enforcement_once(
                     });
                 }
                 state.waiting_room_greetings.insert(
-                    user_id.get(),
+                    greeting_key,
                     (wr_id, sent.id.get(), std::time::Instant::now()),
                 );
             }

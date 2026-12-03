@@ -59,7 +59,7 @@ pub fn spawn_native_ban_audit_log(
     target_user: User,
     is_ban: bool,
 ) {
-    if state.config.guild_id != Some(guild_id.get()) {
+    if !state.is_guild_allowed(guild_id.get()) {
         return;
     }
     if consume_recent_bot_ban_event(&state, guild_id.get(), target_user.id.get(), is_ban) {

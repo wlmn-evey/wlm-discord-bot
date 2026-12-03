@@ -35,6 +35,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let pool = db::init_pool(&config.database_url).await?;
+    if let Err(err) = db::guilds::bootstrap_primary_guild_from_env(&pool, &config).await {
+        warn!(error = %err, "Failed to bootstrap primary guild from environment");
+    }
     let _ = db::sessions::prune_stale_sessions(&pool).await;
     info!(
         database_url = %db::redact_database_url(&config.database_url),

@@ -46,16 +46,17 @@ impl ResolvedEntities {
 
 pub(super) async fn resolve_guild_entities(
     state: &AppState,
+    guild_id: u64,
     user_ids: &HashSet<u64>,
     channel_ids: &HashSet<u64>,
 ) -> ResolvedEntities {
-    let (Some(gid), Some(handle)) = (state.config.guild_id, state.discord_handle().await) else {
+    let Some(handle) = state.discord_handle().await else {
         return ResolvedEntities::default();
     };
 
     handle
         .cache
-        .guild(GuildId::new(gid))
+        .guild(GuildId::new(guild_id))
         .map(|g| {
             let mut users = HashMap::new();
             for &uid in user_ids {
@@ -178,6 +179,7 @@ fn enrich_mod_logs(
 
 pub(super) async fn enrich_warning_rows(
     state: &AppState,
+    guild_id: u64,
     rows: Vec<WarningRow>,
 ) -> Vec<WarningDto> {
     let mut user_ids = HashSet::new();
@@ -196,12 +198,13 @@ pub(super) async fn enrich_warning_rows(
             channel_ids.insert(cid.get());
         }
     }
-    let entities = resolve_guild_entities(state, &user_ids, &channel_ids).await;
+    let entities = resolve_guild_entities(state, guild_id, &user_ids, &channel_ids).await;
     enrich_warnings(rows, &entities)
 }
 
 pub(super) async fn enrich_mod_log_rows(
     state: &AppState,
+    guild_id: u64,
     rows: Vec<ModerationLogRow>,
 ) -> Vec<ModerationLogDto> {
     let mut user_ids = HashSet::new();
@@ -220,6 +223,6 @@ pub(super) async fn enrich_mod_log_rows(
             channel_ids.insert(cid.get());
         }
     }
-    let entities = resolve_guild_entities(state, &user_ids, &channel_ids).await;
+    let entities = resolve_guild_entities(state, guild_id, &user_ids, &channel_ids).await;
     enrich_mod_logs(rows, &entities)
 }

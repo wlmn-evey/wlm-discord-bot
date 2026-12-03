@@ -2,24 +2,35 @@ use sqlx::PgPool;
 
 use super::TomatoInventoryItem;
 
-pub async fn get_inventory(pool: &PgPool, user_id: u64) -> sqlx::Result<Vec<TomatoInventoryItem>> {
+pub async fn get_inventory(
+    pool: &PgPool,
+    scope_key: &str,
+    user_id: u64,
+) -> sqlx::Result<Vec<TomatoInventoryItem>> {
     sqlx::query_as(
         r#"
         SELECT user_id, item_name, quantity
         FROM tomato_inventory
-        WHERE user_id = $1 AND quantity > 0
+        WHERE scope_key = $1 AND user_id = $2 AND quantity > 0
         ORDER BY item_name ASC
         "#,
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .fetch_all(pool)
     .await
 }
 
-pub async fn get_item_quantity(pool: &PgPool, user_id: u64, item_name: &str) -> sqlx::Result<i64> {
+pub async fn get_item_quantity(
+    pool: &PgPool,
+    scope_key: &str,
+    user_id: u64,
+    item_name: &str,
+) -> sqlx::Result<i64> {
     let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT quantity FROM tomato_inventory WHERE user_id = $1 AND item_name = $2",
+        "SELECT quantity FROM tomato_inventory WHERE scope_key = $1 AND user_id = $2 AND item_name = $3",
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .bind(item_name)
     .fetch_optional(pool)
@@ -29,12 +40,14 @@ pub async fn get_item_quantity(pool: &PgPool, user_id: u64, item_name: &str) -> 
 
 pub(super) async fn get_item_quantity_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope_key: &str,
     user_id: u64,
     item_name: &str,
 ) -> sqlx::Result<i64> {
     let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT quantity FROM tomato_inventory WHERE user_id = $1 AND item_name = $2",
+        "SELECT quantity FROM tomato_inventory WHERE scope_key = $1 AND user_id = $2 AND item_name = $3",
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .bind(item_name)
     .fetch_optional(&mut **tx)
@@ -44,6 +57,7 @@ pub(super) async fn get_item_quantity_tx(
 
 pub async fn add_to_inventory(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     item_name: &str,
     quantity: i64,
@@ -54,13 +68,14 @@ pub async fn add_to_inventory(
         ));
     }
     let mut tx = pool.begin().await?;
-    add_to_inventory_tx(&mut tx, user_id, item_name, quantity).await?;
+    add_to_inventory_tx(&mut tx, scope_key, user_id, item_name, quantity).await?;
     tx.commit().await?;
     Ok(())
 }
 
 pub(super) async fn add_to_inventory_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope_key: &str,
     user_id: u64,
     item_name: &str,
     quantity: i64,
@@ -72,12 +87,13 @@ pub(super) async fn add_to_inventory_tx(
     }
     sqlx::query(
         r#"
-        INSERT INTO tomato_inventory (user_id, item_name, quantity)
-        VALUES ($1, $2, $3)
-        ON CONFLICT(user_id, item_name) DO UPDATE SET
+        INSERT INTO tomato_inventory (scope_key, user_id, item_name, quantity)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT(scope_key, user_id, item_name) DO UPDATE SET
             quantity = tomato_inventory.quantity + EXCLUDED.quantity
         "#,
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .bind(item_name)
     .bind(quantity)
@@ -88,6 +104,7 @@ pub(super) async fn add_to_inventory_tx(
 
 pub(super) async fn remove_from_inventory_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope_key: &str,
     user_id: u64,
     item_name: &str,
     quantity: i64,
@@ -100,10 +117,11 @@ pub(super) async fn remove_from_inventory_tx(
         r#"
         UPDATE tomato_inventory
         SET quantity = quantity - $1
-        WHERE user_id = $2 AND item_name = $3 AND quantity >= $1
+        WHERE scope_key = $2 AND user_id = $3 AND item_name = $4 AND quantity >= $1
         "#,
     )
     .bind(quantity)
+    .bind(scope_key)
     .bind(user_id as i64)
     .bind(item_name)
     .execute(&mut **tx)
@@ -114,8 +132,9 @@ pub(super) async fn remove_from_inventory_tx(
     }
 
     sqlx::query(
-        "DELETE FROM tomato_inventory WHERE user_id = $1 AND item_name = $2 AND quantity <= 0",
+        "DELETE FROM tomato_inventory WHERE scope_key = $1 AND user_id = $2 AND item_name = $3 AND quantity <= 0",
     )
+    .bind(scope_key)
     .bind(user_id as i64)
     .bind(item_name)
     .execute(&mut **tx)
@@ -127,6 +146,7 @@ pub(super) async fn remove_from_inventory_tx(
 /// Atomically remove `quantity` of `item_name` from a user's inventory.
 pub async fn remove_from_inventory(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     item_name: &str,
     quantity: i64,
@@ -135,7 +155,8 @@ pub async fn remove_from_inventory(
         return Ok(false);
     }
     let mut tx = pool.begin().await?;
-    let removed = remove_from_inventory_tx(&mut tx, user_id, item_name, quantity).await?;
+    let removed =
+        remove_from_inventory_tx(&mut tx, scope_key, user_id, item_name, quantity).await?;
     tx.commit().await?;
     Ok(removed)
 }
@@ -159,6 +180,7 @@ pub enum ItemTransferResult {
 /// optionally enforcing an inventory cap on the recipient.
 pub async fn transfer_item(
     pool: &PgPool,
+    scope_key: &str,
     sender_id: u64,
     recipient_id: u64,
     item_name: &str,
@@ -166,13 +188,13 @@ pub async fn transfer_item(
     recipient_cap: Option<i64>,
 ) -> sqlx::Result<ItemTransferResult> {
     if quantity <= 0 || sender_id == recipient_id {
-        let sender_owned = get_item_quantity(pool, sender_id, item_name).await?;
+        let sender_owned = get_item_quantity(pool, scope_key, sender_id, item_name).await?;
         return Ok(ItemTransferResult::InsufficientItems { sender_owned });
     }
     let mut tx = pool.begin().await?;
-    super::ensure_and_lock_stats_rows(&mut tx, &[sender_id, recipient_id]).await?;
+    super::ensure_and_lock_stats_rows(&mut tx, scope_key, &[sender_id, recipient_id]).await?;
 
-    let recipient_owned = get_item_quantity_tx(&mut tx, recipient_id, item_name).await?;
+    let recipient_owned = get_item_quantity_tx(&mut tx, scope_key, recipient_id, item_name).await?;
     if let Some(cap) = recipient_cap
         && recipient_owned.saturating_add(quantity) > cap
     {
@@ -183,16 +205,18 @@ pub async fn transfer_item(
         });
     }
 
-    let removed = remove_from_inventory_tx(&mut tx, sender_id, item_name, quantity).await?;
+    let removed =
+        remove_from_inventory_tx(&mut tx, scope_key, sender_id, item_name, quantity).await?;
     if !removed {
-        let sender_owned = get_item_quantity_tx(&mut tx, sender_id, item_name).await?;
+        let sender_owned = get_item_quantity_tx(&mut tx, scope_key, sender_id, item_name).await?;
         tx.commit().await?;
         return Ok(ItemTransferResult::InsufficientItems { sender_owned });
     }
 
-    add_to_inventory_tx(&mut tx, recipient_id, item_name, quantity).await?;
-    let sender_remaining = get_item_quantity_tx(&mut tx, sender_id, item_name).await?;
-    let recipient_quantity = get_item_quantity_tx(&mut tx, recipient_id, item_name).await?;
+    add_to_inventory_tx(&mut tx, scope_key, recipient_id, item_name, quantity).await?;
+    let sender_remaining = get_item_quantity_tx(&mut tx, scope_key, sender_id, item_name).await?;
+    let recipient_quantity =
+        get_item_quantity_tx(&mut tx, scope_key, recipient_id, item_name).await?;
     tx.commit().await?;
     Ok(ItemTransferResult::Transferred {
         sender_remaining,
@@ -219,6 +243,7 @@ pub struct InventoryAdjustment {
 /// Enforces an optional cap (e.g., Tomato Umbrella max 3) unless `cap` is `None`.
 pub async fn admin_adjust_inventory_item(
     pool: &PgPool,
+    scope_key: &str,
     user_id: u64,
     item_name: &str,
     mode: InventoryAdjustMode,
@@ -226,15 +251,17 @@ pub async fn admin_adjust_inventory_item(
     cap: Option<i64>,
 ) -> sqlx::Result<InventoryAdjustment> {
     let mut tx = pool.begin().await?;
-    super::ensure_stats_row(&mut *tx, user_id).await?;
+    super::ensure_stats_row(&mut *tx, scope_key, user_id).await?;
 
-    let _: (i64,) =
-        sqlx::query_as("SELECT user_id FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
-            .bind(user_id as i64)
-            .fetch_one(&mut *tx)
-            .await?;
+    let _: (i64,) = sqlx::query_as(
+        "SELECT user_id FROM tomato_stats WHERE scope_key = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(scope_key)
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
-    let old_quantity = get_item_quantity_tx(&mut tx, user_id, item_name).await?;
+    let old_quantity = get_item_quantity_tx(&mut tx, scope_key, user_id, item_name).await?;
     let max_limit = cap
         .map(|c| c.clamp(0, MAX_ADMIN_ITEM_QUANTITY))
         .unwrap_or(MAX_ADMIN_ITEM_QUANTITY);
@@ -248,20 +275,24 @@ pub async fn admin_adjust_inventory_item(
     };
 
     if new_quantity <= 0 {
-        sqlx::query("DELETE FROM tomato_inventory WHERE user_id = $1 AND item_name = $2")
-            .bind(user_id as i64)
-            .bind(item_name)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM tomato_inventory WHERE scope_key = $1 AND user_id = $2 AND item_name = $3",
+        )
+        .bind(scope_key)
+        .bind(user_id as i64)
+        .bind(item_name)
+        .execute(&mut *tx)
+        .await?;
     } else {
         sqlx::query(
             r#"
-            INSERT INTO tomato_inventory (user_id, item_name, quantity)
-            VALUES ($1, $2, $3)
-            ON CONFLICT(user_id, item_name) DO UPDATE SET
+            INSERT INTO tomato_inventory (scope_key, user_id, item_name, quantity)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT(scope_key, user_id, item_name) DO UPDATE SET
                 quantity = EXCLUDED.quantity
             "#,
         )
+        .bind(scope_key)
         .bind(user_id as i64)
         .bind(item_name)
         .bind(new_quantity)

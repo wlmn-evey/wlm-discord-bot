@@ -17,9 +17,9 @@ pub async fn tomatostats(
     ctx: BotContext<'_>,
     #[description = "Member to check (leave blank for yourself)"] member: Option<Member>,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     if let Some(ref m) = member
         && m.user.bot()
     {
@@ -45,8 +45,11 @@ pub async fn tomatostats(
         },
     };
 
-    let stats_opt = db::tomato::get_stats(&ctx.data().pool, uid).await?;
-    let inv = db::tomato::get_inventory(&ctx.data().pool, uid).await?;
+    let state = ctx.data();
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+    let stats_opt = db::tomato::get_stats(&state.pool, scope_key, uid).await?;
+    let inv = db::tomato::get_inventory(&state.pool, scope_key, uid).await?;
     let total_items: i64 = inv.iter().map(|i| i.quantity).sum();
 
     let (
@@ -145,11 +148,21 @@ pub async fn tomatostats(
     let is_self = uid == ctx.author().id.get();
     let is_basil_only = stats_opt.as_ref().is_some_and(|s| s.basil_only);
     let is_opted_out = stats_opt.as_ref().is_some_and(|s| s.opted_out)
-        || db::privacy::is_restricted_fail_closed(&ctx.data().pool, uid, "game_participation")
+        || state
+            .is_privacy_restricted(gid, uid, "game_participation")
             .await;
-    let splatted_until_unix = stats_opt
-        .as_ref()
-        .and_then(|s| s.active_splatted_until_unix(chrono::Utc::now()));
+    let now = chrono::Utc::now();
+    let splatted_until_unix = db::tomato::get_user_splatted_until(&state.pool, gid, uid)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| {
+            chrono::DateTime::parse_from_rfc3339(&raw)
+                .ok()
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+        })
+        .filter(|until| *until > now)
+        .map(|until| until.timestamp());
     let milestone_str = if is_opted_out {
         "Chat bonus drops are paused while opted out.".to_string()
     } else {
@@ -207,7 +220,10 @@ pub async fn tomatostats(
             String::new()
         }
     );
-    let base_footer = format!("-# 💬 {milestone_str}");
+    let base_footer = match super::shared_network_label(&gcfg) {
+        Some(net) => format!("-# 💬 {milestone_str} · {net}"),
+        None => format!("-# 💬 {milestone_str}"),
+    };
 
     send_ephemeral_with_share(ctx, "Share in Chat", |share_btn, shared_by| {
         let mut children = vec![

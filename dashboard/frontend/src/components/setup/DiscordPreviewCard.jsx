@@ -137,7 +137,10 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
 
           {step.id === 'onboarding' && (
             <DiscordFrame
-              channelName={channelLabel(config?.approval_waiting_room_channel_id, 'waiting-room')}
+              channelName={channelLabel(
+                form.approval_waiting_room_channel_id || config?.approval_waiting_room_channel_id,
+                'waiting-room'
+              )}
               accentColor="#5865f2"
             >
               <p className="text-sm font-bold text-white">

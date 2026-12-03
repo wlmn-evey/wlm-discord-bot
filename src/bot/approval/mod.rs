@@ -45,16 +45,21 @@ pub const INPUT_PRONOUNS: &str = "pronouns_input";
 pub const INPUT_PREFERRED_NAME: &str = "preferred_name_input";
 
 pub struct ApprovalInFlightGuard {
-    set: Arc<DashSet<u64>>,
-    user_id: u64,
+    set: Arc<DashSet<(u64, u64)>>,
+    key: (u64, u64),
 }
 
 impl ApprovalInFlightGuard {
-    pub fn try_acquire(set: &Arc<DashSet<u64>>, user_id: u64) -> Option<Self> {
-        if set.insert(user_id) {
+    pub fn try_acquire(
+        set: &Arc<DashSet<(u64, u64)>>,
+        guild_id: u64,
+        user_id: u64,
+    ) -> Option<Self> {
+        let key = (guild_id, user_id);
+        if set.insert(key) {
             Some(Self {
                 set: set.clone(),
-                user_id,
+                key,
             })
         } else {
             None
@@ -64,7 +69,7 @@ impl ApprovalInFlightGuard {
 
 impl Drop for ApprovalInFlightGuard {
     fn drop(&mut self) {
-        self.set.remove(&self.user_id);
+        self.set.remove(&self.key);
     }
 }
 
@@ -74,9 +79,15 @@ pub enum ApprovalOutcome {
     Approved { granted_new_in_town: bool },
 }
 
-/// Delete any tracked waiting-room join greeting for `user_id` (on approval, leave, or ban).
-pub async fn cleanup_waiting_room_greeting(http: &serenity::Http, state: &AppState, user_id: u64) {
-    if let Some((_, (wr_ch, wr_msg, _))) = state.waiting_room_greetings.remove(&user_id) {
+/// Delete any tracked waiting-room join greeting for `(guild_id, user_id)` (on approval, leave, or ban).
+pub async fn cleanup_waiting_room_greeting(
+    http: &serenity::Http,
+    state: &AppState,
+    guild_id: u64,
+    user_id: u64,
+) {
+    if let Some((_, (wr_ch, wr_msg, _))) = state.waiting_room_greetings.remove(&(guild_id, user_id))
+    {
         let _ = serenity::ChannelId::new(wr_ch)
             .widen()
             .delete_message(
@@ -123,9 +134,11 @@ pub async fn approve_member_with_handle(
     approved_by_label: Option<&str>,
     state: &AppState,
 ) -> Result<ApprovalOutcome, String> {
-    let Some(_guard) =
-        ApprovalInFlightGuard::try_acquire(&state.approvals_in_flight, user_id.get())
-    else {
+    let Some(_guard) = ApprovalInFlightGuard::try_acquire(
+        &state.approvals_in_flight,
+        guild_id.get(),
+        user_id.get(),
+    ) else {
         return Ok(ApprovalOutcome::AlreadyApproved);
     };
     approve_member_locked_handle(
@@ -216,14 +229,26 @@ pub async fn approve_member_locked_handle(
     state: &AppState,
 ) -> Result<ApprovalOutcome, String> {
     let is_staff_approval = approved_by.is_some();
-    let (Some(unapproved_id), Some(member_id), Some(new_in_town_id)) = (
-        state.config.approval_unapproved_role_id,
-        state.config.approval_member_role_id,
-        state.config.welcome_new_in_town_role_id,
-    ) else {
-        error!("Approval or Welcome Wagon role IDs are missing from config.");
+    let gcfg = state.guild_config(guild_id.get()).await;
+    if !gcfg.approval_ready() {
         return Err(if is_staff_approval {
-            "Approval or Welcome Wagon role IDs are not configured yet. Configure them in the Staff Dashboard first."
+            "Pronoun approval is not enabled or fully configured for this server yet. Configure the Waiting Room, Unapproved, and Member roles in the Staff Dashboard first."
+                .into()
+        } else {
+            "Your nickname is updated, but pronoun approval isn't enabled on this server yet. Please let staff know if you need help!"
+                .into()
+        });
+    }
+    let (Some(unapproved_id), Some(member_id)) = (
+        gcfg.approval_unapproved_role_id,
+        gcfg.approval_member_role_id,
+    ) else {
+        error!(
+            guild_id = guild_id.get(),
+            "Approval role IDs are missing from guild config."
+        );
+        return Err(if is_staff_approval {
+            "Approval role IDs are not configured for this server yet. Configure them in the Staff Dashboard first."
                 .into()
         } else {
             "Your nickname is updated, but the server's approval roles aren't set up yet. Please let staff know!"
@@ -233,7 +258,11 @@ pub async fn approve_member_locked_handle(
 
     let unapproved_role = RoleId::new(unapproved_id);
     let member_role = RoleId::new(member_id);
-    let new_in_town_role = RoleId::new(new_in_town_id);
+    let new_in_town_role = if gcfg.welcome_wagon_ready() {
+        gcfg.welcome_new_in_town_role_id.map(RoleId::new)
+    } else {
+        None
+    };
 
     // Already approved cleanly (has Member role and does not carry Unapproved).
     if roles.contains(&member_role) && !roles.contains(&unapproved_role) {
@@ -258,7 +287,7 @@ pub async fn approve_member_locked_handle(
         Ok(outcome) => Ok(outcome),
         Err(ApprovalInnerError::Blocked(msg)) => Err(msg),
         Err(ApprovalInnerError::Failed(err)) => {
-            error!(user_id = user_id.get(), error = %err, "Member approval encountered an error");
+            error!(guild_id = guild_id.get(), user_id = user_id.get(), error = %err, "Member approval encountered an error");
             Err(if is_staff_approval {
                 "Couldn't assign the Member role to this account. Verify the bot's Manage Roles permission and role hierarchy."
                     .into()
@@ -278,7 +307,7 @@ async fn approve_member_inner(
     user_id: UserId,
     unapproved_role: RoleId,
     member_role: RoleId,
-    new_in_town_role: RoleId,
+    new_in_town_role: Option<RoleId>,
     approved_by: Option<u64>,
     approved_by_label: Option<&str>,
     state: &AppState,
@@ -345,7 +374,7 @@ async fn approve_member_inner(
             .flatten()
             .is_some_and(|u| u.is_approved),
     };
-    let already_has_nit = member.roles.contains(&new_in_town_role);
+    let already_has_nit = new_in_town_role.is_some_and(|r| member.roles.contains(&r));
 
     // Add Member role BEFORE removing Unapproved role so failures never strand a user roleless.
     if !member.roles.contains(&member_role) {
@@ -353,20 +382,24 @@ async fn approve_member_inner(
             .await?;
     }
 
-    let granted_new_in_town = if !is_returning_veteran && !already_has_nit {
-        if let Err(err) = http
-            .add_member_role(
-                guild_id,
-                user_id,
-                new_in_town_role,
-                Some("Enrolled in Welcome Wagon."),
-            )
-            .await
-        {
-            warn!(user_id = user_id.get(), error = %err, "Failed to add New In Town role during approval");
-            false
+    let granted_new_in_town = if let Some(nit_role) = new_in_town_role {
+        if !is_returning_veteran && !already_has_nit {
+            if let Err(err) = http
+                .add_member_role(
+                    guild_id,
+                    user_id,
+                    nit_role,
+                    Some("Enrolled in Welcome Wagon."),
+                )
+                .await
+            {
+                warn!(guild_id = guild_id.get(), user_id = user_id.get(), error = %err, "Failed to add New In Town role during approval");
+                false
+            } else {
+                true
+            }
         } else {
-            true
+            false
         }
     } else {
         false
@@ -383,7 +416,7 @@ async fn approve_member_inner(
     }
 
     // Tidy up their old waiting-room join greeting card if we posted one during this uptime.
-    cleanup_waiting_room_greeting(http, state, user_id.get()).await;
+    cleanup_waiting_room_greeting(http, state, guild_id.get(), user_id.get()).await;
 
     let _ = db::levels::set_user_approved(&state.pool, user_id.get(), guild_id.get(), true).await;
     let (actor_id, reason) = match (approved_by, approved_by_label) {
@@ -411,7 +444,9 @@ async fn approve_member_inner(
     .await;
 
     if let Some(staff_id) = approved_by {
-        let nit_status = if granted_new_in_town {
+        let nit_status = if new_in_town_role.is_none() {
+            "Welcome Wagon disabled"
+        } else if granted_new_in_town {
             "Added to New In Town"
         } else if already_has_nit {
             "Already in New In Town"

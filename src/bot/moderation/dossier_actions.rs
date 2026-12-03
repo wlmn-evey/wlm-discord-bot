@@ -14,7 +14,7 @@ use crate::bot::ui::{
     PendingModal, V2_COLLECTOR_MAX_SECS, defer_modal_ephemeral, edit_v2_deferred,
     reply_modal_ephemeral, revoked_access_card, spawn_ephemeral_click_notice,
 };
-use crate::bot::welcome_wagon::member_has_welcome_wagon_permission;
+use crate::bot::welcome_wagon::member_has_welcome_wagon_permission_with_config;
 use crate::db::warnings::WarningRow;
 
 use super::auth::{
@@ -140,10 +140,11 @@ pub(super) async fn run_dossier_action_loop(
                     );
                     continue;
                 }
+                let gcfg = state.guild_config(guild_id.get()).await;
                 let live_actor =
                     resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
                 let Some(actor) = live_actor
-                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
                 else {
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
@@ -157,8 +158,13 @@ pub(super) async fn run_dossier_action_loop(
                 idle_deadline =
                     tokio::time::Instant::now() + Duration::from_secs(DOSSIER_IDLE_SECS);
                 buttons.allow_timeout = member_can_timeout(ctx.cache(), guild_id, &actor);
-                buttons.allow_graduate =
-                    member_has_welcome_wagon_permission(ctx.cache(), guild_id, &actor, &state);
+                buttons.allow_graduate = member_has_welcome_wagon_permission_with_config(
+                    ctx.cache(),
+                    guild_id,
+                    &actor,
+                    &state,
+                    &gcfg,
+                );
                 pending_modal = None;
                 seq = seq.wrapping_add(1);
                 let cid = comp.data.custom_id.as_str();
@@ -465,11 +471,12 @@ pub(super) async fn run_dossier_action_loop(
                     .await;
                     continue;
                 }
+                let gcfg = state.guild_config(guild_id.get()).await;
                 let live_actor =
                     resolve_live_member(ctx, guild_id, caller_id, modal_sub.member.as_deref())
                         .await;
                 let Some(actor) = live_actor
-                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
                 else {
                     reply_modal_ephemeral(
                         ctx.http(),
@@ -484,8 +491,13 @@ pub(super) async fn run_dossier_action_loop(
                 idle_deadline =
                     tokio::time::Instant::now() + Duration::from_secs(DOSSIER_IDLE_SECS);
                 buttons.allow_timeout = member_can_timeout(ctx.cache(), guild_id, &actor);
-                buttons.allow_graduate =
-                    member_has_welcome_wagon_permission(ctx.cache(), guild_id, &actor, &state);
+                buttons.allow_graduate = member_has_welcome_wagon_permission_with_config(
+                    ctx.cache(),
+                    guild_id,
+                    &actor,
+                    &state,
+                    &gcfg,
+                );
 
                 let outcome = match kind {
                     PendingModalKind::Note => {
@@ -553,8 +565,9 @@ pub(super) async fn run_dossier_action_loop(
         }
     }
 
-    let still_mod_on_exit =
-        !revoked && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state);
+    let exit_gcfg = state.guild_config(guild_id.get()).await;
+    let still_mod_on_exit = !revoked
+        && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state, &exit_gcfg);
 
     if !still_mod_on_exit {
         edit_v2_deferred(

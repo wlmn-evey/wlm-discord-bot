@@ -6,11 +6,13 @@ pub mod channel_locks;
 pub mod donations;
 pub mod goose;
 pub mod graduations;
+pub mod guilds;
 pub mod import_sqlite;
 pub mod jobs;
 pub mod levels;
 pub mod moderation;
 pub mod moderation_cases;
+pub mod networks;
 pub mod notes;
 pub mod privacy;
 pub mod profiles;
@@ -98,6 +100,8 @@ pub async fn init_pool(database_url: &str) -> anyhow::Result<PgPool> {
 /// read-only PostgreSQL transaction. Live authentication `sessions` rows are intentionally
 /// omitted so raw session tokens never leave the server inside downloaded backups.
 const BACKUP_TABLES: &[&str] = &[
+    "community_networks",
+    "guilds",
     "users",
     "level_role_rewards",
     "activity",
@@ -115,6 +119,7 @@ const BACKUP_TABLES: &[&str] = &[
     "channel_locks",
     "tomato_stats",
     "tomato_inventory",
+    "tomato_splatted_states",
     "goose_settings",
     "goose_rampages",
     "goose_actions",

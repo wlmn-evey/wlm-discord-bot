@@ -16,14 +16,23 @@ pub use crate::bot::help::help;
     owners_only,
     default_member_permissions = "ADMINISTRATOR"
 )]
-pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
+pub async fn sync(
+    ctx: BotContext<'_>,
+    #[description = "Sync globally (default) or only to this server"]
+    #[choices("global", "guild")]
+    scope: Option<&'static str>,
+) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let commands = &ctx.framework().options().commands;
-    let scope = if let Some(guild_id) = ctx.data().config.guild_id {
-        poise::builtins::register_in_guild(ctx.http(), commands, GuildId::new(guild_id)).await?;
+    let target_scope = scope.unwrap_or("global");
+    let label = if target_scope == "guild"
+        && let Some(guild_id) = ctx.guild_id()
+    {
+        let gid = guild_id.get();
+        poise::builtins::register_in_guild(ctx.http(), commands, guild_id).await?;
         let _ = crate::db::moderation::record_action(
             &ctx.data().pool,
-            guild_id,
+            gid,
             "config_updated",
             None,
             Some(ctx.channel_id().get()),
@@ -36,21 +45,30 @@ pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
             Color::from_rgb(59, 130, 246),
         )
         .field("Owner", format!("<@{}>", ctx.author().id.get()))
+        .field("Scope", "This server")
         .field("Commands", commands.len().to_string());
-        crate::bot::moderation::send_mod_log_v2(
-            ctx.http(),
-            &ctx.data(),
-            GuildId::new(guild_id),
-            card,
-        )
-        .await;
+        crate::bot::moderation::send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
         "to this server"
     } else {
         poise::builtins::register_globally(ctx.http(), commands).await?;
-        "globally"
+        if let Some(guild_id) = ctx.guild_id() {
+            let _ = guild_id.set_commands(ctx.http(), &[]).await;
+            let gid = guild_id.get();
+            let _ = crate::db::moderation::record_action(
+                &ctx.data().pool,
+                gid,
+                "config_updated",
+                None,
+                Some(ctx.channel_id().get()),
+                ctx.author().id.get(),
+                &format!("Synced {} global commands via /sync", commands.len()),
+            )
+            .await;
+        }
+        "globally across all servers"
     };
     ctx.say(format!(
-        "✅ Synced **{}** commands {scope}.",
+        "✅ Synced **{}** commands {label}.",
         commands.len()
     ))
     .await?;
@@ -306,7 +324,11 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
 )]
 pub async fn shutdown(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
-    if let Some(guild_id) = ctx.data().config.guild_id {
+    if let Some(guild_id) = ctx
+        .guild_id()
+        .map(|g| g.get())
+        .or(ctx.data().config.guild_id)
+    {
         let _ = crate::db::moderation::record_action(
             &ctx.data().pool,
             guild_id,

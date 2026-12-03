@@ -10,14 +10,14 @@ function ConfigError({ missingKeys, onRetry }) {
         <div className="flex items-center mb-5">
           <ExclamationTriangleIcon className="h-11 w-11 text-red-400 mr-4 shrink-0" />
           <div>
-            <h1 className="text-2xl font-bold text-red-400">Server Setup Incomplete</h1>
+            <h1 className="text-2xl font-bold text-red-400">Bot Startup Configuration Missing</h1>
             <p className="text-sm text-gray-400 mt-0.5">
-              A few required environment keys are missing before the bot can connect to Discord.
+              Set the core bot credential in your environment before connecting to Discord. Per-server channels and roles are configured right inside the dashboard once the bot is online.
             </p>
           </div>
         </div>
         <p className="text-sm text-gray-200 mb-4 leading-relaxed">
-          Update these keys in your server <code className="text-yellow-200">.env</code> file (see{' '}
+          Add the missing key(s) to your server <code className="text-yellow-200">.env</code> file (see{' '}
           <code className="text-yellow-200">.env.example</code> for examples), then restart the bot:
         </p>
         <ul className="list-disc list-inside bg-gray-900 border border-gray-700 p-4 rounded-lg space-y-1.5">

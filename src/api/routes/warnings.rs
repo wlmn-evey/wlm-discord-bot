@@ -39,12 +39,7 @@ pub async fn create_warning(
     State(state): State<AppState>,
     Json(payload): Json<CreateWarningRequest>,
 ) -> Result<Json<CreateWarningResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
     let uid_nz = parse_snowflake(&payload.user_id)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user_id: {msg}")))?;
     let flag_type = match payload.severity.trim().to_ascii_lowercase().as_str() {

@@ -21,17 +21,25 @@ use super::throw::spawn_ephemeral_notice;
 
 pub(super) const CAPRESE_TARGET_COOLDOWN_SECS: u64 = 180;
 
-pub(super) fn is_target_on_caprese_cooldown(state: &AppState, target_id: u64) -> bool {
+pub(super) fn is_target_on_caprese_cooldown(
+    state: &AppState,
+    guild_id: u64,
+    target_id: u64,
+) -> bool {
     let now = Instant::now();
     state
         .caprese_target_cooldowns
-        .get(&target_id)
+        .get(&(guild_id, target_id))
         .is_some_and(|until| *until > now)
 }
 
 /// Atomically check-and-reserve the per-target Caprese cooldown under a single DashMap shard lock.
 /// Returns `true` if the cooldown was acquired, or `false` if the target is still cooling down.
-pub(super) fn try_claim_target_caprese_cooldown(state: &AppState, target_id: u64) -> bool {
+pub(super) fn try_claim_target_caprese_cooldown(
+    state: &AppState,
+    guild_id: u64,
+    target_id: u64,
+) -> bool {
     let now = Instant::now();
     if state.caprese_target_cooldowns.len() > 1000 {
         state
@@ -39,7 +47,7 @@ pub(super) fn try_claim_target_caprese_cooldown(state: &AppState, target_id: u64
             .retain(|_, until| *until > now);
     }
     let next_until = now + Duration::from_secs(CAPRESE_TARGET_COOLDOWN_SECS);
-    match state.caprese_target_cooldowns.entry(target_id) {
+    match state.caprese_target_cooldowns.entry((guild_id, target_id)) {
         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
             if *occ.get() > now {
                 false
@@ -123,6 +131,8 @@ pub(super) enum CapreseClickOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_caprese_combo_click(
     ctx: BotContext<'_>,
+    gid: u64,
+    scope_key: &str,
     comp: ComponentInteraction,
     msg: &mut Message,
     attacker: &(UserId, String),
@@ -146,7 +156,9 @@ pub(super) async fn handle_caprese_combo_click(
     let state = ctx.data();
     let pool = &state.pool;
 
-    if db::privacy::is_restricted_fail_closed(pool, comp.user.id.get(), "game_participation").await
+    if state
+        .is_privacy_restricted(gid, comp.user.id.get(), "game_participation")
+        .await
     {
         spawn_ephemeral_notice(
             ctx.serenity_context().http.clone(),
@@ -158,7 +170,10 @@ pub(super) async fn handle_caprese_combo_click(
             extend_deadline: false,
         });
     }
-    if db::privacy::is_restricted_fail_closed(pool, defender.0.get(), "game_participation").await {
+    if state
+        .is_privacy_restricted(gid, defender.0.get(), "game_participation")
+        .await
+    {
         spawn_ephemeral_notice(
             ctx.serenity_context().http.clone(),
             comp,
@@ -184,7 +199,7 @@ pub(super) async fn handle_caprese_combo_click(
                 extend_deadline: false,
             });
         }
-        if db::tomato::get_stats(pool, comp.user.id.get())
+        if db::tomato::get_stats(pool, scope_key, comp.user.id.get())
             .await
             .ok()
             .flatten()
@@ -207,6 +222,8 @@ pub(super) async fn handle_caprese_combo_click(
             .to_string();
         match db::tomato::record_basil_garnish(
             pool,
+            scope_key,
+            gid,
             comp.user.id.get(),
             defender.0.get(),
             Utc::now(),
@@ -232,7 +249,9 @@ pub(super) async fn handle_caprese_combo_click(
                 wiped_splat,
                 ..
             }) => {
-                state.tomato_target_cooldowns.remove(&defender.0.get());
+                state
+                    .tomato_target_cooldowns
+                    .remove(&(gid, defender.0.get()));
                 let hero_tag = if wiped_splat {
                     " *(incl. +5c cleanup hero bonus!)*"
                 } else {
@@ -270,16 +289,14 @@ pub(super) async fn handle_caprese_combo_click(
                     CreateAllowedMentions::new(),
                 )
                 .await;
-                if let Some(gid) = ctx.guild_id() {
-                    clear_splatted_role_or_queue_retry(
-                        ctx.http(),
-                        ctx.cache(),
-                        &state,
-                        gid,
-                        defender.0,
-                    )
-                    .await;
-                }
+                clear_splatted_role_or_queue_retry(
+                    ctx.http(),
+                    ctx.cache(),
+                    &state,
+                    serenity::GuildId::new(gid),
+                    defender.0,
+                )
+                .await;
                 return Ok(CapreseClickOutcome::Plated);
             }
             Err(_) => {
@@ -311,7 +328,7 @@ pub(super) async fn handle_caprese_combo_click(
                 extend_deadline: false,
             });
         }
-        if is_target_on_caprese_cooldown(&state, defender.0.get()) {
+        if is_target_on_caprese_cooldown(&state, gid, defender.0.get()) {
             spawn_ephemeral_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
@@ -334,7 +351,7 @@ pub(super) async fn handle_caprese_combo_click(
                 extend_deadline: false,
             });
         }
-        if db::tomato::get_stats(pool, comp.user.id.get())
+        if db::tomato::get_stats(pool, scope_key, comp.user.id.get())
             .await
             .ok()
             .flatten()
@@ -414,7 +431,7 @@ pub(super) async fn handle_caprese_combo_click(
             extend_deadline: false,
         });
     }
-    if db::tomato::get_stats(pool, comp.user.id.get())
+    if db::tomato::get_stats(pool, scope_key, comp.user.id.get())
         .await
         .ok()
         .flatten()
@@ -430,7 +447,7 @@ pub(super) async fn handle_caprese_combo_click(
         });
     }
 
-    if !try_claim_target_caprese_cooldown(&state, defender.0.get()) {
+    if !try_claim_target_caprese_cooldown(&state, gid, defender.0.get()) {
         spawn_ephemeral_notice(
             ctx.serenity_context().http.clone(),
             comp,
@@ -463,51 +480,54 @@ pub(super) async fn handle_caprese_combo_click(
         }
     }
 
-    match db::tomato::record_caprese_combo(pool, &chef_ids, defender.0.get()).await {
+    match db::tomato::record_caprese_combo(pool, scope_key, gid, &chef_ids, defender.0.get()).await
+    {
         Ok(res) => {
-            state.tomato_target_cooldowns.remove(&defender.0.get());
+            state
+                .tomato_target_cooldowns
+                .remove(&(gid, defender.0.get()));
             let plated = build_caprese_plated_card(base_text, &chef_names, &defender.1, &res);
             update_or_edit_v2(ctx.http(), &comp, msg, plated, CreateAllowedMentions::new()).await;
-            if let Some(gid) = ctx.guild_id() {
-                clear_splatted_role_or_queue_retry(
-                    ctx.http(),
-                    ctx.cache(),
-                    &state,
+            clear_splatted_role_or_queue_retry(
+                ctx.http(),
+                ctx.cache(),
+                &state,
+                serenity::GuildId::new(gid),
+                defender.0,
+            )
+            .await;
+            let http = ctx.serenity_context().http.clone();
+            let st = state.clone();
+            let ch_id = ctx.channel_id();
+            let actor_uid = comp.user.id.get();
+            tokio::spawn(async move {
+                if let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
+                    &http,
+                    &st,
                     gid,
-                    defender.0,
+                    ch_id.get(),
+                    actor_uid,
+                    crate::db::goose::GooseSpawnSource::Caprese,
                 )
-                .await;
-                let http = ctx.serenity_context().http.clone();
-                let st = state.clone();
-                let ch_id = ctx.channel_id();
-                let actor_uid = comp.user.id.get();
-                tokio::spawn(async move {
-                    if let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
-                        &http,
-                        &st,
-                        gid.get(),
-                        ch_id.get(),
-                        actor_uid,
-                        crate::db::goose::GooseSpawnSource::Caprese,
-                    )
-                    .await
-                        && banner.channel_id != ch_id.get()
-                    {
-                        let _ = ch_id
-                            .send_message(
-                                &http,
-                                serenity::CreateMessage::new()
-                                    .content(banner.chat_shoutout(ch_id.get()))
-                                    .allowed_mentions(CreateAllowedMentions::new()),
-                            )
-                            .await;
-                    }
-                });
-            }
+                .await
+                    && banner.channel_id != ch_id.get()
+                {
+                    let _ = ch_id
+                        .send_message(
+                            &http,
+                            serenity::CreateMessage::new()
+                                .content(banner.chat_shoutout(ch_id.get()))
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await;
+                }
+            });
             Ok(CapreseClickOutcome::Plated)
         }
         Err(_) => {
-            state.caprese_target_cooldowns.remove(&defender.0.get());
+            state
+                .caprese_target_cooldowns
+                .remove(&(gid, defender.0.get()));
             spawn_ephemeral_notice(
                 ctx.serenity_context().http.clone(),
                 comp,

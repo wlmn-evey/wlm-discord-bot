@@ -110,6 +110,25 @@ pub async fn run_bot(state: AppState) {
         let framework = poise::Framework::new(poise::FrameworkOptions {
             commands: all_commands(),
             owners,
+            command_check: Some(|ctx| {
+                Box::pin(async move {
+                    if let Some(gid) = ctx.guild_id()
+                        && !ctx.data().is_guild_allowed(gid.get())
+                    {
+                        let _ = ctx
+                            .send(
+                                poise::CreateReply::default()
+                                    .content(
+                                        "This bot is currently restricted to approved servers.",
+                                    )
+                                    .ephemeral(true),
+                            )
+                            .await;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })
+            }),
             on_error: |err| Box::pin(errors::handle_framework_error(err)),
             ..Default::default()
         });
@@ -300,7 +319,7 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
 
 async fn register_commands_with_retry(
     http: Arc<serenity::Http>,
-    guild_id: Option<u64>,
+    legacy_guild_id: Option<u64>,
     shutdown: tokio_util::sync::CancellationToken,
     commands_registered: Arc<AtomicBool>,
 ) {
@@ -309,22 +328,18 @@ async fn register_commands_with_retry(
     let mut backoff_secs = 10u64;
 
     for attempt in 1..=5u8 {
-        let res = match guild_id {
-            Some(gid) => {
-                poise::builtins::register_in_guild(&http, &commands, GuildId::new(gid)).await
-            }
-            None => poise::builtins::register_globally(&http, &commands).await,
-        };
-        match res {
+        match poise::builtins::register_globally(&http, &commands).await {
             Ok(()) => {
-                if let Some(gid) = guild_id {
-                    info!(
+                info!(commands = count, "Registered global slash commands");
+                // Clear legacy guild-scoped commands from the primary guild so users never see duplicates.
+                if let Some(gid) = legacy_guild_id
+                    && let Err(err) = GuildId::new(gid).set_commands(&http, &[]).await
+                {
+                    warn!(
                         guild_id = gid,
-                        commands = count,
-                        "Registered guild slash commands"
+                        error = %err,
+                        "Failed to clear legacy guild-scoped slash commands (duplicate commands may appear until /sync runs)"
                     );
-                } else {
-                    info!(commands = count, "Registered global slash commands");
                 }
                 return;
             }
@@ -333,7 +348,7 @@ async fn register_commands_with_retry(
                     attempt,
                     retry_in_secs = backoff_secs,
                     error = %err,
-                    "Failed to register slash commands"
+                    "Failed to register global slash commands"
                 );
                 if attempt == 5 {
                     commands_registered.store(false, Ordering::SeqCst);
@@ -404,21 +419,24 @@ async fn handle_event(
                 levels::spawn_voice_xp_tick_task(state.clone());
             }
 
-            qa::trigger_qa_forum_reply_reconciliation(
-                ctx.http.clone(),
-                ctx.cache.clone(),
-                state.clone(),
-                "ready",
-                true,
-            );
+            for gid in state.active_guild_ids().await {
+                qa::trigger_qa_forum_reply_reconciliation(
+                    ctx.http.clone(),
+                    ctx.cache.clone(),
+                    state.clone(),
+                    gid,
+                    "ready",
+                    true,
+                );
+            }
 
             if !commands_registered.swap(true, Ordering::SeqCst) {
                 let http = ctx.http.clone();
-                let guild_id = state.config.guild_id;
+                let legacy_guild_id = state.config.guild_id;
                 let shutdown = state.shutdown.clone();
                 let flag = Arc::clone(commands_registered);
                 tokio::spawn(async move {
-                    register_commands_with_retry(http, guild_id, shutdown, flag).await;
+                    register_commands_with_retry(http, legacy_guild_id, shutdown, flag).await;
                 });
             }
         }
@@ -426,24 +444,78 @@ async fn handle_event(
             guild: GuildCreateGuild::Available(guild),
             ..
         } => {
-            if state.config.guild_id == Some(guild.id.get()) {
-                info!(
-                    guild_id = guild.id.get(),
-                    cached_members = guild.members.len(),
-                    total_members = guild.member_count.get(),
-                    "Requesting full guild member chunk"
+            let gid = guild.id.get();
+            if !state.is_guild_allowed(gid) {
+                warn!(
+                    guild_id = gid,
+                    guild_name = %guild.name,
+                    "Ignoring guild not listed in ALLOWED_GUILD_IDS"
                 );
-                ctx.chunk_guild(
-                    guild.id,
-                    None,
-                    false,
-                    ChunkGuildFilter::None,
-                    Some(FULL_SYNC_CHUNK_NONCE.to_string()),
-                );
+                return Ok(());
+            }
+            let icon_hash = guild.icon.as_ref().map(|h| h.to_string());
+            if let Err(err) = crate::db::guilds::upsert_guild(
+                &state.pool,
+                gid,
+                &guild.name,
+                icon_hash.as_deref(),
+                true,
+            )
+            .await
+            {
+                warn!(guild_id = gid, error = %err, "Failed to upsert guild registry row on GuildCreate");
+            }
+            state.invalidate_guild_config(gid);
+            info!(
+                guild_id = gid,
+                guild_name = %guild.name,
+                cached_members = guild.members.len(),
+                total_members = guild.member_count.get(),
+                "Requesting full guild member chunk"
+            );
+            ctx.chunk_guild(
+                guild.id,
+                None,
+                false,
+                ChunkGuildFilter::None,
+                Some(FULL_SYNC_CHUNK_NONCE.to_string()),
+            );
+            qa::trigger_qa_forum_reply_reconciliation(
+                ctx.http.clone(),
+                ctx.cache.clone(),
+                state.clone(),
+                gid,
+                "guild_create",
+                false,
+            );
+        }
+        FullEvent::GuildUpdate { new_data, .. } => {
+            let gid = new_data.id.get();
+            if state.is_guild_allowed(gid) {
+                let icon_hash = new_data.icon.as_ref().map(|h| h.to_string());
+                let _ = crate::db::guilds::upsert_guild(
+                    &state.pool,
+                    gid,
+                    &new_data.name,
+                    icon_hash.as_deref(),
+                    true,
+                )
+                .await;
+                state.invalidate_guild_config(gid);
+            }
+        }
+        FullEvent::GuildDelete { incomplete, .. } => {
+            if !incomplete.unavailable {
+                let gid = incomplete.id.get();
+                info!(guild_id = gid, "Bot removed from guild; marking inactive");
+                let _ = crate::db::guilds::mark_guild_inactive(&state.pool, gid).await;
+                state.invalidate_guild_config(gid);
+                state.voice_xp_sessions.retain(|(g, _), _| *g != gid);
             }
         }
         FullEvent::GuildMembersChunk { chunk, .. } => {
-            if state.config.guild_id == Some(chunk.guild_id.get())
+            let gid = chunk.guild_id.get();
+            if state.is_guild_allowed(gid)
                 && chunk
                     .nonce
                     .as_deref()
@@ -451,7 +523,7 @@ async fn handle_event(
                 && chunk.chunk_index.saturating_add(1) >= chunk.chunk_count
             {
                 info!(
-                    guild_id = chunk.guild_id.get(),
+                    guild_id = gid,
                     chunk_count = chunk.chunk_count,
                     "Guild member chunk sync complete; reconciling any missed downtime joins"
                 );
@@ -459,13 +531,14 @@ async fn handle_event(
                     ctx.http.clone(),
                     ctx.cache.clone(),
                     state.clone(),
+                    chunk.guild_id,
                     "guild_members_chunk",
                 );
             }
         }
         FullEvent::Resume { .. } => {
             info!("Discord gateway session resumed");
-            if let Some(gid) = state.config.guild_id {
+            for gid in state.active_guild_ids().await {
                 info!(
                     guild_id = gid,
                     "Requesting full guild member chunk after gateway resume"
@@ -477,31 +550,37 @@ async fn handle_event(
                     ChunkGuildFilter::None,
                     Some(FULL_SYNC_CHUNK_NONCE.to_string()),
                 );
+                qa::trigger_qa_forum_reply_reconciliation(
+                    ctx.http.clone(),
+                    ctx.cache.clone(),
+                    state.clone(),
+                    gid,
+                    "resume",
+                    true,
+                );
             }
-            qa::trigger_qa_forum_reply_reconciliation(
-                ctx.http.clone(),
-                ctx.cache.clone(),
-                state.clone(),
-                "resume",
-                true,
-            );
         }
         FullEvent::GuildMemberAddition { new_member, .. } => {
+            if !state.is_guild_allowed(new_member.guild_id.get()) {
+                return Ok(());
+            }
             automod::on_member_join_raid_check(ctx, new_member, state).await;
             approval::on_member_join(ctx, new_member, state).await;
             donations::resync_supporter_role_on_join(ctx, new_member, state).await;
             goose::on_member_join(ctx, new_member, state).await;
         }
         FullEvent::GuildMemberRemoval { guild_id, user, .. } => {
-            if state.config.guild_id == Some(guild_id.get()) {
+            let gid = guild_id.get();
+            if state.is_guild_allowed(gid) {
                 let uid = user.id.get();
-                levels::clear_voice_session(state, guild_id.get(), uid);
-                let _ = crate::db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
-                let _ = crate::db::graduations::remove_from_queue(&state.pool, uid as i64).await;
-                let _ = crate::db::tomato::clear_user_splatted(&state.pool, uid).await;
+                levels::clear_voice_session(state, gid, uid);
                 let _ =
-                    crate::db::goose::clear_user_activity(&state.pool, guild_id.get(), uid).await;
-                approval::cleanup_waiting_room_greeting(&ctx.http, state, uid).await;
+                    crate::db::sessions::revoke_user_guild_membership(&state.pool, uid, gid).await;
+                let _ =
+                    crate::db::graduations::remove_from_queue(&state.pool, gid, uid as i64).await;
+                let _ = crate::db::tomato::clear_user_splatted(&state.pool, gid, uid).await;
+                let _ = crate::db::goose::clear_user_activity(&state.pool, gid, uid).await;
+                approval::cleanup_waiting_room_greeting(&ctx.http, state, gid, uid).await;
             }
         }
         FullEvent::GuildBanAddition {
@@ -509,15 +588,17 @@ async fn handle_event(
             banned_user,
             ..
         } => {
-            if state.config.guild_id == Some(guild_id.get()) {
+            let gid = guild_id.get();
+            if state.is_guild_allowed(gid) {
                 let uid = banned_user.id.get();
-                levels::clear_voice_session(state, guild_id.get(), uid);
-                let _ = crate::db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
-                let _ = crate::db::graduations::remove_from_queue(&state.pool, uid as i64).await;
-                let _ = crate::db::tomato::clear_user_splatted(&state.pool, uid).await;
+                levels::clear_voice_session(state, gid, uid);
                 let _ =
-                    crate::db::goose::clear_user_activity(&state.pool, guild_id.get(), uid).await;
-                approval::cleanup_waiting_room_greeting(&ctx.http, state, uid).await;
+                    crate::db::sessions::revoke_user_guild_membership(&state.pool, uid, gid).await;
+                let _ =
+                    crate::db::graduations::remove_from_queue(&state.pool, gid, uid as i64).await;
+                let _ = crate::db::tomato::clear_user_splatted(&state.pool, gid, uid).await;
+                let _ = crate::db::goose::clear_user_activity(&state.pool, gid, uid).await;
+                approval::cleanup_waiting_room_greeting(&ctx.http, state, gid, uid).await;
                 moderation::spawn_native_ban_audit_log(
                     ctx.http.clone(),
                     ctx.cache.clone(),
@@ -533,7 +614,7 @@ async fn handle_event(
             unbanned_user,
             ..
         } => {
-            if state.config.guild_id == Some(guild_id.get()) {
+            if state.is_guild_allowed(guild_id.get()) {
                 moderation::spawn_native_ban_audit_log(
                     ctx.http.clone(),
                     ctx.cache.clone(),
@@ -549,26 +630,36 @@ async fn handle_event(
             new: Some(after),
             ..
         } => {
-            if state.config.guild_id == Some(after.guild_id.get()) {
-                let updated_caps = ctx.cache.guild(after.guild_id).map(|guild| {
-                    crate::api::auth::capabilities_from_member(&guild, after, &state.config)
-                });
-                if let Some(caps) = updated_caps {
-                    let uid = after.user.id.get();
-                    if !caps.has_any_staff_access() {
-                        let _ =
-                            crate::db::sessions::revoke_user_staff_sessions(&state.pool, uid).await;
-                    } else {
-                        let _ = crate::db::sessions::update_user_session_capabilities(
-                            &state.pool,
-                            uid,
-                            caps.is_admin,
-                            caps.is_moderator,
-                            caps.is_welcome_wagon,
-                            true,
-                        )
-                        .await;
-                    }
+            let gid = after.guild_id.get();
+            if !state.is_guild_allowed(gid) {
+                return Ok(());
+            }
+            let gcfg = state.guild_config(gid).await;
+            let updated_caps = ctx.cache.guild(after.guild_id).map(|guild| {
+                crate::api::auth::capabilities_from_member_with_guild_config(
+                    &guild,
+                    after,
+                    &state.config,
+                    &gcfg,
+                )
+            });
+            if let Some(caps) = updated_caps {
+                let uid = after.user.id.get();
+                if !caps.has_any_staff_access() {
+                    let _ =
+                        crate::db::sessions::revoke_user_guild_staff_access(&state.pool, uid, gid)
+                            .await;
+                } else {
+                    let _ = crate::db::sessions::upsert_user_guild_access(
+                        &state.pool,
+                        uid,
+                        gid,
+                        caps.is_admin,
+                        caps.is_moderator,
+                        caps.is_welcome_wagon,
+                        true,
+                    )
+                    .await;
                 }
             }
             approval::on_member_update(ctx, old_if_available.as_ref(), after, state).await;
@@ -578,6 +669,18 @@ async fn handle_event(
             }
         }
         FullEvent::InteractionCreate { interaction, .. } => {
+            let interaction_guild_id = match interaction {
+                Interaction::Component(c) => c.guild_id.map(|g| g.get()),
+                Interaction::Modal(m) => m.guild_id.map(|g| g.get()),
+                Interaction::Command(c) => c.guild_id.map(|g| g.get()),
+                Interaction::Autocomplete(c) => c.guild_id.map(|g| g.get()),
+                _ => None,
+            };
+            if let Some(gid) = interaction_guild_id
+                && !state.is_guild_allowed(gid)
+            {
+                return Ok(());
+            }
             if qa::handle_qa_interaction(ctx, interaction, state).await {
                 // Handled by persistent Q&A component/modal dispatcher.
             } else if suggestions::handle_suggestion_interaction(ctx, interaction, state).await {
@@ -613,6 +716,11 @@ async fn handle_event(
             }
         }
         FullEvent::Message { new_message, .. } => {
+            if let Some(gid) = new_message.guild_id
+                && !state.is_guild_allowed(gid.get())
+            {
+                return Ok(());
+            }
             if is_ask_mod_private_thread(ctx, state, new_message, false).await {
                 ask_mod::on_thread_message(ctx, new_message, state).await;
                 return Ok(());
@@ -629,6 +737,11 @@ async fn handle_event(
             ask_mod::on_thread_message(ctx, new_message, state).await;
         }
         FullEvent::MessageUpdate { event, .. } => {
+            if let Some(gid) = event.message.guild_id
+                && !state.is_guild_allowed(gid.get())
+            {
+                return Ok(());
+            }
             if is_ask_mod_private_thread(ctx, state, &event.message, true).await {
                 ask_mod::on_thread_message_update(ctx, &event.message, state).await;
                 return Ok(());
@@ -645,6 +758,11 @@ async fn handle_event(
             guild_id,
             ..
         } => {
+            if let Some(gid) = guild_id
+                && !state.is_guild_allowed(gid.get())
+            {
+                return Ok(());
+            }
             qa::on_forum_messages_deleted(
                 ctx,
                 *guild_id,
@@ -668,6 +786,11 @@ async fn handle_event(
             guild_id,
             ..
         } => {
+            if let Some(gid) = guild_id
+                && !state.is_guild_allowed(gid.get())
+            {
+                return Ok(());
+            }
             qa::on_forum_messages_deleted(
                 ctx,
                 *guild_id,
@@ -686,9 +809,19 @@ async fn handle_event(
             .await;
         }
         FullEvent::ReactionAdd { add_reaction, .. } => {
+            if let Some(gid) = add_reaction.guild_id
+                && !state.is_guild_allowed(gid.get())
+            {
+                return Ok(());
+            }
             levels::on_reaction_add(ctx, add_reaction, state).await;
         }
         FullEvent::VoiceStateUpdate { old, new, .. } => {
+            if let Some(gid) = new.guild_id
+                && !state.is_guild_allowed(gid.get())
+            {
+                return Ok(());
+            }
             levels::on_voice_state_update(ctx, old.as_ref(), new, state).await;
         }
         _ => {}
@@ -708,10 +841,10 @@ async fn is_ask_mod_private_thread(
     if !is_edit && msg.guild_id.is_none() {
         return false;
     }
-    let Some(gid) = msg.guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+    let Some(gid) = msg.guild_id.map(|g| g.get()) else {
         return false;
     };
-    if state.config.guild_id != Some(gid) {
+    if !state.is_guild_allowed(gid) {
         return false;
     }
     if let Some(guild) = ctx.cache.guild(serenity::GuildId::new(gid))

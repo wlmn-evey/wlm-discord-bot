@@ -467,7 +467,12 @@ pub(super) async fn execute_ban(
         }
     }
     if !softban || unban_failed {
-        let _ = db::sessions::revoke_all_user_sessions(&ctx.data().pool, user.id.get()).await;
+        let _ = db::sessions::revoke_user_guild_membership(
+            &ctx.data().pool,
+            user.id.get(),
+            guild_id.get(),
+        )
+        .await;
     }
 
     let purge_label = format_purge_window(delete_secs);

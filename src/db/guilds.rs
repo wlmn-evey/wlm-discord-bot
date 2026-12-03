@@ -1,0 +1,819 @@
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+
+use crate::config::{AppConfig, DEFAULT_PRONOUN_REGEX};
+use crate::db::networks::{guild_scope_key, network_scope_key};
+use crate::db::settings::{self, GuildSettingsRow};
+use crate::serde_snowflake::{self, from_db_id, truncate_chars};
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct GuildRow {
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub guild_id: i64,
+    pub network_id: Option<i64>,
+    pub name: String,
+    pub icon_hash: Option<String>,
+    pub is_active: bool,
+    pub is_primary: bool,
+    pub setup_completed_at: Option<String>,
+    pub joined_at: String,
+    pub last_seen_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct GuildWithNetworkRow {
+    #[serde(serialize_with = "serde_snowflake::serialize_i64")]
+    pub guild_id: i64,
+    pub network_id: Option<i64>,
+    pub network_slug: Option<String>,
+    pub network_name: Option<String>,
+    pub share_tomato_economy: Option<bool>,
+    pub share_privacy_preferences: Option<bool>,
+    pub share_givebutter_supporters: Option<bool>,
+    pub name: String,
+    pub icon_hash: Option<String>,
+    pub is_active: bool,
+    pub is_primary: bool,
+    pub setup_completed_at: Option<String>,
+    pub joined_at: String,
+    pub last_seen_at: String,
+    pub updated_at: String,
+}
+
+/// Complete, authoritative per-guild configuration resolved from `guilds`, `community_networks`,
+/// and `guild_settings`, with legacy `.env` fallback strictly limited to the primary guild
+/// matching `AppConfig.guild_id` (so `.env` role/channel IDs never bleed into other servers).
+#[derive(Debug, Clone)]
+pub struct ResolvedGuildConfig {
+    pub guild_id: u64,
+    pub guild_name: Option<String>,
+    pub icon_hash: Option<String>,
+    pub is_active: bool,
+    pub is_primary: bool,
+    pub setup_completed_at: Option<String>,
+    pub network_id: Option<i64>,
+    pub network_slug: Option<String>,
+    pub network_name: Option<String>,
+    pub tomato_scope_key: String,
+    pub privacy_scope_key: String,
+    pub share_tomato_economy: bool,
+    pub share_privacy_preferences: bool,
+    pub share_givebutter_supporters: bool,
+
+    // Onboarding & Pronouns
+    pub approval_enabled: bool,
+    pub approval_waiting_room_channel_id: Option<u64>,
+    pub approval_unapproved_role_id: Option<u64>,
+    pub approval_member_role_id: Option<u64>,
+    pub pronoun_regex: String,
+    pub pronoun_format_hint: Option<String>,
+
+    // Welcome Wagon
+    pub welcome_wagon_enabled: bool,
+    pub welcome_wagon_role_id: Option<u64>,
+    pub welcome_new_in_town_role_id: Option<u64>,
+    pub welcome_wagon_report_channel_id: Option<u64>,
+    pub welcome_celebration_channel_id: Option<u64>,
+    pub welcome_graduation_threshold: i64,
+
+    // Moderation & Flags
+    pub flag_moderator_role_ids: HashSet<u64>,
+    pub flag_notify_user_ids: Vec<u64>,
+    pub mod_log_channel_id: Option<u64>,
+    pub flag_alert_channel_id: Option<u64>,
+
+    // Leveling, SAM, Busy & Tomato Cosmetic Role
+    pub level_up_channel_id: Option<u64>,
+    pub level_up_announcements: bool,
+    pub level_up_overflow_only: bool,
+    pub sam_excluded_channel_ids: HashSet<u64>,
+    pub sam_excluded_category_ids: HashSet<u64>,
+    pub sam_report_channel_id: Option<u64>,
+    pub sam_digest_cadence: String,
+    pub xp_excluded_channel_ids: HashSet<u64>,
+    pub xp_excluded_category_ids: HashSet<u64>,
+    pub tomato_splatted_role_id: Option<u64>,
+    pub tomato_splatted_role_disabled: bool,
+    pub busy_mode: String,
+    pub busy_exempt_channel_ids: HashSet<u64>,
+    pub busy_exempt_category_ids: HashSet<u64>,
+}
+
+impl ResolvedGuildConfig {
+    /// True when the Pronoun Approval / Waiting Room workflow is enabled AND has all required IDs.
+    pub fn approval_ready(&self) -> bool {
+        self.approval_enabled
+            && self.approval_waiting_room_channel_id.is_some()
+            && self.approval_unapproved_role_id.is_some()
+            && self.approval_member_role_id.is_some()
+    }
+
+    /// True when Welcome Wagon tracking/graduation is enabled AND has its required roles configured.
+    pub fn welcome_wagon_ready(&self) -> bool {
+        self.welcome_wagon_enabled
+            && self.welcome_wagon_role_id.is_some()
+            && self.welcome_new_in_town_role_id.is_some()
+    }
+
+    /// True when a role ID belongs to this guild's staff, onboarding, or welcome-wagon system roles.
+    pub fn is_system_role(&self, role_id: u64) -> bool {
+        role_id == self.guild_id
+            || self.approval_unapproved_role_id == Some(role_id)
+            || self.approval_member_role_id == Some(role_id)
+            || self.welcome_wagon_role_id == Some(role_id)
+            || self.welcome_new_in_town_role_id == Some(role_id)
+            || self.flag_moderator_role_ids.contains(&role_id)
+    }
+}
+
+pub async fn upsert_guild(
+    pool: &PgPool,
+    guild_id: u64,
+    name: &str,
+    icon_hash: Option<&str>,
+    is_active: bool,
+) -> sqlx::Result<GuildRow> {
+    let clean_name = truncate_chars(name.trim(), 120);
+    let clean_icon = icon_hash
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 128));
+
+    sqlx::query_as(
+        r#"
+        INSERT INTO guilds (guild_id, name, icon_hash, is_active, last_seen_at, updated_at)
+        VALUES ($1, $2, $3, $4, utc_now_iso(), utc_now_iso())
+        ON CONFLICT (guild_id) DO UPDATE SET
+            name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE guilds.name END,
+            icon_hash = COALESCE(EXCLUDED.icon_hash, guilds.icon_hash),
+            is_active = EXCLUDED.is_active,
+            last_seen_at = utc_now_iso(),
+            updated_at = utc_now_iso()
+        RETURNING
+            guild_id, network_id, name, icon_hash, is_active, is_primary,
+            setup_completed_at, joined_at, last_seen_at, updated_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(clean_name)
+    .bind(clean_icon)
+    .bind(is_active)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn mark_guild_inactive(pool: &PgPool, guild_id: u64) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE guilds
+        SET is_active = FALSE,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_setup_completed(pool: &PgPool, guild_id: u64) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO guilds (guild_id, is_active, setup_completed_at, updated_at)
+        VALUES ($1, TRUE, utc_now_iso(), utc_now_iso())
+        ON CONFLICT (guild_id) DO UPDATE SET
+            setup_completed_at = COALESCE(guilds.setup_completed_at, utc_now_iso()),
+            updated_at = utc_now_iso()
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_guild(pool: &PgPool, guild_id: u64) -> sqlx::Result<Option<GuildRow>> {
+    sqlx::query_as(
+        r#"
+        SELECT
+            guild_id, network_id, name, icon_hash, is_active, is_primary,
+            setup_completed_at, joined_at, last_seen_at, updated_at
+        FROM guilds
+        WHERE guild_id = $1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn get_guild_with_network(
+    pool: &PgPool,
+    guild_id: u64,
+) -> sqlx::Result<Option<GuildWithNetworkRow>> {
+    sqlx::query_as(
+        r#"
+        SELECT
+            g.guild_id,
+            g.network_id,
+            n.slug AS network_slug,
+            n.name AS network_name,
+            n.share_tomato_economy,
+            n.share_privacy_preferences,
+            n.share_givebutter_supporters,
+            g.name,
+            g.icon_hash,
+            g.is_active,
+            g.is_primary,
+            g.setup_completed_at,
+            g.joined_at,
+            g.last_seen_at,
+            g.updated_at
+        FROM guilds g
+        LEFT JOIN community_networks n ON n.id = g.network_id
+        WHERE g.guild_id = $1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn list_guilds(
+    pool: &PgPool,
+    active_only: bool,
+) -> sqlx::Result<Vec<GuildWithNetworkRow>> {
+    sqlx::query_as(
+        r#"
+        SELECT
+            g.guild_id,
+            g.network_id,
+            n.slug AS network_slug,
+            n.name AS network_name,
+            n.share_tomato_economy,
+            n.share_privacy_preferences,
+            n.share_givebutter_supporters,
+            g.name,
+            g.icon_hash,
+            g.is_active,
+            g.is_primary,
+            g.setup_completed_at,
+            g.joined_at,
+            g.last_seen_at,
+            g.updated_at
+        FROM guilds g
+        LEFT JOIN community_networks n ON n.id = g.network_id
+        WHERE ($1 = FALSE OR g.is_active = TRUE)
+        ORDER BY g.is_primary DESC, g.is_active DESC, LOWER(g.name) ASC, g.guild_id ASC
+        "#,
+    )
+    .bind(active_only)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_active_guild_ids(pool: &PgPool) -> sqlx::Result<Vec<u64>> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT guild_id FROM guilds WHERE is_active = TRUE ORDER BY is_primary DESC, guild_id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id,)| from_db_id(id).map(|nz| nz.get()))
+        .collect())
+}
+
+pub async fn get_primary_guild_id(pool: &PgPool) -> sqlx::Result<Option<u64>> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT guild_id FROM guilds WHERE is_primary = TRUE ORDER BY guild_id ASC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(id,)| from_db_id(id).map(|nz| nz.get())))
+}
+
+pub async fn set_primary_guild(pool: &PgPool, guild_id: u64) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE guilds SET is_primary = FALSE, updated_at = utc_now_iso() WHERE is_primary = TRUE",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO guilds (guild_id, is_active, is_primary, updated_at)
+        VALUES ($1, TRUE, TRUE, utc_now_iso())
+        ON CONFLICT (guild_id) DO UPDATE SET
+            is_primary = TRUE,
+            updated_at = utc_now_iso()
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn set_guild_network(
+    pool: &PgPool,
+    guild_id: u64,
+    network_id: Option<i64>,
+) -> sqlx::Result<GuildRow> {
+    sqlx::query_as(
+        r#"
+        INSERT INTO guilds (guild_id, network_id, is_active, updated_at)
+        VALUES ($1, $2, TRUE, utc_now_iso())
+        ON CONFLICT (guild_id) DO UPDATE SET
+            network_id = EXCLUDED.network_id,
+            updated_at = utc_now_iso()
+        RETURNING
+            guild_id, network_id, name, icon_hash, is_active, is_primary,
+            setup_completed_at, joined_at, last_seen_at, updated_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(network_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// List all active guild IDs eligible to participate in the shared organization Givebutter ledger
+/// (the primary guild plus any guild attached to a Community Network with `share_givebutter_supporters = TRUE`).
+pub async fn list_givebutter_participating_guild_ids(
+    pool: &PgPool,
+    fallback_primary_guild_id: Option<u64>,
+) -> sqlx::Result<Vec<u64>> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT g.guild_id
+        FROM guilds g
+        LEFT JOIN community_networks n ON n.id = g.network_id
+        WHERE g.is_active = TRUE
+          AND (
+              g.is_primary = TRUE
+              OR (g.network_id IS NOT NULL AND n.share_givebutter_supporters = TRUE)
+          )
+        ORDER BY g.is_primary DESC, g.guild_id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut ids: Vec<u64> = rows
+        .into_iter()
+        .filter_map(|(id,)| from_db_id(id).map(|nz| nz.get()))
+        .collect();
+    if let Some(primary) = fallback_primary_guild_id
+        && !ids.contains(&primary)
+    {
+        ids.insert(0, primary);
+    }
+    Ok(ids)
+}
+
+/// Resolve full per-guild configuration from PostgreSQL (falling back to `.env` ONLY for the
+/// configured legacy primary guild).
+pub async fn load_resolved_guild_config(
+    pool: &PgPool,
+    app_config: &AppConfig,
+    guild_id: u64,
+) -> sqlx::Result<ResolvedGuildConfig> {
+    let guild_row = get_guild_with_network(pool, guild_id).await?;
+    let db_settings: Option<GuildSettingsRow> =
+        settings::get_guild_settings(pool, guild_id).await?;
+
+    let is_env_primary = app_config.guild_id == Some(guild_id);
+    let is_primary = guild_row
+        .as_ref()
+        .map(|g| g.is_primary)
+        .unwrap_or(is_env_primary);
+    let is_active = guild_row.as_ref().map(|g| g.is_active).unwrap_or(true);
+    let network_id = guild_row.as_ref().and_then(|g| g.network_id);
+    let share_tomato_economy = guild_row
+        .as_ref()
+        .and_then(|g| g.share_tomato_economy)
+        .unwrap_or(false)
+        && network_id.is_some();
+    let share_privacy_preferences = guild_row
+        .as_ref()
+        .and_then(|g| g.share_privacy_preferences)
+        .unwrap_or(false)
+        && network_id.is_some();
+    let share_givebutter_supporters = is_primary
+        || (network_id.is_some()
+            && guild_row
+                .as_ref()
+                .and_then(|g| g.share_givebutter_supporters)
+                .unwrap_or(false));
+
+    let tomato_scope_key = match (network_id, share_tomato_economy) {
+        (Some(nid), true) => network_scope_key(nid),
+        _ => guild_scope_key(guild_id),
+    };
+    let privacy_scope_key = match (network_id, share_privacy_preferences) {
+        (Some(nid), true) => network_scope_key(nid),
+        _ => guild_scope_key(guild_id),
+    };
+
+    let resolve_opt_u64 = |db_val: Option<i64>, field: &str, env_val: Option<u64>| -> Option<u64> {
+        let fallback = if is_env_primary { env_val } else { None };
+        match &db_settings {
+            Some(s) => s.resolve_opt_u64(db_val, field, fallback),
+            None => fallback,
+        }
+    };
+
+    let approval_waiting_room_channel_id = resolve_opt_u64(
+        db_settings
+            .as_ref()
+            .and_then(|s| s.approval_waiting_room_channel_id),
+        "approval_waiting_room_channel_id",
+        app_config.approval_waiting_room_channel_id,
+    );
+    let approval_unapproved_role_id = resolve_opt_u64(
+        db_settings
+            .as_ref()
+            .and_then(|s| s.approval_unapproved_role_id),
+        "approval_unapproved_role_id",
+        app_config.approval_unapproved_role_id,
+    );
+    let approval_member_role_id = resolve_opt_u64(
+        db_settings.as_ref().and_then(|s| s.approval_member_role_id),
+        "approval_member_role_id",
+        app_config.approval_member_role_id,
+    );
+    let env_approval_ready = is_env_primary
+        && app_config.approval_waiting_room_channel_id.is_some()
+        && app_config.approval_unapproved_role_id.is_some()
+        && app_config.approval_member_role_id.is_some();
+    let approval_enabled = match &db_settings {
+        Some(s) if s.approval_enabled => true,
+        Some(s) if s.is_field_cleared("approval_enabled") => false,
+        _ => env_approval_ready,
+    };
+
+    let welcome_wagon_role_id = resolve_opt_u64(
+        db_settings.as_ref().and_then(|s| s.welcome_wagon_role_id),
+        "welcome_wagon_role_id",
+        app_config.welcome_wagon_role_id,
+    );
+    let welcome_new_in_town_role_id = resolve_opt_u64(
+        db_settings
+            .as_ref()
+            .and_then(|s| s.welcome_new_in_town_role_id),
+        "welcome_new_in_town_role_id",
+        app_config.welcome_new_in_town_role_id,
+    );
+    let env_welcome_ready = is_env_primary
+        && app_config.welcome_wagon_role_id.is_some()
+        && app_config.welcome_new_in_town_role_id.is_some();
+    let welcome_wagon_enabled = match &db_settings {
+        Some(s) if s.welcome_wagon_enabled => true,
+        Some(s) if s.is_field_cleared("welcome_wagon_enabled") => false,
+        _ => env_welcome_ready,
+    };
+
+    let welcome_wagon_report_channel_id = resolve_opt_u64(
+        db_settings
+            .as_ref()
+            .and_then(|s| s.welcome_wagon_report_channel_id),
+        "welcome_wagon_report_channel_id",
+        app_config.welcome_wagon_report_channel_id,
+    );
+    let welcome_celebration_channel_id = resolve_opt_u64(
+        db_settings
+            .as_ref()
+            .and_then(|s| s.welcome_celebration_channel_id),
+        "welcome_celebration_channel_id",
+        None,
+    );
+    let welcome_graduation_threshold = db_settings
+        .as_ref()
+        .and_then(|s| s.welcome_graduation_threshold)
+        .unwrap_or(if is_env_primary {
+            app_config.welcome_graduation_threshold
+        } else {
+            50
+        });
+
+    let pronoun_regex = db_settings
+        .as_ref()
+        .and_then(|s| s.pronoun_regex.clone())
+        .unwrap_or_else(|| {
+            if is_env_primary {
+                app_config.pronoun_regex.clone()
+            } else {
+                DEFAULT_PRONOUN_REGEX.to_string()
+            }
+        });
+    let pronoun_format_hint = db_settings
+        .as_ref()
+        .and_then(|s| s.pronoun_format_hint.clone());
+
+    let flag_moderator_role_ids = match &db_settings {
+        Some(s) if s.flag_moderator_role_ids.is_some() => s.flag_moderator_roles(),
+        Some(s) if s.is_field_cleared("flag_moderator_role_ids") => HashSet::new(),
+        _ if is_env_primary => app_config.flag_moderator_role_ids.clone(),
+        _ => HashSet::new(),
+    };
+    let flag_notify_user_ids = match &db_settings {
+        Some(s) if s.flag_notify_user_ids.is_some() => s.flag_notify_users(),
+        Some(s) if s.is_field_cleared("flag_notify_user_ids") => Vec::new(),
+        _ if is_env_primary => app_config.flag_notify_user_ids.clone(),
+        _ => Vec::new(),
+    };
+
+    let mod_log_channel_id = resolve_opt_u64(
+        db_settings.as_ref().and_then(|s| s.mod_log_channel_id),
+        "mod_log_channel_id",
+        app_config.mod_log_channel_id,
+    );
+    let flag_alert_channel_id = resolve_opt_u64(
+        db_settings.as_ref().and_then(|s| s.flag_alert_channel_id),
+        "flag_alert_channel_id",
+        app_config.flag_alert_channel_id,
+    );
+    let level_up_channel_id = resolve_opt_u64(
+        db_settings.as_ref().and_then(|s| s.level_up_channel_id),
+        "level_up_channel_id",
+        None,
+    );
+    let level_up_announcements = db_settings
+        .as_ref()
+        .map(|s| s.level_up_announcements)
+        .unwrap_or(true);
+    let level_up_overflow_only = db_settings
+        .as_ref()
+        .map(|s| s.level_up_overflow_only)
+        .unwrap_or(false);
+
+    let sam_excluded_channel_ids = db_settings
+        .as_ref()
+        .map(|s| s.excluded_sam_channels())
+        .unwrap_or_default();
+    let sam_excluded_category_ids = db_settings
+        .as_ref()
+        .map(|s| s.excluded_sam_categories())
+        .unwrap_or_default();
+    let sam_report_channel_id = db_settings
+        .as_ref()
+        .and_then(|s| s.sam_report_channel_id)
+        .and_then(from_db_id)
+        .map(|id| id.get());
+    let sam_digest_cadence = db_settings
+        .as_ref()
+        .map(|s| s.sam_digest_cadence_str().to_string())
+        .unwrap_or_else(|| "off".to_string());
+
+    let xp_excluded_channel_ids = db_settings
+        .as_ref()
+        .map(|s| s.excluded_xp_channels())
+        .unwrap_or_default();
+    let xp_excluded_category_ids = db_settings
+        .as_ref()
+        .map(|s| s.excluded_xp_categories())
+        .unwrap_or_default();
+
+    let tomato_splatted_role_disabled = db_settings
+        .as_ref()
+        .is_some_and(|s| s.is_field_cleared("tomato_splatted_role_id"));
+    let tomato_splatted_role_id = db_settings.as_ref().and_then(|s| {
+        s.resolve_opt_u64(s.tomato_splatted_role_id, "tomato_splatted_role_id", None)
+    });
+
+    let busy_mode = db_settings
+        .as_ref()
+        .map(|s| s.busy_mode_str().to_string())
+        .unwrap_or_else(|| "balanced".to_string());
+    let busy_exempt_channel_ids = db_settings
+        .as_ref()
+        .map(|s| s.busy_exempt_channels())
+        .unwrap_or_default();
+    let busy_exempt_category_ids = db_settings
+        .as_ref()
+        .map(|s| s.busy_exempt_categories())
+        .unwrap_or_default();
+
+    Ok(ResolvedGuildConfig {
+        guild_id,
+        guild_name: guild_row
+            .as_ref()
+            .map(|g| g.name.clone())
+            .filter(|s| !s.is_empty()),
+        icon_hash: guild_row.as_ref().and_then(|g| g.icon_hash.clone()),
+        is_active,
+        is_primary,
+        setup_completed_at: guild_row
+            .as_ref()
+            .and_then(|g| g.setup_completed_at.clone()),
+        network_id,
+        network_slug: guild_row.as_ref().and_then(|g| g.network_slug.clone()),
+        network_name: guild_row.as_ref().and_then(|g| g.network_name.clone()),
+        tomato_scope_key,
+        privacy_scope_key,
+        share_tomato_economy,
+        share_privacy_preferences,
+        share_givebutter_supporters,
+        approval_enabled,
+        approval_waiting_room_channel_id,
+        approval_unapproved_role_id,
+        approval_member_role_id,
+        pronoun_regex,
+        pronoun_format_hint,
+        welcome_wagon_enabled,
+        welcome_wagon_role_id,
+        welcome_new_in_town_role_id,
+        welcome_wagon_report_channel_id,
+        welcome_celebration_channel_id,
+        welcome_graduation_threshold,
+        flag_moderator_role_ids,
+        flag_notify_user_ids,
+        mod_log_channel_id,
+        flag_alert_channel_id,
+        level_up_channel_id,
+        level_up_announcements,
+        level_up_overflow_only,
+        sam_excluded_channel_ids,
+        sam_excluded_category_ids,
+        sam_report_channel_id,
+        sam_digest_cadence,
+        xp_excluded_channel_ids,
+        xp_excluded_category_ids,
+        tomato_splatted_role_id,
+        tomato_splatted_role_disabled,
+        busy_mode,
+        busy_exempt_channel_ids,
+        busy_exempt_category_ids,
+    })
+}
+
+/// Idempotent startup bootstrap for deployments upgrading from single-guild `.env`:
+/// 1. Ensures `PRIMARY_GUILD_ID`/`GUILD_ID` exists in `guilds` (marking it primary if no primary is set).
+/// 2. Finalizes any sentinel `guild_id = 0` / `scope_key = 'guild:0'` rows left by migration `0016`
+///    (or legacy SQLite import) onto that primary guild ID.
+/// 3. Seeds `donation_settings.enabled = TRUE` for the primary guild when unconfigured.
+pub async fn bootstrap_primary_guild_from_env(
+    pool: &PgPool,
+    app_config: &AppConfig,
+) -> sqlx::Result<()> {
+    let Some(gid) = app_config.guild_id else {
+        return Ok(());
+    };
+    let gid_i64 = gid as i64;
+    let target_scope = guild_scope_key(gid);
+
+    let mut tx = pool.begin().await?;
+    let existing_primary: Option<(i64,)> =
+        sqlx::query_as("SELECT guild_id FROM guilds WHERE is_primary = TRUE LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let should_mark_primary = existing_primary.is_none();
+    sqlx::query(
+        r#"
+        INSERT INTO guilds (guild_id, is_active, is_primary, updated_at)
+        VALUES ($1, TRUE, $2, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(gid_i64)
+    .bind(should_mark_primary)
+    .execute(&mut *tx)
+    .await?;
+
+    // Migrate any sentinel 0 rows cleanly without violating composite PKs.
+    sqlx::query(
+        r#"
+        INSERT INTO activity (guild_id, user_id, message_count, created_at, updated_at)
+        SELECT $1, user_id, message_count, created_at, updated_at
+        FROM activity WHERE guild_id = 0
+        ON CONFLICT (guild_id, user_id) DO NOTHING
+        "#,
+    )
+    .bind(gid_i64)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM activity WHERE guild_id = 0")
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO graduation_queue (guild_id, user_id, requested_by, added_at)
+        SELECT $1, user_id, requested_by, added_at
+        FROM graduation_queue WHERE guild_id = 0
+        ON CONFLICT (guild_id, user_id) DO NOTHING
+        "#,
+    )
+    .bind(gid_i64)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM graduation_queue WHERE guild_id = 0")
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO tomato_stats (
+            scope_key, user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit,
+            claimed_starter, coins, last_daily_claim, message_count, next_milestone,
+            daily_streak, best_daily_streak, lootbox_pity,
+            current_hit_streak, best_hit_streak, current_dodge_streak, best_dodge_streak,
+            perfect_catches, fastest_dodge_ms, duels_won, duels_lost,
+            opted_out, basil_only, basil_given, basil_received, basil_buff_charges,
+            caprese_plated, splatted_until, created_at, updated_at
+        )
+        SELECT
+            $1, user_id, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit,
+            claimed_starter, coins, last_daily_claim, message_count, next_milestone,
+            daily_streak, best_daily_streak, lootbox_pity,
+            current_hit_streak, best_hit_streak, current_dodge_streak, best_dodge_streak,
+            perfect_catches, fastest_dodge_ms, duels_won, duels_lost,
+            opted_out, basil_only, basil_given, basil_received, basil_buff_charges,
+            caprese_plated, splatted_until, created_at, updated_at
+        FROM tomato_stats WHERE scope_key = 'guild:0'
+        ON CONFLICT (scope_key, user_id) DO NOTHING
+        "#,
+    )
+    .bind(&target_scope)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO tomato_splatted_states (guild_id, user_id, splatted_until)
+        SELECT $1, user_id, splatted_until
+        FROM tomato_stats
+        WHERE scope_key = 'guild:0' AND splatted_until IS NOT NULL
+        ON CONFLICT (guild_id, user_id) DO NOTHING
+        "#,
+    )
+    .bind(gid_i64)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM tomato_stats WHERE scope_key = 'guild:0'")
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO tomato_inventory (scope_key, user_id, item_name, quantity)
+        SELECT $1, user_id, item_name, quantity
+        FROM tomato_inventory WHERE scope_key = 'guild:0'
+        ON CONFLICT (scope_key, user_id, item_name) DO NOTHING
+        "#,
+    )
+    .bind(&target_scope)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM tomato_inventory WHERE scope_key = 'guild:0'")
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE processing_restrictions
+        SET scope_key = $1
+        WHERE scope_key = 'guild:0'
+          AND NOT EXISTS (
+              SELECT 1 FROM processing_restrictions existing
+              WHERE existing.scope_key = $1
+                AND existing.user_id = processing_restrictions.user_id
+                AND existing.restriction_type = processing_restrictions.restriction_type
+                AND existing.lifted_at IS NULL
+                AND processing_restrictions.lifted_at IS NULL
+          )
+        "#,
+    )
+    .bind(&target_scope)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE privacy_consents
+        SET scope_key = $1
+        WHERE scope_key = 'guild:0'
+          AND NOT EXISTS (
+              SELECT 1 FROM privacy_consents existing
+              WHERE existing.scope_key = $1
+                AND existing.user_id = privacy_consents.user_id
+                AND existing.consent_type = privacy_consents.consent_type
+                AND existing.revoked_at IS NULL
+                AND privacy_consents.revoked_at IS NULL
+          )
+        "#,
+    )
+    .bind(&target_scope)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}

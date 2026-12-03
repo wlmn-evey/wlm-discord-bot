@@ -14,8 +14,8 @@ use tracing::{info, warn};
 
 use crate::bot::moderation::role_guard::top_role_rank;
 use crate::bot::moderation::{
-    ModLogCard, clear_bot_ban_event, is_staff_moderator, mark_bot_ban_event,
-    member_is_staff_moderator, resolve_dm_privacy_url, send_mod_log_v2,
+    ModLogCard, clear_bot_ban_event, guild_member_is_staff_moderator, is_staff_moderator,
+    mark_bot_ban_event, resolve_dm_privacy_url, send_mod_log_v2,
 };
 use crate::bot::ui::{
     container, divider, safe_v2_text, send_v2_deferred, text, v2_channel_message,
@@ -23,6 +23,7 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::automod::{self, AutomodError, EscalationTrackPreview};
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::truncate_chars;
 use crate::state::AppState;
 
@@ -163,6 +164,7 @@ fn inspect_guild_member_snapshot(
     guild_id: GuildId,
     msg: &Message,
     state: &AppState,
+    gcfg: &ResolvedGuildConfig,
 ) -> MemberEvalSnapshot {
     let bot_uid = ctx.cache.current_user().id;
     let author_id = msg.author.id;
@@ -196,8 +198,7 @@ fn inspect_guild_member_snapshot(
                 .and_then(|bm| top_role_rank(&g, &bm.roles));
 
             if let Some(member) = g.members.get(&author_id) {
-                let is_staff = g.owner_id == member.user.id
-                    || member_is_staff_moderator(&ctx.cache, guild_id, member, state);
+                let is_staff = guild_member_is_staff_moderator(&g, member, &state.config, gcfg);
                 let roles: Vec<u64> = member.roles.iter().map(|r| r.get()).collect();
                 let target_top = top_role_rank(&g, &member.roles);
                 let bot_above = g.owner_id != member.user.id
@@ -221,7 +222,7 @@ fn inspect_guild_member_snapshot(
                 let role_ids: Vec<u64> = partial_roles.iter().map(|r| r.get()).collect();
                 let has_mod_role = role_ids
                     .iter()
-                    .any(|rid| state.config.flag_moderator_role_ids.contains(rid));
+                    .any(|rid| gcfg.flag_moderator_role_ids.contains(rid));
                 let has_perm_mod = partial.permissions.is_some_and(|p| {
                     p.administrator() || p.contains(Permissions::MODERATE_MEMBERS)
                 }) || partial_roles.iter().any(|rid| {
@@ -283,24 +284,21 @@ pub async fn on_message_update(ctx: &serenity::Context, msg: &Message, state: &A
 }
 
 /// Pure guild-resolution guard ensuring private DMs (`msg_guild_id == None`) are never
-/// evaluated as guild messages by Automod.
+/// evaluated as guild messages by Automod and disallowed guilds are skipped.
 fn resolve_automod_guild_id_from_parts(
     msg_guild_id: Option<GuildId>,
-    configured_guild_id: Option<u64>,
     is_edit: bool,
-    has_member_payload: bool,
-    channel_in_configured_guild: bool,
+    cached_channel_guild_id: Option<GuildId>,
+    is_allowed: impl Fn(u64) -> bool,
 ) -> Option<GuildId> {
-    let cfg_gid = configured_guild_id?;
     match msg_guild_id {
-        Some(gid) if gid.get() == cfg_gid => Some(gid),
+        Some(gid) if is_allowed(gid.get()) => Some(gid),
         Some(_) => None,
         // Discord always sets `guild_id` on guild MESSAGE_CREATE and omits it on DMs.
         None if !is_edit => None,
-        // Partial MESSAGE_UPDATE payloads may omit `guild_id`; only accept when `msg.member`
-        // or the guild cache confirms the channel belongs to the configured guild.
-        None if has_member_payload || channel_in_configured_guild => Some(GuildId::new(cfg_gid)),
-        None => None,
+        // Partial MESSAGE_UPDATE payloads may omit `guild_id`; only accept when live guild
+        // cache confirms the channel belongs to an allowed guild.
+        None => cached_channel_guild_id.filter(|gid| is_allowed(gid.get())),
     }
 }
 
@@ -310,24 +308,21 @@ fn resolve_automod_guild_id(
     state: &AppState,
     is_edit: bool,
 ) -> Option<GuildId> {
-    let channel_in_configured_guild = if is_edit && msg.guild_id.is_none() {
-        state.config.guild_id.is_some_and(|cfg_gid| {
-            ctx.cache.guild(GuildId::new(cfg_gid)).is_some_and(|g| {
-                g.viewable_channels
-                    .contains_key(&serenity::ChannelId::new(msg.channel_id.get()))
-                    || g.threads.iter().any(|t| t.id.get() == msg.channel_id.get())
-            })
+    let cached_channel_guild_id = if is_edit && msg.guild_id.is_none() {
+        let cid = serenity::ChannelId::new(msg.channel_id.get());
+        ctx.cache.guilds().into_iter().find(|&gid| {
+            state.is_guild_allowed(gid.get())
+                && ctx.cache.guild(gid).is_some_and(|g| {
+                    g.viewable_channels.contains_key(&cid)
+                        || g.threads.iter().any(|t| t.id.get() == msg.channel_id.get())
+                })
         })
     } else {
-        false
+        None
     };
-    resolve_automod_guild_id_from_parts(
-        msg.guild_id,
-        state.config.guild_id,
-        is_edit,
-        msg.member.is_some(),
-        channel_in_configured_guild,
-    )
+    resolve_automod_guild_id_from_parts(msg.guild_id, is_edit, cached_channel_guild_id, |gid| {
+        state.is_guild_allowed(gid)
+    })
 }
 
 async fn evaluate_and_enforce_message(
@@ -351,7 +346,8 @@ async fn evaluate_and_enforce_message(
         return false;
     }
 
-    let mut snap = inspect_guild_member_snapshot(ctx, guild_id, msg, state);
+    let gcfg = state.guild_config(gid).await;
+    let mut snap = inspect_guild_member_snapshot(ctx, guild_id, msg, state, &gcfg);
     if snap.is_staff {
         return false;
     }
@@ -428,8 +424,8 @@ async fn evaluate_and_enforce_message(
             .cache
             .guild(guild_id)
             .map(|g| {
-                let is_staff = g.owner_id == live_member.user.id
-                    || member_is_staff_moderator(&ctx.cache, guild_id, &live_member, state);
+                let is_staff =
+                    guild_member_is_staff_moderator(&g, &live_member, &state.config, &gcfg);
                 let roles: Vec<u64> = live_member.roles.iter().map(|r| r.get()).collect();
                 let bot_top = g
                     .members
@@ -444,7 +440,13 @@ async fn evaluate_and_enforce_message(
                     };
                 (is_staff, roles, bot_above)
             })
-            .unwrap_or((false, vec![], false));
+            .unwrap_or_else(|| {
+                let roles: Vec<u64> = live_member.roles.iter().map(|r| r.get()).collect();
+                let has_mod_role = roles
+                    .iter()
+                    .any(|rid| gcfg.flag_moderator_role_ids.contains(rid));
+                (has_mod_role, roles, false)
+            });
         if live_staff {
             return false;
         }
@@ -771,8 +773,12 @@ async fn evaluate_and_enforce_message(
                             .await
                         {
                             Ok(()) => {
-                                let _ =
-                                    db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
+                                let _ = db::sessions::revoke_user_guild_membership(
+                                    &state.pool,
+                                    uid,
+                                    gid,
+                                )
+                                .await;
                                 let _ = db::moderation_cases::mark_temp_ban_lifted(
                                     &state.pool,
                                     gid,
@@ -950,7 +956,7 @@ async fn send_raid_join_batch_card(
 /// Post a throttled/batched `#mod-log` join alert when a member joins while Raid Mode is active.
 pub async fn on_member_join_raid_check(ctx: &serenity::Context, member: &Member, state: &AppState) {
     let gid = member.guild_id.get();
-    if state.config.guild_id != Some(gid) {
+    if !state.is_guild_allowed(gid) {
         return;
     }
     let Ok(raid) = automod::get_raid_mode(&state.pool, gid).await else {
@@ -1238,36 +1244,36 @@ pub fn spawn_raid_mode_expiry_task(state: AppState) {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
                 _ = interval.tick() => {
-                    let Some(gid) = state.config.guild_id else {
-                        continue;
-                    };
-                    let expired = match automod::expire_raid_mode_if_due(&state.pool, gid).await {
-                        Ok(opt) => opt,
-                        Err(err) => {
-                            warn!(error = %err, "Raid mode expiry check failed");
+                    let active_guilds = state.active_guild_ids().await;
+                    for gid in active_guilds {
+                        let expired = match automod::expire_raid_mode_if_due(&state.pool, gid).await {
+                            Ok(opt) => opt,
+                            Err(err) => {
+                                warn!(guild_id = gid, error = %err, "Raid mode expiry check failed");
+                                continue;
+                            }
+                        };
+                        let _ = db::jobs::record_run(&state.pool, gid, JOB_RAID_MODE_EXPIRY).await;
+                        let Some(prev) = expired else {
                             continue;
+                        };
+                        let _ = db::moderation::record_action(
+                            &state.pool,
+                            gid,
+                            "raid_mode_off",
+                            None,
+                            None,
+                            0,
+                            "Raid Mode expired automatically",
+                        )
+                        .await;
+                        if let Some(handle) = state.discord_handle().await {
+                            let card = ModLogCard::new("⏳ Raid Mode Expired Automatically", Color::DARK_GREEN)
+                                .block("Previous Reason", prev.reason.as_deref().unwrap_or("Emergency protection"));
+                            send_mod_log_v2(&handle.http, &state, GuildId::new(gid), card).await;
                         }
-                    };
-                    let _ = db::jobs::record_run(&state.pool, JOB_RAID_MODE_EXPIRY).await;
-                    let Some(prev) = expired else {
-                        continue;
-                    };
-                    let _ = db::moderation::record_action(
-                        &state.pool,
-                        gid,
-                        "raid_mode_off",
-                        None,
-                        None,
-                        0,
-                        "Raid Mode expired automatically",
-                    )
-                    .await;
-                    if let Some(handle) = state.discord_handle().await {
-                        let card = ModLogCard::new("⏳ Raid Mode Expired Automatically", Color::DARK_GREEN)
-                            .block("Previous Reason", prev.reason.as_deref().unwrap_or("Emergency protection"));
-                        send_mod_log_v2(&handle.http, &state, GuildId::new(gid), card).await;
+                        info!(guild_id = gid, "Raid Mode expired automatically");
                     }
-                    info!(guild_id = gid, "Raid Mode expired automatically");
                 }
             }
         }
@@ -1280,58 +1286,48 @@ mod tests {
 
     #[test]
     fn dm_messages_and_dm_edits_are_never_evaluated_by_automod() {
-        let cfg = Some(123_456_789_u64);
-        let other = Some(GuildId::new(999_999_999));
+        let g1 = GuildId::new(123_456_789);
+        let g2 = GuildId::new(222_333_444);
+        let denied = GuildId::new(999_999_999);
+        let allow_two = |gid: u64| gid == g1.get() || gid == g2.get();
 
         // Incoming DM (`guild_id == None`, `is_edit == false`) is always ignored.
         assert_eq!(
-            resolve_automod_guild_id_from_parts(None, cfg, false, false, false),
+            resolve_automod_guild_id_from_parts(None, false, None, allow_two),
             None
         );
         assert_eq!(
-            resolve_automod_guild_id_from_parts(None, cfg, false, true, true),
-            None
-        );
-
-        // Edited DM (`guild_id == None`, `is_edit == true`, no member, channel not in guild) is ignored.
-        assert_eq!(
-            resolve_automod_guild_id_from_parts(None, cfg, true, false, false),
+            resolve_automod_guild_id_from_parts(None, false, Some(g1), allow_two),
             None
         );
 
-        // Edited guild message with omitted `guild_id` is accepted when member or guild channel cache matches.
+        // Edited DM (`guild_id == None`, `is_edit == true`, no cached guild channel) is ignored.
         assert_eq!(
-            resolve_automod_guild_id_from_parts(None, cfg, true, true, false),
-            Some(GuildId::new(123_456_789))
-        );
-        assert_eq!(
-            resolve_automod_guild_id_from_parts(None, cfg, true, false, true),
-            Some(GuildId::new(123_456_789))
-        );
-
-        // Regular guild message matches configured guild and ignores other guilds / unconfigured bot.
-        assert_eq!(
-            resolve_automod_guild_id_from_parts(
-                Some(GuildId::new(123_456_789)),
-                cfg,
-                false,
-                false,
-                false
-            ),
-            Some(GuildId::new(123_456_789))
-        );
-        assert_eq!(
-            resolve_automod_guild_id_from_parts(other, cfg, false, true, true),
+            resolve_automod_guild_id_from_parts(None, true, None, allow_two),
             None
         );
+
+        // Edited guild message with omitted `guild_id` resolves when channel cache matches an allowed guild.
         assert_eq!(
-            resolve_automod_guild_id_from_parts(
-                Some(GuildId::new(123_456_789)),
-                None,
-                false,
-                true,
-                true
-            ),
+            resolve_automod_guild_id_from_parts(None, true, Some(g1), allow_two),
+            Some(g1)
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, true, Some(denied), allow_two),
+            None
+        );
+
+        // Regular guild messages match any allowed guild and reject disallowed guilds.
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(Some(g1), false, None, allow_two),
+            Some(g1)
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(Some(g2), false, None, allow_two),
+            Some(g2)
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(Some(denied), false, Some(denied), allow_two),
             None
         );
     }

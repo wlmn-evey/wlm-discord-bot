@@ -27,183 +27,67 @@ fn sorted_id_strings(ids: impl IntoIterator<Item = u64>) -> Vec<String> {
 }
 
 pub async fn get_config(
-    _auth: AdminAuth,
+    AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
 ) -> Result<Json<ConfigResponse>, ApiError> {
-    let db_settings = if let Some(gid) = state.config.guild_id {
-        db::settings::get_guild_settings(&state.pool, gid)
-            .await
-            .map_err(|err| internal_db_error("get_guild_settings", err))?
-    } else {
-        None
-    };
-
-    let welcome_graduation_threshold = db_settings
-        .as_ref()
-        .and_then(|s| s.welcome_graduation_threshold)
-        .unwrap_or(state.config.welcome_graduation_threshold);
-
-    let welcome_wagon_report_channel_id = match &db_settings {
-        Some(s) => s.resolve_opt_u64(
-            s.welcome_wagon_report_channel_id,
-            "welcome_wagon_report_channel_id",
-            state.config.welcome_wagon_report_channel_id,
-        ),
-        None => state.config.welcome_wagon_report_channel_id,
-    }
-    .map(|id| id.to_string());
-
-    let welcome_celebration_channel_id = db_settings
-        .as_ref()
-        .and_then(|s| {
-            s.resolve_opt_u64(
-                s.welcome_celebration_channel_id,
-                "welcome_celebration_channel_id",
-                None,
-            )
-        })
-        .map(|id| id.to_string());
-
-    let pronoun_regex = db_settings
-        .as_ref()
-        .and_then(|s| s.pronoun_regex.clone())
-        .unwrap_or_else(|| state.config.pronoun_regex.clone());
-    let pronoun_format_hint = db_settings
-        .as_ref()
-        .and_then(|s| s.pronoun_format_hint.clone());
-
-    let mod_log_channel_id = match &db_settings {
-        Some(s) => s.resolve_opt_u64(
-            s.mod_log_channel_id,
-            "mod_log_channel_id",
-            state.config.mod_log_channel_id,
-        ),
-        None => state.config.mod_log_channel_id,
-    }
-    .map(|id| id.to_string());
-
-    let flag_alert_channel_id = match &db_settings {
-        Some(s) => s.resolve_opt_u64(
-            s.flag_alert_channel_id,
-            "flag_alert_channel_id",
-            state.config.flag_alert_channel_id,
-        ),
-        None => state.config.flag_alert_channel_id,
-    }
-    .map(|id| id.to_string());
-
-    let level_up_channel_id = db_settings
-        .as_ref()
-        .and_then(|s| s.resolve_opt_u64(s.level_up_channel_id, "level_up_channel_id", None))
-        .map(|id| id.to_string());
-    let level_up_announcements = db_settings
-        .as_ref()
-        .map(|s| s.level_up_announcements)
-        .unwrap_or(true);
-    let level_up_overflow_only = db_settings
-        .as_ref()
-        .map(|s| s.level_up_overflow_only)
-        .unwrap_or(false);
-
-    let sam_excluded_channel_ids = db_settings
-        .as_ref()
-        .map(|s| sorted_id_strings(s.excluded_sam_channels()))
-        .unwrap_or_default();
-    let sam_excluded_category_ids = db_settings
-        .as_ref()
-        .map(|s| sorted_id_strings(s.excluded_sam_categories()))
-        .unwrap_or_default();
-    let xp_excluded_channel_ids = db_settings
-        .as_ref()
-        .map(|s| sorted_id_strings(s.excluded_xp_channels()))
-        .unwrap_or_default();
-    let xp_excluded_category_ids = db_settings
-        .as_ref()
-        .map(|s| sorted_id_strings(s.excluded_xp_categories()))
-        .unwrap_or_default();
-    let busy_exempt_channel_ids = db_settings
-        .as_ref()
-        .map(|s| sorted_id_strings(s.busy_exempt_channels()))
-        .unwrap_or_default();
-    let busy_exempt_category_ids = db_settings
-        .as_ref()
-        .map(|s| sorted_id_strings(s.busy_exempt_categories()))
-        .unwrap_or_default();
-
-    let sam_report_channel_id = db_settings
-        .as_ref()
-        .and_then(|s| s.sam_report_channel_id)
-        .and_then(from_db_id)
-        .map(|id| id.get().to_string());
-    let sam_digest_cadence = db_settings
-        .as_ref()
-        .map(|s| s.sam_digest_cadence_str().to_string())
-        .unwrap_or_else(|| "off".to_string());
-    let busy_mode = db_settings
-        .as_ref()
-        .map(|s| s.busy_mode_str().to_string())
-        .unwrap_or_else(|| "balanced".to_string());
-
-    let tomato_splatted_role_disabled = db_settings
-        .as_ref()
-        .is_some_and(|s| s.is_field_cleared("tomato_splatted_role_id"));
-    let tomato_splatted_role_id = db_settings
-        .as_ref()
-        .and_then(|s| s.resolve_opt_u64(s.tomato_splatted_role_id, "tomato_splatted_role_id", None))
-        .map(|id| id.to_string());
-
-    let flag_mod_roles = sorted_id_strings(state.config.flag_moderator_role_ids.iter().copied());
+    let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
+    let updated_at = db::settings::get_guild_settings(&state.pool, gid)
+        .await
+        .map_err(|err| internal_db_error("get_guild_settings", err))?
+        .and_then(|s| s.updated_at);
 
     Ok(Json(ConfigResponse {
-        guild_id: state.config.guild_id.map(|id| id.to_string()),
-        welcome_graduation_threshold,
-        welcome_wagon_report_channel_id,
-        welcome_celebration_channel_id,
-        pronoun_regex,
-        pronoun_format_hint,
-        mod_log_channel_id,
-        flag_alert_channel_id,
-        level_up_channel_id,
-        level_up_announcements,
-        level_up_overflow_only,
-        sam_excluded_channel_ids,
-        sam_excluded_category_ids,
-        sam_report_channel_id,
-        sam_digest_cadence,
-        xp_excluded_channel_ids,
-        xp_excluded_category_ids,
-        tomato_splatted_role_id,
-        tomato_splatted_role_disabled,
-        busy_mode,
-        busy_exempt_channel_ids,
-        busy_exempt_category_ids,
+        guild_id: Some(gid.to_string()),
+        network_name: gcfg.network_name.clone(),
+        share_tomato_economy: gcfg.share_tomato_economy,
+        share_privacy_preferences: gcfg.share_privacy_preferences,
+        share_givebutter_supporters: gcfg.share_givebutter_supporters,
+        approval_enabled: gcfg.approval_enabled,
+        welcome_wagon_enabled: gcfg.welcome_wagon_enabled,
+        welcome_graduation_threshold: gcfg.welcome_graduation_threshold,
+        welcome_wagon_report_channel_id: gcfg
+            .welcome_wagon_report_channel_id
+            .map(|id| id.to_string()),
+        welcome_celebration_channel_id: gcfg
+            .welcome_celebration_channel_id
+            .map(|id| id.to_string()),
+        pronoun_regex: gcfg.pronoun_regex.clone(),
+        pronoun_format_hint: gcfg.pronoun_format_hint.clone(),
+        mod_log_channel_id: gcfg.mod_log_channel_id.map(|id| id.to_string()),
+        flag_alert_channel_id: gcfg.flag_alert_channel_id.map(|id| id.to_string()),
+        level_up_channel_id: gcfg.level_up_channel_id.map(|id| id.to_string()),
+        level_up_announcements: gcfg.level_up_announcements,
+        level_up_overflow_only: gcfg.level_up_overflow_only,
+        sam_excluded_channel_ids: sorted_id_strings(gcfg.sam_excluded_channel_ids.iter().copied()),
+        sam_excluded_category_ids: sorted_id_strings(
+            gcfg.sam_excluded_category_ids.iter().copied(),
+        ),
+        sam_report_channel_id: gcfg.sam_report_channel_id.map(|id| id.to_string()),
+        sam_digest_cadence: gcfg.sam_digest_cadence.clone(),
+        xp_excluded_channel_ids: sorted_id_strings(gcfg.xp_excluded_channel_ids.iter().copied()),
+        xp_excluded_category_ids: sorted_id_strings(gcfg.xp_excluded_category_ids.iter().copied()),
+        tomato_splatted_role_id: gcfg.tomato_splatted_role_id.map(|id| id.to_string()),
+        tomato_splatted_role_disabled: gcfg.tomato_splatted_role_disabled,
+        busy_mode: gcfg.busy_mode.clone(),
+        busy_exempt_channel_ids: sorted_id_strings(gcfg.busy_exempt_channel_ids.iter().copied()),
+        busy_exempt_category_ids: sorted_id_strings(gcfg.busy_exempt_category_ids.iter().copied()),
         oauth_configured: state.config.oauth_configured(),
         session_secret_ephemeral: state
             .config
             .session_secret
             .as_deref()
             .is_none_or(|s| s.trim().is_empty()),
-        updated_at: db_settings.and_then(|s| s.updated_at),
-        approval_waiting_room_channel_id: state
-            .config
+        updated_at,
+        approval_waiting_room_channel_id: gcfg
             .approval_waiting_room_channel_id
             .map(|id| id.to_string()),
-        approval_unapproved_role_id: state
-            .config
-            .approval_unapproved_role_id
-            .map(|id| id.to_string()),
-        approval_member_role_id: state
-            .config
-            .approval_member_role_id
-            .map(|id| id.to_string()),
-        welcome_wagon_role_id: state.config.welcome_wagon_role_id.map(|id| id.to_string()),
-        welcome_new_in_town_role_id: state
-            .config
-            .welcome_new_in_town_role_id
-            .map(|id| id.to_string()),
-        flag_moderator_role_ids: flag_mod_roles,
-        flag_notify_user_ids: state
-            .config
+        approval_unapproved_role_id: gcfg.approval_unapproved_role_id.map(|id| id.to_string()),
+        approval_member_role_id: gcfg.approval_member_role_id.map(|id| id.to_string()),
+        welcome_wagon_role_id: gcfg.welcome_wagon_role_id.map(|id| id.to_string()),
+        welcome_new_in_town_role_id: gcfg.welcome_new_in_town_role_id.map(|id| id.to_string()),
+        flag_moderator_role_ids: sorted_id_strings(gcfg.flag_moderator_role_ids.iter().copied()),
+        flag_notify_user_ids: gcfg
             .flag_notify_user_ids
             .iter()
             .map(|id| id.to_string())
@@ -216,12 +100,7 @@ pub async fn update_config(
     State(state): State<AppState>,
     Json(payload): Json<ConfigUpdateRequest>,
 ) -> Result<Json<ConfigResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID must be configured in .env before editing guild settings.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
 
     if payload.welcome_graduation_threshold <= 0 {
         return Err(ApiError::new(
@@ -245,6 +124,7 @@ pub async fn update_config(
         ));
     }
 
+    let current_gcfg = state.guild_config(gid).await;
     let existing = db::settings::get_guild_settings(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_guild_settings", err))?;
@@ -275,6 +155,43 @@ pub async fn update_config(
             }
         }
     };
+
+    let approval_waiting_room_channel_id = resolve_snowflake_patch(
+        &payload.approval_waiting_room_channel_id,
+        "approval_waiting_room_channel_id",
+        "Waiting Room channel ID",
+        existing
+            .as_ref()
+            .and_then(|s| s.approval_waiting_room_channel_id),
+    )?;
+    let approval_unapproved_role_id = resolve_snowflake_patch(
+        &payload.approval_unapproved_role_id,
+        "approval_unapproved_role_id",
+        "Waiting Room / Unapproved role ID",
+        existing
+            .as_ref()
+            .and_then(|s| s.approval_unapproved_role_id),
+    )?;
+    let approval_member_role_id = resolve_snowflake_patch(
+        &payload.approval_member_role_id,
+        "approval_member_role_id",
+        "Approved Member role ID",
+        existing.as_ref().and_then(|s| s.approval_member_role_id),
+    )?;
+    let welcome_wagon_role_id = resolve_snowflake_patch(
+        &payload.welcome_wagon_role_id,
+        "welcome_wagon_role_id",
+        "Welcome Wagon role ID",
+        existing.as_ref().and_then(|s| s.welcome_wagon_role_id),
+    )?;
+    let welcome_new_in_town_role_id = resolve_snowflake_patch(
+        &payload.welcome_new_in_town_role_id,
+        "welcome_new_in_town_role_id",
+        "New In Town role ID",
+        existing
+            .as_ref()
+            .and_then(|s| s.welcome_new_in_town_role_id),
+    )?;
 
     let report_channel_id = resolve_snowflake_patch(
         &payload.welcome_wagon_report_channel_id,
@@ -317,6 +234,69 @@ pub async fn update_config(
         existing.as_ref().and_then(|s| s.sam_report_channel_id),
     )?;
 
+    let flag_moderator_role_ids = match &payload.flag_moderator_role_ids {
+        Some(list) => {
+            let validated = validate_snowflake_vec(list, "Flag moderator roles")?;
+            if validated.is_empty() {
+                cleared_set.insert("flag_moderator_role_ids".to_string());
+            } else {
+                cleared_set.remove("flag_moderator_role_ids");
+            }
+            Some(validated)
+        }
+        None => None,
+    };
+    let flag_notify_user_ids = match &payload.flag_notify_user_ids {
+        Some(list) => {
+            let validated = validate_snowflake_vec(list, "Flag notify users")?;
+            if validated.is_empty() {
+                cleared_set.insert("flag_notify_user_ids".to_string());
+            } else {
+                cleared_set.remove("flag_notify_user_ids");
+            }
+            Some(validated)
+        }
+        None => None,
+    };
+
+    // Build a candidate ResolvedGuildConfig reflecting the submitted staff/onboarding roles so
+    // splatted-role safety checks run against the effective post-save role assignments.
+    let mut candidate_gcfg = (*current_gcfg).clone();
+    candidate_gcfg.approval_unapproved_role_id = approval_unapproved_role_id.or_else(|| {
+        if cleared_set.contains("approval_unapproved_role_id") {
+            None
+        } else {
+            current_gcfg.approval_unapproved_role_id
+        }
+    });
+    candidate_gcfg.approval_member_role_id = approval_member_role_id.or_else(|| {
+        if cleared_set.contains("approval_member_role_id") {
+            None
+        } else {
+            current_gcfg.approval_member_role_id
+        }
+    });
+    candidate_gcfg.welcome_wagon_role_id = welcome_wagon_role_id.or_else(|| {
+        if cleared_set.contains("welcome_wagon_role_id") {
+            None
+        } else {
+            current_gcfg.welcome_wagon_role_id
+        }
+    });
+    candidate_gcfg.welcome_new_in_town_role_id = welcome_new_in_town_role_id.or_else(|| {
+        if cleared_set.contains("welcome_new_in_town_role_id") {
+            None
+        } else {
+            current_gcfg.welcome_new_in_town_role_id
+        }
+    });
+    if let Some(ref mod_roles) = flag_moderator_role_ids {
+        candidate_gcfg.flag_moderator_role_ids = mod_roles
+            .iter()
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+    }
+
     // Special 3-way semantics for `tomato_splatted_role_id`:
     // Missing -> preserve, Value("auto" | "") -> auto-create mode (cleared flag removed),
     // Null -> explicitly disabled (cleared flag set), Value("<id>") -> specific cosmetic role.
@@ -348,21 +328,25 @@ pub async fn update_config(
             }
         }
     };
+    let fallback_supporter_role = current_gcfg
+        .is_primary
+        .then_some(state.config.supporter_role_id)
+        .flatten();
     let configured_supporter_role_id = db::donations::get_settings(
         &state.pool,
         gid,
         &state.config.givebutter_donation_url,
-        state.config.supporter_role_id,
+        fallback_supporter_role,
     )
     .await
     .ok()
     .and_then(|d| d.supporter_role_id)
     .and_then(from_db_id)
     .map(|n| n.get())
-    .or(state.config.supporter_role_id);
+    .or(fallback_supporter_role);
 
     if let Some(rid) = tomato_splatted_role_id
-        && (is_reserved_splatted_role(gid, rid, &state.config)
+        && (is_reserved_splatted_role(gid, rid, &candidate_gcfg)
             || configured_supporter_role_id == Some(rid))
     {
         return Err(ApiError::new(
@@ -403,13 +387,14 @@ pub async fn update_config(
         }
     };
 
-    // Validate submitted text channels and cosmetic roles against live guild cache when connected.
+    // Validate submitted text channels and roles against live guild cache when connected.
     let handle = state.discord_handle().await;
     let mut validated_splatted_role = false;
     if let Some(handle) = handle
         && let Some(guild) = handle.cache.guild(GuildId::new(gid))
     {
         for (label, opt_id) in [
+            ("Waiting Room channel", approval_waiting_room_channel_id),
             ("Welcome Wagon report channel", report_channel_id),
             ("Welcome celebration channel", celebration_channel_id),
             ("Moderation log channel", mod_log_channel_id),
@@ -440,6 +425,47 @@ pub async fn update_config(
                 }
             }
         }
+        for (label, opt_rid) in [
+            ("Waiting Room role", approval_unapproved_role_id),
+            ("Approved Member role", approval_member_role_id),
+            ("Welcome Wagon role", welcome_wagon_role_id),
+            ("New In Town role", welcome_new_in_town_role_id),
+        ] {
+            if let Some(rid) = opt_rid {
+                if rid == gid {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        format!("{label} cannot be the @everyone role."),
+                    ));
+                }
+                if !guild.roles.contains_key(&RoleId::new(rid)) {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        format!("{label} (`{rid}`) was not found in this Discord server."),
+                    ));
+                }
+            }
+        }
+        if let Some(ref mod_roles) = flag_moderator_role_ids {
+            for raw_id in mod_roles {
+                if let Ok(rid) = raw_id.parse::<u64>() {
+                    if rid == gid {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "Flag moderator roles cannot include @everyone.",
+                        ));
+                    }
+                    if !guild.roles.contains_key(&RoleId::new(rid)) {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "Moderator role (`{rid}`) was not found in this Discord server."
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(rid) = tomato_splatted_role_id {
             let bot_id = handle.cache.current_user().id;
             let Some(role) = guild.roles.get(&RoleId::new(rid)) else {
@@ -449,7 +475,7 @@ pub async fn update_config(
                 ));
             };
             if let Err(reason) =
-                validate_cosmetic_splatted_role(&guild, bot_id, role, &state.config)
+                validate_cosmetic_splatted_role(&guild, bot_id, role, &candidate_gcfg)
             {
                 return Err(ApiError::new(StatusCode::BAD_REQUEST, reason));
             }
@@ -514,6 +540,15 @@ pub async fn update_config(
         &state.pool,
         gid,
         &UpdateGuildSettings {
+            approval_enabled: payload.approval_enabled,
+            approval_waiting_room_channel_id,
+            approval_unapproved_role_id,
+            approval_member_role_id,
+            welcome_wagon_enabled: payload.welcome_wagon_enabled,
+            welcome_wagon_role_id,
+            welcome_new_in_town_role_id,
+            flag_moderator_role_ids,
+            flag_notify_user_ids,
             welcome_graduation_threshold: Some(payload.welcome_graduation_threshold),
             welcome_wagon_report_channel_id: report_channel_id,
             welcome_celebration_channel_id: celebration_channel_id,
@@ -539,6 +574,9 @@ pub async fn update_config(
     )
     .await
     .map_err(|err| internal_db_error("upsert_guild_settings", err))?;
+
+    let _ = db::guilds::mark_setup_completed(&state.pool, gid).await;
+    state.invalidate_guild_config(gid);
 
     if let Some(old_rid) = prev_splatted_role_id
         && Some(old_rid) != tomato_splatted_role_id

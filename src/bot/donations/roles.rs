@@ -6,9 +6,9 @@ use serenity::{
 use tracing::{info, warn};
 
 use crate::bot::ui::{container, divider, text, v2_channel_message};
-use crate::config::AppConfig;
 use crate::db;
 use crate::db::donations::DonationSettingsRow;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::{AppState, DiscordHandle};
 
@@ -17,16 +17,13 @@ use crate::state::{AppState, DiscordHandle};
 pub fn is_reserved_supporter_role(
     guild_id: u64,
     role_id: u64,
-    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
     splatted_role_id: Option<u64>,
 ) -> bool {
     role_id == guild_id
-        || config.approval_member_role_id == Some(role_id)
-        || config.approval_unapproved_role_id == Some(role_id)
-        || config.welcome_wagon_role_id == Some(role_id)
-        || config.welcome_new_in_town_role_id == Some(role_id)
-        || config.flag_moderator_role_ids.contains(&role_id)
+        || gcfg.is_system_role(role_id)
         || splatted_role_id == Some(role_id)
+        || gcfg.tomato_splatted_role_id == Some(role_id)
 }
 
 fn dangerous_supporter_permissions() -> Permissions {
@@ -59,7 +56,7 @@ pub fn validate_supporter_role_attrs(
     permissions: Permissions,
     role_position: i16,
     bot_top_rank: Option<(i16, std::cmp::Reverse<u64>)>,
-    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
     splatted_role_id: Option<u64>,
 ) -> Result<(), &'static str> {
     if role_id == guild_id || managed {
@@ -67,7 +64,7 @@ pub fn validate_supporter_role_attrs(
             "Pick a regular server role for Supporter (not @everyone or an integration role).",
         );
     }
-    if is_reserved_supporter_role(guild_id, role_id, config, splatted_role_id) {
+    if is_reserved_supporter_role(guild_id, role_id, gcfg, splatted_role_id) {
         return Err(
             "That role is reserved for staff, onboarding, or Tomato Splatted. Pick a dedicated cosmetic Supporter role.",
         );
@@ -98,7 +95,7 @@ pub fn validate_supporter_role(
     guild: &Guild,
     bot_id: UserId,
     role: &Role,
-    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
     splatted_role_id: Option<u64>,
 ) -> Result<(), &'static str> {
     let bot_top_rank = guild.members.get(&bot_id).and_then(|bm| {
@@ -119,7 +116,7 @@ pub fn validate_supporter_role(
         role.permissions,
         role.position,
         bot_top_rank,
-        config,
+        gcfg,
         splatted_role_id,
     )
 }
@@ -144,7 +141,7 @@ fn supporter_role_manageable_in_cache(
     cache: &serenity::Cache,
     guild_id: GuildId,
     role_id: RoleId,
-    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
     splatted_role_id: Option<u64>,
 ) -> Result<(), &'static str> {
     let bot_id = cache.current_user().id;
@@ -154,17 +151,17 @@ fn supporter_role_manageable_in_cache(
     let Some(role) = guild.roles.get(&role_id) else {
         return Err("Configured Supporter role was not found in this Discord server.");
     };
-    validate_supporter_role(&guild, bot_id, role, config, splatted_role_id)
+    validate_supporter_role(&guild, bot_id, role, gcfg, splatted_role_id)
 }
 
 fn supporter_role_manageable(
     handle: &DiscordHandle,
     guild_id: GuildId,
     role_id: RoleId,
-    config: &AppConfig,
+    gcfg: &ResolvedGuildConfig,
     splatted_role_id: Option<u64>,
 ) -> Result<(), &'static str> {
-    supporter_role_manageable_in_cache(&handle.cache, guild_id, role_id, config, splatted_role_id)
+    supporter_role_manageable_in_cache(&handle.cache, guild_id, role_id, gcfg, splatted_role_id)
 }
 
 async fn load_splatted_role_id(state: &AppState, guild_id: u64) -> Option<u64> {
@@ -203,11 +200,10 @@ pub async fn grant_supporter_role_and_notify(
     let gid = GuildId::new(guild_id);
     let uid = UserId::new(user_id);
     let rid = RoleId::new(role_nz.get());
+    let gcfg = state.guild_config(guild_id).await;
     let splatted_role_id = load_splatted_role_id(state, guild_id).await;
 
-    if let Err(reason) =
-        supporter_role_manageable(&handle, gid, rid, &state.config, splatted_role_id)
-    {
+    if let Err(reason) = supporter_role_manageable(&handle, gid, rid, &gcfg, splatted_role_id) {
         warn!(
             guild_id,
             user_id,
@@ -283,11 +279,10 @@ pub async fn revoke_supporter_role_and_notify(
     let gid = GuildId::new(guild_id);
     let uid = UserId::new(user_id);
     let rid = RoleId::new(role_nz.get());
+    let gcfg = state.guild_config(guild_id).await;
     let splatted_role_id = load_splatted_role_id(state, guild_id).await;
 
-    if let Err(reason) =
-        supporter_role_manageable(&handle, gid, rid, &state.config, splatted_role_id)
-    {
+    if let Err(reason) = supporter_role_manageable(&handle, gid, rid, &gcfg, splatted_role_id) {
         warn!(
             guild_id,
             user_id,
@@ -337,9 +332,276 @@ pub async fn revoke_supporter_role_and_notify(
     }
 }
 
-/// Silently re-apply the configured Discord Supporter role when a verified donor rejoins the
-/// server (or completes Membership Screening after rejoining). Skips bots, guests, pending
-/// members, unsafe/unmanageable roles, and members who already hold the role.
+/// Check whether `user_id` is in `guild_id` and holds `role_id` (`None` if not in the guild).
+async fn member_in_guild_has_role(
+    handle: &DiscordHandle,
+    guild_id: GuildId,
+    user_id: UserId,
+    role_id: RoleId,
+) -> Option<bool> {
+    let cached = handle.cache.guild(guild_id).map(|g| {
+        if let Some(m) = g.members.get(&user_id) {
+            Some(Some(m.roles.contains(&role_id)))
+        } else if g.members.len() >= g.member_count.get() as usize {
+            Some(None)
+        } else {
+            None
+        }
+    });
+    if let Some(Some(known)) = cached {
+        return known;
+    }
+    guild_id
+        .member(&handle.http, user_id)
+        .await
+        .ok()
+        .map(|m| m.roles.contains(&role_id))
+}
+
+/// Grant each Givebutter-participating guild's configured local `supporter_role_id` to `member_id`
+/// whenever the member is present in that guild and does not already hold the role.
+/// Returns the number of guilds where the role was applied.
+pub async fn grant_supporter_role_across_participating_guilds(
+    state: &AppState,
+    member_id: u64,
+    reason: &str,
+) -> usize {
+    let Some(handle) = state.discord_handle().await else {
+        warn!(
+            member_id,
+            "Skipping cross-guild Supporter role grant: Discord client is currently offline"
+        );
+        return 0;
+    };
+
+    let guild_ids = match db::guilds::list_givebutter_participating_guild_ids(
+        &state.pool,
+        state.config.guild_id,
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            warn!(
+                member_id,
+                error = %err,
+                "Failed to list Givebutter-participating guilds for Supporter role grant"
+            );
+            return 0;
+        }
+    };
+
+    let uid = UserId::new(member_id);
+    let mut granted = 0usize;
+
+    for gid in guild_ids {
+        if !state.is_guild_allowed(gid) {
+            continue;
+        }
+        let gcfg = state.guild_config(gid).await;
+        if !gcfg.share_givebutter_supporters {
+            continue;
+        }
+        let fallback_role = if gcfg.is_primary {
+            state.config.supporter_role_id
+        } else {
+            None
+        };
+        let Ok(settings) = db::donations::get_settings(
+            &state.pool,
+            gid,
+            &state.config.givebutter_donation_url,
+            fallback_role,
+        )
+        .await
+        else {
+            continue;
+        };
+        let Some(role_nz) = settings.supporter_role_id.and_then(from_db_id) else {
+            continue;
+        };
+        let guild_id_obj = GuildId::new(gid);
+        let rid = RoleId::new(role_nz.get());
+
+        match member_in_guild_has_role(&handle, guild_id_obj, uid, rid).await {
+            Some(false) => {}
+            _ => continue,
+        }
+
+        let splatted_role_id = load_splatted_role_id(state, gid).await;
+        if let Err(err_reason) =
+            supporter_role_manageable(&handle, guild_id_obj, rid, &gcfg, splatted_role_id)
+        {
+            warn!(
+                guild_id = gid,
+                user_id = member_id,
+                role_id = role_nz.get(),
+                reason = err_reason,
+                "Skipping cross-guild Supporter role grant: role is unsafe or unmanageable"
+            );
+            continue;
+        }
+
+        match handle
+            .http
+            .add_member_role(guild_id_obj, uid, rid, Some(reason))
+            .await
+        {
+            Ok(()) => {
+                granted += 1;
+                info!(
+                    guild_id = gid,
+                    user_id = member_id,
+                    role_id = role_nz.get(),
+                    "Granted Discord Supporter role across participating guild"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    user_id = member_id,
+                    role_id = role_nz.get(),
+                    error = %err,
+                    "Failed to grant Discord Supporter role in participating guild"
+                );
+            }
+        }
+    }
+
+    granted
+}
+
+/// Revoke each Givebutter-participating guild's configured local `supporter_role_id` from `member_id`
+/// whenever the member is present in that guild and currently holds the role.
+/// Returns the number of guilds where the role was removed.
+pub async fn revoke_supporter_role_across_participating_guilds(
+    state: &AppState,
+    member_id: u64,
+    reason: &str,
+) -> usize {
+    let Some(handle) = state.discord_handle().await else {
+        warn!(
+            member_id,
+            "Skipping cross-guild Supporter role revocation: Discord client is currently offline"
+        );
+        return 0;
+    };
+
+    let guild_ids = match db::guilds::list_givebutter_participating_guild_ids(
+        &state.pool,
+        state.config.guild_id,
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            warn!(
+                member_id,
+                error = %err,
+                "Failed to list Givebutter-participating guilds for Supporter role revocation"
+            );
+            return 0;
+        }
+    };
+
+    let uid = UserId::new(member_id);
+    let mut revoked = 0usize;
+
+    for gid in guild_ids {
+        if !state.is_guild_allowed(gid) {
+            continue;
+        }
+        let gcfg = state.guild_config(gid).await;
+        if !gcfg.share_givebutter_supporters {
+            continue;
+        }
+        let fallback_role = if gcfg.is_primary {
+            state.config.supporter_role_id
+        } else {
+            None
+        };
+        let Ok(settings) = db::donations::get_settings(
+            &state.pool,
+            gid,
+            &state.config.givebutter_donation_url,
+            fallback_role,
+        )
+        .await
+        else {
+            continue;
+        };
+        let Some(role_nz) = settings.supporter_role_id.and_then(from_db_id) else {
+            continue;
+        };
+        let guild_id_obj = GuildId::new(gid);
+        let rid = RoleId::new(role_nz.get());
+
+        match member_in_guild_has_role(&handle, guild_id_obj, uid, rid).await {
+            Some(true) => {}
+            _ => continue,
+        }
+
+        let splatted_role_id = load_splatted_role_id(state, gid).await;
+        if let Err(err_reason) =
+            supporter_role_manageable(&handle, guild_id_obj, rid, &gcfg, splatted_role_id)
+        {
+            warn!(
+                guild_id = gid,
+                user_id = member_id,
+                role_id = role_nz.get(),
+                reason = err_reason,
+                "Skipping cross-guild Supporter role revocation: role is unsafe or unmanageable"
+            );
+            continue;
+        }
+
+        match handle
+            .http
+            .remove_member_role(guild_id_obj, uid, rid, Some(reason))
+            .await
+        {
+            Ok(()) => {
+                revoked += 1;
+                info!(
+                    guild_id = gid,
+                    user_id = member_id,
+                    role_id = role_nz.get(),
+                    "Revoked Discord Supporter role across participating guild"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    user_id = member_id,
+                    role_id = role_nz.get(),
+                    error = %err,
+                    "Failed to revoke Discord Supporter role in participating guild"
+                );
+            }
+        }
+    }
+
+    revoked
+}
+
+pub(super) async fn send_refund_revocation_dm(state: &AppState, user_id: u64) {
+    let Some(handle) = state.discord_handle().await else {
+        return;
+    };
+    send_supporter_dm(
+        &handle,
+        UserId::new(user_id),
+        Color::from_rgb(148, 163, 184),
+        "## 💛 Supporter Role Update",
+        "Your linked Givebutter donation was recorded as refunded, so your Discord **Supporter** role has been removed automatically.\n\n\
+         If you believe this happened by mistake (or donated under another email), just open `/ask-a-mod open` and staff will be happy to help!",
+    )
+    .await;
+}
+
+/// Silently re-apply the configured Discord Supporter role when a verified donor joins or rejoins
+/// a participating server (or completes Membership Screening). Skips bots, guests, pending members,
+/// isolated servers, unsafe/unmanageable roles, and members who already hold the role.
 pub async fn resync_supporter_role_on_join(
     ctx: &serenity::Context,
     member: &Member,
@@ -349,33 +611,62 @@ pub async fn resync_supporter_role_on_join(
         return;
     }
     let guild_id = member.guild_id.get();
-    if state.config.guild_id != Some(guild_id) {
+    if !state.is_guild_allowed(guild_id) {
+        return;
+    }
+    let gcfg = state.guild_config(guild_id).await;
+    if !gcfg.share_givebutter_supporters {
         return;
     }
     let uid = member.user.id.get();
 
-    let verified_link = match db::donations::list_links_for_member(&state.pool, guild_id, uid).await
+    let mut verified_link =
+        match db::donations::list_links_for_member(&state.pool, guild_id, uid).await {
+            Ok(links) => links.into_iter().find(|l| l.status == "verified"),
+            Err(err) => {
+                warn!(
+                    guild_id,
+                    user_id = uid,
+                    error = %err,
+                    "Failed to check verified donor links on member join"
+                );
+                return;
+            }
+        };
+    if verified_link.is_none()
+        && let Some(primary_gid) = state.primary_guild_id().await
+        && primary_gid != guild_id
     {
-        Ok(links) => links.into_iter().find(|l| l.status == "verified"),
-        Err(err) => {
-            warn!(
-                guild_id,
-                user_id = uid,
-                error = %err,
-                "Failed to check verified donor links on member join"
-            );
-            return;
+        match db::donations::list_links_for_member(&state.pool, primary_gid, uid).await {
+            Ok(links) => {
+                verified_link = links.into_iter().find(|l| l.status == "verified");
+            }
+            Err(err) => {
+                warn!(
+                    guild_id,
+                    primary_guild_id = primary_gid,
+                    user_id = uid,
+                    error = %err,
+                    "Failed to check primary-guild verified donor links on member join"
+                );
+                return;
+            }
         }
-    };
+    }
     let Some(verified_link) = verified_link else {
         return;
     };
 
+    let fallback_role = if gcfg.is_primary {
+        state.config.supporter_role_id
+    } else {
+        None
+    };
     let settings = match db::donations::get_settings(
         &state.pool,
         guild_id,
         &state.config.givebutter_donation_url,
-        state.config.supporter_role_id,
+        fallback_role,
     )
     .await
     {
@@ -403,7 +694,7 @@ pub async fn resync_supporter_role_on_join(
         &ctx.cache,
         member.guild_id,
         rid,
-        &state.config,
+        &gcfg,
         splatted_role_id,
     ) {
         warn!(
@@ -480,21 +771,62 @@ async fn send_supporter_dm(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::HashSet;
 
     use super::*;
 
-    fn sample_config() -> AppConfig {
-        let mut env = HashMap::new();
-        env.insert("GUILD_ID".into(), "100".into());
-        env.insert("FLAG_MODERATOR_ROLE_IDS".into(), "200".into());
-        env.insert("APPROVAL_MEMBER_ROLE_ID".into(), "201".into());
-        AppConfig::from_map(&env)
+    fn sample_guild_config() -> ResolvedGuildConfig {
+        ResolvedGuildConfig {
+            guild_id: 100,
+            guild_name: None,
+            icon_hash: None,
+            is_active: true,
+            is_primary: true,
+            setup_completed_at: None,
+            network_id: None,
+            network_slug: None,
+            network_name: None,
+            tomato_scope_key: "guild:100".to_string(),
+            privacy_scope_key: "guild:100".to_string(),
+            share_tomato_economy: false,
+            share_privacy_preferences: false,
+            share_givebutter_supporters: true,
+            approval_enabled: false,
+            approval_waiting_room_channel_id: None,
+            approval_unapproved_role_id: None,
+            approval_member_role_id: Some(201),
+            pronoun_regex: crate::config::DEFAULT_PRONOUN_REGEX.to_string(),
+            pronoun_format_hint: None,
+            welcome_wagon_enabled: false,
+            welcome_wagon_role_id: None,
+            welcome_new_in_town_role_id: None,
+            welcome_wagon_report_channel_id: None,
+            welcome_celebration_channel_id: None,
+            welcome_graduation_threshold: 50,
+            flag_moderator_role_ids: HashSet::from([200]),
+            flag_notify_user_ids: Vec::new(),
+            mod_log_channel_id: None,
+            flag_alert_channel_id: None,
+            level_up_channel_id: None,
+            level_up_announcements: true,
+            level_up_overflow_only: false,
+            sam_excluded_channel_ids: HashSet::new(),
+            sam_excluded_category_ids: HashSet::new(),
+            sam_report_channel_id: None,
+            sam_digest_cadence: "off".to_string(),
+            xp_excluded_channel_ids: HashSet::new(),
+            xp_excluded_category_ids: HashSet::new(),
+            tomato_splatted_role_id: None,
+            tomato_splatted_role_disabled: false,
+            busy_mode: "balanced".to_string(),
+            busy_exempt_channel_ids: HashSet::new(),
+            busy_exempt_category_ids: HashSet::new(),
+        }
     }
 
     #[test]
     fn supporter_role_validator_rejects_privileged_and_reserved_roles() {
-        let cfg = sample_config();
+        let cfg = sample_guild_config();
         let bot_top = Some((10i16, std::cmp::Reverse(50u64)));
 
         // @everyone rejected

@@ -350,11 +350,8 @@ pub(super) async fn handle_dossier_approve(
     if user.id == actor.user.id {
         return "You can't approve yourself from a dossier. Use `/pronouns` if you want to update your pronouns.".into();
     }
-    let cfg = &ctx.data().config;
-    if cfg.approval_member_role_id.is_none()
-        || cfg.approval_unapproved_role_id.is_none()
-        || cfg.welcome_new_in_town_role_id.is_none()
-    {
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    if !gcfg.approval_ready() {
         return "The server's approval roles aren't configured yet.".into();
     }
     let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
@@ -398,7 +395,8 @@ pub(super) async fn handle_dossier_graduate(
     user: &User,
     actor: &Member,
 ) -> String {
-    let Some(nit_id) = ctx.data().config.welcome_new_in_town_role_id else {
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let Some(nit_id) = gcfg.welcome_new_in_town_role_id else {
         return "The New In Town role isn't configured yet.".into();
     };
     let Ok(member) = guild_id.member(ctx.http(), user.id).await else {
@@ -424,7 +422,12 @@ pub(super) async fn handle_dossier_graduate(
         error!(user_id = member.user.id.get(), error = %err, "Failed to graduate member from dossier");
         return "Couldn't remove the New In Town role. Check my Manage Roles permission and role order.".into();
     }
-    let _ = db::graduations::remove_from_queue(&ctx.data().pool, member.user.id.get() as i64).await;
+    let _ = db::graduations::remove_from_queue(
+        &ctx.data().pool,
+        guild_id.get(),
+        member.user.id.get() as i64,
+    )
+    .await;
     let _ = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),

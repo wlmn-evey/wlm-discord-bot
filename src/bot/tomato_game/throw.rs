@@ -31,7 +31,15 @@ async fn autocomplete_tomato_items<'a>(
     ctx: BotContext<'a>,
     partial: &'a str,
 ) -> serenity::CreateAutocompleteResponse<'a> {
-    let inv = db::tomato::get_inventory(&ctx.data().pool, ctx.author().id.get())
+    let Some(gid) = ctx.guild_id().map(|g| g.get()) else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    let state = ctx.data();
+    if !state.is_guild_allowed(gid) {
+        return serenity::CreateAutocompleteResponse::new();
+    }
+    let scope_key = state.tomato_scope_key(gid).await;
+    let inv = db::tomato::get_inventory(&state.pool, &scope_key, ctx.author().id.get())
         .await
         .unwrap_or_default();
     let needle = partial.trim().to_lowercase();
@@ -62,10 +70,11 @@ async fn autocomplete_tomato_items<'a>(
 
 pub(super) async fn pick_fallback_tomato(
     pool: &sqlx::PgPool,
+    scope_key: &str,
     user_id: u64,
     allow_golden: bool,
 ) -> (Option<TomatoKind>, bool) {
-    let Ok(inv) = db::tomato::get_inventory(pool, user_id).await else {
+    let Ok(inv) = db::tomato::get_inventory(pool, scope_key, user_id).await else {
         return (None, false);
     };
     let has_golden = inv
@@ -122,9 +131,9 @@ pub(crate) async fn execute_tomato_throw(
     target: Member,
     item: Option<String>,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     let thrower = ctx.author();
     if target.user.id == thrower.id {
         return reject_with_cooldown_refund(ctx, "You can't throw a tomato at yourself!").await;
@@ -137,8 +146,9 @@ pub(crate) async fn execute_tomato_throw(
         .await;
     }
 
+    let guild_id = serenity::GuildId::new(gid);
     // Prevent farming unreachable targets in private channels or threads they cannot view.
-    if let Some(guild_id) = ctx.guild_id() {
+    {
         let target_can_view = ctx
             .cache()
             .guild(guild_id)
@@ -169,15 +179,20 @@ pub(crate) async fn execute_tomato_throw(
         }
     }
 
-    let pool = &ctx.data().pool;
-    if db::privacy::is_restricted_fail_closed(pool, thrower.id.get(), "game_participation").await {
+    let state = ctx.data();
+    let pool = &state.pool;
+    if state
+        .is_privacy_restricted(gid, thrower.id.get(), "game_participation")
+        .await
+    {
         return reject_with_cooldown_refund(
             ctx,
             "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to play again.",
         )
         .await;
     }
-    if db::privacy::is_restricted_fail_closed(pool, target.user.id.get(), "game_participation")
+    if state
+        .is_privacy_restricted(gid, target.user.id.get(), "game_participation")
         .await
     {
         return reject_with_cooldown_refund(
@@ -189,7 +204,9 @@ pub(crate) async fn execute_tomato_throw(
         )
         .await;
     }
-    let thrower_stats = db::tomato::get_stats(pool, thrower.id.get()).await?;
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+    let thrower_stats = db::tomato::get_stats(pool, scope_key, thrower.id.get()).await?;
     if thrower_stats.as_ref().is_some_and(|s| s.opted_out) {
         return reject_with_cooldown_refund(
             ctx,
@@ -204,7 +221,7 @@ pub(crate) async fn execute_tomato_throw(
         )
         .await;
     }
-    let target_stats = db::tomato::get_stats(pool, target.user.id.get()).await?;
+    let target_stats = db::tomato::get_stats(pool, scope_key, target.user.id.get()).await?;
     if target_stats.as_ref().is_some_and(|s| s.opted_out) {
         return reject_with_cooldown_refund(
             ctx,
@@ -228,10 +245,9 @@ pub(crate) async fn execute_tomato_throw(
 
     // Drop the DashMap shard guard BEFORE awaiting Discord HTTP!
     let now_inst = Instant::now();
-    let remaining_cooldown_secs = ctx
-        .data()
+    let remaining_cooldown_secs = state
         .tomato_target_cooldowns
-        .get(&target.user.id.get())
+        .get(&(gid, target.user.id.get()))
         .and_then(|until| {
             (*until > now_inst).then(|| until.duration_since(now_inst).as_secs().max(1))
         });
@@ -258,7 +274,10 @@ pub(crate) async fn execute_tomato_throw(
                 .await;
             }
         },
-        None => match pick_fallback_tomato(pool, thrower.id.get(), true).await.0 {
+        None => match pick_fallback_tomato(pool, scope_key, thrower.id.get(), true)
+            .await
+            .0
+        {
             Some(k) => k,
             None => {
                 return reject_with_cooldown_refund(
@@ -273,16 +292,9 @@ pub(crate) async fn execute_tomato_throw(
     let thrower_name = invoker_display_name(ctx).await;
     let target_name = target.display_name().to_string();
 
-    let is_very_busy = match ctx.guild_id() {
-        Some(guild_id) => {
-            channel_busy_level(&ctx.data(), ctx.cache(), guild_id, ctx.channel_id()).await
-                == ChannelBusyLevel::VeryBusy
-        }
-        None => false,
-    };
-    if is_very_busy
-        && let Some(rem) = very_busy_tomato_remaining(&ctx.data(), ctx.channel_id().get())
-    {
+    let is_very_busy = channel_busy_level(&state, ctx.cache(), guild_id, ctx.channel_id()).await
+        == ChannelBusyLevel::VeryBusy;
+    if is_very_busy && let Some(rem) = very_busy_tomato_remaining(&state, ctx.channel_id().get()) {
         return reject_with_cooldown_refund(
             ctx,
             format!(
@@ -293,7 +305,7 @@ pub(crate) async fn execute_tomato_throw(
     }
 
     let Some(first_lock) =
-        UserSetGuard::try_acquire_one(&ctx.data().tomato_targets_in_flight, target.user.id.get())
+        UserSetGuard::try_acquire_one(&state.tomato_targets_in_flight, (gid, target.user.id.get()))
     else {
         return reject_with_cooldown_refund(
             ctx,
@@ -305,10 +317,11 @@ pub(crate) async fn execute_tomato_throw(
     };
 
     let item_name = chosen_kind.as_str();
-    let owned_qty = db::tomato::get_item_quantity(pool, thrower.id.get(), item_name).await?;
+    let owned_qty =
+        db::tomato::get_item_quantity(pool, scope_key, thrower.id.get(), item_name).await?;
     if owned_qty <= 0 {
         drop(first_lock);
-        let inv = db::tomato::get_inventory(pool, thrower.id.get()).await?;
+        let inv = db::tomato::get_inventory(pool, scope_key, thrower.id.get()).await?;
         let owned: Vec<String> = inv
             .iter()
             .filter_map(|i| {
@@ -332,7 +345,8 @@ pub(crate) async fn execute_tomato_throw(
     // behind a 3-second interaction timeout.
     ctx.defer().await?;
 
-    let removed = db::tomato::remove_from_inventory(pool, thrower.id.get(), item_name, 1).await?;
+    let removed =
+        db::tomato::remove_from_inventory(pool, scope_key, thrower.id.get(), item_name, 1).await?;
     if !removed {
         drop(first_lock);
         super::refund_user_cooldown(ctx);
@@ -349,10 +363,10 @@ pub(crate) async fn execute_tomato_throw(
     // Claim the VeryBusy channel breather ONLY after target lock & inventory deduction succeed,
     // preventing empty-bag DoS while still closing any 1ms race via immediate refund.
     if is_very_busy
-        && let Some(rem) = try_claim_very_busy_tomato_slot(&ctx.data(), ctx.channel_id().get())
+        && let Some(rem) = try_claim_very_busy_tomato_slot(&state, ctx.channel_id().get())
     {
         drop(first_lock);
-        let _ = db::tomato::add_to_inventory(pool, thrower.id.get(), item_name, 1).await;
+        let _ = db::tomato::add_to_inventory(pool, scope_key, thrower.id.get(), item_name, 1).await;
         super::refund_user_cooldown(ctx);
         let card = action_card(
             Color::DARK_GREY,
@@ -368,6 +382,8 @@ pub(crate) async fn execute_tomato_throw(
 
     run_throw_rally(
         ctx,
+        gid,
+        scope_key,
         (thrower.id, thrower_name),
         (target.user.id, target_name),
         chosen_kind,
@@ -378,10 +394,12 @@ pub(crate) async fn execute_tomato_throw(
 
 async fn run_throw_rally(
     ctx: BotContext<'_>,
+    gid: u64,
+    scope_key: &str,
     mut attacker: (UserId, String),
     mut defender: (UserId, String),
     mut kind: TomatoKind,
-    mut target_lock: UserSetGuard,
+    mut target_lock: UserSetGuard<(u64, u64)>,
 ) -> Result<(), BotError> {
     let state = ctx.data();
     let pool = &state.pool;
@@ -390,9 +408,15 @@ async fn run_throw_rally(
         // Rotten Tomato 10% backfire
         if matches!(kind, TomatoKind::Rotten) && roll_chance(0.10) {
             drop(target_lock);
-            if let Err(err) = db::tomato::record_backfire(pool, attacker.0.get()).await {
-                let _ =
-                    db::tomato::add_to_inventory(pool, attacker.0.get(), kind.as_str(), 1).await;
+            if let Err(err) = db::tomato::record_backfire(pool, scope_key, attacker.0.get()).await {
+                let _ = db::tomato::add_to_inventory(
+                    pool,
+                    scope_key,
+                    attacker.0.get(),
+                    kind.as_str(),
+                    1,
+                )
+                .await;
                 return Err(err.into());
             }
             let card = action_card(
@@ -425,7 +449,7 @@ async fn run_throw_rally(
             .is_some()
             .then(|| format!("tomato_wipe_{}_{round}", ctx.id()));
         let caprese_ok =
-            tb_id.is_some() && !is_target_on_caprese_cooldown(&state, defender.0.get());
+            tb_id.is_some() && !is_target_on_caprese_cooldown(&state, gid, defender.0.get());
         let mozz_id = caprese_ok.then(|| format!("cap_mozz_{}_{round}", ctx.id()));
         let basil_id = caprese_ok.then(|| format!("cap_basil_{}_{round}", ctx.id()));
         let mut tb_stream = tb_id.as_ref().map(|id| {
@@ -449,6 +473,8 @@ async fn run_throw_rally(
 
         let Some(outcome) = execute_single_throw(
             ctx,
+            gid,
+            scope_key,
             round,
             &attacker,
             &defender,
@@ -470,7 +496,7 @@ async fn run_throw_rally(
         let mut mozz_chef: Option<(UserId, String)> = None;
         let mut tb_deadline =
             tokio::time::Instant::now() + Duration::from_secs(THROW_BACK_WINDOW_SECS);
-        let mut next_volley: Option<(TomatoKind, UserSetGuard)> = None;
+        let mut next_volley: Option<(TomatoKind, UserSetGuard<(u64, u64)>)> = None;
 
         loop {
             let next_click = tokio::select! {
@@ -490,6 +516,8 @@ async fn run_throw_rally(
                     .flatten();
                 match handle_caprese_combo_click(
                     ctx,
+                    gid,
+                    scope_key,
                     comp,
                     &mut msg,
                     &attacker,
@@ -524,7 +552,8 @@ async fn run_throw_rally(
                 );
                 continue;
             }
-            if db::privacy::is_restricted_fail_closed(pool, defender.0.get(), "game_participation")
+            if state
+                .is_privacy_restricted(gid, defender.0.get(), "game_participation")
                 .await
             {
                 spawn_ephemeral_notice(
@@ -535,7 +564,8 @@ async fn run_throw_rally(
                 );
                 continue;
             }
-            if db::privacy::is_restricted_fail_closed(pool, attacker.0.get(), "game_participation")
+            if state
+                .is_privacy_restricted(gid, attacker.0.get(), "game_participation")
                 .await
             {
                 spawn_ephemeral_notice(
@@ -548,7 +578,7 @@ async fn run_throw_rally(
                 );
                 break;
             }
-            let def_stats = db::tomato::get_stats(pool, defender.0.get())
+            let def_stats = db::tomato::get_stats(pool, scope_key, defender.0.get())
                 .await
                 .ok()
                 .flatten();
@@ -564,7 +594,7 @@ async fn run_throw_rally(
                 );
                 continue;
             }
-            let att_stats = db::tomato::get_stats(pool, attacker.0.get())
+            let att_stats = db::tomato::get_stats(pool, scope_key, attacker.0.get())
                 .await
                 .ok()
                 .flatten();
@@ -583,9 +613,10 @@ async fn run_throw_rally(
                 break;
             }
 
-            let Some(next_lock) =
-                UserSetGuard::try_acquire_one(&state.tomato_targets_in_flight, attacker.0.get())
-            else {
+            let Some(next_lock) = UserSetGuard::try_acquire_one(
+                &state.tomato_targets_in_flight,
+                (gid, attacker.0.get()),
+            ) else {
                 spawn_ephemeral_notice(
                     ctx.serenity_context().http.clone(),
                     comp,
@@ -596,14 +627,19 @@ async fn run_throw_rally(
 
             let (chosen, only_golden_left) = match outcome.caught_kind {
                 Some(caught)
-                    if db::tomato::get_item_quantity(pool, defender.0.get(), caught.as_str())
-                        .await
-                        .unwrap_or(0)
+                    if db::tomato::get_item_quantity(
+                        pool,
+                        scope_key,
+                        defender.0.get(),
+                        caught.as_str(),
+                    )
+                    .await
+                    .unwrap_or(0)
                         > 0 =>
                 {
                     (Some(caught), false)
                 }
-                _ => pick_fallback_tomato(pool, defender.0.get(), false).await,
+                _ => pick_fallback_tomato(pool, scope_key, defender.0.get(), false).await,
             };
 
             let Some(retaliation_kind) = chosen else {
@@ -620,6 +656,7 @@ async fn run_throw_rally(
 
             let removed = db::tomato::remove_from_inventory(
                 pool,
+                scope_key,
                 defender.0.get(),
                 retaliation_kind.as_str(),
                 1,

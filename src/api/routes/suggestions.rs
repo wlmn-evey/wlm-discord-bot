@@ -32,15 +32,6 @@ fn map_suggestion_error(err: SuggestionError) -> ApiError {
     }
 }
 
-fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
-    state.config.guild_id.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "GUILD_ID is not configured.",
-        )
-    })
-}
-
 fn staff_actor_id(staff: &StaffSession) -> u64 {
     staff.user_id.parse::<u64>().unwrap_or(0)
 }
@@ -178,10 +169,10 @@ async fn enrich_suggestion(
 }
 
 pub async fn get_suggestion_settings(
-    StaffAuth(_staff): StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Result<Json<SuggestionSettingsRow>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let row = suggestions::get_settings(&state.pool, guild_id)
         .await
         .map_err(map_suggestion_error)?;
@@ -193,7 +184,7 @@ pub async fn update_suggestion_settings(
     State(state): State<AppState>,
     Json(payload): Json<UpdateSuggestionSettingsRequest>,
 ) -> Result<Json<SuggestionSettingsRow>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let board_channel_id =
         parse_optional_snowflake(payload.board_channel_id.as_deref(), "board_channel_id")?;
     let mod_alert_channel_id = parse_optional_snowflake(
@@ -234,7 +225,7 @@ pub async fn action_setup_suggestion_panel(
     State(state): State<AppState>,
     Json(payload): Json<SetupSuggestionPanelRequest>,
 ) -> Result<Json<ActionResultResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -310,7 +301,7 @@ pub async fn list_suggestions(
     State(state): State<AppState>,
     Query(query): Query<SuggestionsListQuery>,
 ) -> Result<Json<SuggestionsListResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let limit = query.limit.unwrap_or(25).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let sort = SuggestionSort::from_str_opt(query.sort.as_deref());
@@ -364,7 +355,7 @@ pub async fn get_suggestion_detail(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<StaffSuggestionDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let can_mod = staff.capabilities.can_moderate();
     let row = suggestions::get_suggestion(&state.pool, guild_id, id)
         .await
@@ -387,7 +378,7 @@ pub async fn moderate_suggestion(
     Path(id): Path<i64>,
     Json(payload): Json<ModerateSuggestionRequest>,
 ) -> Result<Json<StaffSuggestionDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
 
     let updated = suggestions::moderate_suggestion(
@@ -473,7 +464,7 @@ pub async fn update_suggestion_status(
     Path(id): Path<i64>,
     Json(payload): Json<UpdateSuggestionStatusRequest>,
 ) -> Result<Json<StaffSuggestionDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
 
     let staff_resp = payload.staff_response.as_deref().map(Some);
@@ -539,12 +530,12 @@ pub async fn update_suggestion_status(
 }
 
 pub async fn update_suggestion_note(
-    ModeratorAuth(_staff): ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(payload): Json<UpdateSuggestionNoteRequest>,
 ) -> Result<Json<StaffSuggestionDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let updated = suggestions::update_internal_note(
         &state.pool,
         guild_id,
@@ -563,7 +554,7 @@ pub async fn delete_suggestion(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<ActionResultResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let deleted = suggestions::delete_suggestion(&state.pool, guild_id, id)
         .await
         .map_err(map_suggestion_error)?;

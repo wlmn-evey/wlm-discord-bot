@@ -155,8 +155,9 @@ pub async fn lock(
                 return Ok(());
             }
             let target_id = target_channel.id;
+            let gcfg = ctx.data().guild_config(guild_id.get()).await;
             let mut roles_to_lock = vec![RoleId::new(guild_id.get())];
-            if let Some(member_role_id) = ctx.data().config.approval_member_role_id {
+            if let Some(member_role_id) = gcfg.approval_member_role_id {
                 let mr = RoleId::new(member_role_id);
                 let role_exists = ctx
                     .cache()

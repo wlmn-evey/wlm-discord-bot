@@ -542,9 +542,10 @@ async fn admin_dsr_workflow_enforces_rbac_verification_erasure_guard_and_fail_cl
     .unwrap();
     sqlx::query(
         r#"INSERT INTO dsr_compliance_archive
-           (original_dsr_id, user_id_hash, request_type, final_status, identity_verified, requested_at, completed_at, archived_at)
-           VALUES ($1, 'tampered_wrong_hash', 'access', 'completed', FALSE, $2, $2, $2)"#,
+           (guild_id, original_dsr_id, user_id_hash, request_type, final_status, identity_verified, requested_at, completed_at, archived_at)
+           VALUES ($1, $2, 'tampered_wrong_hash', 'access', 'completed', FALSE, $3, $3, $3)"#,
     )
+    .bind(GUILD_ID as i64)
     .bind(tampered_dsr.id)
     .bind(&old_ts)
     .execute(&state.pool)
@@ -741,7 +742,7 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
     .execute(&state.pool)
     .await
     .unwrap();
-    db::graduations::enqueue_graduation(&state.pool, owner_u, Some(user_a))
+    db::graduations::enqueue_graduation(&state.pool, GUILD_ID, owner_u, Some(user_a))
         .await
         .unwrap();
     let test_email_hash = "a".repeat(64);
@@ -850,12 +851,14 @@ async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_
     );
 
     // Residual PII scrubbed
-    let (grad_req,): (Option<i64>,) =
-        sqlx::query_as("SELECT requested_by FROM graduation_queue WHERE user_id = $1")
-            .bind(owner_u as i64)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+    let (grad_req,): (Option<i64>,) = sqlx::query_as(
+        "SELECT requested_by FROM graduation_queue WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(GUILD_ID as i64)
+    .bind(owner_u as i64)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
     assert!(grad_req.is_none());
 
     let (audit_hash_left,): (i64,) =

@@ -13,7 +13,7 @@ use serenity::model::id::{ChannelId, GuildId};
 use tokio::io::AsyncReadExt;
 use tracing::{error, info, warn};
 
-use crate::api::auth::{AdminAuth, ApiError};
+use crate::api::auth::{AdminAuth, ApiError, BotOwnerAuth};
 use crate::bot::approval::post_waiting_room_panel;
 use crate::db;
 use crate::state::AppState;
@@ -43,6 +43,9 @@ pub async fn action_setup_waiting_room(
             .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid JSON body."))?
     };
 
+    let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
+
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -51,7 +54,7 @@ pub async fn action_setup_waiting_room(
     };
 
     let target_cid = parse_optional_snowflake(payload.channel_id.as_deref(), "channel_id")?
-        .or(state.config.approval_waiting_room_channel_id)
+        .or(gcfg.approval_waiting_room_channel_id)
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -59,42 +62,32 @@ pub async fn action_setup_waiting_room(
             )
         })?;
 
-    let (guild_name, channel_label) = if let Some(gid) = state.config.guild_id {
-        if let Some(guild) = handle.cache.guild(GuildId::new(gid)) {
-            let cid = ChannelId::new(target_cid);
-            let Some(ch) = guild.viewable_channels.get(&cid) else {
-                let msg = if guild.obfuscated_channels.contains_key(&cid) {
-                    "The bot cannot view that channel yet. Grant View Channel permission first."
-                        .to_string()
-                } else {
-                    "That channel was not found in this Discord server.".to_string()
-                };
-                return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
+    let (guild_name, channel_label) = if let Some(guild) = handle.cache.guild(GuildId::new(gid)) {
+        let cid = ChannelId::new(target_cid);
+        let Some(ch) = guild.viewable_channels.get(&cid) else {
+            let msg = if guild.obfuscated_channels.contains_key(&cid) {
+                "The bot cannot view that channel yet. Grant View Channel permission first."
+                    .to_string()
+            } else {
+                "That channel was not found in this Discord server.".to_string()
             };
-            if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "Channel #{} must be a text or announcement channel.",
-                        ch.base.name
-                    ),
-                ));
-            }
-            (guild.name.to_string(), format!("#{}", ch.base.name))
-        } else {
-            ("the server".to_string(), "the waiting room".to_string())
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
+        };
+        if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Channel #{} must be a text or announcement channel.",
+                    ch.base.name
+                ),
+            ));
         }
+        (guild.name.to_string(), format!("#{}", ch.base.name))
     } else {
         ("the server".to_string(), "the waiting room".to_string())
     };
 
-    let format_hint = if let Some(gid) = state.config.guild_id {
-        crate::bot::approval::resolve_pronoun_config(&state, GuildId::new(gid))
-            .await
-            .1
-    } else {
-        None
-    };
+    let format_hint = gcfg.pronoun_format_hint.clone();
 
     post_waiting_room_panel(
         &handle.http,
@@ -104,14 +97,14 @@ pub async fn action_setup_waiting_room(
     )
     .await
     .map_err(|err| {
-        warn!(channel_id = target_cid, error = %err, "Failed to post waiting room panel via API");
+        warn!(guild_id = gid, channel_id = target_cid, error = %err, "Failed to post waiting room panel via API");
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             "Discord rejected posting to that channel. Check that the bot has Send Messages and Embed Links permissions.",
         )
     })?;
 
-    info!(by = %staff.username, channel_id = target_cid, "Posted waiting room pronoun panel via dashboard");
+    info!(by = %staff.username, guild_id = gid, channel_id = target_cid, "Posted waiting room pronoun panel via dashboard");
     Ok(Json(ActionResultResponse {
         ok: true,
         message: format!("Posted the pronoun selection panel in {channel_label}."),
@@ -122,6 +115,7 @@ pub async fn action_sync_commands(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
 ) -> Result<Json<ActionResultResponse>, ApiError> {
+    let gid = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -131,27 +125,16 @@ pub async fn action_sync_commands(
 
     let commands = crate::bot::all_commands();
     let count = commands.len();
-    if let Some(gid) = state.config.guild_id {
-        poise::builtins::register_in_guild(&handle.http, &commands, GuildId::new(gid))
-            .await
-            .map_err(|err| {
-                error!(error = %err, "Failed to sync guild slash commands via API");
-                ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "Discord rejected slash command registration.",
-                )
-            })?;
-        let guild_label = handle
-            .cache
-            .guild(GuildId::new(gid))
-            .map(|g| g.name.to_string())
-            .unwrap_or_else(|| "your server".to_string());
-        info!(by = %staff.username, guild_id = gid, count, "Synced guild slash commands via dashboard");
-        Ok(Json(ActionResultResponse {
-            ok: true,
-            message: format!("Synced {count} slash commands to {guild_label}."),
-        }))
-    } else {
+    let guild_label = handle
+        .cache
+        .guild(GuildId::new(gid))
+        .map(|g| g.name.to_string())
+        .unwrap_or_else(|| "your server".to_string());
+
+    // Clear any legacy per-guild command overrides so global slash commands never duplicate.
+    let _ = GuildId::new(gid).set_commands(&handle.http, &[]).await;
+
+    if staff.is_bot_owner {
         poise::builtins::register_globally(&handle.http, &commands)
             .await
             .map_err(|err| {
@@ -161,9 +144,20 @@ pub async fn action_sync_commands(
                     "Discord rejected global slash command registration.",
                 )
             })?;
+        info!(by = %staff.username, guild_id = gid, count, "Synced global slash commands via dashboard");
         Ok(Json(ActionResultResponse {
             ok: true,
-            message: format!("Synced {count} global slash commands."),
+            message: format!(
+                "Synced {count} global slash commands and cleared legacy overrides in {guild_label}."
+            ),
+        }))
+    } else {
+        info!(by = %staff.username, guild_id = gid, "Cleared legacy guild slash command overrides via dashboard");
+        Ok(Json(ActionResultResponse {
+            ok: true,
+            message: format!(
+                "Refreshed slash command registration for {guild_label} (global commands active)."
+            ),
         }))
     }
 }
@@ -194,9 +188,9 @@ async fn create_private_backup_dir(log_dir: &str) -> std::io::Result<PathBuf> {
 }
 
 /// Stream a consistent, session-scrubbed logical PostgreSQL JSON backup created inside a
-/// `REPEATABLE READ` read-only transaction (Admin only, POST + CSRF).
+/// `REPEATABLE READ` read-only transaction (Bot Owner only, POST + CSRF).
 pub async fn download_sqlite_backup(
-    AdminAuth(staff): AdminAuth,
+    BotOwnerAuth(staff): BotOwnerAuth,
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
     let Ok(_backup_guard) = state.backup_lock.try_lock() else {
@@ -240,7 +234,7 @@ pub async fn download_sqlite_backup(
     })?;
     let file_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
 
-    if let Some(gid) = state.config.guild_id {
+    if let Some(gid) = state.primary_guild_id().await {
         let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
         let _ = db::moderation::record_action(
             &state.pool,

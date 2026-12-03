@@ -35,7 +35,7 @@ pub struct TestPronounRegexResponse {
 
 /// Pre-save safety tester for `pronoun_regex`, including live guild dry-run check.
 pub async fn test_pronoun_regex(
-    _auth: AdminAuth,
+    AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
     Json(payload): Json<TestPronounRegexRequest>,
 ) -> Json<TestPronounRegexResponse> {
@@ -116,11 +116,8 @@ pub async fn test_pronoun_regex(
     let mut sample_failing_members = Vec::new();
 
     if payload.dry_run_guild
-        && let (Some(gid), Some(member_role_id), Some(handle)) = (
-            state.config.guild_id,
-            state.config.approval_member_role_id,
-            state.discord_handle().await,
-        )
+        && let (Some(gid), Some(handle)) = (staff.guild_id_u64, state.discord_handle().await)
+        && let Some(member_role_id) = state.guild_config(gid).await.approval_member_role_id
     {
         let member_role = RoleId::new(member_role_id);
         if let Some(guild) = handle.cache.guild(GuildId::new(gid)) {

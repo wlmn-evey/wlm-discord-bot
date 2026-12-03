@@ -429,8 +429,9 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
         let live_actor =
             resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
+        let gcfg = state.guild_config(guild_id.get()).await;
         let Some(actor) = live_actor
-            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
             .filter(|_| comp.guild_id == Some(guild_id))
         else {
             spawn_ephemeral_click_notice(
@@ -457,7 +458,8 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
                 continue;
             }
             let triggered_by = format!("discord:{}", actor.user.name);
-            let res = run_sam_appraisal(ctx.http(), ctx.cache(), &state, &triggered_by).await;
+            let res =
+                run_sam_appraisal(ctx.http(), ctx.cache(), &state, guild_id, &triggered_by).await;
             let notice = format_sam_run_result(res, true);
             let _ = comp
                 .edit_response(
@@ -512,6 +514,7 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
                             db::sam::delete_channel_report(&state.pool, guild_id.get(), target_cid)
                                 .await;
                         if res.changed {
+                            state.invalidate_guild_config(guild_id.get());
                             let _ = db::moderation::record_action(
                                 &state.pool,
                                 guild_id.get(),
@@ -615,8 +618,9 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     }
 
-    let still_mod_on_exit =
-        !revoked && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state);
+    let exit_gcfg = state.guild_config(guild_id.get()).await;
+    let still_mod_on_exit = !revoked
+        && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state, &exit_gcfg);
 
     if !still_mod_on_exit {
         edit_v2_deferred(

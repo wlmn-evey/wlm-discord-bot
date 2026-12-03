@@ -16,7 +16,7 @@ use crate::api::auth::{ApiError, ModeratorAuth};
 use crate::bot::moderation::role_guard::evaluate_role_in_guild;
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::db;
-use crate::serde_snowflake::{from_db_id, normalize_reason, parse_snowflake};
+use crate::serde_snowflake::{normalize_reason, parse_snowflake};
 use crate::state::AppState;
 
 const MAX_BULK_ROLE_MEMBERS: usize = 25;
@@ -46,27 +46,14 @@ pub struct BulkMemberRoleResponse {
     pub failed: Vec<BulkMemberRoleFailureDto>,
 }
 
-async fn resolve_splatted_role_id(state: &AppState, guild_id: u64) -> Option<u64> {
-    db::settings::get_guild_settings(&state.pool, guild_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.tomato_splatted_role_id.and_then(from_db_id))
-        .map(|nz| nz.get())
-}
-
 /// Add or remove a single Discord role across up to 25 selected members with full role-guard and hierarchy checks.
 pub async fn bulk_update_member_roles(
     ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Json(payload): Json<BulkMemberRoleRequest>,
 ) -> Result<Json<BulkMemberRoleResponse>, ApiError> {
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
+    let gcfg = state.guild_config(gid).await;
 
     let mode = payload.mode.trim().to_ascii_lowercase();
     if !matches!(mode.as_str(), "add" | "remove") {
@@ -122,7 +109,7 @@ pub async fn bulk_update_member_roles(
     let role_id = RoleId::new(role_nz.get());
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let bot_id = handle.cache.current_user().id;
-    let splatted_role_id = resolve_splatted_role_id(&state, gid).await;
+    let splatted_role_id = gcfg.tomato_splatted_role_id;
 
     // Validate the target role up front before touching any member.
     let role_name: String = handle
@@ -140,6 +127,7 @@ pub async fn bulk_update_member_roles(
                 role,
                 splatted_role_id,
                 &state.config,
+                &gcfg,
             ) {
                 return Err((
                     StatusCode::FORBIDDEN,

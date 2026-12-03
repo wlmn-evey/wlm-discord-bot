@@ -159,13 +159,16 @@ fn render_tomato_info_card<'a>(
 /// See Tomato Game rules, items, streaks, duels, and lootbox odds.
 #[poise::command(slash_command, guild_only, rename = "tomato-info")]
 pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     ctx.defer_ephemeral().await?;
 
     let uid = ctx.author().id.get();
-    let mut starter_claimed = db::tomato::get_stats(&ctx.data().pool, uid)
+    let state = ctx.data();
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+    let mut starter_claimed = db::tomato::get_stats(&state.pool, scope_key, uid)
         .await?
         .is_some_and(|s| s.claimed_starter);
     let mut tab = InfoTab::Basics;
@@ -178,7 +181,6 @@ pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
-    let state = ctx.data();
     let (s_f, c_f) = (select_id.clone(), claim_id.clone());
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
         .filter(move |i| {
@@ -220,7 +222,9 @@ pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
             let _ =
                 update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new()).await;
         } else if cid == claim_id {
-            if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await
+            if state
+                .is_privacy_restricted(gid, uid, "game_participation")
+                .await
             {
                 spawn_ephemeral_click_notice(
                     ctx.serenity_context().http.clone(),
@@ -229,7 +233,12 @@ pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
                 );
                 continue;
             }
-            let (notice, refresh) = match db::tomato::claim_starter_tomatoes(&state.pool, uid).await
+            let (notice, refresh) = match db::tomato::claim_starter_tomatoes(
+                &state.pool,
+                scope_key,
+                uid,
+            )
+            .await
             {
                 Ok(true) => {
                     starter_claimed = true;
@@ -352,12 +361,14 @@ pub(super) fn render_lootbox_reveal_card<'a>(
 
 pub(super) async fn roll_and_sort_lootboxes(
     pool: &sqlx::PgPool,
+    scope_key: &str,
     user_id: u64,
     qty: i64,
 ) -> Result<LootboxRollResult, BotError> {
     let rolls: Vec<f64> = (0..qty).map(|_| roll_unit()).collect();
     let mut result =
-        db::tomato::purchase_lootboxes_with_pity(pool, user_id, LOOTBOX_COST, &rolls).await?;
+        db::tomato::purchase_lootboxes_with_pity(pool, scope_key, user_id, LOOTBOX_COST, &rolls)
+            .await?;
     if let LootboxRollResult::Purchased { ref mut items, .. } = result {
         items.sort_by(|a, b| {
             let ra = TomatoKind::from_item_name(a.0)
@@ -381,14 +392,17 @@ pub async fn lootbox(
     #[max = 25]
     count: Option<i64>,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     ctx.defer_ephemeral().await?;
     let mut qty = count.unwrap_or(1).clamp(1, 25);
     let uid = ctx.author().id.get();
     let state = ctx.data();
-    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await {
+    if state
+        .is_privacy_restricted(gid, uid, "game_participation")
+        .await
+    {
         super::refund_user_cooldown(ctx);
         ctx.say(
             "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
@@ -397,8 +411,12 @@ pub async fn lootbox(
         return Ok(());
     }
 
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+
     let (mut last_items, mut last_balance, mut last_pity) = match roll_and_sort_lootboxes(
         &state.pool,
+        scope_key,
         uid,
         qty,
     )
@@ -475,6 +493,7 @@ pub async fn lootbox(
         if cid == bag_id {
             match super::bag::render_bag_card(
                 &state.pool,
+                scope_key,
                 uid,
                 &display_name,
                 &avatar_url,
@@ -509,7 +528,10 @@ pub async fn lootbox(
                 }
             }
         }
-        if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await {
+        if state
+            .is_privacy_restricted(gid, uid, "game_participation")
+            .await
+        {
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
@@ -518,7 +540,7 @@ pub async fn lootbox(
             continue;
         }
         let next_qty = if cid == open5_id { 5 } else { 1 };
-        match roll_and_sort_lootboxes(&state.pool, uid, next_qty).await {
+        match roll_and_sort_lootboxes(&state.pool, scope_key, uid, next_qty).await {
             Ok(LootboxRollResult::Purchased {
                 items,
                 new_balance,

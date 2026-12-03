@@ -16,6 +16,20 @@ pub use mutations::{
 pub struct GuildSettingsRow {
     #[serde(serialize_with = "serde_snowflake::serialize_i64")]
     pub guild_id: i64,
+    pub approval_enabled: bool,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub approval_waiting_room_channel_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub approval_unapproved_role_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub approval_member_role_id: Option<i64>,
+    pub welcome_wagon_enabled: bool,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub welcome_wagon_role_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
+    pub welcome_new_in_town_role_id: Option<i64>,
+    pub flag_moderator_role_ids: Option<String>,
+    pub flag_notify_user_ids: Option<String>,
     pub welcome_graduation_threshold: Option<i64>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub welcome_wagon_report_channel_id: Option<i64>,
@@ -86,6 +100,14 @@ impl GuildSettingsRow {
         parse_id_json_list(self.busy_exempt_category_ids.as_deref())
     }
 
+    pub fn flag_moderator_roles(&self) -> HashSet<u64> {
+        parse_id_json_list(self.flag_moderator_role_ids.as_deref())
+    }
+
+    pub fn flag_notify_users(&self) -> Vec<u64> {
+        parse_id_json_vec(self.flag_notify_user_ids.as_deref())
+    }
+
     pub fn sam_digest_cadence_str(&self) -> &'static str {
         normalize_sam_digest_cadence(Some(self.sam_digest_cadence.as_str()))
     }
@@ -112,6 +134,10 @@ impl GuildSettingsRow {
 }
 
 pub(super) fn parse_id_json_list(raw: Option<&str>) -> HashSet<u64> {
+    parse_id_json_vec(raw).into_iter().collect()
+}
+
+pub(super) fn parse_id_json_vec(raw: Option<&str>) -> Vec<u64> {
     raw.and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
         .unwrap_or_default()
         .into_iter()
@@ -125,6 +151,15 @@ pub(super) fn parse_id_json_list(raw: Option<&str>) -> HashSet<u64> {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateGuildSettings {
+    pub approval_enabled: Option<bool>,
+    pub approval_waiting_room_channel_id: Option<u64>,
+    pub approval_unapproved_role_id: Option<u64>,
+    pub approval_member_role_id: Option<u64>,
+    pub welcome_wagon_enabled: Option<bool>,
+    pub welcome_wagon_role_id: Option<u64>,
+    pub welcome_new_in_town_role_id: Option<u64>,
+    pub flag_moderator_role_ids: Option<Vec<String>>,
+    pub flag_notify_user_ids: Option<Vec<String>>,
     pub welcome_graduation_threshold: Option<i64>,
     pub welcome_wagon_report_channel_id: Option<u64>,
     pub welcome_celebration_channel_id: Option<u64>,
@@ -174,6 +209,15 @@ pub async fn get_guild_settings(
         r#"
         SELECT
             guild_id,
+            COALESCE(approval_enabled, FALSE) AS approval_enabled,
+            approval_waiting_room_channel_id,
+            approval_unapproved_role_id,
+            approval_member_role_id,
+            COALESCE(welcome_wagon_enabled, FALSE) AS welcome_wagon_enabled,
+            welcome_wagon_role_id,
+            welcome_new_in_town_role_id,
+            flag_moderator_role_ids,
+            flag_notify_user_ids,
             welcome_graduation_threshold,
             welcome_wagon_report_channel_id,
             welcome_celebration_channel_id,
@@ -210,6 +254,14 @@ pub async fn upsert_guild_settings(
     guild_id: u64,
     update: &UpdateGuildSettings,
 ) -> sqlx::Result<GuildSettingsRow> {
+    let flag_mod_roles = update
+        .flag_moderator_role_ids
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+    let flag_notify_users = update
+        .flag_notify_user_ids
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
     let sam_excl_ch = update
         .sam_excluded_channel_ids
         .as_ref()
@@ -267,6 +319,15 @@ pub async fn upsert_guild_settings(
     sqlx::query(
         r#"
         UPDATE guild_settings SET
+            approval_enabled = COALESCE($23, guild_settings.approval_enabled),
+            approval_waiting_room_channel_id = $24,
+            approval_unapproved_role_id = $25,
+            approval_member_role_id = $26,
+            welcome_wagon_enabled = COALESCE($27, guild_settings.welcome_wagon_enabled),
+            welcome_wagon_role_id = $28,
+            welcome_new_in_town_role_id = $29,
+            flag_moderator_role_ids = COALESCE($30, guild_settings.flag_moderator_role_ids),
+            flag_notify_user_ids = COALESCE($31, guild_settings.flag_notify_user_ids),
             welcome_graduation_threshold = $2,
             welcome_wagon_report_channel_id = $3,
             welcome_celebration_channel_id = $4,
@@ -314,6 +375,15 @@ pub async fn upsert_guild_settings(
     .bind(&busy_ex_ch)
     .bind(&busy_ex_cat)
     .bind(&cleared_json)
+    .bind(update.approval_enabled)
+    .bind(update.approval_waiting_room_channel_id.map(|id| id as i64))
+    .bind(update.approval_unapproved_role_id.map(|id| id as i64))
+    .bind(update.approval_member_role_id.map(|id| id as i64))
+    .bind(update.welcome_wagon_enabled)
+    .bind(update.welcome_wagon_role_id.map(|id| id as i64))
+    .bind(update.welcome_new_in_town_role_id.map(|id| id as i64))
+    .bind(&flag_mod_roles)
+    .bind(&flag_notify_users)
     .execute(&mut *tx)
     .await?;
 

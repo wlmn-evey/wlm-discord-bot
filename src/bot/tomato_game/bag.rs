@@ -34,6 +34,7 @@ pub(super) struct BagButtons {
 
 pub(super) async fn render_bag_card<'a>(
     pool: &sqlx::PgPool,
+    scope_key: &str,
     uid: u64,
     display_name: &str,
     avatar_url: &str,
@@ -41,8 +42,8 @@ pub(super) async fn render_bag_card<'a>(
     buttons: Option<&BagButtons>,
 ) -> Result<Vec<CreateComponent<'a>>, BotError> {
     let now = Utc::now();
-    let inv = db::tomato::get_inventory(pool, uid).await?;
-    let stats = db::tomato::get_stats(pool, uid).await?;
+    let inv = db::tomato::get_inventory(pool, scope_key, uid).await?;
+    let stats = db::tomato::get_stats(pool, scope_key, uid).await?;
     let coins = stats.as_ref().map(|s| s.coins).unwrap_or(0);
     let pity = stats.as_ref().map(|s| s.lootbox_pity).unwrap_or(0);
     let streak = stats
@@ -185,6 +186,7 @@ pub(super) async fn render_bag_card<'a>(
 /// and `/daily` (assumes `ctx.defer_ephemeral().await` has already been called).
 pub(super) async fn run_bag_or_shop_hub(
     ctx: BotContext<'_>,
+    gid: u64,
     start_in_shop: bool,
     initial_banner: Option<String>,
 ) -> Result<(), BotError> {
@@ -215,14 +217,24 @@ pub(super) async fn run_bag_or_shop_hub(
     };
 
     let state = ctx.data();
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
     let mut in_shop = start_in_shop;
     let mut banner = initial_banner;
 
     let initial = if in_shop {
-        render_shop_card(&state.pool, uid, banner.as_deref(), Some(&shop_ids)).await?
+        render_shop_card(
+            &state.pool,
+            scope_key,
+            uid,
+            banner.as_deref(),
+            Some(&shop_ids),
+        )
+        .await?
     } else {
         render_bag_card(
             &state.pool,
+            scope_key,
             uid,
             &display_name,
             &avatar_url,
@@ -277,7 +289,9 @@ pub(super) async fn run_bag_or_shop_hub(
         let cid = comp.data.custom_id.as_str();
         let is_mutation = cid != bag_btns.open_shop && shop_ids.view_bag.as_deref() != Some(cid);
         if is_mutation
-            && db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await
+            && state
+                .is_privacy_restricted(gid, uid, "game_participation")
+                .await
         {
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
@@ -296,6 +310,7 @@ pub(super) async fn run_bag_or_shop_hub(
             banner = Some(
                 match db::tomato::process_daily_claim_with_bonus(
                     &state.pool,
+                    scope_key,
                     uid,
                     roll_range(75, 125),
                     Utc::now(),
@@ -328,7 +343,7 @@ pub(super) async fn run_bag_or_shop_hub(
             );
         } else if cid == bag_btns.claim_starter {
             banner = Some(
-                match db::tomato::claim_starter_tomatoes(&state.pool, uid).await {
+                match db::tomato::claim_starter_tomatoes(&state.pool, scope_key, uid).await {
                     Ok(true) => {
                         format!(
                             "🍅 Claimed **5 Regular Tomatoes + 2 Fresh Basil + {STARTER_COINS} coins**!"
@@ -346,6 +361,7 @@ pub(super) async fn run_bag_or_shop_hub(
             banner = Some(
                 match db::tomato::purchase_lootboxes_with_pity(
                     &state.pool,
+                    scope_key,
                     uid,
                     LOOTBOX_COST,
                     &[roll],
@@ -377,7 +393,7 @@ pub(super) async fn run_bag_or_shop_hub(
                 },
             );
         } else {
-            match execute_shop_action(&state.pool, uid, cid, &shop_ids).await {
+            match execute_shop_action(&state, gid, scope_key, uid, cid, &shop_ids).await {
                 Ok(Some(shop_msg)) => banner = Some(shop_msg),
                 Ok(None) => {}
                 Err(err) => {
@@ -389,10 +405,18 @@ pub(super) async fn run_bag_or_shop_hub(
         }
 
         let rendered = if in_shop {
-            render_shop_card(&state.pool, uid, banner.as_deref(), Some(&shop_ids)).await
+            render_shop_card(
+                &state.pool,
+                scope_key,
+                uid,
+                banner.as_deref(),
+                Some(&shop_ids),
+            )
+            .await
         } else {
             render_bag_card(
                 &state.pool,
+                scope_key,
                 uid,
                 &display_name,
                 &avatar_url,
@@ -427,10 +451,11 @@ pub(super) async fn run_bag_or_shop_hub(
     }
 
     let final_card = if in_shop {
-        render_shop_card(&state.pool, uid, banner.as_deref(), None).await
+        render_shop_card(&state.pool, scope_key, uid, banner.as_deref(), None).await
     } else {
         render_bag_card(
             &state.pool,
+            scope_key,
             uid,
             &display_name,
             &avatar_url,
@@ -448,16 +473,14 @@ pub(super) async fn run_bag_or_shop_hub(
 /// Check your tomato bag, claim daily coins, open lootboxes, or browse the shop
 #[poise::command(slash_command, guild_only)]
 pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     ctx.defer_ephemeral().await?;
-    if db::privacy::is_restricted_fail_closed(
-        &ctx.data().pool,
-        ctx.author().id.get(),
-        "game_participation",
-    )
-    .await
+    if ctx
+        .data()
+        .is_privacy_restricted(gid, ctx.author().id.get(), "game_participation")
+        .await
     {
         ctx.say(
             "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
@@ -465,5 +488,5 @@ pub async fn inventory(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await?;
         return Ok(());
     }
-    run_bag_or_shop_hub(ctx, false, None).await
+    run_bag_or_shop_hub(ctx, gid, false, None).await
 }

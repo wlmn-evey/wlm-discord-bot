@@ -15,6 +15,7 @@ use common::test_pool;
 #[tokio::test]
 async fn tomato_daily_streaks_grace_window_and_weekly_bonus_box() {
     let pool = test_pool().await;
+    let scope = "guild:100";
     let uid = 10_001;
     let t0 = Utc::now();
 
@@ -22,7 +23,7 @@ async fn tomato_daily_streaks_grace_window_and_weekly_bonus_box() {
     // and day 7 grants a free pity-aware bonus tomato!
     for day in 0..7i64 {
         let now = t0 + Duration::hours(day * 24);
-        let res = db::tomato::process_daily_claim_with_bonus(&pool, uid, 100, now, 0.96)
+        let res = db::tomato::process_daily_claim_with_bonus(&pool, scope, uid, 100, now, 0.96)
             .await
             .unwrap();
         match res {
@@ -49,7 +50,7 @@ async fn tomato_daily_streaks_grace_window_and_weekly_bonus_box() {
     }
 
     assert_eq!(
-        db::tomato::get_item_quantity(&pool, uid, "Golden Tomato")
+        db::tomato::get_item_quantity(&pool, scope, uid, "Golden Tomato")
             .await
             .unwrap(),
         1
@@ -58,6 +59,7 @@ async fn tomato_daily_streaks_grace_window_and_weekly_bonus_box() {
     // Waiting 47 hours preserves the streak (<= 48h grace)
     let kept = db::tomato::process_daily_claim_with_bonus(
         &pool,
+        scope,
         uid,
         100,
         t0 + Duration::hours(6 * 24 + 47),
@@ -78,6 +80,7 @@ async fn tomato_daily_streaks_grace_window_and_weekly_bonus_box() {
     // Waiting 49 hours resets current streak to 1 while keeping best_streak = 8
     let reset = db::tomato::process_daily_claim_with_bonus(
         &pool,
+        scope,
         uid,
         100,
         t0 + Duration::hours(6 * 24 + 47 + 49),
@@ -99,14 +102,15 @@ async fn tomato_daily_streaks_grace_window_and_weekly_bonus_box() {
 #[tokio::test]
 async fn tomato_lootbox_pity_guarantees_golden_on_fifteenth_box_and_resets() {
     let pool = test_pool().await;
+    let scope = "guild:100";
     let uid = 10_002;
-    db::tomato::increment_stat(&pool, uid, TomatoStatField::Coins, 2_000)
+    db::tomato::increment_stat(&pool, scope, uid, TomatoStatField::Coins, 2_000)
         .await
         .unwrap();
 
     // 14 straight low rolls (0.10 = Regular) bring pity to 14
     let rolls_14 = vec![0.10; (GOLDEN_PITY_THRESHOLD - 1) as usize];
-    let first = db::tomato::purchase_lootboxes_with_pity(&pool, uid, 100, &rolls_14)
+    let first = db::tomato::purchase_lootboxes_with_pity(&pool, scope, uid, 100, &rolls_14)
         .await
         .unwrap();
     assert_eq!(
@@ -119,7 +123,7 @@ async fn tomato_lootbox_pity_guarantees_golden_on_fifteenth_box_and_resets() {
     );
 
     // 15th box MUST be Golden Tomato even with a 0.01 roll, and pity resets to 0!
-    let fifteenth = db::tomato::purchase_lootboxes_with_pity(&pool, uid, 100, &[0.01])
+    let fifteenth = db::tomato::purchase_lootboxes_with_pity(&pool, scope, uid, 100, &[0.01])
         .await
         .unwrap();
     assert_eq!(
@@ -135,15 +139,24 @@ async fn tomato_lootbox_pity_guarantees_golden_on_fifteenth_box_and_resets() {
 #[tokio::test]
 async fn tomato_shop_enforces_umbrella_cap_and_insufficient_funds() {
     let pool = test_pool().await;
+    let scope = "guild:100";
     let uid = 10_003;
-    db::tomato::increment_stat(&pool, uid, TomatoStatField::Coins, 400)
+    db::tomato::increment_stat(&pool, scope, uid, TomatoStatField::Coins, 400)
         .await
         .unwrap();
 
     for expected_qty in 1..=3 {
-        let res = db::tomato::purchase_shop_item(&pool, uid, 120, ITEM_TOMATO_UMBRELLA, 1, Some(3))
-            .await
-            .unwrap();
+        let res = db::tomato::purchase_shop_item(
+            &pool,
+            scope,
+            uid,
+            120,
+            ITEM_TOMATO_UMBRELLA,
+            1,
+            Some(3),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             res,
             ShopPurchaseResult::Purchased {
@@ -154,9 +167,10 @@ async fn tomato_shop_enforces_umbrella_cap_and_insufficient_funds() {
     }
 
     // 4th umbrella hits max_owned cap before charging coins
-    let capped = db::tomato::purchase_shop_item(&pool, uid, 120, ITEM_TOMATO_UMBRELLA, 1, Some(3))
-        .await
-        .unwrap();
+    let capped =
+        db::tomato::purchase_shop_item(&pool, scope, uid, 120, ITEM_TOMATO_UMBRELLA, 1, Some(3))
+            .await
+            .unwrap();
     assert_eq!(
         capped,
         ShopPurchaseResult::InventoryCapReached {
@@ -166,7 +180,7 @@ async fn tomato_shop_enforces_umbrella_cap_and_insufficient_funds() {
     );
 
     // Remaining balance is 40 -> buying a 150-coin Mystery Tomato fails cleanly
-    let broke = db::tomato::purchase_shop_item(&pool, uid, 150, "Mystery Tomato", 1, None)
+    let broke = db::tomato::purchase_shop_item(&pool, scope, uid, 150, "Mystery Tomato", 1, None)
         .await
         .unwrap();
     assert_eq!(
@@ -180,25 +194,27 @@ async fn tomato_shop_enforces_umbrella_cap_and_insufficient_funds() {
 #[tokio::test]
 async fn tomato_combat_outcomes_hot_hand_catch_umbrella_pinata_duel_and_optout() {
     let pool = test_pool().await;
+    let guild_id = 100u64;
+    let scope = "guild:100";
     let alice = 20_001;
     let bob = 20_002;
 
     // 3 consecutive hits by Alice trigger hot-hand streak bonus (+5 on 3rd hit)
-    let h1 = db::tomato::record_throw_hit(&pool, alice, bob, 15, true)
+    let h1 = db::tomato::record_throw_hit(&pool, scope, alice, bob, 15, true)
         .await
         .unwrap();
     assert_eq!(
         (h1.hit_streak, h1.streak_bonus_coins, h1.total_coins_earned),
         (1, 0, 15)
     );
-    let h2 = db::tomato::record_throw_hit(&pool, alice, bob, 15, true)
+    let h2 = db::tomato::record_throw_hit(&pool, scope, alice, bob, 15, true)
         .await
         .unwrap();
     assert_eq!(
         (h2.hit_streak, h2.streak_bonus_coins, h2.total_coins_earned),
         (2, 0, 15)
     );
-    let h3 = db::tomato::record_throw_hit(&pool, alice, bob, 15, true)
+    let h3 = db::tomato::record_throw_hit(&pool, scope, alice, bob, 15, true)
         .await
         .unwrap();
     assert_eq!(
@@ -207,77 +223,89 @@ async fn tomato_combat_outcomes_hot_hand_catch_umbrella_pinata_duel_and_optout()
     );
 
     // Bob performs a Perfect Catch (zero coin inflation, 1:1 tomato transfer, PB tracked, breaks Alice's hit streak)
-    let coins_before = db::tomato::get_economy_summary(&pool)
+    let coins_before = db::tomato::get_economy_summary(&pool, scope)
         .await
         .unwrap()
         .total_coins;
-    let catch1 = db::tomato::record_perfect_catch(&pool, alice, bob, "Spicy Tomato", 950)
+    let catch1 = db::tomato::record_perfect_catch(&pool, scope, alice, bob, "Spicy Tomato", 950)
         .await
         .unwrap();
     assert!(catch1.is_new_pb);
     assert_eq!(catch1.dodge_streak, 1);
     assert_eq!(
-        db::tomato::get_item_quantity(&pool, bob, "Spicy Tomato")
+        db::tomato::get_item_quantity(&pool, scope, bob, "Spicy Tomato")
             .await
             .unwrap(),
         1
     );
-    let coins_after = db::tomato::get_economy_summary(&pool)
+    let coins_after = db::tomato::get_economy_summary(&pool, scope)
         .await
         .unwrap()
         .total_coins;
     assert_eq!(coins_before, coins_after);
 
     // Faster PB (620ms) updates fastest_dodge_ms; slower (1200ms) does not
-    let catch2 = db::tomato::record_perfect_catch(&pool, alice, bob, "Regular Tomato", 620)
+    let catch2 = db::tomato::record_perfect_catch(&pool, scope, alice, bob, "Regular Tomato", 620)
         .await
         .unwrap();
     assert!(catch2.is_new_pb);
-    let catch3 = db::tomato::record_perfect_catch(&pool, alice, bob, "Regular Tomato", 1200)
+    let catch3 = db::tomato::record_perfect_catch(&pool, scope, alice, bob, "Regular Tomato", 1200)
         .await
         .unwrap();
     assert!(!catch3.is_new_pb);
 
-    let bob_stats = db::tomato::get_or_create_stats(&pool, bob).await.unwrap();
+    let bob_stats = db::tomato::get_or_create_stats(&pool, scope, bob)
+        .await
+        .unwrap();
     assert_eq!(bob_stats.fastest_dodge_ms, Some(620));
     assert_eq!(bob_stats.perfect_catches, 3);
     assert_eq!(bob_stats.best_dodge_streak, 3);
 
-    let alice_stats = db::tomato::get_or_create_stats(&pool, alice).await.unwrap();
+    let alice_stats = db::tomato::get_or_create_stats(&pool, scope, alice)
+        .await
+        .unwrap();
     assert_eq!(alice_stats.current_hit_streak, 0);
     assert_eq!(alice_stats.best_hit_streak, 3);
 
     // Umbrella auto-block consumes 1 umbrella and prevents hit
-    db::tomato::add_to_inventory(&pool, bob, ITEM_TOMATO_UMBRELLA, 1)
+    db::tomato::add_to_inventory(&pool, scope, bob, ITEM_TOMATO_UMBRELLA, 1)
         .await
         .unwrap();
     assert!(
-        db::tomato::record_umbrella_block(&pool, alice, bob)
+        db::tomato::record_umbrella_block(&pool, scope, alice, bob)
             .await
             .unwrap()
     );
     assert!(
-        !db::tomato::record_umbrella_block(&pool, alice, bob)
+        !db::tomato::record_umbrella_block(&pool, scope, alice, bob)
             .await
             .unwrap()
     );
 
     // Mystery pinata gives both players coins; boomerang hits thrower
-    db::tomato::record_mystery_pinata(&pool, alice, bob, 25)
+    db::tomato::record_mystery_pinata(&pool, scope, alice, bob, 25)
         .await
         .unwrap();
-    db::tomato::record_boomerang(&pool, alice).await.unwrap();
-    let alice_after_boom = db::tomato::get_or_create_stats(&pool, alice).await.unwrap();
+    db::tomato::record_boomerang(&pool, scope, alice)
+        .await
+        .unwrap();
+    let alice_after_boom = db::tomato::get_or_create_stats(&pool, scope, alice)
+        .await
+        .unwrap();
     assert_eq!(alice_after_boom.times_hit, 1);
 
     // Duel settlement caps payout at loser's available balance (never goes negative)
     // Bob currently has 25 coins (from pinata); wagering 100 pays 25.
-    let duel = db::tomato::record_duel_result(&pool, alice, bob, 100)
+    let duel = db::tomato::record_duel_result(&pool, scope, alice, bob, 100)
         .await
         .unwrap();
     assert_eq!(duel.paid_amount, 25);
-    let alice_final = db::tomato::get_or_create_stats(&pool, alice).await.unwrap();
-    let bob_final = db::tomato::get_or_create_stats(&pool, bob).await.unwrap();
+    let alice_final = db::tomato::get_or_create_stats(&pool, scope, alice)
+        .await
+        .unwrap();
+    let bob_final = db::tomato::get_or_create_stats(&pool, scope, bob)
+        .await
+        .unwrap();
     assert_eq!(bob_final.coins, 0);
     assert_eq!(alice_final.coins, duel.winner_balance);
     assert_eq!(alice_final.duels_won, 1);
@@ -285,49 +313,57 @@ async fn tomato_combat_outcomes_hot_hand_catch_umbrella_pinata_duel_and_optout()
 
     // Rank helper works for new fields
     assert_eq!(
-        db::tomato::get_user_rank(&pool, bob, TomatoStatField::PerfectCatches)
+        db::tomato::get_user_rank(&pool, scope, bob, TomatoStatField::PerfectCatches)
             .await
             .unwrap(),
         Some(1)
     );
     assert_eq!(
-        db::tomato::get_user_rank(&pool, alice, TomatoStatField::BestHitStreak)
+        db::tomato::get_user_rank(&pool, scope, alice, TomatoStatField::BestHitStreak)
             .await
             .unwrap(),
         Some(1)
     );
 
     // Toggle opt-out flips cleanly both ways, and opted-out users skip passive message drops
-    assert!(db::tomato::toggle_opt_out(&pool, bob).await.unwrap());
-    let bob_before_msg = db::tomato::get_or_create_stats(&pool, bob)
+    assert!(
+        db::tomato::toggle_opt_out(&pool, scope, guild_id, bob)
+            .await
+            .unwrap()
+    );
+    let bob_before_msg = db::tomato::get_or_create_stats(&pool, scope, bob)
         .await
         .unwrap()
         .message_count;
-    let prog = db::tomato::record_activity_message(&pool, bob, 1)
+    let prog = db::tomato::record_activity_message(&pool, scope, bob, 1)
         .await
         .unwrap();
     assert!(!prog.reached_milestone);
     assert_eq!(prog.message_count, bob_before_msg);
-    assert!(!db::tomato::toggle_opt_out(&pool, bob).await.unwrap());
+    assert!(
+        !db::tomato::toggle_opt_out(&pool, scope, guild_id, bob)
+            .await
+            .unwrap()
+    );
 
     // Duel escrow prevents freerolls: atomic debit of both, rollback if one lacks coins, refund & settle
     let c_id = 30_001;
     let o_id = 30_002;
-    db::tomato::increment_stat(&pool, c_id, TomatoStatField::Coins, 200)
+    db::tomato::increment_stat(&pool, scope, c_id, TomatoStatField::Coins, 200)
         .await
         .unwrap();
-    db::tomato::increment_stat(&pool, o_id, TomatoStatField::Coins, 100)
+    db::tomato::increment_stat(&pool, scope, o_id, TomatoStatField::Coins, 100)
         .await
         .unwrap();
 
     // Insufficient opponent funds rolls back challenger debit cleanly
     assert!(
-        !db::tomato::escrow_duel_wager(&pool, c_id, o_id, 150)
+        !db::tomato::escrow_duel_wager(&pool, scope, c_id, o_id, 150)
             .await
             .unwrap()
     );
     assert_eq!(
-        db::tomato::get_or_create_stats(&pool, c_id)
+        db::tomato::get_or_create_stats(&pool, scope, c_id)
             .await
             .unwrap()
             .coins,
@@ -336,36 +372,36 @@ async fn tomato_combat_outcomes_hot_hand_catch_umbrella_pinata_duel_and_optout()
 
     // Valid escrow deducts both, refund restores exact balances
     assert!(
-        db::tomato::escrow_duel_wager(&pool, c_id, o_id, 100)
+        db::tomato::escrow_duel_wager(&pool, scope, c_id, o_id, 100)
             .await
             .unwrap()
     );
     assert_eq!(
-        db::tomato::get_or_create_stats(&pool, c_id)
+        db::tomato::get_or_create_stats(&pool, scope, c_id)
             .await
             .unwrap()
             .coins,
         100
     );
     assert_eq!(
-        db::tomato::get_or_create_stats(&pool, o_id)
+        db::tomato::get_or_create_stats(&pool, scope, o_id)
             .await
             .unwrap()
             .coins,
         0
     );
-    db::tomato::refund_duel_wager(&pool, c_id, o_id, 100)
+    db::tomato::refund_duel_wager(&pool, scope, c_id, o_id, 100)
         .await
         .unwrap();
     assert_eq!(
-        db::tomato::get_or_create_stats(&pool, c_id)
+        db::tomato::get_or_create_stats(&pool, scope, c_id)
             .await
             .unwrap()
             .coins,
         200
     );
     assert_eq!(
-        db::tomato::get_or_create_stats(&pool, o_id)
+        db::tomato::get_or_create_stats(&pool, scope, o_id)
             .await
             .unwrap()
             .coins,
@@ -374,17 +410,17 @@ async fn tomato_combat_outcomes_hot_hand_catch_umbrella_pinata_duel_and_optout()
 
     // Escrow + settle awards 2x pot to winner and updates W-L
     assert!(
-        db::tomato::escrow_duel_wager(&pool, c_id, o_id, 100)
+        db::tomato::escrow_duel_wager(&pool, scope, c_id, o_id, 100)
             .await
             .unwrap()
     );
-    let settled = db::tomato::settle_escrowed_duel(&pool, c_id, o_id, 100)
+    let settled = db::tomato::settle_escrowed_duel(&pool, scope, c_id, o_id, 100)
         .await
         .unwrap();
     assert_eq!(settled.paid_amount, 100);
     assert_eq!(settled.winner_balance, 300);
     assert_eq!(
-        db::tomato::get_or_create_stats(&pool, c_id)
+        db::tomato::get_or_create_stats(&pool, scope, c_id)
             .await
             .unwrap()
             .duels_won,
@@ -392,12 +428,12 @@ async fn tomato_combat_outcomes_hot_hand_catch_umbrella_pinata_duel_and_optout()
     );
 
     // Friendly wager=0 duel does not pad ranked W-L record
-    let friendly = db::tomato::settle_escrowed_duel(&pool, c_id, o_id, 0)
+    let friendly = db::tomato::settle_escrowed_duel(&pool, scope, c_id, o_id, 0)
         .await
         .unwrap();
     assert_eq!(friendly.paid_amount, 0);
     assert_eq!(
-        db::tomato::get_or_create_stats(&pool, c_id)
+        db::tomato::get_or_create_stats(&pool, scope, c_id)
             .await
             .unwrap()
             .duels_won,
@@ -406,10 +442,12 @@ async fn tomato_combat_outcomes_hot_hand_catch_umbrella_pinata_duel_and_optout()
 
     // Effective daily streak returns 0 after 48h grace expires
     let now = Utc::now();
-    db::tomato::process_daily_claim(&pool, c_id, 100, now)
+    db::tomato::process_daily_claim(&pool, scope, c_id, 100, now)
         .await
         .unwrap();
-    let fresh_stats = db::tomato::get_or_create_stats(&pool, c_id).await.unwrap();
+    let fresh_stats = db::tomato::get_or_create_stats(&pool, scope, c_id)
+        .await
+        .unwrap();
     assert_eq!(
         fresh_stats.effective_daily_streak(now + Duration::hours(12)),
         1
@@ -578,19 +616,21 @@ async fn sam_exclusion_mutation_preserves_other_guild_settings_and_cleared_field
 #[tokio::test]
 async fn tomato_hardening_coin_check_clamp_reflex_guard_and_deadlock_free_transfers() {
     let pool = test_pool().await;
+    let scope = "guild:100";
     let u1 = 61_001u64;
     let u2 = 61_002u64;
 
     // 1. Coin clamping against MAX_TOMATO_COINS
     db::tomato::increment_stat(
         &pool,
+        scope,
         u1,
         TomatoStatField::Coins,
         db::tomato::MAX_TOMATO_COINS + 500_000,
     )
     .await
     .unwrap();
-    let capped = db::tomato::get_stats(&pool, u1)
+    let capped = db::tomato::get_stats(&pool, scope, u1)
         .await
         .unwrap()
         .unwrap()
@@ -599,7 +639,8 @@ async fn tomato_hardening_coin_check_clamp_reflex_guard_and_deadlock_free_transf
 
     // 2. CHECK (coins >= 0) constraint rejects negative balances at DB level
     assert!(
-        sqlx::query("UPDATE tomato_stats SET coins = -5 WHERE user_id = $1")
+        sqlx::query("UPDATE tomato_stats SET coins = -5 WHERE scope_key = $1 AND user_id = $2")
+            .bind(scope)
             .bind(u1 as i64)
             .execute(&pool)
             .await
@@ -607,38 +648,41 @@ async fn tomato_hardening_coin_check_clamp_reflex_guard_and_deadlock_free_transf
     );
 
     // 3. FastestReflex guard ignores delta <= 0 so fastest_dodge_ms cannot be corrupted to 0
-    db::tomato::record_perfect_catch(&pool, u2, u1, "Regular Tomato", 450)
+    db::tomato::record_perfect_catch(&pool, scope, u2, u1, "Regular Tomato", 450)
         .await
         .unwrap();
-    db::tomato::increment_stat(&pool, u1, TomatoStatField::FastestReflex, 0)
+    db::tomato::increment_stat(&pool, scope, u1, TomatoStatField::FastestReflex, 0)
         .await
         .unwrap();
-    let stats_u1 = db::tomato::get_stats(&pool, u1).await.unwrap().unwrap();
+    let stats_u1 = db::tomato::get_stats(&pool, scope, u1)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stats_u1.fastest_dodge_ms, Some(450));
 
     // 4. Reverse-order concurrent transfers succeed cleanly without 40P01 deadlocks and conserve coins
     let a = 62_001u64;
     let b = 62_002u64;
-    db::tomato::increment_stat(&pool, a, TomatoStatField::Coins, 1_000)
+    db::tomato::increment_stat(&pool, scope, a, TomatoStatField::Coins, 1_000)
         .await
         .unwrap();
-    db::tomato::increment_stat(&pool, b, TomatoStatField::Coins, 1_000)
+    db::tomato::increment_stat(&pool, scope, b, TomatoStatField::Coins, 1_000)
         .await
         .unwrap();
     for _ in 0..10 {
         let (r1, r2) = tokio::join!(
-            db::tomato::transfer_coins(&pool, a, b, 25),
-            db::tomato::transfer_coins(&pool, b, a, 25),
+            db::tomato::transfer_coins(&pool, scope, a, b, 25),
+            db::tomato::transfer_coins(&pool, scope, b, a, 25),
         );
         r1.unwrap();
         r2.unwrap();
     }
-    let a_bal = db::tomato::get_stats(&pool, a)
+    let a_bal = db::tomato::get_stats(&pool, scope, a)
         .await
         .unwrap()
         .unwrap()
         .coins;
-    let b_bal = db::tomato::get_stats(&pool, b)
+    let b_bal = db::tomato::get_stats(&pool, scope, b)
         .await
         .unwrap()
         .unwrap()

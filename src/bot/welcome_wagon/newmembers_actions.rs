@@ -16,7 +16,7 @@ use super::commands::{
     build_batch_graduation_celebration_v2, build_graduation_celebration_v2,
     resolve_celebration_channel, send_graduation_dm_v2,
 };
-use super::member_has_welcome_wagon_permission;
+use super::member_has_welcome_wagon_permission_with_config;
 use super::newmembers_render::{
     FIELD_GRAD_ANNOUNCE, FIELD_GRAD_DM, FIELD_GRAD_NOTE, FIELD_GRAD_USERS, NewMemberEntry,
     NewMemberSort, build_quick_graduate_modal, parse_iso_unix,
@@ -31,7 +31,7 @@ pub(super) async fn load_new_member_entries(
     guild_id: GuildId,
     role_id: RoleId,
 ) -> Result<Vec<NewMemberEntry>, sqlx::Error> {
-    let snaps = db::activity::get_all_activity_snapshots(pool).await?;
+    let snaps = db::activity::get_all_activity_snapshots(pool, guild_id.get()).await?;
     let entries = cache
         .guild(guild_id)
         .map(|guild| {
@@ -100,7 +100,7 @@ pub(super) async fn execute_quick_graduate_batch(
             failed_count += 1;
             continue;
         }
-        let _ = db::graduations::remove_from_queue(&state.pool, uid as i64).await;
+        let _ = db::graduations::remove_from_queue(&state.pool, guild_id.get(), uid as i64).await;
         let _ = db::moderation::record_action(
             &state.pool,
             guild_id.get(),
@@ -228,26 +228,44 @@ pub async fn handle_suggest_quick_grad_interaction(
     interaction: &Interaction,
     state: &AppState,
 ) {
-    let Some(guild_id_raw) = state.config.guild_id else {
-        return;
-    };
-    let guild_id = GuildId::new(guild_id_raw);
-    let Some(new_in_town_id) = state.config.welcome_new_in_town_role_id else {
-        return;
-    };
-    let role_id = RoleId::new(new_in_town_id);
-
     match interaction {
         Interaction::Component(comp) if comp.data.custom_id == BTN_WW_SUGGEST_QUICK_GRAD => {
-            if comp.guild_id != Some(guild_id) {
+            let Some(guild_id) = comp.guild_id else {
+                return;
+            };
+            let gid = guild_id.get();
+            if !state.is_guild_allowed(gid) {
                 return;
             }
+            let gcfg = state.guild_config(gid).await;
+            let Some(new_in_town_id) = gcfg
+                .welcome_new_in_town_role_id
+                .filter(|_| gcfg.welcome_wagon_ready())
+            else {
+                let _ = comp
+                    .create_response(
+                        &ctx.http,
+                        CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new()
+                                .content(
+                                    "Welcome Wagon isn't configured for this server right now.",
+                                )
+                                .ephemeral(true),
+                        ),
+                    )
+                    .await;
+                return;
+            };
+            let role_id = RoleId::new(new_in_town_id);
+
             let actor = match comp.member.as_deref() {
                 Some(m) if m.user.id == comp.user.id => Some(m.clone()),
                 _ => guild_id.member(&ctx.http, comp.user.id).await.ok(),
             };
             let allowed = actor.as_ref().is_some_and(|m| {
-                member_has_welcome_wagon_permission(&ctx.cache, guild_id, m, state)
+                member_has_welcome_wagon_permission_with_config(
+                    &ctx.cache, guild_id, m, state, &gcfg,
+                )
             });
             if !allowed {
                 let _ = comp
@@ -265,14 +283,7 @@ pub async fn handle_suggest_quick_grad_interaction(
                 return;
             }
 
-            let settings = db::settings::get_guild_settings(&state.pool, guild_id_raw)
-                .await
-                .ok()
-                .flatten();
-            let threshold = settings
-                .as_ref()
-                .and_then(|s| s.welcome_graduation_threshold)
-                .unwrap_or(state.config.welcome_graduation_threshold);
+            let threshold = gcfg.welcome_graduation_threshold;
             let mut entries = load_new_member_entries(&state.pool, &ctx.cache, guild_id, role_id)
                 .await
                 .unwrap_or_default();
@@ -294,16 +305,7 @@ pub async fn handle_suggest_quick_grad_interaction(
                 return;
             }
 
-            let default_celeb_ch = settings
-                .as_ref()
-                .and_then(|s| {
-                    s.resolve_opt_u64(
-                        s.welcome_celebration_channel_id,
-                        "welcome_celebration_channel_id",
-                        None,
-                    )
-                })
-                .filter(|&id| id > 0);
+            let default_celeb_ch = gcfg.welcome_celebration_channel_id.filter(|&id| id > 0);
             let modal = build_quick_graduate_modal(
                 MODAL_WW_SUGGEST_GRAD,
                 &entries,
@@ -314,23 +316,44 @@ pub async fn handle_suggest_quick_grad_interaction(
                 .create_response(&ctx.http, CreateInteractionResponse::Modal(modal))
                 .await
             {
-                warn!(error = %err, "Failed to open persistent Quick Graduate modal");
+                warn!(guild_id = gid, error = %err, "Failed to open persistent Quick Graduate modal");
             }
         }
         Interaction::Modal(modal_sub) if modal_sub.data.custom_id == MODAL_WW_SUGGEST_GRAD => {
-            if modal_sub.guild_id != Some(guild_id) {
+            let Some(guild_id) = modal_sub.guild_id else {
+                return;
+            };
+            let gid = guild_id.get();
+            if !state.is_guild_allowed(gid) {
                 return;
             }
             if !defer_modal_ephemeral(&ctx.http, modal_sub).await {
                 return;
             }
+            let gcfg = state.guild_config(gid).await;
+            let Some(new_in_town_id) = gcfg
+                .welcome_new_in_town_role_id
+                .filter(|_| gcfg.welcome_wagon_ready())
+            else {
+                reply_modal_ephemeral(
+                    &ctx.http,
+                    modal_sub,
+                    "Welcome Wagon isn't configured for this server right now.",
+                )
+                .await;
+                return;
+            };
+            let role_id = RoleId::new(new_in_town_id);
+
             let actor = match modal_sub.member.as_deref() {
                 Some(m) if m.user.id == modal_sub.user.id => Some(m.clone()),
                 _ => guild_id.member(&ctx.http, modal_sub.user.id).await.ok(),
             };
-            let Some(actor) = actor
-                .filter(|m| member_has_welcome_wagon_permission(&ctx.cache, guild_id, m, state))
-            else {
+            let Some(actor) = actor.filter(|m| {
+                member_has_welcome_wagon_permission_with_config(
+                    &ctx.cache, guild_id, m, state, &gcfg,
+                )
+            }) else {
                 reply_modal_ephemeral(
                     &ctx.http,
                     modal_sub,

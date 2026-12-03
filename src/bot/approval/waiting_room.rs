@@ -46,8 +46,9 @@ async fn collect_waiting_members(
     guild_id: GuildId,
 ) -> Vec<WaitingMemberEntry> {
     let cfg = &ctx.data().config;
-    let unapproved_role = cfg.approval_unapproved_role_id.map(RoleId::new);
-    let member_role = cfg.approval_member_role_id.map(RoleId::new);
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let unapproved_role = gcfg.approval_unapproved_role_id.map(RoleId::new);
+    let member_role = gcfg.approval_member_role_id.map(RoleId::new);
     let (re, _) = resolve_pronoun_config(&ctx.data(), guild_id).await;
 
     let mut entries: Vec<WaitingMemberEntry> = ctx
@@ -82,6 +83,7 @@ async fn collect_waiting_members(
                     if !has_unapp
                         && super::is_staff_member(
                             cfg,
+                            &gcfg,
                             m.user.id.get(),
                             &m.roles,
                             g.member_permissions(m),
@@ -289,6 +291,18 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    if !gcfg.approval_ready() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(
+                    "Pronoun approval isn't configured for this server yet. Enable it and set the Waiting Room, Unapproved, and Member roles in the Staff Dashboard first.",
+                )
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
     ctx.defer_ephemeral().await?;
 
     let inv_id = ctx.id();
@@ -351,11 +365,12 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
                     );
                     continue;
                 }
+                let gcfg = state.guild_config(guild_id.get()).await;
                 let still_mod = comp.guild_id == Some(guild_id)
                     && resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref())
                         .await
                         .is_some_and(|m| {
-                            member_is_staff_moderator(ctx.cache(), guild_id, &m, &state)
+                            member_is_staff_moderator(ctx.cache(), guild_id, &m, &state, &gcfg)
                         });
                 if !still_mod {
                     spawn_ephemeral_click_notice(
@@ -420,12 +435,13 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
                 if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
                     continue;
                 }
+                let gcfg = state.guild_config(guild_id.get()).await;
                 let live_actor =
                     resolve_live_member(ctx, guild_id, caller_id, modal_sub.member.as_deref())
                         .await;
                 let Some(actor) = live_actor
                     .filter(|_| modal_sub.guild_id == Some(guild_id))
-                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
                 else {
                     reply_modal_ephemeral(
                         ctx.http(),
@@ -451,8 +467,9 @@ pub async fn waitingroom(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     }
 
+    let gcfg = state.guild_config(guild_id.get()).await;
     let still_mod =
-        !revoked && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state);
+        !revoked && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state, &gcfg);
     if !still_mod {
         edit_v2_deferred(
             ctx,
@@ -480,10 +497,13 @@ async fn process_waiting_room_approve(
     if member.user.bot() {
         return "Bots don't need approval.".into();
     }
-    let cfg = &ctx.data().config;
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    if !gcfg.approval_ready() {
+        return "Pronoun approval isn't configured for this server anymore.".into();
+    }
     if let (Some(mr), Some(ur)) = (
-        cfg.approval_member_role_id.map(RoleId::new),
-        cfg.approval_unapproved_role_id.map(RoleId::new),
+        gcfg.approval_member_role_id.map(RoleId::new),
+        gcfg.approval_unapproved_role_id.map(RoleId::new),
     ) && member.roles.contains(&mr)
         && !member.roles.contains(&ur)
     {
@@ -506,9 +526,11 @@ async fn process_waiting_room_approve(
         return msg.to_string();
     }
 
-    let Some(_guard) =
-        ApprovalInFlightGuard::try_acquire(&ctx.data().approvals_in_flight, target_uid.get())
-    else {
+    let Some(_guard) = ApprovalInFlightGuard::try_acquire(
+        &ctx.data().approvals_in_flight,
+        guild_id.get(),
+        target_uid.get(),
+    ) else {
         return "⏳ I'm already approving that member. Give it a second!".into();
     };
 

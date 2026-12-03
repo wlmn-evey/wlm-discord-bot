@@ -18,12 +18,20 @@ async fn autocomplete_gift_items<'a>(
     ctx: BotContext<'a>,
     partial: &'a str,
 ) -> serenity::CreateAutocompleteResponse<'a> {
+    let Some(gid) = ctx.guild_id().map(|g| g.get()) else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    let state = ctx.data();
+    if !state.is_guild_allowed(gid) {
+        return serenity::CreateAutocompleteResponse::new();
+    }
     let uid = ctx.author().id.get();
-    let pool = &ctx.data().pool;
+    let pool = &state.pool;
+    let scope_key = state.tomato_scope_key(gid).await;
     let needle = partial.trim().to_lowercase();
     let mut choices: Vec<serenity::AutocompleteChoice<'a>> = Vec::new();
 
-    let coins = db::tomato::get_stats(pool, uid)
+    let coins = db::tomato::get_stats(pool, &scope_key, uid)
         .await
         .ok()
         .flatten()
@@ -36,7 +44,7 @@ async fn autocomplete_gift_items<'a>(
         ));
     }
 
-    let inv = db::tomato::get_inventory(pool, uid)
+    let inv = db::tomato::get_inventory(pool, &scope_key, uid)
         .await
         .unwrap_or_default();
     for item in inv {
@@ -149,9 +157,9 @@ pub async fn give(
     #[autocomplete = "autocomplete_gift_items"]
     item: Option<String>,
 ) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     let Some(asset) = parse_gift_asset(item.as_deref()) else {
         return reject_with_cooldown_refund(
             ctx,
@@ -167,8 +175,10 @@ pub async fn give(
         return reject_with_cooldown_refund(ctx, "Bots don't play the Tomato Game!").await;
     }
 
-    let pool = &ctx.data().pool;
-    if db::privacy::is_restricted_fail_closed(pool, ctx.author().id.get(), "game_participation")
+    let state = ctx.data();
+    let pool = &state.pool;
+    if state
+        .is_privacy_restricted(gid, ctx.author().id.get(), "game_participation")
         .await
     {
         return reject_with_cooldown_refund(
@@ -177,7 +187,8 @@ pub async fn give(
         )
         .await;
     }
-    if db::privacy::is_restricted_fail_closed(pool, recipient.user.id.get(), "game_participation")
+    if state
+        .is_privacy_restricted(gid, recipient.user.id.get(), "game_participation")
         .await
     {
         return reject_with_cooldown_refund(
@@ -189,7 +200,9 @@ pub async fn give(
         )
         .await;
     }
-    if db::tomato::get_stats(pool, ctx.author().id.get())
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+    if db::tomato::get_stats(pool, scope_key, ctx.author().id.get())
         .await?
         .is_some_and(|s| s.opted_out)
     {
@@ -199,7 +212,7 @@ pub async fn give(
         )
         .await;
     }
-    if db::tomato::get_stats(pool, recipient.user.id.get())
+    if db::tomato::get_stats(pool, scope_key, recipient.user.id.get())
         .await?
         .is_some_and(|s| s.opted_out)
     {
@@ -217,7 +230,7 @@ pub async fn give(
     // validation errors stay ephemeral, then defer BEFORE mutating balances/inventory.
     match &asset {
         GiftAsset::Coins => {
-            let sender_balance = db::tomato::get_stats(pool, ctx.author().id.get())
+            let sender_balance = db::tomato::get_stats(pool, scope_key, ctx.author().id.get())
                 .await?
                 .map(|s| s.coins)
                 .unwrap_or(0);
@@ -245,8 +258,13 @@ pub async fn give(
                 )
                 .await;
             }
-            let owned =
-                db::tomato::get_item_quantity(pool, ctx.author().id.get(), kind.as_str()).await?;
+            let owned = db::tomato::get_item_quantity(
+                pool,
+                scope_key,
+                ctx.author().id.get(),
+                kind.as_str(),
+            )
+            .await?;
             if owned < amount {
                 return reject_with_cooldown_refund(
                     ctx,
@@ -266,9 +284,13 @@ pub async fn give(
                 )
                 .await;
             }
-            let owned =
-                db::tomato::get_item_quantity(pool, ctx.author().id.get(), ITEM_FRESH_BASIL)
-                    .await?;
+            let owned = db::tomato::get_item_quantity(
+                pool,
+                scope_key,
+                ctx.author().id.get(),
+                ITEM_FRESH_BASIL,
+            )
+            .await?;
             if owned < amount {
                 return reject_with_cooldown_refund(
                     ctx,
@@ -287,9 +309,13 @@ pub async fn give(
                 )
                 .await;
             }
-            let owned =
-                db::tomato::get_item_quantity(pool, ctx.author().id.get(), ITEM_TOMATO_UMBRELLA)
-                    .await?;
+            let owned = db::tomato::get_item_quantity(
+                pool,
+                scope_key,
+                ctx.author().id.get(),
+                ITEM_TOMATO_UMBRELLA,
+            )
+            .await?;
             if owned < amount {
                 return reject_with_cooldown_refund(
                     ctx,
@@ -299,9 +325,13 @@ pub async fn give(
                 )
                 .await;
             }
-            let recipient_owned =
-                db::tomato::get_item_quantity(pool, recipient.user.id.get(), ITEM_TOMATO_UMBRELLA)
-                    .await?;
+            let recipient_owned = db::tomato::get_item_quantity(
+                pool,
+                scope_key,
+                recipient.user.id.get(),
+                ITEM_TOMATO_UMBRELLA,
+            )
+            .await?;
             if recipient_owned.saturating_add(amount) > SHOP_UMBRELLA_MAX {
                 return reject_with_cooldown_refund(
                     ctx,
@@ -322,6 +352,7 @@ pub async fn give(
         GiftAsset::Coins => {
             match db::tomato::transfer_coins(
                 pool,
+                scope_key,
                 ctx.author().id.get(),
                 recipient.user.id.get(),
                 amount,
@@ -363,6 +394,7 @@ pub async fn give(
         GiftAsset::Tomato(kind) => {
             match db::tomato::transfer_item(
                 pool,
+                scope_key,
                 ctx.author().id.get(),
                 recipient.user.id.get(),
                 kind.as_str(),
@@ -402,6 +434,7 @@ pub async fn give(
         GiftAsset::Basil => {
             match db::tomato::transfer_item(
                 pool,
+                scope_key,
                 ctx.author().id.get(),
                 recipient.user.id.get(),
                 ITEM_FRESH_BASIL,
@@ -438,6 +471,7 @@ pub async fn give(
         GiftAsset::Umbrella => {
             match db::tomato::transfer_item(
                 pool,
+                scope_key,
                 ctx.author().id.get(),
                 recipient.user.id.get(),
                 ITEM_TOMATO_UMBRELLA,

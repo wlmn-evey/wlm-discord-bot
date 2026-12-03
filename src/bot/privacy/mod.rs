@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::DateTime;
@@ -8,6 +9,7 @@ use tracing::{info, warn};
 use crate::bot::ui::{button_row, container, divider, safe_v2_text, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::privacy::{self, OPT_OUT_PERSISTENCE_NOTICE, consent_label, restriction_label};
 use crate::state::AppState;
 
@@ -99,6 +101,46 @@ fn format_discord_rel_time(iso: &str) -> String {
         .unwrap_or_else(|_| iso.to_string())
 }
 
+async fn resolve_privacy_context(ctx: BotContext<'_>) -> Option<(u64, Arc<ResolvedGuildConfig>)> {
+    let state = ctx.data();
+    let gid = match ctx.guild_id() {
+        Some(g) => g.get(),
+        None => state.primary_guild_id().await?,
+    };
+    let gcfg = state.guild_config(gid).await;
+    Some((gid, gcfg))
+}
+
+fn shared_privacy_network_note(gcfg: &ResolvedGuildConfig) -> Option<String> {
+    if !gcfg.share_privacy_preferences {
+        return None;
+    }
+    let net_name = gcfg
+        .network_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("your shared Community Network");
+    Some(format!(
+        "-# 🌐 **Shared Community Network:** Your opt-outs and consents apply across all servers in **{net_name}**."
+    ))
+}
+
+async fn send_privacy_guild_required(ctx: BotContext<'_>) -> Result<(), BotError> {
+    let card = vec![container(
+        Color::GOLD,
+        vec![
+            text("### 🛡️ Run Inside a Server"),
+            divider(),
+            text(
+                "Please run `/privacy` inside the server whose privacy settings you want to view or manage.",
+            ),
+        ],
+    )];
+    send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+    Ok(())
+}
+
 /// Manage your personal data, opt-outs, consents, and privacy rights.
 #[poise::command(
     slash_command,
@@ -123,24 +165,30 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
     let uid = ctx.author().id.get();
 
-    // Fail-open lookups so a single DB error never hides the member's privacy rights information.
-    let restrictions_line = match privacy::list_active_restrictions(&state.pool, uid).await {
-        Ok(rows) if rows.is_empty() => "None active right now.".to_string(),
-        Ok(rows) => rows
-            .into_iter()
-            .map(|r| {
-                let label = restriction_label(&r.restriction_type).unwrap_or("Unknown");
-                format!(
-                    "• **{label}** (since {})",
-                    format_discord_rel_time(&r.created_at)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Err(_) => "Couldn't load your active opt-outs right now.".to_string(),
+    let Some((gid, gcfg)) = resolve_privacy_context(ctx).await else {
+        return send_privacy_guild_required(ctx).await;
     };
+    let scope_key = gcfg.privacy_scope_key.as_str();
 
-    let consents_line = match privacy::list_active_consents(&state.pool, uid).await {
+    // Fail-open lookups so a single DB error never hides the member's privacy rights information.
+    let restrictions_line =
+        match privacy::list_active_restrictions(&state.pool, scope_key, uid).await {
+            Ok(rows) if rows.is_empty() => "None active right now.".to_string(),
+            Ok(rows) => rows
+                .into_iter()
+                .map(|r| {
+                    let label = restriction_label(&r.restriction_type).unwrap_or("Unknown");
+                    format!(
+                        "• **{label}** (since {})",
+                        format_discord_rel_time(&r.created_at)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(_) => "Couldn't load your active opt-outs right now.".to_string(),
+        };
+
+    let consents_line = match privacy::list_active_consents(&state.pool, scope_key, uid).await {
         Ok(rows) if rows.is_empty() => "None recorded right now.".to_string(),
         Ok(rows) => rows
             .into_iter()
@@ -156,34 +204,32 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
         Err(_) => "Couldn't load your active consents right now.".to_string(),
     };
 
-    let dsr_url = if let Some(gid) = ctx.guild_id().map(|g| g.get()).or(state.config.guild_id) {
-        privacy::resolve_effective_dsr_url(
-            &state.pool,
-            gid,
-            state.config.public_dsr_form_url.as_deref(),
-        )
-        .await
-    } else {
-        state.config.public_dsr_form_url.clone()
-    };
+    let dsr_url = privacy::resolve_effective_dsr_url(
+        &state.pool,
+        gid,
+        state.config.public_dsr_form_url.as_deref(),
+    )
+    .await;
+
+    let mut status_children = vec![
+        text("### 🛡️ Your Privacy Status"),
+        divider(),
+        text(safe_v2_text(
+            &format!("**Your active opt-outs**\n{restrictions_line}"),
+            1_500,
+        )),
+        text(safe_v2_text(
+            &format!("**Your active consents**\n{consents_line}"),
+            1_500,
+        )),
+    ];
+    if let Some(net_note) = shared_privacy_network_note(&gcfg) {
+        status_children.push(text(net_note));
+    }
 
     let mut cards: Vec<CreateComponent<'static>> = vec![
         // Card 1: Your Current State
-        container(
-            Color::BLURPLE,
-            vec![
-                text("### 🛡️ Your Privacy Status"),
-                divider(),
-                text(safe_v2_text(
-                    &format!("**Your active opt-outs**\n{restrictions_line}"),
-                    1_500,
-                )),
-                text(safe_v2_text(
-                    &format!("**Your active consents**\n{consents_line}"),
-                    1_500,
-                )),
-            ],
-        ),
+        container(Color::BLURPLE, status_children),
         // Card 2: Quick Actions
         container(
             Color::BLURPLE,
@@ -275,10 +321,15 @@ pub async fn opt_out(
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
+    let Some((_, gcfg)) = resolve_privacy_context(ctx).await else {
+        return send_privacy_guild_required(ctx).await;
+    };
+    let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
     let label = restriction_label(key).unwrap_or(key);
 
-    let (_, created) = privacy::add_restriction(&state.pool, uid, key, reason.as_deref()).await?;
+    let (_, created) =
+        privacy::add_restriction(&state.pool, scope_key, uid, key, reason.as_deref()).await?;
 
     let headline = if created {
         format!("### ✅ Opted Out of {label}")
@@ -286,18 +337,20 @@ pub async fn opt_out(
         format!("### ℹ️ Already Opted Out of {label}")
     };
 
-    let card = vec![container(
-        Color::DARK_GREEN,
-        vec![
-            text(headline),
-            divider(),
-            text(format!(
-                "We will not collect or process new **{label}** data for your account while this opt-out is active.\n\n\
-                 {OPT_OUT_PERSISTENCE_NOTICE}\n\n\
-                 -# Run `/privacy opt-in` anytime if you change your mind."
-            )),
-        ],
-    )];
+    let mut children = vec![
+        text(headline),
+        divider(),
+        text(format!(
+            "We will not collect or process new **{label}** data for your account while this opt-out is active.\n\n\
+             {OPT_OUT_PERSISTENCE_NOTICE}\n\n\
+             -# Run `/privacy opt-in` anytime if you change your mind."
+        )),
+    ];
+    if let Some(net_note) = shared_privacy_network_note(&gcfg) {
+        children.push(text(net_note));
+    }
+
+    let card = vec![container(Color::DARK_GREEN, children)];
 
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
@@ -312,10 +365,14 @@ pub async fn opt_in(
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
+    let Some((_, gcfg)) = resolve_privacy_context(ctx).await else {
+        return send_privacy_guild_required(ctx).await;
+    };
+    let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
     let label = restriction_label(key).unwrap_or(key);
 
-    let lifted = privacy::lift_restriction(&state.pool, uid, key, uid).await?;
+    let lifted = privacy::lift_restriction(&state.pool, scope_key, uid, key, uid).await?;
 
     let (color, title, body) = if lifted {
         (
@@ -333,7 +390,11 @@ pub async fn opt_in(
         )
     };
 
-    let card = vec![container(color, vec![text(title), divider(), text(body)])];
+    let mut children = vec![text(title), divider(), text(body)];
+    if lifted && let Some(net_note) = shared_privacy_network_note(&gcfg) {
+        children.push(text(net_note));
+    }
+    let card = vec![container(color, children)];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
@@ -347,28 +408,34 @@ pub async fn consent(
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
+    let Some((_, gcfg)) = resolve_privacy_context(ctx).await else {
+        return send_privacy_guild_required(ctx).await;
+    };
+    let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
     let label = consent_label(key).unwrap_or(key);
 
-    let (row, created) = privacy::grant_consent(&state.pool, uid, key, "bot_command").await?;
+    let (row, created) =
+        privacy::grant_consent(&state.pool, scope_key, uid, key, "bot_command").await?;
 
     let title = if created {
         format!("### ✅ Consent Recorded — {label}")
     } else {
         format!("### ℹ️ Consent Already Active — {label}")
     };
-    let card = vec![container(
-        Color::DARK_GREEN,
-        vec![
-            text(title),
-            divider(),
-            text(format!(
-                "Consent for **{label}** is active (recorded {}).\n\n\
-                 -# You can revoke it anytime with `/privacy revoke-consent`.",
-                format_discord_rel_time(&row.granted_at)
-            )),
-        ],
-    )];
+    let mut children = vec![
+        text(title),
+        divider(),
+        text(format!(
+            "Consent for **{label}** is active (recorded {}).\n\n\
+             -# You can revoke it anytime with `/privacy revoke-consent`.",
+            format_discord_rel_time(&row.granted_at)
+        )),
+    ];
+    if let Some(net_note) = shared_privacy_network_note(&gcfg) {
+        children.push(text(net_note));
+    }
+    let card = vec![container(Color::DARK_GREEN, children)];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
@@ -382,10 +449,14 @@ pub async fn revoke_consent(
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
+    let Some((_, gcfg)) = resolve_privacy_context(ctx).await else {
+        return send_privacy_guild_required(ctx).await;
+    };
+    let scope_key = gcfg.privacy_scope_key.as_str();
     let key = category.as_key();
     let label = consent_label(key).unwrap_or(key);
 
-    let revoked = privacy::revoke_consent(&state.pool, uid, key).await?;
+    let revoked = privacy::revoke_consent(&state.pool, scope_key, uid, key).await?;
 
     let (color, title, body) = if revoked {
         (
@@ -404,7 +475,11 @@ pub async fn revoke_consent(
         )
     };
 
-    let card = vec![container(color, vec![text(title), divider(), text(body)])];
+    let mut children = vec![text(title), divider(), text(body)];
+    if revoked && let Some(net_note) = shared_privacy_network_note(&gcfg) {
+        children.push(text(net_note));
+    }
+    let card = vec![container(color, children)];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
@@ -415,8 +490,12 @@ pub async fn view_consent(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
     let uid = ctx.author().id.get();
+    let Some((_, gcfg)) = resolve_privacy_context(ctx).await else {
+        return send_privacy_guild_required(ctx).await;
+    };
+    let scope_key = gcfg.privacy_scope_key.as_str();
 
-    let rows = privacy::list_active_consents(&state.pool, uid).await?;
+    let rows = privacy::list_active_consents(&state.pool, scope_key, uid).await?;
     let body = if rows.is_empty() {
         "You have no active consent grants recorded right now.\n\n-# Use `/privacy consent` to grant consent for a category."
             .to_string()
@@ -434,20 +513,21 @@ pub async fn view_consent(ctx: BotContext<'_>) -> Result<(), BotError> {
             .join("\n")
     };
 
-    let card = vec![container(
-        Color::BLURPLE,
-        vec![
-            text("### 📋 Your Active Consents"),
-            divider(),
-            text(safe_v2_text(&body, 3_000)),
-        ],
-    )];
+    let mut children = vec![
+        text("### 📋 Your Active Consents"),
+        divider(),
+        text(safe_v2_text(&body, 3_000)),
+    ];
+    if let Some(net_note) = shared_privacy_network_note(&gcfg) {
+        children.push(text(net_note));
+    }
+    let card = vec![container(Color::BLURPLE, children)];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
 
 /// Daily background worker that archives expired DSRs (with integrity verification),
-/// anonymizes aged privacy metadata, and prunes stale sessions.
+/// anonymizes aged privacy metadata, and prunes stale sessions across all active guilds.
 pub fn spawn_privacy_retention_task(state: AppState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
@@ -457,30 +537,33 @@ pub fn spawn_privacy_retention_task(state: AppState) {
         }
 
         loop {
-            if let Some(gid) = state.config.guild_id
-                && db::jobs::is_due(
+            for gid in state.active_guild_ids().await {
+                if state.shutdown.is_cancelled() {
+                    break;
+                }
+                if !db::jobs::is_due(
                     &state.pool,
+                    gid,
                     JOB_PRIVACY_RETENTION,
                     chrono::Duration::hours(24),
                 )
                 .await
                 .unwrap_or(false)
-            {
+                {
+                    continue;
+                }
+
                 let Some(secret) = state.config.valid_privacy_archive_hash_secret() else {
                     warn!(
                         "Skipping daily GDPR privacy retention sweep: PRIVACY_ARCHIVE_HASH_SECRET (min 32 chars) is not configured"
                     );
-                    tokio::select! {
-                        _ = state.shutdown.cancelled() => {
-                            info!("Stopping daily privacy retention task");
-                            break;
-                        }
-                        _ = interval.tick() => continue,
-                    }
+                    break;
                 };
+
                 match privacy::run_retention_cleanup(&state.pool, gid, secret).await {
                     Ok(report) => {
                         info!(
+                            guild_id = gid,
                             dsrs_archived = report.dsrs_archived,
                             dsrs_skipped = report.dsrs_skipped_integrity,
                             lifted_restrictions_anonymized = report.lifted_restrictions_anonymized,
@@ -488,10 +571,14 @@ pub fn spawn_privacy_retention_task(state: AppState) {
                             stale_sessions_pruned = report.stale_sessions_pruned,
                             "Completed daily GDPR privacy retention sweep"
                         );
-                        let _ = db::jobs::record_run(&state.pool, JOB_PRIVACY_RETENTION).await;
+                        let _ = db::jobs::record_run(&state.pool, gid, JOB_PRIVACY_RETENTION).await;
                     }
                     Err(err) => {
-                        warn!(error = %err, "Daily GDPR privacy retention sweep failed; will retry");
+                        warn!(
+                            guild_id = gid,
+                            error = %err,
+                            "Daily GDPR privacy retention sweep failed; will retry"
+                        );
                     }
                 }
             }

@@ -176,11 +176,12 @@ pub async fn flags(
                     );
                     continue;
                 }
+                let gcfg = state.guild_config(guild_id.get()).await;
                 let live_actor =
                     resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
                 let Some(actor) = live_actor
                     .filter(|_| comp.guild_id == Some(guild_id))
-                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
                 else {
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
@@ -383,11 +384,12 @@ pub async fn flags(
                 if !defer_modal_ephemeral(ctx.http(), &modal_sub).await {
                     continue;
                 }
+                let gcfg = state.guild_config(guild_id.get()).await;
                 let live_actor =
                     resolve_live_member(ctx, guild_id, caller_id, modal_sub.member.as_deref())
                         .await;
                 let Some(actor) = live_actor
-                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+                    .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
                     .filter(|_| modal_sub.guild_id == Some(guild_id))
                 else {
                     reply_modal_ephemeral(
@@ -439,8 +441,9 @@ pub async fn flags(
         }
     }
 
-    let still_mod_on_exit =
-        !revoked && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state);
+    let exit_gcfg = state.guild_config(guild_id.get()).await;
+    let still_mod_on_exit = !revoked
+        && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state, &exit_gcfg);
 
     if !still_mod_on_exit {
         edit_v2_deferred(

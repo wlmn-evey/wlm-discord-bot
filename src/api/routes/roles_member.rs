@@ -10,8 +10,7 @@ use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
 use serenity::model::permissions::Permissions;
 
 use crate::api::auth::{ApiError, StaffAuth};
-use crate::db;
-use crate::serde_snowflake::{from_db_id, parse_snowflake};
+use crate::serde_snowflake::parse_snowflake;
 use crate::state::AppState;
 
 use super::roles::MatrixRoleDto;
@@ -987,11 +986,11 @@ pub fn evaluate_and_audit_member(ctx: &MemberAuditContext<'_>) -> MemberAuditRep
 
 /// `GET /api/roles/members` — Staff-accessible member picker for the User Permissions Debugger.
 pub async fn search_roles_members(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<RoleMemberSearchQuery>,
 ) -> Result<Json<RoleMemberSearchResponse>, ApiError> {
-    let (Some(gid), Some(handle)) = (state.config.guild_id, state.discord_handle().await) else {
+    let (Some(gid), Some(handle)) = (staff.guild_id_u64, state.discord_handle().await) else {
         return Ok(Json(RoleMemberSearchResponse { members: vec![] }));
     };
 
@@ -1074,19 +1073,14 @@ pub async fn search_roles_members(
 /// `GET /api/roles/members/{user_id}/permissions` — Full per-user permissions profile,
 /// channel-by-channel effective access, per-member overwrites, and user-specific conflict audit.
 pub async fn get_member_permissions(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Path(user_id_raw): Path<String>,
 ) -> Result<Json<MemberPermissionsResponse>, ApiError> {
     let uid = parse_snowflake(&user_id_raw)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("User ID: {msg}")))?
         .get();
-    let Some(gid) = state.config.guild_id else {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "GUILD_ID is not configured.",
-        ));
-    };
+    let gid = staff.require_guild_id()?;
 
     let Some(handle) = state.discord_handle().await else {
         return Ok(Json(MemberPermissionsResponse {
@@ -1103,16 +1097,8 @@ pub async fn get_member_permissions(
         }));
     };
 
-    let settings = db::settings::get_guild_settings(&state.pool, gid)
-        .await
-        .ok()
-        .flatten();
-    let splatted_role_id_str = settings
-        .as_ref()
-        .filter(|s| !s.is_field_cleared("tomato_splatted_role_id"))
-        .and_then(|s| s.tomato_splatted_role_id)
-        .and_then(from_db_id)
-        .map(|nz| nz.get().to_string());
+    let gcfg = state.guild_config(gid).await;
+    let splatted_role_id_str = gcfg.tomato_splatted_role_id.map(|id| id.to_string());
 
     let bot_uid = handle.cache.current_user().id;
     let target_uid = UserId::new(uid);
@@ -1385,18 +1371,11 @@ pub async fn get_member_permissions(
                 });
             }
 
-            let wr_role_str = state
-                .config
-                .approval_unapproved_role_id
-                .map(|id| id.to_string());
-            let wr_ch_str = state
-                .config
+            let wr_role_str = gcfg.approval_unapproved_role_id.map(|id| id.to_string());
+            let wr_ch_str = gcfg
                 .approval_waiting_room_channel_id
                 .map(|id| id.to_string());
-            let mem_role_str = state
-                .config
-                .approval_member_role_id
-                .map(|id| id.to_string());
+            let mem_role_str = gcfg.approval_member_role_id.map(|id| id.to_string());
 
             let audit_ctx = MemberAuditContext {
                 profile: &profile,

@@ -132,7 +132,7 @@ async fn sqlite_to_postgres_importer_migrates_all_domains_idempotently() {
     assert_eq!(notes[0].id, 42);
     assert_eq!(notes[0].content, "Legacy migrated note");
 
-    let stats = db::tomato::get_stats(&pg_pool, 1001)
+    let stats = db::tomato::get_stats(&pg_pool, &format!("guild:{guild_id}"), 1001)
         .await
         .unwrap()
         .unwrap();

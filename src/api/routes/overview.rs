@@ -26,7 +26,12 @@ pub struct OverviewResponse {
     pub bot_logged_in: bool,
     pub bot_error: Option<String>,
     pub uptime_seconds: i64,
+    pub guild_id: Option<String>,
     pub guild_name: Option<String>,
+    pub network_name: Option<String>,
+    pub share_tomato_economy: bool,
+    pub share_privacy_preferences: bool,
+    pub share_givebutter_supporters: bool,
     pub total_members: u64,
     pub cached_members: usize,
     pub online_members: usize,
@@ -91,7 +96,11 @@ pub async fn get_overview(
                 .max(0),
         )
     };
-    let guild_id_raw = state.config.guild_id;
+    let guild_id_raw = staff.guild_id_u64;
+    let gcfg = match guild_id_raw {
+        Some(gid) => Some(state.guild_config(gid).await),
+        None => None,
+    };
     let threshold = match guild_id_raw {
         Some(gid) => resolve_graduation_threshold(&state, gid).await,
         None => state.config.welcome_graduation_threshold,
@@ -104,9 +113,11 @@ pub async fn get_overview(
         online_members,
         new_member_ids,
         waiting_room_count,
-    ) = if let (Some(gid), Some(handle)) = (guild_id_raw, state.discord_handle().await) {
-        let new_role = state.config.welcome_new_in_town_role_id.map(RoleId::new);
-        let unapproved_role = state.config.approval_unapproved_role_id.map(RoleId::new);
+    ) = if let (Some(gid), Some(cfg), Some(handle)) =
+        (guild_id_raw, gcfg.as_deref(), state.discord_handle().await)
+    {
+        let new_role = cfg.welcome_new_in_town_role_id.map(RoleId::new);
+        let unapproved_role = cfg.approval_unapproved_role_id.map(RoleId::new);
         handle
             .cache
             .guild(GuildId::new(gid))
@@ -147,22 +158,31 @@ pub async fn get_overview(
                     waiting,
                 )
             })
-            .unwrap_or((None, 0, 0, 0, vec![], 0))
+            .unwrap_or((cfg.guild_name.clone(), 0, 0, 0, vec![], 0))
     } else {
-        (None, 0, 0, 0, vec![], 0)
+        (
+            gcfg.as_deref().and_then(|c| c.guild_name.clone()),
+            0,
+            0,
+            0,
+            vec![],
+            0,
+        )
     };
 
     let new_in_town_count = new_member_ids.len();
-    let ready_for_graduation_count = if new_member_ids.is_empty() {
-        0
-    } else {
-        let counts = db::activity::get_all_message_counts(&state.pool)
+    let ready_for_graduation_count = if let Some(gid) = guild_id_raw
+        && !new_member_ids.is_empty()
+    {
+        let counts = db::activity::get_all_message_counts(&state.pool, gid)
             .await
             .unwrap_or_default();
         new_member_ids
             .iter()
             .filter(|uid| counts.get(uid).copied().unwrap_or(0) >= threshold)
             .count()
+    } else {
+        0
     };
 
     let (
@@ -206,9 +226,15 @@ pub async fn get_overview(
         (0, 0, 0, 0, vec![], vec![])
     };
 
-    let job_rows = db::jobs::list_all_runs(&state.pool)
-        .await
-        .unwrap_or_default();
+    let job_rows = if let Some(gid) = guild_id_raw {
+        db::jobs::list_guild_runs(&state.pool, gid)
+            .await
+            .unwrap_or_default()
+    } else {
+        db::jobs::list_all_runs(&state.pool)
+            .await
+            .unwrap_or_default()
+    };
     let job_map: std::collections::HashMap<String, String> = job_rows
         .into_iter()
         .map(|r| (r.job_name, r.last_run_at))
@@ -233,7 +259,11 @@ pub async fn get_overview(
         })
         .collect();
 
-    let recent_flags = enrich_warning_rows(&state, recent_rows).await;
+    let recent_flags = if let Some(gid) = guild_id_raw {
+        enrich_warning_rows(&state, gid, recent_rows).await
+    } else {
+        vec![]
+    };
     let sam_channels_count = sam_reports.len();
     let avg_sam_health_score = if sam_reports.is_empty() {
         None
@@ -246,7 +276,14 @@ pub async fn get_overview(
         bot_logged_in,
         bot_error,
         uptime_seconds,
+        guild_id: guild_id_raw.map(|id| id.to_string()),
         guild_name,
+        network_name: gcfg.as_deref().and_then(|c| c.network_name.clone()),
+        share_tomato_economy: gcfg.as_deref().is_some_and(|c| c.share_tomato_economy),
+        share_privacy_preferences: gcfg.as_deref().is_some_and(|c| c.share_privacy_preferences),
+        share_givebutter_supporters: gcfg
+            .as_deref()
+            .is_some_and(|c| c.share_givebutter_supporters),
         total_members,
         cached_members,
         online_members,
@@ -265,10 +302,10 @@ pub async fn get_overview(
 }
 
 pub async fn get_guild_metadata(
-    _auth: StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Json<GuildMetadataResponse> {
-    let Some(gid) = state.config.guild_id else {
+    let Some(gid) = staff.guild_id_u64 else {
         return Json(GuildMetadataResponse {
             guild_id: None,
             guild_name: None,
@@ -292,6 +329,7 @@ pub async fn get_guild_metadata(
         });
     };
 
+    let gcfg = state.guild_config(gid).await;
     let bot_uid = handle.cache.current_user().id;
     let meta = handle.cache.guild(GuildId::new(gid)).map(|g| {
         let bot_member = g.members.get(&bot_uid);
@@ -346,7 +384,7 @@ pub async fn get_guild_metadata(
             .iter()
             .filter(|r| r.id.get() != gid)
             .map(|r| {
-                let eligibility = validate_cosmetic_splatted_role(&g, bot_uid, r, &state.config);
+                let eligibility = validate_cosmetic_splatted_role(&g, bot_uid, r, &gcfg);
                 GuildRoleMeta {
                     id: r.id.get().to_string(),
                     name: r.name.to_string(),

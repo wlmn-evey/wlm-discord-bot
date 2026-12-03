@@ -688,9 +688,12 @@ pub async fn award_goose_xp_or_coins(
     fallback_coins: i64,
 ) -> GooseRewardOutcome {
     let uid = user_id.get();
-    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "xp_tracking").await {
+    let gid = guild_id.get();
+    if state.is_privacy_restricted(gid, uid, "xp_tracking").await {
+        let scope_key = state.tomato_scope_key(gid).await;
         return match db::tomato::increment_stat(
             &state.pool,
+            &scope_key,
             uid,
             TomatoStatField::Coins,
             fallback_coins,

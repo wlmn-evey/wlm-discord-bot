@@ -34,12 +34,9 @@ pub async fn ask(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
     let state = ctx.data();
-    if crate::db::privacy::is_restricted_fail_closed(
-        &state.pool,
-        ctx.author().id.get(),
-        "qa_participation",
-    )
-    .await
+    if state
+        .is_privacy_restricted(guild_id.get(), ctx.author().id.get(), "qa_participation")
+        .await
     {
         ctx.defer_ephemeral().await?;
         let card = build_info_card(

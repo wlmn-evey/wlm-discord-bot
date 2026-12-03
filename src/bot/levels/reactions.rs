@@ -29,7 +29,8 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     let Some(guild_id) = reaction.guild_id else {
         return;
     };
-    if state.config.guild_id != Some(guild_id.get()) {
+    let gid = guild_id.get();
+    if !state.is_guild_allowed(gid) {
         return;
     }
     let Some(user_id) = reaction.user_id else {
@@ -67,7 +68,8 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         return;
     }
 
-    if state.config.approval_waiting_room_channel_id == Some(reaction.channel_id.get()) {
+    let gcfg = state.guild_config(gid).await;
+    if gcfg.approval_waiting_room_channel_id == Some(reaction.channel_id.get()) {
         return;
     }
 
@@ -85,7 +87,7 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     // Fast-path in-memory cooldown
     let now_inst = Instant::now();
     let cd_dur = Duration::from_secs(xp_cfg.reaction_cooldown_seconds.max(1) as u64);
-    if let Some(last) = state.xp_reaction_cooldowns.get(&uid)
+    if let Some(last) = state.xp_reaction_cooldowns.get(&(gid, uid))
         && now_inst.duration_since(*last) < cd_dur
     {
         return;
@@ -145,7 +147,7 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     }
 
     // Fail-closed GDPR opt-out enforcement
-    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "xp_tracking").await {
+    if state.is_privacy_restricted(gid, uid, "xp_tracking").await {
         return;
     }
 
@@ -202,7 +204,7 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     };
 
     if outcome.awarded {
-        state.xp_reaction_cooldowns.insert(uid, now_inst);
+        state.xp_reaction_cooldowns.insert((gid, uid), now_inst);
     }
     if !outcome.leveled_up() {
         return;

@@ -1,18 +1,27 @@
+use std::collections::{HashMap, HashSet};
+
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum_extra::extract::{CookieJar, SignedCookieJar};
 use serde::Serialize;
+use serenity::model::id::GuildId;
 use tracing::error;
 
 use super::{
-    AdminAuth, ApiError, MemberAuth, MemberSession, SESSION_COOKIE_NAME, StaffAuth, StaffSession,
+    AdminAuth, AnyStaffSessionAuth, ApiError, BotOwnerAuth, CachedOAuthGuild, MemberAuth,
+    MemberSession, SESSION_COOKIE_NAME, StaffCapabilities, StaffSession, lookup_live_member_status,
     removal_cookie,
 };
 use crate::db;
 use crate::db::sessions::PublicSessionDto;
 use crate::serde_snowflake::parse_snowflake;
 use crate::state::AppState;
+
+/// Recommended Discord bot permission integer for one-click server invite links
+/// (Manage Roles, Manage Channels, Kick, Ban, Moderate Members, Manage Nicknames,
+/// Manage Messages, Manage Threads, Manage Webhooks, Read/Send/Embed/Reactions).
+const RECOMMENDED_BOT_PERMISSIONS: u64 = 1_513_962_695_894;
 
 #[derive(Debug, Serialize)]
 pub struct SessionsListResponse {
@@ -29,9 +38,315 @@ pub struct RevokeUserSessionsResponse {
     pub revoked_count: u64,
 }
 
-/// Return the currently signed-in staff session and capability flags.
-pub async fn me(StaffAuth(session): StaffAuth) -> Json<StaffSession> {
-    Json(session)
+#[derive(Debug, Clone, Serialize)]
+pub struct AccessibleGuildSummary {
+    pub guild_id: String,
+    pub name: String,
+    pub icon_url: Option<String>,
+    pub is_primary: bool,
+    pub is_active: bool,
+    pub setup_completed: bool,
+    pub approval_enabled: bool,
+    pub welcome_wagon_enabled: bool,
+    pub network_id: Option<i64>,
+    pub network_name: Option<String>,
+    pub share_tomato_economy: bool,
+    pub share_privacy_preferences: bool,
+    pub share_givebutter_supporters: bool,
+    pub capabilities: StaffCapabilities,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InvitableGuildSummary {
+    pub guild_id: String,
+    pub name: String,
+    pub icon_url: Option<String>,
+    pub invite_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StaffMeResponse {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub capabilities: StaffCapabilities,
+    pub is_bot_owner: bool,
+    pub primary_guild_id: Option<String>,
+    pub bot_client_id: Option<String>,
+    pub allowlist_enabled: bool,
+    pub managed_guilds: Vec<AccessibleGuildSummary>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MyGuildsResponse {
+    pub connected_guilds: Vec<AccessibleGuildSummary>,
+    pub invitable_guilds: Vec<InvitableGuildSummary>,
+    pub primary_guild_id: Option<String>,
+    pub is_bot_owner: bool,
+    pub bot_client_id: Option<String>,
+    pub allowlist_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemberGuildSummary {
+    pub guild_id: String,
+    pub name: String,
+    pub icon_url: Option<String>,
+    pub is_primary: bool,
+    pub network_name: Option<String>,
+    pub share_privacy_preferences: bool,
+    pub share_givebutter_supporters: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemberGuildsResponse {
+    pub guilds: Vec<MemberGuildSummary>,
+    pub primary_guild_id: Option<String>,
+}
+
+fn guild_icon_url(guild_id: u64, icon_hash: Option<&str>) -> Option<String> {
+    let hash = icon_hash.map(str::trim).filter(|s| !s.is_empty())?;
+    let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+    Some(format!(
+        "https://cdn.discordapp.com/icons/{guild_id}/{hash}.{ext}?size=128"
+    ))
+}
+
+fn build_bot_invite_url(client_id: Option<&str>, guild_id: u64) -> Option<String> {
+    let cid = client_id.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!(
+        "https://discord.com/oauth2/authorize?client_id={cid}&permissions={RECOMMENDED_BOT_PERMISSIONS}&scope=bot%20applications.commands&guild_id={guild_id}&disable_guild_select=true"
+    ))
+}
+
+async fn resolve_accessible_guilds_for_staff(
+    state: &AppState,
+    session: &StaffSession,
+) -> Vec<AccessibleGuildSummary> {
+    let active_ids = state.active_guild_ids().await;
+    let uid = session.user_id.parse::<u64>().unwrap_or(0);
+    let handle = state.discord_handle().await;
+
+    let session_grants: HashMap<u64, db::sessions::SessionGuildAccessRow> =
+        match session.session_id.as_deref() {
+            Some(sid) => db::sessions::list_session_guild_access(&state.pool, sid)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.guild_id as u64, r))
+                .collect(),
+            None => HashMap::new(),
+        };
+    let has_explicit_grants = !session_grants.is_empty();
+    let primary_gid = state.primary_guild_id().await;
+
+    let mut out = Vec::new();
+    for gid in active_ids {
+        let caps = if session.is_bot_owner || uid == 0 {
+            StaffCapabilities {
+                is_admin: true,
+                is_moderator: true,
+                is_welcome_wagon: true,
+            }
+        } else if let Some((live_caps, _)) = lookup_live_member_status(state, gid, uid).await {
+            live_caps
+        } else if let Some(row) = session_grants.get(&gid) {
+            StaffCapabilities {
+                is_admin: row.is_admin,
+                is_moderator: row.is_moderator,
+                is_welcome_wagon: row.is_welcome_wagon,
+            }
+        } else if !has_explicit_grants && primary_gid == Some(gid) {
+            session.capabilities
+        } else {
+            StaffCapabilities::default()
+        };
+
+        if !caps.has_any_staff_access() {
+            continue;
+        }
+
+        let gcfg = state.guild_config(gid).await;
+        let (live_name, live_icon) = handle
+            .as_ref()
+            .and_then(|h| {
+                h.cache
+                    .guild(GuildId::new(gid))
+                    .map(|g| (Some(g.name.to_string()), g.icon_url()))
+            })
+            .unwrap_or((None, None));
+
+        let name = live_name
+            .or_else(|| gcfg.guild_name.clone())
+            .unwrap_or_else(|| format!("Server {gid}"));
+        let icon_url = live_icon.or_else(|| guild_icon_url(gid, gcfg.icon_hash.as_deref()));
+
+        out.push(AccessibleGuildSummary {
+            guild_id: gid.to_string(),
+            name,
+            icon_url,
+            is_primary: gcfg.is_primary || primary_gid == Some(gid),
+            is_active: gcfg.is_active,
+            setup_completed: gcfg.setup_completed_at.is_some()
+                || gcfg.approval_ready()
+                || gcfg.welcome_wagon_ready()
+                || gcfg.mod_log_channel_id.is_some(),
+            approval_enabled: gcfg.approval_enabled,
+            welcome_wagon_enabled: gcfg.welcome_wagon_enabled,
+            network_id: gcfg.network_id,
+            network_name: gcfg.network_name.clone(),
+            share_tomato_economy: gcfg.share_tomato_economy,
+            share_privacy_preferences: gcfg.share_privacy_preferences,
+            share_givebutter_supporters: gcfg.share_givebutter_supporters,
+            capabilities: caps,
+        });
+    }
+
+    out
+}
+
+/// Return the currently signed-in staff session, Bot Owner flag, and accessible Discord servers.
+pub async fn me(
+    AnyStaffSessionAuth(session): AnyStaffSessionAuth,
+    State(state): State<AppState>,
+) -> Json<StaffMeResponse> {
+    let managed_guilds = resolve_accessible_guilds_for_staff(&state, &session).await;
+    let primary_gid = state.primary_guild_id().await;
+
+    let effective_caps = if session.capabilities.has_any_staff_access() {
+        session.capabilities
+    } else {
+        managed_guilds
+            .first()
+            .map(|g| g.capabilities)
+            .unwrap_or(session.capabilities)
+    };
+
+    Json(StaffMeResponse {
+        user_id: session.user_id,
+        username: session.username,
+        display_name: session.display_name,
+        avatar_url: session.avatar_url,
+        capabilities: effective_caps,
+        is_bot_owner: session.is_bot_owner,
+        primary_guild_id: primary_gid.map(|g| g.to_string()),
+        bot_client_id: state.config.discord_client_id.clone(),
+        allowlist_enabled: !state.config.allowed_guild_ids.is_empty(),
+        managed_guilds,
+    })
+}
+
+/// List connected servers the staff member can manage AND servers they can invite the bot to.
+pub async fn list_my_guilds(
+    AnyStaffSessionAuth(session): AnyStaffSessionAuth,
+    State(state): State<AppState>,
+) -> Json<MyGuildsResponse> {
+    let connected_guilds = resolve_accessible_guilds_for_staff(&state, &session).await;
+    let connected_ids: HashSet<String> = connected_guilds
+        .iter()
+        .map(|g| g.guild_id.clone())
+        .collect();
+
+    let bot_client_id = state.config.discord_client_id.as_deref();
+    let invitable_guilds: Vec<InvitableGuildSummary> = session
+        .manageable_guilds_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<CachedOAuthGuild>>(raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|g| !connected_ids.contains(&g.id))
+        .filter_map(|g| {
+            let gid = parse_snowflake(&g.id).ok()?.get();
+            if !state.is_guild_allowed(gid) {
+                return None;
+            }
+            Some(InvitableGuildSummary {
+                guild_id: g.id,
+                name: g.name,
+                icon_url: guild_icon_url(gid, g.icon.as_deref()),
+                invite_url: build_bot_invite_url(bot_client_id, gid),
+            })
+        })
+        .collect();
+
+    let primary_gid = state.primary_guild_id().await;
+    Json(MyGuildsResponse {
+        connected_guilds,
+        invitable_guilds,
+        primary_guild_id: primary_gid.map(|g| g.to_string()),
+        is_bot_owner: session.is_bot_owner,
+        bot_client_id: state.config.discord_client_id.clone(),
+        allowlist_enabled: !state.config.allowed_guild_ids.is_empty(),
+    })
+}
+
+/// List active Discord servers that the signed-in member belongs to (for member self-service portals).
+pub async fn list_member_guilds(
+    MemberAuth(member): MemberAuth,
+    State(state): State<AppState>,
+) -> Json<MemberGuildsResponse> {
+    let active_ids = state.active_guild_ids().await;
+    let uid = member.user_id.parse::<u64>().unwrap_or(0);
+    let primary_gid = state.primary_guild_id().await;
+    let handle = state.discord_handle().await;
+
+    let session_grants: HashSet<u64> = match member.session_id.as_deref() {
+        Some(sid) => db::sessions::list_session_guild_access(&state.pool, sid)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.is_guild_member)
+            .map(|r| r.guild_id as u64)
+            .collect(),
+        None => HashSet::new(),
+    };
+
+    let mut guilds = Vec::new();
+    for gid in active_ids {
+        let is_member = if member.is_bot_owner || uid == 0 {
+            true
+        } else if let Some((_, in_guild)) = lookup_live_member_status(&state, gid, uid).await {
+            in_guild
+        } else if !session_grants.is_empty() {
+            session_grants.contains(&gid)
+        } else {
+            primary_gid == Some(gid) && member.is_guild_member
+        };
+
+        if !is_member {
+            continue;
+        }
+
+        let gcfg = state.guild_config(gid).await;
+        let (live_name, live_icon) = handle
+            .as_ref()
+            .and_then(|h| {
+                h.cache
+                    .guild(GuildId::new(gid))
+                    .map(|g| (Some(g.name.to_string()), g.icon_url()))
+            })
+            .unwrap_or((None, None));
+        let name = live_name
+            .or_else(|| gcfg.guild_name.clone())
+            .unwrap_or_else(|| format!("Server {gid}"));
+        let icon_url = live_icon.or_else(|| guild_icon_url(gid, gcfg.icon_hash.as_deref()));
+
+        guilds.push(MemberGuildSummary {
+            guild_id: gid.to_string(),
+            name,
+            icon_url,
+            is_primary: gcfg.is_primary || primary_gid == Some(gid),
+            network_name: gcfg.network_name.clone(),
+            share_privacy_preferences: gcfg.share_privacy_preferences,
+            share_givebutter_supporters: gcfg.share_givebutter_supporters,
+        });
+    }
+
+    Json(MemberGuildsResponse {
+        guilds,
+        primary_guild_id: primary_gid.map(|g| g.to_string()),
+    })
 }
 
 /// Return the currently signed-in community member (or staff) session.
@@ -115,7 +430,7 @@ pub async fn list_my_sessions(
     Ok(Json(SessionsListResponse { sessions }))
 }
 
-/// Revoke one specific session belonging to the current user by its non-secret `public_id` (or hashed ID).
+/// Revoke one specific session belonging to the current user by its non-secret `public_id`.
 pub async fn revoke_my_session(
     MemberAuth(member): MemberAuth,
     State(state): State<AppState>,
@@ -144,15 +459,75 @@ pub async fn revoke_my_session(
     Ok(Json(RevokeSessionResponse { revoked }))
 }
 
-/// List all active staff sessions across the server (Admin only).
+/// List active staff sessions for THIS guild only (Guild Admin).
 pub async fn list_admin_sessions(
     AdminAuth(admin): AdminAuth,
     State(state): State<AppState>,
 ) -> Result<Json<SessionsListResponse>, ApiError> {
-    let sessions = db::sessions::list_all_active_sessions(&state.pool, admin.session_id.as_deref())
+    let gid = admin.require_guild_id()?;
+    let is_primary = state.primary_guild_id().await == Some(gid);
+    let sessions = db::sessions::list_guild_active_sessions(
+        &state.pool,
+        gid,
+        is_primary,
+        admin.session_id.as_deref(),
+    )
+    .await
+    .map_err(|err| {
+        error!(error = %err, "Failed to list guild admin sessions");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to load sessions.",
+        )
+    })?;
+    Ok(Json(SessionsListResponse { sessions }))
+}
+
+/// Force-revoke staff dashboard access for a user in THIS guild (Guild Admin).
+pub async fn revoke_admin_user_sessions(
+    AdminAuth(admin): AdminAuth,
+    State(state): State<AppState>,
+    AxumPath(user_id_str): AxumPath<String>,
+) -> Result<Json<RevokeUserSessionsResponse>, ApiError> {
+    let gid = admin.require_guild_id()?;
+    let is_primary = state.primary_guild_id().await == Some(gid);
+    let uid_nz = parse_snowflake(&user_id_str)
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?;
+    let revoked_count =
+        db::sessions::revoke_guild_user_sessions(&state.pool, gid, is_primary, uid_nz.get())
+            .await
+            .map_err(|err| {
+                error!(error = %err, "Failed to force-revoke guild user sessions");
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to revoke user sessions.",
+                )
+            })?;
+
+    let admin_uid = admin.user_id.parse::<u64>().unwrap_or(0);
+    let _ = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "sessions_revoked",
+        Some(uid_nz.get()),
+        None,
+        admin_uid,
+        &format!("Force-revoked {revoked_count} active dashboard session(s)"),
+    )
+    .await;
+
+    Ok(Json(RevokeUserSessionsResponse { revoked_count }))
+}
+
+/// List all active sessions across all servers (Bot Owner only).
+pub async fn list_owner_sessions(
+    BotOwnerAuth(owner): BotOwnerAuth,
+    State(state): State<AppState>,
+) -> Result<Json<SessionsListResponse>, ApiError> {
+    let sessions = db::sessions::list_all_active_sessions(&state.pool, owner.session_id.as_deref())
         .await
         .map_err(|err| {
-            error!(error = %err, "Failed to list admin sessions");
+            error!(error = %err, "Failed to list global owner sessions");
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to load sessions.",
@@ -161,9 +536,9 @@ pub async fn list_admin_sessions(
     Ok(Json(SessionsListResponse { sessions }))
 }
 
-/// Force-revoke all dashboard sessions for a specific staff user (Admin only).
-pub async fn revoke_admin_user_sessions(
-    AdminAuth(admin): AdminAuth,
+/// Force-revoke all sessions globally for a Discord user (Bot Owner only).
+pub async fn revoke_owner_user_sessions(
+    BotOwnerAuth(_owner): BotOwnerAuth,
     State(state): State<AppState>,
     AxumPath(user_id_str): AxumPath<String>,
 ) -> Result<Json<RevokeUserSessionsResponse>, ApiError> {
@@ -172,26 +547,11 @@ pub async fn revoke_admin_user_sessions(
     let revoked_count = db::sessions::revoke_all_user_sessions(&state.pool, uid_nz.get())
         .await
         .map_err(|err| {
-            error!(error = %err, "Failed to force-revoke user sessions");
+            error!(error = %err, "Failed to force-revoke global user sessions");
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Failed to revoke user sessions.",
             )
         })?;
-
-    if let Some(gid) = state.config.guild_id {
-        let admin_uid = admin.user_id.parse::<u64>().unwrap_or(0);
-        let _ = db::moderation::record_action(
-            &state.pool,
-            gid,
-            "sessions_revoked",
-            Some(uid_nz.get()),
-            None,
-            admin_uid,
-            &format!("Force-revoked {revoked_count} active dashboard session(s)"),
-        )
-        .await;
-    }
-
     Ok(Json(RevokeUserSessionsResponse { revoked_count }))
 }

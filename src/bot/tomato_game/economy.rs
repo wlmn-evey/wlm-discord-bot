@@ -50,19 +50,25 @@ fn render_weekly_streak_bar(streak: i64) -> String {
 /// Claim your starter pack of 5 Regular Tomatoes + 2 Fresh Basil + 50 Tomato Coins.
 #[poise::command(slash_command, guild_only)]
 pub async fn claim(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     ctx.defer_ephemeral().await?;
     let uid = ctx.author().id.get();
-    if db::privacy::is_restricted_fail_closed(&ctx.data().pool, uid, "game_participation").await {
+    let state = ctx.data();
+    if state
+        .is_privacy_restricted(gid, uid, "game_participation")
+        .await
+    {
         ctx.say(
             "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
         )
         .await?;
         return Ok(());
     }
-    let claimed = db::tomato::claim_starter_tomatoes(&ctx.data().pool, uid).await?;
+    let gcfg = state.guild_config(gid).await;
+    let claimed =
+        db::tomato::claim_starter_tomatoes(&state.pool, &gcfg.tomato_scope_key, uid).await?;
     let banner = if claimed {
         format!(
             "🍅 Starter Pack Claimed! You got **5× Regular Tomatoes**, **2× 🌿 Fresh Basil**, and **{STARTER_COINS} Tomato Coins**!"
@@ -71,28 +77,35 @@ pub async fn claim(ctx: BotContext<'_>) -> Result<(), BotError> {
         "You already claimed your starter pack! Check your bag or hop into the shop below."
             .to_string()
     };
-    super::bag::run_bag_or_shop_hub(ctx, false, Some(banner)).await
+    super::bag::run_bag_or_shop_hub(ctx, gid, false, Some(banner)).await
 }
 
 /// Claim your daily Tomato Coins (every 22h) with streak bonuses and a 7-day free lootbox!
 #[poise::command(slash_command, guild_only)]
 pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     ctx.defer_ephemeral().await?;
     let uid = ctx.author().id.get();
-    if db::privacy::is_restricted_fail_closed(&ctx.data().pool, uid, "game_participation").await {
+    let state = ctx.data();
+    if state
+        .is_privacy_restricted(gid, uid, "game_participation")
+        .await
+    {
         ctx.say(
             "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
         )
         .await?;
         return Ok(());
     }
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
     let base_roll = roll_range(75, 125);
     let bonus_roll = roll_unit();
     let outcome = db::tomato::process_daily_claim_with_bonus(
-        &ctx.data().pool,
+        &state.pool,
+        scope_key,
         uid,
         base_roll,
         Utc::now(),
@@ -144,7 +157,7 @@ pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
             next_available_unix,
             ..
         } => {
-            let coins = db::tomato::get_stats(&ctx.data().pool, uid)
+            let coins = db::tomato::get_stats(&state.pool, scope_key, uid)
                 .await?
                 .map(|s| s.coins)
                 .unwrap_or(0);
@@ -157,7 +170,7 @@ pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     };
 
-    run_wallet_hub(ctx, Some((title_card, initial_coins))).await
+    run_wallet_hub(ctx, gid, Some((title_card, initial_coins))).await
 }
 
 struct WalletIds {
@@ -173,11 +186,13 @@ struct WalletIds {
 
 async fn render_balance_card<'a>(
     pool: &sqlx::PgPool,
+    scope_key: &str,
     uid: u64,
+    shared_network: Option<&str>,
     ids: Option<&WalletIds>,
 ) -> Result<Vec<CreateComponent<'a>>, BotError> {
     let now = Utc::now();
-    let stats = db::tomato::get_stats(pool, uid).await?;
+    let stats = db::tomato::get_stats(pool, scope_key, uid).await?;
     let coins = stats.as_ref().map(|s| s.coins).unwrap_or(0);
     let streak = stats
         .as_ref()
@@ -229,6 +244,9 @@ async fn render_balance_card<'a>(
         )),
     ];
 
+    let net_suffix = shared_network
+        .map(|n| format!(" · {n}"))
+        .unwrap_or_default();
     if let Some(w) = ids {
         let mut btns = Vec::new();
         if daily_ready {
@@ -261,11 +279,11 @@ async fn render_balance_card<'a>(
         );
         children.push(divider());
         children.push(button_row(btns));
-        children.push(text("-# Buttons expire after 2m."));
+        children.push(text(format!("-# Buttons expire after 2m.{net_suffix}")));
     } else {
-        children.push(text(
-            "-# Run `/balance` again for quick actions, or `/inventory` to see your bag.",
-        ));
+        children.push(text(format!(
+            "-# Run `/balance` again for quick actions, or `/inventory` to see your bag.{net_suffix}"
+        )));
     }
 
     Ok(vec![container(Color::GOLD, children)])
@@ -309,16 +327,14 @@ fn render_daily_card<'a>(
 /// Check your Tomato Coin balance, daily streak, and Golden pity progress.
 #[poise::command(slash_command, guild_only)]
 pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !ensure_configured_guild(ctx).await? {
+    let Some(gid) = ensure_configured_guild(ctx).await? else {
         return Ok(());
-    }
+    };
     ctx.defer_ephemeral().await?;
-    if db::privacy::is_restricted_fail_closed(
-        &ctx.data().pool,
-        ctx.author().id.get(),
-        "game_participation",
-    )
-    .await
+    if ctx
+        .data()
+        .is_privacy_restricted(gid, ctx.author().id.get(), "game_participation")
+        .await
     {
         ctx.say(
             "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
@@ -326,7 +342,7 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
         .await?;
         return Ok(());
     }
-    run_wallet_hub(ctx, None).await
+    run_wallet_hub(ctx, gid, None).await
 }
 
 enum HubScreen {
@@ -344,6 +360,7 @@ enum HubScreen {
 
 async fn run_wallet_hub(
     ctx: BotContext<'_>,
+    gid: u64,
     initial_daily: Option<(String, i64)>,
 ) -> Result<(), BotError> {
     let uid = ctx.author().id.get();
@@ -379,6 +396,9 @@ async fn run_wallet_hub(
         },
     };
     let state = ctx.data();
+    let gcfg = state.guild_config(gid).await;
+    let scope_key = gcfg.tomato_scope_key.as_str();
+    let shared_net = super::shared_network_label(&gcfg);
     let mut screen = match initial_daily {
         Some((summary, coins)) => HubScreen::Daily(summary, coins),
         None => HubScreen::Wallet,
@@ -386,7 +406,10 @@ async fn run_wallet_hub(
 
     let first_card = match &screen {
         HubScreen::Daily(summary, coins) => render_daily_card(summary, *coins, Some(&w)),
-        _ => render_balance_card(&state.pool, uid, Some(&w)).await?,
+        _ => {
+            render_balance_card(&state.pool, scope_key, uid, shared_net.as_deref(), Some(&w))
+                .await?
+        }
     };
     send_v2_deferred(ctx, first_card, CreateAllowedMentions::new()).await?;
 
@@ -436,7 +459,9 @@ async fn run_wallet_hub(
         let cid = comp.data.custom_id.as_str();
         let is_mutation = cid != w.back_id && cid != w.bag_id && cid != w.shop_id;
         if is_mutation
-            && db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await
+            && state
+                .is_privacy_restricted(gid, uid, "game_participation")
+                .await
         {
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
@@ -452,7 +477,7 @@ async fn run_wallet_hub(
         } else if cid == w.shop_id {
             screen = HubScreen::Shop(None);
         } else if cid == w.bag_btns.claim_starter {
-            let note = match db::tomato::claim_starter_tomatoes(&state.pool, uid).await {
+            let note = match db::tomato::claim_starter_tomatoes(&state.pool, scope_key, uid).await {
                 Ok(true) => format!(
                     "🍅 Claimed **5 Regular Tomatoes + 2 Fresh Basil + {STARTER_COINS} coins**!"
                 ),
@@ -463,6 +488,7 @@ async fn run_wallet_hub(
         } else if cid == w.daily_id {
             let note = match db::tomato::process_daily_claim_with_bonus(
                 &state.pool,
+                scope_key,
                 uid,
                 roll_range(75, 125),
                 Utc::now(),
@@ -493,14 +519,22 @@ async fn run_wallet_hub(
                 screen = HubScreen::Bag(Some(note));
             } else {
                 spawn_ephemeral_click_notice(ctx.serenity_context().http.clone(), comp, note);
-                if let Ok(updated) = render_balance_card(&state.pool, uid, Some(&w)).await {
+                if let Ok(updated) = render_balance_card(
+                    &state.pool,
+                    scope_key,
+                    uid,
+                    shared_net.as_deref(),
+                    Some(&w),
+                )
+                .await
+                {
                     edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
                 }
                 continue;
             }
         } else if cid == w.box_id || cid == w.box5_id || cid == w.bag_btns.open_box {
             let qty = if cid == w.box5_id { 5 } else { 1 };
-            match roll_and_sort_lootboxes(&state.pool, uid, qty).await {
+            match roll_and_sort_lootboxes(&state.pool, scope_key, uid, qty).await {
                 Ok(LootboxRollResult::Purchased {
                     items,
                     new_balance,
@@ -536,7 +570,7 @@ async fn run_wallet_hub(
                 }
             }
         } else {
-            match execute_shop_action(&state.pool, uid, cid, &w.shop_ids).await {
+            match execute_shop_action(&state, gid, scope_key, uid, cid, &w.shop_ids).await {
                 Ok(Some(shop_msg)) => {
                     screen = HubScreen::Shop(Some(shop_msg));
                 }
@@ -551,11 +585,15 @@ async fn run_wallet_hub(
         }
 
         let rendered: Result<Vec<CreateComponent<'_>>, BotError> = match &screen {
-            HubScreen::Wallet => render_balance_card(&state.pool, uid, Some(&w)).await,
+            HubScreen::Wallet => {
+                render_balance_card(&state.pool, scope_key, uid, shared_net.as_deref(), Some(&w))
+                    .await
+            }
             HubScreen::Daily(summary, coins) => Ok(render_daily_card(summary, *coins, Some(&w))),
             HubScreen::Bag(note) => {
                 render_bag_card(
                     &state.pool,
+                    scope_key,
                     uid,
                     &display_name,
                     &avatar_url,
@@ -565,7 +603,14 @@ async fn run_wallet_hub(
                 .await
             }
             HubScreen::Shop(note) => {
-                render_shop_card(&state.pool, uid, note.as_deref(), Some(&w.shop_ids)).await
+                render_shop_card(
+                    &state.pool,
+                    scope_key,
+                    uid,
+                    note.as_deref(),
+                    Some(&w.shop_ids),
+                )
+                .await
             }
             HubScreen::Reveal {
                 qty,
@@ -607,11 +652,14 @@ async fn run_wallet_hub(
     }
 
     let final_card: Result<Vec<CreateComponent<'_>>, BotError> = match &screen {
-        HubScreen::Wallet => render_balance_card(&state.pool, uid, None).await,
+        HubScreen::Wallet => {
+            render_balance_card(&state.pool, scope_key, uid, shared_net.as_deref(), None).await
+        }
         HubScreen::Daily(summary, coins) => Ok(render_daily_card(summary, *coins, None)),
         HubScreen::Bag(note) => {
             render_bag_card(
                 &state.pool,
+                scope_key,
                 uid,
                 &display_name,
                 &avatar_url,
@@ -620,7 +668,9 @@ async fn run_wallet_hub(
             )
             .await
         }
-        HubScreen::Shop(note) => render_shop_card(&state.pool, uid, note.as_deref(), None).await,
+        HubScreen::Shop(note) => {
+            render_shop_card(&state.pool, scope_key, uid, note.as_deref(), None).await
+        }
         HubScreen::Reveal {
             qty,
             items,

@@ -47,7 +47,7 @@ function formatSessionRoles(s) {
   return roles.length > 0 ? roles.join(' & ') : 'Staff';
 }
 
-function AdminOpsPanel({ config, currentUserId }) {
+function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
   const toast = useToast();
   const [sessions, setSessions] = useState([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
@@ -89,7 +89,7 @@ function AdminOpsPanel({ config, currentUserId }) {
   const handleDownloadBackup = async () => {
     try {
       setBackingUp(true);
-      const filename = await apiDownload('/api/admin/backup', {
+      const filename = await apiDownload('/api/owner/backup', {
         method: 'POST',
         filenameFallback: 'wlm-bot-backup.json',
       });
@@ -142,8 +142,8 @@ function AdminOpsPanel({ config, currentUserId }) {
       <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-4 space-y-3">
         <h4 className="text-sm font-semibold text-white">Connected Discord Roles &amp; Waiting Room</h4>
         <p className="text-xs text-gray-400">
-          These core IDs come from your server environment file (<code>.env</code>) and are shown here
-          for easy verification.
+          Live summary of this server&apos;s saved onboarding, Welcome Wagon, and moderator mappings.
+          Edit any of these in Steps 1–3 above.
         </p>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 text-xs">
           <div className="space-y-1">
@@ -208,23 +208,36 @@ function AdminOpsPanel({ config, currentUserId }) {
             </button>
           </div>
 
-          <div className="rounded-lg bg-gray-800 border border-gray-700 p-3.5 flex flex-col justify-between gap-3">
-            <div>
-              <p className="text-sm font-medium text-white">Download Safe Database Backup</p>
-              <p className="text-xs text-gray-400 mt-1">
-                Downloads a complete, session-scrubbed backup of warnings, notes, XP, health history, and settings.
-              </p>
+          {isBotOwner ? (
+            <div className="rounded-lg bg-gray-800 border border-gray-700 p-3.5 flex flex-col justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium text-white">Download Platform Database Backup</p>
+                <p className="text-xs text-gray-400 mt-1">
+                  Bot Owner only. Downloads a session-scrubbed backup across all connected servers.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={backingUp}
+                onClick={handleDownloadBackup}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+              >
+                <ArrowDownTrayIcon className="h-4 w-4" />
+                {backingUp ? 'Preparing Backup...' : 'Download Backup (.json)'}
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={backingUp}
-              onClick={handleDownloadBackup}
-              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
-            >
-              <ArrowDownTrayIcon className="h-4 w-4" />
-              {backingUp ? 'Preparing Backup...' : 'Download Backup (.json)'}
-            </button>
-          </div>
+          ) : (
+            <div className="rounded-lg bg-gray-800/70 border border-gray-700/80 p-3.5 flex flex-col justify-between gap-2">
+              <div>
+                <p className="text-sm font-medium text-white">Platform Backups</p>
+                <p className="text-xs text-gray-400 mt-1">
+                  Full database exports are restricted to the Bot Owner to keep every server&apos;s
+                  data isolated. Use Privacy &amp; Data Requests or Member CSV exports for this
+                  server&apos;s records.
+                </p>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

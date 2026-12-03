@@ -4,7 +4,7 @@ use tracing::{error, info};
 
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::serde_snowflake::{from_db_id, normalize_reason};
+use crate::serde_snowflake::normalize_reason;
 
 use super::auth::{check_hierarchy, invoker_display_name};
 use super::mod_log::{ModLogCard, send_mod_log_v2, send_promotion_dm_v2};
@@ -27,15 +27,6 @@ async fn is_admin_or_owner(ctx: BotContext<'_>) -> bool {
                     .map(|g| g.owner_id == m.user.id || g.member_permissions(&m).administrator())
             })
             .unwrap_or(false)
-}
-
-async fn resolve_splatted_role_id(ctx: BotContext<'_>, guild_id: u64) -> Option<u64> {
-    db::settings::get_guild_settings(&ctx.data().pool, guild_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.tomato_splatted_role_id.and_then(from_db_id))
-        .map(|nz| nz.get())
 }
 
 /// Manage member roles and server role hierarchy order (respecting role hierarchy and admin gates).
@@ -111,7 +102,8 @@ async fn apply_single_role_change(
 
     ctx.defer_ephemeral().await?;
 
-    let splatted_id = resolve_splatted_role_id(ctx, guild_id.get()).await;
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let splatted_id = gcfg.tomato_splatted_role_id;
     let is_admin = is_admin_or_owner(ctx).await;
     let bot_id = ctx.framework().bot_id();
     let role_check = ctx
@@ -126,6 +118,7 @@ async fn apply_single_role_change(
                 &role,
                 splatted_id,
                 &ctx.data().config,
+                &gcfg,
             )
         })
         .unwrap_or(Err(
@@ -298,7 +291,8 @@ pub async fn promote(
 
     ctx.defer_ephemeral().await?;
 
-    let splatted_id = resolve_splatted_role_id(ctx, guild_id.get()).await;
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let splatted_id = gcfg.tomato_splatted_role_id;
     let bot_id = ctx.framework().bot_id();
     let role_check = ctx
         .cache()
@@ -320,6 +314,7 @@ pub async fn promote(
                 &role,
                 splatted_id,
                 &ctx.data().config,
+                &gcfg,
             )
         })
         .unwrap_or(Err(

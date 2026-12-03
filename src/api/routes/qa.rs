@@ -41,15 +41,6 @@ fn map_qa_error(err: QaError) -> ApiError {
     }
 }
 
-fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
-    state.config.guild_id.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "GUILD_ID is not configured.",
-        )
-    })
-}
-
 fn staff_actor_id(staff: &StaffSession) -> u64 {
     staff.user_id.parse::<u64>().unwrap_or(0)
 }
@@ -392,10 +383,10 @@ async fn enrich_questions(
 // ── Settings & Panel Action ─────────────────────────────────────────────────
 
 pub async fn get_qa_settings(
-    StaffAuth(_staff): StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Result<Json<QaSettingsRow>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let row = qa::get_settings(&state.pool, guild_id)
         .await
         .map_err(map_qa_error)?;
@@ -407,7 +398,7 @@ pub async fn update_qa_settings(
     State(state): State<AppState>,
     Json(payload): Json<UpdateQaSettingsRequest>,
 ) -> Result<Json<QaSettingsRow>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let mod_alert_channel_id = parse_optional_snowflake(
         payload.mod_alert_channel_id.as_deref(),
         "mod_alert_channel_id",
@@ -464,7 +455,7 @@ pub async fn action_setup_qa_panel(
     State(state): State<AppState>,
     Json(payload): Json<SetupQaPanelRequest>,
 ) -> Result<Json<ActionResultResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -531,11 +522,11 @@ pub async fn action_setup_qa_panel(
 // ── Moderation Queue & Questions / Answers ──────────────────────────────────
 
 pub async fn get_qa_pending(
-    ModeratorAuth(_staff): ModeratorAuth,
+    ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
     Query(query): Query<QaPendingQuery>,
 ) -> Result<Json<QaPendingResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
 
@@ -583,7 +574,7 @@ pub async fn list_qa_questions(
     State(state): State<AppState>,
     Query(query): Query<QaListQuery>,
 ) -> Result<Json<QaQuestionsListResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let can_mod = staff.capabilities.can_moderate();
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
@@ -647,7 +638,7 @@ pub async fn get_qa_question_detail(
     State(state): State<AppState>,
     Path(question_id): Path<i64>,
 ) -> Result<Json<QaQuestionDetailResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let can_mod = staff.capabilities.can_moderate();
     let row = qa::get_question(&state.pool, guild_id, question_id)
         .await
@@ -718,7 +709,7 @@ pub async fn moderate_qa_question(
     Path(question_id): Path<i64>,
     Json(payload): Json<ModerateQaRequest>,
 ) -> Result<Json<StaffQuestionDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
     let updated = qa::moderate_question(
         &state.pool,
@@ -814,7 +805,7 @@ pub async fn close_qa_question(
     Path(question_id): Path<i64>,
     Json(payload): Json<CloseQuestionRequest>,
 ) -> Result<Json<StaffQuestionDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
     let updated = qa::close_question(
         &state.pool,
@@ -890,7 +881,7 @@ pub async fn update_qa_question_tags(
     Path(question_id): Path<i64>,
     Json(payload): Json<UpdateQuestionTagsRequest>,
 ) -> Result<Json<QaTagsResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let tags = qa::set_question_tags(&state.pool, guild_id, question_id, &payload.tag_ids)
         .await
         .map_err(map_qa_error)?;
@@ -928,7 +919,7 @@ pub async fn sync_qa_question_forum(
     State(state): State<AppState>,
     Path(question_id): Path<i64>,
 ) -> Result<Json<StaffQuestionDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1012,7 +1003,7 @@ pub async fn sync_all_qa_forum_replies(
     ModeratorAuth(staff): ModeratorAuth,
     State(state): State<AppState>,
 ) -> Result<Json<ForumReconcileSummary>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1034,6 +1025,7 @@ pub async fn sync_all_qa_forum_replies(
         &handle.http,
         &handle.cache,
         &state,
+        guild_id,
         "dashboard_manual",
         true,
     )
@@ -1067,7 +1059,7 @@ pub async fn moderate_qa_answer(
     Path(answer_id): Path<i64>,
     Json(payload): Json<ModerateQaRequest>,
 ) -> Result<Json<StaffAnswerDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
     let updated = qa::moderate_answer(
         &state.pool,
@@ -1217,7 +1209,7 @@ pub async fn delete_qa_answer(
         ));
     }
 
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let actor_id = staff_actor_id(&staff);
     let deleted = qa::delete_answer(&state.pool, guild_id, answer_id)
         .await
@@ -1339,10 +1331,10 @@ pub async fn delete_qa_answer(
 // ── Categories & Tags CRUD ──────────────────────────────────────────────────
 
 pub async fn list_qa_categories(
-    StaffAuth(_staff): StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Result<Json<QaCategoriesResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let categories = qa::list_categories(&state.pool, guild_id, false)
         .await
         .map_err(map_qa_error)?;
@@ -1354,7 +1346,7 @@ pub async fn create_qa_category(
     State(state): State<AppState>,
     Json(payload): Json<CreateCategoryRequest>,
 ) -> Result<(StatusCode, Json<QaCategoryRow>), ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let forum_channel_id =
         parse_optional_snowflake(payload.forum_channel_id.as_deref(), "forum_channel_id")?;
     let created = qa::create_category(
@@ -1389,7 +1381,7 @@ pub async fn update_qa_category(
     Path(category_id): Path<i64>,
     Json(payload): Json<UpdateCategoryRequest>,
 ) -> Result<Json<QaCategoryRow>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let desc_ref = payload.description.as_ref().map(|inner| inner.as_deref());
     let forum_channel_patch = match &payload.forum_channel_id {
         None => None,
@@ -1430,7 +1422,7 @@ pub async fn delete_qa_category(
     State(state): State<AppState>,
     Path(category_id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     qa::delete_category(&state.pool, guild_id, category_id)
         .await
         .map_err(map_qa_error)?;
@@ -1450,10 +1442,10 @@ pub async fn delete_qa_category(
 }
 
 pub async fn list_qa_tags(
-    StaffAuth(_staff): StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
 ) -> Result<Json<QaTagsResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let tags = qa::list_tags(&state.pool, guild_id)
         .await
         .map_err(map_qa_error)?;
@@ -1465,7 +1457,7 @@ pub async fn create_qa_tag(
     State(state): State<AppState>,
     Json(payload): Json<CreateTagRequest>,
 ) -> Result<(StatusCode, Json<QaTagRow>), ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     let created = qa::create_tag(&state.pool, guild_id, &payload.name)
         .await
         .map_err(map_qa_error)?;
@@ -1489,7 +1481,7 @@ pub async fn delete_qa_tag(
     State(state): State<AppState>,
     Path(tag_id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = staff.require_guild_id()?;
     qa::delete_tag(&state.pool, guild_id, tag_id)
         .await
         .map_err(map_qa_error)?;

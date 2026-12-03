@@ -16,10 +16,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::config::AppConfig;
+use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 
 const MAX_RATE_LIMIT_KEYS: usize = 4_096;
 const MAX_AUTOMOD_SPAM_KEYS: usize = 8_192;
 const MAX_INVALID_WEBHOOK_SIG_EVENTS_PER_GUILD: usize = 10_000;
+const GUILD_CONFIG_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Tracks waiting-room join greeting `(channel_id, message_id, posted_at)`.
+pub type WaitingRoomGreeting = (u64, u64, Instant);
 
 /// Enforce a hard upper bound on a `DashMap<K, VecDeque<Instant>>` without running `O(N)`
 /// scans on every request: only runs when inserting a brand-new key at capacity, first dropping
@@ -125,7 +131,7 @@ pub struct DiscordHandle {
     pub cache: Arc<Cache>,
 }
 
-pub type QaVoteFlipKey = (u64, &'static str, i64);
+pub type QaVoteFlipKey = (u64, u64, &'static str, i64);
 
 #[derive(Debug, Clone)]
 pub struct VoiceXpSession {
@@ -144,39 +150,41 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub cookie_key: Key,
     pub shutdown: CancellationToken,
-    /// Prevents overlapping SAM channel appraisals & DB snapshot races.
-    pub sam_lock: Arc<Mutex<()>>,
+    /// Cached per-guild resolved configuration (invalidated on settings / network mutations).
+    pub guild_config_cache: Arc<DashMap<u64, (Instant, Arc<ResolvedGuildConfig>)>>,
+    /// Per-guild locks preventing overlapping SAM channel appraisals & DB snapshot races.
+    pub sam_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Prevents concurrent admin PostgreSQL snapshot backups.
     pub backup_lock: Arc<Mutex<()>>,
-    /// Serializes one-time auto-creation and positioning of the cosmetic `🍅 Splatted` Discord role.
-    pub splatted_role_lock: Arc<Mutex<()>>,
-    /// Tracks `🍅 Splatted` role IDs whose hierarchy position has already been checked this run.
-    pub splatted_role_priority_checked: Arc<DashSet<u64>>,
-    /// Deduplicates concurrent member approvals triggered by button + `GUILD_MEMBER_UPDATE`.
-    pub approvals_in_flight: Arc<DashSet<u64>>,
-    /// Serializes missed-join onboarding reconciliation sweeps across startup, resume, and periodic ticks.
-    pub onboarding_reconcile_lock: Arc<Mutex<()>>,
-    /// Serializes Q&A Forum reply catch-up sweeps across startup, resume, periodic ticks, and dashboard sync.
-    pub qa_forum_reconcile_lock: Arc<Mutex<()>>,
-    /// Deduplicates concurrent waiting-room onboarding triggered by live joins and reconciliation sweeps.
-    pub onboarding_in_flight: Arc<DashSet<u64>>,
-    /// Fast-path in-memory cooldowns to avoid unnecessary database writes on message spam.
-    pub xp_cooldowns: Arc<DashMap<u64, Instant>>,
-    /// Fast-path in-memory cooldowns for reaction XP awards.
-    pub xp_reaction_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Per-guild locks serializing one-time auto-creation and positioning of the cosmetic `🍅 Splatted` Discord role.
+    pub splatted_role_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    /// Tracks `(guild_id, role_id)` pairs whose hierarchy position has already been checked this run.
+    pub splatted_role_priority_checked: Arc<DashSet<(u64, u64)>>,
+    /// Deduplicates concurrent member approvals keyed by `(guild_id, user_id)`.
+    pub approvals_in_flight: Arc<DashSet<(u64, u64)>>,
+    /// Per-guild locks serializing missed-join onboarding reconciliation sweeps.
+    pub onboarding_reconcile_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    /// Per-guild locks serializing Q&A Forum reply catch-up sweeps.
+    pub qa_forum_reconcile_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    /// Deduplicates concurrent waiting-room onboarding keyed by `(guild_id, user_id)`.
+    pub onboarding_in_flight: Arc<DashSet<(u64, u64)>>,
+    /// Fast-path in-memory cooldowns keyed by `(guild_id, user_id)` to avoid unnecessary DB writes on message spam.
+    pub xp_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
+    /// Fast-path in-memory cooldowns for reaction XP awards keyed by `(guild_id, user_id)`.
+    pub xp_reaction_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
     /// Active eligible voice sessions keyed by `(guild_id, user_id)` for interval-based Voice XP.
     pub voice_xp_sessions: Arc<DashMap<(u64, u64), VoiceXpSession>>,
     /// Serializes periodic voice XP settlement ticks against voice-state updates.
     pub voice_xp_tick_lock: Arc<Mutex<()>>,
-    pub tomato_msg_cooldowns: Arc<DashMap<u64, Instant>>,
-    /// Prevents overlapping incoming tomatoes aimed at the same target simultaneously.
-    pub tomato_targets_in_flight: Arc<DashSet<u64>>,
-    /// Brief splat immunity per target after getting hit (waived on voluntary Throw Back volleys).
-    pub tomato_target_cooldowns: Arc<DashMap<u64, Instant>>,
-    /// Prevents a player from participating in multiple simultaneous `/tomato-duel` matches.
-    pub tomato_active_duels: Arc<DashSet<u64>>,
-    /// Per-target cooldown preventing back-to-back Caprese splat combos on the same member.
-    pub caprese_target_cooldowns: Arc<DashMap<u64, Instant>>,
+    pub tomato_msg_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
+    /// Prevents overlapping incoming tomatoes aimed at the same `(guild_id, target_id)` simultaneously.
+    pub tomato_targets_in_flight: Arc<DashSet<(u64, u64)>>,
+    /// Brief splat immunity per `(guild_id, target_id)` after getting hit.
+    pub tomato_target_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
+    /// Prevents a player from participating in multiple simultaneous `/tomato-duel` matches per guild.
+    pub tomato_active_duels: Arc<DashSet<(u64, u64)>>,
+    /// Per-target cooldown preventing back-to-back Caprese splat combos on the same `(guild_id, target_id)`.
+    pub caprese_target_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
     /// Ensures at most one `/caprese` Kitchen Rush runs per channel at a time.
     pub caprese_active_channels: Arc<DashSet<u64>>,
     /// Per-channel cooldown between `/caprese` Kitchen Rush rounds.
@@ -184,20 +192,19 @@ pub struct AppState {
     /// Tracks recent bot-initiated bans/unbans `(guild_id, user_id, is_ban)` so native audit-log
     /// listeners never duplicate `/ban` or `/unban` entries.
     pub recent_bot_ban_events: Arc<DashMap<(u64, u64, bool), Instant>>,
-    /// Tracks waiting-room join greeting `(channel_id, message_id, posted_at)` per user so
-    /// approval, leaves, or bans can tidy up their old waiting-room card automatically.
-    pub waiting_room_greetings: Arc<DashMap<u64, (u64, u64, Instant)>>,
-    /// Rate-limits proactive grace-window DMs when an approved member removes their pronouns.
-    pub pronoun_warning_cooldowns: Arc<DashMap<u64, Instant>>,
+    /// Tracks waiting-room join greeting `(channel_id, message_id, posted_at)` per `(guild_id, user_id)`.
+    pub waiting_room_greetings: Arc<DashMap<(u64, u64), WaitingRoomGreeting>>,
+    /// Rate-limits proactive grace-window DMs when an approved member removes their pronouns `(guild_id, user_id)`.
+    pub pronoun_warning_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
     /// Rolling 60-second human message window `(timestamp, author_id)` per channel for busy-awareness.
     pub channel_activity: Arc<DashMap<u64, VecDeque<(Instant, u64)>>>,
     /// Per-channel cooldown throttling passive 1-line celebrations in busy channels.
     pub busy_notice_cooldowns: Arc<DashMap<u64, Instant>>,
     /// Per-channel breather between `/tomato` throws while a channel is very busy.
     pub busy_tomato_channel_cooldowns: Arc<DashMap<u64, Instant>>,
-    /// Per-user cooldown for clicking `📢 Share in Chat` from private info cards.
-    pub share_cooldowns: Arc<DashMap<u64, Instant>>,
-    /// Sliding 1-hour window of Q&A vote direction flips per `(voter_id, target_type, target_id)`.
+    /// Per-`(guild_id, user_id)` cooldown for clicking `📢 Share in Chat` from private info cards.
+    pub share_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
+    /// Sliding 1-hour window of Q&A vote direction flips per `(guild_id, voter_id, target_type, target_id)`.
     pub qa_vote_flips: Arc<DashMap<QaVoteFlipKey, VecDeque<Instant>>>,
     /// Sliding 1-hour window of public DSR submissions per client key (3/hour limit).
     pub public_dsr_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
@@ -207,8 +214,8 @@ pub struct AppState {
     pub goose_activity_dedup: Arc<DashMap<(u64, u64), Instant>>,
     /// Per-channel 60-second cooldown for subtle `🪿` Goose footprint reactions.
     pub goose_footprint_cooldowns: Arc<DashMap<u64, Instant>>,
-    /// Serializes concurrent Goose rampage lifecycle ticks and force-end transitions.
-    pub goose_lifecycle_lock: Arc<Mutex<()>>,
+    /// Per-guild locks serializing concurrent Goose rampage lifecycle ticks and force-end transitions.
+    pub goose_lifecycle_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Serializes Givebutter donation reconciliation sweeps (hourly worker, webhook catch-up, manual admin runs).
     pub donation_reconcile_lock: Arc<Mutex<()>>,
     /// Serializes 1-minute scheduled announcement delivery sweeps.
@@ -253,13 +260,14 @@ impl AppState {
             http_client,
             cookie_key,
             shutdown,
-            sam_lock: Arc::new(Mutex::new(())),
+            guild_config_cache: Arc::new(DashMap::new()),
+            sam_locks: Arc::new(DashMap::new()),
             backup_lock: Arc::new(Mutex::new(())),
-            splatted_role_lock: Arc::new(Mutex::new(())),
+            splatted_role_locks: Arc::new(DashMap::new()),
             splatted_role_priority_checked: Arc::new(DashSet::new()),
             approvals_in_flight: Arc::new(DashSet::new()),
-            onboarding_reconcile_lock: Arc::new(Mutex::new(())),
-            qa_forum_reconcile_lock: Arc::new(Mutex::new(())),
+            onboarding_reconcile_locks: Arc::new(DashMap::new()),
+            qa_forum_reconcile_locks: Arc::new(DashMap::new()),
             onboarding_in_flight: Arc::new(DashSet::new()),
             xp_cooldowns: Arc::new(DashMap::new()),
             xp_reaction_cooldowns: Arc::new(DashMap::new()),
@@ -284,7 +292,7 @@ impl AppState {
             automod_spam_windows: Arc::new(DashMap::new()),
             goose_activity_dedup: Arc::new(DashMap::new()),
             goose_footprint_cooldowns: Arc::new(DashMap::new()),
-            goose_lifecycle_lock: Arc::new(Mutex::new(())),
+            goose_lifecycle_locks: Arc::new(DashMap::new()),
             donation_reconcile_lock: Arc::new(Mutex::new(())),
             scheduled_messages_lock: Arc::new(Mutex::new(())),
             birthday_announce_lock: Arc::new(Mutex::new(())),
@@ -451,16 +459,17 @@ impl AppState {
     }
 
     /// Enforce the Q&A vote direction-flip rate limit (max `VOTE_FLIPS_PER_HOUR` flips per
-    /// `(voter, target)` within a rolling 1-hour window). Records the flip when allowed.
+    /// `(guild_id, voter, target)` within a rolling 1-hour window). Records the flip when allowed.
     pub fn check_qa_vote_flip_allowed(
         &self,
+        guild_id: u64,
         voter_id: u64,
         target_type: &'static str,
         target_id: i64,
     ) -> bool {
         let now = Instant::now();
         let window = Duration::from_secs(3600);
-        let key = (voter_id, target_type, target_id);
+        let key = (guild_id, voter_id, target_type, target_id);
         ensure_bounded_deque_capacity(
             &self.qa_vote_flips,
             &key,
@@ -482,6 +491,239 @@ impl AppState {
         }
         entry.push_back(now);
         true
+    }
+
+    pub fn sam_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.sam_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn splatted_role_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.splatted_role_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn onboarding_reconcile_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.onboarding_reconcile_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn qa_forum_reconcile_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.qa_forum_reconcile_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn goose_lifecycle_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.goose_lifecycle_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Returns `true` if `guild_id` passes `ALLOWED_GUILD_IDS` (or if allowlist is empty).
+    pub fn is_guild_allowed(&self, guild_id: u64) -> bool {
+        self.config.is_guild_allowed(guild_id)
+    }
+
+    /// Resolve per-guild configuration from cache or PostgreSQL (never bleeds `.env` IDs into non-primary servers).
+    pub async fn guild_config(&self, guild_id: u64) -> Arc<ResolvedGuildConfig> {
+        let now = Instant::now();
+        if let Some(entry) = self.guild_config_cache.get(&guild_id)
+            && now.saturating_duration_since(entry.0) < GUILD_CONFIG_CACHE_TTL
+        {
+            return Arc::clone(&entry.1);
+        }
+
+        match db::guilds::load_resolved_guild_config(&self.pool, &self.config, guild_id).await {
+            Ok(resolved) => {
+                let arc = Arc::new(resolved);
+                self.guild_config_cache
+                    .insert(guild_id, (now, Arc::clone(&arc)));
+                arc
+            }
+            Err(err) => {
+                warn!(guild_id, error = %err, "Failed to load resolved guild config; falling back to safe defaults");
+                let is_env_primary = self.config.guild_id == Some(guild_id);
+                Arc::new(ResolvedGuildConfig {
+                    guild_id,
+                    guild_name: None,
+                    icon_hash: None,
+                    is_active: true,
+                    is_primary: is_env_primary,
+                    setup_completed_at: None,
+                    network_id: None,
+                    network_slug: None,
+                    network_name: None,
+                    tomato_scope_key: db::networks::guild_scope_key(guild_id),
+                    privacy_scope_key: db::networks::guild_scope_key(guild_id),
+                    share_tomato_economy: false,
+                    share_privacy_preferences: false,
+                    share_givebutter_supporters: is_env_primary,
+                    approval_enabled: false,
+                    approval_waiting_room_channel_id: if is_env_primary {
+                        self.config.approval_waiting_room_channel_id
+                    } else {
+                        None
+                    },
+                    approval_unapproved_role_id: if is_env_primary {
+                        self.config.approval_unapproved_role_id
+                    } else {
+                        None
+                    },
+                    approval_member_role_id: if is_env_primary {
+                        self.config.approval_member_role_id
+                    } else {
+                        None
+                    },
+                    pronoun_regex: if is_env_primary {
+                        self.config.pronoun_regex.clone()
+                    } else {
+                        crate::config::DEFAULT_PRONOUN_REGEX.to_string()
+                    },
+                    pronoun_format_hint: None,
+                    welcome_wagon_enabled: false,
+                    welcome_wagon_role_id: if is_env_primary {
+                        self.config.welcome_wagon_role_id
+                    } else {
+                        None
+                    },
+                    welcome_new_in_town_role_id: if is_env_primary {
+                        self.config.welcome_new_in_town_role_id
+                    } else {
+                        None
+                    },
+                    welcome_wagon_report_channel_id: if is_env_primary {
+                        self.config.welcome_wagon_report_channel_id
+                    } else {
+                        None
+                    },
+                    welcome_celebration_channel_id: None,
+                    welcome_graduation_threshold: if is_env_primary {
+                        self.config.welcome_graduation_threshold
+                    } else {
+                        50
+                    },
+                    flag_moderator_role_ids: if is_env_primary {
+                        self.config.flag_moderator_role_ids.clone()
+                    } else {
+                        std::collections::HashSet::new()
+                    },
+                    flag_notify_user_ids: if is_env_primary {
+                        self.config.flag_notify_user_ids.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    mod_log_channel_id: if is_env_primary {
+                        self.config.mod_log_channel_id
+                    } else {
+                        None
+                    },
+                    flag_alert_channel_id: if is_env_primary {
+                        self.config.flag_alert_channel_id
+                    } else {
+                        None
+                    },
+                    level_up_channel_id: None,
+                    level_up_announcements: true,
+                    level_up_overflow_only: false,
+                    sam_excluded_channel_ids: std::collections::HashSet::new(),
+                    sam_excluded_category_ids: std::collections::HashSet::new(),
+                    sam_report_channel_id: None,
+                    sam_digest_cadence: "off".to_string(),
+                    xp_excluded_channel_ids: std::collections::HashSet::new(),
+                    xp_excluded_category_ids: std::collections::HashSet::new(),
+                    tomato_splatted_role_id: None,
+                    tomato_splatted_role_disabled: false,
+                    busy_mode: "balanced".to_string(),
+                    busy_exempt_channel_ids: std::collections::HashSet::new(),
+                    busy_exempt_category_ids: std::collections::HashSet::new(),
+                })
+            }
+        }
+    }
+
+    pub fn invalidate_guild_config(&self, guild_id: u64) {
+        self.guild_config_cache.remove(&guild_id);
+    }
+
+    pub fn invalidate_all_guild_configs(&self) {
+        self.guild_config_cache.clear();
+    }
+
+    pub async fn tomato_scope_key(&self, guild_id: u64) -> String {
+        self.guild_config(guild_id).await.tomato_scope_key.clone()
+    }
+
+    pub async fn privacy_scope_key(&self, guild_id: u64) -> String {
+        self.guild_config(guild_id).await.privacy_scope_key.clone()
+    }
+
+    pub async fn is_privacy_restricted(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        restriction_type: &str,
+    ) -> bool {
+        let scope_key = self.privacy_scope_key(guild_id).await;
+        db::privacy::is_restricted_fail_closed(&self.pool, &scope_key, user_id, restriction_type)
+            .await
+    }
+
+    /// Resolve the primary guild ID (DB `guilds.is_primary` -> `.env` `PRIMARY_GUILD_ID`/`GUILD_ID` -> first active guild).
+    pub async fn primary_guild_id(&self) -> Option<u64> {
+        if let Ok(Some(gid)) = db::guilds::get_primary_guild_id(&self.pool).await
+            && self.is_guild_allowed(gid)
+        {
+            return Some(gid);
+        }
+        if let Some(gid) = self.config.guild_id {
+            return Some(gid);
+        }
+        self.active_guild_ids().await.into_iter().next()
+    }
+
+    /// List all currently active & allowed guild IDs (union of live Discord cache + active DB guilds + `.env` primary),
+    /// ordered with the primary guild first.
+    pub async fn active_guild_ids(&self) -> Vec<u64> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+
+        if let Ok(Some(primary)) = db::guilds::get_primary_guild_id(&self.pool).await
+            && self.is_guild_allowed(primary)
+            && seen.insert(primary)
+        {
+            out.push(primary);
+        }
+        if let Some(env_gid) = self.config.guild_id
+            && self.is_guild_allowed(env_gid)
+            && seen.insert(env_gid)
+        {
+            out.push(env_gid);
+        }
+        if let Some(handle) = self.discord_handle().await {
+            for gid in handle.cache.guilds() {
+                let raw = gid.get();
+                if self.is_guild_allowed(raw) && seen.insert(raw) {
+                    out.push(raw);
+                }
+            }
+        }
+        if let Ok(db_ids) = db::guilds::list_active_guild_ids(&self.pool).await {
+            for raw in db_ids {
+                if self.is_guild_allowed(raw) && seen.insert(raw) {
+                    out.push(raw);
+                }
+            }
+        }
+        out
     }
 
     /// Clone the active Discord handle while dropping the `RwLockReadGuard` immediately.

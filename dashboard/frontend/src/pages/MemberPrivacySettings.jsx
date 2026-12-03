@@ -1,16 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowDownTrayIcon,
   CheckCircleIcon,
   ExclamationTriangleIcon,
+  GlobeAltIcon,
   LockClosedIcon,
   ShieldCheckIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch, apiUrl } from '../api';
+import { apiDownload, apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
 import { BrandBadge } from '../components/BrandLogo';
+import MemberServerPicker from '../components/MemberServerPicker';
 
 const AUTH_ERROR_MESSAGES = {
   cancelled: 'Discord sign-in was cancelled.',
@@ -27,6 +29,8 @@ function formatStepBreakdown(steps, actions) {
 
 export default function MemberPrivacySettings() {
   const toast = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedGuildId = searchParams.get('guild_id') || null;
   const [loading, setLoading] = useState(true);
   const [member, setMember] = useState(null);
   const [state, setState] = useState(null);
@@ -36,6 +40,17 @@ export default function MemberPrivacySettings() {
   const [error, setError] = useState(null);
   const [authErrorParam] = useState(() =>
     new URLSearchParams(window.location.search).get('auth_error')
+  );
+
+  const handleSelectGuild = useCallback(
+    (gid, _guild, opts = {}) => {
+      const next = new URLSearchParams(searchParams);
+      if (gid) next.set('guild_id', gid);
+      else next.delete('guild_id');
+      setSearchParams(next, { replace: Boolean(opts.replace) });
+      setErasurePreview(null);
+    },
+    [searchParams, setSearchParams]
   );
 
   useEffect(() => {
@@ -77,10 +92,14 @@ export default function MemberPrivacySettings() {
       setError(null);
     }
     try {
-      const me = await apiFetch('/api/member/me', { suppressUnauthorized: true });
+      const me = await apiFetch('/api/member/me', {
+        suppressUnauthorized: true,
+        guildId: selectedGuildId,
+      });
       setMember(me);
       const privacyState = await apiFetch('/api/member/privacy/state', {
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
       });
       setState(privacyState);
       setError(null);
@@ -97,7 +116,7 @@ export default function MemberPrivacySettings() {
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [toast]);
+  }, [selectedGuildId, toast]);
 
   useEffect(() => {
     document.title = 'My Privacy Settings · WLM Community';
@@ -112,12 +131,14 @@ export default function MemberPrivacySettings() {
         await apiFetch(`/api/member/privacy/restrictions/${encodeURIComponent(option.key)}`, {
           method: 'DELETE',
           suppressUnauthorized: true,
+          guildId: selectedGuildId,
         });
         toast.success(`Resumed ${option.label}.`);
       } else {
         await apiFetch('/api/member/privacy/restrictions', {
           method: 'POST',
           suppressUnauthorized: true,
+          guildId: selectedGuildId,
           body: JSON.stringify({ restriction_type: option.key }),
         });
         toast.success(`Paused ${option.label}.`);
@@ -138,12 +159,14 @@ export default function MemberPrivacySettings() {
         await apiFetch(`/api/member/privacy/consents/${encodeURIComponent(option.key)}`, {
           method: 'DELETE',
           suppressUnauthorized: true,
+          guildId: selectedGuildId,
         });
         toast.success(`Revoked ${option.label}.`);
       } else {
         await apiFetch('/api/member/privacy/consents', {
           method: 'POST',
           suppressUnauthorized: true,
+          guildId: selectedGuildId,
           body: JSON.stringify({ consent_type: option.key }),
         });
         toast.success(`Enabled ${option.label}.`);
@@ -163,6 +186,7 @@ export default function MemberPrivacySettings() {
       const filename = await apiDownload(`/api/member/privacy/export?format=${format}`, {
         filenameFallback: `wlm-my-data.${format}`,
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
       });
       toast.success(`Downloaded ${filename}.`);
     } catch (err) {
@@ -179,6 +203,7 @@ export default function MemberPrivacySettings() {
       const res = await apiFetch('/api/member/privacy/delete', {
         method: 'POST',
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
         body: JSON.stringify({ confirm: false }),
       });
       setErasurePreview(res.summary);
@@ -196,6 +221,7 @@ export default function MemberPrivacySettings() {
       const res = await apiFetch('/api/member/privacy/delete', {
         method: 'POST',
         suppressUnauthorized: true,
+        guildId: selectedGuildId,
         body: JSON.stringify({ confirm: true }),
       });
       setErasureDone(res.summary);
@@ -233,17 +259,23 @@ export default function MemberPrivacySettings() {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
           <div className="flex items-center gap-4">
-            <Link to="/profile" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/profile', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               My Profile
             </Link>
             <Link to="/legal/privacy" className="text-indigo-300 hover:text-indigo-200">
               Privacy Policy
             </Link>
-            <Link to="/privacy/request" className="text-indigo-300 hover:text-indigo-200">
+            <Link to={withGuildQuery('/privacy/request', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
               No-Login Request Form
             </Link>
           </div>
         </div>
+
+        <MemberServerPicker
+          enabled={Boolean(member)}
+          selectedGuildId={selectedGuildId}
+          onSelectGuild={handleSelectGuild}
+        />
 
         <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
@@ -308,13 +340,17 @@ export default function MemberPrivacySettings() {
               </p>
               <div className="flex flex-wrap justify-center gap-3 pt-1">
                 <a
-                  href={apiUrl('/api/auth/login?mode=member&return_to=/privacy')}
+                  href={apiUrl(
+                    `/api/auth/login?mode=member&return_to=${encodeURIComponent(
+                      withGuildQuery('/privacy', selectedGuildId)
+                    )}`
+                  )}
                   className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white transition"
                 >
                   Sign in with Discord
                 </a>
                 <Link
-                  to="/privacy/request"
+                  to={withGuildQuery('/privacy/request', selectedGuildId)}
                   className="inline-flex items-center justify-center rounded-lg bg-gray-700 hover:bg-gray-600 px-5 py-2.5 text-sm font-semibold text-gray-100 transition"
                 >
                   No Longer in Server? Use No-Login Form
@@ -324,6 +360,16 @@ export default function MemberPrivacySettings() {
           ) : (
             state && (
               <div className="space-y-8">
+                {state.privacy_scope_shared && (
+                  <div className="rounded-xl bg-indigo-950/60 border border-indigo-500/40 px-4 py-3 text-xs text-indigo-100 flex items-start gap-2.5">
+                    <GlobeAltIcon className="h-4 w-4 text-indigo-300 shrink-0 mt-0.5" />
+                    <p>
+                      <strong>Community Network Privacy:</strong> Your feature opt-outs and consents
+                      apply automatically across all servers in the{' '}
+                      <strong>{state.network_name || 'connected'}</strong> Community Network.
+                    </p>
+                  </div>
+                )}
                 {/* Opt-Outs / Processing Restrictions */}
                 <section className="space-y-3">
                   <div>

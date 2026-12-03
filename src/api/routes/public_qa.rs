@@ -10,7 +10,7 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serenity::model::id::GuildId;
 
-use crate::api::auth::{ApiError, OptionalPublicQaActor, PublicQaActor};
+use crate::api::auth::{ApiError, OptionalPublicQaActor, PublicQaActor, RequiredGuild};
 use crate::bot::qa::{
     notify_author_answer_accepted, post_answer_mod_alert, post_question_mod_alert,
     resolve_public_author_label, sync_question_forum_post, sync_question_forum_post_debounced,
@@ -34,12 +34,12 @@ fn map_qa_error(err: QaError) -> ApiError {
     }
 }
 
-fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
-    state.config.guild_id.ok_or_else(|| {
+fn require_actor_guild_id(actor: &PublicQaActor) -> Result<u64, ApiError> {
+    actor.guild_id.ok_or_else(|| {
         ApiError::with_code(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "guild_not_configured",
-            "GUILD_ID is not configured.",
+            StatusCode::BAD_REQUEST,
+            "guild_required",
+            "No Discord server is selected or configured for this request.",
         )
     })
 }
@@ -63,10 +63,14 @@ async fn require_public_qa_enabled(
 
 async fn require_active_qa_member(
     state: &AppState,
+    guild_id: u64,
     actor: &PublicQaActor,
 ) -> Result<u64, ApiError> {
     let uid = require_active_member(actor)?;
-    if crate::db::privacy::is_restricted_fail_closed(&state.pool, uid, "qa_participation").await {
+    if state
+        .is_privacy_restricted(guild_id, uid, "qa_participation")
+        .await
+    {
         return Err(ApiError::with_code(
             StatusCode::FORBIDDEN,
             "privacy_restricted",
@@ -492,8 +496,10 @@ fn to_my_question_dto(q: QaQuestionRow, tags: Vec<QaTagRow>) -> MyQaQuestionDto 
 
 // ── Public Read Endpoints (Unauthenticated) ─────────────────────────────────
 
-pub async fn get_public_qa_meta(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+pub async fn get_public_qa_meta(
+    RequiredGuild(guild_id): RequiredGuild,
+    State(state): State<AppState>,
+) -> Result<Response, ApiError> {
     let cfg = qa::get_settings(&state.pool, guild_id)
         .await
         .map_err(map_qa_error)?;
@@ -551,9 +557,9 @@ pub async fn get_public_qa_meta(State(state): State<AppState>) -> Result<Respons
 }
 
 pub async fn list_public_qa_categories(
+    RequiredGuild(guild_id): RequiredGuild,
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
-    let guild_id = require_guild_id(&state)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
     let categories: Vec<PublicQaCategoryDto> = qa::list_public_categories(&state.pool, guild_id)
         .await
@@ -567,8 +573,10 @@ pub async fn list_public_qa_categories(
     ))
 }
 
-pub async fn list_public_qa_tags(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+pub async fn list_public_qa_tags(
+    RequiredGuild(guild_id): RequiredGuild,
+    State(state): State<AppState>,
+) -> Result<Response, ApiError> {
     let _ = require_public_qa_enabled(&state, guild_id).await?;
     let tags: Vec<PublicQaTagDto> = qa::list_public_tags(&state.pool, guild_id)
         .await
@@ -583,11 +591,11 @@ pub async fn list_public_qa_tags(State(state): State<AppState>) -> Result<Respon
 }
 
 pub async fn list_public_qa_questions(
+    RequiredGuild(guild_id): RequiredGuild,
     OptionalPublicQaActor(actor): OptionalPublicQaActor,
     State(state): State<AppState>,
     Query(query): Query<PublicQaListQuery>,
 ) -> Result<Response, ApiError> {
-    let guild_id = require_guild_id(&state)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
 
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
@@ -702,13 +710,13 @@ pub async fn list_public_qa_questions(
 }
 
 pub async fn get_public_qa_question_detail(
+    RequiredGuild(guild_id): RequiredGuild,
     OptionalPublicQaActor(actor): OptionalPublicQaActor,
     State(state): State<AppState>,
     Path(question_id): Path<i64>,
     Query(query): Query<PublicQaDetailQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let guild_id = require_guild_id(&state)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
 
     let mut row = qa::get_question(&state.pool, guild_id, question_id)
@@ -821,7 +829,7 @@ pub async fn list_my_qa_questions(
     State(state): State<AppState>,
     Query(query): Query<MyQaListQuery>,
 ) -> Result<Json<MyQaQuestionsListResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = require_actor_guild_id(&actor)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
     if actor.user_id == 0 {
         return Err(ApiError::with_code(
@@ -881,9 +889,9 @@ pub async fn create_public_qa_question(
     State(state): State<AppState>,
     Json(payload): Json<PublicAskQuestionRequest>,
 ) -> Result<(StatusCode, Json<MyQaQuestionDto>), ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = require_actor_guild_id(&actor)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let author_id = require_active_qa_member(&state, &actor).await?;
+    let author_id = require_active_qa_member(&state, guild_id, &actor).await?;
 
     let created = qa::ask_question(
         &state.pool,
@@ -924,9 +932,9 @@ pub async fn edit_public_qa_question(
     Path(question_id): Path<i64>,
     Json(payload): Json<PublicEditQuestionRequest>,
 ) -> Result<Json<MyQaQuestionDto>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = require_actor_guild_id(&actor)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let author_id = require_active_qa_member(&state, &actor).await?;
+    let author_id = require_active_qa_member(&state, guild_id, &actor).await?;
 
     let (updated, returned_to_pending) = qa::edit_question(
         &state.pool,
@@ -976,9 +984,9 @@ pub async fn create_public_qa_answer(
     Path(question_id): Path<i64>,
     Json(payload): Json<PublicSubmitAnswerRequest>,
 ) -> Result<(StatusCode, Json<PublicQaAnswerSubmittedResponse>), ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = require_actor_guild_id(&actor)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let author_id = require_active_qa_member(&state, &actor).await?;
+    let author_id = require_active_qa_member(&state, guild_id, &actor).await?;
 
     let answer = qa::submit_answer(
         &state.pool,
@@ -1023,9 +1031,9 @@ pub async fn accept_public_qa_answer(
     State(state): State<AppState>,
     Path((question_id, answer_id)): Path<(i64, i64)>,
 ) -> Result<Json<PublicQaAcceptResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = require_actor_guild_id(&actor)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let actor_id = require_active_qa_member(&state, &actor).await?;
+    let actor_id = require_active_qa_member(&state, guild_id, &actor).await?;
 
     let accepted = qa::accept_answer(&state.pool, guild_id, question_id, answer_id, actor_id)
         .await
@@ -1057,9 +1065,9 @@ pub async fn vote_public_qa(
     State(state): State<AppState>,
     Json(payload): Json<PublicVoteRequest>,
 ) -> Result<Json<PublicQaVoteResponse>, ApiError> {
-    let guild_id = require_guild_id(&state)?;
+    let guild_id = require_actor_guild_id(&actor)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
-    let voter_id = require_active_qa_member(&state, &actor).await?;
+    let voter_id = require_active_qa_member(&state, guild_id, &actor).await?;
 
     let target_type = match payload.target_type.trim().to_ascii_lowercase().as_str() {
         "question" => VoteTarget::Question,
@@ -1080,7 +1088,14 @@ pub async fn vote_public_qa(
         target_type,
         payload.target_id,
         payload.value,
-        || state.check_qa_vote_flip_allowed(voter_id, target_type.as_str(), payload.target_id),
+        || {
+            state.check_qa_vote_flip_allowed(
+                guild_id,
+                voter_id,
+                target_type.as_str(),
+                payload.target_id,
+            )
+        },
     )
     .await
     .map_err(map_qa_error)?;
