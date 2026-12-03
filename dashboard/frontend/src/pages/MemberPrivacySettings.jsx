@@ -223,6 +223,9 @@ export default function MemberPrivacySettings() {
       <div className="max-w-3xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
           <div className="flex items-center gap-4">
+            <Link to="/profile" className="text-indigo-300 hover:text-indigo-200">
+              My Profile
+            </Link>
             <Link to="/legal/privacy" className="text-indigo-300 hover:text-indigo-200">
               Privacy Policy
             </Link>

@@ -363,6 +363,60 @@ function MemberDossierDrawer({ user }) {
                       </div>
                     )}
 
+                    {dossier.community_profile && (
+                      <section className="rounded-xl bg-gray-900/80 border border-indigo-500/30 p-3.5 space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="font-semibold uppercase tracking-wider text-indigo-300">
+                            Community Profile
+                          </h3>
+                          {dossier.community_profile.pronouns && (
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-950/70 text-indigo-200 border border-indigo-700/60">
+                              {dossier.community_profile.pronouns}
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-2 gap-2 text-gray-300">
+                          <div>
+                            <span className="text-gray-500">Name:</span>{' '}
+                            <span className="text-white font-medium">
+                              {dossier.community_profile.display_name}
+                            </span>
+                          </div>
+                          {dossier.community_profile.birthday_month &&
+                            dossier.community_profile.birthday_day && (
+                              <div>
+                                <span className="text-gray-500">Birthday:</span>{' '}
+                                <span className="text-amber-200 font-medium">
+                                  {String(dossier.community_profile.birthday_month).padStart(
+                                    2,
+                                    '0'
+                                  )}
+                                  /
+                                  {String(dossier.community_profile.birthday_day).padStart(2, '0')}
+                                </span>
+                              </div>
+                            )}
+                          {dossier.community_profile.location && (
+                            <div>
+                              <span className="text-gray-500">Location:</span>{' '}
+                              {dossier.community_profile.location}
+                            </div>
+                          )}
+                          {dossier.community_profile.timezone && (
+                            <div>
+                              <span className="text-gray-500">Timezone:</span>{' '}
+                              <code>{dossier.community_profile.timezone}</code>
+                            </div>
+                          )}
+                        </div>
+                        {dossier.community_profile.bio && (
+                          <p className="text-gray-300 pt-1 border-t border-gray-800 whitespace-pre-wrap break-words">
+                            {dossier.community_profile.bio}
+                          </p>
+                        )}
+                      </section>
+                    )}
+
                     <section>
                       <div className="flex items-center justify-between mb-2">
                         <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">

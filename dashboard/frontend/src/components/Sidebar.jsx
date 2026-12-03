@@ -6,6 +6,7 @@ import {
   InboxStackIcon,
   LightBulbIcon,
   LockClosedIcon,
+  MegaphoneIcon,
   UserGroupIcon,
   UsersIcon,
   ChartBarIcon,
@@ -56,6 +57,12 @@ const navigation = [
     href: '/roles-permissions',
     icon: TableCellsIcon,
     allowed: () => true,
+  },
+  {
+    name: 'Announcements & Profiles',
+    href: '/announcements',
+    icon: MegaphoneIcon,
+    allowed: (c) => Boolean(c && (c.is_admin || c.is_moderator)),
   },
   {
     name: 'Supporters & Donations',

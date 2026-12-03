@@ -283,6 +283,21 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                 FROM donor_member_links WHERE member_id = $1 ORDER BY updated_at DESC
             ) t",
         ),
+        (
+            "member_profiles",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, display_name, pronouns, bio, location,
+                       timezone, birthday_month, birthday_day, avatar_url, created_at, updated_at
+                FROM member_profiles WHERE user_id = $1 ORDER BY updated_at DESC
+            ) t",
+        ),
+        (
+            "birthday_announcements",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, announced_date, announced_at
+                FROM birthday_announcement_log WHERE user_id = $1 ORDER BY announced_date DESC
+            ) t",
+        ),
     ];
 
     for &(name, sql) in queries {

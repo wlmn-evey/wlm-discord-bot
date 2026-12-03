@@ -1,0 +1,710 @@
+use std::collections::HashSet;
+
+use axum::Json;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use chrono::Utc;
+use poise::serenity_prelude as serenity;
+use serde::{Deserialize, Serialize};
+use serenity::{ChannelId, ChannelType, GuildId, Permissions};
+use tracing::info;
+
+use crate::api::auth::{AdminAuth, ApiError, MemberAuth, ModeratorAuth};
+use crate::bot::announcements::{
+    BirthdaySweepSummary, JOB_BIRTHDAY_ANNOUNCEMENTS, JOB_SCHEDULED_MESSAGES,
+    run_birthday_announcements_sweep,
+};
+use crate::db;
+use crate::db::announcements::{
+    AnnouncementError, ProfileBirthdaySettingsRow, ScheduledCounts, ScheduledMessageInput,
+    ScheduledMessageRow, ScheduledStatusFilter, UpdateProfileBirthdaySettings,
+};
+use crate::db::profiles::{
+    MemberProfileListItem, MemberProfileRow, ProfileError, UpsertMemberProfileInput,
+};
+use crate::serde_snowflake::{from_db_id, parse_snowflake};
+use crate::state::AppState;
+
+use super::entities::resolve_guild_entities;
+use super::{internal_db_error, parse_optional_snowflake};
+
+fn map_announcement_err(context: &str, err: AnnouncementError) -> ApiError {
+    match err {
+        AnnouncementError::Validation(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),
+        AnnouncementError::NotFound(msg) => ApiError::new(StatusCode::NOT_FOUND, msg),
+        AnnouncementError::Conflict(msg) => ApiError::new(StatusCode::CONFLICT, msg),
+        AnnouncementError::Database(msg) => internal_db_error(context, msg),
+    }
+}
+
+fn map_profile_err(context: &str, err: ProfileError) -> ApiError {
+    match err {
+        ProfileError::Validation(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),
+        ProfileError::NotFound(msg) => ApiError::new(StatusCode::NOT_FOUND, msg),
+        ProfileError::Database(msg) => internal_db_error(context, msg),
+    }
+}
+
+fn require_guild_id(state: &AppState) -> Result<u64, ApiError> {
+    state
+        .config
+        .guild_id
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "GUILD_ID is not configured."))
+}
+
+async fn validate_guild_text_channel(
+    state: &AppState,
+    guild_id: u64,
+    channel_id: u64,
+    label: &str,
+) -> Result<(), ApiError> {
+    let Some(handle) = state.discord_handle().await else {
+        return Ok(());
+    };
+    let bot_id = handle.cache.current_user().id;
+    let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) else {
+        return Ok(());
+    };
+    let cid = ChannelId::new(channel_id);
+    let Some(ch) = guild.viewable_channels.get(&cid) else {
+        let msg = if guild.obfuscated_channels.contains_key(&cid) {
+            format!(
+                "The bot cannot view {label} (`{channel_id}`). Grant View Channel permission first."
+            )
+        } else {
+            format!("{label} (`{channel_id}`) was not found in this Discord server.")
+        };
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
+    };
+    if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{label} (`#{}`) must be a Text or Announcement channel.",
+                ch.base.name
+            ),
+        ));
+    }
+    if let Some(bm) = guild.members.get(&bot_id) {
+        let perms = guild.user_permissions_in(ch, bm);
+        if !perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "The bot needs View Channel and Send Messages in `#{}` before posting there.",
+                    ch.base.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ── Scheduled Announcements & Birthday Settings (Admin) ──────────────────────
+
+#[derive(Debug, Serialize)]
+pub struct AnnouncementSettingsResponse {
+    pub settings: ProfileBirthdaySettingsRow,
+    pub scheduled_counts: ScheduledCounts,
+    pub total_profiles: i64,
+    pub profiles_with_birthday: i64,
+    pub last_scheduled_sweep: Option<String>,
+    pub last_birthday_sweep: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAnnouncementSettingsRequest {
+    pub scheduled_announcements_enabled: bool,
+    pub birthday_announcements_enabled: bool,
+    pub birthday_channel_id: Option<String>,
+    pub guild_timezone: String,
+    pub birthday_announce_hour: i64,
+    pub birthday_message_template: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ScheduledListQuery {
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScheduledMessageDto {
+    pub id: i64,
+    pub guild_id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub content: String,
+    pub mention_mode: String,
+    pub status: &'static str,
+    pub scheduled_at: String,
+    pub created_by: String,
+    pub created_by_name: String,
+    pub posted_at: Option<String>,
+    pub posted_message_id: Option<String>,
+    pub failed_at: Option<String>,
+    pub failure_reason: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PaginationDto {
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScheduledMessagesListResponse {
+    pub data: Vec<ScheduledMessageDto>,
+    pub counts: ScheduledCounts,
+    pub pagination: PaginationDto,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateScheduledMessageRequest {
+    pub channel_id: String,
+    pub content: String,
+    pub scheduled_at: String,
+    pub mention_mode: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScheduledMessageMutationResponse {
+    pub message: ScheduledMessageDto,
+}
+
+async fn enrich_scheduled_rows(
+    state: &AppState,
+    rows: Vec<ScheduledMessageRow>,
+) -> Vec<ScheduledMessageDto> {
+    let user_ids: HashSet<u64> = rows
+        .iter()
+        .filter_map(|r| from_db_id(r.created_by).map(|nz| nz.get()))
+        .collect();
+    let channel_ids: HashSet<u64> = rows
+        .iter()
+        .filter_map(|r| from_db_id(r.channel_id).map(|nz| nz.get()))
+        .collect();
+    let entities = resolve_guild_entities(state, &user_ids, &channel_ids).await;
+
+    rows.into_iter()
+        .map(|row| {
+            let status = row.status();
+            let channel_name = entities.channel_name(row.channel_id);
+            let created_by_name = if row.created_by == 0 {
+                "Staff Admin".to_string()
+            } else {
+                entities.user_name(row.created_by)
+            };
+            ScheduledMessageDto {
+                id: row.id,
+                guild_id: row.guild_id.to_string(),
+                channel_id: row.channel_id.to_string(),
+                channel_name,
+                content: row.content,
+                mention_mode: row.mention_mode,
+                status,
+                scheduled_at: row.scheduled_at,
+                created_by: row.created_by.to_string(),
+                created_by_name,
+                posted_at: row.posted_at,
+                posted_message_id: row.posted_message_id.map(|id| id.to_string()),
+                failed_at: row.failed_at,
+                failure_reason: row.failure_reason,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            }
+        })
+        .collect()
+}
+
+pub async fn get_announcement_settings(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<AnnouncementSettingsResponse>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let settings = db::announcements::get_settings(&state.pool, gid)
+        .await
+        .map_err(|e| map_announcement_err("get_announcement_settings", e))?;
+    let scheduled_counts = db::announcements::count_by_status(&state.pool, gid)
+        .await
+        .unwrap_or_default();
+    let (total_profiles, profiles_with_birthday) =
+        db::profiles::count_profiles_summary(&state.pool, gid)
+            .await
+            .unwrap_or((0, 0));
+    let last_scheduled_sweep = db::jobs::get_last_run(&state.pool, JOB_SCHEDULED_MESSAGES)
+        .await
+        .ok()
+        .flatten()
+        .map(|dt| dt.to_rfc3339());
+    let last_birthday_sweep = db::jobs::get_last_run(&state.pool, JOB_BIRTHDAY_ANNOUNCEMENTS)
+        .await
+        .ok()
+        .flatten()
+        .map(|dt| dt.to_rfc3339());
+
+    Ok(Json(AnnouncementSettingsResponse {
+        settings,
+        scheduled_counts,
+        total_profiles,
+        profiles_with_birthday,
+        last_scheduled_sweep,
+        last_birthday_sweep,
+    }))
+}
+
+pub async fn update_announcement_settings(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Json(payload): Json<UpdateAnnouncementSettingsRequest>,
+) -> Result<Json<AnnouncementSettingsResponse>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let birthday_channel_id = parse_optional_snowflake(
+        payload.birthday_channel_id.as_deref(),
+        "Birthday announcement channel ID",
+    )?;
+    if let Some(cid) = birthday_channel_id {
+        validate_guild_text_channel(&state, gid, cid, "Birthday announcement channel").await?;
+    }
+
+    let settings = db::announcements::upsert_settings(
+        &state.pool,
+        gid,
+        &UpdateProfileBirthdaySettings {
+            scheduled_announcements_enabled: payload.scheduled_announcements_enabled,
+            birthday_announcements_enabled: payload.birthday_announcements_enabled,
+            birthday_channel_id,
+            guild_timezone: payload.guild_timezone,
+            birthday_announce_hour: payload.birthday_announce_hour,
+            birthday_message_template: payload.birthday_message_template,
+        },
+    )
+    .await
+    .map_err(|e| map_announcement_err("upsert_announcement_settings", e))?;
+
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let _ = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "config_updated",
+        None,
+        birthday_channel_id,
+        staff_uid,
+        &format!(
+            "Updated scheduled announcements & birthday settings (scheduled={}, birthdays={}, tz={}, hour={})",
+            settings.scheduled_announcements_enabled,
+            settings.birthday_announcements_enabled,
+            settings.guild_timezone,
+            settings.birthday_announce_hour
+        ),
+    )
+    .await;
+
+    get_announcement_settings(AdminAuth(staff), State(state)).await
+}
+
+pub async fn list_scheduled_messages_api(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(query): Query<ScheduledListQuery>,
+) -> Result<Json<ScheduledMessagesListResponse>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let limit = query.limit.unwrap_or(25).clamp(1, 100);
+    let offset = query.offset.unwrap_or(0).clamp(0, 100_000);
+    let filter = ScheduledStatusFilter::from_raw(query.status.as_deref());
+
+    let (rows, total) =
+        db::announcements::list_scheduled_messages(&state.pool, gid, filter, limit, offset)
+            .await
+            .map_err(|e| map_announcement_err("list_scheduled_messages", e))?;
+    let counts = db::announcements::count_by_status(&state.pool, gid)
+        .await
+        .unwrap_or_default();
+    let data = enrich_scheduled_rows(&state, rows).await;
+    let has_more = offset.saturating_add(data.len() as i64) < total;
+
+    Ok(Json(ScheduledMessagesListResponse {
+        data,
+        counts,
+        pagination: PaginationDto {
+            total,
+            limit,
+            offset,
+            has_more,
+        },
+    }))
+}
+
+pub async fn create_scheduled_message_api(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    Json(payload): Json<CreateScheduledMessageRequest>,
+) -> Result<(StatusCode, Json<ScheduledMessageMutationResponse>), ApiError> {
+    let gid = require_guild_id(&state)?;
+    let channel_nz = parse_snowflake(&payload.channel_id).map_err(|msg| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid channel_id: {msg}"),
+        )
+    })?;
+    validate_guild_text_channel(&state, gid, channel_nz.get(), "Target channel").await?;
+
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let row = db::announcements::create_scheduled_message(
+        &state.pool,
+        gid,
+        staff_uid,
+        &ScheduledMessageInput {
+            channel_id: channel_nz.get(),
+            content: &payload.content,
+            mention_mode: payload.mention_mode.as_deref(),
+            scheduled_at_iso: &payload.scheduled_at,
+        },
+        Utc::now(),
+    )
+    .await
+    .map_err(|e| map_announcement_err("create_scheduled_message", e))?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "scheduled_message_created",
+        None,
+        Some(channel_nz.get()),
+        staff_uid,
+        &format!(
+            "Scheduled announcement #{} for {} in <#{}>",
+            row.id,
+            row.scheduled_at,
+            channel_nz.get()
+        ),
+    )
+    .await;
+
+    info!(
+        scheduled_id = row.id,
+        channel_id = channel_nz.get(),
+        scheduled_at = %row.scheduled_at,
+        by = %staff.username,
+        "Scheduled new Discord announcement"
+    );
+
+    let enriched = enrich_scheduled_rows(&state, vec![row])
+        .await
+        .into_iter()
+        .next()
+        .ok_or_else(|| internal_db_error("enrich_scheduled_message", "missing row"))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ScheduledMessageMutationResponse { message: enriched }),
+    ))
+}
+
+pub async fn update_scheduled_message_api(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Json(payload): Json<CreateScheduledMessageRequest>,
+) -> Result<Json<ScheduledMessageMutationResponse>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let channel_nz = parse_snowflake(&payload.channel_id).map_err(|msg| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid channel_id: {msg}"),
+        )
+    })?;
+    validate_guild_text_channel(&state, gid, channel_nz.get(), "Target channel").await?;
+
+    let row = db::announcements::update_pending_scheduled_message(
+        &state.pool,
+        gid,
+        id,
+        &ScheduledMessageInput {
+            channel_id: channel_nz.get(),
+            content: &payload.content,
+            mention_mode: payload.mention_mode.as_deref(),
+            scheduled_at_iso: &payload.scheduled_at,
+        },
+        Utc::now(),
+    )
+    .await
+    .map_err(|e| map_announcement_err("update_scheduled_message", e))?;
+
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let _ = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "scheduled_message_updated",
+        None,
+        Some(channel_nz.get()),
+        staff_uid,
+        &format!(
+            "Updated scheduled announcement #{} (new time: {})",
+            row.id, row.scheduled_at
+        ),
+    )
+    .await;
+
+    let enriched = enrich_scheduled_rows(&state, vec![row])
+        .await
+        .into_iter()
+        .next()
+        .ok_or_else(|| internal_db_error("enrich_scheduled_message", "missing row"))?;
+
+    Ok(Json(ScheduledMessageMutationResponse { message: enriched }))
+}
+
+pub async fn cancel_scheduled_message_api(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let deleted = db::announcements::cancel_scheduled_message(&state.pool, gid, id)
+        .await
+        .map_err(|e| map_announcement_err("cancel_scheduled_message", e))?;
+
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let _ = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "scheduled_message_cancelled",
+        None,
+        from_db_id(deleted.channel_id).map(|nz| nz.get()),
+        staff_uid,
+        &format!("Cancelled scheduled announcement #{}", deleted.id),
+    )
+    .await;
+
+    Ok(Json(serde_json::json!({
+        "cancelled": true,
+        "id": deleted.id,
+    })))
+}
+
+pub async fn run_birthdays_now_api(
+    AdminAuth(staff): AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<BirthdaySweepSummary>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let summary = run_birthday_announcements_sweep(&state, true)
+        .await
+        .map_err(|msg| {
+            let status = if msg.contains("offline") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            ApiError::new(status, msg)
+        })?;
+
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let _ = db::moderation::record_action(
+        &state.pool,
+        gid,
+        "birthday_sweep_manual",
+        None,
+        None,
+        staff_uid,
+        &format!(
+            "Triggered birthday check for {} ({}): announced {} of {} eligible",
+            summary.local_date, summary.timezone, summary.announced_count, summary.eligible_count
+        ),
+    )
+    .await;
+
+    Ok(Json(summary))
+}
+
+// ── Member Self-Service Profile API (Tier 1 — MemberAuth) ────────────────────
+
+#[derive(Debug, Serialize)]
+pub struct MemberProfileSelfResponse {
+    pub profile: Option<MemberProfileRow>,
+    pub birthday_opted_out: bool,
+    pub birthday_announcements_enabled: bool,
+    pub guild_timezone: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertMemberProfileRequest {
+    pub display_name: String,
+    pub pronouns: Option<String>,
+    pub bio: Option<String>,
+    pub location: Option<String>,
+    pub timezone: Option<String>,
+    pub birthday_month: Option<i16>,
+    pub birthday_day: Option<i16>,
+    pub avatar_url: Option<String>,
+}
+
+pub async fn get_my_profile(
+    MemberAuth(member): MemberAuth,
+    State(state): State<AppState>,
+) -> Result<Json<MemberProfileSelfResponse>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let uid = parse_snowflake(&member.user_id)
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?
+        .get();
+
+    let profile = db::profiles::get_profile(&state.pool, gid, uid)
+        .await
+        .map_err(|e| map_profile_err("get_my_profile", e))?;
+    let birthday_opted_out = db::privacy::is_restricted(&state.pool, uid, "birthday_announcements")
+        .await
+        .unwrap_or(false);
+    let settings = db::announcements::get_settings(&state.pool, gid)
+        .await
+        .unwrap_or_else(|_| ProfileBirthdaySettingsRow::defaults_for(gid));
+
+    Ok(Json(MemberProfileSelfResponse {
+        profile,
+        birthday_opted_out,
+        birthday_announcements_enabled: settings.birthday_announcements_enabled,
+        guild_timezone: settings.guild_timezone,
+    }))
+}
+
+pub async fn upsert_my_profile(
+    MemberAuth(member): MemberAuth,
+    State(state): State<AppState>,
+    Json(payload): Json<UpsertMemberProfileRequest>,
+) -> Result<Json<MemberProfileSelfResponse>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let uid = parse_snowflake(&member.user_id)
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?
+        .get();
+
+    let saved = db::profiles::upsert_profile(
+        &state.pool,
+        gid,
+        uid,
+        &UpsertMemberProfileInput {
+            display_name: payload.display_name,
+            pronouns: payload.pronouns,
+            bio: payload.bio,
+            location: payload.location,
+            timezone: payload.timezone,
+            birthday_month: payload.birthday_month,
+            birthday_day: payload.birthday_day,
+            avatar_url: payload.avatar_url,
+        },
+    )
+    .await
+    .map_err(|e| map_profile_err("upsert_my_profile", e))?;
+
+    let birthday_opted_out = db::privacy::is_restricted(&state.pool, uid, "birthday_announcements")
+        .await
+        .unwrap_or(false);
+    let settings = db::announcements::get_settings(&state.pool, gid)
+        .await
+        .unwrap_or_else(|_| ProfileBirthdaySettingsRow::defaults_for(gid));
+
+    Ok(Json(MemberProfileSelfResponse {
+        profile: Some(saved),
+        birthday_opted_out,
+        birthday_announcements_enabled: settings.birthday_announcements_enabled,
+        guild_timezone: settings.guild_timezone,
+    }))
+}
+
+pub async fn delete_my_profile(
+    MemberAuth(member): MemberAuth,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let uid = parse_snowflake(&member.user_id)
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?
+        .get();
+
+    let deleted = db::profiles::delete_profile(&state.pool, gid, uid)
+        .await
+        .map_err(|e| map_profile_err("delete_my_profile", e))?;
+
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+// ── Admin Member Profiles Directory & Detail (PII-Hidden List / Full Detail) ─
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AdminProfilesQuery {
+    pub search: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminProfilesListResponse {
+    pub data: Vec<MemberProfileListItem>,
+    pub pagination: PaginationDto,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminProfileDetailResponse {
+    pub profile: MemberProfileRow,
+    pub birthday_opted_out: bool,
+}
+
+/// Paginated list of community profiles with PII fields strictly excluded (`birthday`, `location`,
+/// `timezone`, `bio`, `pronouns` are never returned here).
+pub async fn list_admin_member_profiles(
+    _auth: ModeratorAuth,
+    State(state): State<AppState>,
+    Query(query): Query<AdminProfilesQuery>,
+) -> Result<Json<AdminProfilesListResponse>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let limit = query.limit.unwrap_or(25).clamp(1, 100);
+    let offset = query.offset.unwrap_or(0).clamp(0, 100_000);
+
+    let (rows, total) =
+        db::profiles::list_profiles_admin(&state.pool, gid, query.search.as_deref(), limit, offset)
+            .await
+            .map_err(|e| map_profile_err("list_admin_member_profiles", e))?;
+
+    let has_more = offset.saturating_add(rows.len() as i64) < total;
+    Ok(Json(AdminProfilesListResponse {
+        data: rows,
+        pagination: PaginationDto {
+            total,
+            limit,
+            offset,
+            has_more,
+        },
+    }))
+}
+
+/// Full profile detail for a specific member (PII visible to Moderators/Admins).
+pub async fn get_admin_member_profile_detail(
+    _auth: ModeratorAuth,
+    State(state): State<AppState>,
+    AxumPath(user_id_str): AxumPath<String>,
+) -> Result<Json<AdminProfileDetailResponse>, ApiError> {
+    let gid = require_guild_id(&state)?;
+    let uid = parse_snowflake(&user_id_str)
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid user ID: {msg}")))?
+        .get();
+
+    let profile = db::profiles::get_profile(&state.pool, gid, uid)
+        .await
+        .map_err(|e| map_profile_err("get_admin_member_profile_detail", e))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "No community profile found for that member.",
+            )
+        })?;
+    let birthday_opted_out = db::privacy::is_restricted(&state.pool, uid, "birthday_announcements")
+        .await
+        .unwrap_or(false);
+
+    Ok(Json(AdminProfileDetailResponse {
+        profile,
+        birthday_opted_out,
+    }))
+}

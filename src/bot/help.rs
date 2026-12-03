@@ -256,6 +256,7 @@ fn render_help_hub<'a>(
             Color::from_rgb(88, 101, 242),
             "## 🧭 Core & Profile",
             "• `/pronouns` · Set or update your server pronouns\n\
+             • `/profile view|edit|timezone|clear` · View or update your private community profile and optional birthday\n\
              • `/suggest submit|browse|mine` · Submit ideas, vote on suggestions, or check your submissions\n\
              • `/ask-a-mod open|mine` · Open a private thread with moderators or view your threads\n\
              • `/qa ask|browse|search|mine` · Community Q&A questions and answers\n\
@@ -374,7 +375,7 @@ fn render_help_hub<'a>(
         }
         _ => {
             let mut sections: Vec<String> = vec![
-                "**🧭 Core & Profile:** `/pronouns` · `/suggest` · `/ask-a-mod` · `/qa` · `/privacy` · `/donate` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
+                "**🧭 Core & Profile:** `/pronouns` · `/profile` · `/suggest` · `/ask-a-mod` · `/qa` · `/privacy` · `/donate` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
                 "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
                 "**🍅 Tomato & 🪿 Goose Games:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/goose` · `/tomatostats` · `/tomatoleaderboard`".into(),
             ];

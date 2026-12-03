@@ -228,6 +228,13 @@ pub fn build_router(state: AppState) -> Router {
             "/member/donations/links/{id}",
             delete(routes::unlink_my_donor_link),
         )
+        // Authenticated Member Self-Service Community Profile & Birthday
+        .route(
+            "/member/profile",
+            get(routes::get_my_profile)
+                .put(routes::upsert_my_profile)
+                .delete(routes::delete_my_profile),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_public_member_middleware,
@@ -619,6 +626,31 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/admin/donations/reconciliation/run",
             post(routes::run_admin_donation_reconciliation),
+        )
+        // Scheduled Announcements, Birthdays & Member Profiles (Admin / Moderator)
+        .route(
+            "/announcements/settings",
+            get(routes::get_announcement_settings).put(routes::update_announcement_settings),
+        )
+        .route(
+            "/announcements/scheduled",
+            get(routes::list_scheduled_messages_api).post(routes::create_scheduled_message_api),
+        )
+        .route(
+            "/announcements/scheduled/{id}",
+            put(routes::update_scheduled_message_api).delete(routes::cancel_scheduled_message_api),
+        )
+        .route(
+            "/announcements/birthdays/run",
+            post(routes::run_birthdays_now_api),
+        )
+        .route(
+            "/admin/member-profiles",
+            get(routes::list_admin_member_profiles),
+        )
+        .route(
+            "/admin/member-profiles/{user_id}",
+            get(routes::get_admin_member_profile_detail),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),

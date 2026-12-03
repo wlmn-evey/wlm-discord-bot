@@ -278,6 +278,30 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Right to erasure",
         ),
         step(
+            "member_profiles",
+            "Member Profile & Birthday",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM member_profiles WHERE user_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
+            "birthday_announcement_log",
+            "Birthday Announcement History",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM birthday_announcement_log WHERE user_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
             "qa_questions",
             "Community Q&A Questions",
             "anonymize",
@@ -644,6 +668,24 @@ pub(crate) async fn execute_member_erasure_in_tx(
             .await?
             .rows_affected() as i64;
 
+    let del_member_profiles = sqlx::query("DELETE FROM member_profiles WHERE user_id = $1")
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected() as i64;
+
+    let del_birthday_logs = sqlx::query("DELETE FROM birthday_announcement_log WHERE user_id = $1")
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected() as i64;
+
+    // Scrub residual creator snowflake references on scheduled announcements.
+    sqlx::query("UPDATE scheduled_messages SET created_by = 0 WHERE created_by = $1")
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?;
+
     // Redact & anonymize community submissions so thread structure / foreign keys remain intact
     let anon_qa_q = sqlx::query(
         r#"
@@ -920,6 +962,20 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "Donation Claim Verification Challenges",
             "hard_delete",
             del_donation_challenges,
+            "Right to erasure",
+        ),
+        step(
+            "member_profiles",
+            "Member Profile & Birthday",
+            "hard_delete",
+            del_member_profiles,
+            "Right to erasure",
+        ),
+        step(
+            "birthday_announcement_log",
+            "Birthday Announcement History",
+            "hard_delete",
+            del_birthday_logs,
             "Right to erasure",
         ),
         step(

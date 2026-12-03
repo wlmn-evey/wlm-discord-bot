@@ -18,6 +18,8 @@ pub struct RetentionRunReport {
     pub goose_records_anonymized: i64,
     pub donation_challenges_pruned: i64,
     pub donation_logs_pruned: i64,
+    pub scheduled_messages_pruned: i64,
+    pub birthday_logs_pruned: i64,
 }
 
 /// Daily GDPR data-retention sweep:
@@ -327,6 +329,42 @@ pub async fn run_retention_cleanup(
     .await?
     .rows_affected() as i64;
     report.donation_logs_pruned = pruned_webhooks + pruned_runs + pruned_claim_audits;
+
+    // 8. Prune old posted & permanently-failed scheduled announcements and aged birthday logs
+    let sched_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(30)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    report.scheduled_messages_pruned = sqlx::query(
+        r#"
+        DELETE FROM scheduled_messages
+        WHERE guild_id = $1
+          AND (
+              (posted_at IS NOT NULL AND posted_at < $2)
+              OR (failed_at IS NOT NULL AND failed_at < $2)
+          )
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&sched_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+
+    let bday_log_cutoff = (Utc::now() - Duration::days(400))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    report.birthday_logs_pruned = sqlx::query(
+        r#"
+        DELETE FROM birthday_announcement_log
+        WHERE guild_id = $1
+          AND announced_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&bday_log_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
 
     Ok(report)
 }
