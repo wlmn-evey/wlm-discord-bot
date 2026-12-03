@@ -4,20 +4,22 @@ use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ComponentInteraction, ComponentInteractionCollector, ComponentInteractionDataKind,
-    CreateAllowedMentions, EditInteractionResponse, GuildId, Member, ModalInteraction, User,
+    CreateAllowedMentions, CreateInteractionResponse, CreateInteractionResponseFollowup,
+    EditInteractionResponse, GuildId, Member, ModalInteraction, User,
 };
+use tracing::warn;
 
 use crate::bot::BotContext;
 use crate::bot::ui::{
     PendingModal, V2_COLLECTOR_MAX_SECS, defer_modal_ephemeral, edit_v2_deferred,
-    reply_modal_ephemeral, revoked_access_card, spawn_ephemeral_click_notice, update_v2_component,
+    reply_modal_ephemeral, revoked_access_card, spawn_ephemeral_click_notice,
 };
 use crate::bot::welcome_wagon::member_has_welcome_wagon_permission;
 use crate::db::warnings::WarningRow;
 
 use super::auth::{
-    cached_user_is_staff_moderator, member_can_timeout, member_is_staff_moderator,
-    resolve_live_member,
+    cached_user_is_staff_moderator, can_actor_manage_staff_notes_for, check_hierarchy_for_actor,
+    member_can_timeout, member_is_staff_moderator, resolve_live_member,
 };
 use super::dossier::build_dossier_card;
 use super::dossier_timeout::{
@@ -167,17 +169,26 @@ pub(super) async fn run_dossier_action_loop(
                     {
                         tab = DossierTab::from_key(val);
                     }
-                    if let Ok((updated, warns)) =
-                        build_dossier_card(ctx, guild_id, user, tab, Some(&buttons), None).await
-                    {
-                        active_warns = warns;
-                        let _ = update_v2_component(
-                            ctx.http(),
-                            &comp,
-                            updated,
-                            CreateAllowedMentions::new(),
-                        )
+                    // Acknowledge immediately before multi-query DB/REST rebuild so Discord never times out.
+                    let _ = comp
+                        .create_response(ctx.http(), CreateInteractionResponse::Acknowledge)
                         .await;
+                    match build_dossier_card(ctx, guild_id, user, tab, Some(&buttons), None).await {
+                        Ok((updated, warns)) => {
+                            active_warns = warns;
+                            edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "Failed to switch /dossier tab");
+                            let _ = comp
+                                .create_followup(
+                                    ctx.http(),
+                                    CreateInteractionResponseFollowup::new()
+                                        .content("Couldn't refresh that dossier section right now. Try again in a moment.")
+                                        .ephemeral(true),
+                                )
+                                .await;
+                        }
                     }
                 } else if cid == buttons.resolve_id {
                     let selected_id = match &comp.data.kind {
@@ -217,6 +228,20 @@ pub(super) async fn run_dossier_action_loop(
                     )
                     .await;
                 } else if cid == buttons.note_id {
+                    if let Err(err_msg) = can_actor_manage_staff_notes_for(
+                        ctx.cache(),
+                        guild_id,
+                        &actor,
+                        user.id,
+                        &state,
+                    ) {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            err_msg,
+                        );
+                        continue;
+                    }
                     let modal_id = format!("dossier_note_modal_{}_{seq}", ctx.id());
                     let modal = build_note_modal(&modal_id, user);
                     pending_modal = PendingModal::open(
@@ -234,6 +259,32 @@ pub(super) async fn run_dossier_action_loop(
                             ctx.serenity_context().http.clone(),
                             comp,
                             "You can't warn this account.",
+                        );
+                        continue;
+                    }
+                    let cached_target = ctx
+                        .cache()
+                        .guild(guild_id)
+                        .and_then(|g| g.members.get(&user.id).cloned());
+                    let Some(target_member) = cached_target else {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            "That person isn't in the server anymore.",
+                        );
+                        continue;
+                    };
+                    if let Err(err_msg) = check_hierarchy_for_actor(
+                        ctx.cache(),
+                        ctx.framework().bot_id(),
+                        guild_id,
+                        &actor,
+                        &target_member,
+                    ) {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            err_msg,
                         );
                         continue;
                     }
@@ -265,6 +316,32 @@ pub(super) async fn run_dossier_action_loop(
                         );
                         continue;
                     }
+                    let cached_target = ctx
+                        .cache()
+                        .guild(guild_id)
+                        .and_then(|g| g.members.get(&user.id).cloned());
+                    let Some(target_member) = cached_target else {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            "That person isn't in the server anymore.",
+                        );
+                        continue;
+                    };
+                    if let Err(err_msg) = check_hierarchy_for_actor(
+                        ctx.cache(),
+                        ctx.framework().bot_id(),
+                        guild_id,
+                        &actor,
+                        &target_member,
+                    ) {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            err_msg,
+                        );
+                        continue;
+                    }
                     let modal_id = format!("dossier_timeout_modal_{}_{seq}", ctx.id());
                     let modal = build_dossier_timeout_modal(&modal_id, user);
                     pending_modal = PendingModal::open(
@@ -282,6 +359,32 @@ pub(super) async fn run_dossier_action_loop(
                             ctx.serenity_context().http.clone(),
                             comp,
                             "You need Moderate Members permission to lift timeouts.",
+                        );
+                        continue;
+                    }
+                    let cached_target = ctx
+                        .cache()
+                        .guild(guild_id)
+                        .and_then(|g| g.members.get(&user.id).cloned());
+                    let Some(target_member) = cached_target else {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            "That person isn't in the server anymore.",
+                        );
+                        continue;
+                    };
+                    if let Err(err_msg) = check_hierarchy_for_actor(
+                        ctx.cache(),
+                        ctx.framework().bot_id(),
+                        guild_id,
+                        &actor,
+                        &target_member,
+                    ) {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            err_msg,
                         );
                         continue;
                     }

@@ -107,7 +107,7 @@ pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
             ),
             divider(),
             text(
-                "**What's Running**\nCore · Pronouns & Approval · Welcome Wagon · Moderation & Flags · Levels · SAM · Tomato Game",
+                "**What's Running**\nCore · Pronouns & Approval · Welcome Wagon · Moderation, Appeals & Automod · Q&A, Suggestions & Ask a Mod · Levels · SAM · Tomato & Goose Games · Donations & Privacy",
             ),
             text("-# Run `/help` anytime to browse all commands."),
         ],
@@ -305,6 +305,7 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
     default_member_permissions = "ADMINISTRATOR"
 )]
 pub async fn shutdown(ctx: BotContext<'_>) -> Result<(), BotError> {
+    ctx.defer_ephemeral().await?;
     if let Some(guild_id) = ctx.data().config.guild_id {
         let _ = crate::db::moderation::record_action(
             &ctx.data().pool,
@@ -327,12 +328,8 @@ pub async fn shutdown(ctx: BotContext<'_>) -> Result<(), BotError> {
         )
         .await;
     }
-    ctx.send(
-        poise::CreateReply::default()
-            .content("👋 Shutting down bot and dashboard cleanly...")
-            .ephemeral(true),
-    )
-    .await?;
+    ctx.say("👋 Shutting down bot and dashboard cleanly...")
+        .await?;
     ctx.data().shutdown.cancel();
     Ok(())
 }

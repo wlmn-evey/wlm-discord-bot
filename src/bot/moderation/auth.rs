@@ -157,6 +157,133 @@ pub(crate) fn check_member_hierarchy_in_guild(
     Ok(())
 }
 
+/// Pure cached role-hierarchy check verifying BOTH actor-vs-target AND bot-vs-target hierarchy
+/// (matching `check_hierarchy_for_actor`).
+pub(crate) fn check_member_hierarchy_in_guild_with_bot(
+    guild: &serenity::Guild,
+    bot_id: UserId,
+    actor_id: UserId,
+    target: &Member,
+    bot_owner_ids: &std::collections::HashSet<u64>,
+) -> Result<(), &'static str> {
+    if target.user.id == bot_id {
+        return Err("You can't moderate this bot.");
+    }
+    check_member_hierarchy_in_guild(guild, actor_id, target, bot_owner_ids)?;
+
+    let top_rank = |roles: &[RoleId]| -> (i16, std::cmp::Reverse<u64>) {
+        roles
+            .iter()
+            .filter_map(|r| {
+                guild
+                    .roles
+                    .get(r)
+                    .map(|role| (role.position, std::cmp::Reverse(role.id.get())))
+            })
+            .max()
+            .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
+    };
+
+    let target_rank = top_rank(&target.roles);
+    let bot_rank = guild
+        .members
+        .get(&bot_id)
+        .map(|bm| top_rank(&bm.roles))
+        .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
+    if bot_rank <= target_rank {
+        return Err("The bot's highest role must be above this member's roles to do that.");
+    }
+
+    Ok(())
+}
+
+/// Format a moderation actor ID cleanly, avoiding broken `<@0>` mentions for native/system events.
+pub fn format_moderator_mention(moderator_id: i64) -> String {
+    if moderator_id <= 0 {
+        "Unknown / System".to_string()
+    } else {
+        format!("<@{moderator_id}>")
+    }
+}
+
+fn guild_top_role_rank(guild: &serenity::Guild, roles: &[RoleId]) -> (i16, std::cmp::Reverse<u64>) {
+    roles
+        .iter()
+        .filter_map(|r| {
+            guild
+                .roles
+                .get(r)
+                .map(|role| (role.position, std::cmp::Reverse(role.id.get())))
+        })
+        .max()
+        .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
+}
+
+/// Check whether `actor` may add or delete staff notes about `target_user_id`.
+/// Blocks self-notes and notes on equal/higher-ranked staff (guild/bot owners exempt).
+pub(crate) fn can_actor_manage_staff_notes_for(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    actor: &Member,
+    target_user_id: UserId,
+    state: &AppState,
+) -> Result<(), &'static str> {
+    if state.config.bot_owner_ids.contains(&actor.user.id.get()) {
+        return Ok(());
+    }
+    let Some(guild) = cache.guild(guild_id) else {
+        if target_user_id == actor.user.id {
+            return Err("You can't add or delete staff notes on yourself.");
+        }
+        return Err("Couldn't verify role hierarchy right now. Try again in a moment.");
+    };
+    if guild.owner_id == actor.user.id {
+        return Ok(());
+    }
+    if target_user_id == actor.user.id {
+        return Err("You can't add or delete staff notes on yourself.");
+    }
+    if target_user_id == guild.owner_id {
+        return Err("You can't add or delete staff notes on the server owner.");
+    }
+    if let Some(target_member) = guild.members.get(&target_user_id)
+        && guild_top_role_rank(&guild, &actor.roles)
+            <= guild_top_role_rank(&guild, &target_member.roles)
+    {
+        return Err("You can't add or delete staff notes on someone with an equal or higher role.");
+    }
+    Ok(())
+}
+
+/// Check whether `actor` may view staff notes about `target_user_id`.
+/// Owners and Administrators can view all notes; non-admin moderators cannot view notes
+/// about themselves or equal/higher-ranked staff.
+pub(crate) fn can_actor_view_staff_notes_for(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    actor: &Member,
+    target_user_id: UserId,
+    state: &AppState,
+) -> bool {
+    if state.config.bot_owner_ids.contains(&actor.user.id.get()) {
+        return true;
+    }
+    let Some(guild) = cache.guild(guild_id) else {
+        return false;
+    };
+    if guild.owner_id == actor.user.id || guild.member_permissions(actor).administrator() {
+        return true;
+    }
+    if target_user_id == actor.user.id || target_user_id == guild.owner_id {
+        return false;
+    }
+    if let Some(target_member) = guild.members.get(&target_user_id) {
+        return guild_top_role_rank(&guild, &actor.roles)
+            > guild_top_role_rank(&guild, &target_member.roles);
+    }
+    true
+}
+
 /// Verify hierarchy safety for an explicit live `actor` member against `target`.
 /// Fails CLOSED if guild cache metadata is temporarily unavailable.
 pub(crate) fn check_hierarchy_for_actor(

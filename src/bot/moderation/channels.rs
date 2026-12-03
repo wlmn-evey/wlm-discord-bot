@@ -80,7 +80,7 @@ pub async fn lock(
                 prev_allow: 0,
                 prev_deny: 0,
             }];
-            let saved = db::channel_locks::save_lock_snapshots_ext(
+            let Some(lock_token) = db::channel_locks::save_lock_snapshots_with_token(
                 &ctx.data().pool,
                 guild_id.get(),
                 thread.id.get(),
@@ -89,15 +89,15 @@ pub async fn lock(
                 unlock_at_iso,
                 true,
             )
-            .await?;
-            if !saved {
+            .await?
+            else {
                 ctx.say(format!(
                     "🔒 <#{}> is already locked! Run `/unlock` to reopen it.",
                     thread.id.get()
                 ))
                 .await?;
                 return Ok(());
-            }
+            };
             if let Err(err) = thread
                 .id
                 .edit(
@@ -126,6 +126,7 @@ pub async fn lock(
                 guild_id,
                 ChannelId::new(thread.id.get()),
                 true,
+                &lock_token,
                 custom_reason.as_deref(),
                 &safe_reason,
                 unlock_schedule.as_ref().map(|(m, _, u)| (*m, *u)),
@@ -181,7 +182,7 @@ pub async fn lock(
                 })
                 .collect();
 
-            let saved = db::channel_locks::save_lock_snapshots_ext(
+            let Some(lock_token) = db::channel_locks::save_lock_snapshots_with_token(
                 &ctx.data().pool,
                 guild_id.get(),
                 target_id.get(),
@@ -190,15 +191,15 @@ pub async fn lock(
                 unlock_at_iso,
                 false,
             )
-            .await?;
-            if !saved {
+            .await?
+            else {
                 ctx.say(format!(
                     "🔒 <#{}> is already locked! Run `/unlock` to restore its original permissions.",
                     target_id.get()
                 ))
                 .await?;
                 return Ok(());
-            }
+            };
 
             let lock_bits = Permissions::SEND_MESSAGES | Permissions::SEND_MESSAGES_IN_THREADS;
             let mut applied: Vec<NewChannelLockEntry> = Vec::new();
@@ -256,6 +257,7 @@ pub async fn lock(
                 guild_id,
                 target_id,
                 false,
+                &lock_token,
                 custom_reason.as_deref(),
                 &safe_reason,
                 unlock_schedule.as_ref().map(|(m, _, u)| (*m, *u)),
@@ -277,6 +279,7 @@ async fn finish_lock_reporting(
     guild_id: GuildId,
     target_id: ChannelId,
     is_thread: bool,
+    lock_token: &str,
     custom_reason: Option<&str>,
     safe_reason: &str,
     auto_unlock: Option<(u32, i64)>,
@@ -344,15 +347,29 @@ async fn finish_lock_reporting(
         );
     }
     log_card = log_card.block("Reason", safe_reason).button(
-        CreateButton::new(format!("{BTN_UNLOCK_CHANNEL_PREFIX}{}", target_id.get()))
-            .label(if is_thread {
-                "Unlock Thread"
-            } else {
-                "Unlock Channel"
-            })
-            .style(ButtonStyle::Success),
+        CreateButton::new(format!(
+            "{BTN_UNLOCK_CHANNEL_PREFIX}{}_{lock_token}",
+            target_id.get()
+        ))
+        .label(if is_thread {
+            "Unlock Thread"
+        } else {
+            "Unlock Channel"
+        })
+        .style(ButtonStyle::Success),
     );
-    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+    if let Some((log_ch, log_msg)) =
+        send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await
+    {
+        let _ = db::channel_locks::set_lock_log_message(
+            &ctx.data().pool,
+            guild_id.get(),
+            target_id.get(),
+            log_ch.get(),
+            log_msg.get(),
+        )
+        .await;
+    }
 
     info!(channel_id = target_id.get(), is_thread, by = %ctx.author().name, "Locked channel/thread");
     let sched_note = auto_unlock

@@ -14,7 +14,10 @@ use crate::db;
 use crate::db::warnings::WarningRow;
 use crate::serde_snowflake::truncate_chars;
 
-use super::auth::{is_staff_moderator, member_can_timeout};
+use super::auth::{
+    can_actor_manage_staff_notes_for, can_actor_view_staff_notes_for, check_hierarchy_for_actor,
+    is_staff_moderator, member_can_timeout, resolve_live_member,
+};
 use super::dossier_actions::{DossierActionButtons, run_dossier_action_loop};
 use super::dossier_views::{DossierTab, build_dossier_tab_body};
 use super::flag_resolve_modal::can_actor_resolve_warning;
@@ -64,6 +67,20 @@ pub(super) async fn build_dossier_card<'a>(
     } else {
         None
     };
+
+    let actor_member = resolve_live_member(ctx, guild_id, ctx.author().id, None).await;
+    let can_view_notes = actor_member.as_ref().is_some_and(|a| {
+        can_actor_view_staff_notes_for(ctx.cache(), guild_id, a, user.id, &ctx.data())
+    });
+    let can_manage_notes = actor_member.as_ref().is_some_and(|a| {
+        can_actor_manage_staff_notes_for(ctx.cache(), guild_id, a, user.id, &ctx.data()).is_ok()
+    });
+    let can_moderate_target = resolved_member.as_ref().is_some_and(|tm| {
+        actor_member.as_ref().is_some_and(|am| {
+            check_hierarchy_for_actor(ctx.cache(), ctx.framework().bot_id(), guild_id, am, tm)
+                .is_ok()
+        })
+    });
 
     let cached = resolved_member.map(|m| {
         let now_unix = chrono::Utc::now().timestamp();
@@ -205,8 +222,16 @@ pub(super) async fn build_dossier_card<'a>(
         .map(|p| p.notes.trim())
         .filter(|s| !s.is_empty());
 
-    let (tab_children, active_warns_list, accent) =
-        build_dossier_tab_body(pool, guild_id, user, tab, &roles_text, legacy_notes).await?;
+    let (tab_children, active_warns_list, accent) = build_dossier_tab_body(
+        pool,
+        guild_id,
+        user,
+        tab,
+        &roles_text,
+        legacy_notes,
+        can_view_notes,
+    )
+    .await?;
 
     let mut children = vec![
         section_thumb(
@@ -276,13 +301,16 @@ pub(super) async fn build_dossier_card<'a>(
             ));
         }
 
-        let mut row_btns = vec![
-            CreateButton::new(btns.note_id.clone())
-                .label("Add Note")
-                .emoji(unicode_emoji("📝"))
-                .style(ButtonStyle::Primary),
-        ];
-        if in_guild && !user.bot() && user.id != ctx.author().id {
+        let mut row_btns = Vec::new();
+        if can_manage_notes {
+            row_btns.push(
+                CreateButton::new(btns.note_id.clone())
+                    .label("Add Note")
+                    .emoji(unicode_emoji("📝"))
+                    .style(ButtonStyle::Primary),
+            );
+        }
+        if can_moderate_target {
             row_btns.push(
                 CreateButton::new(btns.warn_id.clone())
                     .label("Warn")
@@ -341,7 +369,9 @@ pub(super) async fn build_dossier_card<'a>(
             );
         }
 
-        children.push(button_row(row_btns));
+        if !row_btns.is_empty() {
+            children.push(button_row(row_btns));
+        }
         children.push(text(
             "-# Switch tabs or take action right here · Controls expire after 3m of inactivity.",
         ));

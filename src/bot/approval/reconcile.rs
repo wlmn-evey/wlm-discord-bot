@@ -342,7 +342,10 @@ impl<'a> ReconcileContext<'a> {
             roles_empty: member.roles.is_empty(),
             has_restricted_role_name,
             joined_at,
-            server_nick: member.nick.as_deref(),
+            server_nick: member
+                .nick
+                .as_deref()
+                .or(member.user.global_name.as_deref()),
         }
     }
 }

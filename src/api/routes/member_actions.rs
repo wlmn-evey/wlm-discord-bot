@@ -307,6 +307,21 @@ pub async fn timeout_member(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
+    let case_id = db::moderation::record_case(
+        &state.pool,
+        gid,
+        "timeout",
+        Some(uid_nz.get()),
+        None,
+        staff_uid,
+        &format!("{human_dur} (Dashboard): {safe_reason}"),
+        "conduct",
+        db::moderation::default_severity_weight("timeout"),
+        Some(payload.duration_minutes),
+    )
+    .await
+    .ok();
+
     let dm_sent = if payload.dm_user {
         let privacy_url = resolve_dm_privacy_url(&state, gid).await;
         send_timeout_dm_v2(
@@ -317,6 +332,7 @@ pub async fn timeout_member(
             until_unix,
             &safe_reason,
             privacy_url.as_deref(),
+            case_id,
         )
         .await
     } else {
@@ -330,26 +346,18 @@ pub async fn timeout_member(
         "Couldn't DM (DMs off)"
     };
 
-    let _ = db::moderation::record_action(
-        &state.pool,
-        gid,
-        "timeout",
-        Some(uid_nz.get()),
-        None,
-        staff_uid,
-        &format!("{human_dur} (Dashboard): {safe_reason}"),
-    )
-    .await;
-
-    let log_card = ModLogCard::new("🔇 Member Timed Out (Dashboard)", Color::ORANGE)
+    let mut log_card = ModLogCard::new("🔇 Member Timed Out (Dashboard)", Color::ORANGE)
         .field("Member", format!("<@{}>", uid_nz.get()))
         .field("Duration", format!("{human_dur} (ends <t:{until_unix}:R>)"))
         .field(
             "Moderator",
             format_staff_actor(&staff.display_name, staff_uid),
         )
-        .field("DM Notice", dm_status)
-        .block("Reason", &safe_reason);
+        .field("DM Notice", dm_status);
+    if let Some(cid) = case_id {
+        log_card = log_card.field("Case", format!("#{cid}"));
+    }
+    log_card = log_card.block("Reason", &safe_reason);
     send_mod_log_v2(&handle.http, &state, guild_id, log_card).await;
 
     info!(

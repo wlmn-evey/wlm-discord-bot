@@ -48,6 +48,7 @@ pub(super) async fn build_dossier_tab_body<'a>(
     tab: DossierTab,
     roles_text: &str,
     legacy_notes: Option<&str>,
+    can_view_notes: bool,
 ) -> Result<(Vec<CreateContainerComponent<'a>>, Vec<WarningRow>, Color), BotError> {
     let uid = user.id.get();
     let gid = guild_id.get();
@@ -74,8 +75,13 @@ pub(super) async fn build_dossier_tab_body<'a>(
     match tab {
         DossierTab::Overview => {
             let recent_warns = db::warnings::list_user_warnings(pool, gid, uid, 3).await?;
-            let note_count = db::notes::count_notes(pool, gid, uid).await?;
-            let recent_notes = db::notes::list_notes(pool, gid, uid, 3, 0).await?;
+            let (note_count, recent_notes) = if can_view_notes {
+                let count = db::notes::count_notes(pool, gid, uid).await?;
+                let recent = db::notes::list_notes(pool, gid, uid, 3, 0).await?;
+                (count, recent)
+            } else {
+                (0, Vec::new())
+            };
             let (recent_logs, total_logs) = db::moderation::list_actions_filtered(
                 pool,
                 gid,
@@ -106,11 +112,19 @@ pub(super) async fn build_dossier_tab_body<'a>(
                     .join("\n")
             };
 
-            let note_text = if recent_notes.is_empty() {
-                match legacy_notes {
-                    Some(leg) => format!("*(Legacy note)* {}", truncate_chars(leg, 200)),
-                    None => "None".to_string(),
-                }
+            let (notes_heading, note_text) = if !can_view_notes {
+                (
+                    "**Staff Notes**".to_string(),
+                    "*Hidden for your role level (Administrators only).*".to_string(),
+                )
+            } else if recent_notes.is_empty() {
+                (
+                    format!("**Staff Notes ({note_count} total)**"),
+                    match legacy_notes {
+                        Some(leg) => format!("*(Legacy note)* {}", truncate_chars(leg, 200)),
+                        None => "None".to_string(),
+                    },
+                )
             } else {
                 let mut formatted = recent_notes
                     .iter()
@@ -127,7 +141,7 @@ pub(super) async fn build_dossier_tab_body<'a>(
                 if legacy_notes.is_some() {
                     formatted.push_str("\n*(+ legacy notes visible under Notes tab)*");
                 }
-                formatted
+                (format!("**Staff Notes ({note_count} total)**"), formatted)
             };
 
             let logs_text = if recent_logs.is_empty() {
@@ -136,11 +150,17 @@ pub(super) async fn build_dossier_tab_body<'a>(
                 recent_logs
                     .iter()
                     .map(|r| {
+                        let void_badge = if r.voided_at.is_some() {
+                            " `[VOIDED]`"
+                        } else {
+                            ""
+                        };
                         format!(
-                            "• `{}` ({}): {}",
+                            "• **#{}** `{}`{void_badge} ({}): {}",
+                            r.id,
                             r.action,
                             format_discord_timestamp(&r.created_at),
-                            truncate_chars(&r.reason, 90)
+                            truncate_chars(&r.reason, 85)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -158,7 +178,7 @@ pub(super) async fn build_dossier_tab_body<'a>(
                         safe_v2_text(&warn_text, 600)
                     )),
                     text(format!(
-                        "**Staff Notes ({note_count} total)**\n{}",
+                        "{notes_heading}\n{}",
                         safe_v2_text(&note_text, 600)
                     )),
                     text(format!(
@@ -221,6 +241,15 @@ pub(super) async fn build_dossier_tab_body<'a>(
             ))
         }
         DossierTab::Notes => {
+            if !can_view_notes {
+                return Ok((
+                    vec![text(
+                        "**Staff Notes**\n*Staff notes on yourself or equal/higher-ranked staff are only visible to Administrators.*",
+                    )],
+                    active_warns_list,
+                    accent,
+                ));
+            }
             let total = db::notes::count_notes(pool, gid, uid).await?;
             let rows = db::notes::list_notes(pool, gid, uid, 12, 0).await?;
             let mut blocks = Vec::new();
@@ -274,16 +303,18 @@ pub(super) async fn build_dossier_tab_body<'a>(
             } else {
                 rows.iter()
                     .map(|r| {
-                        let actor = if r.moderator_id > 0 {
-                            format!("<@{}>", r.moderator_id)
+                        let actor = super::auth::format_moderator_mention(r.moderator_id);
+                        let void_badge = if r.voided_at.is_some() {
+                            " `[VOIDED]`"
                         } else {
-                            "System".to_string()
+                            ""
                         };
                         format!(
-                            "• **`{}`** · by {actor} ({}): {}",
+                            "• **#{}** **`{}`**{void_badge} · by {actor} ({}): {}",
+                            r.id,
                             r.action,
                             format_discord_timestamp(&r.created_at),
-                            truncate_chars(&r.reason, 115)
+                            truncate_chars(&r.reason, 105)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -437,6 +468,15 @@ pub(crate) async fn save_note_from_modal(
     live_actor: &Member,
     modal_sub: &ModalInteraction,
 ) -> Result<i64, String> {
+    if let Err(msg) = super::auth::can_actor_manage_staff_notes_for(
+        ctx.cache(),
+        guild_id,
+        live_actor,
+        user.id,
+        &ctx.data(),
+    ) {
+        return Err(msg.to_string());
+    }
     let vals = ModalValues::extract(&modal_sub.data.components);
     let Some(raw) = vals.text(FIELD_NOTE_BODY) else {
         return Err("Please enter a note first.".into());

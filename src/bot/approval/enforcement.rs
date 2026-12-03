@@ -245,7 +245,7 @@ async fn run_pronoun_enforcement_once(
                     CreateContainerComponent::ActionRow(pronoun_buttons_row()),
                 ],
             );
-            let _ = ChannelId::new(wr_id)
+            if let Ok(sent) = ChannelId::new(wr_id)
                 .widen()
                 .send_message(
                     http,
@@ -254,7 +254,30 @@ async fn run_pronoun_enforcement_once(
                         CreateAllowedMentions::new().users(vec![user_id]),
                     ),
                 )
-                .await;
+                .await
+            {
+                if let Some((_, (old_ch, old_msg, _))) =
+                    state.waiting_room_greetings.remove(&user_id.get())
+                {
+                    let _ = ChannelId::new(old_ch)
+                        .widen()
+                        .delete_message(
+                            http,
+                            serenity::MessageId::new(old_msg),
+                            Some("Replacing older waiting room greeting."),
+                        )
+                        .await;
+                }
+                if state.waiting_room_greetings.len() > 1000 {
+                    state.waiting_room_greetings.retain(|_, (_, _, ts)| {
+                        ts.elapsed() < std::time::Duration::from_secs(7 * 86_400)
+                    });
+                }
+                state.waiting_room_greetings.insert(
+                    user_id.get(),
+                    (wr_id, sent.id.get(), std::time::Instant::now()),
+                );
+            }
         }
 
         let mod_card = ModLogCard::new("🔄 Missing Pronouns (Reverted)", Color::ORANGE)

@@ -102,21 +102,31 @@ pub async fn timeout(
     let cleaned_reason = reason.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let chosen_unit = unit.unwrap_or(TimeoutUnit::Minutes);
 
-    if let (Some(dur_val), Some(raw_reason)) = (duration, cleaned_reason) {
-        let Some(total_seconds) = chosen_unit.to_seconds(dur_val) else {
-            ctx.send(
-                poise::CreateReply::default()
-                    .content("Timeouts have to be between 1 minute and 28 days.")
-                    .ephemeral(true),
-            )
-            .await?;
-            return Ok(());
-        };
+    let validated_duration = match duration {
+        Some(dur_val) => {
+            let Some(total_seconds) = chosen_unit.to_seconds(dur_val) else {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content("Timeouts have to be between 1 minute and 28 days.")
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            };
+            Some((total_seconds, chosen_unit.format_human(dur_val)))
+        }
+        None => None,
+    };
+
+    if let (Some((total_seconds, human_dur)), Some(raw_reason)) =
+        (validated_duration.as_ref(), cleaned_reason)
+    {
+        let total_seconds = *total_seconds;
+        let human_dur = human_dur.as_str();
 
         ctx.defer_ephemeral().await?;
 
         let safe_reason = normalize_reason(raw_reason, 450);
-        let human_dur = chosen_unit.format_human(dur_val);
         let until_dt = Utc::now() + Duration::seconds(total_seconds);
         let until_unix = until_dt.timestamp();
         let until_ts = Timestamp::from_unix_timestamp(until_unix)
@@ -138,6 +148,17 @@ pub async fn timeout(
             return Ok(());
         }
 
+        let case_id = db::moderation::record_action(
+            &ctx.data().pool,
+            guild_id.get(),
+            "timeout",
+            Some(member.user.id.get()),
+            Some(ctx.channel_id().get()),
+            ctx.author().id.get(),
+            &format!("{human_dur}: {safe_reason}"),
+        )
+        .await?;
+
         let guild_name = ctx
             .cache()
             .guild(guild_id)
@@ -152,10 +173,11 @@ pub async fn timeout(
                 ctx.http(),
                 member.user.id,
                 &guild_name,
-                &human_dur,
+                human_dur,
                 until_unix,
                 &safe_reason,
                 privacy_url.as_deref(),
+                Some(case_id),
             )
             .await
             {
@@ -165,18 +187,8 @@ pub async fn timeout(
             }
         };
 
-        db::moderation::record_action(
-            &ctx.data().pool,
-            guild_id.get(),
-            "timeout",
-            Some(member.user.id.get()),
-            Some(ctx.channel_id().get()),
-            ctx.author().id.get(),
-            &format!("{human_dur}: {safe_reason}"),
-        )
-        .await?;
-
         let log_card = ModLogCard::new("🔇 Member Timed Out", Color::ORANGE)
+            .field("Case ID", format!("#{case_id}"))
             .field("Member", format!("<@{}>", member.user.id.get()))
             .field("Duration", format!("{human_dur} (ends <t:{until_unix}:R>)"))
             .field("Moderator", format!("<@{}>", ctx.author().id.get()))
@@ -193,22 +205,12 @@ pub async fn timeout(
         return Ok(());
     }
 
-    // Open Modals V2 timeout dialog when duration or reason is omitted.
-    let default_radio = match duration.and_then(|d| chosen_unit.to_seconds(d)) {
-        Some(s) if s <= 450 => "300",
-        Some(s) if s <= 1800 => "900",
-        Some(s) if s <= 10800 => "3600",
-        Some(s) if s <= 43200 => "21600",
-        Some(s) if s <= 259200 => "86400",
-        Some(s) if s <= 1_209_600 => "604800",
-        Some(_) => "2419170",
-        None => "3600",
-    };
+    // Open Modals V2 timeout dialog when duration or reason is omitted, preserving exact duration.
     let modal_id = format!("timeout_cmd_modal_{}", ctx.id());
     let modal = build_timeout_modal_with_defaults(
         &modal_id,
         &member.user,
-        default_radio,
+        validated_duration,
         cleaned_reason,
         notify.unwrap_or(true),
     );

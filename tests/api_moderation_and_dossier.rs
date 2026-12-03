@@ -499,3 +499,205 @@ async fn revoked_staff_access_clears_session_cookie_automatically() {
         serde_json::from_slice(&exp_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(exp_body["code"], "session_expired");
 }
+
+#[tokio::test]
+async fn hardening_self_notes_flag_reopen_like_escaping_and_warnings_scope() {
+    let pool = test_pool().await;
+    let guild_id: u64 = 1_382_491_029_384_756_299;
+    let mod_uid: u64 = 4101;
+    let admin_uid: u64 = 4102;
+    let member_uid: u64 = 999_888_777_655;
+
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let mod_cookie =
+        create_signed_session_cookie(&state, "sess-hard-mod", mod_uid, false, true, false).await;
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-hard-adm", admin_uid, true, true, true).await;
+    let router = api::build_router(state);
+
+    // 1. Self-note add is rejected with 403 for non-owner moderators
+    let self_note_add = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/members/{mod_uid}/notes"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "content": "Writing note on myself" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_note_add.status(), StatusCode::FORBIDDEN);
+
+    // Admin adds a note about mod_uid; mod_uid cannot see it in their own dossier or delete it
+    let seeded_note = wlm_discord_bot::db::notes::add_note(
+        &pool,
+        guild_id,
+        mod_uid,
+        admin_uid,
+        "Admin",
+        "Private HR note about mod",
+    )
+    .await
+    .unwrap();
+
+    let self_dossier = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/members/{mod_uid}"))
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_dossier.status(), StatusCode::OK);
+    let self_dos_json: serde_json::Value =
+        serde_json::from_slice(&self_dossier.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(self_dos_json["notes"].as_array().unwrap().is_empty());
+
+    let admin_dossier = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/members/{mod_uid}"))
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_dossier.status(), StatusCode::OK);
+    let admin_dos_json: serde_json::Value = serde_json::from_slice(
+        &admin_dossier
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(admin_dos_json["notes"].as_array().unwrap().len(), 1);
+
+    let self_note_del = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/members/{mod_uid}/notes/{}", seeded_note.id))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_note_del.status(), StatusCode::FORBIDDEN);
+
+    // 2. Self-reopen on a resolved personal warning is rejected with 403
+    let self_warn_id = wlm_discord_bot::db::warnings::add_user_warning(
+        &pool,
+        guild_id,
+        mod_uid,
+        None,
+        admin_uid,
+        "Resolved staff warning",
+        wlm_discord_bot::db::warnings::FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    wlm_discord_bot::db::warnings::resolve_warning(&pool, guild_id, self_warn_id, admin_uid, None)
+        .await
+        .unwrap();
+    let self_reopen = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/flags/{self_warn_id}/reopen"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(self_reopen.status(), StatusCode::FORBIDDEN);
+
+    // 3. LIKE wildcard escaping & explicit invalid scope rejection
+    wlm_discord_bot::db::warnings::add_user_warning(
+        &pool,
+        guild_id,
+        member_uid,
+        None,
+        admin_uid,
+        "100% legit_pattern",
+        wlm_discord_bot::db::warnings::FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    wlm_discord_bot::db::warnings::add_user_warning(
+        &pool,
+        guild_id,
+        member_uid,
+        None,
+        admin_uid,
+        "completely plain text",
+        wlm_discord_bot::db::warnings::FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+
+    let (pct_rows, pct_total) = wlm_discord_bot::db::warnings::list_warnings_filtered(
+        &pool,
+        guild_id,
+        &wlm_discord_bot::db::warnings::WarningFilter {
+            search: Some("%"),
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pct_total, 1);
+    assert_eq!(pct_rows.len(), 1);
+    assert!(pct_rows[0].reason.contains("100%"));
+
+    let (bad_scope_rows, bad_scope_total) = wlm_discord_bot::db::warnings::list_warnings_filtered(
+        &pool,
+        guild_id,
+        &wlm_discord_bot::db::warnings::WarningFilter {
+            scope: Some("bogus"),
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_scope_total, 0);
+    assert!(bad_scope_rows.is_empty());
+
+    // 4. notes::list_notes clamps negative offset & huge limit safely
+    let clamped = wlm_discord_bot::db::notes::list_notes(&pool, guild_id, mod_uid, 999_999, -50)
+        .await
+        .unwrap();
+    assert_eq!(clamped.len(), 1);
+}

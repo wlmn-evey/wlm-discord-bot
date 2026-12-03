@@ -1,17 +1,20 @@
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelId, Color, CreateAllowedMentions, EditThread, GuildChannel, GuildId, GuildThread,
-    Permissions, RoleId, TargetId, ThreadId,
+    ChannelId, Color, CreateAllowedMentions, EditMessage, EditThread, GuildChannel, GuildId,
+    GuildThread, MessageFlags, MessageId, Permissions, RoleId, TargetId, ThreadId,
 };
 use tracing::{error, warn};
 
 use crate::bot::BotContext;
-use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
+use crate::bot::ui::{
+    container, disable_button_in_v2_components, divider, safe_v2_text, text, v2_channel_message,
+};
 use crate::db;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 use super::auth::is_staff_moderator;
+use super::locks::BTN_UNLOCK_CHANNEL_PREFIX;
 use super::mod_log::{ModLogCard, send_mod_log_v2};
 
 #[derive(Debug)]
@@ -63,12 +66,51 @@ pub async fn unlock_channel_with_handle(
     custom_reason: Option<String>,
     announce: bool,
 ) -> Result<(), UnlockChannelError> {
+    unlock_channel_with_token(
+        http,
+        cache,
+        state,
+        guild_id,
+        target_id,
+        actor_id,
+        actor_label,
+        custom_reason,
+        announce,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Token-checked variant of `unlock_channel_with_handle` that optionally enforces a specific
+/// `expected_token` (so stale `#mod-log` buttons cannot unlock newer locks) and syncs the
+/// original `#mod-log` lock card's Unlock button after unlocking.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn unlock_channel_with_token(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    target_id: ChannelId,
+    actor_id: u64,
+    actor_label: String,
+    custom_reason: Option<String>,
+    announce: bool,
+    expected_token: Option<&str>,
+    skip_sync_message_id: Option<u64>,
+) -> Result<(), UnlockChannelError> {
     let snapshots =
         db::channel_locks::get_lock_snapshots(&state.pool, guild_id.get(), target_id.get())
             .await
             .map_err(UnlockChannelError::Database)?;
     if snapshots.is_empty() {
         return Err(UnlockChannelError::NotLocked);
+    }
+    if let Some(expected) = expected_token {
+        let current_tok = snapshots.first().and_then(|s| s.lock_token.as_deref());
+        if current_tok != Some(expected) {
+            return Err(UnlockChannelError::NotLocked);
+        }
     }
 
     let safe_reason = custom_reason
@@ -161,11 +203,15 @@ pub async fn unlock_channel_with_handle(
         }
     }
 
-    let claimed =
-        db::channel_locks::delete_lock_snapshots(&state.pool, guild_id.get(), target_id.get())
-            .await
-            .map_err(UnlockChannelError::Database)?;
-    if !claimed {
+    let claimed_rows = db::channel_locks::delete_lock_snapshots_returning(
+        &state.pool,
+        guild_id.get(),
+        target_id.get(),
+        expected_token,
+    )
+    .await
+    .map_err(UnlockChannelError::Database)?;
+    if claimed_rows.is_empty() {
         return Err(UnlockChannelError::NotLocked);
     }
 
@@ -186,6 +232,55 @@ pub async fn unlock_channel_with_handle(
     )
     .await
     .map_err(UnlockChannelError::Database)?;
+
+    // Sync/disable the original `#mod-log` lock card's Unlock button so it doesn't stay live.
+    if let Some(first) = claimed_rows.first()
+        && let (Some(log_ch_nz), Some(log_msg_nz)) = (
+            first.log_channel_id.and_then(from_db_id),
+            first.log_message_id.and_then(from_db_id),
+        )
+        && skip_sync_message_id != Some(log_msg_nz.get())
+    {
+        let log_ch = ChannelId::new(log_ch_nz.get());
+        let log_msg_id = MessageId::new(log_msg_nz.get());
+        if let Ok(msg) = log_ch.widen().message(http, log_msg_id).await {
+            let cid_raw = target_id.get();
+            let candidate_ids: Vec<String> = match first.lock_token.as_deref() {
+                Some(tok) => vec![
+                    format!("{BTN_UNLOCK_CHANNEL_PREFIX}{cid_raw}_{tok}"),
+                    format!("{BTN_UNLOCK_CHANNEL_PREFIX}{cid_raw}"),
+                ],
+                None => vec![format!("{BTN_UNLOCK_CHANNEL_PREFIX}{cid_raw}")],
+            };
+            let done_id = format!("{BTN_UNLOCK_CHANNEL_PREFIX}{cid_raw}_done");
+            let label = if actor_label == "Auto-Unlock Timer" {
+                "Auto-Unlocked".to_string()
+            } else {
+                "Unlocked".to_string()
+            };
+            for btn_id in candidate_ids {
+                if let Some(updated) = disable_button_in_v2_components(
+                    &msg.components,
+                    &btn_id,
+                    &done_id,
+                    &label,
+                    Some(Color::DARK_GREEN),
+                ) {
+                    let _ = msg
+                        .clone()
+                        .edit(
+                            http,
+                            EditMessage::new()
+                                .flags(MessageFlags::IS_COMPONENTS_V2)
+                                .components(updated)
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await;
+                    break;
+                }
+            }
+        }
+    }
 
     if announce && !channel_deleted {
         let heading = if is_thread {

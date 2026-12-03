@@ -244,12 +244,32 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         let unapp_r = cfg.approval_unapproved_role_id.map(RoleId::new);
         let member_r = cfg.approval_member_role_id.map(RoleId::new);
         for m in guild.members.iter() {
-            if m.user.bot() || m.user.id == guild.owner_id {
+            if m.user.bot()
+                || m.user.id == guild.owner_id
+                || m.pending()
+                || m.flags.contains(serenity::GuildMemberFlags::IS_GUEST)
+            {
+                continue;
+            }
+            let has_restricted = m.roles.iter().any(|rid| {
+                guild
+                    .roles
+                    .get(rid)
+                    .is_some_and(|r| crate::bot::approval::is_restricted_role_name(&r.name))
+            });
+            if has_restricted {
                 continue;
             }
             if unapp_r.is_some_and(|r| m.roles.contains(&r)) {
                 waiting_count += 1;
-            } else if member_r.is_some_and(|r| !m.roles.contains(&r)) {
+            } else if member_r.is_some_and(|r| !m.roles.contains(&r))
+                && !crate::bot::approval::is_staff_member(
+                    cfg,
+                    m.user.id.get(),
+                    &m.roles,
+                    guild.member_permissions(m),
+                )
+            {
                 stranded_count += 1;
             }
         }

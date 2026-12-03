@@ -105,13 +105,24 @@ pub fn detect_tied_positions(roles: &[RoleOrderInfo]) -> Vec<(i16, Vec<u64>)> {
     groups
 }
 
-/// Analyze how many manageable roles sit strictly below the bot & actor ceilings, whether any
-/// roles share tied Discord positions, and whether unique integer slots exist to reorder them.
-pub fn analyze_role_order_capacity(
+/// Explicit actor hierarchy ceiling for role-order capacity analysis, avoiding ambiguity
+/// between an unrestricted owner and a non-owner actor with no roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActorCeiling {
+    /// Guild owner or bot owner — bounded only by the bot's top role.
+    Owner,
+    /// Non-owner actor bounded by their highest role rank.
+    Rank(RoleRank),
+    /// Non-owner actor with no roles (fails closed: cannot reorder any roles).
+    NoRoles,
+}
+
+/// Analyze how many manageable roles sit strictly below the bot & explicit actor ceilings.
+pub fn analyze_role_order_capacity_with_ceiling(
     guild_id: u64,
     roles: &[RoleOrderInfo],
     bot_top_rank: Option<RoleRank>,
-    actor_top_rank: Option<RoleRank>,
+    actor_ceiling: ActorCeiling,
 ) -> RoleOrderCapacity {
     let tied_position_groups = detect_tied_positions(roles);
     let tied_role_ids: HashSet<u64> = tied_position_groups
@@ -119,10 +130,10 @@ pub fn analyze_role_order_capacity(
         .flat_map(|(_, ids)| ids.iter().copied())
         .collect();
 
-    let effective_ceiling_rank = match (bot_top_rank, actor_top_rank) {
-        (Some(b), Some(a)) => Some(b.min(a)),
-        (Some(b), None) => Some(b),
-        (None, _) => None,
+    let effective_ceiling_rank = match (bot_top_rank, actor_ceiling) {
+        (Some(b), ActorCeiling::Owner) => Some(b),
+        (Some(b), ActorCeiling::Rank(a)) => Some(b.min(a)),
+        (_, ActorCeiling::NoRoles) | (None, _) => None,
     };
     let ceiling_pos = effective_ceiling_rank.map(|(pos, _)| pos);
     let available_slot_count = ceiling_pos
@@ -160,6 +171,21 @@ pub fn analyze_role_order_capacity(
         tied_role_ids,
         manageable_has_ties,
     }
+}
+
+/// Analyze how many manageable roles sit strictly below the bot & actor ceilings, whether any
+/// roles share tied Discord positions, and whether unique integer slots exist to reorder them.
+pub fn analyze_role_order_capacity(
+    guild_id: u64,
+    roles: &[RoleOrderInfo],
+    bot_top_rank: Option<RoleRank>,
+    actor_top_rank: Option<RoleRank>,
+) -> RoleOrderCapacity {
+    let ceiling = match actor_top_rank {
+        Some(rank) => ActorCeiling::Rank(rank),
+        None => ActorCeiling::Owner,
+    };
+    analyze_role_order_capacity_with_ceiling(guild_id, roles, bot_top_rank, ceiling)
 }
 
 /// Assign a canonical tier priority `(tier, sub_rank)` for recommended server hierarchy ordering
@@ -771,5 +797,47 @@ mod tests {
         ]);
         let desired = vec![500, 450, 600, 300, 200];
         assert!(allocate_positions_for_order(&desired, &current, 4, false).is_err());
+    }
+
+    #[test]
+    fn actor_ceiling_no_roles_fails_closed() {
+        let roles = vec![
+            mk_role(
+                100,
+                "@everyone",
+                0,
+                0,
+                Permissions::empty(),
+                "everyone",
+                None,
+            ),
+            mk_role(
+                150,
+                "WLMN Bot",
+                8,
+                0,
+                Permissions::ADMINISTRATOR,
+                "bot",
+                None,
+            ),
+            mk_role(
+                300,
+                "Member",
+                2,
+                0x2ecc71,
+                Permissions::empty(),
+                "onboarding",
+                None,
+            ),
+        ];
+        let cap = analyze_role_order_capacity_with_ceiling(
+            100,
+            &roles,
+            Some(role_rank(8, 150)),
+            ActorCeiling::NoRoles,
+        );
+        assert!(cap.manageable_role_ids.is_empty());
+        assert!(!cap.can_reorder_any);
+        assert_eq!(cap.ceiling_pos, None);
     }
 }

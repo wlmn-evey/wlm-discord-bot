@@ -109,6 +109,8 @@ async fn apply_single_role_change(
         return Ok(());
     }
 
+    ctx.defer_ephemeral().await?;
+
     let splatted_id = resolve_splatted_role_id(ctx, guild_id.get()).await;
     let is_admin = is_admin_or_owner(ctx).await;
     let bot_id = ctx.framework().bot_id();
@@ -130,12 +132,10 @@ async fn apply_single_role_change(
             "Server role cache is temporarily unavailable. Try again in a moment.",
         ));
     if let Err(msg) = role_check {
-        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
-            .await?;
+        ctx.say(msg).await?;
         return Ok(());
     }
 
-    ctx.defer_ephemeral().await?;
     let live_member = match guild_id.member(ctx.http(), member.user.id).await {
         Ok(m) => m,
         Err(_) => {
@@ -296,6 +296,8 @@ pub async fn promote(
         return Ok(());
     }
 
+    ctx.defer_ephemeral().await?;
+
     let splatted_id = resolve_splatted_role_id(ctx, guild_id.get()).await;
     let bot_id = ctx.framework().bot_id();
     let role_check = ctx
@@ -324,12 +326,10 @@ pub async fn promote(
             "Server role cache is temporarily unavailable. Try again in a moment.",
         ));
     if let Err(msg) = role_check {
-        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
-            .await?;
+        ctx.say(msg).await?;
         return Ok(());
     }
 
-    ctx.defer_ephemeral().await?;
     let live_member = match guild_id.member(ctx.http(), member.user.id).await {
         Ok(m) => m,
         Err(_) => {

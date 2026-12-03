@@ -59,64 +59,86 @@ pub(super) fn build_ban_modal<'a>(
     default_delete_secs: u32,
     default_softban: bool,
     default_dm: bool,
+    duration_minutes: Option<i64>,
 ) -> CreateModal<'a> {
-    let default_purge = match default_delete_secs {
-        0 => "0",
-        1..=3600 => "3600",
-        3601..=21600 => "21600",
-        21601..=86400 => "86400",
-        86401..=259200 => "259200",
-        _ => "604800",
+    let clamped_secs = default_delete_secs.min(604_800);
+    let preset_vals: &[(&str, &str)] = &[
+        ("Keep Messages", "0"),
+        ("Last 1 Hour", "3600"),
+        ("Last 6 Hours", "21600"),
+        ("Last 24 Hours", "86400"),
+        ("Last 3 Days", "259200"),
+        ("Last 7 Days", "604800"),
+    ];
+    let exact_str = clamped_secs.to_string();
+    let is_preset = preset_vals.iter().any(|(_, v)| *v == exact_str);
+
+    // Preserve exact user-provided `delete_days` (e.g. 2, 4, 5, 6 days) instead of silently rounding up.
+    let mut purge_options: Vec<CreateRadioGroupOption<'a>> = Vec::with_capacity(7);
+    if !is_preset {
+        let custom_label = format_purge_window(clamped_secs)
+            .map(|lbl| format!("Last {lbl} (selected)"))
+            .unwrap_or_else(|| format!("{clamped_secs}s (selected)"));
+        purge_options.push(
+            CreateRadioGroupOption::new(custom_label, exact_str.clone()).default_selection(true),
+        );
+    }
+    for &(label, val) in preset_vals {
+        purge_options.push(
+            CreateRadioGroupOption::new(label, val)
+                .default_selection(is_preset && val == exact_str),
+        );
+    }
+
+    let note_text = match duration_minutes {
+        Some(mins) => {
+            let hours = mins / 60;
+            format!(
+                "Temporarily banning **{}** (`{}`) for **{hours} hour(s)** (auto-unbans on expiry).",
+                user.display_name(),
+                user.id.get()
+            )
+        }
+        None => format!("Banning **{}** (`{}`).", user.display_name(), user.id.get()),
     };
-    CreateModal::new(modal_id, "Ban User").components(vec![
-        modal_note(format!(
-            "Banning **{}** (`{}`).",
-            user.display_name(),
-            user.id.get()
-        )),
+
+    let mut components = vec![
+        modal_note(note_text),
         modal_radio(
             "Delete Recent Messages",
             "How far back to wipe their recent messages.",
             FIELD_BAN_PURGE,
-            vec![
-                CreateRadioGroupOption::new("Keep Messages", "0")
-                    .default_selection(default_purge == "0"),
-                CreateRadioGroupOption::new("Last 1 Hour", "3600")
-                    .default_selection(default_purge == "3600"),
-                CreateRadioGroupOption::new("Last 6 Hours", "21600")
-                    .default_selection(default_purge == "21600"),
-                CreateRadioGroupOption::new("Last 24 Hours", "86400")
-                    .default_selection(default_purge == "86400"),
-                CreateRadioGroupOption::new("Last 3 Days", "259200")
-                    .default_selection(default_purge == "259200"),
-                CreateRadioGroupOption::new("Last 7 Days", "604800")
-                    .default_selection(default_purge == "604800"),
-            ],
+            purge_options,
             true,
         ),
-        modal_checkbox(
+    ];
+    // Omit incompatible Softban toggle when a temporary ban duration is set.
+    if duration_minutes.is_none() {
+        components.push(modal_checkbox(
             "Softban (Ban & Immediately Unban)",
             "Purges their recent messages and kicks them out without keeping a permanent ban.",
             FIELD_BAN_SOFTBAN,
             default_softban,
-        ),
-        modal_checkbox(
-            "DM User First",
-            "Send them a private message before banning (if they're still in the server).",
-            FIELD_BAN_DM,
-            default_dm,
-        ),
-        modal_text_input(
-            "Reason",
-            "Saved to Discord's audit log and #mod-log.",
-            FIELD_BAN_REASON,
-            InputTextStyle::Paragraph,
-            Some("Why are they being banned?".into()),
-            None,
-            true,
-            450,
-        ),
-    ])
+        ));
+    }
+    components.push(modal_checkbox(
+        "DM User First",
+        "Send them a private message before banning (if they're still in the server).",
+        FIELD_BAN_DM,
+        default_dm,
+    ));
+    components.push(modal_text_input(
+        "Reason",
+        "Saved to Discord's audit log and #mod-log.",
+        FIELD_BAN_REASON,
+        InputTextStyle::Paragraph,
+        Some("Why are they being banned?".into()),
+        None,
+        true,
+        450,
+    ));
+
+    CreateModal::new(modal_id, "Ban User").components(components)
 }
 
 pub(super) fn member_has_guild_perm(
@@ -206,6 +228,7 @@ pub(super) async fn execute_kick(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
+    let reserved_case_id = db::moderation::reserve_case_id(&ctx.data().pool).await.ok();
     let privacy_url = if should_dm {
         resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await
     } else {
@@ -219,6 +242,7 @@ pub(super) async fn execute_kick(
         &guild_name,
         &safe_reason,
         privacy_url.as_deref(),
+        reserved_case_id,
     )
     .await
     {
@@ -238,25 +262,46 @@ pub(super) async fn execute_kick(
         );
     }
 
-    let _ = db::moderation::record_action(
-        &ctx.data().pool,
-        guild_id.get(),
-        "kick",
-        Some(live_target.user.id.get()),
-        Some(ctx.channel_id().get()),
-        actor.user.id.get(),
-        &safe_reason,
-    )
-    .await;
+    let case_id = match reserved_case_id {
+        Some(cid) => db::moderation::record_case_with_id(
+            &ctx.data().pool,
+            cid,
+            guild_id.get(),
+            "kick",
+            Some(live_target.user.id.get()),
+            Some(ctx.channel_id().get()),
+            actor.user.id.get(),
+            &safe_reason,
+            "conduct",
+            db::moderation::default_severity_weight("kick"),
+            None,
+        )
+        .await
+        .ok(),
+        None => db::moderation::record_action(
+            &ctx.data().pool,
+            guild_id.get(),
+            "kick",
+            Some(live_target.user.id.get()),
+            Some(ctx.channel_id().get()),
+            actor.user.id.get(),
+            &safe_reason,
+        )
+        .await
+        .ok(),
+    };
 
-    let log_card = ModLogCard::new("👢 Member Kicked", Color::DARK_ORANGE)
+    let mut log_card = ModLogCard::new("👢 Member Kicked", Color::DARK_ORANGE)
         .field(
             "Member",
             format!("{target_name} (`{}`)", live_target.user.id.get()),
         )
         .field("Moderator", format!("<@{}>", actor.user.id.get()))
-        .field("DM Notice", dm_status)
-        .block("Reason", &safe_reason);
+        .field("DM Notice", dm_status);
+    if let Some(cid) = case_id {
+        log_card = log_card.field("Case", format!("#{cid}"));
+    }
+    log_card = log_card.block("Reason", &safe_reason);
     send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
 
     Ok(format!("👢 Kicked **{target_name}** · {dm_status}."))
@@ -350,6 +395,7 @@ pub(super) async fn execute_ban(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
+    let reserved_case_id = db::moderation::reserve_case_id(&ctx.data().pool).await.ok();
     let privacy_url = if should_dm && current_member.is_some() {
         resolve_dm_privacy_url(&ctx.data(), guild_id.get()).await
     } else {
@@ -368,6 +414,7 @@ pub(super) async fn execute_ban(
             &guild_name,
             &safe_reason,
             privacy_url.as_deref(),
+            reserved_case_id,
         )
         .await
         {
@@ -381,6 +428,7 @@ pub(super) async fn execute_ban(
         &guild_name,
         &dm_reason,
         privacy_url.as_deref(),
+        reserved_case_id,
     )
     .await
     {
@@ -418,6 +466,9 @@ pub(super) async fn execute_ban(
             unban_failed = true;
         }
     }
+    if !softban || unban_failed {
+        let _ = db::sessions::revoke_all_user_sessions(&ctx.data().pool, user.id.get()).await;
+    }
 
     let purge_label = format_purge_window(delete_secs);
     let audit_reason = match &purge_label {
@@ -432,23 +483,41 @@ pub(super) async fn execute_ban(
         "ban"
     };
 
-    let case_id = db::moderation::record_case(
-        &ctx.data().pool,
-        guild_id.get(),
-        action_name,
-        Some(user.id.get()),
-        Some(ctx.channel_id().get()),
-        actor.user.id.get(),
-        &audit_reason,
-        "conduct",
-        db::moderation::default_severity_weight(action_name),
-        duration_minutes,
-    )
-    .await
-    .ok();
+    let case_id = match reserved_case_id {
+        Some(cid) => db::moderation::record_case_with_id(
+            &ctx.data().pool,
+            cid,
+            guild_id.get(),
+            action_name,
+            Some(user.id.get()),
+            Some(ctx.channel_id().get()),
+            actor.user.id.get(),
+            &audit_reason,
+            "conduct",
+            db::moderation::default_severity_weight(action_name),
+            duration_minutes,
+        )
+        .await
+        .ok(),
+        None => db::moderation::record_case(
+            &ctx.data().pool,
+            guild_id.get(),
+            action_name,
+            Some(user.id.get()),
+            Some(ctx.channel_id().get()),
+            actor.user.id.get(),
+            &audit_reason,
+            "conduct",
+            db::moderation::default_severity_weight(action_name),
+            duration_minutes,
+        )
+        .await
+        .ok(),
+    };
 
+    let mut temp_ban_db_failed = false;
     if let Some(mins) = duration_minutes {
-        let _ = db::moderation_cases::create_temp_ban(
+        if let Err(err) = db::moderation_cases::create_temp_ban(
             &ctx.data().pool,
             guild_id.get(),
             user.id.get(),
@@ -457,10 +526,33 @@ pub(super) async fn execute_ban(
             &safe_reason,
             mins,
         )
+        .await
+        {
+            error!(
+                user_id = user.id.get(),
+                duration_minutes = mins,
+                error = %err,
+                "Discord temp ban succeeded but create_temp_ban failed"
+            );
+            temp_ban_db_failed = true;
+        }
+    } else if !softban || unban_failed {
+        // Supersede any stale active temp ban so auto-unban never lifts this permanent ban later.
+        let _ = db::moderation_cases::mark_temp_ban_lifted(
+            &ctx.data().pool,
+            guild_id.get(),
+            user.id.get(),
+            "Superseded by permanent /ban",
+        )
         .await;
     }
 
-    let (title, color) = if softban && !unban_failed {
+    let (title, color) = if temp_ban_db_failed {
+        (
+            "⚠️ Temp Ban Executed — Auto-Unban Schedule FAILED",
+            Color::RED,
+        )
+    } else if softban && !unban_failed {
         ("🧹 User Softbanned", Color::DARK_ORANGE)
     } else if duration_minutes.is_some() {
         ("⏳ User Temporarily Banned", Color::DARK_RED)
@@ -477,6 +569,12 @@ pub(super) async fn execute_ban(
     if let Some(ts) = temp_ban_until_unix {
         log_card = log_card.field("Expires", format!("<t:{ts}:F> (<t:{ts}:R>)"));
     }
+    if temp_ban_db_failed {
+        log_card = log_card.field(
+            "Auto-Unban Warning",
+            "Database write failed — user is banned in Discord without an automatic expiry job. Unban manually when due.",
+        );
+    }
     if let Some(ref lbl) = purge_label {
         log_card = log_card.field("Message Purge", lbl);
     }
@@ -486,7 +584,12 @@ pub(super) async fn execute_ban(
     let purge_note = purge_label
         .map(|lbl| format!(", deleted {lbl} of messages"))
         .unwrap_or_default();
-    if softban && unban_failed {
+    if temp_ban_db_failed {
+        Ok(format!(
+            "⚠️ Banned **{display_name}** (`{}`){purge_note}, **but saving the automatic unban schedule failed!** Please note the expiry and unban manually or re-apply.",
+            user.id.get()
+        ))
+    } else if softban && unban_failed {
         Ok(format!(
             "⚠️ Banned **{display_name}** (`{}`){purge_note}, but the automatic unban step failed. Run `/unban` to finish the softban.",
             user.id.get()

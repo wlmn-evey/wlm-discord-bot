@@ -202,14 +202,18 @@ pub async fn on_member_update(
     after: &Member,
     state: &AppState,
 ) {
-    if after.user.bot() || state.config.guild_id != Some(after.guild_id.get()) {
+    if after.user.bot()
+        || state.config.guild_id != Some(after.guild_id.get())
+        || after.pending()
+        || after.flags.contains(serenity::GuildMemberFlags::IS_GUEST)
+    {
         return;
     }
 
     // If a member just completed Discord Membership Screening (`pending` true -> false, or
     // cache-miss where `before` is `None` and the member is roleless & no longer pending)
     // and has neither Member nor Unapproved role yet, greet & place them in waiting room —
-    // unless they already set a compliant server nickname (in which case fall through to
+    // unless they already set a compliant nickname/global name (in which case fall through to
     // auto-approval below).
     let completed_screening = before.is_some_and(|prev| prev.pending() && !after.pending())
         || (before.is_none() && !after.pending() && after.roles.is_empty());
@@ -221,9 +225,10 @@ pub async fn on_member_update(
         && !after.roles.contains(&RoleId::new(unapproved_id))
         && !after.roles.contains(&RoleId::new(member_id))
     {
-        let already_set_compliant_nick = if let Some(nick) = after.nick.as_deref() {
+        let effective_name = after.nick.as_deref().or(after.user.global_name.as_deref());
+        let already_set_compliant_nick = if let Some(name) = effective_name {
             let (re, _) = resolve_pronoun_config(state, after.guild_id).await;
-            matches_pronoun_policy(nick, &re)
+            matches_pronoun_policy(name, &re)
         } else {
             false
         };
@@ -335,6 +340,15 @@ pub async fn on_member_update(
 
     // Skip if a button / modal / `/approve` handler already holds the in-flight lock for this user.
     if state.approvals_in_flight.contains(&after.user.id.get()) {
+        return;
+    }
+
+    // Never auto-approve quarantined/restricted accounts or accounts with non-onboarding roles.
+    if super::member_has_restricted_role(&ctx.cache, after.guild_id, &after.roles) {
+        return;
+    }
+    let has_unapproved = unapproved_role.is_some_and(|u| after.roles.contains(&u));
+    if !has_unapproved && !after.roles.is_empty() {
         return;
     }
 
@@ -542,6 +556,12 @@ pub async fn on_interaction_create(
                                     .get(&component.user.id)
                                     .map(|m| m.display_name().to_string())
                             })
+                        })
+                        .or_else(|| {
+                            component
+                                .member
+                                .as_ref()
+                                .map(|m| m.display_name().to_string())
                         })
                         .unwrap_or_else(|| component.user.display_name().to_string());
                     let modal = build_custom_pronoun_modal(

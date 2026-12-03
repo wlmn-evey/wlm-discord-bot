@@ -4,7 +4,7 @@ use chrono::Duration as ChronoDuration;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, ChannelType, Color, CreateAllowedMentions, CreateComponent, GuildChannel, GuildId,
-    Http,
+    Http, Permissions,
 };
 use tracing::{info, warn};
 
@@ -288,7 +288,9 @@ pub(super) async fn maybe_post_scheduled_sam_digest(
 )]
 pub async fn sam_digest(
     ctx: BotContext<'_>,
-    #[description = "Staff channel where digests should be posted"] channel: Option<GuildChannel>,
+    #[description = "Staff channel where digests should be posted"]
+    #[channel_types("Text", "News")]
+    channel: Option<GuildChannel>,
     #[description = "How often to post automated digests"] cadence: Option<SamDigestCadence>,
     #[description = "Post a digest right now to test it (default: false)"] send_now: Option<bool>,
 ) -> Result<(), BotError> {
@@ -395,18 +397,37 @@ pub async fn sam_digest(
     let ch_display = target_ch
         .map(|id| format!("<#{id}>"))
         .unwrap_or_else(|| "Not set".to_string());
-    let card = vec![container(
-        Color::TEAL,
-        vec![
-            text("## 📊 Automated SAM Digest Settings"),
-            divider(),
-            text(format!(
-                "**Channel:** {ch_display}\n**Schedule:** {}",
-                SamDigestCadence::label_from_str(&target_cadence)
-            )),
-            text("-# Pass `channel`, `cadence`, or `send_now:true` to update or test right away."),
-        ],
-    )];
+    let perm_warning = target_ch.and_then(|cid| {
+        let bot_id = ctx.framework().bot_id();
+        ctx.cache().guild(guild_id).and_then(|g| {
+            let bot_member = g.members.get(&bot_id)?;
+            let ch = g.viewable_channels.get(&ChannelId::new(cid))?;
+            let perms = g.user_permissions_in(ch, bot_member);
+            let can_post = perms.administrator()
+                || perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES);
+            (!can_post).then(|| {
+                format!(
+                    "⚠️ **Permission warning:** I appear to be missing **View Channel** or **Send Messages** in <#{cid}>, so automated digests will fail until you grant those permissions."
+                )
+            })
+        })
+    });
+    let mut children = vec![
+        text("## 📊 Automated SAM Digest Settings"),
+        divider(),
+        text(format!(
+            "**Channel:** {ch_display}\n**Schedule:** {}",
+            SamDigestCadence::label_from_str(&target_cadence)
+        )),
+    ];
+    if let Some(warning) = perm_warning {
+        children.push(divider());
+        children.push(text(warning));
+    }
+    children.push(text(
+        "-# Pass `channel`, `cadence`, or `send_now:true` to update or test right away.",
+    ));
+    let card = vec![container(Color::TEAL, children)];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }

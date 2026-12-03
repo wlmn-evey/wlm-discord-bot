@@ -21,9 +21,9 @@ use crate::serde_snowflake::{from_db_id, normalize_reason};
 use super::auth::invoker_display_name;
 use super::mod_log::{ModLogCard, send_mod_log_v2};
 use super::role_order::{
-    RoleMovePlacement, RoleOrderCapacity, RoleOrderInfo, RoleRank, allocate_positions_for_order,
-    analyze_role_order_capacity, compute_recommended_manageable_order, compute_role_move_order,
-    role_rank,
+    ActorCeiling, RoleMovePlacement, RoleOrderCapacity, RoleOrderInfo, RoleRank,
+    allocate_positions_for_order, analyze_role_order_capacity_with_ceiling,
+    compute_recommended_manageable_order, compute_role_move_order, role_rank,
 };
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
@@ -189,8 +189,8 @@ async fn fetch_live_role_snapshot(
     let is_bot_owner = state.config.bot_owner_ids.contains(&actor_id.get());
     let actor_unrestricted = is_bot_owner || actor_id == guild_owner_id;
     let actor_is_admin = actor_unrestricted || actor_perms.administrator();
-    let actor_top_rank = if actor_unrestricted {
-        None
+    let actor_ceiling = if actor_unrestricted {
+        ActorCeiling::Owner
     } else {
         actor_role_ids
             .iter()
@@ -200,6 +200,7 @@ async fn fetch_live_role_snapshot(
                     .map(|r| (r.position, Reverse(r.id.get())))
             })
             .max()
+            .map_or(ActorCeiling::NoRoles, ActorCeiling::Rank)
     };
 
     let mut sorted_roles: Vec<&Role> = live_roles.iter().collect();
@@ -255,9 +256,14 @@ async fn fetch_live_role_snapshot(
         });
     }
 
-    let bot_capacity = analyze_role_order_capacity(gid, &order_infos, bot_top_rank, None);
+    let bot_capacity = analyze_role_order_capacity_with_ceiling(
+        gid,
+        &order_infos,
+        bot_top_rank,
+        ActorCeiling::Owner,
+    );
     let actor_capacity =
-        analyze_role_order_capacity(gid, &order_infos, bot_top_rank, actor_top_rank);
+        analyze_role_order_capacity_with_ceiling(gid, &order_infos, bot_top_rank, actor_ceiling);
 
     Ok(LiveRoleSnapshot {
         bot_can_manage_roles,
@@ -903,7 +909,11 @@ pub async fn role_organize(
         return Ok(());
     };
 
-    if comp.defer_ephemeral(ctx.http()).await.is_err() {
+    if comp
+        .create_response(ctx.http(), serenity::CreateInteractionResponse::Acknowledge)
+        .await
+        .is_err()
+    {
         return Ok(());
     }
 

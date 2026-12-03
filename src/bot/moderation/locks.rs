@@ -22,13 +22,71 @@ use crate::db;
 use crate::serde_snowflake::{format_discord_timestamp, from_db_id, truncate_chars};
 use crate::state::AppState;
 
-use super::auth::{
-    cached_user_is_staff_moderator, is_staff_moderator, member_is_staff_moderator,
-    resolve_live_member,
+use super::auth::{member_is_staff_moderator, resolve_live_member};
+use super::channel_ops::{
+    UnlockChannelError, unlock_channel_with_handle, unlock_channel_with_token,
 };
-use super::channel_ops::{UnlockChannelError, unlock_channel_with_handle};
 
 pub const BTN_UNLOCK_CHANNEL_PREFIX: &str = "unlock_channel_";
+
+fn member_can_view_locks(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    member: &serenity::Member,
+    state: &AppState,
+) -> bool {
+    if member_is_staff_moderator(cache, guild_id, member, state) {
+        return true;
+    }
+    cache
+        .guild(guild_id)
+        .map(|g| {
+            let perms = g.member_permissions(member);
+            g.owner_id == member.user.id
+                || perms.administrator()
+                || perms.contains(Permissions::MANAGE_CHANNELS)
+        })
+        .unwrap_or(false)
+}
+
+fn actor_can_view_locked_channel(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    actor: &serenity::Member,
+    channel_id_raw: i64,
+    is_thread: bool,
+    state: &AppState,
+) -> bool {
+    if state.config.bot_owner_ids.contains(&actor.user.id.get()) {
+        return true;
+    }
+    let Some(cid_nz) = from_db_id(channel_id_raw) else {
+        return false;
+    };
+    let cid = ChannelId::new(cid_nz.get());
+    cache
+        .guild(guild_id)
+        .map(|g| {
+            if g.owner_id == actor.user.id || g.member_permissions(actor).administrator() {
+                return true;
+            }
+            if is_thread {
+                if let Some(th) = g.threads.iter().find(|t| t.id.get() == cid.get())
+                    && let Some(parent) = g.viewable_channels.get(&th.parent_id)
+                {
+                    return g
+                        .user_permissions_in(parent, actor)
+                        .contains(Permissions::VIEW_CHANNEL);
+                }
+                return false;
+            }
+            g.viewable_channels.get(&cid).is_some_and(|ch| {
+                g.user_permissions_in(ch, actor)
+                    .contains(Permissions::VIEW_CHANNEL)
+            })
+        })
+        .unwrap_or(false)
+}
 
 /// Autocomplete callback for `/unlock` listing currently locked channels and threads.
 pub async fn autocomplete_locked_channels<'a>(
@@ -38,7 +96,14 @@ pub async fn autocomplete_locked_channels<'a>(
     let Some(guild_id) = ctx.guild_id() else {
         return serenity::CreateAutocompleteResponse::new();
     };
-    let rows = db::channel_locks::list_locked_channels(&ctx.data().pool, guild_id.get())
+    let Some(actor) = ctx.author_member().await else {
+        return serenity::CreateAutocompleteResponse::new();
+    };
+    let state = ctx.data();
+    if !member_can_view_locks(ctx.cache(), guild_id, &actor, &state) {
+        return serenity::CreateAutocompleteResponse::new();
+    }
+    let rows = db::channel_locks::list_locked_channels(&state.pool, guild_id.get())
         .await
         .unwrap_or_default();
     let needle = partial.trim().to_lowercase();
@@ -59,6 +124,16 @@ pub async fn autocomplete_locked_channels<'a>(
 
     let choices: Vec<serenity::AutocompleteChoice<'a>> = rows
         .into_iter()
+        .filter(|r| {
+            actor_can_view_locked_channel(
+                ctx.cache(),
+                guild_id,
+                &actor,
+                r.channel_id,
+                r.is_thread,
+                &state,
+            )
+        })
         .filter_map(|r| {
             let id_str = r.channel_id.to_string();
             let ch_label = names
@@ -83,9 +158,24 @@ pub async fn autocomplete_locked_channels<'a>(
 async fn render_locks_card<'a>(
     ctx: BotContext<'_>,
     guild_id: GuildId,
+    actor: &serenity::Member,
     select_id: Option<&str>,
 ) -> Result<(Vec<CreateComponent<'a>>, usize), BotError> {
-    let rows = db::channel_locks::list_locked_channels(&ctx.data().pool, guild_id.get()).await?;
+    let state = ctx.data();
+    let rows: Vec<_> = db::channel_locks::list_locked_channels(&state.pool, guild_id.get())
+        .await?
+        .into_iter()
+        .filter(|r| {
+            actor_can_view_locked_channel(
+                ctx.cache(),
+                guild_id,
+                actor,
+                r.channel_id,
+                r.is_thread,
+                &state,
+            )
+        })
+        .collect();
     let count = rows.len();
 
     let names: std::collections::HashMap<i64, String> = ctx
@@ -182,39 +272,42 @@ async fn render_locks_card<'a>(
 #[poise::command(
     slash_command,
     guild_only,
-    required_permissions = "MANAGE_CHANNELS",
     default_member_permissions = "MANAGE_CHANNELS"
 )]
 pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !is_staff_moderator(ctx).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Only moderators or channel managers can view active channel locks.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
     ctx.defer_ephemeral().await?;
 
+    let state = ctx.data();
+    let Some(initial_actor) = resolve_live_member(ctx, guild_id, ctx.author().id, None).await
+    else {
+        ctx.say("Couldn't verify your permissions right now.")
+            .await?;
+        return Ok(());
+    };
+    if !member_can_view_locks(ctx.cache(), guild_id, &initial_actor, &state) {
+        ctx.say("Only moderators or channel managers can view active channel locks.")
+            .await?;
+        return Ok(());
+    }
+
     let select_id = format!("locks_unlock_sel_{}", ctx.id());
-    let (card, count) = render_locks_card(ctx, guild_id, Some(&select_id)).await?;
+    let (card, count) = render_locks_card(ctx, guild_id, &initial_actor, Some(&select_id)).await?;
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     if count == 0 {
         return Ok(());
     }
 
     let caller_id = ctx.author().id;
-    let state = ctx.data();
     let s_f = select_id.clone();
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
         .filter(move |i| i.data.custom_id.as_str() == s_f)
         .timeout(Duration::from_secs(V2_COLLECTOR_MAX_SECS))
         .stream();
 
+    let mut last_actor = initial_actor;
     let mut revoked = false;
     loop {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -233,20 +326,29 @@ pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
             );
             continue;
         }
+        if comp.guild_id != Some(guild_id) {
+            continue;
+        }
+        // Defer immediately before any live member/channel REST lookups so Discord never times out.
+        if comp.defer_ephemeral(ctx.http()).await.is_err() {
+            continue;
+        }
         let live_actor =
             resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
-        let Some(actor) = live_actor
-            .filter(|_| comp.guild_id == Some(guild_id))
-            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+        let Some(actor) =
+            live_actor.filter(|m| member_can_view_locks(ctx.cache(), guild_id, m, &state))
         else {
-            spawn_ephemeral_click_notice(
-                ctx.serenity_context().http.clone(),
-                comp,
-                "Your permissions changed, so please run `/locks` again.",
-            );
+            let _ = comp
+                .edit_response(
+                    ctx.http(),
+                    EditInteractionResponse::new()
+                        .content("Your permissions changed, so please run `/locks` again."),
+                )
+                .await;
             revoked = true;
             break;
         };
+        last_actor = actor.clone();
 
         let target_cid = match &comp.data.kind {
             ComponentInteractionDataKind::StringSelect { values } => values
@@ -256,19 +358,24 @@ pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
             _ => None,
         };
         let Some(cid) = target_cid else {
+            let _ = comp
+                .edit_response(
+                    ctx.http(),
+                    EditInteractionResponse::new().content("Couldn't identify that channel."),
+                )
+                .await;
             continue;
         };
 
         if let Err(msg) =
             check_member_unlock_perm(ctx.http(), ctx.cache(), guild_id, cid, &actor, &state).await
         {
-            spawn_ephemeral_click_notice(ctx.serenity_context().http.clone(), comp, msg);
+            let _ = comp
+                .edit_response(ctx.http(), EditInteractionResponse::new().content(msg))
+                .await;
             continue;
         }
 
-        if comp.defer_ephemeral(ctx.http()).await.is_err() {
-            continue;
-        }
         let reply = match unlock_channel_with_handle(
             ctx.http(),
             ctx.cache(),
@@ -299,7 +406,9 @@ pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
             )
             .await;
 
-        if let Ok((updated, remaining)) = render_locks_card(ctx, guild_id, Some(&select_id)).await {
+        if let Ok((updated, remaining)) =
+            render_locks_card(ctx, guild_id, &actor, Some(&select_id)).await
+        {
             edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
             if remaining == 0 {
                 break;
@@ -307,16 +416,20 @@ pub async fn locks(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     }
 
-    let still_mod =
-        !revoked && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state);
-    if !still_mod {
+    let still_allowed = !revoked
+        && ctx
+            .cache()
+            .guild(guild_id)
+            .and_then(|g| g.members.get(&caller_id).cloned())
+            .is_some_and(|m| member_can_view_locks(ctx.cache(), guild_id, &m, &state));
+    if !still_allowed {
         edit_v2_deferred(
             ctx,
-            revoked_access_card("Your moderator permissions changed, so this view was closed."),
+            revoked_access_card("Your permissions changed, so this view was closed."),
             CreateAllowedMentions::new(),
         )
         .await;
-    } else if let Ok((final_card, _)) = render_locks_card(ctx, guild_id, None).await {
+    } else if let Ok((final_card, _)) = render_locks_card(ctx, guild_id, &last_actor, None).await {
         edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     }
     Ok(())
@@ -402,7 +515,8 @@ async fn check_member_unlock_perm(
     }
 }
 
-/// Handle persistent `unlock_channel_<channel_id>` button clicks on `#mod-log` lock cards.
+/// Handle persistent `unlock_channel_<channel_id>_<token>` (and legacy `unlock_channel_<channel_id>`)
+/// button clicks on `#mod-log` lock cards.
 pub async fn handle_unlock_channel_button(
     ctx: &serenity::Context,
     component: &ComponentInteraction,
@@ -415,7 +529,12 @@ pub async fn handle_unlock_channel_button(
     else {
         return;
     };
-    let Some(cid_raw) = id_str.parse::<u64>().ok().filter(|&v| v > 0) else {
+    let (cid_part, button_token) = match id_str.split_once('_') {
+        Some((cid, tok)) if !tok.is_empty() && tok != "done" => (cid, Some(tok)),
+        None => (id_str, None),
+        _ => return,
+    };
+    let Some(cid_raw) = cid_part.parse::<u64>().ok().filter(|&v| v > 0) else {
         return;
     };
     let Some(guild_id_raw) = state.config.guild_id else {
@@ -474,32 +593,68 @@ pub async fn handle_unlock_channel_button(
         return;
     }
 
-    let (reply, disable_label) = match unlock_channel_with_handle(
-        &ctx.http,
-        &ctx.cache,
-        state,
-        guild_id,
-        target_id,
-        actor.user.id.get(),
-        format!("<@{}>", actor.user.id.get()),
-        None,
-        true,
-    )
-    .await
-    {
-        Ok(()) => (
-            format!("🔓 Unlocked <#{cid_raw}> and restored its permissions."),
-            Some(format!("Unlocked by {}", actor.display_name())),
-        ),
-        Err(UnlockChannelError::NotLocked) => (
+    // Verify this button belongs to the *current* active lock instance (preventing stale buttons
+    // from an earlier lock from unlocking a newer lock on the same channel).
+    let snapshots =
+        match db::channel_locks::get_lock_snapshots(&state.pool, guild_id.get(), cid_raw).await {
+            Ok(rows) => rows,
+            Err(_) => {
+                let _ = component
+                    .edit_response(
+                        &ctx.http,
+                        EditInteractionResponse::new()
+                            .content("Couldn't check that lock right now. Try again in a moment."),
+                    )
+                    .await;
+                return;
+            }
+        };
+
+    let (reply, disable_label) = if snapshots.is_empty() {
+        (
             format!("ℹ️ <#{cid_raw}> is already unlocked."),
             Some("Already Unlocked".to_string()),
-        ),
-        Err(_) => (
-            "Couldn't unlock that channel right now. Please check my permissions there."
-                .to_string(),
-            None,
-        ),
+        )
+    } else {
+        let active_token = snapshots.first().and_then(|s| s.lock_token.as_deref());
+        if active_token != button_token {
+            (
+                format!(
+                    "ℹ️ This button is from an earlier lock on <#{cid_raw}>. Use the latest `#mod-log` card or `/unlock` to unlock the current lock."
+                ),
+                Some("Expired Lock Button".to_string()),
+            )
+        } else {
+            match unlock_channel_with_token(
+                &ctx.http,
+                &ctx.cache,
+                state,
+                guild_id,
+                target_id,
+                actor.user.id.get(),
+                format!("<@{}>", actor.user.id.get()),
+                None,
+                true,
+                button_token,
+                Some(component.message.id.get()),
+            )
+            .await
+            {
+                Ok(()) => (
+                    format!("🔓 Unlocked <#{cid_raw}> and restored its permissions."),
+                    Some(format!("Unlocked by {}", actor.display_name())),
+                ),
+                Err(UnlockChannelError::NotLocked) => (
+                    format!("ℹ️ <#{cid_raw}> is already unlocked."),
+                    Some("Already Unlocked".to_string()),
+                ),
+                Err(_) => (
+                    "Couldn't unlock that channel right now. Please check my permissions there."
+                        .to_string(),
+                    None,
+                ),
+            }
+        }
     };
 
     let _ = component

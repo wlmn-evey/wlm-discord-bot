@@ -347,8 +347,18 @@ async fn case_comments_voiding_temp_bans_and_templates_work_end_to_end() {
         .unwrap();
     assert!(claimed_again.is_empty());
 
-    // Lift tb1 early via DELETE /api/moderation/temp-bans/{user_id}
-    let (status, body) = send_req(
+    // Early lift checks active temp_ban first (404 when absent) and requires live bot (503 offline)
+    let (status_missing, body_missing) = send_req(
+        &app,
+        Method::DELETE,
+        &format!("/api/moderation/temp-bans/{MEMBER_B}"),
+        Some(&mod_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status_missing, StatusCode::NOT_FOUND, "{body_missing}");
+
+    let (status_offline, body_offline) = send_req(
         &app,
         Method::DELETE,
         &format!("/api/moderation/temp-bans/{MEMBER_A}"),
@@ -356,9 +366,18 @@ async fn case_comments_voiding_temp_bans_and_templates_work_end_to_end() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let lift_json: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(lift_json["lifted"], true);
+    assert_eq!(
+        status_offline,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{body_offline}"
+    );
+    // Still active in DB because bot was offline and Discord unban did not execute
+    assert!(
+        db::moderation_cases::get_active_temp_ban(&state.pool, GUILD_ID, MEMBER_A)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let _ = tb1;
 
     // 3. Moderation Templates CRUD + uniqueness enforcement
@@ -424,4 +443,214 @@ async fn case_comments_voiding_temp_bans_and_templates_work_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Template CRUD must emit audit logs (and remain excluded from disciplinary_only)
+    let (all_logs, _) = db::moderation::list_actions_filtered(
+        &state.pool,
+        GUILD_ID,
+        &db::moderation::ModerationLogFilter {
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(all_logs.iter().any(|l| l.action == "template_created"));
+    assert!(all_logs.iter().any(|l| l.action == "template_updated"));
+    assert!(all_logs.iter().any(|l| l.action == "template_deleted"));
+
+    let (disc_logs, _) = db::moderation::list_actions_filtered(
+        &state.pool,
+        GUILD_ID,
+        &db::moderation::ModerationLogFilter {
+            disciplinary_only: true,
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(disc_logs.iter().all(|l| !l.action.starts_with("template_")));
+}
+
+#[tokio::test]
+async fn hardening_coi_self_void_non_disciplinary_and_temp_ban_retry_backoff() {
+    let state = test_state().await;
+    let app = build_router(state.clone());
+
+    let mod1_cookie =
+        create_signed_session_cookie(&state, "mod1-hardening", MOD_ONE, false, true, false).await;
+    let mod1_member_cookie =
+        create_signed_member_session_cookie(&state, "mod1-mem-hardening", MOD_ONE, true).await;
+
+    // 1. Self-appeal COI: MOD_TWO warns MOD_ONE; MOD_ONE appeals and tries to resolve their own appeal
+    let mod1_case_id = db::moderation::record_action(
+        &state.pool,
+        GUILD_ID,
+        "warn_yellow",
+        Some(MOD_ONE),
+        None,
+        MOD_TWO,
+        "Internal conduct warning",
+    )
+    .await
+    .unwrap();
+
+    // MOD_ONE cannot void a case targeting themselves
+    let (status, body) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/moderation/cases/{mod1_case_id}/void"),
+        Some(&mod1_cookie),
+        Some(serde_json::json!({ "reason": "Self-void attempt", "reverse": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (st_app, app_body) = send_req(
+        &app,
+        Method::POST,
+        "/api/member/appeals",
+        Some(&mod1_member_cookie),
+        Some(serde_json::json!({
+            "case_id": mod1_case_id,
+            "reason": "Appealing my own staff warning to test conflict-of-interest lock."
+        })),
+    )
+    .await;
+    assert_eq!(st_app, StatusCode::CREATED, "{app_body}");
+    let appeal_id = serde_json::from_str::<Value>(&app_body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // API rejects appellant resolving their own appeal
+    let (st_self_res, body_self_res) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/moderation/appeals/{appeal_id}/resolve"),
+        Some(&mod1_cookie),
+        Some(serde_json::json!({
+            "status": "overturned",
+            "reason": "Approving my own appeal",
+            "reverse_action": false,
+            "dm_user": false
+        })),
+    )
+    .await;
+    assert_eq!(st_self_res, StatusCode::FORBIDDEN, "{body_self_res}");
+
+    // DB layer also enforces appellant_id != reviewer_id atomically
+    let db_coi = db::moderation_cases::resolve_appeal(
+        &state.pool,
+        GUILD_ID,
+        appeal_id,
+        MOD_ONE,
+        "overturned",
+        "Bypass attempt",
+    )
+    .await;
+    assert!(matches!(
+        db_coi,
+        Err(db::moderation_cases::ModCaseError::Forbidden(_))
+    ));
+
+    // 2. Non-disciplinary logs cannot be voided
+    let config_case_id = db::moderation::record_action(
+        &state.pool,
+        GUILD_ID,
+        "config_updated",
+        None,
+        None,
+        MOD_ONE,
+        "Changed settings",
+    )
+    .await
+    .unwrap();
+    let (st_non_disc, body_non_disc) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/moderation/cases/{config_case_id}/void"),
+        Some(&mod1_cookie),
+        Some(serde_json::json!({ "reason": "Trying to void audit log", "reverse": false })),
+    )
+    .await;
+    assert_eq!(st_non_disc, StatusCode::BAD_REQUEST, "{body_non_disc}");
+
+    // 3. Concurrent create_temp_ban calls for same user do not fail with 23505
+    let (r1, r2) = tokio::join!(
+        db::moderation_cases::create_temp_ban(
+            &state.pool,
+            GUILD_ID,
+            MEMBER_A,
+            None,
+            MOD_ONE,
+            "Concurrent ban A",
+            120
+        ),
+        db::moderation_cases::create_temp_ban(
+            &state.pool,
+            GUILD_ID,
+            MEMBER_A,
+            None,
+            MOD_TWO,
+            "Concurrent ban B",
+            180
+        )
+    );
+    assert!(r1.is_ok(), "r1 failed: {r1:?}");
+    assert!(r2.is_ok(), "r2 failed: {r2:?}");
+    let active_tb = db::moderation_cases::get_active_temp_ban(&state.pool, GUILD_ID, MEMBER_A)
+        .await
+        .unwrap()
+        .expect("one active temp ban must remain");
+
+    // 4. Retry-backoff lifecycle: list_due_temp_bans -> record_temp_ban_retry_failure -> mark_temp_ban_lifted_by_id
+    let past_ts = (Utc::now() - Duration::minutes(5))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    sqlx::query("UPDATE temp_bans SET expires_at = $1 WHERE id = $2")
+        .bind(&past_ts)
+        .bind(active_tb.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    let due = db::moderation_cases::list_due_temp_bans(&state.pool, GUILD_ID)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, active_tb.id);
+
+    // Record transient failure -> still unlifted, but backed off so not immediately due
+    db::moderation_cases::record_temp_ban_retry_failure(&state.pool, GUILD_ID, active_tb.id)
+        .await
+        .unwrap();
+    let due_during_backoff = db::moderation_cases::list_due_temp_bans(&state.pool, GUILD_ID)
+        .await
+        .unwrap();
+    assert!(due_during_backoff.is_empty());
+    assert!(
+        db::moderation_cases::get_active_temp_ban(&state.pool, GUILD_ID, MEMBER_A)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Once Discord unban succeeds, mark_temp_ban_lifted_by_id lifts it permanently
+    assert!(
+        db::moderation_cases::mark_temp_ban_lifted_by_id(
+            &state.pool,
+            GUILD_ID,
+            active_tb.id,
+            "expired"
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        db::moderation_cases::get_active_temp_ban(&state.pool, GUILD_ID, MEMBER_A)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

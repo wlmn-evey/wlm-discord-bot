@@ -68,6 +68,8 @@ pub struct PromoteMemberResponse {
     pub role_name: String,
     pub dm_sent: bool,
     pub announced: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_role_ids: Vec<String>,
 }
 
 async fn resolve_splatted_role_id(state: &AppState, guild_id: u64) -> Option<u64> {
@@ -291,6 +293,62 @@ pub async fn update_member_roles(
                 error = %err,
                 "Failed to mutate member role via dashboard"
             );
+            // Record already-applied partial role mutations before returning 502 so audit trail stays accurate.
+            if !added_ids.is_empty() || !removed_ids.is_empty() {
+                let mut partial_parts = Vec::new();
+                if !added_names.is_empty() {
+                    partial_parts.push(format!("Added {}", added_names.join(", ")));
+                }
+                if !removed_names.is_empty() {
+                    partial_parts.push(format!("Removed {}", removed_names.join(", ")));
+                }
+                let partial_summary = partial_parts.join(" · ");
+                let _ = db::moderation::record_action(
+                    &state.pool,
+                    gid,
+                    "role_update",
+                    Some(target_id.get()),
+                    None,
+                    staff_uid,
+                    &format!(
+                        "{partial_summary} (Partial — failed {} @{rname}, Dashboard): {safe_reason}",
+                        if is_add { "adding" } else { "removing" }
+                    ),
+                )
+                .await;
+                let mut partial_card = ModLogCard::new(
+                    "⚠️ Member Roles Partially Updated (Dashboard)",
+                    Color::ORANGE,
+                )
+                .field("Member", format!("<@{}>", target_id.get()))
+                .field("Staff", format_staff_actor(&staff.display_name, staff_uid))
+                .field(
+                    "Failed On",
+                    format!("{} @{rname}", if is_add { "Adding" } else { "Removing" }),
+                );
+                if !added_ids.is_empty() {
+                    partial_card = partial_card.field(
+                        "Added",
+                        added_ids
+                            .iter()
+                            .map(|id| format!("<@&{id}>"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+                if !removed_ids.is_empty() {
+                    partial_card = partial_card.field(
+                        "Removed",
+                        removed_ids
+                            .iter()
+                            .map(|id| format!("<@&{id}>"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+                partial_card = partial_card.block("Reason", &safe_reason);
+                send_mod_log_v2(&handle.http, &state, guild_id, partial_card).await;
+            }
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 format!(
@@ -447,7 +505,7 @@ pub async fn promote_member(
     let splatted_role_id = resolve_splatted_role_id(&state, gid).await;
     let bot_id = handle.cache.current_user().id;
 
-    let (role_name, guild_name, validated_channel) = handle
+    let (role_name, guild_name, validated_channel, validated_extra_removes) = handle
         .cache
         .guild(guild_id)
         .map(|guild| {
@@ -468,23 +526,30 @@ pub async fn promote_member(
             ) {
                 return Err((StatusCode::FORBIDDEN, msg.to_string()));
             }
+            let mut extra_removes: Vec<(u64, String)> = Vec::new();
             for &rm_id in &extra_remove_ids {
-                if let Some(rm_role) = guild.roles.get(&RoleId::new(rm_id))
-                    && let Err(msg) = evaluate_role_in_guild(
-                        &guild,
-                        bot_id,
-                        staff_uid,
-                        true,
-                        rm_role,
-                        splatted_role_id,
-                        &state.config,
-                    )
-                {
+                // Fail closed if an extra_remove_ids entry is missing from the guild role cache.
+                let Some(rm_role) = guild.roles.get(&RoleId::new(rm_id)) else {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        format!("Role {rm_id} in remove_role_ids was not found in this server."),
+                    ));
+                };
+                if let Err(msg) = evaluate_role_in_guild(
+                    &guild,
+                    bot_id,
+                    staff_uid,
+                    true,
+                    rm_role,
+                    splatted_role_id,
+                    &state.config,
+                ) {
                     return Err((
                         StatusCode::FORBIDDEN,
                         format!("Cannot remove @{}: {msg}", rm_role.name),
                     ));
                 }
+                extra_removes.push((rm_id, rm_role.name.to_string()));
             }
             let validated_ch = if let Some(cid_raw) = announce_cid {
                 let cid = ChannelId::new(cid_raw);
@@ -517,7 +582,12 @@ pub async fn promote_member(
             } else {
                 None
             };
-            Ok((role.name.to_string(), guild.name.to_string(), validated_ch))
+            Ok((
+                role.name.to_string(),
+                guild.name.to_string(),
+                validated_ch,
+                extra_removes,
+            ))
         })
         .unwrap_or_else(|| {
             Err((
@@ -585,21 +655,30 @@ pub async fn promote_member(
     }
 
     // Optionally remove superseded tier roles on promotion
+    let mut removed_extra_ids: Vec<String> = Vec::new();
+    let mut removed_extra_names: Vec<String> = Vec::new();
     if is_promote {
-        for rm_id in extra_remove_ids {
+        for (rm_id, rm_name) in validated_extra_removes {
             let rm_role = RoleId::new(rm_id);
-            if target_member.roles.contains(&rm_role)
-                && let Err(err) = handle
+            if target_member.roles.contains(&rm_role) {
+                match handle
                     .http
                     .remove_member_role(guild_id, target_id, rm_role, Some(&safe_reason))
                     .await
-            {
-                warn!(
-                    user_id = target_id.get(),
-                    role_id = rm_id,
-                    error = %err,
-                    "Failed to remove superseded role during promotion"
-                );
+                {
+                    Ok(()) => {
+                        removed_extra_ids.push(rm_id.to_string());
+                        removed_extra_names.push(format!("@{rm_name}"));
+                    }
+                    Err(err) => {
+                        warn!(
+                            user_id = target_id.get(),
+                            role_id = rm_id,
+                            error = %err,
+                            "Failed to remove superseded role during promotion"
+                        );
+                    }
+                }
             }
         }
     }
@@ -645,8 +724,13 @@ pub async fn promote_member(
     }
 
     let action_name = if is_promote { "promote" } else { "demote" };
+    let removed_suffix = if removed_extra_names.is_empty() {
+        String::new()
+    } else {
+        format!(" · Removed {}", removed_extra_names.join(", "))
+    };
     let db_detail = format!(
-        "{} @{} ({}) (Dashboard): {safe_reason}",
+        "{} @{} ({}){removed_suffix} (Dashboard): {safe_reason}",
         if is_promote {
             "Promoted to"
         } else {
@@ -674,17 +758,28 @@ pub async fn promote_member(
     } else {
         ("⬇️ Member Role Demoted (Dashboard)", Color::ORANGE)
     };
-    let log_card = ModLogCard::new(title, color)
+    let mut log_card = ModLogCard::new(title, color)
         .field("Member", format!("<@{}>", target_id.get()))
         .field("Role", format!("<@&{}>", target_role_id.get()))
         .field("Admin", format_staff_actor(&staff.display_name, staff_uid))
-        .field("DM Notice", dm_status)
-        .block("Reason", &safe_reason);
+        .field("DM Notice", dm_status);
+    if !removed_extra_ids.is_empty() {
+        log_card = log_card.field(
+            "Removed Roles",
+            removed_extra_ids
+                .iter()
+                .map(|id| format!("<@&{id}>"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    log_card = log_card.block("Reason", &safe_reason);
     send_mod_log_v2(&handle.http, &state, guild_id, log_card).await;
 
     info!(
         user_id = target_id.get(),
         role_id = target_role_id.get(),
+        removed_extra = ?removed_extra_ids,
         direction = %direction,
         by = %staff.username,
         "Promoted/demoted member via dashboard"
@@ -697,5 +792,6 @@ pub async fn promote_member(
         role_name,
         dm_sent,
         announced,
+        removed_role_ids: removed_extra_ids,
     }))
 }
