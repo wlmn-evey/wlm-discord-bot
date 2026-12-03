@@ -273,9 +273,9 @@ fn render_help_hub<'a>(
         "levels" => (
             Color::from_rgb(99, 102, 241),
             "## ✨ Levels & XP",
-            "• `/rank [member]` · Check your (or someone else's) level, rank, and XP progress\n\
-             • `/leaderboard [page]` · Browse the server XP leaderboard\n\n\
-             *You earn 15–25 XP per minute just by chatting outside `#waiting-room`.*"
+            "• `/rank [member]` · Check your (or someone else's) level, rank, active role multiplier, and XP progress\n\
+             • `/leaderboard [window] [page]` · Browse the All Time, Last 7 Days, or Last 30 Days server XP leaderboard\n\n\
+             *Earn XP from chatting (and Voice / Reactions when enabled by admins), with optional role multipliers and daily anti-farming caps.*"
                 .to_string(),
         ),
         "tomato" => (
@@ -360,8 +360,8 @@ fn render_help_hub<'a>(
                 lines.push("• `/sam-update` · Run a SAM channel health check right now");
                 lines.push("• `/sam-digest` · Configure automated daily, weekly, or alert-only SAM digests");
                 lines.push("• `/sam-exclude add|remove|list` · Manage channels and categories excluded from SAM");
-                lines.push("• `/xp add|set|set-level|reset` · Adjust, jump, or safely reset someone's server XP");
-                lines.push("• `/xp exclude|settings|rewards|reward-add|reward-remove` · Manage no-XP channels, level-up channel, and milestone role rewards");
+                lines.push("• `/xp add|set|set-level|reset|ledger` · Adjust, jump, safely reset, or audit a member's immutable XP ledger");
+                lines.push("• `/xp exclude|settings|multipliers|rewards|reward-add|reward-remove` · Manage no-XP channels, role multipliers, level-up channel, and milestone rewards");
             }
             if perms.is_owner {
                 lines.push("• `/sync` · Refresh slash commands in this server");

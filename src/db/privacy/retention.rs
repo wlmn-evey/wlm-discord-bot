@@ -20,6 +20,7 @@ pub struct RetentionRunReport {
     pub donation_logs_pruned: i64,
     pub scheduled_messages_pruned: i64,
     pub birthday_logs_pruned: i64,
+    pub xp_ledger_pruned: i64,
 }
 
 /// Daily GDPR data-retention sweep:
@@ -365,6 +366,38 @@ pub async fn run_retention_cleanup(
     .execute(pool)
     .await?
     .rows_affected() as i64;
+
+    // 9. Prune guild-scoped xp_ledger rows older than max(retention_days, 90) days
+    //    (preserves cumulative users.xp totals while enforcing storage limitation) and expired reset tokens.
+    let xp_ledger_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(90)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mut xp_tx = pool.begin().await?;
+    sqlx::query("SET LOCAL wlm.allow_xp_ledger_purge = 'on'")
+        .execute(&mut *xp_tx)
+        .await?;
+    report.xp_ledger_pruned = sqlx::query(
+        r#"
+        DELETE FROM xp_ledger
+        WHERE guild_id = $1
+          AND created_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&xp_ledger_cutoff)
+    .execute(&mut *xp_tx)
+    .await?
+    .rows_affected() as i64;
+    xp_tx.commit().await?;
+
+    let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let _ = sqlx::query(
+        "DELETE FROM xp_guild_reset_tokens WHERE guild_id = $1 AND (used_at IS NOT NULL OR expires_at < $2)",
+    )
+    .bind(guild_id as i64)
+    .bind(&now_iso)
+    .execute(pool)
+    .await;
 
     Ok(report)
 }

@@ -1,12 +1,16 @@
 mod admin;
 mod exclusions;
 mod leaderboard;
+mod reactions;
 mod rewards;
+mod voice;
 
 pub use admin::xp;
 pub use leaderboard::leaderboard;
+pub use reactions::on_reaction_add;
 pub use rewards::format_with_commas;
 pub(crate) use rewards::grant_level_rewards_with_handles;
+pub use voice::{clear_voice_session, on_voice_state_update, spawn_voice_xp_tick_task};
 
 use std::time::{Duration, Instant};
 
@@ -30,9 +34,14 @@ use crate::db;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
-fn roll_xp() -> i64 {
+fn roll_xp_range(min_xp: i64, max_xp: i64) -> i64 {
+    let low = min_xp.max(0);
+    let high = max_xp.max(low);
+    if high == 0 {
+        return 0;
+    }
     let mut rng = rand::rng();
-    rng.random_range(15..=25)
+    rng.random_range(low..=high)
 }
 
 /// Render an ASCII/Unicode progress bar for embeds (e.g. `██████░░░░ 60%`).
@@ -83,9 +92,22 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
+    let xp_cfg = db::xp_ledger::get_xp_settings(&state.pool, guild_id.get())
+        .await
+        .unwrap_or_else(|_| db::xp_ledger::XpSettingsRow::defaults_for(guild_id.get()));
+    if !xp_cfg.message_xp_enabled || xp_cfg.message_xp_max <= 0 {
+        return;
+    }
+    if xp_cfg.message_min_length > 0
+        && (message.content.trim().chars().count() as i64) < xp_cfg.message_min_length
+    {
+        return;
+    }
+
     let uid = message.author.id.get();
     let now_inst = Instant::now();
-    let cooldown_dur = Duration::from_secs(db::levels::XP_COOLDOWN_SECONDS as u64);
+    let cooldown_secs = xp_cfg.message_cooldown_seconds.max(1) as u64;
+    let cooldown_dur = Duration::from_secs(cooldown_secs);
 
     if let Some(last) = state.xp_cooldowns.get(&uid)
         && now_inst.duration_since(*last) < cooldown_dur
@@ -106,6 +128,23 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
+    let member_role_ids: Vec<u64> = ctx
+        .cache
+        .guild(guild_id)
+        .and_then(|g| {
+            g.members
+                .get(&message.author.id)
+                .map(|m| m.roles.iter().map(|r| r.get()).collect())
+        })
+        .unwrap_or_default();
+    let excluded_roles = xp_cfg.excluded_roles();
+    if member_role_ids
+        .iter()
+        .any(|rid| excluded_roles.contains(rid))
+    {
+        return;
+    }
+
     // Fail-closed GDPR opt-out enforcement: skip XP tracking when the user has opted out.
     if db::privacy::is_restricted_fail_closed(&state.pool, uid, "xp_tracking").await {
         return;
@@ -118,17 +157,39 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             .retain(|_, ts| now_inst.duration_since(*ts) < cooldown_dur);
     }
 
-    let xp_gain = roll_xp();
-    let outcome =
-        match db::levels::award_message_xp(&state.pool, uid, guild_id.get(), xp_gain, Utc::now())
-            .await
-        {
-            Ok(o) => o,
-            Err(err) => {
-                warn!(user_id = uid, error = %err, "Failed to award message XP");
-                return;
-            }
-        };
+    let multipliers = db::xp_ledger::list_role_multipliers(&state.pool, guild_id.get())
+        .await
+        .unwrap_or_default();
+    let mult = db::xp_ledger::effective_multiplier_for_roles(&multipliers, &member_role_ids);
+    let base_xp = roll_xp_range(xp_cfg.message_xp_min, xp_cfg.message_xp_max);
+    let xp_gain = db::xp_ledger::apply_multiplier(base_xp, mult);
+    if xp_gain <= 0 {
+        return;
+    }
+
+    let idem_key = format!("message:{}:{}:{}", guild_id.get(), uid, message.id.get());
+    let outcome = match db::xp_ledger::award_passive_xp(
+        &state.pool,
+        &db::xp_ledger::PassiveXpAwardInput {
+            guild_id: guild_id.get(),
+            user_id: uid,
+            source: db::xp_ledger::XpSource::Message,
+            amount: xp_gain,
+            daily_cap: xp_cfg.message_daily_cap,
+            cooldown_seconds: Some(xp_cfg.message_cooldown_seconds),
+            reason: "Chat message XP",
+            idempotency_key: Some(&idem_key),
+            now: Utc::now(),
+        },
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(err) => {
+            warn!(user_id = uid, error = %err, "Failed to award message XP");
+            return;
+        }
+    };
 
     if outcome.awarded {
         state.xp_cooldowns.insert(uid, now_inst);
@@ -429,10 +490,31 @@ pub(crate) async fn show_rank_for_member(
     let xp_opted_out = db::privacy::is_restricted(pool, target_id, "xp_tracking")
         .await
         .unwrap_or(false);
+    let xp_cfg = db::xp_ledger::get_xp_settings(pool, guild_id.get())
+        .await
+        .unwrap_or_else(|_| db::xp_ledger::XpSettingsRow::defaults_for(guild_id.get()));
+    let multipliers = db::xp_ledger::list_role_multipliers(pool, guild_id.get())
+        .await
+        .unwrap_or_default();
+    let target_roles: Vec<u64> = ctx
+        .cache()
+        .guild(guild_id)
+        .and_then(|g| {
+            g.members
+                .get(&serenity::UserId::new(target_id))
+                .map(|m| m.roles.iter().map(|r| r.get()).collect())
+        })
+        .unwrap_or_default();
+    let active_mult = db::xp_ledger::effective_multiplier_for_roles(&multipliers, &target_roles);
+    let mult_badge = if (active_mult - 1.0).abs() > 0.001 {
+        format!(" · ⚡ **{active_mult:.2}x** role boost")
+    } else {
+        String::new()
+    };
     let header_lines = vec![
         format!("## ✨ {display_name}'s Rank"),
         format!(
-            "🏆 **Rank {rank_str}** · **Level {level}** · `{} Total XP`{gap_note}",
+            "🏆 **Rank {rank_str}** · **Level {level}** · `{} Total XP`{gap_note}{mult_badge}",
             format_with_commas(xp)
         ),
     ];
@@ -484,6 +566,24 @@ pub(crate) async fn show_rank_for_member(
             nr.level, nr.role_id
         )
     });
+    let mut earn_ways = Vec::new();
+    if xp_cfg.message_xp_enabled {
+        earn_ways.push(format!(
+            "chatting ({}–{} XP)",
+            xp_cfg.message_xp_min, xp_cfg.message_xp_max
+        ));
+    }
+    if xp_cfg.reaction_xp_enabled {
+        earn_ways.push("reacting".to_string());
+    }
+    if xp_cfg.voice_xp_enabled {
+        earn_ways.push("voice channels".to_string());
+    }
+    let earn_hint = if earn_ways.is_empty() {
+        "Passive XP earning is currently paused".to_string()
+    } else {
+        format!("Earn XP by {}", earn_ways.join(", "))
+    };
     let base_footer = if xp_opted_out {
         format!(
             "-# 💬 {} {} · 🔒 XP tracking is paused via `/privacy opt-out`",
@@ -496,7 +596,7 @@ pub(crate) async fn show_rank_for_member(
         )
     } else {
         format!(
-            "-# 💬 {} {} · Earn 15–25 XP a minute just by chatting",
+            "-# 💬 {} {} · {earn_hint}",
             format_with_commas(msg_count),
             if msg_count == 1 {
                 "message"

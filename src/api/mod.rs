@@ -410,9 +410,28 @@ pub fn build_router(state: AppState) -> Router {
             "/members/{user_id}/notes/{note_id}",
             delete(routes::delete_member_note),
         )
-        // Community, Q&A & SAM
+        // Community, XP Engine, Q&A & SAM
         .route("/community/stats", get(routes::get_community_stats))
         .route("/community/xp/{user_id}", post(routes::adjust_member_xp))
+        .route(
+            "/xp/settings",
+            get(routes::get_xp_settings_api).put(routes::update_xp_settings_api),
+        )
+        .route(
+            "/xp/multipliers/{role_id}",
+            put(routes::upsert_xp_multiplier_api).delete(routes::delete_xp_multiplier_api),
+        )
+        .route("/xp/ledger", get(routes::list_xp_ledger_api))
+        .route(
+            "/xp/members/{user_id}",
+            get(routes::get_member_xp_detail_api),
+        )
+        .route(
+            "/xp/reset/guild/preview",
+            post(routes::preview_guild_xp_reset_api),
+        )
+        .route("/xp/reset/guild", post(routes::execute_guild_xp_reset_api))
+        .route("/xp/export.csv", get(routes::export_xp_leaderboard_csv_api))
         // Goose Chaos Events
         .route("/goose/active", get(routes::get_goose_active))
         .route(

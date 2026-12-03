@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
+use chrono::Utc;
 use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
 use serenity::{Color, GuildId};
@@ -13,6 +14,7 @@ use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::db;
 use crate::db::levels::MAX_USER_XP;
 use crate::db::tomato::{TomatoEconomySummary, TomatoStatField};
+use crate::db::xp_ledger::{XpError, XpLeaderboardWindow};
 use crate::serde_snowflake::{normalize_reason, parse_snowflake};
 use crate::state::AppState;
 
@@ -24,6 +26,7 @@ use super::internal_db_error;
 pub struct CommunityQuery {
     pub xp_limit: Option<i64>,
     pub xp_offset: Option<i64>,
+    pub xp_window: Option<String>,
     pub tomato_limit: Option<i64>,
     pub tomato_offset: Option<i64>,
     pub tomato_category: Option<String>,
@@ -37,6 +40,7 @@ pub struct LevelLeaderDto {
     pub avatar_url: Option<String>,
     pub level: i64,
     pub xp: i64,
+    pub period_xp: i64,
     pub xp_into_level: i64,
     pub xp_for_next_level: i64,
 }
@@ -61,6 +65,7 @@ pub struct TomatoLeaderDto {
 
 #[derive(Debug, Serialize)]
 pub struct CommunityStatsResponse {
+    pub selected_xp_window: String,
     pub total_ranked_users: i64,
     pub xp_leaderboard: Vec<LevelLeaderDto>,
     pub tomato_economy: TomatoEconomySummary,
@@ -113,15 +118,24 @@ pub async fn get_community_stats(
 ) -> Result<Json<CommunityStatsResponse>, ApiError> {
     let xp_limit = query.xp_limit.unwrap_or(20).clamp(1, 100);
     let xp_offset = query.xp_offset.unwrap_or(0).clamp(0, 100_000);
+    let xp_window = XpLeaderboardWindow::from_raw(query.xp_window.as_deref());
+    let now = Utc::now();
     let tomato_limit = query.tomato_limit.unwrap_or(10).clamp(1, 100);
     let tomato_offset = query.tomato_offset.unwrap_or(0).clamp(0, 100_000);
     let (selected_key, selected_field) = parse_tomato_category(query.tomato_category.as_deref());
 
     let (xp_rows, total_ranked_users) = if let Some(gid) = state.config.guild_id {
-        let rows = db::levels::get_xp_leaderboard(&state.pool, gid, xp_limit, xp_offset)
-            .await
-            .map_err(|err| internal_db_error("get_xp_leaderboard", err))?;
-        let total = db::levels::count_ranked_users(&state.pool, gid)
+        let rows = db::xp_ledger::get_leaderboard_window(
+            &state.pool,
+            gid,
+            xp_window,
+            xp_limit,
+            xp_offset,
+            now,
+        )
+        .await
+        .map_err(|err| internal_db_error("get_leaderboard_window", err))?;
+        let total = db::xp_ledger::count_ranked_users_window(&state.pool, gid, xp_window, now)
             .await
             .unwrap_or(rows.len() as i64);
         (rows, total)
@@ -182,14 +196,15 @@ pub async fn get_community_stats(
         .into_iter()
         .enumerate()
         .map(|(i, row)| {
-            let (level, into_level, needed) = db::levels::level_progress(row.xp);
+            let (level, into_level, needed) = db::levels::level_progress(row.total_xp);
             LevelLeaderDto {
                 rank: (xp_offset as usize).saturating_add(i).saturating_add(1),
                 user_id: row.user_id.to_string(),
                 display_name: entities.user_name(row.user_id),
                 avatar_url: entities.user_avatar(row.user_id),
                 level,
-                xp: row.xp,
+                xp: row.total_xp,
+                period_xp: row.period_xp,
                 xp_into_level: into_level,
                 xp_for_next_level: needed,
             }
@@ -219,6 +234,7 @@ pub async fn get_community_stats(
     };
 
     Ok(Json(CommunityStatsResponse {
+        selected_xp_window: xp_window.as_str().to_string(),
         total_ranked_users,
         xp_leaderboard,
         tomato_economy,
@@ -229,6 +245,19 @@ pub async fn get_community_stats(
         top_dodgers: map_tomato(dodgers),
         top_coins: map_tomato(coins_board),
     }))
+}
+
+fn map_admin_xp_error(context: &str, err: XpError) -> ApiError {
+    match err {
+        XpError::DailyCapExceeded { .. } => ApiError::with_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            err.to_string(),
+        ),
+        XpError::Validation(msg) => ApiError::new(StatusCode::BAD_REQUEST, msg),
+        XpError::NotFound(msg) => ApiError::new(StatusCode::NOT_FOUND, msg),
+        XpError::Database(msg) => internal_db_error(context, msg),
+    }
 }
 
 /// Admin endpoint to add, set, or reset a member's server XP with full audit logging.
@@ -265,6 +294,9 @@ pub async fn adjust_member_xp(
         }
     }
 
+    let safe_reason = normalize_reason(payload.reason.as_deref().unwrap_or(""), 200);
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let now = Utc::now();
     let action = payload.action.trim().to_ascii_lowercase();
     let (adj, action_label) = match action.as_str() {
         "add" => {
@@ -280,9 +312,17 @@ pub async fn adjust_member_xp(
                     "XP adjustment must be non-zero and between -1,000,000 and 1,000,000.",
                 ));
             }
-            let adj = db::levels::adjust_user_xp(&state.pool, uid_nz.get(), gid, amt)
-                .await
-                .map_err(|err| internal_db_error("adjust_user_xp", err))?;
+            let adj = db::xp_ledger::admin_adjust_xp_audited(
+                &state.pool,
+                gid,
+                uid_nz.get(),
+                staff_uid,
+                amt,
+                &safe_reason,
+                now,
+            )
+            .await
+            .map_err(|err| map_admin_xp_error("admin_adjust_xp_audited", err))?;
             let label = if amt > 0 {
                 format!("add +{amt}")
             } else {
@@ -300,15 +340,31 @@ pub async fn adjust_member_xp(
                     format!("Total XP must be between 0 and {MAX_USER_XP}."),
                 ));
             }
-            let adj = db::levels::set_user_xp(&state.pool, uid_nz.get(), gid, amt)
-                .await
-                .map_err(|err| internal_db_error("set_user_xp", err))?;
+            let adj = db::xp_ledger::admin_set_xp_audited(
+                &state.pool,
+                gid,
+                uid_nz.get(),
+                staff_uid,
+                amt,
+                &safe_reason,
+                now,
+            )
+            .await
+            .map_err(|err| map_admin_xp_error("admin_set_xp_audited", err))?;
             (adj, format!("set to {amt}"))
         }
         "reset" => {
-            let adj = db::levels::set_user_xp(&state.pool, uid_nz.get(), gid, 0)
-                .await
-                .map_err(|err| internal_db_error("reset_user_xp", err))?;
+            let adj = db::xp_ledger::admin_set_xp_audited(
+                &state.pool,
+                gid,
+                uid_nz.get(),
+                staff_uid,
+                0,
+                &safe_reason,
+                now,
+            )
+            .await
+            .map_err(|err| map_admin_xp_error("admin_reset_xp_audited", err))?;
             (adj, "reset to 0".to_string())
         }
         _ => {
@@ -319,8 +375,6 @@ pub async fn adjust_member_xp(
         }
     };
 
-    let safe_reason = normalize_reason(payload.reason.as_deref().unwrap_or(""), 200);
-    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let detail = format!(
         "{action_label} (Dashboard): {} XP (Lv {}) -> {} XP (Lv {}) | {safe_reason}",
         adj.old_xp, adj.old_level, adj.new_xp, adj.new_level

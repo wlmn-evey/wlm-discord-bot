@@ -298,6 +298,13 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                 FROM birthday_announcement_log WHERE user_id = $1 ORDER BY announced_date DESC
             ) t",
         ),
+        (
+            "xp_ledger",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, amount, source, reason, created_at
+                FROM xp_ledger WHERE user_id = $1 ORDER BY created_at DESC, id DESC
+            ) t",
+        ),
     ];
 
     for &(name, sql) in queries {

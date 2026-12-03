@@ -118,7 +118,9 @@ pub async fn run_bot(state: AppState) {
             | GatewayIntents::GUILD_MEMBERS
             | GatewayIntents::GUILD_MODERATION
             | GatewayIntents::GUILD_PRESENCES
+            | GatewayIntents::GUILD_VOICE_STATES
             | GatewayIntents::GUILD_MESSAGES
+            | GatewayIntents::GUILD_MESSAGE_REACTIONS
             | GatewayIntents::DIRECT_MESSAGES
             | GatewayIntents::MESSAGE_CONTENT;
 
@@ -399,6 +401,7 @@ async fn handle_event(
                 donations::spawn_donation_reconciliation_task(state.clone());
                 announcements::spawn_scheduled_messages_task(state.clone());
                 announcements::spawn_birthday_announcements_task(state.clone());
+                levels::spawn_voice_xp_tick_task(state.clone());
             }
 
             qa::trigger_qa_forum_reply_reconciliation(
@@ -492,6 +495,7 @@ async fn handle_event(
         FullEvent::GuildMemberRemoval { guild_id, user, .. } => {
             if state.config.guild_id == Some(guild_id.get()) {
                 let uid = user.id.get();
+                levels::clear_voice_session(state, guild_id.get(), uid);
                 let _ = crate::db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
                 let _ = crate::db::graduations::remove_from_queue(&state.pool, uid as i64).await;
                 let _ = crate::db::tomato::clear_user_splatted(&state.pool, uid).await;
@@ -507,6 +511,7 @@ async fn handle_event(
         } => {
             if state.config.guild_id == Some(guild_id.get()) {
                 let uid = banned_user.id.get();
+                levels::clear_voice_session(state, guild_id.get(), uid);
                 let _ = crate::db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
                 let _ = crate::db::graduations::remove_from_queue(&state.pool, uid as i64).await;
                 let _ = crate::db::tomato::clear_user_splatted(&state.pool, uid).await;
@@ -679,6 +684,12 @@ async fn handle_event(
                 state,
             )
             .await;
+        }
+        FullEvent::ReactionAdd { add_reaction, .. } => {
+            levels::on_reaction_add(ctx, add_reaction, state).await;
+        }
+        FullEvent::VoiceStateUpdate { old, new, .. } => {
+            levels::on_voice_state_update(ctx, old.as_ref(), new, state).await;
         }
         _ => {}
     }

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use chrono::Utc;
 use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
@@ -18,8 +19,29 @@ use crate::bot::ui::{
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::db::xp_ledger::XpLeaderboardWindow;
 
 use super::rewards::format_with_commas;
+
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum LeaderboardWindowChoice {
+    #[name = "All Time"]
+    AllTime,
+    #[name = "Last 7 Days"]
+    Days7,
+    #[name = "Last 30 Days"]
+    Days30,
+}
+
+impl LeaderboardWindowChoice {
+    fn to_db_window(self) -> XpLeaderboardWindow {
+        match self {
+            Self::AllTime => XpLeaderboardWindow::AllTime,
+            Self::Days7 => XpLeaderboardWindow::Days7,
+            Self::Days30 => XpLeaderboardWindow::Days30,
+        }
+    }
+}
 
 struct XpBoardState<'a> {
     components: Vec<CreateComponent<'a>>,
@@ -37,27 +59,44 @@ struct XpBoardControls<'a> {
     shared: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_xp_leaderboard<'a>(
     pool: &sqlx::PgPool,
     guild_id: GuildId,
     caller_uid: u64,
     member_names: &HashMap<i64, String>,
+    window: XpLeaderboardWindow,
     page: i64,
     controls: Option<XpBoardControls<'a>>,
     shared_by: Option<&str>,
 ) -> Result<XpBoardState<'a>, BotError> {
+    let now = Utc::now();
     let per_page = 10i64;
-    let total_ranked = db::levels::count_ranked_users(pool, guild_id.get()).await?;
+    let total_ranked =
+        db::xp_ledger::count_ranked_users_window(pool, guild_id.get(), window, now).await?;
     let total_pages = ((total_ranked + per_page - 1) / per_page).max(1);
     let current_page = page.clamp(1, total_pages);
     let offset = current_page.saturating_sub(1).saturating_mul(per_page);
 
-    let entries = db::levels::get_xp_leaderboard(pool, guild_id.get(), per_page, offset).await?;
-    let caller_rank = db::levels::get_user_rank(pool, caller_uid, guild_id.get()).await?;
+    let entries =
+        db::xp_ledger::get_leaderboard_window(pool, guild_id.get(), window, per_page, offset, now)
+            .await?;
+    let caller_rank =
+        db::xp_ledger::get_user_rank_window(pool, caller_uid, guild_id.get(), window, now)
+            .await?
+            .map(|(r, _)| r);
 
     let body = if entries.is_empty() {
         if current_page == 1 {
-            "Nobody's on the board yet. Start chatting to grab the #1 spot!".to_string()
+            match window {
+                XpLeaderboardWindow::AllTime => {
+                    "Nobody's on the board yet. Start chatting to grab the #1 spot!".to_string()
+                }
+                _ => format!(
+                    "Nobody has earned XP in the **{}** window yet. Jump in to take #1!",
+                    window.label()
+                ),
+            }
         } else {
             format!("Nothing on page {current_page} (there are {total_pages} pages total).")
         }
@@ -82,11 +121,18 @@ async fn render_xp_leaderboard<'a>(
                 } else {
                     ""
                 };
-                format!(
-                    "{medal}{label}{you_tag} · Level **{}** (`{} XP`)",
-                    row.level,
-                    format_with_commas(row.xp)
-                )
+                match window {
+                    XpLeaderboardWindow::AllTime => format!(
+                        "{medal}{label}{you_tag} · Level **{}** (`{} XP`)",
+                        row.level,
+                        format_with_commas(row.total_xp)
+                    ),
+                    _ => format!(
+                        "{medal}{label}{you_tag} · **+{} XP** *(Lv {})*",
+                        format_with_commas(row.period_xp),
+                        row.level
+                    ),
+                }
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -106,11 +152,44 @@ async fn render_xp_leaderboard<'a>(
         _ => format!("{} ranked {member_word}", format_with_commas(total_ranked)),
     };
 
+    let heading = match window {
+        XpLeaderboardWindow::AllTime => "## 🏆 Server XP Leaderboard".to_string(),
+        _ => format!("## 🏆 Server XP Leaderboard · {}", window.label()),
+    };
+
     let mut children = vec![
-        text(format!("## 🏆 Server XP Leaderboard\n{subtitle}")),
+        text(format!("{heading}\n{subtitle}")),
         divider(),
         text(body),
     ];
+
+    // Zero-XP Nudge: shown privately whenever the caller has no rank in this window
+    // (regardless of whether the board has rows) so newcomers always see how to get started.
+    if shared_by.is_none() && caller_rank.is_none() {
+        let xp_cfg = db::xp_ledger::get_xp_settings(pool, guild_id.get())
+            .await
+            .unwrap_or_else(|_| db::xp_ledger::XpSettingsRow::defaults_for(guild_id.get()));
+        let mut ways = Vec::new();
+        if xp_cfg.message_xp_enabled {
+            ways.push("chat in channels");
+        }
+        if xp_cfg.reaction_xp_enabled {
+            ways.push("react to posts");
+        }
+        if xp_cfg.voice_xp_enabled {
+            ways.push("join a voice channel with friends");
+        }
+        let hint = if ways.is_empty() {
+            "Participate in server events or Community Q&A to start earning XP!".to_string()
+        } else {
+            format!(
+                "💡 **Not on the board yet?** Start earning XP right away — {}!",
+                ways.join(", ")
+            )
+        };
+        children.push(divider());
+        children.push(text(hint));
+    }
 
     if let Some(ctrl) = controls {
         let mut btns = Vec::new();
@@ -159,7 +238,10 @@ async fn render_xp_leaderboard<'a>(
         children.push(divider());
         children.push(button_row(btns));
     } else {
-        let mut footer = format!("-# Page {current_page} of {total_pages}");
+        let mut footer = format!(
+            "-# {} · Page {current_page} of {total_pages}",
+            window.label()
+        );
         if let Some(who) = shared_by {
             footer.push_str(&format!(" · Shared by {who}"));
         }
@@ -174,10 +256,11 @@ async fn render_xp_leaderboard<'a>(
     })
 }
 
-/// See the server XP leaderboard (private to you, with an option to share a page to chat)
+/// See the server XP leaderboard (supports All Time, Last 7 Days, and Last 30 Days windows)
 #[poise::command(slash_command, guild_only)]
 pub async fn leaderboard(
     ctx: BotContext<'_>,
+    #[description = "Time window (defaults to All Time)"] window: Option<LeaderboardWindowChoice>,
     #[description = "Page to start on (10 members per page)"]
     #[min = 1]
     #[max = 10000]
@@ -187,6 +270,10 @@ pub async fn leaderboard(
         return Ok(());
     };
     ctx.defer_ephemeral().await?;
+
+    let active_window = window
+        .map(LeaderboardWindowChoice::to_db_window)
+        .unwrap_or(XpLeaderboardWindow::AllTime);
 
     let member_names: HashMap<i64, String> = ctx
         .cache()
@@ -214,6 +301,7 @@ pub async fn leaderboard(
         guild_id,
         caller_id.get(),
         &member_names,
+        active_window,
         page.unwrap_or(1).clamp(1, 10_000),
         Some(XpBoardControls {
             prev_id: &prev_id,
@@ -276,6 +364,7 @@ pub async fn leaderboard(
                     guild_id,
                     caller_id.get(),
                     &member_names,
+                    active_window,
                     current_page,
                     None,
                     Some(&sharer),
@@ -286,6 +375,7 @@ pub async fn leaderboard(
                     guild_id,
                     caller_id.get(),
                     &member_names,
+                    active_window,
                     current_page,
                     Some(XpBoardControls {
                         prev_id: &prev_id,
@@ -344,6 +434,7 @@ pub async fn leaderboard(
             guild_id,
             caller_id.get(),
             &member_names,
+            active_window,
             current_page,
             Some(XpBoardControls {
                 prev_id: &prev_id,
@@ -393,6 +484,7 @@ pub async fn leaderboard(
         guild_id,
         caller_id.get(),
         &member_names,
+        active_window,
         current_page,
         None,
         None,
