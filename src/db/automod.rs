@@ -147,6 +147,51 @@ struct ValidatedRuleInput {
     exempt_roles: String,
 }
 
+pub const MAX_AUTOMOD_CONFIG_BYTES: usize = 2_048;
+pub const MAX_AUTOMOD_EXEMPT_IDS: usize = 100;
+
+fn sanitize_rule_config(
+    rule_type: &str,
+    raw: &serde_json::Value,
+) -> AutomodResult<serde_json::Value> {
+    let obj = match raw {
+        serde_json::Value::Null => None,
+        serde_json::Value::Object(map) => Some(map),
+        _ => {
+            return Err(AutomodError::Validation(
+                "Automod rule config must be a JSON object.".to_string(),
+            ));
+        }
+    };
+    let raw_bytes = serde_json::to_string(raw).map(|s| s.len()).unwrap_or(0);
+    if raw_bytes > MAX_AUTOMOD_CONFIG_BYTES {
+        return Err(AutomodError::Validation(format!(
+            "Automod rule config cannot exceed {MAX_AUTOMOD_CONFIG_BYTES} bytes."
+        )));
+    }
+
+    let allowed_keys: &[&str] = match rule_type {
+        "link_filter" => &["mode"],
+        "spam_rate" => &["max_messages", "window_seconds"],
+        "mention_limit" => &["max_mentions"],
+        _ => &[],
+    };
+
+    let mut clean = serde_json::Map::new();
+    if let Some(map) = obj {
+        for (k, v) in map {
+            if !allowed_keys.contains(&k.as_str()) {
+                return Err(AutomodError::Validation(format!(
+                    "Unsupported config key `{k}` for `{rule_type}` automod rule."
+                )));
+            }
+            clean.insert(k.clone(), v.clone());
+        }
+    }
+
+    Ok(serde_json::Value::Object(clean))
+}
+
 fn validate_rule_input(input: &AutomodRuleInput) -> AutomodResult<ValidatedRuleInput> {
     let name = sanitize_control_chars(&input.name);
     let name_len = name.chars().count();
@@ -185,6 +230,16 @@ fn validate_rule_input(input: &AutomodRuleInput) -> AutomodResult<ValidatedRuleI
         ));
     }
 
+    if input.exempt_channel_ids.len() > MAX_AUTOMOD_EXEMPT_IDS
+        || input.exempt_role_ids.len() > MAX_AUTOMOD_EXEMPT_IDS
+    {
+        return Err(AutomodError::Validation(format!(
+            "Automod rules can list at most {MAX_AUTOMOD_EXEMPT_IDS} exempt channels or roles."
+        )));
+    }
+
+    let clean_cfg = sanitize_rule_config(&rule_type, &input.config_json)?;
+
     let pattern = input.pattern.trim().to_string();
     match rule_type.as_str() {
         "keyword" => {
@@ -215,8 +270,7 @@ fn validate_rule_input(input: &AutomodRuleInput) -> AutomodResult<ValidatedRuleI
                         .to_string(),
                 ));
             }
-            let mode = input
-                .config_json
+            let mode = clean_cfg
                 .get("mode")
                 .and_then(|v| v.as_str())
                 .unwrap_or("blocklist");
@@ -227,13 +281,11 @@ fn validate_rule_input(input: &AutomodRuleInput) -> AutomodResult<ValidatedRuleI
             }
         }
         "spam_rate" => {
-            let max_msgs = input
-                .config_json
+            let max_msgs = clean_cfg
                 .get("max_messages")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(5);
-            let window_secs = input
-                .config_json
+            let window_secs = clean_cfg
                 .get("window_seconds")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(10);
@@ -245,8 +297,7 @@ fn validate_rule_input(input: &AutomodRuleInput) -> AutomodResult<ValidatedRuleI
             }
         }
         "mention_limit" => {
-            let max_mentions = input
-                .config_json
+            let max_mentions = clean_cfg
                 .get("max_mentions")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(5);
@@ -268,7 +319,12 @@ fn validate_rule_input(input: &AutomodRuleInput) -> AutomodResult<ValidatedRuleI
         other => other,
     };
 
-    let cfg_str = serde_json::to_string(&input.config_json).unwrap_or_else(|_| "{}".to_string());
+    let cfg_str = serde_json::to_string(&clean_cfg).unwrap_or_else(|_| "{}".to_string());
+    if cfg_str.len() > MAX_AUTOMOD_CONFIG_BYTES {
+        return Err(AutomodError::Validation(format!(
+            "Automod rule config cannot exceed {MAX_AUTOMOD_CONFIG_BYTES} bytes."
+        )));
+    }
     let exempt_ch =
         serde_json::to_string(&input.exempt_channel_ids).unwrap_or_else(|_| "[]".to_string());
     let exempt_roles =
@@ -451,6 +507,7 @@ pub async fn delete_rule(pool: &PgPool, guild_id: u64, rule_id: i64) -> AutomodR
 }
 
 /// Promote a rule through staged rollout: `shadow -> soft -> enforce`.
+/// Enforces an atomic `WHERE tier = $prev` guard so concurrent edits cannot downgrade or double-promote.
 pub async fn promote_rule(
     pool: &PgPool,
     guild_id: u64,
@@ -469,11 +526,11 @@ pub async fn promote_rule(
         }
     };
 
-    let row: AutomodRuleRow = sqlx::query_as(
+    let row: Option<AutomodRuleRow> = sqlx::query_as(
         r#"
         UPDATE automod_rules
         SET tier = $3, updated_at = utc_now_iso()
-        WHERE guild_id = $1 AND id = $2
+        WHERE guild_id = $1 AND id = $2 AND tier = $4
         RETURNING id, guild_id, name, rule_type, pattern, config_json, tier, action,
                   action_duration_minutes, track, exempt_channel_ids, exempt_role_ids,
                   enabled, hit_count, last_triggered_at, created_by, created_at, updated_at
@@ -482,9 +539,14 @@ pub async fn promote_rule(
     .bind(guild_id as i64)
     .bind(rule_id)
     .bind(next_tier)
-    .fetch_one(pool)
+    .bind(&existing.tier)
+    .fetch_optional(pool)
     .await?;
-    Ok(row)
+    row.ok_or_else(|| {
+        AutomodError::Conflict(format!(
+            "Automod rule #{rule_id} changed concurrently before promotion completed; please retry."
+        ))
+    })
 }
 
 pub async fn record_rule_hit(pool: &PgPool, rule_id: i64) -> AutomodResult<()> {

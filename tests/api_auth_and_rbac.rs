@@ -16,14 +16,24 @@ use wlm_discord_bot::db::sessions::NewSession;
 use wlm_discord_bot::db::warnings::FlagType;
 use wlm_discord_bot::state::AppState;
 
-use common::{create_signed_session_cookie, test_pool};
+use common::{
+    create_signed_member_session_cookie, create_signed_scoped_session_cookie,
+    create_signed_session_cookie, test_pool,
+};
 
 #[tokio::test]
 async fn api_health_status_and_security_headers() {
     let pool = test_pool().await;
-    let config = AppConfig::from_map(&HashMap::new());
+    let mut env = HashMap::new();
+    env.insert(
+        "SESSION_SECRET".into(),
+        "status-test-secret-with-more-than-32-characters-for-tests".into(),
+    );
+    let config = AppConfig::from_map(&env);
     let missing = config.validate();
     let state = AppState::new(pool, config, missing.clone(), CancellationToken::new());
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-status-admin", 9001, true, true, true).await;
     let router = api::build_router(state);
 
     let health = router
@@ -52,13 +62,19 @@ async fn api_health_status_and_security_headers() {
         health.headers().get(header::REFERRER_POLICY).unwrap(),
         "no-referrer"
     );
-    assert!(
-        health
-            .headers()
-            .contains_key(header::CONTENT_SECURITY_POLICY)
-    );
+    let csp = health
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .expect("CSP header must be present")
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("base-uri 'self'"));
+    assert!(csp.contains("form-action 'self'"));
+    assert!(csp.contains("object-src 'none'"));
 
+    // Unauthenticated /api/status must omit missing_config details (no config disclosure).
     let response = router
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/status")
@@ -72,8 +88,32 @@ async fn api_health_status_and_security_headers() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["logged_in"], false);
     assert!(json.get("last_error").is_none());
+    assert!(
+        json["missing_config"].as_array().unwrap().is_empty(),
+        "unauthenticated /api/status must omit missing_config details"
+    );
+
+    // Authenticated staff /api/status still receives full missing_config details.
+    let staff_response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/status")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(staff_response.status(), StatusCode::OK);
+    let staff_body = staff_response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let staff_json: serde_json::Value = serde_json::from_slice(&staff_body).unwrap();
     assert_eq!(
-        json["missing_config"].as_array().unwrap().len(),
+        staff_json["missing_config"].as_array().unwrap().len(),
         missing.len()
     );
 }
@@ -595,5 +635,263 @@ async fn spa_fallback_receives_security_headers_and_csp() {
     assert_eq!(
         resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
         "nosniff"
+    );
+}
+
+#[tokio::test]
+async fn cors_csrf_tier_isolation_hashed_sessions_member_scope_hsts_and_oauth_return_to() {
+    let pool = test_pool().await;
+    let guild_id: u64 = 1_382_491_029_384_756_289;
+    let mut env = HashMap::new();
+    env.insert("GUILD_ID".into(), guild_id.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "tier-isolation-secret-with-more-than-32-characters-for-tests".into(),
+    );
+    env.insert("DASHBOARD_ORIGIN".into(), "https://dash.example.com".into());
+    env.insert(
+        "PUBLIC_API_ORIGINS".into(),
+        "https://public.example.com".into(),
+    );
+    env.insert("DISCORD_CLIENT_ID".into(), "client-123".into());
+    env.insert("DISCORD_CLIENT_SECRET".into(), "secret-456".into());
+    env.insert(
+        "DISCORD_REDIRECT_URI".into(),
+        "https://bot.example.com/api/auth/callback".into(),
+    );
+
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+
+    let raw_admin_token = "raw-admin-bearer-token-never-stored-plaintext";
+    let admin_cookie =
+        create_signed_session_cookie(&state, raw_admin_token, 4001, true, true, true).await;
+    // Member-scoped session even with elevated flags MUST be rejected by StaffAuth.
+    let member_with_flags_cookie = create_signed_scoped_session_cookie(
+        &state,
+        "member-scoped-even-with-flags",
+        4002,
+        true,
+        true,
+        true,
+        true,
+        "member",
+    )
+    .await;
+    let regular_member_cookie =
+        create_signed_member_session_cookie(&state, "regular-member-session", 4003, true).await;
+    let _second_member_cookie =
+        create_signed_member_session_cookie(&state, "regular-member-session-2", 4003, true).await;
+
+    // 1. Session tokens are hashed with SHA-256 before persistence (raw bearer never stored).
+    let (stored_id,): (String,) =
+        sqlx::query_as("SELECT id FROM sessions WHERE user_id = $1 LIMIT 1")
+            .bind(4001i64)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(stored_id, raw_admin_token);
+    assert_eq!(stored_id, db::sessions::hash_session_token(raw_admin_token));
+
+    let router = api::build_router(state);
+
+    // 2. HTTPS redirect URI emits HSTS header.
+    let health = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        health
+            .headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .expect("HSTS header must be emitted when DISCORD_REDIRECT_URI is https://"),
+        "max-age=31536000; includeSubDomains"
+    );
+
+    // 3. CORS/CSRF Tier Isolation: PUBLIC_API_ORIGINS allowed on /api/public/*, blocked on staff routes.
+    let pub_cors = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/public/privacy/policy")
+                .header(header::ORIGIN, "https://public.example.com")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pub_cors
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://public.example.com")
+    );
+
+    let staff_cors_blocked = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/config")
+                .header(header::ORIGIN, "https://public.example.com")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PUT")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        staff_cors_blocked
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://public.example.com"),
+        "PUBLIC_API_ORIGINS must NOT receive CORS allowance on staff/admin routes"
+    );
+
+    let staff_csrf_blocked = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/test-pronoun-regex")
+                .header(header::ORIGIN, "https://public.example.com")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"pattern":"\\(.+/.+\\)"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        staff_csrf_blocked.status(),
+        StatusCode::FORBIDDEN,
+        "PUBLIC_API_ORIGINS must be blocked by CSRF check on staff routes"
+    );
+
+    let staff_dash_origin_ok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/test-pronoun-regex")
+                .header(header::ORIGIN, "https://dash.example.com")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"pattern":"\\(.+/.+\\)"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(staff_dash_origin_ok.status(), StatusCode::OK);
+
+    // 4. StaffAuth enforces session_scope == "staff".
+    let member_scope_on_staff = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/overview")
+                .header(header::COOKIE, &member_with_flags_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_scope_on_staff.status(), StatusCode::FORBIDDEN);
+
+    // 5. Regular members can list, revoke individual sessions, and logout-all via MemberAuth.
+    let list_sess = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/sessions")
+                .header(header::COOKIE, &regular_member_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_sess.status(), StatusCode::OK);
+    let sess_json: serde_json::Value =
+        serde_json::from_slice(&list_sess.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let sessions = sess_json["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let current_count = sessions
+        .iter()
+        .filter(|s| s["is_current"] == serde_json::json!(true))
+        .count();
+    assert_eq!(current_count, 1);
+
+    let logout_all = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout-all")
+                .header(header::COOKIE, &regular_member_cookie)
+                .header("x-requested-with", "fetch")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_all.status(), StatusCode::OK);
+    let logout_all_json: serde_json::Value =
+        serde_json::from_slice(&logout_all.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(logout_all_json["revoked_count"], 2);
+
+    // 6. Member-mode OAuth cancellation redirects back to validated return_to instead of staff login.
+    let member_login = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/login?mode=member&return_to=/privacy")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_login.status(), StatusCode::TEMPORARY_REDIRECT);
+    let state_cookie = member_login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let cancelled = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/callback?error=access_denied")
+                .header(header::COOKIE, state_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        cancelled.headers().get(header::LOCATION).unwrap(),
+        "https://dash.example.com/privacy?auth_error=cancelled"
     );
 }

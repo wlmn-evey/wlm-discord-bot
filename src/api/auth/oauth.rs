@@ -14,6 +14,7 @@ use super::{
     ApiError, OAUTH_STATE_COOKIE_NAME, OAUTH_STATE_TTL_SECS, SESSION_COOKIE_NAME, SESSION_TTL_DAYS,
     random_hex_token, removal_cookie,
 };
+use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
 use crate::db;
 use crate::db::sessions::NewSession;
 use crate::serde_snowflake::{parse_snowflake, truncate_chars};
@@ -89,12 +90,23 @@ struct DiscordUser {
     avatar: Option<String>,
 }
 
-/// Start Discord OAuth2 authorization flow.
+/// Start Discord OAuth2 authorization flow (IP rate-limited).
 pub async fn login(
     State(state): State<AppState>,
+    OptionalConnectInfo(peer_addr): OptionalConnectInfo,
+    headers: HeaderMap,
     jar: SignedCookieJar,
     Query(query): Query<LoginQuery>,
 ) -> Result<(SignedCookieJar, Redirect), ApiError> {
+    let client_key = extract_client_rate_limit_key(&headers, peer_addr, &state.config);
+    if state.check_oauth_rate_limit(&client_key).is_err() {
+        return Err(ApiError::with_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many sign-in attempts. Please wait a few minutes and try again.",
+        ));
+    }
+
     if !state.config.oauth_configured() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -152,11 +164,21 @@ pub async fn login(
 /// Complete Discord OAuth2 callback, verify guild membership / staff capabilities, and persist session.
 pub async fn callback(
     State(state): State<AppState>,
+    OptionalConnectInfo(peer_addr): OptionalConnectInfo,
     headers: HeaderMap,
     signed_jar: SignedCookieJar,
     plain_jar: CookieJar,
     Query(query): Query<CallbackQuery>,
-) -> (CookieJar, SignedCookieJar, Redirect) {
+) -> Result<(CookieJar, SignedCookieJar, Redirect), ApiError> {
+    let client_key = extract_client_rate_limit_key(&headers, peer_addr, &state.config);
+    if state.check_oauth_rate_limit(&client_key).is_err() {
+        return Err(ApiError::with_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many sign-in attempts. Please wait a few minutes and try again.",
+        ));
+    }
+
     let frontend_redirect = primary_frontend_url(&state);
     let secure_cookie = state
         .config
@@ -169,34 +191,56 @@ pub async fn callback(
         .map(|c| c.value().to_string());
     let plain_jar = plain_jar.add(removal_cookie(OAUTH_STATE_COOKIE_NAME, secure_cookie));
 
+    // Extract server-authenticated `(mode, return_to)` from the signed state cookie early so
+    // member-portal OAuth cancellations/errors redirect back to the member portal (e.g. `/privacy`,
+    // `/appeals`, `/donate`) instead of stranding regular members on the Staff Dashboard login page.
+    let (cookie_mode, cookie_return_to) =
+        parse_state_cookie_redirect_hint(state_cookie_raw.as_deref());
+    let error_redirect = |code: &str| {
+        build_error_redirect_target(
+            &frontend_redirect,
+            cookie_mode,
+            cookie_return_to.as_deref(),
+            code,
+        )
+    };
+
     if let Some(oauth_err) = query.error {
         warn!(error = %oauth_err, "Discord OAuth2 returned an error");
-        return (
+        return Ok((
             plain_jar,
             signed_jar,
-            Redirect::temporary(&format!("{frontend_redirect}?auth_error=cancelled")),
-        );
+            Redirect::temporary(&error_redirect("cancelled")),
+        ));
     }
 
     let (Some(code), Some(returned_state)) = (query.code, query.state) else {
-        return (
+        return Ok((
             plain_jar,
             signed_jar,
-            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
-        );
+            Redirect::temporary(&error_redirect("oauth_failed")),
+        ));
     };
 
     let Some((login_mode, return_to)) =
         parse_and_verify_state_cookie(state_cookie_raw.as_deref(), &returned_state)
     else {
         warn!("Rejected OAuth2 callback due to missing, mismatched, or expired state token");
-        return (
+        return Ok((
             plain_jar,
             signed_jar,
-            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
-        );
+            Redirect::temporary(&error_redirect("oauth_failed")),
+        ));
     };
 
+    let verified_error_redirect = |code: &str| {
+        build_error_redirect_target(
+            &frontend_redirect,
+            Some(login_mode),
+            return_to.as_deref(),
+            code,
+        )
+    };
     let success_redirect = build_redirect_target(&frontend_redirect, return_to.as_deref());
 
     let (Some(client_id), Some(client_secret), Some(redirect_uri)) = (
@@ -204,11 +248,11 @@ pub async fn callback(
         state.config.discord_client_secret.as_deref(),
         state.config.discord_redirect_uri.as_deref(),
     ) else {
-        return (
+        return Ok((
             plain_jar,
             signed_jar,
-            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
-        );
+            Redirect::temporary(&verified_error_redirect("oauth_failed")),
+        ));
     };
 
     let token_resp = match state
@@ -227,30 +271,28 @@ pub async fn callback(
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             warn!(status = %r.status(), "Discord OAuth2 token exchange rejected");
-            return (
+            return Ok((
                 plain_jar,
                 signed_jar,
-                Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
-            );
+                Redirect::temporary(&verified_error_redirect("oauth_failed")),
+            ));
         }
         Err(err) => {
             error!(error = %err, "Failed to contact Discord OAuth2 token endpoint");
-            return (
+            return Ok((
                 plain_jar,
                 signed_jar,
-                Redirect::temporary(&format!(
-                    "{frontend_redirect}?auth_error=discord_unavailable"
-                )),
-            );
+                Redirect::temporary(&verified_error_redirect("discord_unavailable")),
+            ));
         }
     };
 
     let Ok(token_data) = token_resp.json::<DiscordTokenResponse>().await else {
-        return (
+        return Ok((
             plain_jar,
             signed_jar,
-            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
-        );
+            Redirect::temporary(&verified_error_redirect("oauth_failed")),
+        ));
     };
 
     let user_resp = match state
@@ -262,30 +304,28 @@ pub async fn callback(
     {
         Ok(r) if r.status().is_success() => r,
         _ => {
-            return (
+            return Ok((
                 plain_jar,
                 signed_jar,
-                Redirect::temporary(&format!(
-                    "{frontend_redirect}?auth_error=discord_unavailable"
-                )),
-            );
+                Redirect::temporary(&verified_error_redirect("discord_unavailable")),
+            ));
         }
     };
 
     let Ok(user) = user_resp.json::<DiscordUser>().await else {
-        return (
+        return Ok((
             plain_jar,
             signed_jar,
-            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
-        );
+            Redirect::temporary(&verified_error_redirect("oauth_failed")),
+        ));
     };
 
     let Ok(user_id_nz) = parse_snowflake(&user.id) else {
-        return (
+        return Ok((
             plain_jar,
             signed_jar,
-            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
-        );
+            Redirect::temporary(&verified_error_redirect("oauth_failed")),
+        ));
     };
     let user_id_u64 = user_id_nz.get();
 
@@ -299,25 +339,38 @@ pub async fn callback(
                     user_id = user_id_u64,
                     "Discord API temporarily unavailable while verifying member roles"
                 );
-                return (
+                return Ok((
                     plain_jar,
                     signed_jar,
-                    Redirect::temporary(&format!(
-                        "{frontend_redirect}?auth_error=discord_unavailable"
-                    )),
-                );
+                    Redirect::temporary(&verified_error_redirect("discord_unavailable")),
+                ));
             }
         };
 
     if login_mode == LoginMode::Staff && !caps.has_any_staff_access() {
         warn!(user_id = user_id_u64, username = %user.username, "Denied staff dashboard login: user lacks staff role");
-        let _ = db::sessions::revoke_all_user_sessions(&state.pool, user_id_u64).await;
-        let cleared = plain_jar.add(removal_cookie(SESSION_COOKIE_NAME, secure_cookie));
-        return (
-            cleared,
+        // Only revoke staff-scoped sessions so valid member portal sessions remain intact.
+        let _ = db::sessions::revoke_user_staff_sessions(&state.pool, user_id_u64).await;
+        let has_active_member_cookie = match signed_jar.get(SESSION_COOKIE_NAME) {
+            Some(existing_cookie) => {
+                db::sessions::get_active_session(&state.pool, existing_cookie.value())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.session_scope == "member")
+            }
+            None => false,
+        };
+        let resp_plain_jar = if has_active_member_cookie {
+            plain_jar
+        } else {
+            plain_jar.add(removal_cookie(SESSION_COOKIE_NAME, secure_cookie))
+        };
+        return Ok((
+            resp_plain_jar,
             signed_jar,
             Redirect::temporary(&format!("{frontend_redirect}?auth_error=unauthorized")),
-        );
+        ));
     }
 
     let display_name = member_nick
@@ -362,11 +415,11 @@ pub async fn callback(
     .await
     {
         error!(error = %err, "Failed to persist new dashboard session");
-        return (
+        return Ok((
             plain_jar,
             signed_jar,
-            Redirect::temporary(&format!("{frontend_redirect}?auth_error=oauth_failed")),
-        );
+            Redirect::temporary(&verified_error_redirect("oauth_failed")),
+        ));
     }
 
     let _ = db::sessions::prune_stale_sessions(&state.pool).await;
@@ -388,11 +441,58 @@ pub async fn callback(
         welcome_wagon = caps.is_welcome_wagon,
         "Discord user signed in"
     );
-    (
+    Ok((
         plain_jar,
         signed_jar.add(session_cookie),
         Redirect::temporary(&success_redirect),
-    )
+    ))
+}
+
+fn parse_state_cookie_redirect_hint(
+    cookie_val: Option<&str>,
+) -> (Option<LoginMode>, Option<String>) {
+    let Some(raw) = cookie_val else {
+        return (None, None);
+    };
+    if raw.contains('|') {
+        let mut parts = raw.splitn(4, '|');
+        let _nonce = parts.next();
+        let _exp = parts.next();
+        let mode = parts.next().map(|m| LoginMode::from_raw(Some(m)));
+        let return_to = parts
+            .next()
+            .filter(|p| is_valid_return_to(p))
+            .map(str::to_string);
+        return (mode, return_to);
+    }
+    (Some(LoginMode::Staff), None)
+}
+
+fn append_auth_error(target: &str, error_code: &str) -> String {
+    let (without_frag, frag) = match target.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (target, None),
+    };
+    let sep = if without_frag.contains('?') { '&' } else { '?' };
+    match frag {
+        Some(f) => format!("{without_frag}{sep}auth_error={error_code}#{f}"),
+        None => format!("{without_frag}{sep}auth_error={error_code}"),
+    }
+}
+
+fn build_error_redirect_target(
+    base: &str,
+    mode: Option<LoginMode>,
+    return_to: Option<&str>,
+    error_code: &str,
+) -> String {
+    if mode == Some(LoginMode::Member)
+        && let Some(path) = return_to.filter(|p| is_valid_return_to(p))
+    {
+        let target = build_redirect_target(base, Some(path));
+        return append_auth_error(&target, error_code);
+    }
+    append_auth_error(base, error_code)
 }
 
 fn parse_and_verify_state_cookie(

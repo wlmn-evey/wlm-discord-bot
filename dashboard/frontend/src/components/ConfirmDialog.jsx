@@ -1,5 +1,6 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { ExclamationTriangleIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { useModalEscape } from './modalStack';
 
 function ConfirmDialog({
   open,
@@ -15,24 +16,23 @@ function ConfirmDialog({
   children,
 }) {
   const dialogRef = useRef(null);
+  const titleId = useId();
 
+  // Focus dialog container strictly on open transition so parent re-renders
+  // (e.g. typing in controlled inputs or 30s status polls) never steal focus.
   useEffect(() => {
     if (!open) return undefined;
     const prevFocus = document.activeElement;
     dialogRef.current?.focus();
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape' && !busy) {
-        onCancel?.();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
       if (prevFocus && typeof prevFocus.focus === 'function') {
         prevFocus.focus();
       }
     };
-  }, [open, busy, onCancel]);
+  }, [open]);
+
+  // Layered Escape handling via refs; never closes underneath modals or while busy.
+  useModalEscape(open, onCancel, busy);
 
   if (!open) return null;
 
@@ -50,7 +50,7 @@ function ConfirmDialog({
       className="fixed inset-0 z-[60] flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="confirm-dialog-title"
+      aria-labelledby={titleId}
     >
       <div
         className="fixed inset-0 bg-black/70 backdrop-blur-xs"
@@ -70,14 +70,14 @@ function ConfirmDialog({
                 aria-hidden="true"
               />
             )}
-            <h2 id="confirm-dialog-title" className="text-lg font-semibold text-white">
+            <h2 id={titleId} className="text-lg font-semibold text-white">
               {title}
             </h2>
           </div>
           <button
             type="button"
             disabled={busy}
-            onClick={onCancel}
+            onClick={() => !busy && onCancel?.()}
             className="text-gray-400 hover:text-white p-1 rounded disabled:opacity-50"
             aria-label="Close dialog"
           >
@@ -92,7 +92,7 @@ function ConfirmDialog({
           <button
             type="button"
             disabled={busy}
-            onClick={onCancel}
+            onClick={() => !busy && onCancel?.()}
             className="px-4 py-2 rounded-lg text-sm font-medium bg-gray-700 hover:bg-gray-600 text-gray-200 transition disabled:opacity-50"
           >
             {cancelLabel}

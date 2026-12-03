@@ -272,8 +272,16 @@ pub(super) fn build_quick_graduate_modal<'a>(
         Some(_) => "Post one grouped congrats card in your celebration channel.",
         None => "Post one grouped congrats card in this channel.",
     };
+    let note_text = if candidates.len() > 25 {
+        format!(
+            "Pick who you'd like to graduate from **New In Town** (showing top 25 of {} — use `/newmembers` for the rest).",
+            candidates.len()
+        )
+    } else {
+        "Pick who you'd like to graduate from **New In Town**.".to_string()
+    };
     CreateModal::new(modal_id, "Quick Graduate").components(vec![
-        modal_note("Pick who you'd like to graduate from **New In Town**."),
+        modal_note(note_text),
         modal_select_menu(
             "Members to Graduate",
             "Choose one or more members (up to 10 at once).",

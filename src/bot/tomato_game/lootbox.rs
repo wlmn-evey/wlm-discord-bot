@@ -220,6 +220,15 @@ pub async fn tomato_info(ctx: BotContext<'_>) -> Result<(), BotError> {
             let _ =
                 update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new()).await;
         } else if cid == claim_id {
+            if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await
+            {
+                spawn_ephemeral_click_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+                );
+                continue;
+            }
             let (notice, refresh) = match db::tomato::claim_starter_tomatoes(&state.pool, uid).await
             {
                 Ok(true) => {
@@ -379,6 +388,14 @@ pub async fn lootbox(
     let mut qty = count.unwrap_or(1).clamp(1, 25);
     let uid = ctx.author().id.get();
     let state = ctx.data();
+    if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await {
+        super::refund_user_cooldown(ctx);
+        ctx.say(
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+        )
+        .await?;
+        return Ok(());
+    }
 
     let (mut last_items, mut last_balance, mut last_pity) = match roll_and_sort_lootboxes(
         &state.pool,
@@ -468,13 +485,17 @@ pub async fn lootbox(
             {
                 Ok(bag_card) => {
                     showing_bag = true;
-                    let _ = update_v2_component(
+                    if update_v2_component(
                         ctx.http(),
                         &comp,
-                        bag_card,
+                        bag_card.clone(),
                         CreateAllowedMentions::new(),
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        edit_v2_deferred(ctx, bag_card, CreateAllowedMentions::new()).await;
+                    }
                     break;
                 }
                 Err(err) => {
@@ -487,6 +508,14 @@ pub async fn lootbox(
                     continue;
                 }
             }
+        }
+        if db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+            );
+            continue;
         }
         let next_qty = if cid == open5_id { 5 } else { 1 };
         match roll_and_sort_lootboxes(&state.pool, uid, next_qty).await {
@@ -506,9 +535,17 @@ pub async fn lootbox(
                     last_pity,
                     Some((&open1_id, &open5_id, None, Some(&bag_id))),
                 );
-                let _ =
-                    update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new())
-                        .await;
+                if update_v2_component(
+                    ctx.http(),
+                    &comp,
+                    updated.clone(),
+                    CreateAllowedMentions::new(),
+                )
+                .await
+                .is_err()
+                {
+                    edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+                }
             }
             Ok(LootboxRollResult::InsufficientFunds { current_balance }) => {
                 last_balance = current_balance;

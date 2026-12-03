@@ -59,6 +59,8 @@ pub struct BanMemberResponse {
     pub dm_sent: bool,
     pub case_id: Option<i64>,
     pub temp_ban_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temp_ban_warning: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -75,6 +77,8 @@ pub struct UnbanMemberResponse {
 #[derive(Debug, Deserialize, Default)]
 pub struct BansListQuery {
     pub q: Option<String>,
+    pub after: Option<String>,
+    pub limit: Option<u16>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,7 +126,7 @@ fn format_purge_window(secs: u32) -> Option<String> {
 }
 
 /// Verify actor holds live `BAN_MEMBERS` (or Admin/Owner) when target is not in guild (ban by ID / unban).
-fn verify_actor_ban_permission(
+pub(super) fn verify_actor_ban_permission(
     handle: &DiscordHandle,
     state: &AppState,
     guild_id: GuildId,
@@ -231,6 +235,8 @@ pub async fn kick_member(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
+    let reserved_case_id = db::moderation::reserve_case_id(&state.pool).await.ok();
+
     let dm_sent = if payload.dm_user {
         let privacy_url = resolve_dm_privacy_url(&state, gid).await;
         send_kick_dm_v2(
@@ -239,6 +245,7 @@ pub async fn kick_member(
             &guild_name,
             &safe_reason,
             privacy_url.as_deref(),
+            reserved_case_id,
         )
         .await
     } else {
@@ -263,25 +270,47 @@ pub async fn kick_member(
             )
         })?;
 
-    let _ = db::moderation::record_action(
-        &state.pool,
-        gid,
-        "kick",
-        Some(target_id.get()),
-        None,
-        staff_uid,
-        &format!("{safe_reason} (Dashboard)"),
-    )
-    .await;
+    let audit_reason = format!("{safe_reason} (Dashboard)");
+    let case_id = match reserved_case_id {
+        Some(cid) => db::moderation::record_case_with_id(
+            &state.pool,
+            cid,
+            gid,
+            "kick",
+            Some(target_id.get()),
+            None,
+            staff_uid,
+            &audit_reason,
+            "conduct",
+            db::moderation::default_severity_weight("kick"),
+            None,
+        )
+        .await
+        .ok(),
+        None => db::moderation::record_action(
+            &state.pool,
+            gid,
+            "kick",
+            Some(target_id.get()),
+            None,
+            staff_uid,
+            &audit_reason,
+        )
+        .await
+        .ok(),
+    };
 
-    let log_card = ModLogCard::new("👢 Member Kicked (Dashboard)", Color::DARK_ORANGE)
+    let mut log_card = ModLogCard::new("👢 Member Kicked (Dashboard)", Color::DARK_ORANGE)
         .field("Member", format!("{target_name} (`{}`)", target_id.get()))
         .field(
             "Moderator",
             format_staff_actor(&staff.display_name, staff_uid),
         )
-        .field("DM Notice", dm_status)
-        .block("Reason", &safe_reason);
+        .field("DM Notice", dm_status);
+    if let Some(cid) = case_id {
+        log_card = log_card.field("Case", format!("#{cid}"));
+    }
+    log_card = log_card.block("Reason", &safe_reason);
     send_mod_log_v2(&handle.http, &state, guild_id, log_card).await;
 
     info!(
@@ -431,6 +460,8 @@ pub async fn ban_member(
         None => safe_reason.clone(),
     };
 
+    let reserved_case_id = db::moderation::reserve_case_id(&state.pool).await.ok();
+
     let dm_sent = if payload.dm_user && current_member.is_some() {
         let privacy_url = resolve_dm_privacy_url(&state, gid).await;
         if payload.softban {
@@ -440,6 +471,7 @@ pub async fn ban_member(
                 &guild_name,
                 &safe_reason,
                 privacy_url.as_deref(),
+                reserved_case_id,
             )
             .await
         } else {
@@ -449,6 +481,7 @@ pub async fn ban_member(
                 &guild_name,
                 &dm_reason,
                 privacy_url.as_deref(),
+                reserved_case_id,
             )
             .await
         }
@@ -499,7 +532,9 @@ pub async fn ban_member(
             warn!(user_id = target_id.get(), error = %err, "Dashboard softban immediate unban failed");
             unban_failed = true;
         }
-    } else {
+    }
+    // Revoke active dashboard/member sessions whenever the user remains banned (including failed softban unban).
+    if !payload.softban || unban_failed {
         let _ = db::sessions::revoke_all_user_sessions(&state.pool, target_id.get()).await;
     }
 
@@ -516,23 +551,55 @@ pub async fn ban_member(
         "ban"
     };
 
-    let case_id = db::moderation::record_case(
-        &state.pool,
-        gid,
-        action_name,
-        Some(target_id.get()),
-        None,
-        staff_uid,
-        &audit_reason,
-        "conduct",
-        db::moderation::default_severity_weight(action_name),
-        payload.duration_minutes,
-    )
-    .await
-    .ok();
+    let case_res = match reserved_case_id {
+        Some(cid) => {
+            db::moderation::record_case_with_id(
+                &state.pool,
+                cid,
+                gid,
+                action_name,
+                Some(target_id.get()),
+                None,
+                staff_uid,
+                &audit_reason,
+                "conduct",
+                db::moderation::default_severity_weight(action_name),
+                payload.duration_minutes,
+            )
+            .await
+        }
+        None => {
+            db::moderation::record_case(
+                &state.pool,
+                gid,
+                action_name,
+                Some(target_id.get()),
+                None,
+                staff_uid,
+                &audit_reason,
+                "conduct",
+                db::moderation::default_severity_weight(action_name),
+                payload.duration_minutes,
+            )
+            .await
+        }
+    };
+    let case_id = match case_res {
+        Ok(id) => Some(id),
+        Err(err) => {
+            error!(
+                user_id = target_id.get(),
+                action = action_name,
+                error = %err,
+                "Failed to record moderation case after dashboard ban"
+            );
+            None
+        }
+    };
 
+    let mut temp_ban_warning: Option<String> = None;
     let temp_ban_expires_at = if let Some(mins) = payload.duration_minutes {
-        db::moderation_cases::create_temp_ban(
+        match db::moderation_cases::create_temp_ban(
             &state.pool,
             gid,
             target_id.get(),
@@ -542,13 +609,42 @@ pub async fn ban_member(
             mins,
         )
         .await
-        .ok()
-        .map(|tb| tb.expires_at)
+        {
+            Ok(tb) => Some(tb.expires_at),
+            Err(err) => {
+                error!(
+                    user_id = target_id.get(),
+                    duration_minutes = mins,
+                    error = %err,
+                    "Discord ban succeeded but failed to persist temp_bans auto-unban schedule"
+                );
+                temp_ban_warning = Some(
+                    "User was banned in Discord, but scheduling the automatic unban failed in the database. Please track and unban manually or retry."
+                        .to_string(),
+                );
+                None
+            }
+        }
     } else {
+        if !payload.softban || unban_failed {
+            // Supersede any stale active temp ban so auto-unban never lifts this permanent ban later.
+            let _ = db::moderation_cases::mark_temp_ban_lifted(
+                &state.pool,
+                gid,
+                target_id.get(),
+                "Superseded by permanent ban via dashboard",
+            )
+            .await;
+        }
         None
     };
 
-    let (title, color) = if payload.softban && !unban_failed {
+    let (title, color) = if temp_ban_warning.is_some() {
+        (
+            "⚠️ Temp Ban Executed — Auto-Unban Schedule FAILED (Dashboard)",
+            Color::RED,
+        )
+    } else if payload.softban && !unban_failed {
         ("🧹 User Softbanned (Dashboard)", Color::DARK_ORANGE)
     } else if payload.duration_minutes.is_some() {
         ("⏳ User Temporarily Banned (Dashboard)", Color::DARK_RED)
@@ -567,6 +663,9 @@ pub async fn ban_member(
     }
     if let Some(ts) = temp_ban_until_unix {
         log_card = log_card.field("Expires", format!("<t:{ts}:F> (<t:{ts}:R>)"));
+    }
+    if let Some(ref warn_msg) = temp_ban_warning {
+        log_card = log_card.field("Auto-Unban Warning", warn_msg);
     }
     if let Some(ref lbl) = purge_label {
         log_card = log_card.field("Message Purge", lbl);
@@ -589,6 +688,7 @@ pub async fn ban_member(
         dm_sent,
         case_id,
         temp_ban_expires_at,
+        temp_ban_warning,
     }))
 }
 
@@ -719,18 +819,50 @@ pub async fn list_guild_bans(
     let can_unban =
         verify_actor_ban_permission(&handle, &state, guild_id, &staff, staff_uid).is_ok();
 
-    let limit = ::serenity::nonmax::NonMaxU16::new(200);
-    let raw_bans = handle
-        .http
-        .get_bans(guild_id, None, limit)
-        .await
-        .map_err(|err| {
-            warn!(guild_id = gid, error = %err, "Failed to fetch guild bans from Discord");
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "Could not load the server ban list from Discord right now. Verify the bot has Ban Members permission.",
-            )
-        })?;
+    let start_after = query
+        .after
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            parse_snowflake(s)
+                .map(|nz| UserId::new(nz.get()))
+                .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("after: {msg}")))
+        })
+        .transpose()?;
+    let max_results = query.limit.unwrap_or(1_000).clamp(1, 1_000) as usize;
+    let page_size: u16 = 200;
+
+    let mut raw_bans = Vec::new();
+    let mut cursor = start_after;
+    for _ in 0..5 {
+        let remaining = max_results.saturating_sub(raw_bans.len());
+        if remaining == 0 {
+            break;
+        }
+        let req_count = (remaining as u16).min(page_size).max(1);
+        let limit = ::serenity::nonmax::NonMaxU16::new(req_count);
+        let pagination = cursor.map(::serenity::http::UserPagination::After);
+        let page = handle
+            .http
+            .get_bans(guild_id, pagination, limit)
+            .await
+            .map_err(|err| {
+                warn!(guild_id = gid, error = %err, "Failed to fetch guild bans from Discord");
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "Could not load the server ban list from Discord right now. Verify the bot has Ban Members permission.",
+                )
+            })?;
+        let fetched = page.len();
+        if let Some(last) = page.last() {
+            cursor = Some(last.user.id);
+        }
+        raw_bans.extend(page);
+        if fetched < req_count as usize {
+            break;
+        }
+    }
 
     let needle = query
         .q

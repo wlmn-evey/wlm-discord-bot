@@ -28,6 +28,7 @@ pub const BROWSE_STATUS_SELECT: &str = "sug:browse:status:"; // sug:browse:statu
 pub const BROWSE_SORT_PREFIX: &str = "sug:browse:sort:"; // sug:browse:sort:<status>:<sort>
 pub const BROWSE_PAGE_PREFIX: &str = "sug:browse:page:"; // sug:browse:page:<status>:<sort>:<page>
 pub const BROWSE_OPEN_SELECT: &str = "sug:browse:open";
+pub const BROWSE_BACK_BTN: &str = "sug:browse:back";
 pub const MINE_PAGE_PREFIX: &str = "sug:mine:page:"; // sug:mine:page:<page>
 
 pub const MOD_ACTION_PREFIX: &str = "sug:mod:"; // sug:mod:approve:<id> | sug:mod:reject:<id>
@@ -580,6 +581,12 @@ pub fn build_detail_card<'a>(
     if let Some(url) = board_url {
         actions.push(CreateButton::new_link(url.to_string()).label("Jump to Board"));
     }
+
+    actions.push(
+        CreateButton::new(BROWSE_BACK_BTN)
+            .label("◀ Back to Browse")
+            .style(ButtonStyle::Secondary),
+    );
 
     if !actions.is_empty() {
         children.push(button_row(actions));

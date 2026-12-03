@@ -415,7 +415,8 @@ pub async fn manage_member_tomato(
                     GuildId::new(gid),
                     UserId::new(uid),
                 )
-                .await;
+                .await
+                .map_err(|err| internal_db_error("apply_splatted_status", err))?;
                 if applied.is_none() {
                     return Err(ApiError::with_code(
                         StatusCode::CONFLICT,

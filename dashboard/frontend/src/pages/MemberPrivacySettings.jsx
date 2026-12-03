@@ -11,6 +11,13 @@ import {
 import { apiDownload, apiFetch, apiUrl } from '../api';
 import { useToast } from '../context/ToastContext';
 
+const AUTH_ERROR_MESSAGES = {
+  cancelled: 'Discord sign-in was cancelled.',
+  oauth_failed: 'Discord sign-in failed or timed out. Please try again.',
+  discord_unavailable: 'Discord was temporarily unavailable while verifying your account. Please try again.',
+  unauthorized: 'Could not verify your Discord account. Please try signing in again.',
+};
+
 function formatStepBreakdown(steps, actions) {
   const matches = (steps || []).filter((s) => actions.includes(s.action) && s.row_count > 0);
   if (matches.length === 0) return 'None found';
@@ -26,10 +33,48 @@ export default function MemberPrivacySettings() {
   const [erasurePreview, setErasurePreview] = useState(null);
   const [erasureDone, setErasureDone] = useState(null);
   const [error, setError] = useState(null);
+  const [authErrorParam] = useState(() =>
+    new URLSearchParams(window.location.search).get('auth_error')
+  );
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('auth_error')) {
+      params.delete('auth_error');
+      const next = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`
+      );
+    }
+  }, []);
+
+  const resetSessionState = useCallback(() => {
+    setMember(null);
+    setState(null);
+    setErasurePreview(null);
+    setErasureDone(null);
     setError(null);
+  }, []);
+
+  const handleMutationError = useCallback(
+    (err, fallback) => {
+      if (err?.status === 401) {
+        resetSessionState();
+        toast.warning('Your session expired. Please sign in with Discord again.');
+        return;
+      }
+      toast.error(err?.message || fallback);
+    },
+    [resetSessionState, toast]
+  );
+
+  const loadAll = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const me = await apiFetch('/api/member/me', { suppressUnauthorized: true });
       setMember(me);
@@ -37,17 +82,21 @@ export default function MemberPrivacySettings() {
         suppressUnauthorized: true,
       });
       setState(privacyState);
+      setError(null);
     } catch (err) {
       if (err.status === 401 || err.status === 403) {
         setMember(null);
         setState(null);
-      } else {
+        setErasurePreview(null);
+      } else if (!silent) {
         setError(err.message || 'Could not load your privacy settings right now.');
+      } else {
+        toast.error(err.message || 'Could not refresh your privacy settings right now.');
       }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }, []);
+  }, [toast]);
 
   useEffect(() => {
     document.title = 'My Privacy Settings · WLM Community';
@@ -55,6 +104,7 @@ export default function MemberPrivacySettings() {
   }, [loadAll]);
 
   const toggleRestriction = async (option) => {
+    if (busyKey) return;
     setBusyKey(`r:${option.key}`);
     try {
       if (option.active) {
@@ -71,15 +121,16 @@ export default function MemberPrivacySettings() {
         });
         toast.success(`Paused ${option.label}.`);
       }
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
-      toast.error(err.message || 'Could not update this setting.');
+      handleMutationError(err, 'Could not update this setting.');
     } finally {
       setBusyKey(null);
     }
   };
 
   const toggleConsent = async (option) => {
+    if (busyKey) return;
     setBusyKey(`c:${option.key}`);
     try {
       if (option.active) {
@@ -96,15 +147,16 @@ export default function MemberPrivacySettings() {
         });
         toast.success(`Enabled ${option.label}.`);
       }
-      await loadAll();
+      await loadAll({ silent: true });
     } catch (err) {
-      toast.error(err.message || 'Could not update consent.');
+      handleMutationError(err, 'Could not update consent.');
     } finally {
       setBusyKey(null);
     }
   };
 
   const handleDownload = async (format) => {
+    if (busyKey) return;
     setBusyKey(`export:${format}`);
     try {
       const filename = await apiDownload(`/api/member/privacy/export?format=${format}`, {
@@ -113,13 +165,14 @@ export default function MemberPrivacySettings() {
       });
       toast.success(`Downloaded ${filename}.`);
     } catch (err) {
-      toast.error(err.message || 'Export failed.');
+      handleMutationError(err, 'Export failed.');
     } finally {
       setBusyKey(null);
     }
   };
 
   const handlePreviewErasure = async () => {
+    if (busyKey) return;
     setBusyKey('erasure:preview');
     try {
       const res = await apiFetch('/api/member/privacy/delete', {
@@ -129,13 +182,14 @@ export default function MemberPrivacySettings() {
       });
       setErasurePreview(res.summary);
     } catch (err) {
-      toast.error(err.message || 'Could not preview deletion.');
+      handleMutationError(err, 'Could not preview deletion.');
     } finally {
       setBusyKey(null);
     }
   };
 
   const handleConfirmErasure = async () => {
+    if (busyKey) return;
     setBusyKey('erasure:confirm');
     try {
       const res = await apiFetch('/api/member/privacy/delete', {
@@ -149,7 +203,7 @@ export default function MemberPrivacySettings() {
       setState(null);
       toast.success('Your personal data has been erased and you have been signed out.');
     } catch (err) {
-      toast.error(err.message || 'Deletion failed.');
+      handleMutationError(err, 'Deletion failed.');
     } finally {
       setBusyKey(null);
     }
@@ -158,8 +212,7 @@ export default function MemberPrivacySettings() {
   const handleSignOut = async () => {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
-      setMember(null);
-      setState(null);
+      resetSessionState();
     } catch (err) {
       toast.error(err.message || 'Could not sign out.');
     }
@@ -210,6 +263,12 @@ export default function MemberPrivacySettings() {
               </div>
             )}
           </div>
+
+          {authErrorParam && !member && (
+            <div className="p-3.5 rounded-xl bg-amber-900/40 border border-amber-600/60 text-amber-200 text-sm">
+              {AUTH_ERROR_MESSAGES[authErrorParam] || 'Discord sign-in could not be completed. Please try again.'}
+            </div>
+          )}
 
           {erasureDone && (
             <div className="rounded-xl bg-emerald-950/50 border border-emerald-600/60 p-5 space-y-2">
@@ -279,7 +338,7 @@ export default function MemberPrivacySettings() {
                           </div>
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={Boolean(busyKey)}
                             onClick={() => toggleRestriction(opt)}
                             className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
                               opt.active
@@ -325,7 +384,7 @@ export default function MemberPrivacySettings() {
                           </div>
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={Boolean(busyKey)}
                             onClick={() => toggleConsent(opt)}
                             className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
                               opt.active

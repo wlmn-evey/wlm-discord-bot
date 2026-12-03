@@ -1,12 +1,18 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, GuildId};
+use serenity::{Color, GuildId, Member, UserId};
 
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 
-use super::auth::is_staff_moderator;
+use super::auth::{can_actor_manage_staff_notes_for, is_staff_moderator, resolve_live_member};
 use super::mod_log::{ModLogCard, send_mod_log_v2};
+
+pub(super) enum NoteDeleteOutcome {
+    Deleted,
+    NotFound,
+    Forbidden(&'static str),
+}
 
 async fn autocomplete_guild_notes<'a>(
     ctx: BotContext<'a>,
@@ -18,6 +24,7 @@ async fn autocomplete_guild_notes<'a>(
     if !is_staff_moderator(ctx).await {
         return serenity::CreateAutocompleteResponse::new();
     }
+    let actor = ctx.author_member().await;
     let q = partial.trim();
     let rows = db::notes::list_recent_guild_notes(
         &ctx.data().pool,
@@ -27,8 +34,25 @@ async fn autocomplete_guild_notes<'a>(
     )
     .await
     .unwrap_or_default();
+    let state = ctx.data();
     let choices: Vec<serenity::AutocompleteChoice<'a>> = rows
         .into_iter()
+        .filter(|n| {
+            let Some(actor_ref) = actor.as_deref() else {
+                return false;
+            };
+            let Some(uid) = from_db_id(n.user_id) else {
+                return true;
+            };
+            can_actor_manage_staff_notes_for(
+                ctx.cache(),
+                guild_id,
+                actor_ref,
+                UserId::new(uid.get()),
+                &state,
+            )
+            .is_ok()
+        })
         .map(|n| {
             let label = truncate_chars(&format!("#{} ({}) {}", n.id, n.author_name, n.content), 95);
             serenity::AutocompleteChoice::new(label, n.id as u64)
@@ -40,10 +64,32 @@ async fn autocomplete_guild_notes<'a>(
 pub(super) async fn delete_note_and_log(
     ctx: BotContext<'_>,
     guild_id: GuildId,
-    actor_id: u64,
+    actor: &Member,
     note_id: i64,
     only_for_user: Option<u64>,
-) -> Result<bool, BotError> {
+) -> Result<NoteDeleteOutcome, BotError> {
+    let Some(existing) =
+        db::notes::get_note_by_id(&ctx.data().pool, guild_id.get(), note_id).await?
+    else {
+        return Ok(NoteDeleteOutcome::NotFound);
+    };
+    if let Some(uid) = only_for_user
+        && existing.user_id != uid as i64
+    {
+        return Ok(NoteDeleteOutcome::NotFound);
+    }
+    if let Some(target_uid) = from_db_id(existing.user_id)
+        && let Err(msg) = can_actor_manage_staff_notes_for(
+            ctx.cache(),
+            guild_id,
+            actor,
+            UserId::new(target_uid.get()),
+            &ctx.data(),
+        )
+    {
+        return Ok(NoteDeleteOutcome::Forbidden(msg));
+    }
+
     let deleted = match only_for_user {
         Some(uid) => {
             db::notes::delete_note_for_user(&ctx.data().pool, guild_id.get(), uid, note_id).await?
@@ -51,9 +97,10 @@ pub(super) async fn delete_note_and_log(
         None => db::notes::delete_note(&ctx.data().pool, guild_id.get(), note_id).await?,
     };
     let Some(deleted) = deleted else {
-        return Ok(false);
+        return Ok(NoteDeleteOutcome::NotFound);
     };
 
+    let actor_id = actor.user.id.get();
     let target_uid = from_db_id(deleted.user_id).map(|n| n.get());
     let preserved = truncate_chars(&deleted.content, 300);
     let author_label = from_db_id(deleted.author_id)
@@ -81,7 +128,7 @@ pub(super) async fn delete_note_and_log(
     }
     log_card = log_card.block("Original Note", &preserved);
     send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
-    Ok(true)
+    Ok(NoteDeleteOutcome::Deleted)
 }
 
 /// Delete a staff note by its ID (with search autocomplete).
@@ -89,6 +136,7 @@ pub(super) async fn delete_note_and_log(
 pub async fn delnote(
     ctx: BotContext<'_>,
     #[description = "Note to delete (search by ID, author, or text)"]
+    #[min = 1]
     #[autocomplete = "autocomplete_guild_notes"]
     id: i64,
 ) -> Result<(), BotError> {
@@ -106,12 +154,22 @@ pub async fn delnote(
     };
 
     ctx.defer_ephemeral().await?;
-    if !delete_note_and_log(ctx, guild_id, ctx.author().id.get(), id, None).await? {
-        ctx.say(format!("Couldn't find a staff note with ID `#{id}`."))
+    let Some(actor) = resolve_live_member(ctx, guild_id, ctx.author().id, None).await else {
+        ctx.say("Couldn't verify your server roles right now.")
             .await?;
         return Ok(());
+    };
+    match delete_note_and_log(ctx, guild_id, &actor, id, None).await? {
+        NoteDeleteOutcome::Deleted => {
+            ctx.say(format!("🗑️ Deleted staff note **#{id}**.")).await?;
+        }
+        NoteDeleteOutcome::NotFound => {
+            ctx.say(format!("Couldn't find a staff note with ID `#{id}`."))
+                .await?;
+        }
+        NoteDeleteOutcome::Forbidden(msg) => {
+            ctx.say(msg).await?;
+        }
     }
-
-    ctx.say(format!("🗑️ Deleted staff note **#{id}**.")).await?;
     Ok(())
 }

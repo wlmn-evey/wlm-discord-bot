@@ -1,6 +1,7 @@
 use chrono::Utc;
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
+use tracing::error;
 
 use super::PrivacyResult;
 
@@ -13,26 +14,73 @@ pub struct MemberDataExport {
 }
 
 async fn query_json_array(
-    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
     sql: &str,
     user_id: i64,
     section_name: &str,
     warnings: &mut Vec<String>,
 ) -> serde_json::Value {
-    match sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
-        .bind(user_id)
-        .fetch_one(pool)
+    if let Err(err) = sqlx::query("SAVEPOINT sp_privacy_export")
+        .execute(&mut **tx)
         .await
     {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::Value::Array(vec![])),
+        error!(
+            section = section_name,
+            error = %err,
+            "Failed to create savepoint for privacy export section"
+        );
+        warnings.push(format!(
+            "Section `{section_name}` could not be read due to a temporary server error."
+        ));
+        return serde_json::Value::Array(vec![]);
+    }
+
+    match sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await
+    {
+        Ok(raw) => {
+            let _ = sqlx::query("RELEASE SAVEPOINT sp_privacy_export")
+                .execute(&mut **tx)
+                .await;
+            match serde_json::from_str(&raw) {
+                Ok(val) => val,
+                Err(err) => {
+                    error!(
+                        section = section_name,
+                        error = %err,
+                        "Failed to parse JSON for privacy export section"
+                    );
+                    warnings.push(format!(
+                        "Section `{section_name}` could not be formatted due to an internal error."
+                    ));
+                    serde_json::Value::Array(vec![])
+                }
+            }
+        }
         Err(err) => {
-            warnings.push(format!("Section `{section_name}` could not be read: {err}"));
+            let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_privacy_export")
+                .execute(&mut **tx)
+                .await;
+            let _ = sqlx::query("RELEASE SAVEPOINT sp_privacy_export")
+                .execute(&mut **tx)
+                .await;
+            error!(
+                section = section_name,
+                error = %err,
+                "Failed to read privacy export section"
+            );
+            warnings.push(format!(
+                "Section `{section_name}` could not be read due to a temporary server error."
+            ));
             serde_json::Value::Array(vec![])
         }
     }
 }
 
-/// Export all personal data held about a Discord member across the platform (GDPR Art. 15 / Art. 20).
+/// Export all personal data held about a Discord member across the platform (GDPR Art. 15 / Art. 20)
+/// inside a single `REPEATABLE READ READ ONLY` transaction for snapshot consistency.
 /// Deliberately omits internal staff-only fields (`internal_close_note`, `internal_note`,
 /// `admin_notes`, `completed_by`, `member_notes`).
 pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<MemberDataExport> {
@@ -40,12 +88,24 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
     let mut sections = serde_json::Map::new();
     let mut warnings = Vec::new();
 
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+
     let queries: &[(&str, &str)] = &[
         (
             "levels_and_approval",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, xp, level, is_approved, last_xp_at, created_at, updated_at
                 FROM users WHERE user_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "level_coin_rewards_claimed",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, level, coins_awarded, claimed_at
+                FROM level_coin_rewards_claimed WHERE user_id = $1 ORDER BY claimed_at DESC
             ) t",
         ),
         (
@@ -84,6 +144,14 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
             ) t",
         ),
         (
+            "temp_bans",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, case_id, reason, expires_at,
+                       lifted_at, lifted_reason, created_at
+                FROM temp_bans WHERE user_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
             "tomato_game_stats",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, coins,
@@ -104,6 +172,13 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
                 SELECT guild_id::text AS guild_id, ammo_type, quantity, remaining_uses,
                        expires_at, source_rampage_id, created_at, updated_at
                 FROM goose_arsenal WHERE member_id = $1 ORDER BY expires_at ASC
+            ) t",
+        ),
+        (
+            "goose_activity",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, last_active_at, counted_for_recharge
+                FROM goose_activity WHERE user_id = $1 ORDER BY last_active_at DESC
             ) t",
         ),
         (
@@ -139,6 +214,13 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT target_type, target_id, value, created_at
                 FROM qa_votes WHERE voter_id = $1 ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "qa_xp_awards",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, award_kind, target_id, xp_amount, created_at
+                FROM qa_xp_awards WHERE user_id = $1 ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -204,9 +286,11 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
     ];
 
     for &(name, sql) in queries {
-        let value = query_json_array(pool, sql, uid, name, &mut warnings).await;
+        let value = query_json_array(&mut tx, sql, uid, name, &mut warnings).await;
         sections.insert(name.to_string(), value);
     }
+
+    tx.commit().await?;
 
     Ok(MemberDataExport {
         exported_at: Utc::now().to_rfc3339(),

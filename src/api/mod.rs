@@ -1,10 +1,12 @@
 pub mod auth;
 pub mod routes;
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use axum::extract::{FromRef, Request, State};
-use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::extract::{ConnectInfo, FromRef, FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -15,8 +17,66 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
-use crate::api::auth::ApiError;
+use crate::api::auth::{ApiError, OptionalMemberAuth};
+use crate::config::AppConfig;
 use crate::state::AppState;
+
+/// Infallible extractor for peer `SocketAddr` populated by
+/// `into_make_service_with_connect_info::<SocketAddr>()` (returns `None` in `oneshot()` tests).
+#[derive(Debug, Clone, Copy)]
+pub struct OptionalConnectInfo(pub Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalConnectInfo {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0);
+        Ok(Self(addr))
+    }
+}
+
+/// Resolve the client IP rate-limit bucket key safely:
+/// - `X-Forwarded-For` / `X-Real-IP` are ONLY trusted when the direct peer socket IP matches
+///   `TRUSTED_PROXY_IPS` (walking `X-Forwarded-For` right-to-left past trusted proxy hops).
+/// - Untrusted peers always key on their direct socket IP.
+/// - Never falls back to spoofable headers like `User-Agent`.
+pub(crate) fn extract_client_rate_limit_key(
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    config: &AppConfig,
+) -> String {
+    let Some(peer_ip) = peer_addr.map(|addr| addr.ip()) else {
+        return "ip:unknown".to_string();
+    };
+
+    if !config.is_trusted_proxy(peer_ip) {
+        return format!("ip:{peer_ip}");
+    }
+
+    if let Some(xff_raw) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for hop in xff_raw.split(',').rev() {
+            let trimmed = hop.trim();
+            if let Ok(ip) = trimmed.parse::<IpAddr>()
+                && !config.is_trusted_proxy(ip)
+            {
+                return format!("ip:{ip}");
+            }
+        }
+    }
+
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return format!("ip:{real_ip}");
+    }
+
+    format!("ip:{peer_ip}")
+}
 
 impl FromRef<AppState> for Key {
     fn from_ref(state: &AppState) -> Self {
@@ -42,10 +102,8 @@ pub struct HealthResponse {
     pub bot_logged_in: bool,
 }
 
-pub fn build_router(state: AppState) -> Router {
-    let mut allowed_origins: Vec<HeaderValue> = state
-        .config
-        .all_allowed_origins()
+fn build_cors_layer(origins: Vec<String>) -> CorsLayer {
+    let mut allowed_origins: Vec<HeaderValue> = origins
         .into_iter()
         .filter_map(|origin| HeaderValue::from_str(&origin).ok())
         .collect();
@@ -54,7 +112,7 @@ pub fn build_router(state: AppState) -> Router {
         allowed_origins.push(HeaderValue::from_static("http://localhost:5173"));
     }
 
-    let cors = CorsLayer::new()
+    CorsLayer::new()
         .allow_origin(allowed_origins)
         .allow_credentials(true)
         .allow_methods([
@@ -72,15 +130,20 @@ pub fn build_router(state: AppState) -> Router {
             HeaderName::from_static("x-requested-with"),
             HeaderName::from_static("x-wlm-user-id"),
         ])
-        .expose_headers([header::CONTENT_DISPOSITION]);
+        .expose_headers([header::CONTENT_DISPOSITION])
+}
 
-    let api_router = Router::new()
-        // Public health, status & OAuth2 endpoints
+pub fn build_router(state: AppState) -> Router {
+    let public_member_cors = build_cors_layer(state.config.all_allowed_origins());
+    let staff_cors = build_cors_layer(state.config.dashboard_origins());
+
+    // Tier 1: Public, OAuth2, and Member self-service endpoints.
+    // Allows `DASHBOARD_ORIGIN` + `PUBLIC_API_ORIGINS` (plus exact same-origin `Host`).
+    let public_member_router = Router::new()
         .route("/health", get(get_health))
         .route("/status", get(get_status))
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))
-        .route("/auth/me", get(auth::me))
         .route("/member/me", get(auth::member_me))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/logout-all", post(auth::logout_all))
@@ -165,7 +228,16 @@ pub fn build_router(state: AppState) -> Router {
             "/member/donations/links/{id}",
             delete(routes::unlink_my_donor_link),
         )
-        // Staff-authenticated dashboard endpoints (tiered RBAC enforced per route)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            csrf_public_member_middleware,
+        ))
+        .layer(public_member_cors);
+
+    // Tier 2: Privileged Staff & Admin endpoints.
+    // Strictly restricted to `DASHBOARD_ORIGIN` (and exact same-origin `Host`) — NEVER `PUBLIC_API_ORIGINS`.
+    let staff_router = Router::new()
+        .route("/auth/me", get(auth::me))
         .route("/overview", get(routes::get_overview))
         .route("/guild/metadata", get(routes::get_guild_metadata))
         // Roles, Priority Hierarchy & Channel Permissions Matrix
@@ -550,11 +622,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            csrf_protection_middleware,
-        ));
+            csrf_staff_middleware,
+        ))
+        .layer(staff_cors);
 
-    // Givebutter webhook ingress authenticates strictly via HMAC-SHA256 `Signature` over raw bytes
-    // (no browser cookies), so it is intentionally mounted outside `csrf_protection_middleware`.
+    // Tier 3: Givebutter webhook ingress authenticates strictly via signing secret header
+    // (no browser cookies), so it is intentionally mounted outside CSRF and CORS middleware.
     let webhook_router = Router::new()
         .route(
             "/webhooks/givebutter",
@@ -562,10 +635,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(axum::extract::DefaultBodyLimit::max(256 * 1024));
 
-    let mut router = Router::new().nest("/api", api_router.merge(webhook_router));
+    let mut router = Router::new().nest(
+        "/api",
+        public_member_router
+            .merge(staff_router)
+            .merge(webhook_router),
+    );
 
     // Attach the static SPA fallback BEFORE outer middleware layers so security headers
-    // (including Content-Security-Policy, X-Frame-Options, nosniff) apply to `/` and `/assets/*` too.
+    // (including Content-Security-Policy, HSTS, X-Frame-Options, nosniff) apply to `/` and `/assets/*` too.
     if let Some(dir) = &state.config.static_frontend_dir {
         let dir_path = PathBuf::from(dir);
         let index_path = dir_path.join("index.html");
@@ -576,19 +654,41 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     router
-        .layer(middleware::from_fn(security_headers_middleware))
-        .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-/// CSRF guard on all mutating `/api/*` requests (`POST`, `PUT`, `PATCH`, `DELETE`):
-/// requires the non-safelisted `X-Requested-With: fetch` header (defeating simple `<form>` / `no-cors` CSRF)
-/// and verifies any `Origin` header matches configured dashboard origins.
-async fn csrf_protection_middleware(
+async fn csrf_public_member_middleware(
     State(state): State<AppState>,
     req: Request,
     next: Next,
+) -> Response {
+    let allowed_csv = state.config.all_allowed_origins().join(",");
+    enforce_csrf(&state, req, next, &allowed_csv, true).await
+}
+
+async fn csrf_staff_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let allowed_csv = state.config.dashboard_origins().join(",");
+    enforce_csrf(&state, req, next, &allowed_csv, false).await
+}
+
+/// CSRF guard on mutating `/api/*` requests (`POST`, `PUT`, `PATCH`, `DELETE`):
+/// requires the non-safelisted `X-Requested-With: fetch` header (defeating simple `<form>` / `no-cors` CSRF)
+/// and verifies any `Origin` header matches the tier's allowed origins (or exact same-origin `Host`).
+async fn enforce_csrf(
+    state: &AppState,
+    req: Request,
+    next: Next,
+    allowed_origins_csv: &str,
+    allow_public_qa_bearer: bool,
 ) -> Response {
     if matches!(
         *req.method(),
@@ -597,7 +697,8 @@ async fn csrf_protection_middleware(
         // Server-to-server Bearer API key callers on `/api/public/qa/*` authenticate via
         // a non-ambient `Authorization: Bearer` header (immune to browser cookie CSRF),
         // so they do not require the browser `X-Requested-With` header.
-        let is_verified_public_qa_bearer = req.uri().path().starts_with("/public/qa/")
+        let is_verified_public_qa_bearer = allow_public_qa_bearer
+            && req.uri().path().starts_with("/public/qa/")
             && req
                 .headers()
                 .get(header::AUTHORIZATION)
@@ -648,8 +749,8 @@ async fn csrf_protection_middleware(
                 .headers()
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok());
-            let allowed_csv = state.config.all_allowed_origins().join(",");
-            let allowed = is_allowed_origin(origin, &allowed_csv, request_host, require_https);
+            let allowed =
+                is_allowed_origin(origin, allowed_origins_csv, request_host, require_https);
             if !allowed {
                 return ApiError::new(
                     StatusCode::FORBIDDEN,
@@ -711,8 +812,17 @@ fn is_allowed_origin(
 }
 
 /// Apply standard HTTP security headers to all API and static SPA responses.
-async fn security_headers_middleware(req: Request, next: Next) -> Response {
+async fn security_headers_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
+    let https_mode = state
+        .config
+        .discord_redirect_uri
+        .as_deref()
+        .is_some_and(|u| u.starts_with("https://"));
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
 
@@ -728,9 +838,15 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+            "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'",
         ),
     );
+    if https_mode {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     if is_api && !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -766,16 +882,25 @@ async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<HealthRe
     }
 }
 
-async fn get_status(State(state): State<AppState>) -> Json<StatusResponse> {
+async fn get_status(
+    OptionalMemberAuth(member): OptionalMemberAuth,
+    State(state): State<AppState>,
+) -> Json<StatusResponse> {
     let runtime = state.runtime.read().await;
     let auth_required = !state.config.local_unauthenticated_bypass_enabled();
+    let disclose_missing = state.config.local_unauthenticated_bypass_enabled()
+        || member.as_ref().is_some_and(|m| m.is_staff);
 
     Json(StatusResponse {
         logged_in: runtime.logged_in,
         bot_tag: runtime.bot_tag.clone(),
         bot_id: runtime.bot_id.clone(),
         started_at: runtime.started_at.to_rfc3339(),
-        missing_config: state.missing_config.clone(),
+        missing_config: if disclose_missing {
+            state.missing_config.clone()
+        } else {
+            Vec::new()
+        },
         oauth_configured: state.config.oauth_configured(),
         auth_required,
     })

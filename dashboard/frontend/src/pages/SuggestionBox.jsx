@@ -22,6 +22,7 @@ import {
 import SuggestionSettingsTab from '../components/suggestions/SuggestionSettingsTab';
 
 const PAGE_SIZE = 25;
+const PENDING_PAGE_SIZE = 50;
 
 const STATUS_FILTER_OPTIONS = [
   { value: '', label: 'All Statuses' },
@@ -40,8 +41,8 @@ export default function SuggestionBox({ user }) {
   const { textChannels, forumChannels } = useGuildMetadata();
 
   const caps = user?.capabilities;
-  const canModerate = !caps || caps.is_admin || caps.is_moderator;
-  const isAdmin = !caps || caps.is_admin;
+  const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
+  const isAdmin = Boolean(caps && caps.is_admin);
   const currentUserId = user?.user_id || user?.id;
 
   const [tab, setTab] = useState(canModerate ? 'pending' : 'all');
@@ -49,6 +50,8 @@ export default function SuggestionBox({ user }) {
   const [counts, setCounts] = useState(null);
 
   const [pendingItems, setPendingItems] = useState([]);
+  const [pendingTotal, setPendingTotal] = useState(0);
+  const [pendingOffset, setPendingOffset] = useState(0);
   const [listData, setListData] = useState(null);
   const [statusFilter, setStatusFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
@@ -68,10 +71,20 @@ export default function SuggestionBox({ user }) {
 
   const loadPending = useCallback(async () => {
     if (!canModerate) return;
-    const res = await apiFetch('/api/suggestions?status=pending&sort=oldest&limit=50&offset=0');
+    const res = await apiFetch(
+      `/api/suggestions?status=pending&sort=oldest&limit=${PENDING_PAGE_SIZE}&offset=${pendingOffset}`
+    );
+    const total = res.total ?? (res.suggestions || []).length;
+    if (pendingOffset > 0 && (total === 0 || pendingOffset >= total)) {
+      setPendingOffset(
+        total === 0 ? 0 : Math.floor((total - 1) / PENDING_PAGE_SIZE) * PENDING_PAGE_SIZE
+      );
+      return;
+    }
     setPendingItems(res.suggestions || []);
+    setPendingTotal(total);
     if (res.counts) setCounts(res.counts);
-  }, [canModerate]);
+  }, [canModerate, pendingOffset]);
 
   const loadList = useCallback(async () => {
     const params = new URLSearchParams({
@@ -83,6 +96,11 @@ export default function SuggestionBox({ user }) {
     if (categoryFilter) params.set('category', categoryFilter);
     if (searchText.trim()) params.set('q', searchText.trim());
     const res = await apiFetch(`/api/suggestions?${params.toString()}`);
+    const total = res.total ?? 0;
+    if (offset > 0 && (total === 0 || offset >= total)) {
+      setOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
+      return;
+    }
     setListData(res);
     if (res.counts) setCounts(res.counts);
   }, [statusFilter, categoryFilter, sortBy, searchText, offset]);
@@ -129,11 +147,17 @@ export default function SuggestionBox({ user }) {
         method: 'POST',
         body: JSON.stringify({ approve, reason }),
       });
-      toast.success(
-        approve
-          ? `Approved Suggestion #${item.id} and published to the board.`
-          : `Rejected Suggestion #${item.id} and notified author.`
-      );
+      if (approve && updated?.board_synced === false) {
+        toast.warning(
+          `Approved Suggestion #${item.id}, but syncing to the Discord board failed. Check the bot connection and board channel.`
+        );
+      } else {
+        toast.success(
+          approve
+            ? `Approved Suggestion #${item.id} and published to the board.`
+            : `Rejected Suggestion #${item.id} and notified author.`
+        );
+      }
       setRejectTarget(null);
       if (detailItem?.id === item.id) setDetailItem(updated);
       await Promise.all([loadPending(), loadList()]);
@@ -151,7 +175,13 @@ export default function SuggestionBox({ user }) {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      toast.success(`Updated Suggestion #${id} and synced to Discord.`);
+      if (updated?.board_synced === false) {
+        toast.warning(
+          `Updated Suggestion #${id}, but syncing to the Discord board failed. Check the bot connection and board channel.`
+        );
+      } else {
+        toast.success(`Updated Suggestion #${id} and synced to Discord.`);
+      }
       setDetailItem(updated);
       await Promise.all([loadPending(), loadList()]);
     } catch (err) {
@@ -274,10 +304,16 @@ export default function SuggestionBox({ user }) {
         </div>
 
         {/* Tab Bar */}
-        <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3">
+        <div
+          className="flex flex-wrap gap-2 border-b border-gray-800 pb-3"
+          role="tablist"
+          aria-label="Suggestion Box views"
+        >
           {canModerate && (
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'pending'}
               onClick={() => setTab('pending')}
               className={`px-4 py-2 rounded-lg text-sm font-medium transition inline-flex items-center gap-2 ${
                 tab === 'pending'
@@ -295,6 +331,8 @@ export default function SuggestionBox({ user }) {
           )}
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'all'}
             onClick={() => setTab('all')}
             className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
               tab === 'all'
@@ -307,6 +345,8 @@ export default function SuggestionBox({ user }) {
           {isAdmin && (
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'settings'}
               onClick={() => setTab('settings')}
               className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
                 tab === 'settings'
@@ -355,14 +395,18 @@ export default function SuggestionBox({ user }) {
                         <h3 className="text-base font-semibold text-white">{item.title}</h3>
                         <p className="text-xs text-gray-400">
                           Submitted by{' '}
-                          <button
-                            type="button"
-                            onClick={() => openDossier(item.author_id)}
-                            className="text-indigo-300 hover:underline font-medium"
-                          >
-                            {item.author_name}
-                          </button>{' '}
-                          · <TimeDisplay iso={item.created_at} />
+                          {canModerate ? (
+                            <button
+                              type="button"
+                              onClick={() => openDossier(item.author_id, item.author_name)}
+                              className="text-indigo-300 hover:underline font-medium"
+                            >
+                              {item.author_name}
+                            </button>
+                          ) : (
+                            <span className="text-gray-200 font-medium">{item.author_name}</span>
+                          )}{' '}
+                          · <TimeDisplay value={item.created_at} />
                         </p>
                       </div>
 
@@ -402,6 +446,32 @@ export default function SuggestionBox({ user }) {
                   </div>
                 );
               })
+            )}
+            {(pendingOffset > 0 || pendingTotal > PENDING_PAGE_SIZE) && (
+              <div className="flex items-center justify-between pt-2">
+                <span className="text-xs text-gray-400">
+                  Page {Math.floor(pendingOffset / PENDING_PAGE_SIZE) + 1} of{' '}
+                  {Math.max(1, Math.ceil(pendingTotal / PENDING_PAGE_SIZE))} ({pendingTotal} pending)
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={pendingOffset === 0}
+                    onClick={() => setPendingOffset(Math.max(0, pendingOffset - PENDING_PAGE_SIZE))}
+                    className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pendingOffset + PENDING_PAGE_SIZE >= pendingTotal}
+                    onClick={() => setPendingOffset(pendingOffset + PENDING_PAGE_SIZE)}
+                    className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
             )}
           </div>
         )}
@@ -503,17 +573,21 @@ export default function SuggestionBox({ user }) {
                       <div className="flex flex-wrap items-center gap-3 text-xs text-gray-400 pt-1">
                         <span>
                           By{' '}
-                          <button
-                            type="button"
-                            onClick={() => openDossier(item.author_id)}
-                            className="text-indigo-300 hover:underline font-medium"
-                          >
-                            {item.author_name}
-                          </button>
+                          {canModerate ? (
+                            <button
+                              type="button"
+                              onClick={() => openDossier(item.author_id, item.author_name)}
+                              className="text-indigo-300 hover:underline font-medium"
+                            >
+                              {item.author_name}
+                            </button>
+                          ) : (
+                            <span className="text-gray-200 font-medium">{item.author_name}</span>
+                          )}
                           {!item.show_author_name && ' (anon publicly)'}
                         </span>
                         <span>·</span>
-                        <TimeDisplay iso={item.created_at} />
+                        <TimeDisplay value={item.created_at} />
                       </div>
                     </div>
 
@@ -531,7 +605,7 @@ export default function SuggestionBox({ user }) {
                         onClick={() => openDetail(item.id)}
                         className="px-3 py-2 rounded-lg text-xs font-medium bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-200 border border-indigo-500/40"
                       >
-                        Manage
+                        {canModerate ? 'Manage' : 'View'}
                       </button>
                     </div>
                   </div>

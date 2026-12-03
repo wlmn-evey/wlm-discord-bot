@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
+use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
 use serde::Serialize;
 use serenity::{
@@ -31,6 +32,51 @@ pub const JOB_QA_FORUM_RECONCILE: &str = "qa_forum_reconcile";
 const PERIODIC_FORUM_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Maximum Discord REST pages fetched per Forum thread during catch-up (10 * 100 = 1,000 messages).
 const MAX_FORUM_HISTORY_PAGES: usize = 10;
+/// Debounce window for vote-triggered Forum starter edits per `(guild_id, question_id)`.
+const FORUM_VOTE_SYNC_DEBOUNCE_SECS: u64 = 10;
+
+static FORUM_VOTE_SYNC_DEBOUNCE: OnceLock<DashMap<(u64, i64), Instant>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub enum QaForumSyncError {
+    QuestionNotFound,
+    NotConfigured,
+    NotPublishable,
+    Discord(String),
+    Database(String),
+}
+
+fn should_run_debounced_forum_vote_sync(guild_id: u64, question_id: i64) -> bool {
+    let map = FORUM_VOTE_SYNC_DEBOUNCE.get_or_init(DashMap::new);
+    let now = Instant::now();
+    let window = Duration::from_secs(FORUM_VOTE_SYNC_DEBOUNCE_SECS);
+    if map.len() > 2_000 {
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < window);
+    }
+    let key = (guild_id, question_id);
+    if let Some(prev) = map.get(&key)
+        && now.saturating_duration_since(*prev) < window
+    {
+        return false;
+    }
+    map.insert(key, now);
+    true
+}
+
+/// Debounced wrapper around `sync_question_forum_post` for vote mutations so bursts of votes
+/// never fan out unbounded Discord REST edits.
+pub async fn sync_question_forum_post_debounced(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    pool: &PgPool,
+    guild_id: u64,
+    question_id: i64,
+) -> Option<u64> {
+    if !should_run_debounced_forum_vote_sync(guild_id, question_id) {
+        return None;
+    }
+    sync_question_forum_post(http, cache, pool, guild_id, question_id).await
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesiredForumTag {
@@ -261,17 +307,22 @@ async fn ensure_forum_tags_for_question(
 }
 
 /// Publish an approved question to its configured Discord Forum channel (if not yet published),
-/// or update its existing Forum starter post, applied tags, and locked/archived state.
-/// Returns the Forum thread ID if published/synced.
-pub async fn sync_question_forum_post(
+/// or update its existing Forum starter post, title, applied tags, and locked/archived state.
+/// Returns a typed result distinguishing configuration gaps from Discord/DB errors.
+pub async fn sync_question_forum_post_checked(
     http: &serenity::Http,
     cache: Option<&serenity::Cache>,
     pool: &PgPool,
     guild_id: u64,
     question_id: i64,
-) -> Option<u64> {
-    let question = qa::get_question(pool, guild_id, question_id).await.ok()??;
-    let settings = qa::get_settings(pool, guild_id).await.ok()?;
+) -> Result<u64, QaForumSyncError> {
+    let question = qa::get_question(pool, guild_id, question_id)
+        .await
+        .map_err(|err| QaForumSyncError::Database(err.to_string()))?
+        .ok_or(QaForumSyncError::QuestionNotFound)?;
+    let settings = qa::get_settings(pool, guild_id)
+        .await
+        .map_err(|err| QaForumSyncError::Database(err.to_string()))?;
     let tags = qa::list_tags_for_question(pool, guild_id, question.id)
         .await
         .unwrap_or_default();
@@ -303,7 +354,15 @@ pub async fn sync_question_forum_post(
             .map(|(author, body)| (author.as_str(), body.as_str())),
     );
 
-    // Existing Forum post: update starter card + tags + archive/lock state.
+    let post_title = truncate_chars(question.title.trim(), 100);
+    let post_name = if post_title.chars().count() < 2 {
+        format!("Question #{}", question.id)
+    } else {
+        post_title
+    };
+
+    // Existing Forum post: always unarchive first so edits on closed/archived threads never fail
+    // with Discord `50083 Thread is archived`, then re-lock/re-archive according to status.
     if let Some(tid_nz) = question.forum_thread_id.and_then(from_db_id) {
         let tid = tid_nz.get();
         let starter_mid = question
@@ -312,14 +371,11 @@ pub async fn sync_question_forum_post(
             .map(|nz| nz.get())
             .unwrap_or(tid);
 
-        // If the question is open/approved, make sure the thread is unarchived before editing.
+        let mut pre_edit = EditThread::new().archived(false);
         if question.status == "approved" {
-            let _ = EditThread::new()
-                .archived(false)
-                .locked(false)
-                .execute(http, ThreadId::new(tid))
-                .await;
+            pre_edit = pre_edit.locked(false);
         }
+        let _ = pre_edit.execute(http, ThreadId::new(tid)).await;
 
         if let Err(err) = ChannelId::new(tid)
             .widen()
@@ -339,6 +395,7 @@ pub async fn sync_question_forum_post(
                 error = %err,
                 "Failed to update Q&A Forum starter message"
             );
+            return Err(QaForumSyncError::Discord(err.to_string()));
         }
 
         let forum_cid = question
@@ -350,6 +407,11 @@ pub async fn sync_question_forum_post(
         let mut edit_thread = EditThread::new();
         let mut has_thread_changes = false;
 
+        if question.status == "approved" {
+            edit_thread = edit_thread.name(post_name);
+            has_thread_changes = true;
+        }
+
         if let Some(fcid) = forum_cid
             && let Some(applied) =
                 ensure_forum_tags_for_question(http, fcid, &question, &tags).await
@@ -358,8 +420,15 @@ pub async fn sync_question_forum_post(
             has_thread_changes = true;
         }
 
-        if question.status == "closed" && settings.forum_auto_archive_on_close {
-            edit_thread = edit_thread.locked(true).archived(true);
+        if question.status == "closed" {
+            edit_thread = edit_thread.locked(true);
+            if settings.forum_auto_archive_on_close {
+                edit_thread = edit_thread.archived(true);
+            }
+            has_thread_changes = true;
+        } else if question.status == "pending" || question.status == "rejected" {
+            // Lock thread while an edited question awaits moderator re-review.
+            edit_thread = edit_thread.locked(true);
             has_thread_changes = true;
         } else if question.status == "approved" {
             edit_thread = edit_thread.locked(false).archived(false);
@@ -376,24 +445,19 @@ pub async fn sync_question_forum_post(
             );
         }
 
-        return Some(tid);
+        return Ok(tid);
     }
 
     // Not yet published: only auto-publish approved questions when a Forum channel is configured.
     if question.status != "approved" {
-        return None;
+        return Err(QaForumSyncError::NotPublishable);
     }
-    let forum_cid = resolve_target_forum_channel(pool, guild_id, question.category_id).await?;
+    let forum_cid = resolve_target_forum_channel(pool, guild_id, question.category_id)
+        .await
+        .ok_or(QaForumSyncError::NotConfigured)?;
     let applied_tags = ensure_forum_tags_for_question(http, forum_cid, &question, &tags)
         .await
         .unwrap_or_default();
-
-    let post_title = truncate_chars(question.title.trim(), 100);
-    let post_name = if post_title.chars().count() < 2 {
-        format!("Question #{}", question.id)
-    } else {
-        post_title
-    };
 
     let starter_msg = v2_channel_message(components, CreateAllowedMentions::new());
     let mut create_post = CreateForumPost::new(post_name, starter_msg);
@@ -430,7 +494,7 @@ pub async fn sync_question_forum_post(
                     "Published Q&A question to Discord Forum"
                 );
             }
-            Some(tid)
+            Ok(tid)
         }
         Err(err) => {
             warn!(
@@ -439,9 +503,24 @@ pub async fn sync_question_forum_post(
                 error = %err,
                 "Failed to create Discord Forum post for approved Q&A question"
             );
-            None
+            Err(QaForumSyncError::Discord(err.to_string()))
         }
     }
+}
+
+/// Publish an approved question to its configured Discord Forum channel (if not yet published),
+/// or update its existing Forum starter post, applied tags, and locked/archived state.
+/// Returns the Forum thread ID if published/synced.
+pub async fn sync_question_forum_post(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    pool: &PgPool,
+    guild_id: u64,
+    question_id: i64,
+) -> Option<u64> {
+    sync_question_forum_post_checked(http, cache, pool, guild_id, question_id)
+        .await
+        .ok()
 }
 
 /// Publish an approved official/anonymous answer into its parent question's Forum thread,
@@ -481,6 +560,12 @@ pub async fn sync_answer_forum_message(
 
     if let Some(mid_nz) = answer.forum_message_id.and_then(from_db_id) {
         let mid = mid_nz.get();
+        // Unarchive the Forum thread before editing so closed/auto-archived threads still accept
+        // anonymity toggle and score updates, then re-archive if closed.
+        let _ = EditThread::new()
+            .archived(false)
+            .execute(http, ThreadId::new(thread_id))
+            .await;
         if let Err(err) = ChannelId::new(thread_id)
             .widen()
             .edit_message(
@@ -500,6 +585,17 @@ pub async fn sync_answer_forum_message(
                 error = %err,
                 "Failed to update Q&A Forum answer card"
             );
+        }
+        if question.status == "closed"
+            && qa::get_settings(pool, guild_id)
+                .await
+                .is_ok_and(|s| s.forum_auto_archive_on_close)
+        {
+            let _ = EditThread::new()
+                .locked(true)
+                .archived(true)
+                .execute(http, ThreadId::new(thread_id))
+                .await;
         }
         return Some(mid);
     }
@@ -576,7 +672,7 @@ pub async fn sync_question_and_answers_forum(
     pool: &PgPool,
     guild_id: u64,
     question_id: i64,
-) -> Option<u64> {
+) -> Result<u64, QaForumSyncError> {
     // If the question already has a Forum thread, reconcile all human text replies first
     // (adds, edits, and deletes) so `answer_count` and accepted preview are immediately accurate.
     if let Ok(Some(existing)) = qa::get_question(pool, guild_id, question_id).await
@@ -585,13 +681,13 @@ pub async fn sync_question_and_answers_forum(
         let _ = reconcile_forum_thread_replies(http, pool, guild_id, &existing).await;
     }
 
-    let tid = sync_question_forum_post(http, cache, pool, guild_id, question_id).await?;
+    let tid = sync_question_forum_post_checked(http, cache, pool, guild_id, question_id).await?;
     if let Ok((answers, _)) = qa::list_answers(pool, guild_id, question_id, true, 100, 0).await {
         for ans in answers {
             let _ = sync_answer_forum_message(http, cache, pool, guild_id, ans.id).await;
         }
     }
-    Some(tid)
+    Ok(tid)
 }
 
 /// Format a Discord message's text content and attachments into a Q&A answer body.
@@ -699,6 +795,13 @@ pub async fn on_forum_message(ctx: &serenity::Context, msg: &Message, state: &Ap
         return;
     };
     if !cfg.enabled || !cfg.forum_sync_enabled {
+        return;
+    }
+
+    // GDPR Art. 21 fail-closed enforcement: never ingest replies from members opted out of Q&A.
+    if db::privacy::is_restricted_fail_closed(&state.pool, msg.author.id.get(), "qa_participation")
+        .await
+    {
         return;
     }
 
@@ -915,6 +1018,21 @@ pub async fn reconcile_forum_thread_snapshot(
 ) -> ForumThreadReconcileStats {
     let mut stats = ForumThreadReconcileStats::default();
 
+    let allow_new_inserts = match qa::get_question(pool, guild_id, question_id).await {
+        Ok(Some(q)) => q.status == "approved",
+        Ok(None) => return stats,
+        Err(err) => {
+            warn!(
+                guild_id,
+                question_id,
+                error = %err,
+                "Failed to load parent question during Q&A Forum reply reconciliation"
+            );
+            stats.had_error = true;
+            return stats;
+        }
+    };
+
     let existing_rows = match qa::list_forum_reply_records(pool, guild_id, question_id).await {
         Ok(rows) => rows,
         Err(err) => {
@@ -967,7 +1085,12 @@ pub async fn reconcile_forum_thread_snapshot(
                     }
                 }
             }
-        } else {
+        } else if allow_new_inserts {
+            // GDPR Art. 21 fail-closed enforcement: never ingest replies from opted-out authors.
+            if db::privacy::is_restricted_fail_closed(pool, msg.author_id, "qa_participation").await
+            {
+                continue;
+            }
             match qa::record_forum_reply(
                 pool,
                 guild_id,

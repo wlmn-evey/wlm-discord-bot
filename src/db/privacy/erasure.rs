@@ -1,5 +1,9 @@
+use std::collections::BTreeSet;
+
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
+
+use crate::serde_snowflake::from_db_id;
 
 use super::{PrivacyResult, erasure_action_label};
 
@@ -82,6 +86,18 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Right to erasure",
         ),
         step(
+            "level_coin_rewards_claimed",
+            "Level Milestone Bonus Coin Claims",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM level_coin_rewards_claimed WHERE user_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
             "activity",
             "Message Activity Counts",
             "hard_delete",
@@ -160,6 +176,30 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             count_rows(
                 pool,
                 "SELECT COUNT(*) FROM qa_votes WHERE voter_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
+            "qa_xp_awards",
+            "Community Q&A XP Award Records",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM qa_xp_awards WHERE user_id = $1",
+                uid,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
+            "member_notes",
+            "Staff Member Notes",
+            "hard_delete",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM member_notes WHERE user_id = $1",
                 uid,
             )
             .await?,
@@ -331,7 +371,19 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
                 uid,
             )
             .await?,
-            "Member ID removed while retaining hash-only compliance telemetry",
+            "Member ID and email hash scrubbed while retaining non-identifying compliance telemetry",
+        ),
+        step(
+            "moderation_appeals",
+            "Moderation Appeal Submissions",
+            "anonymize",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM moderation_appeals WHERE appellant_id = $1",
+                uid,
+            )
+            .await?,
+            "Appeal reason redacted and appellant ID removed while preserving case outcome",
         ),
         step(
             "warnings",
@@ -357,106 +409,238 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             .await?,
             "Retained for community safety and legal accountability",
         ),
+        step(
+            "temp_bans",
+            "Temporary Ban Records",
+            "exempt",
+            count_rows(
+                pool,
+                "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1",
+                uid,
+            )
+            .await?,
+            "Retained for community safety and active ban enforcement",
+        ),
     ];
 
     Ok(finalize_summary(true, steps))
 }
 
-/// Atomically execute platform-wide right-to-erasure in a single PostgreSQL transaction:
-/// hard-deletes personal tables, redacts + anonymizes community submissions, revokes all sessions,
-/// and leaves safety/legal-exempt moderation audit records intact.
-pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResult<ErasureSummary> {
+/// Atomically execute platform-wide right-to-erasure inside an existing PostgreSQL transaction.
+/// Returns `(summary, verified_donor_guild_ids)` where `verified_donor_guild_ids` lists every
+/// guild in which an active verified `donor_member_links` row was removed (so callers can revoke
+/// the Discord Supporter role after commit).
+pub(crate) async fn execute_member_erasure_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: u64,
+) -> PrivacyResult<(ErasureSummary, Vec<u64>)> {
     let uid = user_id as i64;
-    let mut tx = pool.begin().await?;
 
     let del_users = sqlx::query("DELETE FROM users WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
+
+    let del_level_coin_claims =
+        sqlx::query("DELETE FROM level_coin_rewards_claimed WHERE user_id = $1")
+            .bind(uid)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected() as i64;
 
     let del_activity = sqlx::query("DELETE FROM activity WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
+    // Scrub requester references on other members' queued graduations before deleting own row.
+    sqlx::query("UPDATE graduation_queue SET requested_by = NULL WHERE requested_by = $1")
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?;
+
     let del_grad = sqlx::query("DELETE FROM graduation_queue WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
     let del_tomato_inv = sqlx::query("DELETE FROM tomato_inventory WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
     let del_tomato_stats = sqlx::query("DELETE FROM tomato_stats WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
     let del_goose_arsenal = sqlx::query("DELETE FROM goose_arsenal WHERE member_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
     let del_goose_activity = sqlx::query("DELETE FROM goose_activity WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
-    let del_qa_votes = sqlx::query("DELETE FROM qa_votes WHERE voter_id = $1")
+    // Delete Q&A votes and recompute cached vote_score on every affected question/answer in the same tx.
+    let deleted_qa_votes: Vec<(String, i64)> =
+        sqlx::query_as("DELETE FROM qa_votes WHERE voter_id = $1 RETURNING target_type, target_id")
+            .bind(uid)
+            .fetch_all(&mut **tx)
+            .await?;
+    let del_qa_votes = deleted_qa_votes.len() as i64;
+
+    let mut affected_qa_questions = BTreeSet::new();
+    let mut affected_qa_answers = BTreeSet::new();
+    for (target_type, target_id) in deleted_qa_votes {
+        match target_type.as_str() {
+            "question" => {
+                affected_qa_questions.insert(target_id);
+            }
+            "answer" => {
+                affected_qa_answers.insert(target_id);
+            }
+            _ => {}
+        }
+    }
+    if !affected_qa_questions.is_empty() {
+        let q_ids: Vec<i64> = affected_qa_questions.into_iter().collect();
+        sqlx::query(
+            r#"
+            UPDATE qa_questions q
+            SET vote_score = COALESCE((
+                SELECT SUM(v.value)::bigint
+                FROM qa_votes v
+                WHERE v.target_type = 'question' AND v.target_id = q.id
+            ), 0)
+            WHERE q.id = ANY($1)
+            "#,
+        )
+        .bind(&q_ids)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if !affected_qa_answers.is_empty() {
+        let a_ids: Vec<i64> = affected_qa_answers.into_iter().collect();
+        sqlx::query(
+            r#"
+            UPDATE qa_answers a
+            SET vote_score = COALESCE((
+                SELECT SUM(v.value)::bigint
+                FROM qa_votes v
+                WHERE v.target_type = 'answer' AND v.target_id = a.id
+            ), 0)
+            WHERE a.id = ANY($1)
+            "#,
+        )
+        .bind(&a_ids)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    let del_qa_xp_awards = sqlx::query("DELETE FROM qa_xp_awards WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
-    let del_sug_votes = sqlx::query("DELETE FROM suggestion_votes WHERE voter_id = $1")
+    let del_member_notes = sqlx::query("DELETE FROM member_notes WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
+
+    // Delete Suggestion votes and recompute cached upvotes/downvotes/vote_score in the same tx.
+    let deleted_sug_votes: Vec<(i64,)> =
+        sqlx::query_as("DELETE FROM suggestion_votes WHERE voter_id = $1 RETURNING suggestion_id")
+            .bind(uid)
+            .fetch_all(&mut **tx)
+            .await?;
+    let del_sug_votes = deleted_sug_votes.len() as i64;
+
+    if !deleted_sug_votes.is_empty() {
+        let s_ids: Vec<i64> = deleted_sug_votes
+            .into_iter()
+            .map(|(id,)| id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        sqlx::query(
+            r#"
+            UPDATE suggestions s
+            SET upvotes = COALESCE((
+                    SELECT COUNT(*)::bigint FROM suggestion_votes v
+                    WHERE v.suggestion_id = s.id AND v.value = 1
+                ), 0),
+                downvotes = COALESCE((
+                    SELECT COUNT(*)::bigint FROM suggestion_votes v
+                    WHERE v.suggestion_id = s.id AND v.value = -1
+                ), 0),
+                vote_score = COALESCE((
+                    SELECT SUM(v.value)::bigint FROM suggestion_votes v
+                    WHERE v.suggestion_id = s.id
+                ), 0)
+            WHERE s.id = ANY($1)
+            "#,
+        )
+        .bind(&s_ids)
+        .execute(&mut **tx)
+        .await?;
+    }
 
     // Anonymize lifted_by references where this user acted as the lifter before deleting their own rows
     sqlx::query("UPDATE processing_restrictions SET lifted_by = NULL WHERE lifted_by = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     let del_restrictions = sqlx::query("DELETE FROM processing_restrictions WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
     let del_consents = sqlx::query("DELETE FROM privacy_consents WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
     let del_sessions = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
         .bind(uid)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?
         .rows_affected() as i64;
 
-    let del_donor_links = sqlx::query("DELETE FROM donor_member_links WHERE member_id = $1")
-        .bind(uid)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected() as i64;
+    // Atomically capture which guilds held an active verified Supporter link before deleting links.
+    let deleted_donor_links: Vec<(i64, String)> = sqlx::query_as(
+        "DELETE FROM donor_member_links WHERE member_id = $1 RETURNING guild_id, status",
+    )
+    .bind(uid)
+    .fetch_all(&mut **tx)
+    .await?;
+    let del_donor_links = deleted_donor_links.len() as i64;
+    let verified_donor_guilds: Vec<u64> = deleted_donor_links
+        .into_iter()
+        .filter(|(_, status)| status == "verified")
+        .filter_map(|(gid, _)| from_db_id(gid).map(|nz| nz.get()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
     let del_donation_challenges =
         sqlx::query("DELETE FROM donation_claim_challenges WHERE member_id = $1")
             .bind(uid)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected() as i64;
 
@@ -473,7 +657,7 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         "#,
     )
     .bind(uid)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected() as i64;
 
@@ -488,7 +672,7 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         "#,
     )
     .bind(uid)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected() as i64;
 
@@ -504,7 +688,7 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         "#,
     )
     .bind(uid)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected() as i64;
 
@@ -513,15 +697,23 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         UPDATE ask_mod_threads
         SET subject = '[redacted]',
             initial_message = '[redacted]',
+            close_summary = NULL,
             author_id = 0,
+            last_message_by = CASE WHEN last_message_by = $1 THEN NULL ELSE last_message_by END,
             updated_at = utc_now_iso()
         WHERE author_id = $1
         "#,
     )
     .bind(uid)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected() as i64;
+
+    // Also scrub residual last_message_by references on any other Ask a Mod threads.
+    sqlx::query("UPDATE ask_mod_threads SET last_message_by = NULL WHERE last_message_by = $1")
+        .bind(uid)
+        .execute(&mut **tx)
+        .await?;
 
     let anon_ask_msgs = sqlx::query(
         r#"
@@ -534,7 +726,7 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         "#,
     )
     .bind(uid)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected() as i64;
 
@@ -549,7 +741,7 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         "#,
     )
     .bind(uid)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected() as i64;
 
@@ -562,19 +754,34 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
         "#,
     )
     .bind(uid)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected() as i64;
 
     let anon_donation_audit = sqlx::query(
         r#"
         UPDATE donation_claim_audit_events
-        SET member_id = NULL
+        SET member_id = NULL,
+            email_hash = NULL
         WHERE member_id = $1
         "#,
     )
     .bind(uid)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected() as i64;
+
+    let anon_mod_appeals = sqlx::query(
+        r#"
+        UPDATE moderation_appeals
+        SET reason = '[redacted]',
+            appellant_id = 0,
+            updated_at = utc_now_iso()
+        WHERE appellant_id = $1
+        "#,
+    )
+    .bind(uid)
+    .execute(&mut **tx)
     .await?
     .rows_affected() as i64;
 
@@ -582,15 +789,18 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
     let (exempt_warnings,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM warnings WHERE user_id = $1")
             .bind(uid)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
     let (exempt_mod_logs,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM moderation_logs WHERE target_user_id = $1")
             .bind(uid)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
-
-    tx.commit().await?;
+    let (exempt_temp_bans,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM temp_bans WHERE user_id = $1")
+            .bind(uid)
+            .fetch_one(&mut **tx)
+            .await?;
 
     let steps = vec![
         step(
@@ -598,6 +808,13 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "XP, Levels & Approval State",
             "hard_delete",
             del_users,
+            "Right to erasure",
+        ),
+        step(
+            "level_coin_rewards_claimed",
+            "Level Milestone Bonus Coin Claims",
+            "hard_delete",
+            del_level_coin_claims,
             "Right to erasure",
         ),
         step(
@@ -647,6 +864,20 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Community Q&A Votes",
             "hard_delete",
             del_qa_votes,
+            "Right to erasure",
+        ),
+        step(
+            "qa_xp_awards",
+            "Community Q&A XP Award Records",
+            "hard_delete",
+            del_qa_xp_awards,
+            "Right to erasure",
+        ),
+        step(
+            "member_notes",
+            "Staff Member Notes",
+            "hard_delete",
+            del_member_notes,
             "Right to erasure",
         ),
         step(
@@ -745,7 +976,14 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             "Donation Claim Audit Trail",
             "anonymize",
             anon_donation_audit,
-            "Member ID removed while retaining hash-only compliance telemetry",
+            "Member ID and email hash scrubbed while retaining non-identifying compliance telemetry",
+        ),
+        step(
+            "moderation_appeals",
+            "Moderation Appeal Submissions",
+            "anonymize",
+            anon_mod_appeals,
+            "Appeal reason redacted and appellant ID removed while preserving case outcome",
         ),
         step(
             "warnings",
@@ -761,7 +999,34 @@ pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
             exempt_mod_logs,
             "Retained for community safety and legal accountability",
         ),
+        step(
+            "temp_bans",
+            "Temporary Ban Records",
+            "exempt",
+            exempt_temp_bans,
+            "Retained for community safety and active ban enforcement",
+        ),
     ];
 
-    Ok(finalize_summary(false, steps))
+    Ok((finalize_summary(false, steps), verified_donor_guilds))
+}
+
+/// Atomically execute platform-wide right-to-erasure in a single PostgreSQL transaction,
+/// returning both the summary and the guild IDs where active verified Supporter links were deleted.
+pub async fn execute_member_erasure_returning_donor_guilds(
+    pool: &PgPool,
+    user_id: u64,
+) -> PrivacyResult<(ErasureSummary, Vec<u64>)> {
+    let mut tx = pool.begin().await?;
+    let result = execute_member_erasure_in_tx(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+/// Atomically execute platform-wide right-to-erasure in a single PostgreSQL transaction:
+/// hard-deletes personal tables, redacts + anonymizes community submissions, revokes all sessions,
+/// and leaves safety/legal-exempt moderation audit records intact.
+pub async fn execute_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResult<ErasureSummary> {
+    let (summary, _) = execute_member_erasure_returning_donor_guilds(pool, user_id).await?;
+    Ok(summary)
 }

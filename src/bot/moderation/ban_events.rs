@@ -130,6 +130,21 @@ pub fn spawn_native_ban_audit_log(
         let audit_actor = actor_id.map(|id| id.get()).unwrap_or(0);
         let db_reason = format!("{safe_reason} (via Discord)");
 
+        // Supersede or close any active temp_ban record so a native unban or a later native
+        // permanent ban never gets unexpectedly auto-unbanned by a stale temp_bans row.
+        let lifted_note = if is_ban {
+            format!("Superseded by native Discord ban: {safe_reason}")
+        } else {
+            format!("Unbanned natively in Discord: {safe_reason}")
+        };
+        let _ = db::moderation_cases::mark_temp_ban_lifted(
+            &state.pool,
+            guild_id.get(),
+            target_user.id.get(),
+            &lifted_note,
+        )
+        .await;
+
         let _ = db::moderation::record_action(
             &state.pool,
             guild_id.get(),

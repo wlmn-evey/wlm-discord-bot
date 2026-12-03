@@ -3,6 +3,9 @@ pub mod commands;
 pub mod interactions;
 pub mod modals;
 
+use std::sync::OnceLock;
+
+use dashmap::DashSet;
 use poise::serenity_prelude as serenity;
 use serenity::{
     AutoArchiveDuration, ChannelId, ChannelType, Color, CreateAllowedMentions, CreateThread,
@@ -91,6 +94,43 @@ pub fn resolve_member_plain_name(
     format!("User {}", uid.get())
 }
 
+static ASK_MOD_OPEN_IN_FLIGHT: OnceLock<DashSet<(u64, u64)>> = OnceLock::new();
+
+struct OpenInFlightGuard {
+    key: (u64, u64),
+}
+
+impl OpenInFlightGuard {
+    fn acquire(guild_id: u64, author_id: u64) -> Option<Self> {
+        let set = ASK_MOD_OPEN_IN_FLIGHT.get_or_init(DashSet::new);
+        let key = (guild_id, author_id);
+        if set.insert(key) {
+            Some(Self { key })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for OpenInFlightGuard {
+    fn drop(&mut self) {
+        if let Some(set) = ASK_MOD_OPEN_IN_FLIGHT.get() {
+            set.remove(&self.key);
+        }
+    }
+}
+
+fn is_known_non_thread_channel(
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    channel_id: u64,
+) -> bool {
+    cache.guild(guild_id).is_some_and(|g| {
+        g.viewable_channels
+            .contains_key(&ChannelId::new(channel_id))
+    })
+}
+
 /// End-to-end flow: validate, check limits, create private Discord thread, add member + ping mods,
 /// persist in PostgreSQL, and optionally post a staff alert card.
 #[allow(clippy::too_many_arguments)]
@@ -107,6 +147,11 @@ pub async fn open_ask_mod_inquiry(
 ) -> Result<AskModThreadRow, AskModError> {
     let (clean_topic, clean_subject, clean_msg) =
         ask_mod::validate_inquiry_fields(topic, subject, initial_message)?;
+    let _in_flight = OpenInFlightGuard::acquire(guild_id, author_id).ok_or_else(|| {
+        AskModError::RateLimited(
+            "Your Ask a Mod thread is already being created — please wait a second!".to_string(),
+        )
+    })?;
     let cfg = ask_mod::check_can_open_inquiry(&state.pool, guild_id, author_id).await?;
 
     let parent_cid = cfg
@@ -146,11 +191,19 @@ pub async fn open_ask_mod_inquiry(
             thread_id = tid.get(),
             author_id,
             error = %err,
-            "Failed to add member to newly created Ask a Mod private thread"
+            "Failed to add member to newly created Ask a Mod private thread; deleting orphaned thread"
         );
+        let _ = ChannelId::new(tid.get())
+            .widen()
+            .delete(http, Some("Cleanup failed Ask a Mod thread creation"))
+            .await;
+        return Err(AskModError::Conflict(
+            "Couldn't add you to the new private thread. Please check your server permissions or try again."
+                .to_string(),
+        ));
     }
 
-    let inquiry = ask_mod::create_inquiry(
+    let inquiry = match ask_mod::create_inquiry(
         &state.pool,
         &NewAskModInquiry {
             guild_id,
@@ -164,7 +217,24 @@ pub async fn open_ask_mod_inquiry(
             starter_message_id: None,
         },
     )
-    .await?;
+    .await
+    {
+        Ok(inq) => inq,
+        Err(err) => {
+            warn!(
+                guild_id,
+                thread_id = tid.get(),
+                author_id,
+                error = %err,
+                "Failed to persist Ask a Mod inquiry; deleting orphaned Discord thread"
+            );
+            let _ = ChannelId::new(tid.get())
+                .widen()
+                .delete(http, Some("Cleanup failed Ask a Mod DB creation"))
+                .await;
+            return Err(err);
+        }
+    };
 
     // Post opening Components V2 card with member + mod role pings so mods are added & notified.
     let ping_roles = resolve_ping_roles(state, &cfg);
@@ -276,6 +346,12 @@ pub async fn sync_inquiry_cards(
         from_db_id(inquiry.thread_id),
         inquiry.starter_message_id.and_then(from_db_id),
     ) {
+        // Unarchive first in case Discord auto-archived the thread so message editing succeeds.
+        let _ = EditThread::new()
+            .archived(false)
+            .execute(http, ThreadId::new(tid_nz.get()))
+            .await;
+
         let components = cards::build_thread_starter_components(
             inquiry,
             &author_label,
@@ -457,7 +533,9 @@ pub async fn apply_close_to_discord(
     let cfg = ask_mod::get_settings(&state.pool, guild_id)
         .await
         .unwrap_or_else(|_| AskModSettingsRow::defaults_for(guild_id));
+    let closed_by_self = inquiry.closed_by == Some(inquiry.author_id);
     if cfg.dm_on_close
+        && !closed_by_self
         && let Some(uid_nz) = from_db_id(inquiry.author_id)
         && let Ok(dm) = UserId::new(uid_nz.get()).create_dm_channel(http).await
     {
@@ -545,28 +623,44 @@ pub async fn on_thread_message(ctx: &serenity::Context, msg: &Message, state: &A
     }
 
     let tid = msg.channel_id.get();
+    let gid = GuildId::new(guild_id);
+    if is_known_non_thread_channel(&ctx.cache, gid, tid) {
+        return;
+    }
+
     let Ok(Some(inquiry)) = ask_mod::get_inquiry_by_thread(&state.pool, guild_id, tid).await else {
         return;
     };
 
     let uid = msg.author.id;
-    let gid = GuildId::new(guild_id);
-    let (author_name, is_staff) = if let Some(guild) = ctx.cache.guild(gid)
-        && let Some(member) = guild.members.get(&uid)
-    {
+    let cached_member = ctx
+        .cache
+        .guild(gid)
+        .and_then(|guild| guild.members.get(&uid).cloned());
+    let resolved_member = match cached_member {
+        Some(m) => Some(m),
+        None => gid.member(&ctx.http, uid).await.ok(),
+    };
+
+    let (author_name, is_staff) = if let Some(member) = resolved_member {
         let staff = state.config.bot_owner_ids.contains(&uid.get())
-            || member_is_staff_moderator(&ctx.cache, gid, member, state);
+            || member_is_staff_moderator(&ctx.cache, gid, &member, state);
         (member.display_name().to_string(), staff)
     } else {
-        let staff = state.config.bot_owner_ids.contains(&uid.get());
-        (
-            msg.author
-                .global_name
-                .as_deref()
-                .map(str::to_string)
-                .unwrap_or_else(|| msg.author.name.to_string()),
-            staff,
-        )
+        let partial_has_mod_role = msg.member.as_deref().is_some_and(|pm| {
+            pm.roles
+                .iter()
+                .any(|r| state.config.flag_moderator_role_ids.contains(&r.get()))
+        });
+        let staff = state.config.bot_owner_ids.contains(&uid.get()) || partial_has_mod_role;
+        let name = msg
+            .member
+            .as_deref()
+            .and_then(|pm| pm.nick.as_deref())
+            .or(msg.author.global_name.as_deref())
+            .map(str::to_string)
+            .unwrap_or_else(|| msg.author.name.to_string());
+        (name, staff)
     };
 
     let attachments: Vec<AskModAttachment> = msg
@@ -605,7 +699,7 @@ pub async fn on_thread_message(ctx: &serenity::Context, msg: &Message, state: &A
 }
 
 /// Live message edit sync for tracked Ask a Mod thread messages.
-pub async fn on_thread_message_update(_ctx: &serenity::Context, msg: &Message, state: &AppState) {
+pub async fn on_thread_message_update(ctx: &serenity::Context, msg: &Message, state: &AppState) {
     if msg.author.bot() {
         return;
     }
@@ -615,15 +709,18 @@ pub async fn on_thread_message_update(_ctx: &serenity::Context, msg: &Message, s
     if state.config.guild_id != Some(guild_id) {
         return;
     }
+    if is_known_non_thread_channel(&ctx.cache, GuildId::new(guild_id), msg.channel_id.get()) {
+        return;
+    }
     let _ =
         ask_mod::update_recorded_message(&state.pool, guild_id, msg.id.get(), &msg.content).await;
 }
 
 /// Live message deletion sync (soft-deletes so staff keep audit history).
 pub async fn on_thread_messages_deleted(
-    _ctx: &serenity::Context,
+    ctx: &serenity::Context,
     guild_id: Option<GuildId>,
-    _channel_id: GenericChannelId,
+    channel_id: GenericChannelId,
     deleted_ids: &[MessageId],
     state: &AppState,
 ) {
@@ -631,6 +728,9 @@ pub async fn on_thread_messages_deleted(
         return;
     };
     if state.config.guild_id != Some(gid) || deleted_ids.is_empty() {
+        return;
+    }
+    if is_known_non_thread_channel(&ctx.cache, GuildId::new(gid), channel_id.get()) {
         return;
     }
     let raw_ids: Vec<u64> = deleted_ids.iter().map(|id| id.get()).collect();

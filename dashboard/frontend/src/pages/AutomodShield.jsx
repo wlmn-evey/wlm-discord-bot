@@ -14,6 +14,32 @@ import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TimeDisplay from '../components/TimeDisplay';
+import ConfirmDialog from '../components/ConfirmDialog';
+
+const RULE_TYPE_LABELS = {
+  keyword: 'Keyword / Phrase',
+  regex: 'Regex',
+  spam_rate: 'Spam Rate',
+  mention_limit: 'Mention Limit',
+  link_filter: 'Link Filter',
+};
+
+function formatRuleSummary(rule) {
+  if (rule.rule_type === 'spam_rate') {
+    const max = rule.config?.max_messages ?? '?';
+    const win = rule.config?.window_seconds ?? '?';
+    return `More than ${max} messages within ${win}s`;
+  }
+  if (rule.rule_type === 'mention_limit') {
+    const max = rule.config?.max_mentions ?? '?';
+    return `More than ${max} mentions in a single message`;
+  }
+  if (rule.rule_type === 'link_filter') {
+    const mode = rule.config?.mode === 'allowlist' ? 'Allowlist only' : 'Blocklist';
+    return `${mode}: ${rule.pattern || '(none)'}`;
+  }
+  return rule.pattern || 'Custom rule';
+}
 
 const TIER_BADGES = {
   shadow: 'bg-gray-700 text-gray-200 border-gray-600',
@@ -74,6 +100,11 @@ export default function AutomodShield() {
 
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  // Confirm dialogs for high-impact / destructive actions
+  const [promoteTarget, setPromoteTarget] = useState(null);
+  const [deleteRuleTarget, setDeleteRuleTarget] = useState(null);
+  const [deleteTierTarget, setDeleteTierTarget] = useState(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -192,11 +223,14 @@ export default function AutomodShield() {
     }
   };
 
-  const handlePromoteRule = async (rule) => {
+  const executePromoteRule = async () => {
+    if (!promoteTarget || busy) return;
+    const rule = promoteTarget;
     setBusy(true);
     try {
       const updated = await apiFetch(`/api/automod/rules/${rule.id}/promote`, { method: 'POST' });
       toast.success(`Promoted "${updated.name}" to ${updated.tier} tier.`);
+      setPromoteTarget(null);
       await loadAll();
     } catch (err) {
       toast.error(err.message || 'Could not promote rule.');
@@ -205,12 +239,15 @@ export default function AutomodShield() {
     }
   };
 
-  const handleDeleteRule = async (rule) => {
+  const executeDeleteRule = async () => {
+    if (!deleteRuleTarget || busy) return;
+    const rule = deleteRuleTarget;
     setBusy(true);
     try {
       await apiFetch(`/api/automod/rules/${rule.id}`, { method: 'DELETE' });
       toast.success(`Deleted rule "${rule.name}".`);
       if (ruleForm.id === rule.id) setRuleForm(EMPTY_RULE);
+      setDeleteRuleTarget(null);
       await loadAll();
     } catch (err) {
       toast.error(err.message || 'Could not delete rule.');
@@ -274,12 +311,15 @@ export default function AutomodShield() {
     }
   };
 
-  const handleDeleteTier = async (tier) => {
+  const executeDeleteTier = async () => {
+    if (!deleteTierTarget || busy) return;
+    const tier = deleteTierTarget;
     setBusy(true);
     try {
       await apiFetch(`/api/moderation/escalation/${tier.id}`, { method: 'DELETE' });
       toast.success(`Removed tier "${tier.label}".`);
       if (tierForm.id === tier.id) setTierForm(EMPTY_TIER);
+      setDeleteTierTarget(null);
       await loadAll();
     } catch (err) {
       toast.error(err.message || 'Could not delete escalation tier.');
@@ -394,7 +434,11 @@ export default function AutomodShield() {
         </section>
 
         {/* Tabs */}
-        <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3">
+        <div
+          className="flex flex-wrap gap-2 border-b border-gray-800 pb-3"
+          role="tablist"
+          aria-label="Automod sections"
+        >
           {[
             { id: 'rules', label: `Automod Rules (${rules.length})` },
             { id: 'tester', label: 'Live Rule Tester' },
@@ -403,6 +447,8 @@ export default function AutomodShield() {
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={tab === t.id}
               onClick={() => setTab(t.id)}
               className={`rounded-lg px-3.5 py-2 text-sm font-medium transition ${
                 tab === t.id
@@ -601,6 +647,7 @@ export default function AutomodShield() {
                   <select
                     multiple
                     size={3}
+                    aria-label="Exempt Channels"
                     value={ruleForm.exempt_channel_ids}
                     onChange={(e) =>
                       setRuleForm((p) => ({
@@ -616,12 +663,16 @@ export default function AutomodShield() {
                       </option>
                     ))}
                   </select>
+                  <p className="text-[10px] text-gray-500 mt-1">
+                    Hold Ctrl/Cmd to pick multiple ({ruleForm.exempt_channel_ids.length} selected)
+                  </p>
                 </div>
                 <div>
                   <label className="block text-xs text-gray-300 mb-1">Exempt Roles</label>
                   <select
                     multiple
                     size={3}
+                    aria-label="Exempt Roles"
                     value={ruleForm.exempt_role_ids}
                     onChange={(e) =>
                       setRuleForm((p) => ({
@@ -637,6 +688,9 @@ export default function AutomodShield() {
                       </option>
                     ))}
                   </select>
+                  <p className="text-[10px] text-gray-500 mt-1">
+                    Hold Ctrl/Cmd to pick multiple ({ruleForm.exempt_role_ids.length} selected)
+                  </p>
                 </div>
               </div>
 
@@ -673,7 +727,8 @@ export default function AutomodShield() {
             <div className="lg:col-span-3 bg-gray-800 border border-gray-700 rounded-xl divide-y divide-gray-700/70">
               {rules.length === 0 ? (
                 <p className="p-8 text-center text-sm text-gray-400">
-                  No automod rules yet. Start new rules in <strong>Shadow</strong> mode, verify hits in `#mod-log`, and promote to Soft or Enforce when confident.
+                  No automod rules yet. Start new rules in <strong>Shadow</strong> mode, verify hits in{' '}
+                  <code className="text-indigo-300">#mod-log</code>, and promote to Soft or Enforce when confident.
                 </p>
               ) : (
                 rules.map((r) => (
@@ -689,7 +744,7 @@ export default function AutomodShield() {
                           {r.tier}
                         </span>
                         <span className="rounded-full bg-gray-700 px-2 py-0.5 text-[11px] text-gray-200">
-                          {r.rule_type}
+                          {RULE_TYPE_LABELS[r.rule_type] || r.rule_type}
                         </span>
                         {!r.enabled && (
                           <span className="rounded-full bg-gray-900 border border-gray-700 px-2 py-0.5 text-[11px] text-gray-400">
@@ -697,8 +752,12 @@ export default function AutomodShield() {
                           </span>
                         )}
                       </div>
-                      <p className="text-xs text-gray-300 font-mono break-all">
-                        {r.pattern || JSON.stringify(r.config)}
+                      <p
+                        className={`text-xs text-gray-300 break-all ${
+                          r.rule_type === 'regex' || r.rule_type === 'keyword' ? 'font-mono' : ''
+                        }`}
+                      >
+                        {formatRuleSummary(r)}
                       </p>
                       <p className="text-[11px] text-gray-400">
                         Action: <strong className="text-gray-200">{r.action}</strong>
@@ -718,7 +777,7 @@ export default function AutomodShield() {
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => handlePromoteRule(r)}
+                          onClick={() => setPromoteTarget(r)}
                           title={`Promote from ${r.tier} to ${r.tier === 'shadow' ? 'soft' : 'enforce'}`}
                           className="inline-flex items-center gap-1 rounded-lg bg-amber-600/80 hover:bg-amber-600 px-2.5 py-1.5 text-xs font-semibold text-white"
                         >
@@ -751,15 +810,17 @@ export default function AutomodShield() {
                         }
                         className="p-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-200"
                         title="Edit rule"
+                        aria-label={`Edit rule ${r.name}`}
                       >
                         <PencilSquareIcon className="h-4 w-4" />
                       </button>
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => handleDeleteRule(r)}
+                        onClick={() => setDeleteRuleTarget(r)}
                         className="p-1.5 rounded-lg bg-rose-900/50 hover:bg-rose-800/70 text-rose-200"
                         title="Delete rule"
+                        aria-label={`Delete rule ${r.name}`}
                       >
                         <TrashIcon className="h-4 w-4" />
                       </button>
@@ -1040,6 +1101,8 @@ export default function AutomodShield() {
                                     label: t.label,
                                   })
                                 }
+                                title={`Edit escalation tier ${t.label}`}
+                                aria-label={`Edit escalation tier ${t.label}`}
                                 className="p-1.5 rounded bg-gray-700 hover:bg-gray-600 text-gray-200"
                               >
                                 <PencilSquareIcon className="h-4 w-4" />
@@ -1047,8 +1110,10 @@ export default function AutomodShield() {
                               <button
                                 type="button"
                                 disabled={busy}
-                                onClick={() => handleDeleteTier(t)}
-                                className="p-1.5 rounded bg-rose-900/50 hover:bg-rose-800/70 text-rose-200"
+                                onClick={() => setDeleteTierTarget(t)}
+                                title={`Delete escalation tier ${t.label}`}
+                                aria-label={`Delete escalation tier ${t.label}`}
+                                className="p-1.5 rounded bg-rose-900/50 hover:bg-rose-800/70 text-rose-200 disabled:opacity-50"
                               >
                                 <TrashIcon className="h-4 w-4" />
                               </button>
@@ -1064,6 +1129,43 @@ export default function AutomodShield() {
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(promoteTarget)}
+        variant="warning"
+        title={`Promote "${promoteTarget?.name}" to ${promoteTarget?.tier === 'shadow' ? 'Soft' : 'Enforce'} tier?`}
+        description={
+          promoteTarget?.tier === 'shadow'
+            ? `Promoting this rule from Shadow to Soft means matching messages will immediately be deleted and members will receive a gentle DM notice.`
+            : `Promoting this rule from Soft to Enforce means matching messages will be deleted and the live "${promoteTarget?.action}" moderation action will execute automatically.`
+        }
+        confirmLabel={`Promote to ${promoteTarget?.tier === 'shadow' ? 'Soft' : 'Enforce'}`}
+        busy={busy}
+        onConfirm={executePromoteRule}
+        onCancel={() => setPromoteTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteRuleTarget)}
+        variant="danger"
+        title={`Delete automod rule "${deleteRuleTarget?.name}"?`}
+        description="This permanently removes this automod rule. Past moderation logs from this rule will remain intact."
+        confirmLabel="Delete Rule"
+        busy={busy}
+        onConfirm={executeDeleteRule}
+        onCancel={() => setDeleteRuleTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteTierTarget)}
+        variant="danger"
+        title={`Delete escalation tier "${deleteTierTarget?.label}"?`}
+        description="This permanently removes this advisory escalation tier from the ladder."
+        confirmLabel="Delete Tier"
+        busy={busy}
+        onConfirm={executeDeleteTier}
+        onCancel={() => setDeleteTierTarget(null)}
+      />
     </PageGuideLayout>
   );
 }

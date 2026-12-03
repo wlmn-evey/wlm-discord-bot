@@ -20,6 +20,16 @@ pub const APPEALABLE_ACTIONS: &[&str] = &[
     "tempban",
 ];
 
+pub const VOIDABLE_ACTIONS: &[&str] = &[
+    "warn_yellow",
+    "warn_red",
+    "timeout",
+    "kick",
+    "ban",
+    "tempban",
+    "softban",
+];
+
 pub const TEMPLATE_ACTIONS: &[&str] = &[
     "warn_yellow",
     "warn_red",
@@ -28,6 +38,23 @@ pub const TEMPLATE_ACTIONS: &[&str] = &[
     "ban",
     "tempban",
 ];
+
+fn temp_ban_advisory_key(guild_id: u64, user_id: u64) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in b"temp_bans:" {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for byte in guild_id.to_be_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for byte in user_id.to_be_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash as i64
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModCaseError {
@@ -133,6 +160,10 @@ pub fn is_appealable_action(action: &str) -> bool {
     APPEALABLE_ACTIONS.contains(&action)
 }
 
+pub fn is_voidable_action(action: &str) -> bool {
+    VOIDABLE_ACTIONS.contains(&action)
+}
+
 // ── Moderation Cases: Fetch, Comments & Voiding ─────────────────────────────
 
 pub async fn get_case(
@@ -166,6 +197,7 @@ pub async fn list_case_comments(
         FROM moderation_case_comments
         WHERE guild_id = $1 AND case_id = $2
         ORDER BY id ASC
+        LIMIT 500
         "#,
     )
     .bind(guild_id as i64)
@@ -212,7 +244,7 @@ pub async fn add_case_comment(
     Ok(row)
 }
 
-/// Void a moderation case while preserving its immutable audit record.
+/// Void a disciplinary moderation case while preserving its immutable audit record.
 /// Automatically records an internal `[VOIDED]` comment and a `case_voided` audit log.
 pub async fn void_case(
     pool: &PgPool,
@@ -228,23 +260,43 @@ pub async fn void_case(
         ));
     }
 
-    let existing = get_case(pool, guild_id, case_id).await?.ok_or_else(|| {
+    let mut tx = pool.begin().await?;
+    let existing: Option<ModerationLogRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, action, target_user_id, channel_id, moderator_id, reason,
+               voided_at, voided_by, void_reason, track, severity_weight, duration_minutes, created_at
+        FROM moderation_logs
+        WHERE guild_id = $1 AND id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(case_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let existing = existing.ok_or_else(|| {
         ModCaseError::NotFound(format!("Moderation case #{case_id} was not found."))
     })?;
+    if !is_voidable_action(&existing.action) {
+        return Err(ModCaseError::Validation(format!(
+            "Action `{}` is not a disciplinary moderation case and cannot be voided.",
+            existing.action
+        )));
+    }
     if existing.voided_at.is_some() {
         return Err(ModCaseError::Conflict(format!(
             "Case #{case_id} has already been voided."
         )));
     }
 
-    let mut tx = pool.begin().await?;
     let updated: Option<ModerationLogRow> = sqlx::query_as(
         r#"
         UPDATE moderation_logs
         SET voided_at = utc_now_iso(),
             voided_by = $3,
             void_reason = $4
-        WHERE guild_id = $1 AND id = $2 AND voided_at IS NULL
+        WHERE guild_id = $1 AND id = $2 AND voided_at IS NULL AND action = ANY($5)
         RETURNING id, guild_id, action, target_user_id, channel_id, moderator_id, reason,
                   voided_at, voided_by, void_reason, track, severity_weight, duration_minutes, created_at
         "#,
@@ -253,6 +305,7 @@ pub async fn void_case(
     .bind(case_id)
     .bind(actor_id as i64)
     .bind(&clean_reason)
+    .bind(VOIDABLE_ACTIONS)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -289,6 +342,51 @@ pub async fn void_case(
     .await;
 
     Ok(voided)
+}
+
+/// List recent non-voided disciplinary cases for `/modundo` autocomplete.
+pub async fn list_recent_voidable_cases(
+    pool: &PgPool,
+    guild_id: u64,
+    search: Option<&str>,
+    limit: i64,
+) -> ModCaseResult<Vec<ModerationLogRow>> {
+    let raw = search.map(str::trim).filter(|s| !s.is_empty());
+    let numeric_id = raw
+        .map(|s| s.trim_start_matches('#').trim())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok());
+    let escaped = raw.map(|s| {
+        let stripped = s.strip_prefix('#').unwrap_or(s);
+        crate::db::escape_like_pattern(stripped)
+    });
+
+    let rows: Vec<ModerationLogRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, action, target_user_id, channel_id, moderator_id, reason,
+               voided_at, voided_by, void_reason, track, severity_weight, duration_minutes, created_at
+        FROM moderation_logs
+        WHERE guild_id = $1
+          AND voided_at IS NULL
+          AND action = ANY($2)
+          AND ($3::text IS NULL
+               OR ($4::bigint IS NOT NULL AND id = $4)
+               OR CAST(id AS TEXT) LIKE '%' || $3 || '%' ESCAPE '\'
+               OR LOWER(action) LIKE '%' || LOWER($3) || '%' ESCAPE '\'
+               OR LOWER(reason) LIKE '%' || LOWER($3) || '%' ESCAPE '\')
+        ORDER BY CASE WHEN $4::bigint IS NOT NULL AND id = $4 THEN 0 ELSE 1 END,
+                 created_at DESC, id DESC
+        LIMIT $5
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(VOIDABLE_ACTIONS)
+    .bind(escaped.as_deref())
+    .bind(numeric_id)
+    .bind(limit.clamp(1, 50))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
 
 // ── Moderation Appeals ──────────────────────────────────────────────────────
@@ -348,6 +446,8 @@ pub async fn submit_appeal(
         ));
     }
 
+    let mut tx = pool.begin().await?;
+
     // 60-second per-user submission cooldown
     let cooldown_since = (Utc::now() - Duration::seconds(APPEAL_COOLDOWN_SECS))
         .format("%Y-%m-%dT%H:%M:%SZ")
@@ -362,7 +462,7 @@ pub async fn submit_appeal(
     .bind(guild_id as i64)
     .bind(appellant_id as i64)
     .bind(&cooldown_since)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if recent_count > 0 {
         return Err(ModCaseError::RateLimited(
@@ -370,9 +470,22 @@ pub async fn submit_appeal(
         ));
     }
 
-    let case = get_case(pool, guild_id, case_id)
-        .await?
-        .ok_or_else(|| ModCaseError::NotFound(format!("Case #{case_id} was not found.")))?;
+    // Lock the case row so concurrent void_case cannot race past our voided_at check.
+    let case: Option<ModerationLogRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, action, target_user_id, channel_id, moderator_id, reason,
+               voided_at, voided_by, void_reason, track, severity_weight, duration_minutes, created_at
+        FROM moderation_logs
+        WHERE guild_id = $1 AND id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(case_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let case =
+        case.ok_or_else(|| ModCaseError::NotFound(format!("Case #{case_id} was not found.")))?;
 
     if case.target_user_id != Some(appellant_id as i64) {
         return Err(ModCaseError::Forbidden(
@@ -414,12 +527,14 @@ pub async fn submit_appeal(
     .bind(&case.action)
     .bind(&clean_reason)
     .bind(&timeout_at)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    inserted.ok_or_else(|| {
+    let row = inserted.ok_or_else(|| {
         ModCaseError::Conflict(format!("Case #{case_id} has already been appealed."))
-    })
+    })?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 pub async fn list_appeals(
@@ -520,7 +635,39 @@ pub async fn list_user_appealable_cases(
     Ok(rows)
 }
 
-/// Resolve a pending appeal with conflict-of-interest lock (`reviewer_id != original_moderator_id`)
+/// List a user's non-voided, unappealed disciplinary cases for `/appeal submit` autocomplete.
+pub async fn list_user_unappealed_cases(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+) -> ModCaseResult<Vec<ModerationLogRow>> {
+    let rows: Vec<ModerationLogRow> = sqlx::query_as(
+        r#"
+        SELECT m.id, m.guild_id, m.action, m.target_user_id, m.channel_id, m.moderator_id, m.reason,
+               m.voided_at, m.voided_by, m.void_reason, m.track, m.severity_weight, m.duration_minutes, m.created_at
+        FROM moderation_logs m
+        WHERE m.guild_id = $1
+          AND m.target_user_id = $2
+          AND m.voided_at IS NULL
+          AND m.action = ANY($3)
+          AND NOT EXISTS (
+              SELECT 1 FROM moderation_appeals a
+              WHERE a.guild_id = m.guild_id AND a.case_id = m.id
+          )
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT 25
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(APPEALABLE_ACTIONS)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Resolve a pending appeal with dual conflict-of-interest locks
+/// (`reviewer_id != original_moderator_id` AND `reviewer_id != appellant_id` when `reviewer_id > 0`)
 /// and race-safe conditional update (`WHERE status = 'pending'`).
 pub async fn resolve_appeal(
     pool: &PgPool,
@@ -554,7 +701,13 @@ pub async fn resolve_appeal(
         )));
     }
 
-    // Conflict-of-interest lock: the issuing moderator cannot resolve an appeal of their own action.
+    // Conflict-of-interest lock: neither the appellant nor the issuing moderator may resolve the appeal.
+    if reviewer_id > 0 && existing.appellant_id == reviewer_id as i64 {
+        return Err(ModCaseError::Forbidden(
+            "Conflict of interest: you cannot review an appeal for a moderation action against your own account."
+                .to_string(),
+        ));
+    }
     if reviewer_id > 0 && existing.original_moderator_id == reviewer_id as i64 {
         return Err(ModCaseError::Forbidden(
             "Conflict of interest: you cannot review an appeal for a moderation action you issued."
@@ -571,7 +724,10 @@ pub async fn resolve_appeal(
             reviewer_reason = $5,
             resolved_at = utc_now_iso(),
             updated_at = utc_now_iso()
-        WHERE guild_id = $1 AND id = $2 AND status = 'pending'
+        WHERE guild_id = $1
+          AND id = $2
+          AND status = 'pending'
+          AND ($4 <= 0 OR (original_moderator_id <> $4 AND appellant_id <> $4))
         RETURNING id, guild_id, case_id, appellant_id, original_moderator_id, action, reason,
                   status, reviewer_id, reviewer_reason, timeout_at, resolved_at, created_at, updated_at
         "#,
@@ -710,6 +866,11 @@ pub async fn create_temp_ban(
         .to_string();
 
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(temp_ban_advisory_key(guild_id, user_id))
+        .execute(&mut *tx)
+        .await?;
+
     sqlx::query(
         r#"
         UPDATE temp_bans
@@ -741,6 +902,27 @@ pub async fn create_temp_ban(
     .await?;
 
     tx.commit().await?;
+    Ok(row)
+}
+
+pub async fn get_active_temp_ban(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+) -> ModCaseResult<Option<TempBanRow>> {
+    let row: Option<TempBanRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, user_id, case_id, moderator_id, reason, expires_at,
+               lifted_at, lifted_reason, created_at
+        FROM temp_bans
+        WHERE guild_id = $1 AND user_id = $2 AND lifted_at IS NULL
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .fetch_optional(pool)
+    .await?;
     Ok(row)
 }
 
@@ -783,7 +965,97 @@ pub async fn mark_temp_ban_lifted(
     Ok(res.rows_affected() > 0)
 }
 
-/// DB-first atomic claim of expired temporary bans so the auto-unban worker can unban each once.
+/// List expired active temporary bans ready for unban attempt (respecting retry backoff).
+/// Does NOT mark `lifted_at` so transient Discord API failures can be retried cleanly.
+pub async fn list_due_temp_bans(pool: &PgPool, guild_id: u64) -> ModCaseResult<Vec<TempBanRow>> {
+    let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let rows: Vec<TempBanRow> = sqlx::query_as(
+        r#"
+        SELECT id, guild_id, user_id, case_id, moderator_id, reason, expires_at,
+               lifted_at, lifted_reason, created_at
+        FROM temp_bans
+        WHERE guild_id = $1
+          AND lifted_at IS NULL
+          AND expires_at <= $2
+          AND (next_retry_at IS NULL OR next_retry_at <= $2)
+        ORDER BY expires_at ASC, id ASC
+        LIMIT 100
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&now_iso)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Atomically mark a specific temp-ban row lifted after Discord confirms the unban (or 404).
+pub async fn mark_temp_ban_lifted_by_id(
+    pool: &PgPool,
+    guild_id: u64,
+    temp_ban_id: i64,
+    lifted_reason: &str,
+) -> ModCaseResult<bool> {
+    let res = sqlx::query(
+        r#"
+        UPDATE temp_bans
+        SET lifted_at = utc_now_iso(),
+            lifted_reason = $3,
+            next_retry_at = NULL
+        WHERE guild_id = $1 AND id = $2 AND lifted_at IS NULL
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(temp_ban_id)
+    .bind(lifted_reason)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Record a transient Discord API error while lifting an expired temp ban, scheduling exponential
+/// retry backoff (1m, 2m, 4m, 8m, 16m, capped at 30m) without marking `lifted_at`.
+pub async fn record_temp_ban_retry_failure(
+    pool: &PgPool,
+    guild_id: u64,
+    temp_ban_id: i64,
+) -> ModCaseResult<i64> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT retry_count
+        FROM temp_bans
+        WHERE guild_id = $1 AND id = $2 AND lifted_at IS NULL
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(temp_ban_id)
+    .fetch_optional(pool)
+    .await?;
+    let next_count = row.map(|(c,)| c + 1).unwrap_or(1);
+    let backoff_mins = (1_i64 << (next_count - 1).min(5)).min(30);
+    let next_retry_at = (Utc::now() + Duration::minutes(backoff_mins))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    sqlx::query(
+        r#"
+        UPDATE temp_bans
+        SET retry_count = $3,
+            next_retry_at = $4
+        WHERE guild_id = $1 AND id = $2 AND lifted_at IS NULL
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(temp_ban_id)
+    .bind(next_count)
+    .bind(&next_retry_at)
+    .execute(pool)
+    .await?;
+    Ok(next_count)
+}
+
+/// DB-first atomic claim of expired temporary bans (retained for compatibility; the background
+/// expiry worker uses `list_due_temp_bans` + `mark_temp_ban_lifted_by_id` to retry transient errors).
 pub async fn claim_due_temp_bans(pool: &PgPool, guild_id: u64) -> ModCaseResult<Vec<TempBanRow>> {
     let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let rows: Vec<TempBanRow> = sqlx::query_as(

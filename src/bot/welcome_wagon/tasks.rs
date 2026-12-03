@@ -4,6 +4,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{ChannelId, Color, CreateAllowedMentions, GuildId, RoleId, UserId};
 use tracing::{error, info, warn};
 
+use crate::bot::moderation::{check_member_hierarchy_in_guild, member_is_staff_moderator};
 use crate::bot::ui::{
     button_row, container, divider, safe_v2_text, text, unicode_emoji, v2_channel_message,
 };
@@ -11,8 +12,8 @@ use crate::db;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
-use super::chunk_lines;
 use super::newmembers_actions::BTN_WW_SUGGEST_QUICK_GRAD;
+use super::{chunk_lines, member_has_welcome_wagon_permission};
 
 const JOB_SUGGEST_GRADUATES: &str = "suggest_graduates";
 
@@ -21,6 +22,11 @@ pub enum SuggestReportError {
     Misconfigured(String),
     DatabaseFailed(String),
     DiscordFailed(String),
+    PartialDiscordFailed {
+        sent_chunks: usize,
+        total_chunks: usize,
+        detail: String,
+    },
 }
 
 /// Daily task suggesting active New In Town members ready for graduation.
@@ -28,11 +34,14 @@ pub enum SuggestReportError {
 /// and reads the live `DiscordHandle` on each tick so reconnects never use a stale cache.
 pub fn spawn_suggest_graduates_task(state: AppState) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1800));
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(60)) => {}
         }
+
+        let mut interval = tokio::time::interval(Duration::from_secs(1800));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
 
         loop {
             if db::jobs::is_due(
@@ -46,6 +55,19 @@ pub fn spawn_suggest_graduates_task(state: AppState) {
             {
                 match run_suggest_graduates_once(&handle.http, &handle.cache, &state).await {
                     Ok(_) => {
+                        let _ = db::jobs::record_run(&state.pool, JOB_SUGGEST_GRADUATES).await;
+                    }
+                    Err(SuggestReportError::PartialDiscordFailed {
+                        sent_chunks,
+                        total_chunks,
+                        detail,
+                    }) => {
+                        warn!(
+                            sent_chunks,
+                            total_chunks,
+                            error = %detail,
+                            "Scheduled graduation suggestion report partially posted; recording run to prevent duplicate chunk 0 reposts"
+                        );
                         let _ = db::jobs::record_run(&state.pool, JOB_SUGGEST_GRADUATES).await;
                     }
                     Err(SuggestReportError::Misconfigured(msg)) => {
@@ -161,7 +183,9 @@ pub async fn run_suggest_graduates_once(
         })
         .collect();
 
-    for (idx, chunk) in chunk_lines(&lines, 3400).into_iter().enumerate() {
+    let chunks = chunk_lines(&lines, 3400);
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
         let title = if idx == 0 {
             format!("## 🎓 Ready to Graduate ({total_suggested})")
         } else {
@@ -192,14 +216,25 @@ pub async fn run_suggest_graduates_once(
 
         report_channel
             .widen()
-            .send_message(
-                http,
-                v2_channel_message(card, CreateAllowedMentions::new()),
-            )
+            .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
             .await
             .map_err(|err| {
-                error!(channel_id = report_channel.get(), error = %err, "Failed to post graduation suggestions");
-                SuggestReportError::DiscordFailed(err.to_string())
+                error!(
+                    channel_id = report_channel.get(),
+                    sent_chunks = idx,
+                    total_chunks,
+                    error = %err,
+                    "Failed to post graduation suggestions"
+                );
+                if idx > 0 {
+                    SuggestReportError::PartialDiscordFailed {
+                        sent_chunks: idx,
+                        total_chunks,
+                        detail: err.to_string(),
+                    }
+                } else {
+                    SuggestReportError::DiscordFailed(err.to_string())
+                }
             })?;
     }
 
@@ -211,6 +246,7 @@ pub async fn run_suggest_graduates_once(
 pub fn spawn_graduation_queue_task(state: AppState) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = state.shutdown.cancelled() => {
@@ -219,7 +255,7 @@ pub fn spawn_graduation_queue_task(state: AppState) {
                 }
                 _ = interval.tick() => {
                     if let Some(handle) = state.discord_handle().await {
-                        process_graduation_queue_once(&handle.http, &state).await;
+                        process_graduation_queue_once(&handle.http, &handle.cache, &state).await;
                     }
                 }
             }
@@ -227,7 +263,11 @@ pub fn spawn_graduation_queue_task(state: AppState) {
     });
 }
 
-async fn process_graduation_queue_once(http: &serenity::Http, state: &AppState) {
+async fn process_graduation_queue_once(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+) {
     let (Some(guild_id_raw), Some(new_in_town_raw)) = (
         state.config.guild_id,
         state.config.welcome_new_in_town_role_id,
@@ -257,18 +297,12 @@ async fn process_graduation_queue_once(http: &serenity::Http, state: &AppState) 
             continue;
         };
         let uid = uid_nz.get();
+        let req_uid = item.requested_by.and_then(from_db_id).map(|n| n.get());
 
         // Check live guild member roles first so members graduated manually while offline
-        // don't produce duplicate "graduate" audit logs.
-        match guild_id.member(http, UserId::new(uid)).await {
-            Ok(member) if !member.roles.contains(&role_id) => {
-                info!(
-                    user_id = uid,
-                    "Queued user no longer holds New In Town role; clearing queue without duplicate log"
-                );
-                let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
-                continue;
-            }
+        // don't produce duplicate "graduate" audit logs, and validate bot/staff/hierarchy safety.
+        let member = match guild_id.member(http, UserId::new(uid)).await {
+            Ok(member) => member,
             Err(serenity::Error::Http(http_err))
                 if matches!(
                     http_err.status_code(),
@@ -291,7 +325,79 @@ async fn process_graduation_queue_once(http: &serenity::Http, state: &AppState) 
                 warn!(user_id = uid, error = %err, "Transient error checking queued user; will retry next tick");
                 continue;
             }
-            Ok(_) => {}
+        };
+
+        if member.user.bot() || !member.roles.contains(&role_id) {
+            info!(
+                user_id = uid,
+                is_bot = member.user.bot(),
+                "Queued user is a bot or no longer holds New In Town role; clearing queue without duplicate log"
+            );
+            let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+            continue;
+        }
+
+        if req_uid == Some(uid) {
+            warn!(
+                user_id = uid,
+                "Rejecting self-queued graduation; removing from queue"
+            );
+            let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+            continue;
+        }
+
+        let safety_check: Option<(bool, bool, bool, Option<&'static str>)> =
+            cache.guild(guild_id).map(|guild| {
+                let target_is_owner = member.user.id == guild.owner_id;
+                let target_is_staff = member_is_staff_moderator(cache, guild_id, &member, state)
+                    || member_has_welcome_wagon_permission(cache, guild_id, &member, state)
+                    || guild.member_permissions(&member).administrator();
+                let requester_is_admin = req_uid.is_some_and(|actor_raw| {
+                    state.config.bot_owner_ids.contains(&actor_raw)
+                        || actor_raw == guild.owner_id.get()
+                        || guild
+                            .members
+                            .get(&UserId::new(actor_raw))
+                            .is_some_and(|m| guild.member_permissions(m).administrator())
+                });
+                let hierarchy_err = req_uid.and_then(|actor_raw| {
+                    check_member_hierarchy_in_guild(
+                        &guild,
+                        UserId::new(actor_raw),
+                        &member,
+                        &state.config.bot_owner_ids,
+                    )
+                    .err()
+                });
+                (
+                    target_is_owner,
+                    target_is_staff,
+                    requester_is_admin,
+                    hierarchy_err,
+                )
+            });
+
+        let Some((target_is_owner, target_is_staff, requester_is_admin, hierarchy_err)) =
+            safety_check
+        else {
+            warn!(
+                user_id = uid,
+                "Guild cache unavailable while draining graduation queue; deferring to next tick"
+            );
+            continue;
+        };
+
+        if target_is_owner || (target_is_staff && !requester_is_admin) || hierarchy_err.is_some() {
+            warn!(
+                user_id = uid,
+                requested_by = ?req_uid,
+                target_is_owner,
+                target_is_staff,
+                hierarchy_err = ?hierarchy_err,
+                "Queued graduation failed live safety/hierarchy check; removing from queue"
+            );
+            let _ = db::graduations::remove_from_queue(&state.pool, item.user_id).await;
+            continue;
         }
 
         match http

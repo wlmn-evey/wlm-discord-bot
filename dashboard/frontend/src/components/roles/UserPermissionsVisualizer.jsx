@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownIcon,
   ArrowPathIcon,
@@ -188,12 +188,16 @@ export default function UserPermissionsVisualizer({
     };
   }, [searchQuery, includeBots]);
 
+  const loadSeqRef = useRef(0);
+
   const loadMemberPermissions = useCallback(async (userId) => {
     if (!userId) return;
+    const seq = ++loadSeqRef.current;
     try {
       setLoadingMember(true);
       setMemberError(null);
       const res = await apiFetch(`/api/roles/members/${encodeURIComponent(userId)}/permissions`);
+      if (seq !== loadSeqRef.current) return;
       setMemberData(res);
       setSimulatedRoleIds(null);
       setSimulateIgnoreTimeout(false);
@@ -206,10 +210,13 @@ export default function UserPermissionsVisualizer({
         null;
       setSelectedChannelId(firstInteresting?.id || null);
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       setMemberError(e.message || 'Could not load permissions for this user.');
       setMemberData(null);
     } finally {
-      setLoadingMember(false);
+      if (seq === loadSeqRef.current) {
+        setLoadingMember(false);
+      }
     }
   }, []);
 
@@ -389,7 +396,7 @@ export default function UserPermissionsVisualizer({
       setSelectedChannelId(fix.channel_id || issue.channel_id);
       return;
     }
-    if (fix.action_kind === 'open_dossier' && profile) {
+    if (fix.action_kind === 'open_dossier' && profile && canOpenDossier) {
       onOpenDossier?.(profile.id, profile.display_name);
       return;
     }
@@ -885,7 +892,9 @@ export default function UserPermissionsVisualizer({
                       </div>
                       {issue.fixes?.length > 0 && (
                         <div className="flex flex-wrap items-center gap-2 pl-6">
-                          {issue.fixes.map((fix, idx) => (
+                          {issue.fixes
+                            .filter((fix) => fix.action_kind !== 'open_dossier' || canOpenDossier)
+                            .map((fix, idx) => (
                             <button
                               key={idx}
                               type="button"
@@ -1093,23 +1102,25 @@ export default function UserPermissionsVisualizer({
                         </div>
                         {goalResult.fixes.length > 0 && (
                           <div className="flex flex-wrap gap-2 pl-6">
-                            {goalResult.fixes.map((fix, idx) => (
-                              <button
-                                key={idx}
-                                type="button"
-                                disabled={fix.action_kind === 'discord_manual'}
-                                onClick={() =>
-                                  fix.action_kind === 'open_dossier'
-                                    ? onOpenDossier?.(profile.id, profile.display_name)
-                                    : onApplyFixAction?.(fix)
-                                }
-                                title={fix.detail}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-gray-900 border border-red-400/50 text-white hover:bg-gray-800 disabled:opacity-65 disabled:cursor-default"
-                              >
-                                <WrenchScrewdriverIcon className="h-3 w-3 text-amber-300" />
-                                {fix.label}
-                              </button>
-                            ))}
+                            {goalResult.fixes
+                              .filter((fix) => fix.action_kind !== 'open_dossier' || canOpenDossier)
+                              .map((fix, idx) => (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  disabled={fix.action_kind === 'discord_manual'}
+                                  onClick={() =>
+                                    fix.action_kind === 'open_dossier'
+                                      ? onOpenDossier?.(profile.id, profile.display_name)
+                                      : onApplyFixAction?.(fix)
+                                  }
+                                  title={fix.detail}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-gray-900 border border-red-400/50 text-white hover:bg-gray-800 disabled:opacity-65 disabled:cursor-default"
+                                >
+                                  <WrenchScrewdriverIcon className="h-3 w-3 text-amber-300" />
+                                  {fix.label}
+                                </button>
+                              ))}
                           </div>
                         )}
                       </div>
@@ -1302,8 +1313,15 @@ export default function UserPermissionsVisualizer({
                             return (
                               <tr
                                 key={t.key}
+                                tabIndex={0}
                                 onClick={() => setFocusedPermKey(t.key)}
-                                className={`cursor-pointer transition ${
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    setFocusedPermKey(t.key);
+                                  }
+                                }}
+                                className={`cursor-pointer transition focus:outline-none focus:ring-2 focus:ring-inset focus:ring-indigo-400 ${
                                   isFocused
                                     ? 'bg-indigo-600/20'
                                     : t.overriddenDeny

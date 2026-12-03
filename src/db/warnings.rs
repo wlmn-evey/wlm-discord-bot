@@ -29,6 +29,10 @@ pub struct WarningRow {
     pub log_channel_id: Option<i64>,
     #[serde(skip_serializing)]
     pub log_message_id: Option<i64>,
+    #[serde(skip_serializing)]
+    pub alert_channel_id: Option<i64>,
+    #[serde(skip_serializing)]
+    pub alert_message_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,6 +143,31 @@ pub async fn set_warning_log_message(
     Ok(())
 }
 
+/// Store the `#flag-alerts` channel + message ID for a `/red` flag when it differs from `#mod-log`
+/// so resolving, reopening, or deleting it can synchronize both messages.
+pub async fn set_warning_alert_message(
+    pool: &PgPool,
+    guild_id: u64,
+    warning_id: i64,
+    alert_channel_id: u64,
+    alert_message_id: u64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE warnings
+        SET alert_channel_id = $1, alert_message_id = $2
+        WHERE id = $3 AND guild_id = $4
+        "#,
+    )
+    .bind(alert_channel_id as i64)
+    .bind(alert_message_id as i64)
+    .bind(warning_id)
+    .bind(guild_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Fetch a single non-deleted warning/flag by ID within a guild.
 pub async fn get_warning_by_id(
     pool: &PgPool,
@@ -149,7 +178,7 @@ pub async fn get_warning_by_id(
         r#"
         SELECT id, guild_id, channel_id, user_id, moderator_id, reason, warning_type,
                is_active, created_at, resolved_by, resolved_at,
-               resolution_note, log_channel_id, log_message_id
+               resolution_note, log_channel_id, log_message_id, alert_channel_id, alert_message_id
         FROM warnings
         WHERE id = $1 AND guild_id = $2 AND deleted_at IS NULL
         "#,
@@ -224,7 +253,7 @@ pub async fn soft_delete_warning(
         WHERE id = $1 AND guild_id = $2 AND deleted_at IS NULL
         RETURNING id, guild_id, channel_id, user_id, moderator_id, reason, warning_type,
                   is_active, created_at, resolved_by, resolved_at,
-                  resolution_note, log_channel_id, log_message_id
+                  resolution_note, log_channel_id, log_message_id, alert_channel_id, alert_message_id
         "#,
     )
     .bind(warning_id)
@@ -350,7 +379,12 @@ pub async fn list_warnings_filtered(
     guild_id: u64,
     filter: &WarningFilter<'_>,
 ) -> sqlx::Result<(Vec<WarningRow>, i64)> {
-    let search_clean = filter.search.map(str::trim).filter(|s| !s.is_empty());
+    let search_escaped = filter
+        .search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::db::escape_like_pattern);
+    let scope_clean = filter.scope.map(str::trim).filter(|s| !s.is_empty());
     let limit = filter.limit.clamp(1, 200);
     let offset = filter.offset.max(0);
 
@@ -362,19 +396,19 @@ pub async fn list_warnings_filtered(
           AND deleted_at IS NULL
           AND ($2::boolean IS NULL OR is_active = $2)
           AND ($3::text IS NULL OR warning_type = $3)
-          AND ($4::text IS NULL OR (CASE WHEN $4 = 'user' THEN user_id IS NOT NULL ELSE user_id IS NULL END))
+          AND ($4::text IS NULL OR ($4 = 'user' AND user_id IS NOT NULL) OR ($4 = 'channel' AND user_id IS NULL))
           AND ($5::bigint IS NULL OR user_id = $5)
           AND ($6::bigint IS NULL OR channel_id = $6)
-          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%')
+          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' ESCAPE '\')
         "#,
     )
     .bind(guild_id as i64)
     .bind(filter.active_only)
     .bind(filter.severity)
-    .bind(filter.scope)
+    .bind(scope_clean)
     .bind(filter.user_id.map(|id| id as i64))
     .bind(filter.channel_id.map(|id| id as i64))
-    .bind(search_clean)
+    .bind(search_escaped.as_deref())
     .fetch_one(pool)
     .await?;
 
@@ -382,16 +416,16 @@ pub async fn list_warnings_filtered(
         r#"
         SELECT id, guild_id, channel_id, user_id, moderator_id, reason, warning_type,
                is_active, created_at, resolved_by, resolved_at,
-               resolution_note, log_channel_id, log_message_id
+               resolution_note, log_channel_id, log_message_id, alert_channel_id, alert_message_id
         FROM warnings
         WHERE guild_id = $1
           AND deleted_at IS NULL
           AND ($2::boolean IS NULL OR is_active = $2)
           AND ($3::text IS NULL OR warning_type = $3)
-          AND ($4::text IS NULL OR (CASE WHEN $4 = 'user' THEN user_id IS NOT NULL ELSE user_id IS NULL END))
+          AND ($4::text IS NULL OR ($4 = 'user' AND user_id IS NOT NULL) OR ($4 = 'channel' AND user_id IS NULL))
           AND ($5::bigint IS NULL OR user_id = $5)
           AND ($6::bigint IS NULL OR channel_id = $6)
-          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%')
+          AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' ESCAPE '\')
         ORDER BY is_active DESC, created_at DESC, id DESC
         LIMIT $8 OFFSET $9
         "#,
@@ -399,10 +433,10 @@ pub async fn list_warnings_filtered(
     .bind(guild_id as i64)
     .bind(filter.active_only)
     .bind(filter.severity)
-    .bind(filter.scope)
+    .bind(scope_clean)
     .bind(filter.user_id.map(|id| id as i64))
     .bind(filter.channel_id.map(|id| id as i64))
-    .bind(search_clean)
+    .bind(search_escaped.as_deref())
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)

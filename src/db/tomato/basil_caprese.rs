@@ -1,11 +1,12 @@
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
+use super::economy::MAX_TOMATO_COINS;
 use super::inventory::{add_to_inventory_tx, get_item_quantity_tx, remove_from_inventory_tx};
 use super::{
     BASIL_BUFF_BONUS_COINS, BASIL_BUFF_MAX_CHARGES, BASIL_SENDER_COINS, BASIL_TARGET_COINS,
     BASIL_WIPE_BONUS_COINS, CAPRESE_CHEF_COINS, CAPRESE_SALAD_COINS, ITEM_FRESH_BASIL,
-    ensure_stats_row,
+    ensure_and_lock_stats_rows, ensure_stats_row,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,8 +252,7 @@ pub async fn record_basil_garnish(
         return Ok(BasilGarnishResult::NoBasil);
     }
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, sender_id).await?;
-    ensure_stats_row(&mut *tx, target_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[sender_id, target_id]).await?;
 
     let removed = remove_from_inventory_tx(&mut tx, sender_id, ITEM_FRESH_BASIL, 1).await?;
     if !removed {
@@ -261,7 +261,7 @@ pub async fn record_basil_garnish(
     }
 
     let (prev_charges, prev_splat): (i64, Option<String>) = sqlx::query_as(
-        "SELECT basil_buff_charges, splatted_until FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
+        "SELECT basil_buff_charges, splatted_until FROM tomato_stats WHERE user_id = $1",
     )
     .bind(target_id as i64)
     .fetch_one(&mut *tx)
@@ -284,13 +284,14 @@ pub async fn record_basil_garnish(
     sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + $1,
+        SET coins = LEAST(coins + $1, $2),
             basil_given = basil_given + 1,
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE user_id = $3
         "#,
     )
     .bind(sender_coins_added)
+    .bind(MAX_TOMATO_COINS)
     .bind(sender_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -298,15 +299,16 @@ pub async fn record_basil_garnish(
     sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + $1,
+        SET coins = LEAST(coins + $1, $2),
             basil_received = basil_received + 1,
-            basil_buff_charges = $2,
+            basil_buff_charges = $3,
             splatted_until = NULL,
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE user_id = $4
         "#,
     )
     .bind(BASIL_TARGET_COINS)
+    .bind(MAX_TOMATO_COINS)
     .bind(next_charges)
     .bind(target_id as i64)
     .execute(&mut *tx)
@@ -345,20 +347,24 @@ pub async fn record_caprese_combo(
         }
     }
 
+    let mut lock_ids: Vec<u64> = Vec::with_capacity(unique_chefs.len() + 1);
+    lock_ids.push(target_id);
+    lock_ids.extend(unique_chefs.iter().copied());
+
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, target_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &lock_ids).await?;
     for &cid in &unique_chefs {
-        ensure_stats_row(&mut *tx, cid).await?;
         sqlx::query(
             r#"
             UPDATE tomato_stats
-            SET coins = coins + $1,
+            SET coins = LEAST(coins + $1, $2),
                 caprese_plated = caprese_plated + 1,
                 updated_at = utc_now_iso()
-            WHERE user_id = $2
+            WHERE user_id = $3
             "#,
         )
         .bind(CAPRESE_CHEF_COINS)
+        .bind(MAX_TOMATO_COINS)
         .bind(cid as i64)
         .execute(&mut *tx)
         .await?;
@@ -367,13 +373,14 @@ pub async fn record_caprese_combo(
     sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + $1,
+        SET coins = LEAST(coins + $1, $2),
             splatted_until = NULL,
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE user_id = $3
         "#,
     )
     .bind(CAPRESE_SALAD_COINS)
+    .bind(MAX_TOMATO_COINS)
     .bind(target_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -426,17 +433,17 @@ pub async fn record_caprese_rush_payouts(
     let teamwork_coins = if unique.len() >= 2 { 10 } else { 0 };
     let award_mvp_basil = total_plates >= 3 && unique.len() >= 2;
 
+    let lock_ids: Vec<u64> = unique.iter().map(|(uid, _)| *uid).collect();
     let mut tx = pool.begin().await?;
+    ensure_and_lock_stats_rows(&mut tx, &lock_ids).await?;
     let mut payouts = Vec::with_capacity(unique.len());
 
     for (uid, raw_plates) in unique {
-        ensure_stats_row(&mut *tx, uid).await?;
-        let (buff_charges,): (i64,) = sqlx::query_as(
-            "SELECT basil_buff_charges FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
-        )
-        .bind(uid as i64)
-        .fetch_one(&mut *tx)
-        .await?;
+        let (buff_charges,): (i64,) =
+            sqlx::query_as("SELECT basil_buff_charges FROM tomato_stats WHERE user_id = $1")
+                .bind(uid as i64)
+                .fetch_one(&mut *tx)
+                .await?;
 
         let (basil_bonus_coins, next_charges) = if buff_charges > 0 {
             (BASIL_BUFF_BONUS_COINS, buff_charges - 1)
@@ -444,22 +451,24 @@ pub async fn record_caprese_rush_payouts(
             (0, 0)
         };
         let plates_credited = raw_plates.clamp(1, total_plates);
-        let base_coins = (plates_credited * 8).clamp(8, 60);
+        let base_coins = plates_credited.saturating_mul(8).clamp(8, 60);
         let total_coins = base_coins
             .saturating_add(teamwork_coins)
-            .saturating_add(basil_bonus_coins);
+            .saturating_add(basil_bonus_coins)
+            .min(MAX_TOMATO_COINS);
 
         sqlx::query(
             r#"
             UPDATE tomato_stats
-            SET coins = coins + $1,
-                caprese_plated = caprese_plated + $2,
-                basil_buff_charges = $3,
+            SET coins = LEAST(coins + $1, $2),
+                caprese_plated = caprese_plated + $3,
+                basil_buff_charges = $4,
                 updated_at = utc_now_iso()
-            WHERE user_id = $4
+            WHERE user_id = $5
             "#,
         )
         .bind(total_coins)
+        .bind(MAX_TOMATO_COINS)
         .bind(plates_credited)
         .bind(next_charges)
         .bind(uid as i64)

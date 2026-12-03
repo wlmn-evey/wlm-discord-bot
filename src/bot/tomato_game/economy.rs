@@ -54,8 +54,15 @@ pub async fn claim(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
     ctx.defer_ephemeral().await?;
-    let claimed =
-        db::tomato::claim_starter_tomatoes(&ctx.data().pool, ctx.author().id.get()).await?;
+    let uid = ctx.author().id.get();
+    if db::privacy::is_restricted_fail_closed(&ctx.data().pool, uid, "game_participation").await {
+        ctx.say(
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+        )
+        .await?;
+        return Ok(());
+    }
+    let claimed = db::tomato::claim_starter_tomatoes(&ctx.data().pool, uid).await?;
     let banner = if claimed {
         format!(
             "🍅 Starter Pack Claimed! You got **5× Regular Tomatoes**, **2× 🌿 Fresh Basil**, and **{STARTER_COINS} Tomato Coins**!"
@@ -75,6 +82,13 @@ pub async fn daily(ctx: BotContext<'_>) -> Result<(), BotError> {
     }
     ctx.defer_ephemeral().await?;
     let uid = ctx.author().id.get();
+    if db::privacy::is_restricted_fail_closed(&ctx.data().pool, uid, "game_participation").await {
+        ctx.say(
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+        )
+        .await?;
+        return Ok(());
+    }
     let base_roll = roll_range(75, 125);
     let bonus_roll = roll_unit();
     let outcome = db::tomato::process_daily_claim_with_bonus(
@@ -299,6 +313,19 @@ pub async fn balance(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     }
     ctx.defer_ephemeral().await?;
+    if db::privacy::is_restricted_fail_closed(
+        &ctx.data().pool,
+        ctx.author().id.get(),
+        "game_participation",
+    )
+    .await
+    {
+        ctx.say(
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+        )
+        .await?;
+        return Ok(());
+    }
     run_wallet_hub(ctx, None).await
 }
 
@@ -407,6 +434,17 @@ async fn run_wallet_hub(
             continue;
         }
         let cid = comp.data.custom_id.as_str();
+        let is_mutation = cid != w.back_id && cid != w.bag_id && cid != w.shop_id;
+        if is_mutation
+            && db::privacy::is_restricted_fail_closed(&state.pool, uid, "game_participation").await
+        {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to re-enable game features.",
+            );
+            continue;
+        }
         if cid == w.back_id {
             screen = HubScreen::Wallet;
         } else if cid == w.bag_id {
@@ -545,13 +583,17 @@ async fn run_wallet_hub(
 
         match rendered {
             Ok(components) => {
-                let _ = update_v2_component(
+                if update_v2_component(
                     ctx.http(),
                     &comp,
-                    components,
+                    components.clone(),
                     CreateAllowedMentions::new(),
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    edit_v2_deferred(ctx, components, CreateAllowedMentions::new()).await;
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to render wallet hub screen");

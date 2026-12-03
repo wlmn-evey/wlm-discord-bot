@@ -227,8 +227,13 @@ pub async fn purge(
     let has_filter =
         user.is_some() || only_bots || only_links || only_attachments || contains_needle.is_some();
 
+    let allow_pinned = include_pinned.unwrap_or(false);
     let channel_id = ctx.channel_id();
-    let fetch_limit = if has_filter { 100 } else { count };
+    let fetch_limit = if has_filter || !allow_pinned {
+        100
+    } else {
+        count
+    };
     let fetched = match channel_id
         .messages(ctx.http(), GetMessages::new().limit(fetch_limit))
         .await
@@ -245,7 +250,6 @@ pub async fn purge(
     };
 
     let cutoff_unix = (Utc::now() - Duration::days(14) + Duration::minutes(5)).timestamp();
-    let allow_pinned = include_pinned.unwrap_or(false);
     let target_limit = count as usize;
     let mut to_delete = Vec::new();
     let mut author_counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();

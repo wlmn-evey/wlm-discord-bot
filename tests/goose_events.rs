@@ -762,7 +762,10 @@ async fn goose_staff_dashboard_api_rbac_force_spawn_history_detail_arsenal_and_f
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
     let ended: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(ended["gazette"]["champion"]["member_id"], USER_A);
+    assert_eq!(
+        ended["gazette"]["champion"]["member_id"],
+        USER_A.to_string()
+    );
 
     let (st, body) = send_req(
         &app,
@@ -775,4 +778,219 @@ async fn goose_staff_dashboard_api_rbac_force_spawn_history_detail_arsenal_and_f
     assert_eq!(st, StatusCode::OK, "{body}");
     let after: Value = serde_json::from_str(&body).unwrap();
     assert!(after["active"].is_null());
+}
+
+#[tokio::test]
+async fn goose_hardening_recharge_dedup_scoping_atomic_settings_and_api_validation() {
+    let state = test_state().await;
+    let pool = state.pool.clone();
+    let app = build_router(state.clone());
+
+    // 1. Concurrent partial settings updates do not overwrite each other
+    let (res_a, res_b) = tokio::join!(
+        upsert_settings(
+            &pool,
+            GUILD_ID,
+            &UpdateGooseSettings {
+                enabled: None,
+                channel_id: None,
+                spawn_chance: Some(0.12),
+                base_duration_minutes: None,
+                max_duration_minutes: None,
+                feed_cooldown_seconds: None,
+                action_interval_min_minutes: None,
+                action_interval_max_minutes: None,
+                ammo_expiry_hours: None,
+                footprints_enabled: None,
+                new_member_bonus_enabled: None,
+            },
+        ),
+        upsert_settings(
+            &pool,
+            GUILD_ID,
+            &UpdateGooseSettings {
+                enabled: None,
+                channel_id: None,
+                spawn_chance: None,
+                base_duration_minutes: None,
+                max_duration_minutes: None,
+                feed_cooldown_seconds: None,
+                action_interval_min_minutes: None,
+                action_interval_max_minutes: None,
+                ammo_expiry_hours: None,
+                footprints_enabled: Some(false),
+                new_member_bonus_enabled: None,
+            },
+        ),
+    );
+    res_a.unwrap();
+    res_b.unwrap();
+    let merged = get_settings(&pool, GUILD_ID).await.unwrap();
+    assert!((merged.spawn_chance - 0.12).abs() < 1e-6);
+    assert!(!merged.footprints_enabled);
+
+    // 2. Infinite activity recharge fix: same 5 users within 15m cannot double-recharge
+    let t0 = Utc::now();
+    let rampage = create_rampage(
+        &pool,
+        GUILD_ID,
+        "Baron Rupert the Unreasonable",
+        USER_A,
+        GooseSpawnSource::TomatoThrow,
+        Some(CHANNEL_ID),
+        &merged,
+        t0,
+        0.5,
+    )
+    .await
+    .unwrap();
+
+    for i in 1..=4u64 {
+        assert!(
+            !record_activity_and_check_recharge(&pool, GUILD_ID, 700 + i, &merged, t0)
+                .await
+                .unwrap()
+                .recharged
+        );
+    }
+    assert!(
+        record_activity_and_check_recharge(&pool, GUILD_ID, 705, &merged, t0)
+            .await
+            .unwrap()
+            .recharged
+    );
+    // Same 5 users chatting 2 minutes later MUST NOT re-trigger recharge
+    for i in 1..=5u64 {
+        assert!(
+            !record_activity_and_check_recharge(
+                &pool,
+                GUILD_ID,
+                700 + i,
+                &merged,
+                t0 + Duration::minutes(2),
+            )
+            .await
+            .unwrap()
+            .recharged
+        );
+    }
+    // After 16 minutes of quiet (> 15m window), the same 5 users CAN trigger a fresh recharge
+    let t_later = t0 + Duration::minutes(18);
+    for i in 1..=4u64 {
+        assert!(
+            !record_activity_and_check_recharge(&pool, GUILD_ID, 700 + i, &merged, t_later)
+                .await
+                .unwrap()
+                .recharged
+        );
+    }
+    assert!(
+        record_activity_and_check_recharge(&pool, GUILD_ID, 705, &merged, t_later)
+            .await
+            .unwrap()
+            .recharged
+    );
+
+    // 3. New member bonus deduplicated per (rampage_id, member_id)
+    assert!(
+        apply_new_member_bonus(&pool, GUILD_ID, 999_001, &merged, t_later)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        apply_new_member_bonus(
+            &pool,
+            GUILD_ID,
+            999_001,
+            &merged,
+            t_later + Duration::seconds(10),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // 4. Cross-guild force_clear_stuck_rampage does not touch another guild's rampage
+    assert!(
+        force_clear_stuck_rampage(&pool, OTHER_GUILD_ID, rampage.id, t_later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(get_active_rampage(&pool, GUILD_ID).await.unwrap().is_some());
+
+    // 5. Basil-Only non-offensive ammo pool only grants non-offensive ammo
+    for _ in 0..10 {
+        let (ammo, _, _) = db::goose::grant_random_ammo_from_pool(
+            &pool,
+            GUILD_ID,
+            USER_B,
+            &GooseAmmoType::NON_OFFENSIVE,
+            Some(rampage.id),
+            72,
+            t_later,
+        )
+        .await
+        .unwrap();
+        assert!(!ammo.is_splat_offensive());
+    }
+
+    // 6. Malformed JSON on force-end & force-spawn returns 400 (never silently defaults!)
+    let admin_cookie =
+        create_signed_session_cookie(&state, "admin-goose-hard", ADMIN_ID, true, true, true).await;
+    let bad_end = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/goose/force-end")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{malformed-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_end.status(), StatusCode::BAD_REQUEST);
+    // Rampage MUST still be active after malformed force-end
+    assert!(get_active_rampage(&pool, GUILD_ID).await.unwrap().is_some());
+
+    // End cleanly, then verify malformed force-spawn -> 400 and offline channel_override -> 503
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/goose/force-end",
+        Some(&admin_cookie),
+        Some(serde_json::json!({ "post_gazette": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let bad_spawn = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/goose/force-spawn")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{bad-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_spawn.status(), StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_req(
+        &app,
+        Method::POST,
+        "/api/goose/force-spawn",
+        Some(&admin_cookie),
+        Some(serde_json::json!({ "channel_id": CHANNEL_ID.to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 }

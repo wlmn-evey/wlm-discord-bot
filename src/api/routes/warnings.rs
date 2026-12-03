@@ -9,7 +9,7 @@ use super::flags::format_staff_actor;
 use super::{default_true, internal_db_error};
 use crate::api::auth::{ApiError, ModeratorAuth};
 use crate::bot::moderation::{
-    ModLogCard, check_member_hierarchy_in_guild, resolve_item_button, send_mod_log_v2,
+    ModLogCard, check_member_hierarchy_in_guild_with_bot, resolve_item_button, send_mod_log_v2,
     send_warning_dm_v2,
 };
 use crate::db;
@@ -74,11 +74,10 @@ pub async fn create_warning(
     }
 
     let handle = state.discord_handle().await;
-    if handle.is_none() && state.config.discord_bot_token.is_some() && !staff.capabilities.is_admin
-    {
+    if handle.is_none() && state.config.discord_bot_token.is_some() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Discord bot is temporarily disconnected; role hierarchy cannot be verified right now.",
+            "Discord bot is temporarily disconnected; member status and role hierarchy cannot be verified right now.",
         ));
     }
 
@@ -87,26 +86,21 @@ pub async fn create_warning(
     {
         let target_user_id = UserId::new(uid_nz.get());
         let guild_id = GuildId::new(gid);
-        let cached_member = handle
-            .cache
-            .guild(guild_id)
-            .and_then(|guild| guild.members.get(&target_user_id).cloned());
-        let resolved_member = match cached_member {
-            Some(m) => Some(m),
-            None => match guild_id.member(&handle.http, target_user_id).await {
-                Ok(m) => Some(m),
-                Err(serenity::Error::Http(ref e))
-                    if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-                {
-                    None
-                }
-                Err(_) => {
-                    return Err(ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Could not verify target member role hierarchy with Discord; please try again.",
-                    ));
-                }
-            },
+        let bot_id = handle.cache.current_user().id;
+        // Fetch live member state from Discord HTTP so warnings never rely on stale cached roles.
+        let resolved_member = match guild_id.member(&handle.http, target_user_id).await {
+            Ok(m) => Some(m),
+            Err(serenity::Error::Http(ref e))
+                if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                None
+            }
+            Err(_) => {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Could not verify target member role hierarchy with Discord; please try again.",
+                ));
+            }
         };
         if let Some(target_member) = resolved_member {
             if target_member.user.bot() {
@@ -116,8 +110,9 @@ pub async fn create_warning(
                 ));
             }
             let hierarchy_check = handle.cache.guild(guild_id).map(|guild| {
-                check_member_hierarchy_in_guild(
+                check_member_hierarchy_in_guild_with_bot(
                     &guild,
+                    bot_id,
                     UserId::new(staff_uid),
                     &target_member,
                     &state.config.bot_owner_ids,
@@ -153,7 +148,7 @@ pub async fn create_warning(
             .await
             .unwrap_or((1, 1));
 
-    let _ = db::moderation::record_action(
+    let case_id = db::moderation::record_action(
         &state.pool,
         gid,
         &format!("warn_{}", flag_type.as_str()),
@@ -162,7 +157,8 @@ pub async fn create_warning(
         staff_uid,
         &safe_reason,
     )
-    .await;
+    .await
+    .ok();
 
     let mut dm_sent = false;
     if let Some(handle) = handle {
@@ -182,6 +178,7 @@ pub async fn create_warning(
                 &guild_name,
                 flag_type,
                 &safe_reason,
+                case_id,
             )
             .await;
         }

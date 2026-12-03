@@ -9,8 +9,10 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
-import { actionBadgeClasses, humanizeAction } from '../../utils/format';
+import { actionBadgeClasses, formatNumber, humanizeAction } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
+import ConfirmDialog from '../ConfirmDialog';
+import { useModalEscape } from '../modalStack';
 
 const APPEAL_BADGES = {
   pending: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
@@ -23,6 +25,9 @@ export function AppealsQueueTab({
   appealsData,
   statusFilter,
   onStatusFilterChange,
+  offset = 0,
+  setOffset,
+  pageSize = 50,
   currentUserId,
   onOpenDossier,
   onInspectCase,
@@ -36,6 +41,8 @@ export function AppealsQueueTab({
   const [dmUser, setDmUser] = useState(true);
   const [busy, setBusy] = useState(false);
 
+  useModalEscape(Boolean(activeAppeal), () => setActiveAppeal(null), busy);
+
   const openResolve = (appeal) => {
     setActiveAppeal(appeal);
     setDecision('overturned');
@@ -46,7 +53,7 @@ export function AppealsQueueTab({
 
   const handleResolve = async (e) => {
     e.preventDefault();
-    if (!activeAppeal || !decisionReason.trim()) return;
+    if (!activeAppeal || !decisionReason.trim() || busy) return;
     setBusy(true);
     try {
       const res = await apiFetch(`/api/moderation/appeals/${activeAppeal.id}/resolve`, {
@@ -64,7 +71,7 @@ export function AppealsQueueTab({
         }.`
       );
       setActiveAppeal(null);
-      onResolved?.();
+      await onResolved?.();
     } catch (err) {
       toast.error(err.message || 'Could not resolve appeal.');
     } finally {
@@ -204,13 +211,50 @@ export function AppealsQueueTab({
         )}
       </div>
 
+      {appealsData && setOffset && (offset > 0 || (appealsData.total ?? 0) > pageSize) && (
+        <div className="flex items-center justify-between text-xs text-gray-400">
+          <span>
+            {(appealsData.total ?? 0) === 0
+              ? 'No matching appeals'
+              : `Showing ${Math.min(offset + 1, appealsData.total)} to ${Math.min(
+                  offset + pageSize,
+                  appealsData.total
+                )} of ${formatNumber(appealsData.total)}`}
+          </span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={offset === 0}
+              onClick={() => setOffset((o) => Math.max(0, o - pageSize))}
+              className="px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-white disabled:opacity-40"
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              disabled={offset + pageSize >= (appealsData.total ?? 0)}
+              onClick={() => setOffset((o) => o + pageSize)}
+              className="px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-white disabled:opacity-40"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      )}
+
       {activeAppeal && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
+          aria-label={`Review Appeal #${activeAppeal.id}`}
         >
-          <div className="bg-gray-800 border border-gray-700 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+            onClick={() => !busy && setActiveAppeal(null)}
+            aria-hidden="true"
+          />
+          <div className="relative z-10 bg-gray-800 border border-gray-700 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
             <div className="flex items-start justify-between gap-3">
               <h3 className="text-base font-bold text-white flex items-center gap-2">
                 <ScaleIcon className="h-5 w-5 text-indigo-400" />
@@ -218,8 +262,10 @@ export function AppealsQueueTab({
               </h3>
               <button
                 type="button"
-                onClick={() => setActiveAppeal(null)}
-                className="text-gray-400 hover:text-white p-1"
+                disabled={busy}
+                onClick={() => !busy && setActiveAppeal(null)}
+                aria-label="Close appeal review dialog"
+                className="text-gray-400 hover:text-white p-1 disabled:opacity-50"
               >
                 <XMarkIcon className="h-5 w-5" />
               </button>
@@ -289,8 +335,9 @@ export function AppealsQueueTab({
                 <div className="flex justify-end gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => setActiveAppeal(null)}
-                    className="rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2 text-xs font-semibold text-gray-100"
+                    disabled={busy}
+                    onClick={() => !busy && setActiveAppeal(null)}
+                    className="rounded-lg bg-gray-700 hover:bg-gray-600 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-gray-100"
                   >
                     Cancel
                   </button>
@@ -314,15 +361,19 @@ export function AppealsQueueTab({
 export function TempBansTab({ tempBans, onOpenDossier, onInspectCase, onLifted }) {
   const toast = useToast();
   const [busyId, setBusyId] = useState(null);
+  const [liftTarget, setLiftTarget] = useState(null);
 
-  const handleLiftEarly = async (tb) => {
+  const handleLiftEarly = async () => {
+    if (!liftTarget || busyId) return;
+    const tb = liftTarget;
     setBusyId(tb.user_id);
     try {
       const res = await apiFetch(`/api/moderation/temp-bans/${encodeURIComponent(tb.user_id)}`, {
         method: 'DELETE',
       });
       toast.success(`Lifted temporary ban for ${tb.user_name} (${res.discord_status}).`);
-      onLifted?.();
+      setLiftTarget(null);
+      await onLifted?.();
     } catch (err) {
       toast.error(err.message || 'Could not lift temporary ban.');
     } finally {
@@ -331,69 +382,82 @@ export function TempBansTab({ tempBans, onOpenDossier, onInspectCase, onLifted }
   };
 
   return (
-    <div className="rounded-xl bg-gray-800 border border-gray-700 overflow-x-auto">
-      {(tempBans || []).length === 0 ? (
-        <div className="p-8 text-center text-sm text-gray-400">
-          No active temporary bans right now. Use <code>/ban duration_hours:...</code> or the Member Dossier Ban form to schedule an auto-expiring ban.
-        </div>
-      ) : (
-        <table className="w-full text-left text-sm">
-          <thead className="bg-gray-900/70 text-xs uppercase tracking-wider text-gray-400 border-b border-gray-700">
-            <tr>
-              <th className="py-3 px-4">User</th>
-              <th className="py-3 px-4">Reason</th>
-              <th className="py-3 px-4">Issued By</th>
-              <th className="py-3 px-4">Auto-Unbans</th>
-              <th className="py-3 px-4 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-700/70">
-            {tempBans.map((tb) => (
-              <tr key={tb.id} className="hover:bg-gray-700/40">
-                <td className="py-3 px-4 whitespace-nowrap">
-                  <button
-                    type="button"
-                    onClick={() => onOpenDossier(tb.user_id, tb.user_name)}
-                    className="text-indigo-300 hover:underline font-medium text-xs"
-                  >
-                    {tb.user_name}
-                  </button>
-                  {tb.case_id && (
+    <>
+      <div className="rounded-xl bg-gray-800 border border-gray-700 overflow-x-auto">
+        {(tempBans || []).length === 0 ? (
+          <div className="p-8 text-center text-sm text-gray-400">
+            No active temporary bans right now. Use <code>/ban duration_hours:...</code> or the Member Dossier Ban form to schedule an auto-expiring ban.
+          </div>
+        ) : (
+          <table className="w-full text-left text-sm">
+            <thead className="bg-gray-900/70 text-xs uppercase tracking-wider text-gray-400 border-b border-gray-700">
+              <tr>
+                <th className="py-3 px-4">User</th>
+                <th className="py-3 px-4">Reason</th>
+                <th className="py-3 px-4">Issued By</th>
+                <th className="py-3 px-4">Auto-Unbans</th>
+                <th className="py-3 px-4 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-700/70">
+              {tempBans.map((tb) => (
+                <tr key={tb.id} className="hover:bg-gray-700/40">
+                  <td className="py-3 px-4 whitespace-nowrap">
                     <button
                       type="button"
-                      onClick={() => onInspectCase(tb.case_id)}
-                      className="block text-[11px] text-gray-400 hover:text-indigo-300"
+                      onClick={() => onOpenDossier(tb.user_id, tb.user_name)}
+                      className="text-indigo-300 hover:underline font-medium text-xs"
                     >
-                      Case #{tb.case_id}
+                      {tb.user_name}
                     </button>
-                  )}
-                </td>
-                <td className="py-3 px-4 text-xs text-gray-300 max-w-md">{tb.reason}</td>
-                <td className="py-3 px-4 text-xs text-gray-400 whitespace-nowrap">
-                  {tb.moderator_name}
-                </td>
-                <td className="py-3 px-4 text-xs text-amber-300 whitespace-nowrap">
-                  <span className="inline-flex items-center gap-1">
-                    <ClockIcon className="h-3.5 w-3.5" />
-                    <TimeDisplay value={tb.expires_at} mode="local" />
-                  </span>
-                </td>
-                <td className="py-3 px-4 text-right whitespace-nowrap">
-                  <button
-                    type="button"
-                    disabled={busyId === tb.user_id}
-                    onClick={() => handleLiftEarly(tb)}
-                    className="rounded-lg bg-emerald-600/80 hover:bg-emerald-600 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white"
-                  >
-                    {busyId === tb.user_id ? 'Lifting...' : 'Unban Early'}
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-    </div>
+                    {tb.case_id && (
+                      <button
+                        type="button"
+                        onClick={() => onInspectCase(tb.case_id)}
+                        className="block text-[11px] text-gray-400 hover:text-indigo-300"
+                      >
+                        Case #{tb.case_id}
+                      </button>
+                    )}
+                  </td>
+                  <td className="py-3 px-4 text-xs text-gray-300 max-w-md">{tb.reason}</td>
+                  <td className="py-3 px-4 text-xs text-gray-400 whitespace-nowrap">
+                    {tb.moderator_name}
+                  </td>
+                  <td className="py-3 px-4 text-xs text-amber-300 whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1">
+                      <ClockIcon className="h-3.5 w-3.5" />
+                      <TimeDisplay value={tb.expires_at} mode="local" />
+                    </span>
+                  </td>
+                  <td className="py-3 px-4 text-right whitespace-nowrap">
+                    <button
+                      type="button"
+                      disabled={Boolean(busyId)}
+                      onClick={() => setLiftTarget(tb)}
+                      className="rounded-lg bg-emerald-600/80 hover:bg-emerald-600 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white"
+                    >
+                      {busyId === tb.user_id ? 'Lifting...' : 'Unban Early'}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={Boolean(liftTarget)}
+        variant="warning"
+        title={`Lift temporary ban for ${liftTarget?.user_name}?`}
+        description="This immediately unbans this user in Discord before their scheduled expiration and records the early unban in the moderation log."
+        confirmLabel="Unban Early"
+        busy={Boolean(busyId)}
+        onConfirm={handleLiftEarly}
+        onCancel={() => setLiftTarget(null)}
+      />
+    </>
   );
 }
 
@@ -410,6 +474,9 @@ export function TemplatesTab({ templates, onChanged }) {
   const toast = useToast();
   const [form, setForm] = useState(EMPTY_TEMPLATE);
   const [busy, setBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+
+  const isTimedAction = (action) => action === 'timeout' || action === 'tempban';
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -420,9 +487,10 @@ export function TemplatesTab({ templates, onChanged }) {
         action: form.action,
         track: form.track,
         reason: form.reason.trim(),
-        default_duration_minutes: form.default_duration_minutes
-          ? Number(form.default_duration_minutes)
-          : null,
+        default_duration_minutes:
+          isTimedAction(form.action) && form.default_duration_minutes
+            ? Number(form.default_duration_minutes)
+            : null,
       };
       if (form.id) {
         await apiFetch(`/api/moderation/templates/${form.id}`, {
@@ -438,7 +506,7 @@ export function TemplatesTab({ templates, onChanged }) {
         toast.success(`Created template "${payload.name}".`);
       }
       setForm(EMPTY_TEMPLATE);
-      onChanged?.();
+      await onChanged?.();
     } catch (err) {
       toast.error(err.message || 'Could not save template.');
     } finally {
@@ -446,13 +514,16 @@ export function TemplatesTab({ templates, onChanged }) {
     }
   };
 
-  const handleDelete = async (tpl) => {
+  const handleDelete = async () => {
+    if (!deleteTarget || busy) return;
+    const tpl = deleteTarget;
     setBusy(true);
     try {
       await apiFetch(`/api/moderation/templates/${tpl.id}`, { method: 'DELETE' });
       toast.success(`Deleted template "${tpl.name}".`);
       if (form.id === tpl.id) setForm(EMPTY_TEMPLATE);
-      onChanged?.();
+      setDeleteTarget(null);
+      await onChanged?.();
     } catch (err) {
       toast.error(err.message || 'Could not delete template.');
     } finally {
@@ -461,162 +532,188 @@ export function TemplatesTab({ templates, onChanged }) {
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-      <form
-        onSubmit={handleSubmit}
-        className="lg:col-span-2 bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3.5 h-fit"
-      >
-        <h3 className="text-sm font-semibold text-white flex items-center gap-1.5">
-          <PlusIcon className="h-4 w-4 text-indigo-400" />
-          {form.id ? `Edit Template #${form.id}` : 'New Moderation Reason Template'}
-        </h3>
-        <div>
-          <label className="block text-xs font-medium text-gray-300 mb-1">Template Name</label>
-          <input
-            type="text"
-            required
-            maxLength={80}
-            value={form.name}
-            onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
-            placeholder="e.g. Off-topic spam reminder"
-            className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
-          />
-        </div>
-        <div className="grid grid-cols-2 gap-3">
+    <>
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+        <form
+          onSubmit={handleSubmit}
+          className="lg:col-span-2 bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3.5 h-fit"
+        >
+          <h3 className="text-sm font-semibold text-white flex items-center gap-1.5">
+            <PlusIcon className="h-4 w-4 text-indigo-400" />
+            {form.id ? `Edit Template #${form.id}` : 'New Moderation Reason Template'}
+          </h3>
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">Action</label>
-            <select
-              value={form.action}
-              onChange={(e) => setForm((p) => ({ ...p, action: e.target.value }))}
-              className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
-            >
-              <option value="warn_yellow">Yellow Warning</option>
-              <option value="warn_red">Red Warning</option>
-              <option value="timeout">Timeout</option>
-              <option value="kick">Kick</option>
-              <option value="ban">Permanent Ban</option>
-              <option value="tempban">Temporary Ban</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">Escalation Track</label>
-            <select
-              value={form.track}
-              onChange={(e) => setForm((p) => ({ ...p, track: e.target.value }))}
-              className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
-            >
-              <option value="conduct">Conduct (180d)</option>
-              <option value="content">Content (90d)</option>
-            </select>
-          </div>
-        </div>
-        {(form.action === 'timeout' || form.action === 'tempban') && (
-          <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
-              Default Duration (minutes, optional)
-            </label>
+            <label className="block text-xs font-medium text-gray-300 mb-1">Template Name</label>
             <input
-              type="number"
-              min={1}
-              max={525600}
-              value={form.default_duration_minutes}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, default_duration_minutes: e.target.value }))
-              }
-              placeholder="e.g. 60 for 1h, 1440 for 1d"
+              type="text"
+              required
+              maxLength={80}
+              value={form.name}
+              onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+              placeholder="e.g. Off-topic spam reminder"
               className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
             />
           </div>
-        )}
-        <div>
-          <label className="block text-xs font-medium text-gray-300 mb-1">Canned Reason Text</label>
-          <textarea
-            rows={3}
-            required
-            maxLength={450}
-            value={form.reason}
-            onChange={(e) => setForm((p) => ({ ...p, reason: e.target.value }))}
-            placeholder="Consistent, calm explanation shown in mod-log and member DMs..."
-            className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
-          />
-        </div>
-        <div className="flex gap-2">
-          <button
-            type="submit"
-            disabled={busy}
-            className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
-          >
-            {busy ? 'Saving...' : form.id ? 'Update Template' : 'Create Template'}
-          </button>
-          {form.id && (
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-gray-300 mb-1">Action</label>
+              <select
+                value={form.action}
+                onChange={(e) => {
+                  const nextAction = e.target.value;
+                  setForm((p) => ({
+                    ...p,
+                    action: nextAction,
+                    default_duration_minutes: isTimedAction(nextAction)
+                      ? p.default_duration_minutes
+                      : '',
+                  }));
+                }}
+                className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
+              >
+                <option value="warn_yellow">Yellow Warning</option>
+                <option value="warn_red">Red Warning</option>
+                <option value="timeout">Timeout</option>
+                <option value="kick">Kick</option>
+                <option value="ban">Permanent Ban</option>
+                <option value="tempban">Temporary Ban</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-gray-300 mb-1">Escalation Track</label>
+              <select
+                value={form.track}
+                onChange={(e) => setForm((p) => ({ ...p, track: e.target.value }))}
+                className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
+              >
+                <option value="conduct">Conduct (180d)</option>
+                <option value="content">Content (90d)</option>
+              </select>
+            </div>
+          </div>
+          {isTimedAction(form.action) && (
+            <div>
+              <label className="block text-xs font-medium text-gray-300 mb-1">
+                Default Duration (minutes, optional)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={525600}
+                value={form.default_duration_minutes}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, default_duration_minutes: e.target.value }))
+                }
+                placeholder="e.g. 60 for 1h, 1440 for 1d"
+                className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+              />
+            </div>
+          )}
+          <div>
+            <label className="block text-xs font-medium text-gray-300 mb-1">Canned Reason Text</label>
+            <textarea
+              rows={3}
+              required
+              maxLength={450}
+              value={form.reason}
+              onChange={(e) => setForm((p) => ({ ...p, reason: e.target.value }))}
+              placeholder="Consistent, calm explanation shown in mod-log and member DMs..."
+              className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+            />
+          </div>
+          <div className="flex gap-2">
             <button
-              type="button"
-              onClick={() => setForm(EMPTY_TEMPLATE)}
-              className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-2 text-xs font-semibold text-gray-100"
+              type="submit"
+              disabled={busy}
+              className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
             >
-              Cancel Edit
+              {busy ? 'Saving...' : form.id ? 'Update Template' : 'Create Template'}
             </button>
+            {form.id && (
+              <button
+                type="button"
+                onClick={() => setForm(EMPTY_TEMPLATE)}
+                className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-2 text-xs font-semibold text-gray-100"
+              >
+                Cancel Edit
+              </button>
+            )}
+          </div>
+        </form>
+
+        <div className="lg:col-span-3 bg-gray-800 border border-gray-700 rounded-xl divide-y divide-gray-700/70">
+          {(templates || []).length === 0 ? (
+            <p className="p-8 text-center text-sm text-gray-400">
+              No reason templates saved yet. Create reusable templates to keep warnings, timeouts, and bans consistent across staff.
+            </p>
+          ) : (
+            templates.map((tpl) => (
+              <div key={tpl.id} className="p-4 flex items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-semibold text-white">{tpl.name}</p>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${actionBadgeClasses(tpl.action)}`}
+                    >
+                      {humanizeAction(tpl.action)}
+                    </span>
+                    <span className="text-[11px] text-gray-400 capitalize">{tpl.track} track</span>
+                    {tpl.default_duration_minutes != null && (
+                      <span className="text-[11px] text-indigo-300">
+                        {tpl.default_duration_minutes}m default
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-300 break-words">{tpl.reason}</p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForm({
+                        id: tpl.id,
+                        name: tpl.name,
+                        action: tpl.action,
+                        track: tpl.track,
+                        reason: tpl.reason,
+                        default_duration_minutes: isTimedAction(tpl.action)
+                          ? tpl.default_duration_minutes ?? ''
+                          : '',
+                      })
+                    }
+                    className="p-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-200"
+                    title="Edit template"
+                    aria-label={`Edit template ${tpl.name}`}
+                  >
+                    <PencilSquareIcon className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setDeleteTarget(tpl)}
+                    className="p-1.5 rounded-lg bg-rose-900/50 hover:bg-rose-800/70 text-rose-200 disabled:opacity-50"
+                    title="Delete template"
+                    aria-label={`Delete template ${tpl.name}`}
+                  >
+                    <TrashIcon className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            ))
           )}
         </div>
-      </form>
-
-      <div className="lg:col-span-3 bg-gray-800 border border-gray-700 rounded-xl divide-y divide-gray-700/70">
-        {(templates || []).length === 0 ? (
-          <p className="p-8 text-center text-sm text-gray-400">
-            No reason templates saved yet. Create reusable templates to keep warnings, timeouts, and bans consistent across staff.
-          </p>
-        ) : (
-          templates.map((tpl) => (
-            <div key={tpl.id} className="p-4 flex items-start justify-between gap-3">
-              <div className="space-y-1 min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-sm font-semibold text-white">{tpl.name}</p>
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${actionBadgeClasses(tpl.action)}`}
-                  >
-                    {humanizeAction(tpl.action)}
-                  </span>
-                  <span className="text-[11px] text-gray-400 capitalize">{tpl.track} track</span>
-                  {tpl.default_duration_minutes != null && (
-                    <span className="text-[11px] text-indigo-300">
-                      {tpl.default_duration_minutes}m default
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs text-gray-300 break-words">{tpl.reason}</p>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setForm({
-                      id: tpl.id,
-                      name: tpl.name,
-                      action: tpl.action,
-                      track: tpl.track,
-                      reason: tpl.reason,
-                      default_duration_minutes: tpl.default_duration_minutes ?? '',
-                    })
-                  }
-                  className="p-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-200"
-                  title="Edit template"
-                >
-                  <PencilSquareIcon className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => handleDelete(tpl)}
-                  className="p-1.5 rounded-lg bg-rose-900/50 hover:bg-rose-800/70 text-rose-200"
-                  title="Delete template"
-                >
-                  <TrashIcon className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-          ))
-        )}
       </div>
-    </div>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        variant="danger"
+        title={`Delete template "${deleteTarget?.name}"?`}
+        description="This permanently removes this moderation reason template. Existing cases that used it will not be affected."
+        confirmLabel="Delete Template"
+        busy={busy}
+        onConfirm={handleDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
+    </>
   );
 }

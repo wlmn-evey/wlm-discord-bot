@@ -14,6 +14,9 @@ import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
+import { useModalEscape } from '../components/modalStack';
+
+const PAGE_SIZE = 50;
 
 const STATUS_BADGES = {
   pending: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
@@ -34,8 +37,10 @@ export default function PrivacyAdmin() {
   const [statusFilter, setStatusFilter] = useState('');
   const [dsrs, setDsrs] = useState([]);
   const [dsrTotal, setDsrTotal] = useState(0);
+  const [dsrOffset, setDsrOffset] = useState(0);
   const [archive, setArchive] = useState([]);
   const [archiveTotal, setArchiveTotal] = useState(0);
+  const [archiveOffset, setArchiveOffset] = useState(0);
   const [settings, setSettings] = useState(null);
   const [settingsForm, setSettingsForm] = useState({
     public_dsr_url: '',
@@ -50,21 +55,47 @@ export default function PrivacyAdmin() {
   const [statusDraft, setStatusDraft] = useState('pending');
   const [erasurePreview, setErasurePreview] = useState(null);
   const [confirmExecute, setConfirmExecute] = useState(false);
+  const [confirmRetention, setConfirmRetention] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  const closeDsrModal = useCallback(() => {
+    if (busy) return;
+    setSelectedDsr(null);
+    setErasurePreview(null);
+  }, [busy]);
+
+  useModalEscape(Boolean(selectedDsr), closeDsrModal, busy);
+
   const loadDsrs = useCallback(async () => {
-    const params = new URLSearchParams({ limit: '50', offset: '0' });
+    const params = new URLSearchParams({
+      limit: String(PAGE_SIZE),
+      offset: String(dsrOffset),
+    });
     if (statusFilter) params.set('status', statusFilter);
     const res = await apiFetch(`/api/admin/privacy/dsrs?${params.toString()}`);
+    const total = res.total || 0;
+    if (dsrOffset > 0 && dsrOffset >= total) {
+      const clamped = total > 0 ? Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE : 0;
+      setDsrOffset(clamped);
+      return;
+    }
     setDsrs(res.requests || []);
-    setDsrTotal(res.total || 0);
-  }, [statusFilter]);
+    setDsrTotal(total);
+  }, [statusFilter, dsrOffset]);
 
   const loadArchive = useCallback(async () => {
-    const res = await apiFetch('/api/admin/privacy/dsr-archive?limit=50&offset=0');
+    const res = await apiFetch(
+      `/api/admin/privacy/dsr-archive?limit=${PAGE_SIZE}&offset=${archiveOffset}`
+    );
+    const total = res.total || 0;
+    if (archiveOffset > 0 && archiveOffset >= total) {
+      const clamped = total > 0 ? Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE : 0;
+      setArchiveOffset(clamped);
+      return;
+    }
     setArchive(res.entries || []);
-    setArchiveTotal(res.total || 0);
-  }, []);
+    setArchiveTotal(total);
+  }, [archiveOffset]);
 
   const loadSettings = useCallback(async () => {
     const cfg = await apiFetch('/api/admin/privacy/settings');
@@ -92,6 +123,13 @@ export default function PrivacyAdmin() {
   useEffect(() => {
     refreshCurrent();
   }, [refreshCurrent]);
+
+  // Preload Compliance Archive count on initial mount so the tab badge is accurate before switching tabs.
+  useEffect(() => {
+    apiFetch('/api/admin/privacy/dsr-archive?limit=1&offset=0')
+      .then((res) => setArchiveTotal(res.total || 0))
+      .catch(() => {});
+  }, []);
 
   const openDsrDetail = async (id) => {
     setBusy(true);
@@ -180,12 +218,12 @@ export default function PrivacyAdmin() {
 
   const handleExecuteErasure = async () => {
     if (!selectedDsr) return;
-    setConfirmExecute(false);
     setBusy(true);
     try {
       const res = await apiFetch(`/api/admin/privacy/dsrs/${selectedDsr.id}/execute?confirm=true`, {
         method: 'POST',
       });
+      setConfirmExecute(false);
       toast.success(
         `Erasure completed for DSR #${selectedDsr.id} (${res.summary.total_deleted} deleted, ${res.summary.total_anonymized} anonymized).`
       );
@@ -224,14 +262,19 @@ export default function PrivacyAdmin() {
     setBusy(true);
     try {
       const report = await apiFetch('/api/admin/privacy/retention/run', { method: 'POST' });
+      setConfirmRetention(false);
       setRetentionReport(report);
       toast.success('Retention cleanup sweep finished.');
+      await Promise.all([loadDsrs().catch(() => {}), loadArchive().catch(() => {})]);
     } catch (err) {
       toast.error(err.message || 'Retention sweep failed.');
     } finally {
       setBusy(false);
     }
   };
+
+  const isCompletedErasure =
+    selectedDsr?.request_type === 'erasure' && selectedDsr?.status === 'completed';
 
   return (
     <PageGuideLayout
@@ -241,7 +284,7 @@ export default function PrivacyAdmin() {
     >
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-800 pb-3">
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2" role="tablist">
             {[
               { id: 'dsrs', label: `Data Requests (${dsrTotal})`, icon: ShieldCheckIcon },
               { id: 'archive', label: `Compliance Archive (${archiveTotal})`, icon: ArchiveBoxIcon },
@@ -250,6 +293,8 @@ export default function PrivacyAdmin() {
               <button
                 key={item.id}
                 type="button"
+                role="tab"
+                aria-selected={tab === item.id}
                 onClick={() => setTab(item.id)}
                 className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
                   tab === item.id
@@ -280,14 +325,17 @@ export default function PrivacyAdmin() {
                 <button
                   key={st || 'all'}
                   type="button"
-                  onClick={() => setStatusFilter(st)}
+                  onClick={() => {
+                    setStatusFilter(st);
+                    setDsrOffset(0);
+                  }}
                   className={`rounded-full px-3 py-1 text-xs font-semibold border transition ${
                     statusFilter === st
                       ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200'
                       : 'bg-gray-800 border-gray-700 text-gray-300 hover:text-white'
                   }`}
                 >
-                  {st ? st.replace('_', ' ') : 'All Statuses'}
+                  {st ? st.replace(/_/g, ' ') : 'All Statuses'}
                 </button>
               ))}
             </div>
@@ -307,7 +355,13 @@ export default function PrivacyAdmin() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-700/70">
-                    {dsrs.length === 0 ? (
+                    {loading && dsrs.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-10 text-center text-gray-400">
+                          Loading data requests…
+                        </td>
+                      </tr>
+                    ) : dsrs.length === 0 ? (
                       <tr>
                         <td colSpan={7} className="px-4 py-10 text-center text-gray-400">
                           No data requests found for this filter.
@@ -342,7 +396,7 @@ export default function PrivacyAdmin() {
                                 STATUS_BADGES[r.status] || 'bg-gray-700 text-gray-200 border-gray-600'
                               }`}
                             >
-                              {r.status.replace('_', ' ')}
+                              {r.status.replace(/_/g, ' ')}
                             </span>
                           </td>
                           <td className="px-4 py-3 text-xs text-gray-400">
@@ -363,6 +417,31 @@ export default function PrivacyAdmin() {
                   </tbody>
                 </table>
               </div>
+              {dsrTotal > PAGE_SIZE && (
+                <div className="flex items-center justify-between px-4 py-3 bg-gray-900/50 border-t border-gray-700 text-xs text-gray-400">
+                  <span>
+                    Showing {dsrOffset + 1}–{Math.min(dsrOffset + PAGE_SIZE, dsrTotal)} of {dsrTotal}
+                  </span>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={dsrOffset === 0 || loading}
+                      onClick={() => setDsrOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      disabled={dsrOffset + PAGE_SIZE >= dsrTotal || loading}
+                      onClick={() => setDsrOffset((o) => o + PAGE_SIZE)}
+                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -386,7 +465,13 @@ export default function PrivacyAdmin() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-700/70">
-                    {archive.length === 0 ? (
+                    {loading && archive.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="px-4 py-10 text-center text-gray-400">
+                          Loading archived compliance entries…
+                        </td>
+                      </tr>
+                    ) : archive.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="px-4 py-10 text-center text-gray-400">
                           No archived compliance entries yet.
@@ -413,6 +498,32 @@ export default function PrivacyAdmin() {
                   </tbody>
                 </table>
               </div>
+              {archiveTotal > PAGE_SIZE && (
+                <div className="flex items-center justify-between px-4 py-3 bg-gray-900/50 border-t border-gray-700 text-xs text-gray-400">
+                  <span>
+                    Showing {archiveOffset + 1}–{Math.min(archiveOffset + PAGE_SIZE, archiveTotal)} of{' '}
+                    {archiveTotal}
+                  </span>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={archiveOffset === 0 || loading}
+                      onClick={() => setArchiveOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      disabled={archiveOffset + PAGE_SIZE >= archiveTotal || loading}
+                      onClick={() => setArchiveOffset((o) => o + PAGE_SIZE)}
+                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -495,7 +606,7 @@ export default function PrivacyAdmin() {
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleRunRetention}
+                onClick={() => setConfirmRetention(true)}
                 className="rounded-lg bg-amber-600/80 hover:bg-amber-600 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-white transition"
               >
                 {busy ? 'Running Sweep...' : 'Run Retention Sweep Now'}
@@ -521,11 +632,15 @@ export default function PrivacyAdmin() {
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="privacy-dsr-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeDsrModal();
+          }}
         >
           <div className="bg-gray-800 border border-gray-700 rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5 shadow-2xl">
             <div className="flex items-start justify-between gap-4">
               <div>
-                <h2 className="text-lg font-bold text-white">
+                <h2 id="privacy-dsr-modal-title" className="text-lg font-bold text-white">
                   Data Request #{selectedDsr.id} · {selectedDsr.request_type_label}
                 </h2>
                 <p className="text-xs text-gray-400 font-mono mt-0.5">
@@ -535,11 +650,9 @@ export default function PrivacyAdmin() {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setSelectedDsr(null);
-                  setErasurePreview(null);
-                }}
-                className="text-gray-400 hover:text-white p-1"
+                disabled={busy}
+                onClick={closeDsrModal}
+                className="text-gray-400 hover:text-white p-1 disabled:opacity-40"
                 aria-label="Close modal"
               >
                 <XMarkIcon className="h-5 w-5" />
@@ -661,6 +774,11 @@ export default function PrivacyAdmin() {
 
             {/* Status & Admin Notes */}
             <div className="space-y-3 border-t border-gray-700 pt-4">
+              {isCompletedErasure && (
+                <div className="rounded-lg bg-emerald-950/40 border border-emerald-700/50 px-3.5 py-2.5 text-xs text-emerald-200">
+                  This erasure request has been finalized via the Execute Erasure workflow and is now read-only.
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-gray-300 mb-1">Status</label>
@@ -672,7 +790,7 @@ export default function PrivacyAdmin() {
                   >
                     <option value="pending">Pending</option>
                     <option value="in_progress">In Progress</option>
-                    {selectedDsr.request_type !== 'erasure' && (
+                    {(selectedDsr.request_type !== 'erasure' || selectedDsr.status === 'completed') && (
                       <option value="completed">Completed</option>
                     )}
                     <option value="rejected">Rejected</option>
@@ -686,26 +804,30 @@ export default function PrivacyAdmin() {
                 <textarea
                   rows={3}
                   value={noteDraft}
+                  disabled={isCompletedErasure}
                   onChange={(e) => setNoteDraft(e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
+                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white disabled:opacity-60"
                 />
               </div>
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setSelectedDsr(null)}
-                  className="rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2 text-xs font-semibold text-gray-100"
+                  disabled={busy}
+                  onClick={closeDsrModal}
+                  className="rounded-lg bg-gray-700 hover:bg-gray-600 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-gray-100"
                 >
                   Close
                 </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleSaveDsr}
-                  className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white"
-                >
-                  Save Changes
-                </button>
+                {!isCompletedErasure && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleSaveDsr}
+                    className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white"
+                  >
+                    Save Changes
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -719,8 +841,25 @@ export default function PrivacyAdmin() {
         description="This permanently deletes the member's progression, games, votes, and sessions, redacts/anonymizes their community posts, and marks this DSR completed. This cannot be undone."
         confirmLabel="Execute Erasure"
         cancelLabel="Cancel"
+        busy={busy}
         onConfirm={handleExecuteErasure}
-        onCancel={() => setConfirmExecute(false)}
+        onCancel={() => {
+          if (!busy) setConfirmExecute(false);
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmRetention}
+        variant="warning"
+        title="Run Retention Cleanup Sweep Now?"
+        description="This archives finalized data requests past the archive window, anonymizes old lifted opt-outs and revoked consents, and prunes expired sessions and old SAM history rows."
+        confirmLabel="Run Sweep"
+        cancelLabel="Cancel"
+        busy={busy}
+        onConfirm={handleRunRetention}
+        onCancel={() => {
+          if (!busy) setConfirmRetention(false);
+        }}
       />
     </PageGuideLayout>
   );

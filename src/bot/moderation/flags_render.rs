@@ -193,6 +193,9 @@ pub(super) async fn render_flags_card<'a>(
     };
 
     let mut chips = Vec::new();
+    if let Some(sev) = filter.severity {
+        chips.push(format!("Severity: {}", sev.to_uppercase()));
+    }
     if let Some(sc) = filter.scope {
         chips.push(if sc == "user" {
             "Member warnings only".to_string()
@@ -234,6 +237,10 @@ pub(super) async fn render_flags_card<'a>(
                 .default_selection(cur_key == "resolved_all"),
             CreateSelectMenuOption::new("📋 All Flags & Warnings", "all_all")
                 .default_selection(cur_key == "all_all"),
+            CreateSelectMenuOption::new("🚨 All Red Only", "all_red")
+                .default_selection(cur_key == "all_red"),
+            CreateSelectMenuOption::new("🟨 All Yellow Only", "all_yellow")
+                .default_selection(cur_key == "all_yellow"),
         ];
         children.push(divider());
         children.push(select_row(

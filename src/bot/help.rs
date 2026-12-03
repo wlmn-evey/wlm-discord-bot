@@ -40,6 +40,8 @@ const STAFF_MOD_COMMANDS: &[&str] = &[
     "sam-history",
 ];
 const ADMIN_COMMANDS: &[&str] = &[
+    "promote",
+    "tomato-admin",
     "sam-update",
     "sam-exclude",
     "sam-digest",
@@ -142,13 +144,14 @@ fn can_view_command(name: &str, p: &CallerPerms) -> bool {
     if OWNER_ONLY_COMMANDS.contains(&name) {
         return p.is_owner;
     }
-    if name == "setup-waiting-room" {
+    if name == "setup-waiting-room" || name == "role" {
         return p.can_manage_roles;
     }
     if ADMIN_COMMANDS.contains(&name) {
         return p.is_admin;
     }
     match name {
+        "locks" => return p.is_mod || p.can_manage_channels,
         "slowmode" => return p.can_manage_channels,
         "lock" | "unlock" => return p.can_manage_channels && (p.can_manage_roles || p.is_mod),
         "purge" => return p.can_manage_messages,
@@ -162,6 +165,16 @@ fn can_view_command(name: &str, p: &CallerPerms) -> bool {
     }
     if WELCOME_WAGON_COMMANDS.contains(&name) {
         return p.is_ww;
+    }
+    true
+}
+
+fn can_view_subcommand(cmd_name: &str, sub_name: &str, p: &CallerPerms) -> bool {
+    if !can_view_command(cmd_name, p) {
+        return false;
+    }
+    if cmd_name == "role" && matches!(sub_name, "move" | "organize") {
+        return p.is_admin;
     }
     true
 }
@@ -182,6 +195,9 @@ async fn autocomplete_help_commands<'a>(
             cmd.description.as_deref().unwrap_or(""),
         )];
         for sub in &cmd.subcommands {
+            if !can_view_subcommand(&cmd.name, &sub.name, &perms) {
+                continue;
+            }
             entries.push((
                 format!("{} {}", cmd.name, sub.name),
                 sub.description.as_deref().unwrap_or(""),
@@ -309,8 +325,11 @@ fn render_help_hub<'a>(
             if perms.can_manage_channels {
                 lines.push("• `/slowmode` · Set channel or thread slowmode");
                 if perms.can_manage_roles || perms.is_mod {
-                    lines.push("• `/lock` · `/unlock` · `/locks` · Lock channels or threads (with optional auto-unlock timers)");
+                    lines.push("• `/lock` · `/unlock` · Lock channels or threads (with optional auto-unlock timers)");
                 }
+            }
+            if perms.is_mod || perms.can_manage_channels {
+                lines.push("• `/locks` · View and unlock active channel or thread locks");
             }
             if perms.can_manage_messages {
                 lines.push("• `/purge` · Bulk-delete messages (with user, bot, link, attachment, and text filters)");
@@ -324,10 +343,16 @@ fn render_help_hub<'a>(
         "admin" => {
             let mut lines = Vec::new();
             if perms.can_manage_roles {
-                lines.push("• `/role add|remove|hierarchy|move|organize` · Manage member roles, inspect hierarchy/ties, and reorder roles");
+                if perms.is_admin {
+                    lines.push("• `/role add|remove|hierarchy|move|organize` · Manage member roles, inspect hierarchy/ties, and reorder roles");
+                } else {
+                    lines.push("• `/role add|remove|hierarchy` · Manage member roles and inspect server role hierarchy");
+                }
                 lines.push("• `/setup-waiting-room [channel]` · Post the waiting room pronoun panel");
             }
             if perms.is_admin {
+                lines.push("• `/promote @member @role` · Promote a member to a staff or community role");
+                lines.push("• `/tomato-admin` · Manage Tomato Game coins, items, and player settings");
                 lines.push("• `/setup-qa-panel [channel]` · Post the permanent Community Q&A Hub panel");
                 lines.push("• `/setup-suggestion-panel [channel]` · Post the permanent Suggestion Box panel");
                 lines.push("• `/setup-ask-mod-panel [channel]` · Post the permanent Ask a Mod panel");
@@ -335,7 +360,7 @@ fn render_help_hub<'a>(
                 lines.push("• `/sam-digest` · Configure automated daily, weekly, or alert-only SAM digests");
                 lines.push("• `/sam-exclude add|remove|list` · Manage channels and categories excluded from SAM");
                 lines.push("• `/xp add|set|set-level|reset` · Adjust, jump, or safely reset someone's server XP");
-                lines.push("• `/xp exclude|settings|rewards` · Manage no-XP channels, level-up channel, and milestone role rewards");
+                lines.push("• `/xp exclude|settings|rewards|reward-add|reward-remove` · Manage no-XP channels, level-up channel, and milestone role rewards");
             }
             if perms.is_owner {
                 lines.push("• `/sync` · Refresh slash commands in this server");
@@ -360,16 +385,21 @@ fn render_help_hub<'a>(
             }
             if perms.has_mod_category() {
                 sections.push(
-                    "**🛡️ Moderation & SAM:** `/dossier` · `/flags` · `/warn` · `/yellow` · `/red` · `/modlogs` · `/sam-report` (+ channel & removal tools)".into(),
+                    "**🛡️ Moderation & SAM:** `/dossier` · `/flags` · `/warn` · `/yellow` · `/red` · `/modlogs` · `/locks` · `/sam-report` (+ channel & removal tools)".into(),
                 );
             }
             if perms.has_admin_category() {
                 let mut ops = Vec::new();
                 if perms.can_manage_roles {
+                    ops.push("`/role`");
                     ops.push("`/setup-waiting-room`");
                 }
                 if perms.is_admin {
+                    ops.push("`/promote`");
+                    ops.push("`/tomato-admin`");
+                    ops.push("`/setup-*-panel`");
                     ops.push("`/sam-update`");
+                    ops.push("`/sam-digest`");
                     ops.push("`/sam-exclude`");
                     ops.push("`/xp`");
                 }
@@ -476,6 +506,15 @@ pub async fn help(
             .subcommands
             .iter()
             .find(|s| format!("{} {}", cmd.name, s.name).to_lowercase() == needle);
+        if let Some(sub) = matched_sub
+            && !can_view_subcommand(&cmd.name, &sub.name, &perms)
+        {
+            ctx.say(format!(
+                "Couldn't find a command matching `/{needle}`. Run `/help` to see what's available."
+            ))
+            .await?;
+            return Ok(());
+        }
 
         let (title, desc, params_list, subs_list) = match matched_sub {
             Some(sub) => (
@@ -512,8 +551,12 @@ pub async fn help(
             children.push(text(format!("**Parameters**\n{params}")));
         }
 
-        if !subs_list.is_empty() {
-            let subs = subs_list
+        let visible_subs: Vec<_> = subs_list
+            .iter()
+            .filter(|s| can_view_subcommand(&cmd.name, &s.name, &perms))
+            .collect();
+        if !visible_subs.is_empty() {
+            let subs = visible_subs
                 .iter()
                 .map(|s| {
                     let d = s.description.as_deref().unwrap_or("").trim();

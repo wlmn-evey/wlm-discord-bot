@@ -4,6 +4,7 @@ import { apiFetch } from '../api';
 import { useToast } from '../context/ToastContext';
 import TimeDisplay from './TimeDisplay';
 import ConfirmDialog from './ConfirmDialog';
+import { useModalEscape } from './modalStack';
 
 function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
   const toast = useToast();
@@ -11,6 +12,8 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState(null);
   const [confirmAll, setConfirmAll] = useState(false);
+
+  const isBusy = Boolean(busyId);
 
   const loadSessions = useCallback(async () => {
     try {
@@ -28,16 +31,10 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
     if (open) loadSessions();
   }, [open, loadSessions]);
 
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !confirmAll) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, confirmAll, onClose]);
+  useModalEscape(open, onClose, isBusy);
 
   const handleRevoke = async (publicId) => {
+    if (isBusy) return;
     try {
       setBusyId(publicId);
       await apiFetch(`/api/auth/sessions/${encodeURIComponent(publicId)}`, { method: 'DELETE' });
@@ -51,6 +48,7 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
   };
 
   const handleSignOutAll = async () => {
+    if (isBusy) return;
     try {
       setBusyId('all');
       await apiFetch('/api/auth/logout-all', { method: 'POST', suppressUnauthorized: true });
@@ -74,7 +72,11 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
         aria-modal="true"
         aria-labelledby="my-sessions-title"
       >
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-xs" onClick={onClose} aria-hidden="true" />
+        <div
+          className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+          onClick={() => !isBusy && onClose()}
+          aria-hidden="true"
+        />
         <div className="relative z-10 w-full max-w-lg rounded-xl bg-gray-800 border border-gray-700 shadow-2xl overflow-hidden">
           <div className="flex items-center justify-between px-5 py-4 border-b border-gray-700">
             <div className="flex items-center gap-2.5">
@@ -90,8 +92,9 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
             </div>
             <button
               type="button"
-              onClick={onClose}
-              className="text-gray-400 hover:text-white p-1 rounded"
+              disabled={isBusy}
+              onClick={() => !isBusy && onClose()}
+              className="text-gray-400 hover:text-white p-1 rounded disabled:opacity-50"
               aria-label="Close sessions dialog"
             >
               <XMarkIcon className="h-5 w-5" />
@@ -130,7 +133,7 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
                   {!s.is_current && (
                     <button
                       type="button"
-                      disabled={busyId === s.session_id}
+                      disabled={isBusy}
                       onClick={() => handleRevoke(s.session_id)}
                       className="shrink-0 text-xs px-2.5 py-1.5 rounded bg-gray-700 hover:bg-red-700 text-gray-200 hover:text-white transition disabled:opacity-50"
                     >
@@ -146,15 +149,16 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
             <button
               type="button"
               onClick={() => setConfirmAll(true)}
-              disabled={busyId === 'all' || sessions.length === 0}
+              disabled={isBusy || sessions.length === 0}
               className="text-xs font-medium text-red-300 hover:text-red-200 disabled:opacity-40"
             >
               Sign out everywhere
             </button>
             <button
               type="button"
-              onClick={onClose}
-              className="px-4 py-1.5 rounded-lg text-sm bg-gray-700 hover:bg-gray-600 text-white"
+              disabled={isBusy}
+              onClick={() => !isBusy && onClose()}
+              className="px-4 py-1.5 rounded-lg text-sm bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-50"
             >
               Done
             </button>

@@ -1,24 +1,28 @@
 pub mod engine;
 
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    Color, CreateAllowedMentions, EditMember, GuildId, Member, Message, Timestamp, UserId,
+    Color, CreateAllowedMentions, EditMember, GuildId, Member, Message, Permissions, RoleId,
+    Timestamp, UserId,
 };
 use tracing::{info, warn};
 
+use crate::bot::moderation::role_guard::top_role_rank;
 use crate::bot::moderation::{
-    ModLogCard, is_staff_moderator, member_is_staff_moderator, resolve_dm_privacy_url,
-    send_mod_log_v2,
+    ModLogCard, clear_bot_ban_event, is_staff_moderator, mark_bot_ban_event,
+    member_is_staff_moderator, resolve_dm_privacy_url, send_mod_log_v2,
 };
 use crate::bot::ui::{
     container, divider, safe_v2_text, send_v2_deferred, text, v2_channel_message,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::automod::{self, EscalationTrackPreview};
+use crate::db::automod::{self, AutomodError, EscalationTrackPreview};
 use crate::serde_snowflake::truncate_chars;
 use crate::state::AppState;
 
@@ -26,18 +30,45 @@ use engine::{MessageEvalContext, RuleMatch, evaluate_rules};
 
 pub const JOB_RAID_MODE_EXPIRY: &str = "raid_mode_expiry";
 
+const RAID_ALERT_WINDOW: Duration = Duration::from_secs(10);
+const MAX_RAID_ALERT_BATCH: usize = 50;
+
+struct RaidAlertBatch {
+    last_sent_at: Instant,
+    flush_scheduled: bool,
+    pending_joins: Vec<(u64, i64)>,
+    expires_label: String,
+}
+
+static RAID_ALERT_TRACKER: OnceLock<DashMap<u64, RaidAlertBatch>> = OnceLock::new();
+
+fn automod_error_user_message(err: &AutomodError) -> String {
+    match err {
+        AutomodError::Validation(m) | AutomodError::NotFound(m) | AutomodError::Conflict(m) => {
+            m.clone()
+        }
+        AutomodError::Database(_) => {
+            "Something went wrong updating Raid Mode right now. Please try again in a moment."
+                .to_string()
+        }
+    }
+}
+
 fn format_discord_ts(iso: &str) -> String {
     DateTime::parse_from_rfc3339(iso)
         .map(|dt| format!("<t:{}:f> (<t:{}:R>)", dt.timestamp(), dt.timestamp()))
         .unwrap_or_else(|_| iso.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_automod_dm(
     http: &serenity::Http,
     user_id: UserId,
     guild_name: &str,
     hit: &RuleMatch,
     applied_summary: &str,
+    case_id: Option<i64>,
+    is_removal: bool,
     escalation: Option<&EscalationTrackPreview>,
     public_dsr_url: Option<&str>,
 ) -> bool {
@@ -48,10 +79,16 @@ async fn send_automod_dm(
             format!("🛡️ Automated Moderation Notice from {guild_name}"),
         )
     } else {
-        (Color::GOLD, format!("💬 Message Removed in {guild_name}"))
+        (
+            Color::GOLD,
+            format!("💬 Automated Filter Notice from {guild_name}"),
+        )
     };
 
     let mut body = format!("**Rule:** {}\n**Action:** {applied_summary}", hit.rule_name);
+    if let Some(cid) = case_id {
+        body.push_str(&format!("\n**Case ID:** `#{cid}`"));
+    }
     if let Some(esc) = escalation
         && let Some(ref next) = esc.next_tier
     {
@@ -61,7 +98,25 @@ async fn send_automod_dm(
         ));
     }
     if is_enforce {
-        body.push_str("\n\nIf you believe this was a mistake, you can request a staff review with `/appeal submit`.");
+        if is_removal {
+            if let Some(cid) = case_id {
+                body.push_str(&format!(
+                    "\n\nIf you believe this was a mistake, you can submit an appeal through the server's Member Appeals web portal referencing **Case #{cid}**."
+                ));
+            } else {
+                body.push_str(
+                    "\n\nIf you believe this was a mistake, you can submit an appeal through the server's Member Appeals web portal.",
+                );
+            }
+        } else if let Some(cid) = case_id {
+            body.push_str(&format!(
+                "\n\nIf you believe this was a mistake, you can request a staff review with `/appeal submit case_id:{cid}`."
+            ));
+        } else {
+            body.push_str(
+                "\n\nIf you believe this was a mistake, you can request a staff review with `/appeal submit`.",
+            );
+        }
     }
 
     let mut children = vec![
@@ -93,19 +148,200 @@ async fn send_automod_dm(
         .is_ok()
 }
 
+struct MemberEvalSnapshot {
+    is_staff: bool,
+    role_ids: Vec<u64>,
+    guild_name: String,
+    bot_can_act_on_target: bool,
+    parent_channel_id: Option<u64>,
+    category_id: Option<u64>,
+    member_cached: bool,
+}
+
+fn inspect_guild_member_snapshot(
+    ctx: &serenity::Context,
+    guild_id: GuildId,
+    msg: &Message,
+    state: &AppState,
+) -> MemberEvalSnapshot {
+    let bot_uid = ctx.cache.current_user().id;
+    let author_id = msg.author.id;
+    ctx.cache
+        .guild(guild_id)
+        .map(|g| {
+            let (parent_channel_id, category_id) = if let Some(thread) = g
+                .threads
+                .iter()
+                .find(|t| t.id.get() == msg.channel_id.get())
+            {
+                let parent = thread.parent_id;
+                let cat = g
+                    .viewable_channels
+                    .get(&parent)
+                    .and_then(|ch| ch.parent_id)
+                    .map(|c| c.get());
+                (Some(parent.get()), cat)
+            } else if let Some(ch) = g
+                .viewable_channels
+                .get(&serenity::ChannelId::new(msg.channel_id.get()))
+            {
+                (None, ch.parent_id.map(|c| c.get()))
+            } else {
+                (None, None)
+            };
+
+            let bot_top = g
+                .members
+                .get(&bot_uid)
+                .and_then(|bm| top_role_rank(&g, &bm.roles));
+
+            if let Some(member) = g.members.get(&author_id) {
+                let is_staff = g.owner_id == member.user.id
+                    || member_is_staff_moderator(&ctx.cache, guild_id, member, state);
+                let roles: Vec<u64> = member.roles.iter().map(|r| r.get()).collect();
+                let target_top = top_role_rank(&g, &member.roles);
+                let bot_above = g.owner_id != member.user.id
+                    && match (bot_top, target_top) {
+                        (Some(b), Some(t)) => b > t,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                MemberEvalSnapshot {
+                    is_staff,
+                    role_ids: roles,
+                    guild_name: g.name.to_string(),
+                    bot_can_act_on_target: bot_above,
+                    parent_channel_id,
+                    category_id,
+                    member_cached: true,
+                }
+            } else if let Some(ref partial) = msg.member {
+                // Fall back to the gateway's PartialMember payload when member cache missed.
+                let partial_roles: Vec<RoleId> = partial.roles.to_vec();
+                let role_ids: Vec<u64> = partial_roles.iter().map(|r| r.get()).collect();
+                let has_mod_role = role_ids
+                    .iter()
+                    .any(|rid| state.config.flag_moderator_role_ids.contains(rid));
+                let has_perm_mod = partial.permissions.is_some_and(|p| {
+                    p.administrator() || p.contains(Permissions::MODERATE_MEMBERS)
+                }) || partial_roles.iter().any(|rid| {
+                    g.roles.get(rid).is_some_and(|r| {
+                        r.permissions.administrator()
+                            || r.permissions.contains(Permissions::MODERATE_MEMBERS)
+                    })
+                });
+                let is_staff = g.owner_id == author_id || has_mod_role || has_perm_mod;
+                let target_top = top_role_rank(&g, &partial_roles);
+                let bot_above = g.owner_id != author_id
+                    && match (bot_top, target_top) {
+                        (Some(b), Some(t)) => b > t,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                MemberEvalSnapshot {
+                    is_staff,
+                    role_ids,
+                    guild_name: g.name.to_string(),
+                    bot_can_act_on_target: bot_above,
+                    parent_channel_id,
+                    category_id,
+                    member_cached: false,
+                }
+            } else {
+                MemberEvalSnapshot {
+                    is_staff: g.owner_id == author_id,
+                    role_ids: vec![],
+                    guild_name: g.name.to_string(),
+                    bot_can_act_on_target: false,
+                    parent_channel_id,
+                    category_id,
+                    member_cached: false,
+                }
+            }
+        })
+        .unwrap_or_else(|| MemberEvalSnapshot {
+            is_staff: false,
+            role_ids: vec![],
+            guild_name: "the server".to_string(),
+            bot_can_act_on_target: false,
+            parent_channel_id: None,
+            category_id: None,
+            member_cached: false,
+        })
+}
+
 /// Evaluate an incoming Discord guild message against enabled automod rules.
-/// Returns `true` if the message was deleted by a `soft` or `enforce` rule so downstream handlers
-/// (XP, activity) can skip it.
+/// Returns `true` if a `soft` or `enforce` rule matched so downstream handlers (XP, activity) skip it.
 pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState) -> bool {
+    evaluate_and_enforce_message(ctx, msg, state, false).await
+}
+
+/// Evaluate an edited Discord guild message against content-based automod rules
+/// (`keyword`, `regex`, `link_filter`, `mention_limit`).
+pub async fn on_message_update(ctx: &serenity::Context, msg: &Message, state: &AppState) -> bool {
+    evaluate_and_enforce_message(ctx, msg, state, true).await
+}
+
+/// Pure guild-resolution guard ensuring private DMs (`msg_guild_id == None`) are never
+/// evaluated as guild messages by Automod.
+fn resolve_automod_guild_id_from_parts(
+    msg_guild_id: Option<GuildId>,
+    configured_guild_id: Option<u64>,
+    is_edit: bool,
+    has_member_payload: bool,
+    channel_in_configured_guild: bool,
+) -> Option<GuildId> {
+    let cfg_gid = configured_guild_id?;
+    match msg_guild_id {
+        Some(gid) if gid.get() == cfg_gid => Some(gid),
+        Some(_) => None,
+        // Discord always sets `guild_id` on guild MESSAGE_CREATE and omits it on DMs.
+        None if !is_edit => None,
+        // Partial MESSAGE_UPDATE payloads may omit `guild_id`; only accept when `msg.member`
+        // or the guild cache confirms the channel belongs to the configured guild.
+        None if has_member_payload || channel_in_configured_guild => Some(GuildId::new(cfg_gid)),
+        None => None,
+    }
+}
+
+fn resolve_automod_guild_id(
+    ctx: &serenity::Context,
+    msg: &Message,
+    state: &AppState,
+    is_edit: bool,
+) -> Option<GuildId> {
+    let channel_in_configured_guild = if is_edit && msg.guild_id.is_none() {
+        state.config.guild_id.is_some_and(|cfg_gid| {
+            ctx.cache.guild(GuildId::new(cfg_gid)).is_some_and(|g| {
+                g.viewable_channels
+                    .contains_key(&serenity::ChannelId::new(msg.channel_id.get()))
+                    || g.threads.iter().any(|t| t.id.get() == msg.channel_id.get())
+            })
+        })
+    } else {
+        false
+    };
+    resolve_automod_guild_id_from_parts(
+        msg.guild_id,
+        state.config.guild_id,
+        is_edit,
+        msg.member.is_some(),
+        channel_in_configured_guild,
+    )
+}
+
+async fn evaluate_and_enforce_message(
+    ctx: &serenity::Context,
+    msg: &Message,
+    state: &AppState,
+    is_edit: bool,
+) -> bool {
     if msg.author.bot() {
         return false;
     }
-    let Some(guild_id) = msg.guild_id else {
+    let Some(guild_id) = resolve_automod_guild_id(ctx, msg, state, is_edit) else {
         return false;
     };
-    if state.config.guild_id != Some(guild_id.get()) {
-        return false;
-    }
 
     let gid = guild_id.get();
     let uid = msg.author.id.get();
@@ -114,56 +350,52 @@ pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState
     if state.config.bot_owner_ids.contains(&uid) {
         return false;
     }
-    let (is_staff, role_ids, guild_name, bot_can_act_on_target) = ctx
-        .cache
-        .guild(guild_id)
-        .map(|g| {
-            let bot_uid = ctx.cache.current_user().id;
-            let member = g.members.get(&msg.author.id);
-            let staff = member.is_some_and(|m| {
-                g.owner_id == m.user.id || member_is_staff_moderator(&ctx.cache, guild_id, m, state)
-            });
-            let roles: Vec<u64> = member
-                .map(|m| m.roles.iter().map(|r| r.get()).collect())
-                .unwrap_or_default();
-            let bot_above = match (g.members.get(&bot_uid), member) {
-                (Some(bm), Some(tm)) if g.owner_id != tm.user.id => {
-                    let bot_top = bm
-                        .roles
-                        .iter()
-                        .filter_map(|r| g.roles.get(r).map(|role| role.position))
-                        .max()
-                        .unwrap_or(-1);
-                    let target_top = tm
-                        .roles
-                        .iter()
-                        .filter_map(|r| g.roles.get(r).map(|role| role.position))
-                        .max()
-                        .unwrap_or(-1);
-                    bot_top > target_top
-                }
-                _ => false,
-            };
-            (staff, roles, g.name.to_string(), bot_above)
-        })
-        .unwrap_or((false, vec![], "the server".to_string(), false));
 
-    if is_staff {
+    let mut snap = inspect_guild_member_snapshot(ctx, guild_id, msg, state);
+    if snap.is_staff {
         return false;
     }
 
-    let rules = match automod::list_enabled_rules(&state.pool, gid).await {
+    let mut rules = match automod::list_enabled_rules(&state.pool, gid).await {
         Ok(r) if !r.is_empty() => r,
         _ => return false,
     };
-
-    let has_spam_rule = rules.iter().any(|r| r.rule_type == "spam_rate");
-    let spam_counter = |window_secs: u64| -> usize {
-        if has_spam_rule {
-            state.record_automod_spam_sample(gid, uid, window_secs)
-        } else {
-            1
+    if is_edit {
+        // Message edits evaluate content rules only (never spam_rate).
+        rules.retain(|r| {
+            matches!(
+                r.rule_type.as_str(),
+                "keyword" | "regex" | "link_filter" | "mention_limit"
+            )
+        });
+        if rules.is_empty() {
+            return false;
         }
+    }
+
+    // Record at most ONE spam sample per incoming message before rule evaluation so multiple
+    // `spam_rate` rules never multi-count the same message.
+    let has_spam_rule = !is_edit && rules.iter().any(|r| r.rule_type == "spam_rate");
+    let spam_timestamps: Vec<Instant> = if has_spam_rule {
+        let _ = state.record_automod_spam_sample(gid, uid, 300);
+        state
+            .automod_spam_windows
+            .get(&(gid, uid))
+            .map(|entry| entry.iter().copied().collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let eval_now = Instant::now();
+    let spam_counter = |window_secs: u64| -> usize {
+        if !has_spam_rule {
+            return 1;
+        }
+        let window = Duration::from_secs(window_secs.clamp(1, 300));
+        spam_timestamps
+            .iter()
+            .filter(|t| eval_now.saturating_duration_since(**t) <= window)
+            .count()
     };
 
     let mention_count = (msg.mentions.len() as usize)
@@ -174,7 +406,9 @@ pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState
             raw_content: &msg.content,
             mention_count,
             channel_id: Some(msg.channel_id.get()),
-            role_ids: &role_ids,
+            parent_channel_id: snap.parent_channel_id,
+            category_id: snap.category_id,
+            role_ids: &snap.role_ids,
             spam_window_counts: &spam_counter,
         };
         let (_norm, hits) = evaluate_rules(&rules, &eval_ctx);
@@ -184,13 +418,54 @@ pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState
         return false;
     };
 
+    // On member cache miss, fetch live member state before enforcing so staff / exempt-role
+    // members are never hit by mistake and bot hierarchy is verified accurately.
+    if !snap.member_cached
+        && let Ok(live_member) = guild_id.member(&ctx.http, msg.author.id).await
+    {
+        let bot_uid = ctx.cache.current_user().id;
+        let (live_staff, live_roles, live_bot_above) = ctx
+            .cache
+            .guild(guild_id)
+            .map(|g| {
+                let is_staff = g.owner_id == live_member.user.id
+                    || member_is_staff_moderator(&ctx.cache, guild_id, &live_member, state);
+                let roles: Vec<u64> = live_member.roles.iter().map(|r| r.get()).collect();
+                let bot_top = g
+                    .members
+                    .get(&bot_uid)
+                    .and_then(|bm| top_role_rank(&g, &bm.roles));
+                let target_top = top_role_rank(&g, &live_member.roles);
+                let bot_above = g.owner_id != live_member.user.id
+                    && match (bot_top, target_top) {
+                        (Some(b), Some(t)) => b > t,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                (is_staff, roles, bot_above)
+            })
+            .unwrap_or((false, vec![], false));
+        if live_staff {
+            return false;
+        }
+        if let Some(matched_rule) = rules.iter().find(|r| r.id == hit.rule_id) {
+            let exempt_roles = matched_rule.parsed_exempt_roles();
+            if !exempt_roles.is_empty() && live_roles.iter().any(|r| exempt_roles.contains(r)) {
+                return false;
+            }
+        }
+        snap.role_ids = live_roles;
+        snap.bot_can_act_on_target = live_bot_above;
+    }
+
     let _ = automod::record_rule_hit(&state.pool, hit.rule_id).await;
     let snippet = truncate_chars(msg.content.trim(), 300);
+    let source_tag = if is_edit { " (edited message)" } else { "" };
 
     match hit.tier.as_str() {
         "shadow" => {
             let card = ModLogCard::new(
-                format!("👁️ Automod Shadow Hit · {}", hit.rule_name),
+                format!("👁️ Automod Shadow Hit · {}{source_tag}", hit.rule_name),
                 Color::from_rgb(148, 163, 184),
             )
             .field("Member", format!("<@{uid}> (`{uid}`)"))
@@ -219,18 +494,25 @@ pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState
                 )
                 .await
                 .is_ok();
+            let dm_action_text = if deleted {
+                "Message deleted (soft reminder — no formal moderation strike recorded)"
+            } else {
+                "Flagged by automated filter (soft reminder — no formal moderation strike recorded)"
+            };
             let dm_ok = send_automod_dm(
                 &ctx.http,
                 msg.author.id,
-                &guild_name,
+                &snap.guild_name,
                 &hit,
-                "Message deleted (soft reminder — no formal moderation strike recorded)",
+                dm_action_text,
+                None,
+                false,
                 None,
                 None,
             )
             .await;
             let card = ModLogCard::new(
-                format!("🧹 Automod Soft Action · {}", hit.rule_name),
+                format!("🧹 Automod Soft Action · {}{source_tag}", hit.rule_name),
                 Color::GOLD,
             )
             .field("Member", format!("<@{uid}> (`{uid}`)"))
@@ -253,10 +535,12 @@ pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState
                 },
             );
             send_mod_log_v2(&ctx.http, state, guild_id, card).await;
-            deleted
+            true
         }
         _ => {
-            // `enforce` tier: delete message, record case, apply Discord action (fail-closed hierarchy), DM with escalation info
+            // `enforce` tier: delete message, verify hierarchy & execute Discord action honestly,
+            // DM BEFORE kick/ban so Discord does not reject with 50007, and record only the
+            // action that actually took effect so escalation weights stay accurate.
             let deleted = msg
                 .delete(
                     &ctx.http,
@@ -264,37 +548,68 @@ pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState
                 )
                 .await
                 .is_ok();
-            let log_action = match hit.action.as_str() {
+            let del_prefix = if deleted {
+                "Message deleted"
+            } else {
+                "Message delete failed"
+            };
+            let requested_action = match hit.action.as_str() {
                 "timeout" => "timeout",
                 "kick" => "kick",
                 "ban" => "ban",
                 _ => "warn_yellow",
             };
-            let audit_reason = format!("Automod [{}]: {}", hit.rule_name, hit.matched_detail);
-            let case_id = db::moderation::record_case(
-                &state.pool,
-                gid,
-                log_action,
-                Some(uid),
-                Some(msg.channel_id.get()),
-                0,
-                &audit_reason,
-                &hit.track,
-                db::moderation::default_severity_weight(log_action),
-                hit.action_duration_minutes,
-            )
-            .await
-            .ok();
+            let audit_reason = format!(
+                "Automod [{}]{source_tag}: {}",
+                hit.rule_name, hit.matched_detail
+            );
+            let privacy_url = resolve_dm_privacy_url(state, gid).await;
 
-            let applied_summary = if !bot_can_act_on_target && log_action != "warn_yellow" {
-                "Message deleted & case logged (skipped Discord punishment due to role hierarchy)"
-                    .to_string()
+            let (case_id, applied_summary, dm_ok) = if !snap.bot_can_act_on_target
+                && requested_action != "warn_yellow"
+            {
+                let cid = db::moderation::record_case(
+                    &state.pool,
+                    gid,
+                    "warn_yellow",
+                    Some(uid),
+                    Some(msg.channel_id.get()),
+                    0,
+                    &format!("{audit_reason} (skipped {requested_action}: role hierarchy)"),
+                    &hit.track,
+                    db::moderation::default_severity_weight("warn_yellow"),
+                    None,
+                )
+                .await
+                .ok();
+                let summary = format!(
+                    "{del_prefix} & formal warning recorded (skipped Discord {requested_action} due to role hierarchy)"
+                );
+                let escalation =
+                    automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
+                        .await
+                        .ok();
+                let dm_ok = send_automod_dm(
+                    &ctx.http,
+                    msg.author.id,
+                    &snap.guild_name,
+                    &hit,
+                    &summary,
+                    cid,
+                    false,
+                    escalation.as_ref(),
+                    privacy_url.as_deref(),
+                )
+                .await;
+                (cid, summary, dm_ok)
             } else {
-                match log_action {
+                match requested_action {
                     "timeout" => {
                         let mins = hit.action_duration_minutes.unwrap_or(10).clamp(1, 40_320);
                         let until = Utc::now() + chrono::Duration::minutes(mins);
-                        if let Ok(ts) = Timestamp::from_unix_timestamp(until.timestamp()) {
+                        let timeout_ok = if let Ok(ts) =
+                            Timestamp::from_unix_timestamp(until.timestamp())
+                        {
                             match guild_id
                                 .edit_member(
                                     &ctx.http,
@@ -305,59 +620,258 @@ pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState
                                 )
                                 .await
                             {
-                                Ok(_) => {
-                                    format!("Message deleted & timed out for {mins} minute(s)")
-                                }
+                                Ok(_) => true,
                                 Err(err) => {
                                     warn!(user_id = uid, error = %err, "Automod timeout failed");
-                                    "Message deleted & case logged (timeout API failed)".to_string()
+                                    false
                                 }
                             }
                         } else {
-                            "Message deleted & case logged".to_string()
-                        }
+                            false
+                        };
+                        let (actual_action, dur_opt, summary) = if timeout_ok {
+                            (
+                                "timeout",
+                                Some(mins),
+                                format!("{del_prefix} & timed out for {mins} minute(s)"),
+                            )
+                        } else {
+                            (
+                                "warn_yellow",
+                                None,
+                                format!("{del_prefix} & warning logged (timeout API failed)"),
+                            )
+                        };
+                        let cid = db::moderation::record_case(
+                            &state.pool,
+                            gid,
+                            actual_action,
+                            Some(uid),
+                            Some(msg.channel_id.get()),
+                            0,
+                            &audit_reason,
+                            &hit.track,
+                            db::moderation::default_severity_weight(actual_action),
+                            dur_opt,
+                        )
+                        .await
+                        .ok();
+                        let escalation =
+                            automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
+                                .await
+                                .ok();
+                        let dm_ok = send_automod_dm(
+                            &ctx.http,
+                            msg.author.id,
+                            &snap.guild_name,
+                            &hit,
+                            &summary,
+                            cid,
+                            false,
+                            escalation.as_ref(),
+                            privacy_url.as_deref(),
+                        )
+                        .await;
+                        (cid, summary, dm_ok)
                     }
-                    "kick" => match guild_id
-                        .kick(&ctx.http, msg.author.id, Some(&audit_reason))
+                    "kick" => {
+                        let reserved_cid = db::moderation::reserve_case_id(&state.pool).await.ok();
+                        let pre_escalation =
+                            automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
+                                .await
+                                .ok();
+                        let dm_summary = format!("{del_prefix} & kicked from the server");
+                        // Send DM BEFORE kicking so Discord shares a guild and delivers the notice.
+                        let dm_ok = send_automod_dm(
+                            &ctx.http,
+                            msg.author.id,
+                            &snap.guild_name,
+                            &hit,
+                            &dm_summary,
+                            reserved_cid,
+                            true,
+                            pre_escalation.as_ref(),
+                            privacy_url.as_deref(),
+                        )
+                        .await;
+                        let kicked = match guild_id
+                            .kick(&ctx.http, msg.author.id, Some(&audit_reason))
+                            .await
+                        {
+                            Ok(()) => true,
+                            Err(err) => {
+                                warn!(user_id = uid, error = %err, "Automod kick failed");
+                                false
+                            }
+                        };
+                        let (actual_action, summary) = if kicked {
+                            ("kick", dm_summary)
+                        } else {
+                            (
+                                "warn_yellow",
+                                format!("{del_prefix} & warning logged (kick API failed)"),
+                            )
+                        };
+                        let cid = match reserved_cid {
+                            Some(id) => db::moderation::record_case_with_id(
+                                &state.pool,
+                                id,
+                                gid,
+                                actual_action,
+                                Some(uid),
+                                Some(msg.channel_id.get()),
+                                0,
+                                &audit_reason,
+                                &hit.track,
+                                db::moderation::default_severity_weight(actual_action),
+                                None,
+                            )
+                            .await
+                            .ok(),
+                            None => db::moderation::record_case(
+                                &state.pool,
+                                gid,
+                                actual_action,
+                                Some(uid),
+                                Some(msg.channel_id.get()),
+                                0,
+                                &audit_reason,
+                                &hit.track,
+                                db::moderation::default_severity_weight(actual_action),
+                                None,
+                            )
+                            .await
+                            .ok(),
+                        };
+                        (cid, summary, dm_ok)
+                    }
+                    "ban" => {
+                        let reserved_cid = db::moderation::reserve_case_id(&state.pool).await.ok();
+                        let pre_escalation =
+                            automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
+                                .await
+                                .ok();
+                        let dm_summary = format!("{del_prefix} & banned from the server");
+                        // Send DM BEFORE banning so Discord shares a guild and delivers the notice.
+                        let dm_ok = send_automod_dm(
+                            &ctx.http,
+                            msg.author.id,
+                            &snap.guild_name,
+                            &hit,
+                            &dm_summary,
+                            reserved_cid,
+                            true,
+                            pre_escalation.as_ref(),
+                            privacy_url.as_deref(),
+                        )
+                        .await;
+                        mark_bot_ban_event(state, gid, uid, true);
+                        let banned = match guild_id
+                            .ban(&ctx.http, msg.author.id, 0, Some(&audit_reason))
+                            .await
+                        {
+                            Ok(()) => {
+                                let _ =
+                                    db::sessions::revoke_all_user_sessions(&state.pool, uid).await;
+                                let _ = db::moderation_cases::mark_temp_ban_lifted(
+                                    &state.pool,
+                                    gid,
+                                    uid,
+                                    "Superseded by permanent automod ban",
+                                )
+                                .await;
+                                true
+                            }
+                            Err(err) => {
+                                clear_bot_ban_event(state, gid, uid, true);
+                                warn!(user_id = uid, error = %err, "Automod ban failed");
+                                false
+                            }
+                        };
+                        let (actual_action, summary) = if banned {
+                            ("ban", dm_summary)
+                        } else {
+                            (
+                                "warn_yellow",
+                                format!("{del_prefix} & warning logged (ban API failed)"),
+                            )
+                        };
+                        let cid = match reserved_cid {
+                            Some(id) => db::moderation::record_case_with_id(
+                                &state.pool,
+                                id,
+                                gid,
+                                actual_action,
+                                Some(uid),
+                                Some(msg.channel_id.get()),
+                                0,
+                                &audit_reason,
+                                &hit.track,
+                                db::moderation::default_severity_weight(actual_action),
+                                None,
+                            )
+                            .await
+                            .ok(),
+                            None => db::moderation::record_case(
+                                &state.pool,
+                                gid,
+                                actual_action,
+                                Some(uid),
+                                Some(msg.channel_id.get()),
+                                0,
+                                &audit_reason,
+                                &hit.track,
+                                db::moderation::default_severity_weight(actual_action),
+                                None,
+                            )
+                            .await
+                            .ok(),
+                        };
+                        (cid, summary, dm_ok)
+                    }
+                    _ => {
+                        let cid = db::moderation::record_case(
+                            &state.pool,
+                            gid,
+                            "warn_yellow",
+                            Some(uid),
+                            Some(msg.channel_id.get()),
+                            0,
+                            &audit_reason,
+                            &hit.track,
+                            db::moderation::default_severity_weight("warn_yellow"),
+                            None,
+                        )
                         .await
-                    {
-                        Ok(()) => "Message deleted & kicked from the server".to_string(),
-                        Err(err) => {
-                            warn!(user_id = uid, error = %err, "Automod kick failed");
-                            "Message deleted & case logged (kick API failed)".to_string()
-                        }
-                    },
-                    "ban" => match guild_id
-                        .ban(&ctx.http, msg.author.id, 0, Some(&audit_reason))
-                        .await
-                    {
-                        Ok(()) => "Message deleted & banned from the server".to_string(),
-                        Err(err) => {
-                            warn!(user_id = uid, error = %err, "Automod ban failed");
-                            "Message deleted & case logged (ban API failed)".to_string()
-                        }
-                    },
-                    _ => "Message deleted & formal warning recorded".to_string(),
+                        .ok();
+                        let summary = format!("{del_prefix} & formal warning recorded");
+                        let escalation =
+                            automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
+                                .await
+                                .ok();
+                        let dm_ok = send_automod_dm(
+                            &ctx.http,
+                            msg.author.id,
+                            &snap.guild_name,
+                            &hit,
+                            &summary,
+                            cid,
+                            false,
+                            escalation.as_ref(),
+                            privacy_url.as_deref(),
+                        )
+                        .await;
+                        (cid, summary, dm_ok)
+                    }
                 }
             };
 
             let escalation = automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
                 .await
                 .ok();
-            let privacy_url = resolve_dm_privacy_url(state, gid).await;
-            let dm_ok = send_automod_dm(
-                &ctx.http,
-                msg.author.id,
-                &guild_name,
-                &hit,
-                &applied_summary,
-                escalation.as_ref(),
-                privacy_url.as_deref(),
-            )
-            .await;
 
             let mut card = ModLogCard::new(
-                format!("🚨 Automod Enforced · {}", hit.rule_name),
+                format!("🚨 Automod Enforced · {}{source_tag}", hit.rule_name),
                 Color::DARK_RED,
             )
             .field("Member", format!("<@{uid}> (`{uid}`)"))
@@ -386,12 +900,54 @@ pub async fn on_message(ctx: &serenity::Context, msg: &Message, state: &AppState
                 },
             );
             send_mod_log_v2(&ctx.http, state, guild_id, card).await;
-            deleted
+            true
         }
     }
 }
 
-/// Post a `#mod-log` join alert when a member joins while Raid Mode is active.
+async fn send_raid_join_batch_card(
+    http: &Arc<serenity::Http>,
+    state: &AppState,
+    guild_id: GuildId,
+    joins: &[(u64, i64)],
+    expires_label: &str,
+) {
+    if joins.is_empty() {
+        return;
+    }
+    if joins.len() == 1 {
+        let (uid, created_unix) = joins[0];
+        let card = ModLogCard::new("🚨 Raid Mode Join Alert", Color::DARK_RED)
+            .field("Member", format!("<@{uid}> (`{uid}`)"))
+            .field(
+                "Account Created",
+                format!("<t:{created_unix}:f> (<t:{created_unix}:R>)"),
+            )
+            .field("Raid Mode Expires", expires_label);
+        send_mod_log_v2(http, state, guild_id, card).await;
+        return;
+    }
+    let mut lines: Vec<String> = joins
+        .iter()
+        .take(15)
+        .map(|(uid, created_unix)| format!("• <@{uid}> (`{uid}`) — created <t:{created_unix}:R>"))
+        .collect();
+    if joins.len() > 15 {
+        lines.push(format!(
+            "…and {} more join(s) in this window",
+            joins.len() - 15
+        ));
+    }
+    let card = ModLogCard::new(
+        format!("🚨 Raid Mode Join Burst ({} Members)", joins.len()),
+        Color::DARK_RED,
+    )
+    .field("Raid Mode Expires", expires_label)
+    .block("Recent Joins", lines.join("\n"));
+    send_mod_log_v2(http, state, guild_id, card).await;
+}
+
+/// Post a throttled/batched `#mod-log` join alert when a member joins while Raid Mode is active.
 pub async fn on_member_join_raid_check(ctx: &serenity::Context, member: &Member, state: &AppState) {
     let gid = member.guild_id.get();
     if state.config.guild_id != Some(gid) {
@@ -405,20 +961,69 @@ pub async fn on_member_join_raid_check(ctx: &serenity::Context, member: &Member,
     }
     let uid = member.user.id.get();
     let created_unix = member.user.id.created_at().unix_timestamp();
-    let card = ModLogCard::new("🚨 Raid Mode Join Alert", Color::DARK_RED)
-        .field("Member", format!("<@{uid}> (`{uid}`)"))
-        .field(
-            "Account Created",
-            format!("<t:{created_unix}:f> (<t:{created_unix}:R>)"),
-        )
-        .field(
-            "Raid Mode Expires",
-            raid.expires_at
-                .as_deref()
-                .map(format_discord_ts)
-                .unwrap_or_else(|| "Manual".to_string()),
-        );
-    send_mod_log_v2(&ctx.http, state, member.guild_id, card).await;
+    let expires_label = raid
+        .expires_at
+        .as_deref()
+        .map(format_discord_ts)
+        .unwrap_or_else(|| "Manual".to_string());
+
+    let tracker = RAID_ALERT_TRACKER.get_or_init(DashMap::new);
+    let now = Instant::now();
+
+    let mut immediate_joins: Option<Vec<(u64, i64)>> = None;
+    let mut should_spawn_flush = false;
+    {
+        let mut entry = tracker.entry(gid).or_insert_with(|| RaidAlertBatch {
+            last_sent_at: now.checked_sub(RAID_ALERT_WINDOW).unwrap_or(now),
+            flush_scheduled: false,
+            pending_joins: Vec::new(),
+            expires_label: expires_label.clone(),
+        });
+        entry.expires_label = expires_label.clone();
+        if now.saturating_duration_since(entry.last_sent_at) >= RAID_ALERT_WINDOW
+            && !entry.flush_scheduled
+        {
+            let mut batch = std::mem::take(&mut entry.pending_joins);
+            batch.push((uid, created_unix));
+            entry.last_sent_at = now;
+            immediate_joins = Some(batch);
+        } else {
+            if entry.pending_joins.len() < MAX_RAID_ALERT_BATCH {
+                entry.pending_joins.push((uid, created_unix));
+            }
+            if !entry.flush_scheduled {
+                entry.flush_scheduled = true;
+                should_spawn_flush = true;
+            }
+        }
+    }
+
+    if let Some(joins) = immediate_joins {
+        send_raid_join_batch_card(&ctx.http, state, member.guild_id, &joins, &expires_label).await;
+    } else if should_spawn_flush {
+        let http = ctx.http.clone();
+        let state_clone = state.clone();
+        let guild_id = member.guild_id;
+        tokio::spawn(async move {
+            tokio::time::sleep(RAID_ALERT_WINDOW).await;
+            let (joins, exp_lbl) = {
+                let tracker = RAID_ALERT_TRACKER.get_or_init(DashMap::new);
+                if let Some(mut entry) = tracker.get_mut(&gid) {
+                    entry.flush_scheduled = false;
+                    entry.last_sent_at = Instant::now();
+                    (
+                        std::mem::take(&mut entry.pending_joins),
+                        entry.expires_label.clone(),
+                    )
+                } else {
+                    (Vec::new(), String::new())
+                }
+            };
+            if !joins.is_empty() {
+                send_raid_join_batch_card(&http, &state_clone, guild_id, &joins, &exp_lbl).await;
+            }
+        });
+    }
 }
 
 /// Toggle or check server emergency Raid Mode (`/raidmode on|off|status`).
@@ -470,7 +1075,9 @@ pub async fn on(
     {
         Ok(r) => r,
         Err(err) => {
-            ctx.say(format!("⚠️ {err}")).await?;
+            warn!(error = %err, "Failed to activate Raid Mode via /raidmode on");
+            ctx.say(format!("⚠️ {}", automod_error_user_message(&err)))
+                .await?;
             return Ok(());
         }
     };
@@ -541,9 +1148,12 @@ pub async fn off(
     let state = ctx.data();
     let actor = ctx.author().id.get();
 
-    let _ = automod::deactivate_raid_mode(&state.pool, guild_id.get())
-        .await
-        .map_err(|e| anyhow::anyhow!(e))?;
+    if let Err(err) = automod::deactivate_raid_mode(&state.pool, guild_id.get()).await {
+        warn!(error = %err, "Failed to deactivate Raid Mode via /raidmode off");
+        ctx.say(format!("⚠️ {}", automod_error_user_message(&err)))
+            .await?;
+        return Ok(());
+    }
     let note = reason.as_deref().unwrap_or("Deactivated manually by staff");
     let _ = db::moderation::record_action(
         &state.pool,
@@ -578,9 +1188,15 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
     let state = ctx.data();
-    let raid = automod::get_raid_mode(&state.pool, guild_id.get())
-        .await
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let raid = match automod::get_raid_mode(&state.pool, guild_id.get()).await {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(error = %err, "Failed to load Raid Mode status via /raidmode status");
+            ctx.say(format!("⚠️ {}", automod_error_user_message(&err)))
+                .await?;
+            return Ok(());
+        }
+    };
 
     let (color, headline, body) = if raid.active {
         let expires = raid
@@ -656,4 +1272,67 @@ pub fn spawn_raid_mode_expiry_task(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dm_messages_and_dm_edits_are_never_evaluated_by_automod() {
+        let cfg = Some(123_456_789_u64);
+        let other = Some(GuildId::new(999_999_999));
+
+        // Incoming DM (`guild_id == None`, `is_edit == false`) is always ignored.
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, false, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, false, true, true),
+            None
+        );
+
+        // Edited DM (`guild_id == None`, `is_edit == true`, no member, channel not in guild) is ignored.
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, true, false, false),
+            None
+        );
+
+        // Edited guild message with omitted `guild_id` is accepted when member or guild channel cache matches.
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, true, true, false),
+            Some(GuildId::new(123_456_789))
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, true, false, true),
+            Some(GuildId::new(123_456_789))
+        );
+
+        // Regular guild message matches configured guild and ignores other guilds / unconfigured bot.
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(
+                Some(GuildId::new(123_456_789)),
+                cfg,
+                false,
+                false,
+                false
+            ),
+            Some(GuildId::new(123_456_789))
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(other, cfg, false, true, true),
+            None
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(
+                Some(GuildId::new(123_456_789)),
+                None,
+                false,
+                true,
+                true
+            ),
+            None
+        );
+    }
 }

@@ -6,18 +6,34 @@ pub mod restrictions;
 pub mod retention;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::serde_snowflake;
 
+/// Active restriction categories enforced across bot and web APIs.
+pub const ACTIVE_RESTRICTION_TYPES: &[(&str, &str)] = &[
+    ("xp_tracking", "XP tracking"),
+    ("game_participation", "Game participation (Tomato & Goose)"),
+    ("qa_participation", "Q&A participation"),
+];
+
+/// Full schema allowlist (retains legacy keys so historical restrictions can still be lifted/labeled).
 pub const RESTRICTION_TYPES: &[(&str, &str)] = &[
     ("xp_tracking", "XP tracking"),
-    ("game_participation", "Game participation"),
+    ("game_participation", "Game participation (Tomato & Goose)"),
     ("qa_participation", "Q&A participation"),
     ("birthday_announcements", "Birthday announcements"),
     ("profile_analytics", "Profile analytics"),
 ];
 
+/// Active consent categories corresponding to implemented bot/web features.
+pub const ACTIVE_CONSENT_TYPES: &[(&str, &str)] = &[
+    ("data_processing", "General data processing"),
+    ("xp_tracking", "XP & leveling tracking"),
+    ("game_participation", "Community game participation"),
+    ("qa_participation", "Community Q&A participation"),
+];
+
+/// Full schema allowlist (retains legacy keys so historical consents can still be revoked/labeled).
 pub const CONSENT_TYPES: &[(&str, &str)] = &[
     ("data_processing", "General data processing"),
     ("xp_tracking", "XP & leveling tracking"),
@@ -26,6 +42,8 @@ pub const CONSENT_TYPES: &[(&str, &str)] = &[
     ("profile_data", "Profile details"),
     ("census_data", "Community census responses"),
 ];
+
+pub const MIN_ARCHIVE_HASH_SECRET_LEN: usize = 32;
 
 pub const DSR_TYPE_METADATA: &[(&str, &str, &str)] = &[
     (
@@ -155,15 +173,20 @@ pub fn mask_discord_id(user_id: i64) -> String {
     format!("{}****{}", &s[..4], &s[s.len() - 4..])
 }
 
-/// Compute a keyed domain-separated SHA-256 hash of a Discord user ID for immutable DSR compliance archives.
-pub fn hash_user_id_for_archive(user_id: i64, secret: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"wlm-discord-bot:dsr-archive-uid:v1:");
-    hasher.update(secret.as_bytes());
-    hasher.update(b":");
-    hasher.update(user_id.to_string().as_bytes());
-    let digest = hasher.finalize();
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+/// Compute an RFC 2104 HMAC-SHA256 hash of a Discord user ID for immutable DSR compliance archives.
+/// Fails closed if `secret` is shorter than 32 characters.
+pub fn hash_user_id_for_archive(user_id: i64, secret: &str) -> PrivacyResult<String> {
+    let key = secret.trim();
+    if key.len() < MIN_ARCHIVE_HASH_SECRET_LEN {
+        return Err(PrivacyError::Validation(format!(
+            "PRIVACY_ARCHIVE_HASH_SECRET must be at least {MIN_ARCHIVE_HASH_SECRET_LEN} characters."
+        )));
+    }
+    let msg = format!("wlm-discord-bot:dsr-archive-uid:v1:{user_id}");
+    Ok(crate::db::donations::crypto::hmac_sha256_hex(
+        key.as_bytes(),
+        msg.as_bytes(),
+    ))
 }
 
 /// Plain-English *"Your data rights"* notice appended to destructive moderation DMs (`ban`, `kick`, `timeout`)
@@ -261,12 +284,14 @@ impl PrivacySettingsRow {
 
 pub use consents::{grant_consent, list_active_consents, revoke_consent};
 pub use dsr::{
-    PrivacySettingsUpdate, get_dsr, get_privacy_settings, list_dsr_archive, list_dsrs,
-    resolve_effective_dsr_url, submit_dsr, update_dsr, upsert_privacy_settings,
-    verify_dsr_identity,
+    PrivacySettingsUpdate, execute_dsr_erasure_with_audit, get_dsr, get_privacy_settings,
+    list_dsr_archive, list_dsrs, resolve_effective_dsr_url, submit_dsr, update_dsr,
+    update_dsr_with_audit, upsert_privacy_settings, verify_dsr_identity,
+    verify_dsr_identity_with_audit,
 };
 pub use erasure::{
-    ErasureStepResult, ErasureSummary, execute_member_erasure, preview_member_erasure,
+    ErasureStepResult, ErasureSummary, execute_member_erasure,
+    execute_member_erasure_returning_donor_guilds, preview_member_erasure,
 };
 pub use export::{MemberDataExport, export_member_data, render_member_export_csv};
 pub use restrictions::{
@@ -300,9 +325,13 @@ mod tests {
     #[test]
     fn mask_and_hash_user_ids_work_deterministically() {
         assert_eq!(mask_discord_id(1_382_491_029_384_756_289), "1382****6289");
-        let h1 = hash_user_id_for_archive(12345, "secret-a");
-        let h2 = hash_user_id_for_archive(12345, "secret-a");
-        let h3 = hash_user_id_for_archive(12345, "secret-b");
+        assert!(hash_user_id_for_archive(12345, "too-short").is_err());
+        assert!(hash_user_id_for_archive(12345, "").is_err());
+        let secret_a = "archive-secret-a-0123456789abcdef0123456789";
+        let secret_b = "archive-secret-b-0123456789abcdef0123456789";
+        let h1 = hash_user_id_for_archive(12345, secret_a).unwrap();
+        let h2 = hash_user_id_for_archive(12345, secret_a).unwrap();
+        let h3 = hash_user_id_for_archive(12345, secret_b).unwrap();
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
         assert_eq!(h1.len(), 64);

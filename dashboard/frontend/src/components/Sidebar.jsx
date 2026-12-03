@@ -26,19 +26,19 @@ const navigation = [
     name: 'Welcome Wagon',
     href: '/welcome-wagon',
     icon: UsersIcon,
-    allowed: (c) => !c || c.is_admin || c.is_welcome_wagon,
+    allowed: (c) => Boolean(c && (c.is_admin || c.is_welcome_wagon)),
   },
   {
     name: 'Flags & Moderation',
     href: '/moderation',
     icon: FlagIcon,
-    allowed: (c) => !c || c.is_admin || c.is_moderator,
+    allowed: (c) => Boolean(c && (c.is_admin || c.is_moderator)),
   },
   {
     name: 'Automod & Raid Shield',
     href: '/automod',
     icon: ShieldExclamationIcon,
-    allowed: (c) => !c || c.is_admin || c.is_moderator,
+    allowed: (c) => Boolean(c && (c.is_admin || c.is_moderator)),
   },
   { name: 'Channel Health', href: '/sam-reports', icon: ShieldCheckIcon, allowed: () => true },
   { name: 'Community Q&A', href: '/qa', icon: ChatBubbleLeftRightIcon, allowed: () => true },
@@ -47,7 +47,7 @@ const navigation = [
     name: 'Ask a Mod',
     href: '/ask-a-mod',
     icon: InboxStackIcon,
-    allowed: (c) => !c || c.is_admin || c.is_moderator,
+    allowed: (c) => Boolean(c && (c.is_admin || c.is_moderator)),
   },
   { name: 'Community & Games', href: '/community', icon: TrophyIcon, allowed: () => true },
   { name: 'Goose Events', href: '/goose', icon: FireIcon, allowed: () => true },
@@ -61,19 +61,19 @@ const navigation = [
     name: 'Supporters & Donations',
     href: '/donations',
     icon: HeartIcon,
-    allowed: (c) => !c || c.is_admin,
+    allowed: (c) => Boolean(c && c.is_admin),
   },
   {
     name: 'Privacy & Data Requests',
     href: '/privacy-admin',
     icon: LockClosedIcon,
-    allowed: (c) => !c || c.is_admin,
+    allowed: (c) => Boolean(c && c.is_admin),
   },
   {
     name: 'Setup & Settings',
     href: '/configuration',
     icon: Cog6ToothIcon,
-    allowed: (c) => !c || c.is_admin,
+    allowed: (c) => Boolean(c && c.is_admin),
   },
 ];
 
@@ -85,8 +85,8 @@ function SidebarContent({ user, guildName, onNavigate, onBeforeNavigate }) {
   const caps = user?.capabilities;
   const visibleNav = navigation.filter((item) => item.allowed(caps));
   return (
-    <div className="flex flex-col h-full bg-gray-900 border-r border-gray-800 text-gray-300 w-64 p-4">
-      <div className="flex items-center justify-between mb-7 px-2">
+    <div className="flex flex-col h-full overflow-hidden bg-gray-900 border-r border-gray-800 text-gray-300 w-64 p-4">
+      <div className="flex items-center justify-between mb-7 px-2 shrink-0">
         <div className="min-w-0">
           <p className="text-lg font-bold text-white tracking-tight truncate">WLM Staff</p>
           <p className="text-xs text-gray-400 truncate">{guildName || 'Community Control Panel'}</p>
@@ -102,7 +102,7 @@ function SidebarContent({ user, guildName, onNavigate, onBeforeNavigate }) {
           </button>
         )}
       </div>
-      <nav aria-label="Main navigation" className="flex-1">
+      <nav aria-label="Main navigation" className="flex-1 min-h-0 overflow-y-auto pr-1">
         <ul role="list" className="space-y-1.5">
           {visibleNav.map((item) => (
             <li key={item.name}>

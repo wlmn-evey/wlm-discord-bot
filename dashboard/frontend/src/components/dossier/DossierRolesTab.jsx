@@ -121,6 +121,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
       setPronouns('');
       setPreferredName('');
       setShowApprove(false);
+      resetRoleDiff();
       onSuccess?.();
     } catch (err) {
       toast.error(err.message);
@@ -146,6 +147,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
           : `Graduated ${displayName} from New In Town!`
       );
       setShowGraduate(false);
+      resetRoleDiff();
       onSuccess?.();
     } catch (err) {
       toast.error(err.message);
@@ -162,6 +164,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
       });
       toast.success(`Returned ${displayName} to New In Town.`);
       setConfirmUngrad(false);
+      resetRoleDiff();
       onSuccess?.();
     } catch (err) {
       toast.error(err.message);
@@ -195,6 +198,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
       setPromoTarget(null);
       setPromoReason('');
       setPromoAnnounce(false);
+      resetRoleDiff();
       onSuccess?.();
     } catch (err) {
       toast.error(err.message);

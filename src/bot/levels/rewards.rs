@@ -6,7 +6,6 @@ use crate::bot::moderation::{ModLogCard, invoker_display_name, send_mod_log_v2};
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::tomato::TomatoStatField;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
@@ -69,6 +68,9 @@ pub(crate) async fn grant_level_rewards_with_handles(
     };
 
     let bot_id = cache.current_user().id;
+    let game_restricted =
+        db::privacy::is_restricted_fail_closed(&state.pool, user_id.get(), "game_participation")
+            .await;
     let mut unlocked = Vec::new();
 
     for reward in rewards {
@@ -133,16 +135,17 @@ pub(crate) async fn grant_level_rewards_with_handles(
             }
         }
 
-        if reward.bonus_coins > 0 {
-            match db::tomato::increment_stat(
+        if reward.bonus_coins > 0 && !game_restricted {
+            match db::levels::claim_level_bonus_coins(
                 &state.pool,
+                guild_id.get(),
                 user_id.get(),
-                TomatoStatField::Coins,
+                reward.level,
                 reward.bonus_coins,
             )
             .await
             {
-                Ok(()) => {
+                Ok(true) => {
                     let word = if reward.bonus_coins == 1 {
                         "Tomato Coin"
                     } else {
@@ -153,9 +156,13 @@ pub(crate) async fn grant_level_rewards_with_handles(
                         format_with_commas(reward.bonus_coins)
                     ));
                 }
+                Ok(false) => {
+                    // Already claimed on an earlier level-up; do not double-award coins.
+                }
                 Err(err) => {
                     warn!(
                         user_id = user_id.get(),
+                        level = reward.level,
                         error = %err,
                         "Failed to grant level milestone bonus coins"
                     );
@@ -193,6 +200,44 @@ pub async fn xp_rewards(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
     let rows = db::levels::list_level_role_rewards(&ctx.data().pool, guild_id.get()).await?;
+    let bot_id = ctx.framework().bot_id();
+    let role_status = |raw_role_id: i64| -> &'static str {
+        let Some(role_nz) = from_db_id(raw_role_id) else {
+            return " *(⚠️ invalid role ID)*";
+        };
+        let role_id = RoleId::new(role_nz.get());
+        ctx.cache()
+            .guild(guild_id)
+            .map(|guild| {
+                let Some(role) = guild.roles.get(&role_id) else {
+                    return " *(⚠️ deleted role)*";
+                };
+                if role.id.get() == guild_id.get() || role.managed() {
+                    return " *(⚠️ unassignable role)*";
+                }
+                let Some(bm) = guild.members.get(&bot_id) else {
+                    return "";
+                };
+                let bot_top = bm
+                    .roles
+                    .iter()
+                    .filter_map(|r| {
+                        guild
+                            .roles
+                            .get(r)
+                            .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
+                    })
+                    .max()
+                    .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
+                if bot_top <= (role.position, std::cmp::Reverse(role.id.get())) {
+                    " *(⚠️ above bot's highest role)*"
+                } else {
+                    ""
+                }
+            })
+            .unwrap_or("")
+    };
+
     let body = if rows.is_empty() {
         "No level rewards set up yet. Use `/xp reward-add` to award a role (and optional Tomato Coins!) when members hit a milestone level.".to_string()
     } else {
@@ -209,7 +254,11 @@ pub async fn xp_rewards(ctx: BotContext<'_>) -> Result<(), BotError> {
                 } else {
                     String::new()
                 };
-                format!("• **Level {}** → <@&{}>{coins_str}", r.level, r.role_id)
+                let warn_note = role_status(r.role_id);
+                format!(
+                    "• **Level {}** → <@&{}>{coins_str}{warn_note}",
+                    r.level, r.role_id
+                )
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -433,6 +482,15 @@ pub async fn xp_reward_remove(
         &format!("Removed Level {level} role reward"),
     )
     .await;
+
+    let actor_name = invoker_display_name(ctx).await;
+    let card = ModLogCard::new("🗑️ Level Reward Removed", Color::ORANGE)
+        .field(
+            "Admin",
+            format!("{actor_name} (<@{}>)", ctx.author().id.get()),
+        )
+        .field("Milestone", format!("Level {level}"));
+    send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
 
     ctx.say(format!(
         "🗑️ Removed the **Level {level}** milestone reward."

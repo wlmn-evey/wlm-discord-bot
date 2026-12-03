@@ -8,6 +8,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
+import { useModalEscape } from '../modalStack';
 
 const TIMEOUT_PRESETS = [
   { label: '10 min', minutes: 10 },
@@ -70,6 +71,8 @@ export default function QaResponseModerationModal({
       setNoteContent(`[Q&A #${qId} · Response #${aId}] `);
     }
   }, [action]);
+
+  useModalEscape(Boolean(action && answer), onClose, busy);
 
   if (!action || !answer) return null;
 
@@ -293,6 +296,9 @@ export default function QaResponseModerationModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="qa-response-mod-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose?.();
+      }}
     >
       <div className="bg-gray-900 border border-gray-700 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
         <div className="flex items-start justify-between gap-3">

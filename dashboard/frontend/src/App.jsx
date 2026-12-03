@@ -25,9 +25,11 @@ import MemberAppeals from './pages/MemberAppeals';
 import ConfigError from './components/ConfigError';
 import ConfirmDialog from './components/ConfirmDialog';
 import MemberDossierDrawer from './components/MemberDossierDrawer';
-import { ToastProvider, useToast } from './context/ToastContext';
-import { GuildMetadataProvider, useGuildMetadata } from './context/GuildMetadataContext';
-import { DossierProvider } from './context/DossierContext';
+import { useToast } from './context/ToastContext';
+import { ToastProvider } from './context/ToastProvider';
+import { useGuildMetadata } from './context/GuildMetadataContext';
+import { GuildMetadataProvider } from './context/GuildMetadataProvider';
+import { DossierProvider } from './context/DossierProvider';
 import { apiFetch, apiUrl, setUnauthorizedHandler } from './api';
 
 const PAGE_TITLES = {
@@ -68,6 +70,20 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
     }
   }, [location.pathname]);
 
+  const isDirty =
+    (hasUnsavedConfig && location.pathname === '/configuration') ||
+    (hasUnsavedRoles && location.pathname === '/roles-permissions');
+
+  useEffect(() => {
+    if (!isDirty) return undefined;
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty]);
+
   const handleGuardedNavigate = (href) => {
     if (hasUnsavedConfig && location.pathname === '/configuration' && href !== '/configuration') {
       setPendingHref(href);
@@ -85,9 +101,9 @@ function DashboardShell({ status, user, onLogout, onSignedOutEverywhere }) {
   };
 
   const caps = user?.capabilities;
-  const canManageWelcomeWagon = !caps || caps.is_admin || caps.is_welcome_wagon;
-  const canModerate = !caps || caps.is_admin || caps.is_moderator;
-  const isAdmin = !caps || caps.is_admin;
+  const canManageWelcomeWagon = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
+  const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
+  const isAdmin = Boolean(caps && caps.is_admin);
 
   return (
     <div className="flex h-screen bg-gray-900 text-white overflow-hidden">
@@ -193,6 +209,8 @@ function AppInner() {
   const [status, setStatus] = useState(null);
   const [user, setUser] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [staffAccessDenied, setStaffAccessDenied] = useState(false);
+  const [localAuthBlockedMessage, setLocalAuthBlockedMessage] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -211,9 +229,17 @@ function AppInner() {
   }, []);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => {
+    setUnauthorizedHandler((detail, code) => {
       setUser(null);
-      setSessionExpired(true);
+      if (code === 'local_bypass_rejected') {
+        setLocalAuthBlockedMessage(
+          detail || 'Local development bypass cannot be used through proxies or non-loopback hosts.'
+        );
+        setSessionExpired(false);
+      } else {
+        setSessionExpired(true);
+      }
+      setStaffAccessDenied(false);
     });
     return () => setUnauthorizedHandler(null);
   }, []);
@@ -222,6 +248,8 @@ function AppInner() {
     try {
       setLoading(true);
       setError(null);
+      setLocalAuthBlockedMessage(null);
+      setStaffAccessDenied(false);
       const statusData = await apiFetch('/api/status', { suppressUnauthorized: true });
       setStatus(statusData);
 
@@ -230,10 +258,26 @@ function AppInner() {
           const me = await apiFetch('/api/auth/me', { suppressUnauthorized: true });
           setUser(me);
           setSessionExpired(false);
+          setStaffAccessDenied(false);
+          setLocalAuthBlockedMessage(null);
         } catch (authErr) {
           if (authErr.status === 401 || authErr.status === 403) {
             setUser(null);
-            if (authErr.status === 403 || authErr.message?.toLowerCase().includes('revoked')) {
+            if (authErr.status === 403 && authErr.code === 'staff_access_required') {
+              setStaffAccessDenied(true);
+              setSessionExpired(false);
+            } else if (authErr.status === 403) {
+              setStaffAccessDenied(true);
+              setSessionExpired(false);
+            } else if (!statusData.auth_required) {
+              setLocalAuthBlockedMessage(
+                authErr.message || 'Authentication was rejected for this connection.'
+              );
+              setSessionExpired(false);
+            } else if (
+              authErr.code === 'staff_access_revoked' ||
+              authErr.message?.toLowerCase().includes('revoked')
+            ) {
               setSessionExpired(true);
             }
           } else {
@@ -252,12 +296,18 @@ function AppInner() {
     loadBootstrap();
   }, [loadBootstrap]);
 
-  // Poll /api/status every 30s so online/offline state updates automatically.
+  // Poll /api/status every 30s so online/offline state updates automatically without
+  // re-rendering the app shell when the status payload hasn't changed.
   useEffect(() => {
     const timer = window.setInterval(async () => {
       try {
         const fresh = await apiFetch('/api/status', { suppressUnauthorized: true });
-        setStatus(fresh);
+        setStatus((prev) => {
+          if (prev && JSON.stringify(prev) === JSON.stringify(fresh)) {
+            return prev;
+          }
+          return fresh;
+        });
       } catch {
         // Keep current status on transient network hiccups
       }
@@ -270,6 +320,7 @@ function AppInner() {
       await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
       setUser(null);
       setSessionExpired(false);
+      setStaffAccessDenied(false);
     } catch (e) {
       toast.error(`Couldn't sign you out right now: ${e.message}`);
     }
@@ -278,6 +329,7 @@ function AppInner() {
   const handleSignedOutEverywhere = () => {
     setUser(null);
     setSessionExpired(false);
+    setStaffAccessDenied(false);
     toast.success('Signed out of all active browsers.');
   };
 
@@ -313,6 +365,27 @@ function AppInner() {
     return <ConfigError missingKeys={status.missing_config} onRetry={loadBootstrap} />;
   }
 
+  if (status && !status.auth_required && !user) {
+    return (
+      <div className="min-h-screen bg-gray-900 text-white flex items-center justify-center p-4">
+        <div className="bg-gray-800 border border-amber-500/70 rounded-xl shadow-xl p-8 max-w-lg w-full">
+          <h1 className="text-xl font-bold text-amber-300 mb-2">Dashboard Access Blocked</h1>
+          <p className="text-sm text-gray-300 leading-relaxed mb-4">
+            {localAuthBlockedMessage ||
+              'Local development bypass is disabled for this connection. Open the dashboard directly from localhost (127.0.0.1) or configure Discord OAuth.'}
+          </p>
+          <button
+            type="button"
+            onClick={loadBootstrap}
+            className="bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold px-4 py-2 rounded-lg"
+          >
+            Try Again
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (status && status.auth_required && !user) {
     return (
       <div className="min-h-screen bg-gray-900 text-white flex items-center justify-center p-4">
@@ -322,7 +395,13 @@ function AppInner() {
             Sign in with your Discord staff account to help new members, review flags, check channel health, and tune server settings.
           </p>
 
-          {sessionExpired && (
+          {staffAccessDenied && (
+            <div className="mb-4 p-3 rounded-lg bg-red-900/50 border border-red-500 text-red-200 text-sm">
+              Your currently signed-in Discord account does not have a staff role in this server.
+              If you are looking for member self-service portals, use the links below.
+            </div>
+          )}
+          {!staffAccessDenied && sessionExpired && (
             <div className="mb-4 p-3 rounded-lg bg-amber-900/50 border border-amber-600 text-amber-200 text-sm">
               Your session expired. Sign in again to continue.
             </div>
@@ -389,7 +468,7 @@ function AppInner() {
   }
 
   return (
-    <GuildMetadataProvider enabled={Boolean(user || !status?.auth_required)} botOnline={Boolean(status?.logged_in)}>
+    <GuildMetadataProvider enabled={Boolean(user)} botOnline={Boolean(status?.logged_in)}>
       <DossierProvider>
         <DashboardShell
           status={status}
@@ -404,19 +483,22 @@ function AppInner() {
 
 function AppRouter() {
   const location = useLocation();
-  if (location.pathname === '/legal/privacy') {
+  const normalizedPath =
+    location.pathname.length > 1 ? location.pathname.replace(/\/+$/, '') : location.pathname;
+
+  if (normalizedPath === '/legal/privacy') {
     return <PublicPrivacyPolicy />;
   }
-  if (location.pathname === '/privacy/request') {
+  if (normalizedPath === '/privacy/request') {
     return <PublicPrivacyRequest />;
   }
-  if (location.pathname === '/privacy') {
+  if (normalizedPath === '/privacy') {
     return <MemberPrivacySettings />;
   }
-  if (location.pathname === '/appeals') {
+  if (normalizedPath === '/appeals') {
     return <MemberAppeals />;
   }
-  if (location.pathname === '/donate') {
+  if (normalizedPath === '/donate') {
     return <MemberDonateClaim />;
   }
   return <AppInner />;

@@ -38,6 +38,10 @@ async fn test_state() -> AppState {
         "PUBLIC_QA_API_KEY".into(),
         "qa-key-for-privacy-tests".into(),
     );
+    env.insert(
+        "PRIVACY_ARCHIVE_HASH_SECRET".into(),
+        "privacy-archive-hmac-secret-0123456789abcdef0123456789".into(),
+    );
     let config = AppConfig::from_map(&env);
     AppState::new(pool, config, vec![], CancellationToken::new())
 }
@@ -586,4 +590,444 @@ async fn admin_dsr_workflow_enforces_rbac_verification_erasure_guard_and_fail_cl
     assert_eq!(status, StatusCode::OK);
     let arch: Value = serde_json::from_str(&arch_body).unwrap();
     assert_eq!(arch["total"], 2);
+}
+
+#[tokio::test]
+async fn erasure_c1_two_modal_answers_votes_coverage_dsr_notes_and_guild_scoped_retention() {
+    let state = test_state().await;
+    let app = build_router(state.clone());
+    let admin_cookie =
+        create_signed_session_cookie(&state, "admin-c1-privacy", ADMIN_ID, true, true, false).await;
+
+    let guild_b: u64 = 555_000_000_000_000_999;
+    let user_a: u64 = 555_000_000_000_001_001;
+    let user_b: u64 = 555_000_000_000_001_002;
+    let owner_u: u64 = 555_000_000_000_001_003;
+
+    // 1. CRITICAL C1 regression: TWO members submit modal answers to the SAME Q&A question.
+    // Erasing BOTH must succeed without violating idx_qa_answers_modal_unique_author (23505)!
+    let cat = db::qa::create_category(&state.pool, GUILD_ID, "Help", None, 1, None, ADMIN_ID)
+        .await
+        .unwrap();
+    let q = db::qa::ask_question(
+        &state.pool,
+        GUILD_ID,
+        owner_u,
+        cat.id,
+        "Shared question for C1 modal erasure test",
+        "Detailed question body with two modal respondents.",
+        &[],
+        true,
+    )
+    .await
+    .unwrap();
+
+    let (ans_a_id,): (i64,) = sqlx::query_as(
+        r#"
+        INSERT INTO qa_answers (question_id, guild_id, author_id, show_author_name, body, status, source)
+        VALUES ($1, $2, $3, TRUE, 'Answer from member A', 'approved', 'modal')
+        RETURNING id
+        "#,
+    )
+    .bind(q.id)
+    .bind(GUILD_ID as i64)
+    .bind(user_a as i64)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+
+    let (ans_b_id,): (i64,) = sqlx::query_as(
+        r#"
+        INSERT INTO qa_answers (question_id, guild_id, author_id, show_author_name, body, status, source)
+        VALUES ($1, $2, $3, TRUE, 'Answer from member B', 'approved', 'modal')
+        RETURNING id
+        "#,
+    )
+    .bind(q.id)
+    .bind(GUILD_ID as i64)
+    .bind(user_b as i64)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+
+    // Seed vote from user_a on q & ans_b, plus suggestion vote, qa_xp_awards, member_notes,
+    // moderation_appeals, temp_bans, goose_activity, ask_mod_threads, graduation_queue, and
+    // donation_claim_audit_events so we verify complete GDPR export & erasure coverage!
+    sqlx::query(
+        "INSERT INTO qa_votes (voter_id, target_type, target_id, guild_id, value) VALUES ($1, 'question', $2, $3, 1)",
+    )
+    .bind(user_a as i64)
+    .bind(q.id)
+    .bind(GUILD_ID as i64)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE qa_questions SET vote_score = 1 WHERE id = $1")
+        .bind(q.id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO qa_votes (voter_id, target_type, target_id, guild_id, value) VALUES ($1, 'answer', $2, $3, 1)",
+    )
+    .bind(user_a as i64)
+    .bind(ans_b_id)
+    .bind(GUILD_ID as i64)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE qa_answers SET vote_score = 1 WHERE id = $1")
+        .bind(ans_b_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO qa_xp_awards (guild_id, user_id, award_kind, target_id, xp_amount) VALUES ($1, $2, 'accepted_answer', $3, 50)",
+    )
+    .bind(GUILD_ID as i64)
+    .bind(user_a as i64)
+    .bind(ans_a_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    db::notes::add_note(&state.pool, GUILD_ID, user_a, MOD_ID, "Mod", "Member note")
+        .await
+        .unwrap();
+    let (case_id,): (i64,) = sqlx::query_as(
+        "INSERT INTO moderation_logs (guild_id, action, target_user_id, moderator_id, reason) VALUES ($1, 'temp_ban', $2, $3, 'rule') RETURNING id",
+    )
+    .bind(GUILD_ID as i64)
+    .bind(user_a as i64)
+    .bind(MOD_ID as i64)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let future_ts = (Utc::now() + Duration::days(3))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    sqlx::query(
+        "INSERT INTO moderation_appeals (guild_id, case_id, appellant_id, original_moderator_id, action, reason, timeout_at) VALUES ($1, $2, $3, $4, 'temp_ban', 'my appeal text', $5)",
+    )
+    .bind(GUILD_ID as i64)
+    .bind(case_id)
+    .bind(user_a as i64)
+    .bind(MOD_ID as i64)
+    .bind(&future_ts)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO temp_bans (guild_id, user_id, case_id, moderator_id, reason, expires_at) VALUES ($1, $2, $3, $4, 'cooling off', $5)",
+    )
+    .bind(GUILD_ID as i64)
+    .bind(user_a as i64)
+    .bind(case_id)
+    .bind(MOD_ID as i64)
+    .bind(&future_ts)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO goose_activity (guild_id, user_id) VALUES ($1, $2)")
+        .bind(GUILD_ID as i64)
+        .bind(user_a as i64)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO level_coin_rewards_claimed (guild_id, user_id, level, coins_awarded) VALUES ($1, $2, 5, 50)",
+    )
+    .bind(GUILD_ID as i64)
+    .bind(user_a as i64)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    db::graduations::enqueue_graduation(&state.pool, owner_u, Some(user_a))
+        .await
+        .unwrap();
+    let test_email_hash = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO donation_claim_audit_events (guild_id, member_id, event_type, email_hash, detail_json) VALUES ($1, $2, 'claim.test', $3, '{}')",
+    )
+    .bind(GUILD_ID as i64)
+    .bind(user_a as i64)
+    .bind(&test_email_hash)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    // Export includes qa_xp_awards, temp_bans, goose_activity, and level_coin_rewards_claimed with zero warnings!
+    let export_a = db::privacy::export_member_data(&state.pool, user_a)
+        .await
+        .unwrap();
+    assert!(export_a.warnings.is_empty());
+    assert_eq!(
+        export_a.sections["qa_xp_awards"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(export_a.sections["temp_bans"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        export_a.sections["goose_activity"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        export_a.sections["level_coin_rewards_claimed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Erase user_a AND user_b -> both MUST succeed without 23505!
+    let sum_a = db::privacy::execute_member_erasure(&state.pool, user_a)
+        .await
+        .expect("first modal answerer erasure must succeed");
+    assert!(
+        sum_a
+            .steps
+            .iter()
+            .any(|s| s.category == "level_coin_rewards_claimed" && s.row_count == 1)
+    );
+    assert!(
+        sum_a
+            .steps
+            .iter()
+            .any(|s| s.category == "qa_xp_awards" && s.row_count == 1)
+    );
+    assert!(
+        sum_a
+            .steps
+            .iter()
+            .any(|s| s.category == "member_notes" && s.row_count == 1)
+    );
+    assert!(
+        sum_a
+            .steps
+            .iter()
+            .any(|s| s.category == "moderation_appeals" && s.row_count == 1)
+    );
+    assert!(
+        sum_a
+            .steps
+            .iter()
+            .any(|s| s.category == "temp_bans" && s.action == "exempt" && s.row_count == 1)
+    );
+
+    let _sum_b = db::privacy::execute_member_erasure(&state.pool, user_b)
+        .await
+        .expect("C1 regression: second modal answerer on same question must erase without 23505!");
+
+    // Both modal answers are now anonymized (author_id = 0) and vote counters recomputed to 0!
+    let (anon_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM qa_answers WHERE question_id = $1 AND source = 'modal' AND author_id = 0 AND body = '[redacted]'",
+    )
+    .bind(q.id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(anon_count, 2);
+
+    let (q_score,): (i64,) = sqlx::query_as("SELECT vote_score FROM qa_questions WHERE id = $1")
+        .bind(q.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        q_score, 0,
+        "question vote_score must be recomputed after voter erasure"
+    );
+
+    let (ans_b_score,): (i64,) = sqlx::query_as("SELECT vote_score FROM qa_answers WHERE id = $1")
+        .bind(ans_b_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ans_b_score, 0,
+        "answer vote_score must be recomputed after voter erasure"
+    );
+
+    // Residual PII scrubbed
+    let (grad_req,): (Option<i64>,) =
+        sqlx::query_as("SELECT requested_by FROM graduation_queue WHERE user_id = $1")
+            .bind(owner_u as i64)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert!(grad_req.is_none());
+
+    let (audit_hash_left,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM donation_claim_audit_events WHERE email_hash = $1")
+            .bind(&test_email_hash)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_hash_left, 0);
+
+    // 2. Multi-guild DSR isolation & finalized DSR admin-note-only update vs status reopen!
+    let (dsr_a, created_a) =
+        db::privacy::submit_dsr(&state.pool, GUILD_ID, owner_u, None, "erasure", None)
+            .await
+            .unwrap();
+    let (dsr_b, created_b) =
+        db::privacy::submit_dsr(&state.pool, guild_b, owner_u, None, "erasure", None)
+            .await
+            .unwrap();
+    assert!(created_a && created_b && dsr_a.id != dsr_b.id);
+
+    // Verify & execute erasure DSR in GUILD_ID
+    let (st_v, _, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/admin/privacy/dsrs/{}/verify-identity", dsr_a.id),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_v, StatusCode::OK);
+    let (st_e, _, _) = send_req(
+        &app,
+        Method::POST,
+        &format!("/api/admin/privacy/dsrs/{}/execute?confirm=true", dsr_a.id),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_e, StatusCode::OK);
+
+    // Admin-note-only update on completed erasure DSR succeeds (200 OK), status reopen fails (409)!
+    let (st_note, _, note_body) = send_req(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/privacy/dsrs/{}", dsr_a.id),
+        Some(&admin_cookie),
+        Some(serde_json::json!({ "admin_notes": "Follow-up compliance note" })),
+    )
+    .await;
+    assert_eq!(st_note, StatusCode::OK, "body={note_body}");
+
+    let (st_reopen, _, _) = send_req(
+        &app,
+        Method::PATCH,
+        &format!("/api/admin/privacy/dsrs/{}", dsr_a.id),
+        Some(&admin_cookie),
+        Some(serde_json::json!({ "status": "in_progress", "admin_notes": "reopen" })),
+    )
+    .await;
+    assert_eq!(st_reopen, StatusCode::CONFLICT);
+
+    // 3. Cross-guild SAM retention isolation + goose_activity & claim audit pruning!
+    let old_ts = (Utc::now() - Duration::days(200))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    for g in [GUILD_ID, guild_b] {
+        let (run_id,): (i64,) = sqlx::query_as(
+            "INSERT INTO sam_appraisal_runs (guild_id, channel_count, avg_score, underutilized_count, triggered_by, created_at) VALUES ($1, 1, 80.0, 0, 'test', $2) RETURNING id",
+        )
+        .bind(g as i64)
+        .bind(&old_ts)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sam_report_history (run_id, guild_id, channel_id, channel_name, category_name, health_score, message_count_14d, moderation_actions_14d, is_underutilized, recorded_at) VALUES ($1, $2, 12345, 'ch', 'cat', 80, 10, 0, FALSE, $3)",
+        )
+        .bind(run_id)
+        .bind(g as i64)
+        .bind(&old_ts)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO goose_activity (guild_id, user_id, last_active_at) VALUES ($1, $2, $3)",
+    )
+    .bind(GUILD_ID as i64)
+    .bind(owner_u as i64)
+    .bind(&old_ts)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let ret = db::privacy::run_retention_cleanup(
+        &state.pool,
+        GUILD_ID,
+        "privacy-archive-hmac-secret-0123456789abcdef0123456789",
+    )
+    .await
+    .unwrap();
+    assert_eq!(ret.sam_history_pruned, 1);
+    assert_eq!(ret.goose_activity_pruned, 1);
+
+    // Guild B's SAM run and history MUST remain untouched!
+    let (guild_b_runs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM sam_appraisal_runs WHERE guild_id = $1")
+            .bind(guild_b as i64)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(guild_b_runs, 1);
+
+    // 4. Retention fails closed (503) when PRIVACY_ARCHIVE_HASH_SECRET is unset!
+    let mut no_secret_env = HashMap::new();
+    no_secret_env.insert("GUILD_ID".into(), GUILD_ID.to_string());
+    no_secret_env.insert(
+        "SESSION_SECRET".into(),
+        "privacy-no-archive-secret-0123456789abcdef".into(),
+    );
+    let no_secret_state = AppState::new(
+        state.pool.clone(),
+        AppConfig::from_map(&no_secret_env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let no_secret_admin = create_signed_session_cookie(
+        &no_secret_state,
+        "admin-no-secret",
+        ADMIN_ID,
+        true,
+        true,
+        false,
+    )
+    .await;
+    let no_secret_app = build_router(no_secret_state);
+    let (st_no_secret, _, _) = send_req(
+        &no_secret_app,
+        Method::POST,
+        "/api/admin/privacy/retention/run",
+        Some(&no_secret_admin),
+        None,
+    )
+    .await;
+    assert_eq!(st_no_secret, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 5. Untrusted proxy cannot bypass public DSR rate limit by spoofing X-Forwarded-For!
+    for i in 0..4 {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/public/privacy/request")
+            .header("x-requested-with", "fetch")
+            .header("x-forwarded-for", format!("198.51.100.{i}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "discord_user_id": (555_000_000_000_002_000u64 + i).to_string(),
+                    "request_type": "access"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        if i < 3 {
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        } else {
+            assert_eq!(
+                resp.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "untrusted X-Forwarded-For must NOT bypass public DSR rate limiting"
+            );
+        }
+    }
 }

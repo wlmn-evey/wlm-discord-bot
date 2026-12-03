@@ -66,25 +66,47 @@ async fn disable_resolve_button_on_message(
     }
 }
 
-/// Sync (disable) the persisted `#mod-log` Resolve button for a warning/flag when it is resolved
-/// or deleted from `/flags`, `/resolve-flag`, `/delwarn`, `/dossier`, or the Web Dashboard.
+async fn sync_resolved_flag_messages(
+    http: &serenity::Http,
+    row: &WarningRow,
+    label: &str,
+    exclude_msg_id: Option<u64>,
+) {
+    let mut targets: Vec<(u64, u64)> = Vec::new();
+    if let (Some(ch), Some(msg)) = (
+        row.log_channel_id.and_then(from_db_id),
+        row.log_message_id.and_then(from_db_id),
+    ) {
+        targets.push((ch.get(), msg.get()));
+    }
+    if let (Some(ch), Some(msg)) = (
+        row.alert_channel_id.and_then(from_db_id),
+        row.alert_message_id.and_then(from_db_id),
+    ) && !targets.contains(&(ch.get(), msg.get()))
+    {
+        targets.push((ch.get(), msg.get()));
+    }
+    for (ch_raw, msg_raw) in targets {
+        if exclude_msg_id == Some(msg_raw) {
+            continue;
+        }
+        let ch_id = ChannelId::new(ch_raw);
+        let msg_id = MessageId::new(msg_raw);
+        if let Ok(msg) = ch_id.widen().message(http, msg_id).await {
+            disable_resolve_button_on_message(http, &msg, row.id, label.to_string()).await;
+        }
+    }
+}
+
+/// Sync (disable) the persisted `#mod-log` and `#flag-alerts` Resolve buttons for a warning/flag
+/// when it is resolved or deleted from `/flags`, `/resolve-flag`, `/delwarn`, `/dossier`, or Web.
 pub async fn sync_resolved_mod_log_button(
     http: &serenity::Http,
     row: &WarningRow,
     label: impl Into<String>,
 ) {
-    let (Some(ch_raw), Some(msg_raw)) = (
-        row.log_channel_id.and_then(from_db_id),
-        row.log_message_id.and_then(from_db_id),
-    ) else {
-        return;
-    };
-    let ch_id = ChannelId::new(ch_raw.get());
-    let msg_id = MessageId::new(msg_raw.get());
-    let Ok(msg) = ch_id.widen().message(http, msg_id).await else {
-        return;
-    };
-    disable_resolve_button_on_message(http, &msg, row.id, label.into()).await;
+    let label = label.into();
+    sync_resolved_flag_messages(http, row, &label, None).await;
 }
 
 /// Build the Modals V2 resolve dialog for any active flag or warning row (shared by `#mod-log`
@@ -240,14 +262,7 @@ pub(super) async fn execute_resolve_flag_modal(
         synced_source_msg_id = Some(msg.id.get());
         disable_resolve_button_on_message(&ctx.http, msg, flag_id, resolved_label.clone()).await;
     }
-    if existing
-        .log_message_id
-        .and_then(from_db_id)
-        .map(|n| n.get())
-        != synced_source_msg_id
-    {
-        sync_resolved_mod_log_button(&ctx.http, &existing, resolved_label).await;
-    }
+    sync_resolved_flag_messages(&ctx.http, &existing, &resolved_label, synced_source_msg_id).await;
 
     let mut card = ModLogCard::new(format!("✅ {kind} #{flag_id} Resolved"), Color::DARK_GREEN)
         .field("Resolved By", format!("<@{}>", actor.user.id.get()))

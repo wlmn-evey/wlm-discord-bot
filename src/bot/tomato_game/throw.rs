@@ -159,7 +159,7 @@ pub(crate) async fn execute_tomato_throw(
                         .contains(Permissions::VIEW_CHANNEL),
                 )
             })
-            .unwrap_or(true);
+            .unwrap_or(false);
         if !target_can_view {
             return reject_with_cooldown_refund(
                 ctx,
@@ -305,8 +305,8 @@ pub(crate) async fn execute_tomato_throw(
     };
 
     let item_name = chosen_kind.as_str();
-    let removed = db::tomato::remove_from_inventory(pool, thrower.id.get(), item_name, 1).await?;
-    if !removed {
+    let owned_qty = db::tomato::get_item_quantity(pool, thrower.id.get(), item_name).await?;
+    if owned_qty <= 0 {
         drop(first_lock);
         let inv = db::tomato::get_inventory(pool, thrower.id.get()).await?;
         let owned: Vec<String> = inv
@@ -328,6 +328,24 @@ pub(crate) async fn execute_tomato_throw(
         .await;
     }
 
+    // Defer BEFORE mutating inventory so a slow DB or Discord response never consumes a tomato
+    // behind a 3-second interaction timeout.
+    ctx.defer().await?;
+
+    let removed = db::tomato::remove_from_inventory(pool, thrower.id.get(), item_name, 1).await?;
+    if !removed {
+        drop(first_lock);
+        super::refund_user_cooldown(ctx);
+        let card = action_card(
+            Color::DARK_GREY,
+            format!("You don't have any **{item_name}** left!"),
+            None,
+            vec![],
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
     // Claim the VeryBusy channel breather ONLY after target lock & inventory deduction succeed,
     // preventing empty-bag DoS while still closing any 1ms race via immediate refund.
     if is_very_busy
@@ -335,13 +353,17 @@ pub(crate) async fn execute_tomato_throw(
     {
         drop(first_lock);
         let _ = db::tomato::add_to_inventory(pool, thrower.id.get(), item_name, 1).await;
-        return reject_with_cooldown_refund(
-            ctx,
+        super::refund_user_cooldown(ctx);
+        let card = action_card(
+            Color::DARK_GREY,
             format!(
                 "🍅 This channel is super lively right now—give chat a quick {rem}s breather, or toss tomatoes in a quieter channel!"
             ),
-        )
-        .await;
+            None,
+            vec![],
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
     }
 
     run_throw_rally(
@@ -368,7 +390,11 @@ async fn run_throw_rally(
         // Rotten Tomato 10% backfire
         if matches!(kind, TomatoKind::Rotten) && roll_chance(0.10) {
             drop(target_lock);
-            db::tomato::record_backfire(pool, attacker.0.get()).await?;
+            if let Err(err) = db::tomato::record_backfire(pool, attacker.0.get()).await {
+                let _ =
+                    db::tomato::add_to_inventory(pool, attacker.0.get(), kind.as_str(), 1).await;
+                return Err(err.into());
+            }
             let card = action_card(
                 Color::DARK_GREEN,
                 format!(
@@ -380,7 +406,6 @@ async fn run_throw_rally(
                 vec![],
             );
             if round == 1 {
-                ctx.defer().await?;
                 send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
             } else {
                 let _ = ctx
@@ -498,6 +523,30 @@ async fn run_throw_rally(
                     "Only the target can throw back! Start your own with `/tomato`.".to_string(),
                 );
                 continue;
+            }
+            if db::privacy::is_restricted_fail_closed(pool, defender.0.get(), "game_participation")
+                .await
+            {
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to play again."
+                        .to_string(),
+                );
+                continue;
+            }
+            if db::privacy::is_restricted_fail_closed(pool, attacker.0.get(), "game_participation")
+                .await
+            {
+                spawn_ephemeral_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    format!(
+                        "🛡️ **{}** has opted out of game participation via privacy settings.",
+                        attacker.1
+                    ),
+                );
+                break;
             }
             let def_stats = db::tomato::get_stats(pool, defender.0.get())
                 .await

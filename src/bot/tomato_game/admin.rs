@@ -162,20 +162,26 @@ pub async fn give_item(
         let adj =
             db::tomato::admin_adjust_coins(pool, member.user.id.get(), CoinAdjustMode::Add, amount)
                 .await?;
-        let word = if amount == 1 {
+        let actual_delta = adj.new_coins - adj.old_coins;
+        let word = if actual_delta == 1 {
             "Tomato Coin"
         } else {
             "Tomato Coins"
         };
+        let cap_note = if actual_delta < amount {
+            " *(capped at max balance)*"
+        } else {
+            ""
+        };
         (
             format!(
-                "🪙 **+{} {word}** (balance: {}c)",
-                format_with_commas(amount),
+                "🪙 **+{} {word}**{cap_note} (balance: {}c)",
+                format_with_commas(actual_delta),
                 format_with_commas(adj.new_coins)
             ),
             format!(
                 "coins +{} ({} -> {}): {safe_reason}",
-                amount, adj.old_coins, adj.new_coins
+                actual_delta, adj.old_coins, adj.new_coins
             ),
         )
     } else {
@@ -198,14 +204,20 @@ pub async fn give_item(
             None,
         )
         .await?;
+        let actual_delta = adj.new_quantity - adj.old_quantity;
+        let cap_note = if actual_delta < amount {
+            " *(capped at max quantity)*"
+        } else {
+            ""
+        };
         let emoji = item_emoji(canonical);
         (
             format!(
-                "{emoji} **+{amount}× {canonical}** (now holding **{}**)",
+                "{emoji} **+{actual_delta}× {canonical}**{cap_note} (now holding **{}**)",
                 adj.new_quantity
             ),
             format!(
-                "item {canonical} +{amount} ({} -> {}): {safe_reason}",
+                "item {canonical} +{actual_delta} ({} -> {}): {safe_reason}",
                 adj.old_quantity, adj.new_quantity
             ),
         )
@@ -325,7 +337,16 @@ pub async fn coins(
                 .await?;
                 return Ok(());
             };
-            (CoinAdjustMode::Add, v.clamp(-1_000_000, 1_000_000))
+            if !(-1_000_000..=1_000_000).contains(&v) {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content("Coin `add` adjustments must be between **-1,000,000** and **1,000,000** (use `set` for exact balances up to 10,000,000).")
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+            (CoinAdjustMode::Add, v)
         }
         AdminCoinsAction::Set => {
             let Some(v) = amount else {
@@ -588,7 +609,7 @@ pub async fn splat(
                 guild_id,
                 member.user.id,
             )
-            .await
+            .await?
             {
                 Some(until_unix) => (
                     format!(

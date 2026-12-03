@@ -128,7 +128,7 @@ pub(crate) async fn execute_warn_modal(
             .await
             .unwrap_or((1, 1));
 
-    let _ = db::moderation::record_action(
+    let case_id = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
         &format!("warn_{}", flag_type.as_str()),
@@ -137,7 +137,8 @@ pub(crate) async fn execute_warn_modal(
         live_actor.user.id.get(),
         &safe_reason,
     )
-    .await;
+    .await
+    .ok();
 
     let guild_name = ctx
         .cache()
@@ -156,6 +157,7 @@ pub(crate) async fn execute_warn_modal(
         &guild_name,
         flag_type,
         &safe_reason,
+        case_id,
     )
     .await
     {
@@ -164,7 +166,11 @@ pub(crate) async fn execute_warn_modal(
         "Couldn't DM (DMs off)"
     };
 
-    let log_card = ModLogCard::new(format!("⚠️ Member Warned (#{warn_id})"), dm_color)
+    let mut log_card = ModLogCard::new(format!("⚠️ Member Warned (#{warn_id})"), dm_color);
+    if let Some(cid) = case_id {
+        log_card = log_card.field("Case ID", format!("#{cid}"));
+    }
+    let log_card = log_card
         .field("Member", format!("<@{}>", member.user.id.get()))
         .field("Severity", flag_type.as_str().to_uppercase())
         .field("Moderator", format!("<@{}>", live_actor.user.id.get()))

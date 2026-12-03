@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowPathIcon,
@@ -22,6 +22,7 @@ import { formatNumber } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
+import { useModalEscape } from '../components/modalStack';
 
 const PAGE_SIZE = 20;
 
@@ -33,19 +34,58 @@ const LINK_STATUS_BADGES = {
 };
 
 const WEBHOOK_STATUS_BADGES = {
-  processed: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
-  duplicate: 'bg-sky-500/15 text-sky-300 border-sky-500/40',
-  ignored: 'bg-gray-600/30 text-gray-300 border-gray-500/40',
-  invalid_signature: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
-  failed: 'bg-red-500/20 text-red-300 border-red-500/50',
+  processed: { label: 'Processed', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
+  duplicate: { label: 'Duplicate', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/40' },
+  ignored: { label: 'Ignored', cls: 'bg-gray-600/30 text-gray-300 border-gray-500/40' },
+  invalid_signature: { label: 'Invalid Signature', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/40' },
+  failed: { label: 'Failed', cls: 'bg-red-500/20 text-red-300 border-red-500/50' },
 };
 
 const RUN_STATUS_BADGES = {
-  ok: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
-  drift_detected: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
-  skipped_unconfigured: 'bg-gray-600/30 text-gray-300 border-gray-500/40',
-  failed: 'bg-red-500/20 text-red-300 border-red-500/50',
+  ok: { label: 'OK', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
+  drift_detected: { label: 'Drift Detected', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40' },
+  skipped_unconfigured: { label: 'Skipped (Unconfigured)', cls: 'bg-gray-600/30 text-gray-300 border-gray-500/40' },
+  failed: { label: 'Failed', cls: 'bg-red-500/20 text-red-300 border-red-500/50' },
 };
+
+function formatHumanLabel(value) {
+  if (!value) return '—';
+  return String(value)
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function formatWebhookDetail(raw) {
+  if (raw == null || raw === '') return '—';
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '{}') return '—';
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return String(parsed);
+  }
+  if (Array.isArray(parsed)) {
+    return parsed.length > 0 ? parsed.map(String).join(', ') : '—';
+  }
+  const entries = Object.entries(parsed).filter(([, v]) => v !== null && v !== undefined && v !== '');
+  if (entries.length === 0) return '—';
+  if (entries.length === 1 && ['message', 'reason', 'error', 'detail'].includes(entries[0][0])) {
+    return String(entries[0][1]);
+  }
+  return entries
+    .map(([k, v]) => {
+      const label = formatHumanLabel(k);
+      const val = typeof v === 'object' ? JSON.stringify(v) : String(v);
+      return `${label}: ${val}`;
+    })
+    .join(' · ');
+}
 
 function formatCurrency(cents, currency = 'USD') {
   const value = (Number(cents) || 0) / 100;
@@ -98,6 +138,9 @@ export default function DonationsAdmin() {
   const [createEmail, setCreateEmail] = useState('');
   const [createAutoVerify, setCreateAutoVerify] = useState(true);
   const [creatingLink, setCreatingLink] = useState(false);
+  const skipNextMemberSearchRef = useRef(false);
+
+  useModalEscape(createOpen, () => setCreateOpen(false), creatingLink);
 
   // Verify / Revoke confirm dialog state
   const [verifyTarget, setVerifyTarget] = useState(null);
@@ -161,6 +204,11 @@ export default function DonationsAdmin() {
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (searchApplied.trim()) params.set('search', searchApplied.trim());
       const res = await apiFetch(`/api/admin/donations/links?${params.toString()}`);
+      const maxPage = Math.max(1, Math.ceil((res.total || 0) / PAGE_SIZE));
+      if (linksPage > maxPage) {
+        setLinksPage(maxPage);
+        return;
+      }
       setLinksData(res);
     } catch (err) {
       toast.error(err.message || 'Could not load donor links.');
@@ -202,6 +250,11 @@ export default function DonationsAdmin() {
   // Member search autocomplete inside the Create Donor Link modal
   useEffect(() => {
     if (!createOpen) return undefined;
+    if (skipNextMemberSearchRef.current) {
+      skipNextMemberSearchRef.current = false;
+      setMemberMatches([]);
+      return undefined;
+    }
     const q = memberQuery.trim();
     if (q.length < 2) {
       setMemberMatches([]);
@@ -220,7 +273,8 @@ export default function DonationsAdmin() {
 
   const handleCreateLink = async (e) => {
     e.preventDefault();
-    if (!createMemberId.trim()) {
+    const memberId = (createMemberId || '').trim();
+    if (!memberId) {
       toast.error('Please pick a Discord member or enter their user ID.');
       return;
     }
@@ -233,7 +287,7 @@ export default function DonationsAdmin() {
       const res = await apiFetch('/api/admin/donations/links', {
         method: 'POST',
         body: JSON.stringify({
-          member_id: createMemberId.trim(),
+          member_id: memberId,
           donor_email: createEmail.trim(),
           auto_verify: createAutoVerify,
         }),
@@ -354,7 +408,7 @@ export default function DonationsAdmin() {
 
   return (
     <PageGuideLayout
-      guideKey="donations"
+      pageKey="donations"
       title="Supporters & Donations"
       subtitle="Privacy-first Givebutter donor linking, Supporter role automation, webhooks, and hourly ledger sync."
       actions={
@@ -475,7 +529,7 @@ export default function DonationsAdmin() {
           )}
 
         {/* Tabs */}
-        <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3">
+        <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3" role="tablist">
           {[
             { id: 'links', label: 'Donor Links', icon: LinkIcon },
             { id: 'sync', label: 'Sync, Ledger & Webhooks', icon: ShieldCheckIcon },
@@ -484,6 +538,8 @@ export default function DonationsAdmin() {
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={tab === t.id}
               onClick={() => setTab(t.id)}
               className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition ${
                 tab === t.id
@@ -577,7 +633,7 @@ export default function DonationsAdmin() {
                       linksData.links.map((link) => {
                         const badge = LINK_STATUS_BADGES[link.status] || LINK_STATUS_BADGES.expired;
                         return (
-                          <tr key={link.id} className="hover:bg-gray-750/40">
+                          <tr key={link.id} className="hover:bg-gray-700/40">
                             <td className="px-4 py-3">
                               <button
                                 type="button"
@@ -740,33 +796,39 @@ export default function DonationsAdmin() {
                         </td>
                       </tr>
                     ) : (
-                      reconcileData.runs.map((run) => (
-                        <tr key={run.id}>
-                          <td className="px-4 py-2.5 text-gray-300">
-                            <TimeDisplay value={run.started_at} />
-                          </td>
-                          <td className="px-4 py-2.5 capitalize text-gray-300">{run.trigger.replace('_', ' ')}</td>
-                          <td className="px-4 py-2.5">
-                            <span
-                              className={`rounded-full border px-2 py-0.5 font-semibold ${
-                                RUN_STATUS_BADGES[run.status] || RUN_STATUS_BADGES.skipped_unconfigured
-                              }`}
-                            >
-                              {run.status}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono text-gray-200">
-                            {run.provider_count} / {run.ledger_count}
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono text-gray-200">{run.drift_count}</td>
-                          <td className="px-4 py-2.5 text-right font-mono text-gray-200">
-                            {run.refunds_processed} / {run.roles_revoked}
-                          </td>
-                          <td className="px-4 py-2.5 text-gray-400 max-w-xs truncate" title={run.error_message || ''}>
-                            {run.error_message || '—'}
-                          </td>
-                        </tr>
-                      ))
+                      reconcileData.runs.map((run) => {
+                        const runBadge = RUN_STATUS_BADGES[run.status] || {
+                          label: formatHumanLabel(run.status),
+                          cls: RUN_STATUS_BADGES.skipped_unconfigured.cls,
+                        };
+                        return (
+                          <tr key={run.id}>
+                            <td className="px-4 py-2.5 text-gray-300">
+                              <TimeDisplay value={run.started_at} />
+                            </td>
+                            <td className="px-4 py-2.5 capitalize text-gray-300">
+                              {formatHumanLabel(run.trigger)}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <span
+                                className={`rounded-full border px-2 py-0.5 font-semibold ${runBadge.cls}`}
+                              >
+                                {runBadge.label}
+                              </span>
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono text-gray-200">
+                              {run.provider_count} / {run.ledger_count}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono text-gray-200">{run.drift_count}</td>
+                            <td className="px-4 py-2.5 text-right font-mono text-gray-200">
+                              {run.refunds_processed} / {run.roles_revoked}
+                            </td>
+                            <td className="px-4 py-2.5 text-gray-400 max-w-xs truncate" title={run.error_message || ''}>
+                              {run.error_message || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -822,8 +884,12 @@ export default function DonationsAdmin() {
                               </span>
                             )}
                           </td>
-                          <td className="px-4 py-2.5 capitalize text-gray-200">{rec.status.replace('_', ' ')}</td>
-                          <td className="px-4 py-2.5 capitalize text-gray-400">{rec.source}</td>
+                          <td className="px-4 py-2.5 capitalize text-gray-200">
+                            {formatHumanLabel(rec.status)}
+                          </td>
+                          <td className="px-4 py-2.5 capitalize text-gray-400">
+                            {formatHumanLabel(rec.source)}
+                          </td>
                           <td className="px-4 py-2.5 text-gray-300">
                             <TimeDisplay value={rec.donated_at} />
                           </td>
@@ -887,27 +953,35 @@ export default function DonationsAdmin() {
                         </td>
                       </tr>
                     ) : (
-                      webhooksData.events.map((ev) => (
-                        <tr key={ev.id}>
-                          <td className="px-4 py-2.5 text-gray-300">
-                            <TimeDisplay value={ev.received_at} />
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-gray-200">{ev.event_type}</td>
-                          <td className="px-4 py-2.5 font-mono text-gray-300">{ev.external_transaction_id || '—'}</td>
-                          <td className="px-4 py-2.5">
-                            <span
-                              className={`rounded-full border px-2 py-0.5 font-semibold ${
-                                WEBHOOK_STATUS_BADGES[ev.status] || WEBHOOK_STATUS_BADGES.ignored
-                              }`}
+                      webhooksData.events.map((ev) => {
+                        const whBadge = WEBHOOK_STATUS_BADGES[ev.status] || {
+                          label: formatHumanLabel(ev.status),
+                          cls: WEBHOOK_STATUS_BADGES.ignored.cls,
+                        };
+                        const formattedDetail = formatWebhookDetail(ev.detail_json);
+                        return (
+                          <tr key={ev.id}>
+                            <td className="px-4 py-2.5 text-gray-300">
+                              <TimeDisplay value={ev.received_at} />
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-gray-200">{ev.event_type}</td>
+                            <td className="px-4 py-2.5 font-mono text-gray-300">{ev.external_transaction_id || '—'}</td>
+                            <td className="px-4 py-2.5">
+                              <span
+                                className={`rounded-full border px-2 py-0.5 font-semibold ${whBadge.cls}`}
+                              >
+                                {whBadge.label}
+                              </span>
+                            </td>
+                            <td
+                              className="px-4 py-2.5 text-gray-300 max-w-xs truncate"
+                              title={formattedDetail !== '—' ? formattedDetail : undefined}
                             >
-                              {ev.status}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-gray-400 max-w-xs truncate" title={ev.detail_json}>
-                            {ev.detail_json}
-                          </td>
-                        </tr>
-                      ))
+                              {formattedDetail}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -1182,6 +1256,7 @@ export default function DonationsAdmin() {
                     }
                     className="text-gray-400 hover:text-white p-1"
                     title="Copy webhook URL"
+                    aria-label="Copy webhook URL"
                   >
                     <ClipboardDocumentIcon className="h-4 w-4" />
                   </button>
@@ -1223,8 +1298,10 @@ export default function DonationsAdmin() {
               <h3 className="text-lg font-bold text-white">Link Donor to Discord Member</h3>
               <button
                 type="button"
+                disabled={creatingLink}
                 onClick={() => !creatingLink && setCreateOpen(false)}
-                className="text-gray-400 hover:text-white p-1"
+                className="text-gray-400 hover:text-white p-1 disabled:opacity-40"
+                aria-label="Close modal"
               >
                 <XMarkIcon className="h-5 w-5" />
               </button>
@@ -1248,17 +1325,18 @@ export default function DonationsAdmin() {
                 <div className="mt-1.5 max-h-36 overflow-y-auto rounded-lg bg-gray-900 border border-gray-700 divide-y divide-gray-800">
                   {memberMatches.map((m) => (
                     <button
-                      key={m.user_id}
+                      key={m.id}
                       type="button"
                       onClick={() => {
-                        setCreateMemberId(m.user_id);
+                        skipNextMemberSearchRef.current = true;
+                        setCreateMemberId(String(m.id || ''));
                         setMemberQuery(`${m.display_name} (@${m.username})`);
                         setMemberMatches([]);
                       }}
                       className="w-full px-3 py-2 text-left text-xs hover:bg-gray-800 flex items-center justify-between"
                     >
                       <span className="text-white font-medium">{m.display_name}</span>
-                      <span className="font-mono text-gray-400">{m.user_id}</span>
+                      <span className="font-mono text-gray-400">{m.id}</span>
                     </button>
                   ))}
                 </div>

@@ -21,10 +21,11 @@ pub const QA_CUSTOM_ID_PREFIX: &str = "qa:";
 pub use commands::{post_qa_hub_panel, qa, setup_qa_panel};
 pub use forum::{
     ForumReconcileSummary, ForumReplyMessage, ForumThreadReconcileStats, JOB_QA_FORUM_RECONCILE,
-    delete_forum_answer_message, forum_thread_url, on_forum_message, on_forum_message_update,
-    on_forum_messages_deleted, reconcile_all_forum_replies_once, reconcile_forum_thread_replies,
-    reconcile_forum_thread_snapshot, spawn_qa_forum_reply_reconcile_task,
-    sync_answer_forum_message, sync_question_and_answers_forum, sync_question_forum_post,
+    QaForumSyncError, delete_forum_answer_message, forum_thread_url, on_forum_message,
+    on_forum_message_update, on_forum_messages_deleted, reconcile_all_forum_replies_once,
+    reconcile_forum_thread_replies, reconcile_forum_thread_snapshot,
+    spawn_qa_forum_reply_reconcile_task, sync_answer_forum_message,
+    sync_question_and_answers_forum, sync_question_forum_post, sync_question_forum_post_debounced,
     trigger_qa_forum_reply_reconciliation,
 };
 pub use interactions::handle_qa_interaction;

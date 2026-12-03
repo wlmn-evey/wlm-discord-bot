@@ -2,8 +2,8 @@ use poise::serenity_prelude as serenity;
 use rand::Rng;
 use serenity::{
     ButtonStyle, ChannelId, ChannelType, Color, CreateAllowedMentions, CreateButton,
-    CreateComponent, CreateThread, CreateWebhook, ExecuteWebhook, GuildId, ThreadId, UserId,
-    WebhookId,
+    CreateComponent, CreateThread, CreateWebhook, EditMessage, ExecuteWebhook, GuildId,
+    MessageFlags, ThreadId, UserId, WebhookId,
 };
 use tracing::{info, warn};
 
@@ -115,6 +115,7 @@ pub fn render_spawn_alert_card<'a>(
     rampage: &GooseRampageRow,
     source: GooseSpawnSource,
     base_duration_minutes: i64,
+    has_watch_thread: bool,
 ) -> Vec<CreateComponent<'a>> {
     let chaos = rampage.parsed_chaos_level();
     let line = pick_line(SPAWN_MESSAGES).replace("{goose}", &rampage.goose_name);
@@ -125,6 +126,11 @@ pub fn render_spawn_alert_card<'a>(
         format!("<@{}>", rampage.harvester_id)
     } else {
         "Staff".to_string()
+    };
+    let footer = if has_watch_thread {
+        "-# Chaos actions unfold inside the Goose Watch thread below · Run `/goose status` or `/goose info` anytime."
+    } else {
+        "-# Chaos actions unfold right here in this channel · Run `/goose status` or `/goose info` anytime."
     };
 
     vec![container(
@@ -148,9 +154,7 @@ pub fn render_spawn_alert_card<'a>(
             )),
             divider(),
             button_row(vec![make_feed_button(rampage.id)]),
-            text(
-                "-# Chaos actions unfold inside the Goose Watch thread below · Run `/goose status` or `/goose info` anytime.",
-            ),
+            text(footer),
         ],
     )]
 }
@@ -210,7 +214,7 @@ pub async fn announce_spawn_and_setup_thread(
     source: GooseSpawnSource,
     base_duration_minutes: i64,
 ) -> (Option<u64>, bool) {
-    let card = render_spawn_alert_card(rampage, source, base_duration_minutes);
+    let card = render_spawn_alert_card(rampage, source, base_duration_minutes, true);
     let sent_msg = match channel_id
         .widen()
         .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
@@ -245,6 +249,20 @@ pub async fn announce_spawn_and_setup_thread(
                     error = %err,
                     "Could not create Goose Watch thread; periodic actions will post in parent channel"
                 );
+                // Update Spawn Alert footer so it honestly reflects parent-channel fallback.
+                let updated_card =
+                    render_spawn_alert_card(rampage, source, base_duration_minutes, false);
+                let _ = channel_id
+                    .widen()
+                    .edit_message(
+                        http,
+                        msg.id,
+                        EditMessage::new()
+                            .flags(MessageFlags::IS_COMPONENTS_V2)
+                            .components(updated_card)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await;
                 None
             }
         }
@@ -272,8 +290,14 @@ pub async fn announce_spawn_and_setup_thread(
         }
     };
 
-    let has_webhook = webhook.is_some();
-    if let Err(err) = db::goose::attach_broadcast_targets(
+    let webhook_backup = webhook.as_ref().map(|(id, tok)| GooseRampageWebhook {
+        rampage_id: rampage.id,
+        webhook_id: *id as i64,
+        webhook_token: tok.clone(),
+    });
+
+    let mut has_webhook = webhook.is_some();
+    match db::goose::attach_broadcast_targets(
         &state.pool,
         rampage.id,
         channel_id.get(),
@@ -282,11 +306,21 @@ pub async fn announce_spawn_and_setup_thread(
     )
     .await
     {
-        warn!(
-            rampage_id = rampage.id,
-            error = %err,
-            "Failed to persist Goose broadcast targets"
-        );
+        Ok(true) => {}
+        Ok(false) => {
+            // Rampage ended concurrently before we finished setup — delete the newly created webhook!
+            has_webhook = false;
+            cleanup_webhook_best_effort(http, webhook_backup).await;
+        }
+        Err(err) => {
+            warn!(
+                rampage_id = rampage.id,
+                error = %err,
+                "Failed to persist Goose broadcast targets; cleaning up temporary webhook"
+            );
+            has_webhook = false;
+            cleanup_webhook_best_effort(http, webhook_backup).await;
+        }
     }
 
     // Drop a welcome line inside the Watch Thread so members know what to expect.
@@ -386,13 +420,34 @@ pub async fn post_chaos_action(
         {
             Ok(_) => return,
             Err(err) => {
-                warn!(
-                    rampage_id = rampage.id,
-                    webhook_id = wid_nz.get(),
-                    error = %err,
-                    "Goose webhook execution failed; clearing stale webhook and falling back to V2 card"
+                let is_permanent_webhook_error = matches!(
+                    &err,
+                    serenity::Error::Http(http_err)
+                        if matches!(
+                            http_err.status_code(),
+                            Some(
+                                serenity::http::StatusCode::NOT_FOUND
+                                    | serenity::http::StatusCode::UNAUTHORIZED
+                            )
+                        )
                 );
-                let _ = db::goose::delete_rampage_webhook(&state.pool, rampage.id).await;
+                if is_permanent_webhook_error {
+                    warn!(
+                        rampage_id = rampage.id,
+                        webhook_id = wid_nz.get(),
+                        error = %err,
+                        "Goose webhook permanently invalid (401/404); cleaning up and clearing DB record"
+                    );
+                    cleanup_webhook_best_effort(http, Some(wh)).await;
+                    let _ = db::goose::delete_rampage_webhook(&state.pool, rampage.id).await;
+                } else {
+                    warn!(
+                        rampage_id = rampage.id,
+                        webhook_id = wid_nz.get(),
+                        error = %err,
+                        "Transient Goose webhook execution failure; keeping webhook record and falling back to V2 card"
+                    );
+                }
             }
         }
     }
@@ -586,6 +641,14 @@ pub async fn cleanup_webhook_best_effort(
     }
 }
 
+/// Settled outcome of a Goose XP/coin bonus award so callers log and announce accurate rewards.
+pub struct GooseRewardOutcome {
+    pub display_text: String,
+    pub xp_awarded: i64,
+    pub coins_awarded: i64,
+    pub failed: bool,
+}
+
 /// Award bonus XP for Goose Blessings or Golden Goose Tomato, respecting GDPR `xp_tracking`
 /// opt-out (falling back to Tomato Coins if the member opted out of XP tracking) and granting
 /// any milestone level role rewards if the XP pushes the member up a level.
@@ -597,18 +660,40 @@ pub async fn award_goose_xp_or_coins(
     user_id: UserId,
     xp_amount: i64,
     fallback_coins: i64,
-) -> String {
+) -> GooseRewardOutcome {
     let uid = user_id.get();
     if db::privacy::is_restricted_fail_closed(&state.pool, uid, "xp_tracking").await {
-        let _ =
-            db::tomato::increment_stat(&state.pool, uid, TomatoStatField::Coins, fallback_coins)
-                .await;
-        return format!("**+{fallback_coins} Tomato Coins**");
+        return match db::tomato::increment_stat(
+            &state.pool,
+            uid,
+            TomatoStatField::Coins,
+            fallback_coins,
+        )
+        .await
+        {
+            Ok(_) => GooseRewardOutcome {
+                display_text: format!("**+{fallback_coins} Tomato Coins**"),
+                xp_awarded: 0,
+                coins_awarded: fallback_coins,
+                failed: false,
+            },
+            Err(err) => {
+                warn!(user_id = uid, error = %err, "Failed to award fallback Goose bonus coins");
+                GooseRewardOutcome {
+                    display_text:
+                        "a warm goose honk *(bonus coins couldn't be credited right now)*"
+                            .to_string(),
+                    xp_awarded: 0,
+                    coins_awarded: 0,
+                    failed: true,
+                }
+            }
+        };
     }
 
     match db::levels::adjust_user_xp(&state.pool, uid, guild_id.get(), xp_amount).await {
         Ok(adj) => {
-            if adj.new_level > adj.old_level {
+            let display_text = if adj.new_level > adj.old_level {
                 let _ = grant_level_rewards_with_handles(
                     http,
                     cache,
@@ -622,11 +707,23 @@ pub async fn award_goose_xp_or_coins(
                 format!("**+{xp_amount} XP** *(Level Up → Lv {}!)*", adj.new_level)
             } else {
                 format!("**+{xp_amount} XP**")
+            };
+            GooseRewardOutcome {
+                display_text,
+                xp_awarded: xp_amount,
+                coins_awarded: 0,
+                failed: false,
             }
         }
         Err(err) => {
             warn!(user_id = uid, error = %err, "Failed to award Goose bonus XP");
-            format!("**+{xp_amount} XP**")
+            GooseRewardOutcome {
+                display_text: "a warm goose honk *(bonus XP couldn't be credited right now)*"
+                    .to_string(),
+                xp_awarded: 0,
+                coins_awarded: 0,
+                failed: true,
+            }
         }
     }
 }

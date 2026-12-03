@@ -1,11 +1,39 @@
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
-use crate::serde_snowflake::truncate_chars;
+use crate::serde_snowflake::{from_db_id, truncate_chars};
 
+use super::erasure::{ErasureSummary, execute_member_erasure_in_tx};
 use super::{
     DSR_TYPE_METADATA, DsrArchiveRow, DsrRow, NOTES_MAX_LEN, PrivacyError, PrivacyResult,
     PrivacySettingsRow, USERNAME_MAX_LEN, sanitize_control_chars,
 };
+
+async fn record_privacy_audit_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    guild_id: u64,
+    action: &str,
+    target_user_id: Option<u64>,
+    moderator_id: u64,
+    reason: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO moderation_logs (
+            guild_id, action, target_user_id, channel_id, moderator_id, reason,
+            track, severity_weight, duration_minutes
+        )
+        VALUES ($1, $2, $3, NULL, $4, $5, 'conduct', 0, NULL)
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(action)
+    .bind(target_user_id.map(|id| id as i64))
+    .bind(moderator_id as i64)
+    .bind(reason)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
 
 fn validate_dsr_type(raw: &str) -> PrivacyResult<&'static str> {
     let clean = raw.trim().to_ascii_lowercase();
@@ -32,8 +60,9 @@ fn validate_dsr_status(raw: &str) -> PrivacyResult<&'static str> {
     }
 }
 
-/// Submit a Data Subject Request. Idempotent on `(discord_user_id, request_type)` for active
-/// (`pending`/`in_progress`) requests so duplicate public submissions cannot probe existing users.
+/// Submit a Data Subject Request. Idempotent on `(guild_id, discord_user_id, request_type)`
+/// for active (`pending`/`in_progress`) requests so duplicate public submissions cannot probe
+/// existing users and multi-guild requests remain strictly isolated.
 pub async fn submit_dsr(
     pool: &PgPool,
     guild_id: u64,
@@ -52,50 +81,62 @@ pub async fn submit_dsr(
         .map(|s| truncate_chars(&s, NOTES_MAX_LEN))
         .unwrap_or_default();
 
-    let inserted: Option<DsrRow> = sqlx::query_as(
-        r#"
-        INSERT INTO data_subject_requests (
-            guild_id, discord_user_id, discord_username, request_type, requester_notes
+    for _ in 0..2 {
+        let inserted: Option<DsrRow> = sqlx::query_as(
+            r#"
+            INSERT INTO data_subject_requests (
+                guild_id, discord_user_id, discord_username, request_type, requester_notes
+            )
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (guild_id, discord_user_id, request_type) WHERE status IN ('pending', 'in_progress')
+            DO NOTHING
+            RETURNING
+                id, guild_id, discord_user_id, discord_username, request_type, status,
+                identity_verified, identity_verified_by, identity_verified_at,
+                requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+            "#,
         )
-        VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (discord_user_id, request_type) WHERE status IN ('pending', 'in_progress')
-        DO NOTHING
-        RETURNING
-            id, guild_id, discord_user_id, discord_username, request_type, status,
-            identity_verified, identity_verified_by, identity_verified_at,
-            requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(discord_user_id as i64)
-    .bind(&clean_username)
-    .bind(valid_type)
-    .bind(&clean_notes)
-    .fetch_optional(pool)
-    .await?;
+        .bind(guild_id as i64)
+        .bind(discord_user_id as i64)
+        .bind(&clean_username)
+        .bind(valid_type)
+        .bind(&clean_notes)
+        .fetch_optional(pool)
+        .await?;
 
-    if let Some(row) = inserted {
-        return Ok((row, true));
+        if let Some(row) = inserted {
+            return Ok((row, true));
+        }
+
+        let existing: Option<DsrRow> = sqlx::query_as(
+            r#"
+            SELECT
+                id, guild_id, discord_user_id, discord_username, request_type, status,
+                identity_verified, identity_verified_by, identity_verified_at,
+                requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+            FROM data_subject_requests
+            WHERE guild_id = $1
+              AND discord_user_id = $2
+              AND request_type = $3
+              AND status IN ('pending', 'in_progress')
+            ORDER BY id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(discord_user_id as i64)
+        .bind(valid_type)
+        .fetch_optional(pool)
+        .await?;
+
+        if let Some(row) = existing {
+            return Ok((row, false));
+        }
     }
 
-    let existing: DsrRow = sqlx::query_as(
-        r#"
-        SELECT
-            id, guild_id, discord_user_id, discord_username, request_type, status,
-            identity_verified, identity_verified_by, identity_verified_at,
-            requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
-        FROM data_subject_requests
-        WHERE discord_user_id = $1 AND request_type = $2 AND status IN ('pending', 'in_progress')
-        ORDER BY id DESC
-        LIMIT 1
-        "#,
-    )
-    .bind(discord_user_id as i64)
-    .bind(valid_type)
-    .fetch_one(pool)
-    .await?;
-
-    Ok((existing, false))
+    Err(PrivacyError::Conflict(
+        "Request status changed concurrently; please resubmit.".to_string(),
+    ))
 }
 
 pub async fn list_dsrs(
@@ -169,15 +210,30 @@ pub async fn get_dsr(pool: &PgPool, guild_id: u64, dsr_id: i64) -> PrivacyResult
     Ok(row)
 }
 
-pub async fn verify_dsr_identity(
+async fn verify_dsr_identity_inner(
     pool: &PgPool,
     guild_id: u64,
     dsr_id: i64,
     admin_id: u64,
+    write_audit: bool,
 ) -> PrivacyResult<DsrRow> {
-    let existing = get_dsr(pool, guild_id, dsr_id)
-        .await?
-        .ok_or_else(|| PrivacyError::NotFound("Data request not found.".to_string()))?;
+    let mut tx = pool.begin().await?;
+    let existing: DsrRow = sqlx::query_as(
+        r#"
+        SELECT
+            id, guild_id, discord_user_id, discord_username, request_type, status,
+            identity_verified, identity_verified_by, identity_verified_at,
+            requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+        FROM data_subject_requests
+        WHERE guild_id = $1 AND id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(dsr_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| PrivacyError::NotFound("Data request not found.".to_string()))?;
 
     if matches!(existing.status.as_str(), "completed" | "rejected") {
         return Err(PrivacyError::Conflict(
@@ -193,7 +249,7 @@ pub async fn verify_dsr_identity(
             identity_verified_at = utc_now_iso(),
             status = CASE WHEN status = 'pending' THEN 'in_progress' ELSE status END,
             updated_at = utc_now_iso()
-        WHERE guild_id = $1 AND id = $2
+        WHERE guild_id = $1 AND id = $2 AND status IN ('pending', 'in_progress')
         RETURNING
             id, guild_id, discord_user_id, discord_username, request_type, status,
             identity_verified, identity_verified_by, identity_verified_at,
@@ -203,14 +259,188 @@ pub async fn verify_dsr_identity(
     .bind(guild_id as i64)
     .bind(dsr_id)
     .bind(admin_id as i64)
-    .fetch_one(pool)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| {
+        PrivacyError::Conflict(
+            "Cannot modify a data request that is already finalized.".to_string(),
+        )
+    })?;
 
+    if write_audit {
+        record_privacy_audit_in_tx(
+            &mut tx,
+            guild_id,
+            "privacy_dsr_verify_identity",
+            from_db_id(updated.discord_user_id).map(|n| n.get()),
+            admin_id,
+            &format!("Verified identity for DSR #{dsr_id}"),
+        )
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(updated)
+}
+
+pub async fn verify_dsr_identity(
+    pool: &PgPool,
+    guild_id: u64,
+    dsr_id: i64,
+    admin_id: u64,
+) -> PrivacyResult<DsrRow> {
+    verify_dsr_identity_inner(pool, guild_id, dsr_id, admin_id, false).await
+}
+
+/// Atomically verify DSR identity and write the GDPR `moderation_logs` audit row in one transaction.
+pub async fn verify_dsr_identity_with_audit(
+    pool: &PgPool,
+    guild_id: u64,
+    dsr_id: i64,
+    admin_id: u64,
+) -> PrivacyResult<DsrRow> {
+    verify_dsr_identity_inner(pool, guild_id, dsr_id, admin_id, true).await
+}
+
+async fn update_dsr_inner(
+    pool: &PgPool,
+    guild_id: u64,
+    dsr_id: i64,
+    admin_id: u64,
+    new_status: Option<&str>,
+    admin_notes: Option<&str>,
+    write_audit: bool,
+) -> PrivacyResult<DsrRow> {
+    let mut tx = pool.begin().await?;
+    let existing: DsrRow = sqlx::query_as(
+        r#"
+        SELECT
+            id, guild_id, discord_user_id, discord_username, request_type, status,
+            identity_verified, identity_verified_by, identity_verified_at,
+            requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+        FROM data_subject_requests
+        WHERE guild_id = $1 AND id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(dsr_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| PrivacyError::NotFound("Data request not found.".to_string()))?;
+
+    let requested_status = match new_status.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(validate_dsr_status(s)?),
+        None => None,
+    };
+
+    let merged_notes = match admin_notes {
+        Some(raw) => truncate_chars(&sanitize_control_chars(raw), NOTES_MAX_LEN),
+        None => existing.admin_notes.clone(),
+    };
+
+    let updated: DsrRow = if matches!(existing.status.as_str(), "completed" | "rejected") {
+        // Finalized DSRs cannot be reopened or flipped between statuses,
+        // but admin-note-only updates remain permitted (including on completed erasure DSRs).
+        if let Some(req_st) = requested_status
+            && req_st != existing.status
+        {
+            return Err(PrivacyError::Conflict(
+                "Cannot change the status of a data request that is already finalized.".to_string(),
+            ));
+        }
+        if merged_notes.trim().is_empty() {
+            return Err(PrivacyError::Validation(
+                "Admin notes cannot be empty on a finalized data request.".to_string(),
+            ));
+        }
+        sqlx::query_as(
+            r#"
+            UPDATE data_subject_requests
+            SET admin_notes = $3,
+                updated_at = utc_now_iso()
+            WHERE guild_id = $1 AND id = $2 AND status = $4
+            RETURNING
+                id, guild_id, discord_user_id, discord_username, request_type, status,
+                identity_verified, identity_verified_by, identity_verified_at,
+                requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(dsr_id)
+        .bind(&merged_notes)
+        .bind(&existing.status)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            PrivacyError::Conflict("Data request state changed concurrently.".to_string())
+        })?
+    } else {
+        let target_status = requested_status.unwrap_or(existing.status.as_str());
+
+        if existing.request_type == "erasure" && target_status == "completed" {
+            return Err(PrivacyError::Conflict(
+                "Erasure requests must be completed using the Execute Erasure workflow, not a manual status change."
+                    .to_string(),
+            ));
+        }
+
+        if matches!(target_status, "completed" | "rejected") && merged_notes.trim().is_empty() {
+            return Err(PrivacyError::Validation(
+                "Admin notes are required when completing or rejecting a data request.".to_string(),
+            ));
+        }
+
+        let finalizing = matches!(target_status, "completed" | "rejected");
+        sqlx::query_as(
+            r#"
+            UPDATE data_subject_requests
+            SET status = $3,
+                admin_notes = $4,
+                completed_by = CASE WHEN $5 THEN $6 ELSE completed_by END,
+                completed_at = CASE WHEN $5 THEN COALESCE(completed_at, utc_now_iso()) ELSE completed_at END,
+                updated_at = utc_now_iso()
+            WHERE guild_id = $1 AND id = $2 AND status IN ('pending', 'in_progress')
+            RETURNING
+                id, guild_id, discord_user_id, discord_username, request_type, status,
+                identity_verified, identity_verified_by, identity_verified_at,
+                requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(dsr_id)
+        .bind(target_status)
+        .bind(&merged_notes)
+        .bind(finalizing)
+        .bind(admin_id as i64)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            PrivacyError::Conflict(
+                "Cannot modify a data request that is already finalized.".to_string(),
+            )
+        })?
+    };
+
+    if write_audit {
+        record_privacy_audit_in_tx(
+            &mut tx,
+            guild_id,
+            "privacy_dsr_updated",
+            from_db_id(updated.discord_user_id).map(|n| n.get()),
+            admin_id,
+            &format!("Updated DSR #{dsr_id} (status={})", updated.status),
+        )
+        .await?;
+    }
+
+    tx.commit().await?;
     Ok(updated)
 }
 
 /// Update admin notes and/or status for non-erasure DSR workflows (or reject any DSR).
 /// Erasure DSRs cannot be marked `completed` via PATCH — they must execute via `execute_member_erasure`.
+/// Admin-note-only updates on already-finalized DSRs remain allowed without reopening them.
 pub async fn update_dsr(
     pool: &PgPool,
     guild_id: u64,
@@ -219,59 +449,37 @@ pub async fn update_dsr(
     new_status: Option<&str>,
     admin_notes: Option<&str>,
 ) -> PrivacyResult<DsrRow> {
-    let existing = get_dsr(pool, guild_id, dsr_id)
-        .await?
-        .ok_or_else(|| PrivacyError::NotFound("Data request not found.".to_string()))?;
-
-    let target_status = match new_status.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => validate_dsr_status(s)?,
-        None => existing.status.as_str(),
-    };
-
-    if existing.request_type == "erasure" && target_status == "completed" {
-        return Err(PrivacyError::Conflict(
-            "Erasure requests must be completed using the Execute Erasure workflow, not a manual status change."
-                .to_string(),
-        ));
-    }
-
-    let merged_notes = match admin_notes {
-        Some(raw) => truncate_chars(&sanitize_control_chars(raw), NOTES_MAX_LEN),
-        None => existing.admin_notes.clone(),
-    };
-
-    if matches!(target_status, "completed" | "rejected") && merged_notes.trim().is_empty() {
-        return Err(PrivacyError::Validation(
-            "Admin notes are required when completing or rejecting a data request.".to_string(),
-        ));
-    }
-
-    let finalizing = matches!(target_status, "completed" | "rejected");
-    let updated: DsrRow = sqlx::query_as(
-        r#"
-        UPDATE data_subject_requests
-        SET status = $3,
-            admin_notes = $4,
-            completed_by = CASE WHEN $5 THEN $6 ELSE completed_by END,
-            completed_at = CASE WHEN $5 THEN COALESCE(completed_at, utc_now_iso()) ELSE completed_at END,
-            updated_at = utc_now_iso()
-        WHERE guild_id = $1 AND id = $2
-        RETURNING
-            id, guild_id, discord_user_id, discord_username, request_type, status,
-            identity_verified, identity_verified_by, identity_verified_at,
-            requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
-        "#,
+    update_dsr_inner(
+        pool,
+        guild_id,
+        dsr_id,
+        admin_id,
+        new_status,
+        admin_notes,
+        false,
     )
-    .bind(guild_id as i64)
-    .bind(dsr_id)
-    .bind(target_status)
-    .bind(&merged_notes)
-    .bind(finalizing)
-    .bind(admin_id as i64)
-    .fetch_one(pool)
-    .await?;
+    .await
+}
 
-    Ok(updated)
+/// Atomically update a DSR and record the `moderation_logs` audit row in one transaction.
+pub async fn update_dsr_with_audit(
+    pool: &PgPool,
+    guild_id: u64,
+    dsr_id: i64,
+    admin_id: u64,
+    new_status: Option<&str>,
+    admin_notes: Option<&str>,
+) -> PrivacyResult<DsrRow> {
+    update_dsr_inner(
+        pool,
+        guild_id,
+        dsr_id,
+        admin_id,
+        new_status,
+        admin_notes,
+        true,
+    )
+    .await
 }
 
 pub async fn mark_erasure_dsr_completed(
@@ -282,6 +490,100 @@ pub async fn mark_erasure_dsr_completed(
     summary_note: &str,
 ) -> PrivacyResult<DsrRow> {
     let clean_note = truncate_chars(&sanitize_control_chars(summary_note), NOTES_MAX_LEN);
+    let updated: Option<DsrRow> = sqlx::query_as(
+        r#"
+        UPDATE data_subject_requests
+        SET status = 'completed',
+            admin_notes = CASE
+                WHEN admin_notes = '' THEN $4
+                ELSE admin_notes || E'\n' || $4
+            END,
+            completed_by = $3,
+            completed_at = utc_now_iso(),
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND id = $2
+          AND request_type = 'erasure'
+          AND identity_verified = TRUE
+          AND status IN ('pending', 'in_progress')
+        RETURNING
+            id, guild_id, discord_user_id, discord_username, request_type, status,
+            identity_verified, identity_verified_by, identity_verified_at,
+            requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(dsr_id)
+    .bind(admin_id as i64)
+    .bind(&clean_note)
+    .fetch_optional(pool)
+    .await?;
+
+    updated.ok_or_else(|| {
+        PrivacyError::Conflict(
+            "Erasure DSR must be active, verified, and of type `erasure` to complete.".to_string(),
+        )
+    })
+}
+
+/// Atomically lock the erasure DSR (`FOR UPDATE`), execute platform-wide member erasure,
+/// mark the DSR `completed`, and write the GDPR `moderation_logs` accountability entry in ONE
+/// PostgreSQL transaction. Returns `(updated_dsr, summary, verified_donor_guild_ids)`.
+pub async fn execute_dsr_erasure_with_audit(
+    pool: &PgPool,
+    guild_id: u64,
+    dsr_id: i64,
+    admin_id: u64,
+) -> PrivacyResult<(DsrRow, ErasureSummary, Vec<u64>)> {
+    let mut tx = pool.begin().await?;
+
+    let row: DsrRow = sqlx::query_as(
+        r#"
+        SELECT
+            id, guild_id, discord_user_id, discord_username, request_type, status,
+            identity_verified, identity_verified_by, identity_verified_at,
+            requester_notes, admin_notes, completed_by, completed_at, created_at, updated_at
+        FROM data_subject_requests
+        WHERE guild_id = $1 AND id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(dsr_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| PrivacyError::NotFound("Data request not found.".to_string()))?;
+
+    if row.request_type != "erasure" {
+        return Err(PrivacyError::Conflict(
+            "Only erasure requests can be executed through the erasure workflow.".to_string(),
+        ));
+    }
+    if matches!(row.status.as_str(), "completed" | "rejected") {
+        return Err(PrivacyError::Conflict(
+            "This erasure request has already been finalized.".to_string(),
+        ));
+    }
+    if !row.identity_verified {
+        return Err(PrivacyError::Conflict(
+            "Verify the requester's identity before previewing or executing erasure.".to_string(),
+        ));
+    }
+
+    let uid = from_db_id(row.discord_user_id)
+        .ok_or_else(|| PrivacyError::Validation("Invalid subject Discord user ID.".to_string()))?
+        .get();
+
+    let (summary, verified_donor_guilds) = execute_member_erasure_in_tx(&mut tx, uid).await?;
+
+    let summary_note = truncate_chars(
+        &sanitize_control_chars(&format!(
+            "Executed platform-wide erasure (deleted={}, anonymized={}, exempt={}).",
+            summary.total_deleted, summary.total_anonymized, summary.total_exempt
+        )),
+        NOTES_MAX_LEN,
+    );
+
     let updated: DsrRow = sqlx::query_as(
         r#"
         UPDATE data_subject_requests
@@ -293,7 +595,11 @@ pub async fn mark_erasure_dsr_completed(
             completed_by = $3,
             completed_at = utc_now_iso(),
             updated_at = utc_now_iso()
-        WHERE guild_id = $1 AND id = $2
+        WHERE guild_id = $1
+          AND id = $2
+          AND request_type = 'erasure'
+          AND identity_verified = TRUE
+          AND status IN ('pending', 'in_progress')
         RETURNING
             id, guild_id, discord_user_id, discord_username, request_type, status,
             identity_verified, identity_verified_by, identity_verified_at,
@@ -303,10 +609,25 @@ pub async fn mark_erasure_dsr_completed(
     .bind(guild_id as i64)
     .bind(dsr_id)
     .bind(admin_id as i64)
-    .bind(&clean_note)
-    .fetch_one(pool)
+    .bind(&summary_note)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| {
+        PrivacyError::Conflict("This erasure request has already been finalized.".to_string())
+    })?;
+
+    record_privacy_audit_in_tx(
+        &mut tx,
+        guild_id,
+        "privacy_dsr_erasure_executed",
+        Some(uid),
+        admin_id,
+        &format!("DSR #{dsr_id}: {summary_note}"),
+    )
     .await?;
-    Ok(updated)
+
+    tx.commit().await?;
+    Ok((updated, summary, verified_donor_guilds))
 }
 
 pub async fn list_dsr_archive(

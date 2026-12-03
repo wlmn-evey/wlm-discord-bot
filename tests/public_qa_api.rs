@@ -236,6 +236,13 @@ async fn public_qa_read_endpoints_are_approved_only_and_never_leak_author_ids() 
         meta_resp.headers().get(header::CACHE_CONTROL).unwrap(),
         "public, max-age=30"
     );
+    let vary_meta = meta_resp
+        .headers()
+        .get(header::VARY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(vary_meta.contains("Cookie") && vary_meta.contains("Authorization"));
     let meta = read_json(meta_resp).await;
     assert_eq!(meta["enabled"], true);
     assert_eq!(meta["public_web_enabled"], true);
@@ -257,6 +264,13 @@ async fn public_qa_read_endpoints_are_approved_only_and_never_leak_author_ids() 
         .await
         .unwrap();
     assert_eq!(list_resp.status(), StatusCode::OK);
+    let vary_list = list_resp
+        .headers()
+        .get(header::VARY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(vary_list.contains("Cookie") && vary_list.contains("Authorization"));
     let list_json = read_json(list_resp).await;
     let raw_list = list_json.to_string();
     assert_eq!(list_json["total"], 1);
@@ -269,6 +283,22 @@ async fn public_qa_read_endpoints_are_approved_only_and_never_leak_author_ids() 
     assert!(list_json["questions"][0].get("author_id").is_none());
     assert!(!raw_list.contains(&MEMBER_A.to_string()));
     assert!(!raw_list.contains("SUPER SECRET INTERNAL NOTE"));
+
+    // 2b. LIKE wildcards (`%` and `_`) are escaped in public search
+    for wildcard in ["%25", "_"] {
+        let wc_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/public/qa/questions?q={wildcard}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wc_resp.status(), StatusCode::OK);
+        assert_eq!(read_json(wc_resp).await["total"], 0);
+    }
 
     // 3. Detail endpoint: approved answers only, count_view=false respects opt-out
     let detail_no_count = router
@@ -304,8 +334,30 @@ async fn public_qa_read_endpoints_are_approved_only_and_never_leak_author_ids() 
         .await
         .unwrap();
     assert_eq!(detail_counted.status(), StatusCode::OK);
+    let vary_detail = detail_counted
+        .headers()
+        .get(header::VARY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(vary_detail.contains("Cookie") && vary_detail.contains("Authorization"));
     let detail2 = read_json(detail_counted).await;
     assert_eq!(detail2["question"]["view_count"], 1);
+
+    // Immediate repeat view from the same client is debounced (view_count stays 1)
+    let detail_debounced = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/public/qa/questions/{}", q_approved.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_debounced.status(), StatusCode::OK);
+    let detail3 = read_json(detail_debounced).await;
+    assert_eq!(detail3["question"]["view_count"], 1);
 
     // 4. Non-approved questions return 404 on public detail
     for hidden_id in [q_pending.id, q_rejected.id, q_closed.id] {
@@ -409,15 +461,20 @@ async fn public_qa_bearer_api_key_and_member_session_full_lifecycle_and_staff_is
         .unwrap();
     assert_eq!(bad_key.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. Valid Bearer API key + X-WLM-User-Id (server-to-server, no X-Requested-With needed!)
+    // 2. Signed regular Discord Member session cookie lifecycle (works offline without Bearer bypass)
+    let member_a_cookie =
+        create_signed_member_session_cookie(&state, "sess-regular-member-a", MEMBER_A, true).await;
+    let member_b_cookie =
+        create_signed_member_session_cookie(&state, "sess-regular-member-b", MEMBER_B, true).await;
+
     let create_q = router
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/public/qa/questions")
-                .header(header::AUTHORIZATION, format!("Bearer {API_KEY}"))
-                .header("x-wlm-user-id", MEMBER_A.to_string())
+                .header(header::COOKIE, &member_a_cookie)
+                .header("x-requested-with", "fetch")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
@@ -443,8 +500,7 @@ async fn public_qa_bearer_api_key_and_member_session_full_lifecycle_and_staff_is
         .oneshot(
             Request::builder()
                 .uri("/api/public/qa/my-questions")
-                .header(header::AUTHORIZATION, format!("Bearer {API_KEY}"))
-                .header("x-wlm-user-id", MEMBER_A.to_string())
+                .header(header::COOKIE, &member_a_cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -460,8 +516,7 @@ async fn public_qa_bearer_api_key_and_member_session_full_lifecycle_and_staff_is
         .oneshot(
             Request::builder()
                 .uri("/api/public/qa/my-questions")
-                .header(header::AUTHORIZATION, format!("Bearer {API_KEY}"))
-                .header("x-wlm-user-id", MEMBER_B.to_string())
+                .header(header::COOKIE, &member_b_cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -477,8 +532,8 @@ async fn public_qa_bearer_api_key_and_member_session_full_lifecycle_and_staff_is
             Request::builder()
                 .method("PUT")
                 .uri(format!("/api/public/qa/questions/{qid}"))
-                .header(header::AUTHORIZATION, format!("Bearer {API_KEY}"))
-                .header("x-wlm-user-id", MEMBER_A.to_string())
+                .header(header::COOKIE, &member_a_cookie)
+                .header("x-requested-with", "fetch")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
@@ -500,9 +555,6 @@ async fn public_qa_bearer_api_key_and_member_session_full_lifecycle_and_staff_is
 
     // 3. Regular non-staff Discord Member OAuth cookie works on /api/member/me & Public Q&A writes,
     //    is strictly blocked (403) from Staff endpoints, and does NOT get revoked when hitting /api/auth/me!
-    let member_b_cookie =
-        create_signed_member_session_cookie(&state, "sess-regular-member-b", MEMBER_B, true).await;
-
     let staff_me_denied = router
         .clone()
         .oneshot(
@@ -594,8 +646,8 @@ async fn public_qa_bearer_api_key_and_member_session_full_lifecycle_and_staff_is
             Request::builder()
                 .method("POST")
                 .uri(format!("/api/public/qa/questions/{qid}/accept/{ans_id}"))
-                .header(header::AUTHORIZATION, format!("Bearer {API_KEY}"))
-                .header("x-wlm-user-id", MEMBER_A.to_string())
+                .header(header::COOKIE, &member_a_cookie)
+                .header("x-requested-with", "fetch")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -605,6 +657,7 @@ async fn public_qa_bearer_api_key_and_member_session_full_lifecycle_and_staff_is
 
     // Detail fetched as Member B includes `my_vote: 1` and `is_author` on their answer
     let detail_b = router
+        .clone()
         .oneshot(
             Request::builder()
                 .uri(format!("/api/public/qa/questions/{qid}?count_view=false"))
@@ -621,4 +674,52 @@ async fn public_qa_bearer_api_key_and_member_session_full_lifecycle_and_staff_is
     assert_eq!(detail_b_json["question"]["accepted_answer_id"], ans_id);
     assert_eq!(detail_b_json["answers"][0]["is_accepted"], true);
     assert_eq!(detail_b_json["answers"][0]["is_author"], true);
+
+    // Vote rate limit applies to ALL state changes (insert #1 already happened; remove #2 & re-insert #3
+    // succeed, then 4th state change returns 429 Too Many Requests).
+    for val in [1, 1] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/public/qa/votes")
+                    .header(header::COOKIE, &member_b_cookie)
+                    .header("x-requested-with", "fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "target_type": "question",
+                            "target_id": qid,
+                            "value": val
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let rate_limited_vote = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/public/qa/votes")
+                .header(header::COOKIE, &member_b_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_type": "question",
+                        "target_id": qid,
+                        "value": 1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rate_limited_vote.status(), StatusCode::TOO_MANY_REQUESTS);
 }

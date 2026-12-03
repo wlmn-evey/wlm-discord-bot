@@ -127,6 +127,7 @@ pub async fn mine(ctx: BotContext<'_>) -> Result<(), BotError> {
 pub async fn setup_suggestion_panel(
     ctx: BotContext<'_>,
     #[description = "Channel to post the permanent Suggestion Box panel in (defaults to here)"]
+    #[channel_types("Text", "News")]
     channel: Option<serenity::GuildChannel>,
 ) -> Result<(), BotError> {
     let Some(guild_id) = ctx.guild_id() else {
@@ -188,11 +189,17 @@ pub async fn setup_suggestion_panel(
             send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
         }
         Err(err) => {
+            tracing::warn!(
+                guild_id = guild_id.get(),
+                channel_id = target_ch.get(),
+                error = %err,
+                "Failed to post Suggestion Box panel"
+            );
             let card = build_info_card(
                 Color::RED,
                 "Couldn't Post Suggestion Box Panel",
                 format!(
-                    "Failed to post in <#{}>: {err}\nPlease check the bot has View Channel and Send Messages permissions there.",
+                    "Failed to post in <#{}>. Please check that it is a text/announcement channel and the bot has View Channel and Send Messages permissions there.",
                     target_ch.get()
                 ),
             );

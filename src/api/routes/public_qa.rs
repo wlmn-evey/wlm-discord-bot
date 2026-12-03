@@ -1,16 +1,19 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serenity::model::id::GuildId;
 
 use crate::api::auth::{ApiError, OptionalPublicQaActor, PublicQaActor};
 use crate::bot::qa::{
     notify_author_answer_accepted, post_answer_mod_alert, post_question_mod_alert,
-    resolve_public_author_label, sync_question_forum_post,
+    resolve_public_author_label, sync_question_forum_post, sync_question_forum_post_debounced,
 };
 use crate::db::qa::{
     self, PublicQuestionSort, QaAnswerRow, QaCategoryRow, QaError, QaQuestionRow, QaSettingsRow,
@@ -91,12 +94,68 @@ fn require_active_member(actor: &PublicQaActor) -> Result<u64, ApiError> {
     Ok(actor.user_id)
 }
 
+const PUBLIC_QA_VIEW_DEBOUNCE_SECS: u64 = 60;
+const PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES: usize = 4_000;
+
+static PUBLIC_QA_VIEW_DEBOUNCE: OnceLock<DashMap<(u64, i64, String), Instant>> = OnceLock::new();
+
+fn should_increment_public_view(
+    guild_id: u64,
+    question_id: i64,
+    viewer_id: Option<u64>,
+    headers: &HeaderMap,
+) -> bool {
+    let map = PUBLIC_QA_VIEW_DEBOUNCE.get_or_init(DashMap::new);
+    let now = Instant::now();
+    let window = Duration::from_secs(PUBLIC_QA_VIEW_DEBOUNCE_SECS);
+    if map.len() >= PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES {
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < window);
+        if map.len() >= PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES {
+            // Saturated under high anonymous rotation: skip DB write rather than growing unboundedly.
+            return false;
+        }
+    }
+
+    let viewer_key = if let Some(uid) = viewer_id {
+        format!("u:{uid}")
+    } else {
+        // Coalesce repeated anonymous hits per question (using IP/UA bucket when present, else global
+        // per-question anonymous bucket so unauthenticated GET floods cannot hammer PostgreSQL).
+        let raw_ip = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next_back())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .unwrap_or("anon");
+        format!("a:{raw_ip}")
+    };
+
+    let key = (guild_id, question_id, viewer_key);
+    if let Some(prev) = map.get(&key)
+        && now.saturating_duration_since(*prev) < window
+    {
+        return false;
+    }
+    map.insert(key, now);
+    true
+}
+
 fn with_public_cache_headers<T: Serialize>(body: T, cacheable: bool) -> Response {
     let mut resp = Json(body).into_response();
+    resp.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
     if cacheable {
         resp.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=30"),
+        );
+    } else {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
         );
     }
     resp
@@ -647,6 +706,7 @@ pub async fn get_public_qa_question_detail(
     State(state): State<AppState>,
     Path(question_id): Path<i64>,
     Query(query): Query<PublicQaDetailQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let guild_id = require_guild_id(&state)?;
     let _ = require_public_qa_enabled(&state, guild_id).await?;
@@ -671,7 +731,9 @@ pub async fn get_public_qa_question_detail(
         ));
     }
 
+    let viewer_id_for_view = actor.as_ref().map(|a| a.user_id);
     if query.count_view.unwrap_or(true)
+        && should_increment_public_view(guild_id, question_id, viewer_id_for_view, &headers)
         && qa::increment_view_count_if_approved(&state.pool, guild_id, question_id)
             .await
             .unwrap_or(false)
@@ -782,6 +844,7 @@ pub async fn list_my_qa_questions(
         guild_id,
         &QuestionFilter {
             status: status_filter,
+            approved_or_closed_only: false,
             category_id: None,
             tag_id: None,
             author_id: Some(actor.user_id),
@@ -882,6 +945,16 @@ pub async fn edit_public_qa_question(
         .unwrap_or_default();
 
     if returned_to_pending && let Some(handle) = state.discord_handle().await {
+        if updated.forum_thread_id.is_some() {
+            let _ = sync_question_forum_post(
+                &handle.http,
+                Some(&handle.cache),
+                &state.pool,
+                guild_id,
+                updated.id,
+            )
+            .await;
+        }
         post_question_mod_alert(
             &handle.http,
             Some(&handle.cache),
@@ -1015,7 +1088,7 @@ pub async fn vote_public_qa(
     if target_type == VoteTarget::Question
         && let Some(handle) = state.discord_handle().await
     {
-        let _ = sync_question_forum_post(
+        let _ = sync_question_forum_post_debounced(
             &handle.http,
             Some(&handle.cache),
             &state.pool,

@@ -611,11 +611,11 @@ fn validate_directory_query(
         ));
     }
 
-    if !can_moderate && matches!(status.as_str(), "warned" | "noted") {
+    if !can_moderate && matches!(status.as_str(), "warned" | "noted" | "timed_out") {
         return Err(ApiError::with_code(
             StatusCode::FORBIDDEN,
             "insufficient_permissions",
-            "Moderator or Administrator role required to filter by warnings or staff notes.",
+            "Moderator or Administrator role required to filter by warnings, timeouts, or staff notes.",
         ));
     }
 
@@ -872,7 +872,9 @@ fn snapshot_to_dto(
         account_created_at: m.account_created_at.to_rfc3339(),
         account_age_days,
         premium_since: m.premium_since.map(|d| d.to_rfc3339()),
-        communication_disabled_until: m.communication_disabled_until.map(|d| d.to_rfc3339()),
+        communication_disabled_until: can_moderate
+            .then(|| m.communication_disabled_until.map(|d| d.to_rfc3339()))
+            .flatten(),
         role_ids: m.role_ids.iter().map(|id| id.to_string()).collect(),
         highest_role_color: m.highest_role_color,
         staff_tier: m.staff_tier.clone(),

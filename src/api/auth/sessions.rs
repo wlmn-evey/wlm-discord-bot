@@ -60,13 +60,13 @@ pub async fn logout(
     )
 }
 
-/// Revoke ALL active sessions for the currently authenticated staff member ("Sign out everywhere").
+/// Revoke ALL active sessions for the currently authenticated user ("Sign out everywhere").
 pub async fn logout_all(
-    StaffAuth(staff): StaffAuth,
+    MemberAuth(member): MemberAuth,
     State(state): State<AppState>,
     plain_jar: CookieJar,
 ) -> Result<(CookieJar, Json<RevokeUserSessionsResponse>), ApiError> {
-    let uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let uid = member.user_id.parse::<u64>().unwrap_or(0);
     let revoked_count = if uid > 0 {
         db::sessions::revoke_all_user_sessions(&state.pool, uid)
             .await
@@ -93,14 +93,14 @@ pub async fn logout_all(
     ))
 }
 
-/// List active sessions belonging to the currently signed-in staff member.
+/// List active sessions belonging to the currently signed-in user (member or staff).
 pub async fn list_my_sessions(
-    StaffAuth(staff): StaffAuth,
+    MemberAuth(member): MemberAuth,
     State(state): State<AppState>,
 ) -> Result<Json<SessionsListResponse>, ApiError> {
-    let uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let uid = member.user_id.parse::<u64>().unwrap_or(0);
     let sessions = if uid > 0 {
-        db::sessions::list_user_sessions(&state.pool, uid, staff.session_id.as_deref())
+        db::sessions::list_user_sessions(&state.pool, uid, member.session_id.as_deref())
             .await
             .map_err(|err| {
                 error!(error = %err, "Failed to list user sessions");
@@ -115,13 +115,13 @@ pub async fn list_my_sessions(
     Ok(Json(SessionsListResponse { sessions }))
 }
 
-/// Revoke one specific session belonging to the current staff member by its non-secret `public_id`.
+/// Revoke one specific session belonging to the current user by its non-secret `public_id` (or hashed ID).
 pub async fn revoke_my_session(
-    StaffAuth(staff): StaffAuth,
+    MemberAuth(member): MemberAuth,
     State(state): State<AppState>,
     AxumPath(public_id): AxumPath<String>,
 ) -> Result<Json<RevokeSessionResponse>, ApiError> {
-    let uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let uid = member.user_id.parse::<u64>().unwrap_or(0);
     let revoked = if uid > 0 {
         db::sessions::revoke_session_by_public_id(&state.pool, uid, &public_id)
             .await

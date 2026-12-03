@@ -5,8 +5,8 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, Color, ComponentInteraction, ComponentInteractionCollector,
     ComponentInteractionDataKind, CreateAllowedMentions, CreateButton, CreateComponent,
-    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, GuildId, ModalInteraction,
-    User,
+    CreateInteractionResponseFollowup, CreateSelectMenu, CreateSelectMenuKind,
+    CreateSelectMenuOption, GuildId, ModalInteraction, User,
 };
 use tracing::warn;
 
@@ -21,11 +21,12 @@ use crate::db;
 use crate::serde_snowflake::{format_discord_timestamp, tail_chars, truncate_chars};
 
 use super::auth::{
-    cached_user_is_staff_moderator, invoker_display_name, is_staff_moderator,
+    cached_user_is_staff_moderator, can_actor_manage_staff_notes_for,
+    can_actor_view_staff_notes_for, invoker_display_name, is_staff_moderator,
     member_is_staff_moderator, resolve_live_member,
 };
 use super::dossier_views::{build_note_modal, save_note_from_modal};
-use super::notes_delete::delete_note_and_log;
+use super::notes_delete::{NoteDeleteOutcome, delete_note_and_log};
 
 const NOTES_PER_PAGE: i64 = 10;
 const NOTES_IDLE_SECS: u64 = 120;
@@ -67,6 +68,22 @@ pub async fn note(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
+    let Some(invoker) = ctx.author_member().await else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Couldn't verify your server roles right now.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    if let Err(msg) =
+        can_actor_manage_staff_notes_for(ctx.cache(), guild_id, &invoker, user.id, &ctx.data())
+    {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
 
     if let Some(raw) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         ctx.defer_ephemeral().await?;
@@ -146,6 +163,7 @@ struct NotesControls<'a> {
     prev_id: &'a str,
     ind_id: &'a str,
     next_id: &'a str,
+    can_manage: bool,
 }
 
 async fn render_notes_card<'a>(
@@ -217,34 +235,38 @@ async fn render_notes_card<'a>(
     ];
 
     if let Some(ctrl) = controls {
-        children.push(divider());
-        children.push(button_row(vec![
-            CreateButton::new(ctrl.add_id.to_string())
-                .label("Add Note")
-                .emoji(unicode_emoji("📝"))
-                .style(ButtonStyle::Primary),
-        ]));
-        if !rows.is_empty() {
-            let del_opts: Vec<CreateSelectMenuOption<'a>> = rows
-                .iter()
-                .take(10)
-                .map(|n| {
-                    CreateSelectMenuOption::new(
-                        truncate_chars(&format!("Delete #{}: {}", n.id, n.content), 95),
-                        n.id.to_string(),
+        if ctrl.can_manage || total_pages > 1 {
+            children.push(divider());
+        }
+        if ctrl.can_manage {
+            children.push(button_row(vec![
+                CreateButton::new(ctrl.add_id.to_string())
+                    .label("Add Note")
+                    .emoji(unicode_emoji("📝"))
+                    .style(ButtonStyle::Primary),
+            ]));
+            if !rows.is_empty() {
+                let del_opts: Vec<CreateSelectMenuOption<'a>> = rows
+                    .iter()
+                    .take(10)
+                    .map(|n| {
+                        CreateSelectMenuOption::new(
+                            truncate_chars(&format!("Delete #{}: {}", n.id, n.content), 95),
+                            n.id.to_string(),
+                        )
+                        .description("Removes this note and logs to #mod-log")
+                    })
+                    .collect();
+                children.push(select_row(
+                    CreateSelectMenu::new(
+                        ctrl.del_id.to_string(),
+                        CreateSelectMenuKind::String {
+                            options: del_opts.into(),
+                        },
                     )
-                    .description("Removes this note and logs to #mod-log")
-                })
-                .collect();
-            children.push(select_row(
-                CreateSelectMenu::new(
-                    ctrl.del_id.to_string(),
-                    CreateSelectMenuKind::String {
-                        options: del_opts.into(),
-                    },
-                )
-                .placeholder("Delete a note..."),
-            ));
+                    .placeholder("Delete a note..."),
+                ));
+            }
         }
         if total_pages > 1 {
             children.push(pagination_row(
@@ -255,9 +277,11 @@ async fn render_notes_card<'a>(
                 total_pages,
             ));
         }
-        children.push(text(
-            "-# Add or delete notes right here · Controls expire after 2m.",
-        ));
+        children.push(text(if ctrl.can_manage {
+            "-# Add or delete notes right here · Controls expire after 2m."
+        } else {
+            "-# Read-only view (cannot modify notes for this staff member) · Controls expire after 2m."
+        }));
     } else {
         children.push(text(format!(
             "-# Page {current_page} of {total_pages} · Run `/notes` again for controls."
@@ -300,6 +324,27 @@ pub async fn notes(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
+    let Some(invoker) = ctx.author_member().await else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Couldn't verify your server roles right now.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    let state = ctx.data();
+    if !can_actor_view_staff_notes_for(ctx.cache(), guild_id, &invoker, user.id, &state) {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(
+                    "You can't view staff notes on yourself or equal/higher-ranked staff. Only Administrators can view those.",
+                )
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
 
     ctx.defer_ephemeral().await?;
 
@@ -310,15 +355,17 @@ pub async fn notes(
     let prev_id = format!("notes_prev_{inv_id}");
     let ind_id = format!("notes_ind_{inv_id}");
     let next_id = format!("notes_next_{inv_id}");
-    let make_ctrl = || NotesControls {
+    let mut can_manage =
+        can_actor_manage_staff_notes_for(ctx.cache(), guild_id, &invoker, user.id, &state).is_ok();
+    let make_ctrl = |manage: bool| NotesControls {
         add_id: &add_id,
         del_id: &del_id,
         prev_id: &prev_id,
         ind_id: &ind_id,
         next_id: &next_id,
+        can_manage: manage,
     };
 
-    let state = ctx.data();
     let (card, mut current_page, mut total_pages) = render_notes_card(
         &state.pool,
         guild_id,
@@ -326,7 +373,7 @@ pub async fn notes(
         &target_name,
         &avatar_url,
         page.unwrap_or(1).clamp(1, 100),
-        Some(make_ctrl()),
+        Some(make_ctrl(can_manage)),
     )
     .await?;
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
@@ -381,6 +428,9 @@ pub async fn notes(
                 let Some(actor) = live_actor
                     .filter(|_| comp.guild_id == Some(guild_id))
                     .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state))
+                    .filter(|m| {
+                        can_actor_view_staff_notes_for(ctx.cache(), guild_id, m, user.id, &state)
+                    })
                 else {
                     spawn_ephemeral_click_notice(
                         ctx.serenity_context().http.clone(),
@@ -392,9 +442,31 @@ pub async fn notes(
                 };
 
                 idle_deadline = tokio::time::Instant::now() + Duration::from_secs(NOTES_IDLE_SECS);
+                can_manage = can_actor_manage_staff_notes_for(
+                    ctx.cache(),
+                    guild_id,
+                    &actor,
+                    user.id,
+                    &state,
+                )
+                .is_ok();
                 pending_modal = None;
                 let cid = comp.data.custom_id.as_str();
                 if cid == add_id {
+                    if let Err(err_msg) = can_actor_manage_staff_notes_for(
+                        ctx.cache(),
+                        guild_id,
+                        &actor,
+                        user.id,
+                        &state,
+                    ) {
+                        spawn_ephemeral_click_notice(
+                            ctx.serenity_context().http.clone(),
+                            comp,
+                            err_msg,
+                        );
+                        continue;
+                    }
                     seq = seq.wrapping_add(1);
                     let modal_id = format!("notes_add_modal_{inv_id}_{seq}");
                     let modal = build_note_modal(&modal_id, &user);
@@ -405,6 +477,7 @@ pub async fn notes(
                 }
 
                 let mut acked = false;
+                let mut delete_feedback: Option<String> = None;
                 if cid == del_id {
                     let selected_id = match &comp.data.kind {
                         ComponentInteractionDataKind::StringSelect { values } => {
@@ -420,14 +493,29 @@ pub async fn notes(
                             )
                             .await;
                         acked = true;
-                        let _ = delete_note_and_log(
-                            ctx,
-                            guild_id,
-                            actor.user.id.get(),
-                            nid,
-                            Some(user.id.get()),
-                        )
-                        .await;
+                        match delete_note_and_log(ctx, guild_id, &actor, nid, Some(user.id.get()))
+                            .await
+                        {
+                            Ok(NoteDeleteOutcome::Deleted) => {
+                                delete_feedback = Some(format!(
+                                    "🗑️ Deleted staff note **#{nid}** and logged it to `#mod-log`."
+                                ));
+                            }
+                            Ok(NoteDeleteOutcome::NotFound) => {
+                                delete_feedback =
+                                    Some(format!("ℹ️ Staff note **#{nid}** was already deleted."));
+                            }
+                            Ok(NoteDeleteOutcome::Forbidden(msg)) => {
+                                delete_feedback = Some(msg.to_string());
+                            }
+                            Err(err) => {
+                                warn!(note_id = nid, error = %err, "Failed to delete staff note inline");
+                                delete_feedback = Some(
+                                    "Couldn't delete that staff note right now. Please try again."
+                                        .to_string(),
+                                );
+                            }
+                        }
                     }
                 } else if cid == prev_id {
                     current_page = (current_page - 1).max(1);
@@ -442,7 +530,7 @@ pub async fn notes(
                     &target_name,
                     &avatar_url,
                     current_page,
-                    Some(make_ctrl()),
+                    Some(make_ctrl(can_manage)),
                 )
                 .await
                 {
@@ -469,8 +557,20 @@ pub async fn notes(
                                 comp,
                                 "Couldn't refresh notes right now. Try again in a moment.",
                             );
+                            continue;
                         }
                     }
+                }
+                if let Some(feedback) = delete_feedback {
+                    let _ = comp
+                        .create_followup(
+                            ctx.http(),
+                            CreateInteractionResponseFollowup::new()
+                                .content(feedback)
+                                .ephemeral(true)
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await;
                 }
             }
             NotesLoopEvent::Modal(modal_sub) => {
@@ -511,7 +611,7 @@ pub async fn notes(
                             &target_name,
                             &avatar_url,
                             current_page,
-                            Some(make_ctrl()),
+                            Some(make_ctrl(can_manage)),
                         )
                         .await
                         {

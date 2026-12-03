@@ -1,6 +1,28 @@
+use std::sync::OnceLock;
+
+use dashmap::DashMap;
+use regex::Regex;
 use serde::Serialize;
 
 use crate::db::automod::{AutomodRuleRow, compile_safe_automod_regex};
+
+const MAX_REGEX_CACHE_ENTRIES: usize = 256;
+static REGEX_CACHE: OnceLock<DashMap<String, Regex>> = OnceLock::new();
+static URL_EXTRACT_RE: OnceLock<Regex> = OnceLock::new();
+static MARKDOWN_LINK_RE: OnceLock<Regex> = OnceLock::new();
+
+fn get_or_compile_regex(pattern: &str) -> Option<Regex> {
+    let cache = REGEX_CACHE.get_or_init(DashMap::new);
+    if let Some(existing) = cache.get(pattern) {
+        return Some(existing.clone());
+    }
+    let compiled = compile_safe_automod_regex(pattern).ok()?;
+    if cache.len() >= MAX_REGEX_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), compiled.clone());
+    Some(compiled)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NormalizedMessage {
@@ -15,13 +37,17 @@ fn is_invisible_evasion_char(c: char) -> bool {
     matches!(
         code,
         0x00AD              // soft hyphen
-        | 0x034F            // combining grapheme joiner
+        | 0x0300..=0x036F   // combining diacritical marks (NFD accents / zalgo / CGJ 0x034F)
         | 0x061C            // arabic letter mark
         | 0x180E            // mongolian vowel separator
+        | 0x1AB0..=0x1AFF   // combining diacritical marks extended
+        | 0x1DC0..=0x1DFF   // combining diacritical marks supplement
         | 0x200B..=0x200F   // zero-width space/joiners/marks
         | 0x202A..=0x202E   // bidi embeddings/overrides
         | 0x2060..=0x206F   // word joiner & bidi isolates
+        | 0x20D0..=0x20FF   // combining diacritical marks for symbols
         | 0xFE00..=0xFE0F   // variation selectors
+        | 0xFE20..=0xFE2F   // combining half marks
         | 0xFEFF            // BOM
     )
 }
@@ -152,48 +178,108 @@ pub fn normalize_content(raw: &str) -> NormalizedMessage {
     }
 }
 
-/// Extract normalized hostnames from `http://`, `https://`, or bare `discord.gg/...` links in text.
-pub fn extract_domains(raw: &str) -> Vec<String> {
-    let mut hosts = Vec::new();
-    for token in raw.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';'
-            )
-        });
-        let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            trimmed.to_string()
-        } else if trimmed.to_ascii_lowercase().starts_with("discord.gg/")
-            || trimmed.to_ascii_lowercase().starts_with("www.")
-        {
-            format!("https://{trimmed}")
+fn push_parsed_host(raw_candidate: &str, hosts: &mut Vec<String>) {
+    let trimmed = raw_candidate.trim_matches(|c: char| {
+        matches!(
+            c,
+            '<' | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '"'
+                | '\''
+                | ','
+                | ';'
+                | '|'
+                | '*'
+                | '_'
+                | '~'
+                | '`'
+        )
+    });
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
+        // Normalize uppercase scheme (`HTTPS://` -> `https://`) while keeping path intact.
+        let rest = &trimmed[trimmed.find("://").unwrap_or(0) + 3..];
+        let scheme = if lower.starts_with("http://") {
+            "http"
         } else {
-            continue;
+            "https"
         };
-        if let Ok(parsed) = url::Url::parse(&candidate)
-            && let Some(host) = parsed.host_str()
-        {
-            let h = host.trim_end_matches('.').to_ascii_lowercase();
-            if !h.is_empty() && !hosts.contains(&h) {
-                hosts.push(h);
-            }
+        format!("{scheme}://{rest}")
+    } else if lower.starts_with("www.")
+        || lower.starts_with("discord.gg/")
+        || lower.starts_with("discord.com/invite/")
+        || lower.starts_with("discordapp.com/invite/")
+    {
+        format!("https://{trimmed}")
+    } else {
+        return;
+    };
+    if let Ok(parsed) = url::Url::parse(&candidate)
+        && let Some(host) = parsed.host_str()
+    {
+        let h = host
+            .trim_matches(|c: char| matches!(c, '.' | '|' | '*' | '~' | '`'))
+            .to_ascii_lowercase();
+        if !h.is_empty() && !hosts.contains(&h) {
+            hosts.push(h);
         }
     }
+}
+
+/// Extract normalized hostnames from `http(s)://`, bare `www.`, `discord.gg/...`,
+/// `discord(app).com/invite/...`, markdown masked links `[label](url)`, and links wrapped in
+/// Discord formatting/spoiler delimiters (`||`, `**`, `*`, `__`, `~~`).
+pub fn extract_domains(raw: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+
+    // 1. Extract markdown masked links `[label](url)` (with optional `<...>` around url).
+    let md_re = MARKDOWN_LINK_RE.get_or_init(|| {
+        Regex::new(r"\[[^\]]*\]\(\s*<?([^\s)>]+)>?\s*\)").expect("valid markdown link regex")
+    });
+    for cap in md_re.captures_iter(raw) {
+        if let Some(m) = cap.get(1) {
+            push_parsed_host(m.as_str(), &mut hosts);
+        }
+    }
+
+    // 2. Strip spoiler/formatting wrappers that could glue onto a URL (`||`, `*`, `~`) and scan
+    //    case-insensitively for URLs, `www.` links, and Discord invite links.
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '|' | '*' | '~' | '`' => ' ',
+            other => other,
+        })
+        .collect();
+    let url_re = URL_EXTRACT_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:https?://[^\s<>()\[\]"',;]+|(?:www\.|discord\.gg/|discord(?:app)?\.com/invite/)[^\s<>()\[\]"',;]+)"#,
+        )
+        .expect("valid url extract regex")
+    });
+    for m in url_re.find_iter(&cleaned) {
+        push_parsed_host(m.as_str(), &mut hosts);
+    }
+
     hosts
 }
 
 fn domain_matches(host: &str, rule_domain: &str) -> bool {
-    let clean_rule = rule_domain
-        .trim()
+    let lower = rule_domain.trim().to_ascii_lowercase();
+    let clean_rule = lower
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .trim_start_matches("*.")
         .split('/')
         .next()
         .unwrap_or("")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+        .trim_end_matches('.');
     if clean_rule.is_empty() {
         return false;
     }
@@ -223,11 +309,46 @@ fn contains_word_or_phrase(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Token-aligned collapsed keyword matcher: catches spaced-out (`s c a m m e r`, `scam m e r`)
+/// and punctuated (`s.c.a.m`, `f-r-e-e n.i.t.r.o`) evasions while preventing Scunthorpe false
+/// positives (`"hell"` inside `"hello"`/`"shell"`, or `"scam"` across `"this camera"`).
+fn contains_token_aligned_collapsed(normalized: &str, target_collapsed: &str) -> bool {
+    if target_collapsed.is_empty() {
+        return false;
+    }
+    let tokens: Vec<String> = normalized
+        .split_whitespace()
+        .map(|tok| {
+            tok.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|tok| !tok.is_empty())
+        .collect();
+
+    for i in 0..tokens.len() {
+        let mut combined = String::new();
+        for tok in &tokens[i..] {
+            combined.push_str(tok);
+            if combined == target_collapsed {
+                return true;
+            }
+            if combined.len() >= target_collapsed.len() || !target_collapsed.starts_with(&combined)
+            {
+                break;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Clone)]
 pub struct MessageEvalContext<'a> {
     pub raw_content: &'a str,
     pub mention_count: usize,
     pub channel_id: Option<u64>,
+    pub parent_channel_id: Option<u64>,
+    pub category_id: Option<u64>,
     pub role_ids: &'a [u64],
     /// Optional callback/count representing recent messages in the rule's spam window.
     pub spam_window_counts: &'a (dyn Fn(u64) -> usize + Sync),
@@ -245,7 +366,7 @@ pub struct RuleMatch {
     pub matched_detail: String,
 }
 
-/// Evaluate a single automod rule against a message (skipping exempt channels/roles).
+/// Evaluate a single automod rule against a message (skipping exempt channels/parents/categories/roles).
 pub fn evaluate_rule(
     rule: &AutomodRuleRow,
     ctx: &MessageEvalContext<'_>,
@@ -254,8 +375,12 @@ pub fn evaluate_rule(
     if !rule.enabled {
         return None;
     }
-    if let Some(cid) = ctx.channel_id
-        && rule.parsed_exempt_channels().contains(&cid)
+    let exempt_channels = rule.parsed_exempt_channels();
+    if !exempt_channels.is_empty()
+        && [ctx.channel_id, ctx.parent_channel_id, ctx.category_id]
+            .into_iter()
+            .flatten()
+            .any(|cid| exempt_channels.contains(&cid))
     {
         return None;
     }
@@ -274,8 +399,8 @@ pub fn evaluate_rule(
                     continue;
                 }
                 if contains_word_or_phrase(&norm.normalized, &term_norm.normalized)
-                    || (term_norm.collapsed.len() >= 4
-                        && norm.collapsed.contains(&term_norm.collapsed))
+                    || (!term_norm.collapsed.is_empty()
+                        && contains_token_aligned_collapsed(&norm.normalized, &term_norm.collapsed))
                 {
                     hit = Some(format!("Matched keyword `{}`", raw_term.trim()));
                     break;
@@ -284,7 +409,7 @@ pub fn evaluate_rule(
             hit
         }
         "regex" => {
-            let re = compile_safe_automod_regex(&rule.pattern).ok()?;
+            let re = get_or_compile_regex(&rule.pattern)?;
             if re.is_match(ctx.raw_content) || re.is_match(&norm.normalized) {
                 Some(format!("Matched regex `{}`", rule.pattern))
             } else {
@@ -419,11 +544,86 @@ mod tests {
             raw_content: tricky,
             mention_count: 0,
             channel_id: None,
+            parent_channel_id: None,
+            category_id: None,
             role_ids: &[],
             spam_window_counts: &|_| 1,
         };
         let (_, hits) = evaluate_rules(&[rule], &ctx);
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn scunthorpe_and_combining_marks_and_link_evasion_are_handled() {
+        // Scunthorpe: "hell" must NOT match "hello" or "shell"; "scam" must NOT match "this camera"
+        let hell_rule = sample_rule("keyword", "hell, scam", serde_json::json!({}));
+        for safe_text in ["hello everyone!", "nice seashell", "this camera is great"] {
+            let ctx = MessageEvalContext {
+                raw_content: safe_text,
+                mention_count: 0,
+                channel_id: None,
+                parent_channel_id: None,
+                category_id: None,
+                role_ids: &[],
+                spam_window_counts: &|_| 1,
+            };
+            assert!(
+                evaluate_rules(std::slice::from_ref(&hell_rule), &ctx)
+                    .1
+                    .is_empty(),
+                "false positive on {safe_text:?}"
+            );
+        }
+
+        // Spaced / punctuated evasion still matches cleanly
+        for evasive in ["h e l l", "h.e.l.l", "s-c-a-m", "s c a m"] {
+            let ctx = MessageEvalContext {
+                raw_content: evasive,
+                mention_count: 0,
+                channel_id: None,
+                parent_channel_id: None,
+                category_id: None,
+                role_ids: &[],
+                spam_window_counts: &|_| 1,
+            };
+            assert_eq!(
+                evaluate_rules(std::slice::from_ref(&hell_rule), &ctx)
+                    .1
+                    .len(),
+                1,
+                "missed evasion {evasive:?}"
+            );
+        }
+
+        // NFD combining marks on <=3-char keyword ("bad")
+        let short_rule = sample_rule("keyword", "bad", serde_json::json!({}));
+        let nfd_ctx = MessageEvalContext {
+            raw_content: "b\u{0301}a\u{0308}d",
+            mention_count: 0,
+            channel_id: None,
+            parent_channel_id: None,
+            category_id: None,
+            role_ids: &[],
+            spam_window_counts: &|_| 1,
+        };
+        assert_eq!(evaluate_rules(&[short_rule], &nfd_ctx).1.len(), 1);
+
+        // Link evasion: uppercase scheme, masked markdown link, spoilers/bold, bare discord.com/invite
+        let domains = extract_domains(
+            "HTTPS://BadSite.com/a [click](https://evil.org/x) ||https://spoiler.net/p|| **Http://Bold.IO** discord.com/invite/abc123",
+        );
+        for expected in [
+            "badsite.com",
+            "evil.org",
+            "spoiler.net",
+            "bold.io",
+            "discord.com",
+        ] {
+            assert!(
+                domains.contains(&expected.to_string()),
+                "missing {expected} from {domains:?}"
+            );
+        }
     }
 
     #[test]
@@ -437,6 +637,8 @@ mod tests {
             raw_content: "Join https://sub.badsite.com/free-nitro now!",
             mention_count: 0,
             channel_id: None,
+            parent_channel_id: None,
+            category_id: None,
             role_ids: &[],
             spam_window_counts: &|_| 1,
         };
@@ -452,6 +654,8 @@ mod tests {
             raw_content: "Read https://docs.wlmn.org/guide",
             mention_count: 0,
             channel_id: None,
+            parent_channel_id: None,
+            category_id: None,
             role_ids: &[],
             spam_window_counts: &|_| 1,
         };
@@ -480,6 +684,8 @@ mod tests {
             raw_content: "hi",
             mention_count: 10,
             channel_id: Some(999),
+            parent_channel_id: None,
+            category_id: None,
             role_ids: &[],
             spam_window_counts: &|_| 1,
         };
@@ -489,10 +695,27 @@ mod tests {
                 .is_empty()
         );
 
+        let exempt_parent = MessageEvalContext {
+            raw_content: "hi",
+            mention_count: 10,
+            channel_id: Some(888),
+            parent_channel_id: Some(999),
+            category_id: None,
+            role_ids: &[],
+            spam_window_counts: &|_| 1,
+        };
+        assert!(
+            evaluate_rules(std::slice::from_ref(&rule), &exempt_parent)
+                .1
+                .is_empty()
+        );
+
         let exempt_role = MessageEvalContext {
             raw_content: "hi",
             mention_count: 10,
             channel_id: Some(111),
+            parent_channel_id: None,
+            category_id: None,
             role_ids: &[777],
             spam_window_counts: &|_| 1,
         };
@@ -506,6 +729,8 @@ mod tests {
             raw_content: "hi",
             mention_count: 10,
             channel_id: Some(111),
+            parent_channel_id: None,
+            category_id: None,
             role_ids: &[123],
             spam_window_counts: &|_| 1,
         };

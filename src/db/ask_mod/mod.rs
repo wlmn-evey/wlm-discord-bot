@@ -61,6 +61,23 @@ pub enum AskModError {
     Database(String),
 }
 
+impl AskModError {
+    /// Safe message suitable for surfacing directly to Discord members without leaking raw SQL errors.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Validation(m)
+            | Self::NotFound(m)
+            | Self::Forbidden(m)
+            | Self::Conflict(m)
+            | Self::RateLimited(m) => m.clone(),
+            Self::Database(_) => {
+                "Something went wrong while updating Ask a Mod. Please try again in a moment."
+                    .to_string()
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for AskModError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -248,7 +265,7 @@ pub struct NewAskModMessage<'a> {
 pub use settings::{AskModSettingsUpdate, get_settings, upsert_settings};
 pub use threads::{
     check_can_open_inquiry, claim_inquiry, close_inquiry, count_inquiries, create_inquiry,
-    get_inquiry, get_inquiry_by_thread, list_inquiries, list_messages,
+    get_inquiry, get_inquiry_by_thread, is_latest_message_non_staff, list_inquiries, list_messages,
     mark_recorded_messages_deleted, record_message, reopen_inquiry, set_staff_alert_message,
     set_starter_message, update_internal_note, update_recorded_message, validate_inquiry_fields,
 };

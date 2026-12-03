@@ -71,7 +71,7 @@ pub async fn tomato_duel(
                         .contains(Permissions::VIEW_CHANNEL),
                 )
             })
-            .unwrap_or(true);
+            .unwrap_or(false);
         if !can_view {
             return reject_with_cooldown_refund(ctx, "Your opponent can't see this channel!").await;
         }
@@ -91,6 +91,23 @@ pub async fn tomato_duel(
     let pool = &state.pool;
     let c_id = challenger.id.get();
     let o_id = opponent.user.id.get();
+    if db::privacy::is_restricted_fail_closed(pool, c_id, "game_participation").await {
+        return reject_with_cooldown_refund(
+            ctx,
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to duel again.",
+        )
+        .await;
+    }
+    if db::privacy::is_restricted_fail_closed(pool, o_id, "game_participation").await {
+        return reject_with_cooldown_refund(
+            ctx,
+            format!(
+                "🛡️ **{}** has opted out of game participation via privacy settings.",
+                opponent.display_name()
+            ),
+        )
+        .await;
+    }
     let c_stats = db::tomato::get_stats(pool, c_id).await?;
     let o_stats = db::tomato::get_stats(pool, o_id).await?;
 
@@ -282,19 +299,50 @@ pub async fn tomato_duel(
         )
         .await?;
 
-        let RoundOutcome::Finished { color, text } = outcome else {
+        let RoundOutcome::Finished { color, text, click } = outcome else {
             return Ok(());
         };
 
-        if round >= MAX_DUEL_ROUNDS {
+        let can_rematch = if round < MAX_DUEL_ROUNDS {
+            let c_ok = !db::privacy::is_restricted_fail_closed(pool, c_id, "game_participation")
+                .await
+                && db::tomato::get_stats(pool, c_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| !s.opted_out && !s.basil_only && s.coins >= wager);
+            let o_ok = !db::privacy::is_restricted_fail_closed(pool, o_id, "game_participation")
+                .await
+                && db::tomato::get_stats(pool, o_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| !s.opted_out && !s.basil_only && s.coins >= wager);
+            c_ok && o_ok
+        } else {
+            false
+        };
+
+        if !can_rematch {
             let final_card = action_card(color, text, None, vec![]);
-            let _ = edit_v2_message(
-                ctx.http(),
-                &mut msg,
-                final_card,
-                CreateAllowedMentions::new(),
-            )
-            .await;
+            if let Some(comp) = click {
+                update_or_edit_v2(
+                    ctx.http(),
+                    &comp,
+                    &mut msg,
+                    final_card,
+                    CreateAllowedMentions::new(),
+                )
+                .await;
+            } else {
+                let _ = edit_v2_message(
+                    ctx.http(),
+                    &mut msg,
+                    final_card,
+                    CreateAllowedMentions::new(),
+                )
+                .await;
+            }
             return Ok(());
         }
 
@@ -319,13 +367,24 @@ pub async fn tomato_duel(
                     .style(ButtonStyle::Primary),
             ],
         );
-        let _ = edit_v2_message(
-            ctx.http(),
-            &mut msg,
-            finish_card,
-            CreateAllowedMentions::new(),
-        )
-        .await;
+        if let Some(comp) = click {
+            update_or_edit_v2(
+                ctx.http(),
+                &comp,
+                &mut msg,
+                finish_card,
+                CreateAllowedMentions::new(),
+            )
+            .await;
+        } else {
+            let _ = edit_v2_message(
+                ctx.http(),
+                &mut msg,
+                finish_card,
+                CreateAllowedMentions::new(),
+            )
+            .await;
+        }
 
         let mut proposer: Option<UserId> = None;
         let mut rm_deadline =

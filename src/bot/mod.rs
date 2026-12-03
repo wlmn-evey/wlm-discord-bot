@@ -482,6 +482,7 @@ async fn handle_event(
         FullEvent::GuildMemberAddition { new_member, .. } => {
             automod::on_member_join_raid_check(ctx, new_member, state).await;
             approval::on_member_join(ctx, new_member, state).await;
+            donations::resync_supporter_role_on_join(ctx, new_member, state).await;
             goose::on_member_join(ctx, new_member, state).await;
         }
         FullEvent::GuildMemberRemoval { guild_id, user, .. } => {
@@ -558,6 +559,9 @@ async fn handle_event(
                 }
             }
             approval::on_member_update(ctx, old_if_available.as_ref(), after, state).await;
+            if old_if_available.as_ref().is_some_and(|b| b.pending()) && !after.pending() {
+                donations::resync_supporter_role_on_join(ctx, after, state).await;
+            }
         }
         FullEvent::InteractionCreate { interaction, .. } => {
             if qa::handle_qa_interaction(ctx, interaction, state).await {
@@ -595,6 +599,10 @@ async fn handle_event(
             }
         }
         FullEvent::Message { new_message, .. } => {
+            if is_ask_mod_private_thread(ctx, state, new_message, false).await {
+                ask_mod::on_thread_message(ctx, new_message, state).await;
+                return Ok(());
+            }
             if automod::on_message(ctx, new_message, state).await {
                 return Ok(());
             }
@@ -607,6 +615,13 @@ async fn handle_event(
             ask_mod::on_thread_message(ctx, new_message, state).await;
         }
         FullEvent::MessageUpdate { event, .. } => {
+            if is_ask_mod_private_thread(ctx, state, &event.message, true).await {
+                ask_mod::on_thread_message_update(ctx, &event.message, state).await;
+                return Ok(());
+            }
+            if automod::on_message_update(ctx, &event.message, state).await {
+                return Ok(());
+            }
             qa::on_forum_message_update(ctx, &event.message, state).await;
             ask_mod::on_thread_message_update(ctx, &event.message, state).await;
         }
@@ -660,4 +675,34 @@ async fn handle_event(
     }
 
     Ok(())
+}
+
+/// Returns `true` when `msg` was posted inside a tracked `/ask-a-mod` private thread,
+/// skipping DMs and regular top-level guild channels via cache with zero DB queries.
+async fn is_ask_mod_private_thread(
+    ctx: &serenity::Context,
+    state: &AppState,
+    msg: &serenity::Message,
+    is_edit: bool,
+) -> bool {
+    if !is_edit && msg.guild_id.is_none() {
+        return false;
+    }
+    let Some(gid) = msg.guild_id.map(|g| g.get()).or(state.config.guild_id) else {
+        return false;
+    };
+    if state.config.guild_id != Some(gid) {
+        return false;
+    }
+    if let Some(guild) = ctx.cache.guild(serenity::GuildId::new(gid))
+        && guild
+            .viewable_channels
+            .contains_key(&serenity::ChannelId::new(msg.channel_id.get()))
+    {
+        return false;
+    }
+    matches!(
+        crate::db::ask_mod::get_inquiry_by_thread(&state.pool, gid, msg.channel_id.get()).await,
+        Ok(Some(_))
+    )
 }

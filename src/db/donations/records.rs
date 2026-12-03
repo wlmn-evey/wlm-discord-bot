@@ -6,6 +6,7 @@ use super::DonationResult;
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct DonationRecordRow {
     pub id: i64,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub guild_id: i64,
     pub provider: String,
     pub external_transaction_id: String,
@@ -66,6 +67,7 @@ pub struct UpsertDonationRecordOutcome {
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct DonationWebhookEventRow {
     pub id: i64,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub guild_id: i64,
     pub provider: String,
     pub idempotency_key: String,
@@ -80,6 +82,7 @@ pub struct DonationWebhookEventRow {
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct DonationReconciliationRunRow {
     pub id: i64,
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
     pub guild_id: i64,
     pub trigger: String,
     pub status: String,
@@ -106,11 +109,26 @@ pub struct DonationOverviewStats {
     pub failed_webhooks_24h: i64,
 }
 
+#[derive(FromRow)]
+struct UpsertedDonationRecordRow {
+    #[sqlx(flatten)]
+    record: DonationRecordRow,
+    was_inserted: bool,
+}
+
 pub async fn upsert_donation_record(
     pool: &PgPool,
     input: &UpsertDonationRecordInput,
 ) -> DonationResult<UpsertDonationRecordOutcome> {
     let mut tx = pool.begin().await?;
+
+    // Serialize concurrent inserts/updates for the same external transaction across workers.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('donation_tx:' || $1::text), hashtext($2 || ':' || $3))")
+        .bind(input.guild_id as i64)
+        .bind(&input.provider)
+        .bind(&input.external_transaction_id)
+        .execute(&mut *tx)
+        .await?;
 
     let existing: Option<(String, i64, i64, Option<String>)> = sqlx::query_as(
         r#"
@@ -130,18 +148,15 @@ pub async fn upsert_donation_record(
         .as_ref()
         .is_some_and(|(st, amt, ref_c, _)| st == "refunded" || (*amt > 0 && *ref_c >= *amt));
 
-    let inserted = existing.is_none();
-    let changed = match &existing {
-        None => true,
-        Some((st, amt, ref_c, hash)) => {
-            st != &input.status
-                || *amt != input.amount_cents
-                || *ref_c != input.refunded_cents
-                || (*hash != input.donor_email_hash && input.donor_email_hash.is_some())
-        }
+    let clean_amount = input.amount_cents.max(0);
+    let clean_refunded = input.refunded_cents.max(0);
+    let insert_status = if clean_amount > 0 && clean_refunded >= clean_amount {
+        "refunded"
+    } else {
+        input.status.as_str()
     };
 
-    let record: DonationRecordRow = sqlx::query_as(
+    let upserted: UpsertedDonationRecordRow = sqlx::query_as(
         r#"
         INSERT INTO donation_records (
             guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
@@ -156,8 +171,25 @@ pub async fn upsert_donation_record(
             refunded_cents   = GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents),
             currency         = EXCLUDED.currency,
             status           = CASE
-                                 WHEN donation_records.status = 'refunded' THEN 'refunded'
-                                 ELSE EXCLUDED.status
+                                 WHEN donation_records.status = 'refunded'
+                                      OR EXCLUDED.status = 'refunded'
+                                      OR (
+                                          GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents) > 0
+                                          AND GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents)
+                                              >= GREATEST(EXCLUDED.amount_cents, donation_records.amount_cents)
+                                      )
+                                     THEN 'refunded'
+                                 WHEN donation_records.status = 'partially_refunded'
+                                      OR EXCLUDED.status = 'partially_refunded'
+                                      OR GREATEST(EXCLUDED.refunded_cents, donation_records.refunded_cents) > 0
+                                     THEN 'partially_refunded'
+                                 WHEN donation_records.status = 'succeeded'
+                                      OR EXCLUDED.status = 'succeeded'
+                                     THEN 'succeeded'
+                                 WHEN donation_records.status = 'failed'
+                                      OR EXCLUDED.status = 'failed'
+                                     THEN 'failed'
+                                 ELSE 'pending'
                                END,
             is_recurring     = EXCLUDED.is_recurring OR donation_records.is_recurring,
             campaign_code    = COALESCE(EXCLUDED.campaign_code, donation_records.campaign_code),
@@ -165,7 +197,8 @@ pub async fn upsert_donation_record(
             updated_at       = utc_now_iso()
         RETURNING id, guild_id, provider, external_transaction_id, donor_email_hash, masked_email,
                   amount_cents, refunded_cents, currency, status, is_recurring, campaign_code,
-                  donated_at, refunded_at, source, created_at, updated_at
+                  donated_at, refunded_at, source, created_at, updated_at,
+                  (xmax = 0) AS was_inserted
         "#,
     )
     .bind(input.guild_id as i64)
@@ -173,10 +206,10 @@ pub async fn upsert_donation_record(
     .bind(&input.external_transaction_id)
     .bind(&input.donor_email_hash)
     .bind(&input.masked_email)
-    .bind(input.amount_cents.max(0))
-    .bind(input.refunded_cents.max(0))
+    .bind(clean_amount)
+    .bind(clean_refunded)
     .bind(&input.currency)
-    .bind(&input.status)
+    .bind(insert_status)
     .bind(input.is_recurring)
     .bind(&input.campaign_code)
     .bind(&input.donated_at)
@@ -187,6 +220,17 @@ pub async fn upsert_donation_record(
 
     tx.commit().await?;
 
+    let inserted = upserted.was_inserted;
+    let record = upserted.record;
+    let changed = match &existing {
+        None => true,
+        Some((st, amt, ref_c, hash)) => {
+            st != &record.status
+                || *amt != record.amount_cents
+                || *ref_c != record.refunded_cents
+                || *hash != record.donor_email_hash
+        }
+    };
     let is_now_refunded = record.is_fully_refunded();
     Ok(UpsertDonationRecordOutcome {
         record,
@@ -197,11 +241,14 @@ pub async fn upsert_donation_record(
 }
 
 /// Returns true if the given HMAC email hash has at least one active, non-fully-refunded donation.
-pub async fn email_hash_has_qualifying_donation(
-    pool: &PgPool,
+pub async fn email_hash_has_qualifying_donation_exec<'e, E>(
+    executor: E,
     guild_id: u64,
     email_hash: &str,
-) -> DonationResult<bool> {
+) -> DonationResult<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let exists: bool = sqlx::query_scalar(
         r#"
         SELECT EXISTS(
@@ -216,9 +263,18 @@ pub async fn email_hash_has_qualifying_donation(
     )
     .bind(guild_id as i64)
     .bind(email_hash)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(exists)
+}
+
+/// Returns true if the given HMAC email hash has at least one active, non-fully-refunded donation.
+pub async fn email_hash_has_qualifying_donation(
+    pool: &PgPool,
+    guild_id: u64,
+    email_hash: &str,
+) -> DonationResult<bool> {
+    email_hash_has_qualifying_donation_exec(pool, guild_id, email_hash).await
 }
 
 pub async fn count_ledger_records(pool: &PgPool, guild_id: u64) -> DonationResult<i64> {
@@ -264,7 +320,8 @@ pub async fn list_recent_donation_records(
 }
 
 /// Atomically claim an idempotency key for an incoming webhook event.
-/// Returns `Ok(Some(row))` if inserted (first time seen), or `Ok(None)` if duplicate.
+/// Returns `Ok(Some(row))` if inserted (first time seen) or reclaimed from a prior `'failed'`
+/// attempt, or `Ok(None)` if already processing/processed/ignored.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_webhook_event_if_new(
     pool: &PgPool,
@@ -282,8 +339,18 @@ pub async fn record_webhook_event_if_new(
             guild_id, provider, idempotency_key, event_type, external_transaction_id,
             status, detail_json, received_at, processed_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, utc_now_iso(), utc_now_iso())
-        ON CONFLICT (idempotency_key) DO NOTHING
+        VALUES (
+            $1, $2, $3, $4, $5, $6, $7, utc_now_iso(),
+            CASE WHEN $6 = 'processing' THEN NULL ELSE utc_now_iso() END
+        )
+        ON CONFLICT (idempotency_key) DO UPDATE SET
+            event_type              = EXCLUDED.event_type,
+            external_transaction_id = COALESCE(EXCLUDED.external_transaction_id, donation_webhook_events.external_transaction_id),
+            status                  = EXCLUDED.status,
+            detail_json             = EXCLUDED.detail_json,
+            received_at             = utc_now_iso(),
+            processed_at            = CASE WHEN EXCLUDED.status = 'processing' THEN NULL ELSE utc_now_iso() END
+        WHERE donation_webhook_events.status = 'failed'
         RETURNING id, guild_id, provider, idempotency_key, event_type, external_transaction_id,
                   status, detail_json, received_at, processed_at
         "#,

@@ -584,8 +584,8 @@ async fn suggestions_and_ask_mod_api_rbac_csrf_and_endpoints() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // 3. Welcome Wagon RBAC:
-    // - Can read suggestions, but internal_note is redacted
-    let (st, body) = send_json(
+    // - Cannot read unapproved (pending) suggestions
+    let (st, _) = send_json(
         &app,
         "GET",
         &format!("/api/suggestions/{}", sug.id),
@@ -593,8 +593,12 @@ async fn suggestions_and_ask_mod_api_rbac_csrf_and_endpoints() {
         None,
     )
     .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, ww_list) = send_json(&app, "GET", "/api/suggestions", &ww_cookie, None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(body["internal_note"].is_null());
+    assert_eq!(ww_list["total"], 0);
+    assert_eq!(ww_list["counts"]["pending"], 0);
 
     // - Cannot moderate suggestions
     let (st, _) = send_json(
@@ -648,6 +652,23 @@ async fn suggestions_and_ask_mod_api_rbac_csrf_and_endpoints() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert!(approved.get("board_synced").is_some());
+
+    // - Once approved, Welcome Wagon can read it, but internal_note, moderated_by, and
+    //   anonymous author identity remain strictly redacted!
+    let (st, ww_approved) = send_json(
+        &app,
+        "GET",
+        &format!("/api/suggestions/{}", sug.id),
+        &ww_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ww_approved["internal_note"].is_null());
+    assert!(ww_approved["moderated_by"].is_null());
+    assert_eq!(ww_approved["author_id"], "0");
+    assert_eq!(ww_approved["author_name"], "Anonymous");
     assert_eq!(approved["status"], "open");
 
     let (st, updated) = send_json(
@@ -881,4 +902,194 @@ fn suggestions_and_ask_mod_v2_cards_and_modals_serialize_without_nulls() {
     .unwrap();
     assert!(ask_hub.is_array());
     assert_eq!(ask_hub[0]["type"], 17);
+}
+
+#[tokio::test]
+async fn suggestions_and_ask_mod_hardening_guards_wildcards_and_tiebreakers() {
+    let pool = common::test_pool().await;
+
+    // 1. Suggestions: `public_only: true` MUST block `pending`/`rejected` even if `status` asks for them
+    let s_pending = suggestions::submit_suggestion(
+        &pool,
+        GUILD_ID,
+        AUTHOR_ID,
+        "events",
+        "Host a cozy book club",
+        "Monthly queer book club discussion thread with spoiler tags.",
+        false,
+    )
+    .await
+    .unwrap();
+
+    for forbidden in ["pending", "rejected"] {
+        let (rows, total) = suggestions::list_suggestions(
+            &pool,
+            GUILD_ID,
+            &SuggestionFilter {
+                status: Some(forbidden),
+                public_only: true,
+                limit: 10,
+                offset: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, 0);
+        assert!(rows.is_empty());
+    }
+
+    // LIKE wildcard escaping on suggestions search
+    let (_, wc_sug) = suggestions::list_suggestions(
+        &pool,
+        GUILD_ID,
+        &SuggestionFilter {
+            search: Some("%"),
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(wc_sug, 0);
+
+    // Approve suggestion, then disable feature -> cast_vote MUST be rejected
+    suggestions::moderate_suggestion(&pool, GUILD_ID, s_pending.id, MOD_ID, true, None)
+        .await
+        .unwrap();
+    suggestions::upsert_settings(
+        &pool,
+        GUILD_ID,
+        &SuggestionSettingsUpdate {
+            enabled: false,
+            board_channel_id: None,
+            mod_alert_channel_id: None,
+            require_approval: true,
+            allow_anonymous: true,
+            auto_create_discussion_thread: false,
+            suggestions_per_day: 3,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        suggestions::cast_vote(&pool, GUILD_ID, s_pending.id, VOTER_A, 1).await,
+        Err(SuggestionError::Forbidden(_))
+    ));
+
+    // 2. Ask-a-Mod: atomic status guards, reopen clears close_summary, wildcard escaping, same-second tiebreaker
+    let inq = ask_mod::create_inquiry(
+        &pool,
+        &NewAskModInquiry {
+            guild_id: GUILD_ID,
+            author_id: AUTHOR_ID,
+            author_name: "River",
+            topic: "question",
+            subject: "Role color request",
+            initial_message: "Could we add a sage green cosmetic role color?",
+            parent_channel_id: 888_100,
+            thread_id: 999_8100,
+            starter_message_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Wildcard search does not match unrelated inquiries
+    let (_, wc_inq) = ask_mod::list_inquiries(
+        &pool,
+        GUILD_ID,
+        &AskModFilter {
+            search: Some("%"),
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(wc_inq, 0);
+
+    // Reopen on an already-open inquiry fails
+    assert!(matches!(
+        ask_mod::reopen_inquiry(&pool, GUILD_ID, inq.id).await,
+        Err(AskModError::Conflict(_))
+    ));
+
+    // Same-second tie-breaker: staff replies, then member replies in the SAME second -> awaiting_staff = true!
+    let ts = "2026-12-01T12:00:00Z";
+    ask_mod::record_message(
+        &pool,
+        &ask_mod::NewAskModMessage {
+            inquiry_id: inq.id,
+            guild_id: GUILD_ID,
+            discord_message_id: Some(100_001),
+            author_id: MOD_ID,
+            author_name: "Mod",
+            is_staff: true,
+            via_dashboard: false,
+            content: "Looking into it!",
+            attachments: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    ask_mod::record_message(
+        &pool,
+        &ask_mod::NewAskModMessage {
+            inquiry_id: inq.id,
+            guild_id: GUILD_ID,
+            discord_message_id: Some(100_002),
+            author_id: AUTHOR_ID,
+            author_name: "River",
+            is_staff: false,
+            via_dashboard: false,
+            content: "Thanks, one more detail!",
+            attachments: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE ask_mod_threads SET last_message_at = $2, last_staff_reply_at = $2 WHERE id = $1",
+    )
+    .bind(inq.id)
+    .bind(ts)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (awaiting, awaiting_total) = ask_mod::list_inquiries(
+        &pool,
+        GUILD_ID,
+        &AskModFilter {
+            status: Some("awaiting_staff"),
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(awaiting_total, 1);
+    assert_eq!(awaiting[0].id, inq.id);
+
+    // Close -> second close rejected -> claim rejected on closed -> reopen clears close_summary
+    let closed = ask_mod::close_inquiry(&pool, GUILD_ID, inq.id, MOD_ID, true, Some("Old summary"))
+        .await
+        .unwrap();
+    assert_eq!(closed.close_summary.as_deref(), Some("Old summary"));
+    assert!(matches!(
+        ask_mod::close_inquiry(&pool, GUILD_ID, inq.id, MOD_ID, true, None).await,
+        Err(AskModError::Conflict(_))
+    ));
+    assert!(matches!(
+        ask_mod::claim_inquiry(&pool, GUILD_ID, inq.id, Some(MOD_ID)).await,
+        Err(AskModError::Conflict(_))
+    ));
+    let reopened = ask_mod::reopen_inquiry(&pool, GUILD_ID, inq.id)
+        .await
+        .unwrap();
+    assert_eq!(reopened.status, "open");
+    assert_eq!(reopened.close_summary, None);
 }

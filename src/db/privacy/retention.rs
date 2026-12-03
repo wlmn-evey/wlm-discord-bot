@@ -14,24 +14,29 @@ pub struct RetentionRunReport {
     pub stale_sessions_pruned: i64,
     pub sam_history_pruned: i64,
     pub goose_arsenal_pruned: i64,
+    pub goose_activity_pruned: i64,
     pub goose_records_anonymized: i64,
     pub donation_challenges_pruned: i64,
     pub donation_logs_pruned: i64,
 }
 
 /// Daily GDPR data-retention sweep:
-/// 1. Archives finalized DSRs past `dsr_archive_days` into `dsr_compliance_archive` with keyed
-///    SHA-256 user-ID hashes, verifying byte-for-byte archive integrity BEFORE deleting live rows
-///    (fail-closed so compliance evidence is never silently lost).
+/// 1. Archives finalized DSRs past `dsr_archive_days` into `dsr_compliance_archive` with RFC 2104
+///    HMAC-SHA256 user-ID hashes (requiring a >=32-char dedicated secret), verifying byte-for-byte
+///    archive integrity BEFORE deleting live rows (fail-closed).
 /// 2. Anonymizes `lifted_by` on lifted `processing_restrictions` older than 365 days.
 /// 3. Prunes expired/revoked `sessions`.
-/// 4. Scrubs old revoked consent rows older than 730 days (retaining only non-PII type/timestamps
-///    would require nullable user_id; here we anonymize `user_id = 0` to preserve Art. 7 evidence).
+/// 4. Scrubs old revoked consent rows older than 730 days (`user_id = 0` to preserve Art. 7 evidence).
+/// 5. Prunes aged guild-scoped SAM runs (cascading history), Goose arsenal/activity/credits, and
+///    donation challenges/webhooks/reconciliation runs/claim audit events.
 pub async fn run_retention_cleanup(
     pool: &PgPool,
     guild_id: u64,
     archive_hash_secret: &str,
 ) -> PrivacyResult<RetentionRunReport> {
+    // Fail closed upfront if PRIVACY_ARCHIVE_HASH_SECRET is missing or shorter than 32 chars.
+    let _ = hash_user_id_for_archive(0, archive_hash_secret)?;
+
     let settings = dsr::get_privacy_settings(pool, guild_id).await?;
     let mut report = RetentionRunReport::default();
 
@@ -59,7 +64,7 @@ pub async fn run_retention_cleanup(
     .await?;
 
     for row in old_dsrs {
-        let user_hash = hash_user_id_for_archive(row.discord_user_id, archive_hash_secret);
+        let user_hash = hash_user_id_for_archive(row.discord_user_id, archive_hash_secret)?;
         let mut tx = pool.begin().await?;
 
         let inserted: Option<(i64,)> = sqlx::query_as(
@@ -165,29 +170,71 @@ pub async fn run_retention_cleanup(
     .rows_affected() as i64;
 
     // 4. Prune stale sessions
-    report.stale_sessions_pruned = crate::db::sessions::prune_stale_sessions(pool)
-        .await
-        .unwrap_or(0) as i64;
+    report.stale_sessions_pruned = match crate::db::sessions::prune_stale_sessions(pool).await {
+        Ok(n) => n as i64,
+        Err(err) => {
+            warn!(guild_id, error = %err, "Failed to prune stale sessions during retention sweep");
+            0
+        }
+    };
 
-    // 5. Prune SAM history older than max(180, retention_days)
+    // 5. Prune guild-scoped SAM appraisal runs older than max(180, retention_days)
+    //    (cascades cleanly to sam_report_history without affecting other guilds or leaving orphan headers)
     let sam_days = settings.retention_days.max(180);
     let sam_cutoff = (Utc::now() - Duration::days(sam_days))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-    report.sam_history_pruned = sqlx::query("DELETE FROM sam_report_history WHERE recorded_at < $1")
-        .bind(&sam_cutoff)
-        .execute(pool)
-        .await?
-        .rows_affected() as i64;
+    let mut sam_tx = pool.begin().await?;
+    let (cascaded_history,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM sam_report_history
+        WHERE run_id IN (
+            SELECT id FROM sam_appraisal_runs WHERE guild_id = $1 AND created_at < $2
+        )
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&sam_cutoff)
+    .fetch_one(&mut *sam_tx)
+    .await?;
+    let deleted_runs =
+        sqlx::query("DELETE FROM sam_appraisal_runs WHERE guild_id = $1 AND created_at < $2")
+            .bind(guild_id as i64)
+            .bind(&sam_cutoff)
+            .execute(&mut *sam_tx)
+            .await?
+            .rows_affected() as i64;
+    sam_tx.commit().await?;
+    report.sam_history_pruned = cascaded_history.max(deleted_runs);
 
-    // 6. Prune expired Goose arsenal rows and anonymize aged Goose event member IDs past retention_days
-    report.goose_arsenal_pruned = crate::db::goose::cleanup_expired_arsenal(pool, Utc::now())
+    // 6. Prune expired Goose arsenal rows, stale goose_activity, and anonymize aged Goose event IDs
+    report.goose_arsenal_pruned = match crate::db::goose::cleanup_expired_arsenal(pool, Utc::now())
         .await
-        .unwrap_or(0) as i64;
+    {
+        Ok(n) => n as i64,
+        Err(err) => {
+            warn!(guild_id, error = %err, "Failed to prune expired Goose arsenal during retention sweep");
+            0
+        }
+    };
 
     let goose_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(30)))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
+    report.goose_activity_pruned = sqlx::query(
+        r#"
+        DELETE FROM goose_activity
+        WHERE guild_id = $1
+          AND last_active_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&goose_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+
     let anon_rampages = sqlx::query(
         r#"
         UPDATE goose_rampages
@@ -223,7 +270,7 @@ pub async fn run_retention_cleanup(
     .rows_affected() as i64;
     report.goose_records_anonymized = anon_rampages + anon_actions;
 
-    // 7. Prune expired/completed donation claim challenges older than 90 days and aged webhook/reconciliation logs
+    // 7. Prune expired/completed donation claim challenges older than 90 days and aged webhook/reconciliation/audit logs
     let challenge_cutoff = (Utc::now() - Duration::days(90))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
@@ -267,7 +314,19 @@ pub async fn run_retention_cleanup(
     .execute(pool)
     .await?
     .rows_affected() as i64;
-    report.donation_logs_pruned = pruned_webhooks + pruned_runs;
+    let pruned_claim_audits = sqlx::query(
+        r#"
+        DELETE FROM donation_claim_audit_events
+        WHERE guild_id = $1
+          AND created_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&donation_log_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+    report.donation_logs_pruned = pruned_webhooks + pruned_runs + pruned_claim_audits;
 
     Ok(report)
 }

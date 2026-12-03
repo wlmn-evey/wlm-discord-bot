@@ -18,6 +18,7 @@ import { formatNumber } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
+import { useModalEscape } from '../components/modalStack';
 
 const HISTORY_PAGE_SIZE = 15;
 const DETAIL_PAGE_SIZE = 20;
@@ -97,8 +98,9 @@ function GooseEvents({ user }) {
   const toast = useToast();
   const { textChannels, getChannel } = useGuildMetadata();
   const { openDossier } = useDossier();
-  const isAdmin = !user?.capabilities || user.capabilities.is_admin;
-  const canModerate = !user?.capabilities || user.capabilities.is_admin || user.capabilities.is_moderator;
+  const caps = user?.capabilities;
+  const isAdmin = Boolean(caps && caps.is_admin);
+  const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
 
   const [tab, setTab] = useState('live');
   const [loading, setLoading] = useState(true);
@@ -139,6 +141,8 @@ function GooseEvents({ user }) {
   const [arsenalData, setArsenalData] = useState(null);
   const [arsenalLoading, setArsenalLoading] = useState(false);
 
+  useModalEscape(detailRampageId != null, () => setDetailRampageId(null), false);
+
   const syncSettingsForm = useCallback((cfg) => {
     if (!cfg) return;
     setForm({
@@ -156,38 +160,72 @@ function GooseEvents({ user }) {
     });
   }, []);
 
-  const loadOverviewAndHistory = useCallback(
-    async (isRefresh = false, syncForm = true) => {
+  const loadActive = useCallback(
+    async (isRefresh = false, syncForm = false) => {
       try {
-        if (isRefresh) setRefreshing(true);
-        else setLoading(true);
+        if (!isRefresh) setLoading(true);
         setError(null);
-        const [activeRes, historyRes] = await Promise.all([
-          apiFetch('/api/goose/active'),
-          apiFetch(`/api/goose/history?limit=${HISTORY_PAGE_SIZE}&offset=${historyOffset}`),
-        ]);
+        const activeRes = await apiFetch('/api/goose/active');
         setActive(activeRes.active || null);
         setRecentActions(activeRes.recent_actions || []);
         setSettings(activeRes.settings || null);
         if (syncForm && activeRes.settings) {
           syncSettingsForm(activeRes.settings);
         }
-        setHistory(historyRes.rampages || []);
-        setHistoryTotal(historyRes.total || 0);
       } catch (err) {
         if (isRefresh) toast.error(err.message);
         else setError(err.message);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (!isRefresh) setLoading(false);
       }
     },
-    [historyOffset, syncSettingsForm, toast]
+    [syncSettingsForm, toast]
   );
 
+  const loadHistory = useCallback(
+    async (isRefresh = false) => {
+      try {
+        const historyRes = await apiFetch(
+          `/api/goose/history?limit=${HISTORY_PAGE_SIZE}&offset=${historyOffset}`
+        );
+        const total = historyRes.total || 0;
+        if (historyOffset > 0 && historyOffset >= total) {
+          const clamped =
+            total > 0 ? Math.floor((total - 1) / HISTORY_PAGE_SIZE) * HISTORY_PAGE_SIZE : 0;
+          setHistoryOffset(clamped);
+          return;
+        }
+        setHistory(historyRes.rampages || []);
+        setHistoryTotal(total);
+      } catch (err) {
+        if (isRefresh) toast.error(err.message);
+        else setError((prev) => prev || err.message);
+      }
+    },
+    [historyOffset, toast]
+  );
+
+  const loadOverviewAndHistory = useCallback(
+    async (isRefresh = false, syncForm = false) => {
+      if (isRefresh) setRefreshing(true);
+      try {
+        await Promise.all([loadActive(isRefresh, syncForm), loadHistory(isRefresh)]);
+      } finally {
+        if (isRefresh) setRefreshing(false);
+      }
+    },
+    [loadActive, loadHistory]
+  );
+
+  // Initial load of active state + settings form hydration (runs once, never overwritten by history pagination)
   useEffect(() => {
-    loadOverviewAndHistory(false, true);
-  }, [loadOverviewAndHistory]);
+    loadActive(false, true);
+  }, [loadActive]);
+
+  // History loads independently when historyOffset changes
+  useEffect(() => {
+    loadHistory(false);
+  }, [loadHistory]);
 
   // Live 15s auto-poll while a goose is actively rampaging on the Live tab.
   useEffect(() => {
@@ -219,7 +257,6 @@ function GooseEvents({ user }) {
     setDetailRampageId(rampageId);
     setDetailOffset(0);
     setDetailData(null);
-    loadRampageDetail(rampageId, 0);
   };
 
   useEffect(() => {
@@ -313,10 +350,13 @@ function GooseEvents({ user }) {
     }
     try {
       setMemberSearching(true);
-      const res = await apiFetch(`/api/members?q=${encodeURIComponent(q)}&limit=10`);
-      setMemberHits(res.members || []);
-      if ((res.members || []).length === 1) {
-        await loadMemberArsenal(res.members[0].user_id);
+      const res = await apiFetch(
+        `/api/members/directory?q=${encodeURIComponent(q)}&limit=10`
+      );
+      const hits = res.members || [];
+      setMemberHits(hits);
+      if (hits.length === 1) {
+        await loadMemberArsenal(hits[0].id);
       }
     } catch (err) {
       toast.error(err.message);
@@ -391,7 +431,7 @@ function GooseEvents({ user }) {
       }
     >
       {/* Navigation Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3 mb-6">
+      <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3 mb-6" role="tablist">
         {[
           { id: 'live', label: 'Live Control & History', icon: FireIcon },
           { id: 'arsenal', label: 'Member Arsenal & Stats', icon: MagnifyingGlassIcon },
@@ -403,6 +443,8 @@ function GooseEvents({ user }) {
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={isCurrent}
               onClick={() => setTab(t.id)}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition border ${
                 isCurrent
@@ -443,7 +485,9 @@ function GooseEvents({ user }) {
           {!settings.enabled && (
             <div className="rounded-xl bg-amber-950/50 border border-amber-700/70 px-4 py-3 text-sm text-amber-200 flex flex-wrap items-center justify-between gap-2">
               <span>
-                Goose Chaos Events are currently <strong>paused</strong>. Natural spawns and `/goose` actions are disabled until re-enabled in Settings.
+                Goose Chaos Events are currently <strong>paused</strong>. Natural spawns and{' '}
+                <code>/goose</code> actions are disabled until{' '}
+                {isAdmin ? 're-enabled in Settings.' : 'an admin re-enables them in Settings.'}
               </span>
               {isAdmin && (
                 <button
@@ -475,7 +519,7 @@ function GooseEvents({ user }) {
                     <p className="text-xs text-gray-300 mt-0.5">
                       Rampage #{active.id} · Unleashed by{' '}
                       <span className="font-semibold text-white">{active.harvester_name}</span> (
-                      {active.spawn_source.replace('_', ' ')})
+                      {active.spawn_source.replace(/_/g, ' ')})
                     </p>
                   </div>
                 </div>
@@ -657,7 +701,15 @@ function GooseEvents({ user }) {
 
             {history.length === 0 ? (
               <p className="p-8 text-center text-sm text-gray-400">
-                No goose rampages recorded yet. Click <strong>Force Spawn</strong> to summon the first visitor!
+                {isAdmin ? (
+                  <>
+                    No goose rampages recorded yet. Click <strong>Force Spawn</strong> to summon the first visitor!
+                  </>
+                ) : (
+                  <>
+                    No goose rampages recorded yet. Wild geese spawn spontaneously during Tomato, Basil, and Caprese games, or an admin can summon one.
+                  </>
+                )}
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -677,8 +729,17 @@ function GooseEvents({ user }) {
                     {history.map((r) => (
                       <tr
                         key={r.id}
+                        tabIndex={0}
+                        role="button"
+                        aria-label={`Inspect action log for ${r.goose_name}`}
                         onClick={() => openRampageDetail(r.id)}
-                        className="hover:bg-gray-700/40 cursor-pointer transition"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            openRampageDetail(r.id);
+                          }
+                        }}
+                        className="hover:bg-gray-700/40 focus:outline-none focus:bg-gray-700/50 focus:ring-2 focus:ring-inset focus:ring-indigo-500 cursor-pointer transition"
                       >
                         <td className="py-3 px-4">
                           <p className="font-semibold text-white">{r.goose_name}</p>
@@ -753,9 +814,9 @@ function GooseEvents({ user }) {
               <div className="mt-3 flex flex-wrap gap-2">
                 {memberHits.map((m) => (
                   <button
-                    key={m.user_id}
+                    key={m.id}
                     type="button"
-                    onClick={() => loadMemberArsenal(m.user_id)}
+                    onClick={() => loadMemberArsenal(m.id)}
                     className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-gray-900 hover:bg-gray-700 border border-gray-700 text-xs text-gray-200 transition"
                   >
                     {m.avatar_url && (

@@ -321,6 +321,7 @@ pub async fn reopen_flag(
     }
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    ensure_not_self_warning(&state, gid, staff_uid, &existing, "reopen").await?;
     let updated = db::warnings::reopen_warning(&state.pool, gid, flag_id)
         .await
         .map_err(|err| internal_db_error("reopen_warning", err))?;

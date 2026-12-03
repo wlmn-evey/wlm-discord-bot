@@ -9,6 +9,7 @@ import {
 import { PAGE_GUIDES } from '../guides/pageGuides';
 
 function readGuidePref(pageKey) {
+  if (!pageKey) return false;
   try {
     const raw = window.localStorage.getItem(`wlm_guide_open_${pageKey}`);
     // Default to OPEN automatically on a staff member's first visit to each page.
@@ -33,19 +34,23 @@ function PageGuideLayout({
   children,
 }) {
   const [guideOpen, setGuideOpen] = useState(() => readGuidePref(pageKey));
-  const guide = PAGE_GUIDES[pageKey];
+  const guide = pageKey ? PAGE_GUIDES[pageKey] : undefined;
+  const hasGuidePane = Boolean(customRightPane || guide);
 
   useEffect(() => {
     setGuideOpen(readGuidePref(pageKey));
   }, [pageKey]);
 
   const toggleGuide = () => {
+    if (!hasGuidePane) return;
     setGuideOpen((prev) => {
       const next = !prev;
-      try {
-        window.localStorage.setItem(`wlm_guide_open_${pageKey}`, String(next));
-      } catch {
-        // Ignore storage quota errors in private browsing
+      if (pageKey) {
+        try {
+          window.localStorage.setItem(`wlm_guide_open_${pageKey}`, String(next));
+        } catch {
+          // Ignore storage quota errors in private browsing
+        }
       }
       return next;
     });
@@ -60,26 +65,28 @@ function PageGuideLayout({
         </div>
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           {actions}
-          <button
-            type="button"
-            onClick={toggleGuide}
-            aria-expanded={guideOpen}
-            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border transition ${
-              guideOpen
-                ? 'bg-indigo-600/20 text-indigo-200 border-indigo-500/50 hover:bg-indigo-600/30'
-                : 'bg-gray-800 text-gray-200 border-gray-700 hover:bg-gray-700'
-            }`}
-          >
-            <BookOpenIcon className="h-4 w-4" aria-hidden="true" />
-            {guideOpen ? 'Hide Guide' : 'Show Guide'}
-          </button>
+          {hasGuidePane && (
+            <button
+              type="button"
+              onClick={toggleGuide}
+              aria-expanded={guideOpen}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border transition ${
+                guideOpen
+                  ? 'bg-indigo-600/20 text-indigo-200 border-indigo-500/50 hover:bg-indigo-600/30'
+                  : 'bg-gray-800 text-gray-200 border-gray-700 hover:bg-gray-700'
+              }`}
+            >
+              <BookOpenIcon className="h-4 w-4" aria-hidden="true" />
+              {guideOpen ? 'Hide Guide' : 'Show Guide'}
+            </button>
+          )}
         </div>
       </div>
 
       <div className="flex flex-col xl:flex-row items-start gap-6">
         <div className="w-full flex-1 min-w-0">{children}</div>
 
-        {guideOpen && (customRightPane || guide) && (
+        {guideOpen && hasGuidePane && (
           <aside
             aria-label={rightPaneTitle || guide?.title || 'Page guide'}
             className="w-full xl:w-[370px] 2xl:w-[410px] shrink-0 xl:sticky xl:top-6 space-y-4"

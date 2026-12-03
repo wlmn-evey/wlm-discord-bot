@@ -16,8 +16,8 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError};
 
 use super::auth::{
-    cached_user_is_staff_moderator, is_staff_moderator, member_is_staff_moderator,
-    resolve_live_member,
+    cached_user_is_staff_moderator, check_hierarchy_for_actor, is_staff_moderator,
+    member_is_staff_moderator, resolve_live_member,
 };
 use super::dossier_warn::{build_warn_modal, execute_warn_modal};
 use super::flag_resolve_modal::{
@@ -74,18 +74,13 @@ pub async fn warnings(
 
     let target_user = user.unwrap_or_else(|| ctx.author().clone());
     let viewing_other = target_user.id != ctx.author().id;
-    let in_guild = ctx
+    let cached_target_member = ctx
         .cache()
         .guild(guild_id)
-        .is_some_and(|g| g.members.contains_key(&target_user.id));
-    let (display_name, avatar_url) = ctx
-        .cache()
-        .guild(guild_id)
-        .and_then(|g| {
-            g.members
-                .get(&target_user.id)
-                .map(|m| (m.display_name().to_string(), m.face()))
-        })
+        .and_then(|g| g.members.get(&target_user.id).cloned());
+    let (display_name, avatar_url) = cached_target_member
+        .as_ref()
+        .map(|m| (m.display_name().to_string(), m.face()))
         .unwrap_or_else(|| (target_user.display_name().to_string(), target_user.face()));
     let target = WarningsTarget {
         user: &target_user,
@@ -99,7 +94,16 @@ pub async fn warnings(
             .cache()
             .guild(guild_id)
             .is_some_and(|g| g.owner_id == caller_id);
-    let can_warn = is_mod && in_guild && !target_user.bot() && viewing_other;
+    let author_member = ctx.author_member().await;
+    let can_warn = is_mod
+        && !target_user.bot()
+        && viewing_other
+        && cached_target_member.as_ref().is_some_and(|tm| {
+            author_member.as_deref().is_some_and(|am| {
+                check_hierarchy_for_actor(ctx.cache(), ctx.framework().bot_id(), guild_id, am, tm)
+                    .is_ok()
+            })
+        });
     let can_resolve = is_mod && (viewing_other || is_owner);
 
     let inv_id = ctx.id();
@@ -190,13 +194,13 @@ pub async fn warnings(
                     continue;
                 }
                 let mut just_demoted = false;
+                let mut live_actor_member = None;
                 if view.is_mod {
-                    let live_mod =
-                        resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref())
-                            .await
-                            .is_some_and(|m| {
-                                member_is_staff_moderator(ctx.cache(), guild_id, &m, &state)
-                            });
+                    live_actor_member =
+                        resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
+                    let live_mod = live_actor_member.as_ref().is_some_and(|m| {
+                        member_is_staff_moderator(ctx.cache(), guild_id, m, &state)
+                    });
                     if !live_mod {
                         view.is_mod = false;
                         just_demoted = true;
@@ -235,6 +239,32 @@ pub async fn warnings(
                             edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
                         }
                         continue;
+                    }
+                    let target_member = ctx
+                        .cache()
+                        .guild(guild_id)
+                        .and_then(|g| g.members.get(&target_user.id).cloned());
+                    match (live_actor_member.as_ref(), target_member.as_ref()) {
+                        (Some(actor), Some(tm)) => {
+                            if let Err(err_msg) = check_hierarchy_for_actor(
+                                ctx.cache(),
+                                ctx.framework().bot_id(),
+                                guild_id,
+                                actor,
+                                tm,
+                            ) {
+                                notice(comp, err_msg);
+                                continue;
+                            }
+                        }
+                        (_, None) => {
+                            notice(comp, "That person isn't in the server anymore.");
+                            continue;
+                        }
+                        (None, _) => {
+                            notice(comp, "Couldn't verify your roles right now.");
+                            continue;
+                        }
                     }
                     seq = seq.wrapping_add(1);
                     let modal_id = format!("warns_add_modal_{inv_id}_{seq}");

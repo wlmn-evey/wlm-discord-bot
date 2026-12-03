@@ -33,12 +33,13 @@ pub use appeals_void::{
     spawn_appeal_timeout_task, spawn_temp_ban_expiry_task,
 };
 pub use auth::{
-    BTN_RESOLVE_FLAG_PREFIX, cached_user_is_staff_moderator, invoker_display_name,
-    is_staff_moderator, member_can_timeout, member_is_staff_moderator, resolve_live_member,
-    resolve_mod_log_channel,
+    BTN_RESOLVE_FLAG_PREFIX, cached_user_is_staff_moderator, format_moderator_mention,
+    invoker_display_name, is_staff_moderator, member_can_timeout, member_is_staff_moderator,
+    resolve_live_member, resolve_mod_log_channel,
 };
 pub(crate) use auth::{
-    check_hierarchy, check_hierarchy_for_actor, check_member_hierarchy_in_guild,
+    can_actor_manage_staff_notes_for, check_hierarchy, check_hierarchy_for_actor,
+    check_member_hierarchy_in_guild, check_member_hierarchy_in_guild_with_bot,
 };
 pub use ban_events::spawn_native_ban_audit_log;
 pub(crate) use ban_events::{clear_bot_ban_event, mark_bot_ban_event};

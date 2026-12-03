@@ -14,6 +14,7 @@ import { useToast } from '../context/ToastContext';
 import { actionBadgeClasses, formatNumber, humanizeAction, roleColorHex } from '../utils/format';
 import TimeDisplay from './TimeDisplay';
 import ConfirmDialog from './ConfirmDialog';
+import { useModalEscape } from './modalStack';
 import { DossierRolesTab } from './dossier/DossierRolesTab';
 import { DossierTomatoXpTab } from './dossier/DossierTomatoXpTab';
 import { DossierModerationTab } from './dossier/DossierModerationTab';
@@ -39,30 +40,40 @@ function MemberDossierDrawer({ user }) {
   const [savingNote, setSavingNote] = useState(false);
   const [deleteNoteTarget, setDeleteNoteTarget] = useState(null);
   const [deletingNote, setDeletingNote] = useState(false);
+  const [resolvingWarnId, setResolvingWarnId] = useState(null);
 
-  const canModerate = !user?.capabilities || user.capabilities.is_admin || user.capabilities.is_moderator;
+  const canModerate = Boolean(
+    user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
+  );
 
   const loadDossier = useCallback(
-    async (userId, isCancelled = () => false) => {
+    async (userId, { silent = false, isCancelled = () => false } = {}) => {
       if (!userId || !canModerate) return;
       try {
-        setLoading(true);
-        setError(null);
+        if (!silent) {
+          setLoading(true);
+          setError(null);
+        }
         const data = await apiFetch(`/api/members/${encodeURIComponent(userId)}`);
         if (!isCancelled()) {
           setDossier(data);
+          setError(null);
         }
       } catch (err) {
         if (!isCancelled()) {
-          setError(err.message);
+          if (silent) {
+            toast.error(`Couldn't refresh dossier: ${err.message}`);
+          } else {
+            setError(err.message);
+          }
         }
       } finally {
-        if (!isCancelled()) {
+        if (!isCancelled() && !silent) {
           setLoading(false);
         }
       }
     },
-    [canModerate]
+    [canModerate, toast]
   );
 
   useEffect(() => {
@@ -72,21 +83,14 @@ function MemberDossierDrawer({ user }) {
     setDossier(null);
     setError(null);
     if (target?.userId && canModerate) {
-      loadDossier(target.userId, () => cancelled);
+      loadDossier(target.userId, { isCancelled: () => cancelled });
     }
     return () => {
       cancelled = true;
     };
   }, [target?.userId, canModerate, loadDossier]);
 
-  useEffect(() => {
-    if (!target) return undefined;
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !deleteNoteTarget) closeDossier();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [target, deleteNoteTarget, closeDossier]);
+  useModalEscape(Boolean(target && canModerate), closeDossier, false);
 
   if (!target || !canModerate) return null;
 
@@ -97,7 +101,7 @@ function MemberDossierDrawer({ user }) {
   const isSplatted = Boolean(dossier?.tomato?.splatted_until);
 
   const refreshAfterAction = () => {
-    loadDossier(target.userId);
+    loadDossier(target.userId, { silent: true });
     notifyMutation();
   };
 
@@ -139,7 +143,9 @@ function MemberDossierDrawer({ user }) {
   };
 
   const handleQuickResolveWarn = async (warnId) => {
+    if (resolvingWarnId !== null) return;
     try {
+      setResolvingWarnId(warnId);
       await apiFetch(`/api/flags/${warnId}/resolve`, {
         method: 'POST',
         body: JSON.stringify({}),
@@ -148,6 +154,8 @@ function MemberDossierDrawer({ user }) {
       refreshAfterAction();
     } catch (err) {
       toast.error(err.message);
+    } finally {
+      setResolvingWarnId(null);
     }
   };
 
@@ -250,9 +258,16 @@ function MemberDossierDrawer({ user }) {
           <div className="flex-1 overflow-y-auto p-6 space-y-6">
             {loading && !dossier ? (
               <p className="text-sm text-gray-400 text-center py-10">Loading member dossier...</p>
-            ) : error ? (
-              <div className="rounded-lg bg-red-950/60 border border-red-700 p-4 text-sm text-red-200">
-                Could not load this member&apos;s dossier: {error}
+            ) : error && !dossier ? (
+              <div className="rounded-lg bg-red-950/60 border border-red-700 p-4 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3">
+                <span>Could not load this member&apos;s dossier: {error}</span>
+                <button
+                  type="button"
+                  onClick={() => loadDossier(target.userId)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+                >
+                  Retry
+                </button>
               </div>
             ) : dossier ? (
               <>
@@ -440,10 +455,11 @@ function MemberDossierDrawer({ user }) {
                                 {w.is_active && (
                                   <button
                                     type="button"
+                                    disabled={resolvingWarnId !== null}
                                     onClick={() => handleQuickResolveWarn(w.id)}
-                                    className="text-xs text-emerald-300 hover:text-emerald-200 font-medium"
+                                    className="text-xs text-emerald-300 hover:text-emerald-200 font-medium disabled:opacity-50"
                                   >
-                                    Resolve
+                                    {resolvingWarnId === w.id ? 'Resolving...' : 'Resolve'}
                                   </button>
                                 )}
                               </div>

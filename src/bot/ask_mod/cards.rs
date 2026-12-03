@@ -11,10 +11,22 @@ pub const LIST_PAGE_SIZE: i64 = 5;
 pub const HUB_BTN_OPEN: &str = "modq:hub:open";
 pub const HUB_BTN_MINE: &str = "modq:hub:mine";
 
-pub const THREAD_BTN_CLAIM_PREFIX: &str = "modq:claim:"; // modq:claim:<id>
+pub const THREAD_BTN_CLAIM_PREFIX: &str = "modq:claim:"; // modq:claim:<id> (claim or legacy toggle)
+pub const THREAD_BTN_TAKEOVER_PREFIX: &str = "modq:takeover:"; // modq:takeover:<id>
+pub const THREAD_BTN_UNCLAIM_PREFIX: &str = "modq:unclaim:"; // modq:unclaim:<id>
 pub const THREAD_BTN_CLOSE_PREFIX: &str = "modq:close:"; // modq:close:<id>
+pub const THREAD_BTN_CLOSE_CONFIRM_PREFIX: &str = "modq:close_confirm:"; // modq:close_confirm:<id>
+pub const THREAD_BTN_CLOSE_CANCEL: &str = "modq:close_cancel";
 pub const THREAD_BTN_REOPEN_PREFIX: &str = "modq:reopen:"; // modq:reopen:<id>
 pub const MINE_PAGE_PREFIX: &str = "modq:mine:page:"; // modq:mine:page:<page>
+
+fn escape_md_link_label(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+}
 
 pub fn status_color(status: &str) -> Color {
     match status {
@@ -127,11 +139,12 @@ pub fn build_thread_starter_components<'a>(
         children.push(text(safe_v2_text(&format!("-# {welcome}"), 700)));
     }
 
-    if let Some(summary) = inquiry
-        .close_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if !active
+        && let Some(summary) = inquiry
+            .close_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         children.push(divider());
         children.push(text(safe_v2_text(
@@ -142,24 +155,31 @@ pub fn build_thread_starter_components<'a>(
 
     children.push(divider());
     if active {
-        let claim_label = if inquiry.claimed_by.is_some() {
-            "Unclaim"
+        let mut buttons = Vec::new();
+        if inquiry.claimed_by.is_some() {
+            buttons.push(
+                CreateButton::new(format!("{THREAD_BTN_TAKEOVER_PREFIX}{}", inquiry.id))
+                    .label("Take Over")
+                    .style(ButtonStyle::Primary),
+            );
+            buttons.push(
+                CreateButton::new(format!("{THREAD_BTN_UNCLAIM_PREFIX}{}", inquiry.id))
+                    .label("Unclaim")
+                    .style(ButtonStyle::Secondary),
+            );
         } else {
-            "Claim"
-        };
-        let claim_style = if inquiry.claimed_by.is_some() {
-            ButtonStyle::Secondary
-        } else {
-            ButtonStyle::Primary
-        };
-        children.push(button_row(vec![
-            CreateButton::new(format!("{THREAD_BTN_CLAIM_PREFIX}{}", inquiry.id))
-                .label(claim_label)
-                .style(claim_style),
+            buttons.push(
+                CreateButton::new(format!("{THREAD_BTN_CLAIM_PREFIX}{}", inquiry.id))
+                    .label("Claim")
+                    .style(ButtonStyle::Primary),
+            );
+        }
+        buttons.push(
             CreateButton::new(format!("{THREAD_BTN_CLOSE_PREFIX}{}", inquiry.id))
                 .label("Resolve / Close")
                 .style(ButtonStyle::Success),
-        ]));
+        );
+        children.push(button_row(buttons));
     } else {
         children.push(button_row(vec![
             CreateButton::new(format!("{THREAD_BTN_REOPEN_PREFIX}{}", inquiry.id))
@@ -213,11 +233,12 @@ pub fn build_staff_alert_card<'a>(
         )),
     ];
 
-    if let Some(summary) = inquiry
-        .close_summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if !active
+        && let Some(summary) = inquiry
+            .close_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         children.push(text(safe_v2_text(
             &format!("**Closing summary:** {}", truncate_chars(summary, 350)),
@@ -229,23 +250,59 @@ pub fn build_staff_alert_card<'a>(
     let mut buttons =
         vec![CreateButton::new_link(thread_url.to_string()).label("Open Private Thread")];
     if active {
-        buttons.push(
-            CreateButton::new(format!("{THREAD_BTN_CLAIM_PREFIX}{}", inquiry.id))
-                .label(if inquiry.claimed_by.is_some() {
-                    "Unclaim"
-                } else {
-                    "Claim"
-                })
-                .style(if inquiry.claimed_by.is_some() {
-                    ButtonStyle::Secondary
-                } else {
-                    ButtonStyle::Primary
-                }),
-        );
+        if inquiry.claimed_by.is_some() {
+            buttons.push(
+                CreateButton::new(format!("{THREAD_BTN_TAKEOVER_PREFIX}{}", inquiry.id))
+                    .label("Take Over")
+                    .style(ButtonStyle::Primary),
+            );
+            buttons.push(
+                CreateButton::new(format!("{THREAD_BTN_UNCLAIM_PREFIX}{}", inquiry.id))
+                    .label("Unclaim")
+                    .style(ButtonStyle::Secondary),
+            );
+        } else {
+            buttons.push(
+                CreateButton::new(format!("{THREAD_BTN_CLAIM_PREFIX}{}", inquiry.id))
+                    .label("Claim")
+                    .style(ButtonStyle::Primary),
+            );
+        }
     }
     children.push(button_row(buttons));
 
     vec![container(status_color(&inquiry.status), children)]
+}
+
+/// Ephemeral confirmation card shown to a thread author before locking & archiving their thread.
+pub fn build_author_close_confirm_card<'a>(
+    inquiry_id: i64,
+    subject: &str,
+) -> Vec<CreateComponent<'a>> {
+    vec![container(
+        Color::GOLD,
+        vec![
+            text(format!("### 🔒 Mark Ask a Mod #{inquiry_id} Resolved?")),
+            divider(),
+            text(safe_v2_text(
+                &format!(
+                    "Are you sure you want to close **{}**?\n\n\
+                     Closing will **lock and archive** this private thread — only moderators can reopen it afterward.",
+                    truncate_chars(subject, 120)
+                ),
+                1_500,
+            )),
+            divider(),
+            button_row(vec![
+                CreateButton::new(format!("{THREAD_BTN_CLOSE_CONFIRM_PREFIX}{inquiry_id}"))
+                    .label("Confirm Resolve & Archive")
+                    .style(ButtonStyle::Danger),
+                CreateButton::new(THREAD_BTN_CLOSE_CANCEL)
+                    .label("Cancel")
+                    .style(ButtonStyle::Secondary),
+            ]),
+        ],
+    )]
 }
 
 /// Ephemeral confirmation shown right after opening a private thread.
@@ -304,10 +361,10 @@ pub fn build_mine_card<'a>(
             let top = topic_label(&item.topic);
             let url = format!("https://discord.com/channels/{guild_id}/{}", item.thread_id);
             let rel = format_discord_timestamp(&item.last_message_at);
+            let safe_subject = escape_md_link_label(&truncate_chars(&item.subject, 80));
             lines.push(format!(
-                "{emoji} **#{} — [{}]({url})**\n-# {st}  •  {top}  •  {} msg{}  •  Updated {rel}",
+                "{emoji} **#{} — [{safe_subject}]({url})**\n-# {st}  •  {top}  •  {} msg{}  •  Updated {rel}",
                 item.id,
-                truncate_chars(&item.subject, 80),
                 item.message_count,
                 if item.message_count == 1 { "" } else { "s" }
             ));

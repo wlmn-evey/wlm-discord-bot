@@ -12,6 +12,8 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import TimeDisplay from '../TimeDisplay';
+import { useModalEscape } from '../modalStack';
+import { safeHttpsUrl } from '../../utils/format';
 import { topicLabel } from './constants';
 
 export function AskModStatusBadge({ status }) {
@@ -45,18 +47,25 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
   useEffect(() => {
     setResolved(true);
     setSummary('');
-  }, [inquiry]);
+  }, [inquiry?.id]);
+
+  useModalEscape(Boolean(inquiry), onCancel, busy);
 
   if (!inquiry) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="askmod-close-title"
     >
-      <div className="bg-gray-900 border border-gray-700 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+      <div
+        className="fixed inset-0 bg-black/75"
+        onClick={() => !busy && onCancel?.()}
+        aria-hidden="true"
+      />
+      <div className="relative z-10 bg-gray-900 border border-gray-700 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h3 id="askmod-close-title" className="text-lg font-semibold text-white">
@@ -68,8 +77,9 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
           </div>
           <button
             type="button"
-            onClick={onCancel}
-            className="text-gray-400 hover:text-white p-1"
+            disabled={busy}
+            onClick={() => !busy && onCancel?.()}
+            className="text-gray-400 hover:text-white p-1 disabled:opacity-50"
             aria-label="Close modal"
           >
             <XMarkIcon className="h-5 w-5" />
@@ -158,16 +168,24 @@ export function AskModDetailModal({
   const inquiry = detail?.inquiry;
   const messages = detail?.messages || [];
 
+  // Only reset the reply draft when switching to a different inquiry, so saving
+  // an internal note never wipes out an in-progress reply.
   useEffect(() => {
     setReplyText('');
+  }, [inquiry?.id]);
+
+  useEffect(() => {
     setInternalNote(inquiry?.internal_note || '');
   }, [inquiry?.id, inquiry?.internal_note]);
+
+  useModalEscape(Boolean(inquiry), onClose, busy);
 
   if (!inquiry) return null;
 
   const isActive = inquiry.status === 'open' || inquiry.status === 'claimed';
   const claimedByMe =
     currentUserId && inquiry.claimed_by && String(inquiry.claimed_by) === String(currentUserId);
+  const safeThreadUrl = safeHttpsUrl(inquiry.thread_url);
 
   const handleReplySubmit = async (e) => {
     e.preventDefault();
@@ -181,12 +199,17 @@ export function AskModDetailModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="askmod-detail-title"
     >
-      <div className="bg-gray-900 border border-gray-700 rounded-xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl">
+      <div
+        className="fixed inset-0 bg-black/75"
+        onClick={() => !busy && onClose?.()}
+        aria-hidden="true"
+      />
+      <div className="relative z-10 bg-gray-900 border border-gray-700 rounded-xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl">
         {/* Header */}
         <div className="flex items-start justify-between gap-4 p-5 border-b border-gray-800">
           <div className="min-w-0 space-y-1.5">
@@ -222,29 +245,34 @@ export function AskModDetailModal({
                 </span>
               )}
               <span>·</span>
-              <TimeDisplay iso={inquiry.created_at} />
+              <TimeDisplay value={inquiry.created_at} />
               {inquiry.claimed_by_name && (
                 <>
                   <span>·</span>
                   <span className="text-indigo-300">Claimed by {inquiry.claimed_by_name}</span>
                 </>
               )}
-              <span>·</span>
-              <a
-                href={inquiry.thread_url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200"
-              >
-                Open Discord Thread
-                <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
-              </a>
+              {safeThreadUrl && (
+                <>
+                  <span>·</span>
+                  <a
+                    href={safeThreadUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200"
+                  >
+                    Open Discord Thread
+                    <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
+                  </a>
+                </>
+              )}
             </div>
           </div>
           <button
             type="button"
-            onClick={onClose}
-            className="text-gray-400 hover:text-white p-1"
+            disabled={busy}
+            onClick={() => !busy && onClose?.()}
+            className="text-gray-400 hover:text-white p-1 disabled:opacity-50"
             aria-label="Close modal"
           >
             <XMarkIcon className="h-5 w-5" />
@@ -329,7 +357,7 @@ export function AskModDetailModal({
                       )}
                     </div>
                     <span className="text-gray-400">
-                      <TimeDisplay iso={m.created_at} />
+                      <TimeDisplay value={m.created_at} />
                     </span>
                   </div>
                   {m.content && (
@@ -339,18 +367,32 @@ export function AskModDetailModal({
                   )}
                   {(m.attachments || []).length > 0 && (
                     <div className="flex flex-wrap gap-2 mt-2">
-                      {m.attachments.map((att, idx) => (
-                        <a
-                          key={`${m.id}-att-${idx}`}
-                          href={att.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-gray-900/80 border border-gray-700 text-xs text-sky-300 hover:text-sky-200"
-                        >
-                          <PaperClipIcon className="h-3.5 w-3.5" />
-                          {att.filename}
-                        </a>
-                      ))}
+                      {m.attachments.map((att, idx) => {
+                        const attHref = safeHttpsUrl(att.url);
+                        if (!attHref) {
+                          return (
+                            <span
+                              key={`${m.id}-att-${idx}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-gray-900/80 border border-gray-700 text-xs text-gray-400"
+                            >
+                              <PaperClipIcon className="h-3.5 w-3.5" />
+                              {att.filename}
+                            </span>
+                          );
+                        }
+                        return (
+                          <a
+                            key={`${m.id}-att-${idx}`}
+                            href={attHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-gray-900/80 border border-gray-700 text-xs text-sky-300 hover:text-sky-200"
+                          >
+                            <PaperClipIcon className="h-3.5 w-3.5" />
+                            {att.filename}
+                          </a>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

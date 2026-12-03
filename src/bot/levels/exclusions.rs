@@ -3,6 +3,7 @@ use serenity::{
     ChannelId, ChannelType, Color, CreateAllowedMentions, CreateModal, CreateRadioGroupOption,
     CreateSelectMenu, CreateSelectMenuKind, GenericChannelId, GuildChannel, GuildId, Permissions,
 };
+use tracing::warn;
 
 use crate::bot::moderation::{
     ModLogCard, invoker_display_name, resolve_live_member, send_mod_log_v2,
@@ -169,6 +170,36 @@ pub async fn xp_exclude(
         )
         .await?;
         let verb = if add { "Added" } else { "Removed" };
+        if res.changed {
+            let kind_label = match target {
+                SamExclusionTarget::Category => "category",
+                SamExclusionTarget::Channel => "channel",
+            };
+            let _ = db::moderation::record_action(
+                &ctx.data().pool,
+                guild_id.get(),
+                "config_updated",
+                None,
+                Some(ch.id.get()),
+                ctx.author().id.get(),
+                &format!(
+                    "{verb} XP exclusion {kind_label} #{} ({})",
+                    ch.base.name,
+                    ch.id.get()
+                ),
+            )
+            .await;
+            let actor_name = invoker_display_name(ctx).await;
+            let log_card =
+                ModLogCard::new("🚫 XP Exclusions Updated", Color::from_rgb(99, 102, 241))
+                    .field(
+                        "Admin",
+                        format!("{actor_name} (<@{}>)", ctx.author().id.get()),
+                    )
+                    .field("Action", if add { "Added" } else { "Removed" })
+                    .field("Target", format!("<#{}> ({kind_label})", ch.id.get()));
+            send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
+        }
         let summary = if res.changed {
             format!(
                 "✅ {verb} <#{}> {} the no-XP list.",
@@ -198,7 +229,7 @@ pub async fn xp_exclude(
         return Ok(());
     }
 
-    // Open interactive Modals V2 dialog with ChannelSelect (Text + News + Category)
+    // Open interactive Modals V2 dialog with ChannelSelect (Text + News + Forum + Category)
     let modal_id = format!("xp_excl_modal_{}", ctx.id());
     let default_add = !matches!(action, Some(XpExcludeAction::Remove));
     let default_channels = channel
@@ -207,7 +238,10 @@ pub async fn xp_exclude(
             ch.base.guild_id == guild_id
                 && matches!(
                     ch.base.kind,
-                    ChannelType::Text | ChannelType::News | ChannelType::Category
+                    ChannelType::Text
+                        | ChannelType::News
+                        | ChannelType::Forum
+                        | ChannelType::Category
                 )
         })
         .map(|ch| vec![ch.id.widen()].into());
@@ -232,7 +266,13 @@ pub async fn xp_exclude(
                 FIELD_XP_EXCL_TARGET,
                 CreateSelectMenuKind::Channel {
                     channel_types: Some(
-                        vec![ChannelType::Text, ChannelType::News, ChannelType::Category].into(),
+                        vec![
+                            ChannelType::Text,
+                            ChannelType::News,
+                            ChannelType::Forum,
+                            ChannelType::Category,
+                        ]
+                        .into(),
                     ),
                     default_channels,
                 },
@@ -310,11 +350,54 @@ pub async fn xp_exclude(
         return Ok(());
     };
 
-    let res =
-        db::settings::mutate_xp_exclusion(&state.pool, guild_id.get(), target_kind, target_id, add)
-            .await?;
+    let res = match db::settings::mutate_xp_exclusion(
+        &state.pool,
+        guild_id.get(),
+        target_kind,
+        target_id,
+        add,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            warn!(target_id, error = %err, "Failed to update XP exclusions from modal");
+            reply_modal_ephemeral(
+                ctx.http(),
+                &modal_sub,
+                "Couldn't update the no-XP list right now. Please try again in a moment.",
+            )
+            .await;
+            return Ok(());
+        }
+    };
     let verb = if add { "Added" } else { "Removed" };
     let prep = if add { "to" } else { "from" };
+    if res.changed {
+        let kind_label = match target_kind {
+            SamExclusionTarget::Category => "category",
+            SamExclusionTarget::Channel => "channel",
+        };
+        let _ = db::moderation::record_action(
+            &state.pool,
+            guild_id.get(),
+            "config_updated",
+            None,
+            Some(target_id),
+            ctx.author().id.get(),
+            &format!("{verb} XP exclusion {kind_label} ({target_id})"),
+        )
+        .await;
+        let actor_name = invoker_display_name(ctx).await;
+        let log_card = ModLogCard::new("🚫 XP Exclusions Updated", Color::from_rgb(99, 102, 241))
+            .field(
+                "Admin",
+                format!("{actor_name} (<@{}>)", ctx.author().id.get()),
+            )
+            .field("Action", if add { "Added" } else { "Removed" })
+            .field("Target", format!("<#{target_id}> ({kind_label})"));
+        send_mod_log_v2(ctx.http(), &state, guild_id, log_card).await;
+    }
     let msg = if res.changed {
         format!("✅ {verb} <#{target_id}> {prep} the no-XP list.")
     } else {
@@ -343,9 +426,9 @@ pub async fn xp_exclude(
 pub async fn xp_settings(
     ctx: BotContext<'_>,
     #[description = "Turn level-up announcements on or off"] announcements: Option<bool>,
-    #[description = "Dedicated channel for level-up cards (optional)"] channel: Option<
-        GuildChannel,
-    >,
+    #[description = "Dedicated channel for level-up cards (optional)"]
+    #[channel_types("Text", "News")]
+    channel: Option<GuildChannel>,
     #[description = "Reset to announcing in whichever channel the member leveled up in?"]
     clear_channel: Option<bool>,
 ) -> Result<(), BotError> {
@@ -361,6 +444,16 @@ pub async fn xp_settings(
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
+
+    if channel.is_some() && clear_channel.unwrap_or(false) {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Pick either a dedicated `channel` or `clear_channel: true` — not both at once.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
 
     if let Some(ref ch) = channel {
         if ch.base.guild_id != guild_id
@@ -434,9 +527,18 @@ pub async fn xp_settings(
         (current_ann, current_ch)
     };
 
+    let overflow_only = existing
+        .as_ref()
+        .map(|s| s.level_up_overflow_only)
+        .unwrap_or(false);
     let ch_line = final_ch
         .map(|id| format!("<#{id}>"))
         .unwrap_or_else(|| "Same channel where the member chats".to_string());
+    let overflow_line = if overflow_only {
+        "On (routes to dedicated channel only when chat is busy)"
+    } else {
+        "Off"
+    };
     let heading = if has_change {
         "## ✅ Leveling Settings Updated"
     } else {
@@ -448,7 +550,7 @@ pub async fn xp_settings(
             text(heading),
             divider(),
             text(format!(
-                "• **Level-Up Announcements:** {}\n• **Announcement Channel:** {ch_line}",
+                "• **Level-Up Announcements:** {}\n• **Announcement Channel:** {ch_line}\n• **Adaptive Overflow Mode:** {overflow_line}",
                 if final_ann { "On" } else { "Off" }
             )),
             text(

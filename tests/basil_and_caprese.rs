@@ -810,3 +810,14 @@ fn command_registry_includes_basil_and_caprese_within_discord_limits() {
     assert!(names.contains(&"tomato-optout"));
     assert!(cmds.len() <= 100);
 }
+
+#[test]
+fn is_reserved_splatted_role_protects_supporter_role() {
+    let mut env = std::collections::HashMap::new();
+    env.insert("SUPPORTER_ROLE_ID".to_string(), "777888999".to_string());
+    let cfg = wlm_discord_bot::config::AppConfig::from_map(&env);
+    assert!(
+        wlm_discord_bot::bot::tomato_game::is_reserved_splatted_role(111_222, 777_888_999, &cfg)
+    );
+    assert!(!wlm_discord_bot::bot::tomato_game::is_reserved_splatted_role(111_222, 555_666, &cfg));
+}

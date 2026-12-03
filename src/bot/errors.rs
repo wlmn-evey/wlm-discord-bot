@@ -1,22 +1,80 @@
-use tracing::error;
+use poise::serenity_prelude as serenity;
+use serenity::{
+    CreateAllowedMentions, CreateInteractionResponse, CreateInteractionResponseFollowup,
+    CreateInteractionResponseMessage,
+};
+use tracing::{error, warn};
 
 use crate::state::AppState;
 
-use super::BotError;
+use super::{BotContext, BotError};
+
+/// Deliver an ephemeral error notice safely even if the command already sent a public response,
+/// deferred publicly, or emitted an `IS_COMPONENTS_V2` message (where a plain `content` edit fails
+/// with HTTP 400 / 50035).
+async fn send_ephemeral_error(ctx: BotContext<'_>, message: impl Into<String>) {
+    let msg = message.into();
+    match ctx {
+        poise::Context::Application(app_ctx) => {
+            let initial = app_ctx
+                .interaction
+                .create_response(
+                    ctx.http(),
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(&msg)
+                            .ephemeral(true)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    ),
+                )
+                .await;
+            if initial.is_err() {
+                let _ = app_ctx
+                    .interaction
+                    .create_followup(
+                        ctx.http(),
+                        CreateInteractionResponseFollowup::new()
+                            .content(msg)
+                            .ephemeral(true)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await;
+            }
+        }
+        poise::Context::Prefix(_) => {
+            let _ = ctx
+                .send(
+                    poise::CreateReply::default()
+                        .content(msg)
+                        .ephemeral(true)
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await;
+        }
+    }
+}
 
 pub(super) async fn handle_framework_error(error: poise::FrameworkError<'_, AppState, BotError>) {
     match error {
         poise::FrameworkError::Command { error, ctx, .. } => {
             error!(command = %ctx.command().name, error = %error, "Error executing command");
-            let _ = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .content(
-                            "Something went wrong running that command. Try again in a moment!",
-                        )
-                        .ephemeral(true),
-                )
-                .await;
+            send_ephemeral_error(
+                ctx,
+                "Something went wrong running that command. Try again in a moment!",
+            )
+            .await;
+        }
+        poise::FrameworkError::CommandPanic { payload, ctx, .. } => {
+            error!(
+                command = %ctx.command().name,
+                payload = ?payload,
+                "Panic while executing command"
+            );
+            send_ephemeral_error(
+                ctx,
+                "Something unexpected went wrong running that command. Please try again!",
+            )
+            .await;
         }
         poise::FrameworkError::MissingUserPermissions {
             missing_permissions,
@@ -27,24 +85,18 @@ pub(super) async fn handle_framework_error(error: poise::FrameworkError<'_, AppS
                 Some(perms) => format!("You'll need `{perms}` to use this command."),
                 None => "You don't have permission to use this command.".to_string(),
             };
-            let _ = ctx
-                .send(poise::CreateReply::default().content(msg).ephemeral(true))
-                .await;
+            send_ephemeral_error(ctx, msg).await;
         }
         poise::FrameworkError::MissingBotPermissions {
             missing_permissions,
             ctx,
             ..
         } => {
-            let _ = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .content(format!(
-                            "I'm missing the `{missing_permissions}` permission I need for that."
-                        ))
-                        .ephemeral(true),
-                )
-                .await;
+            send_ephemeral_error(
+                ctx,
+                format!("I'm missing the `{missing_permissions}` permission I need for that."),
+            )
+            .await;
         }
         poise::FrameworkError::CooldownHit {
             remaining_cooldown,
@@ -52,50 +104,64 @@ pub(super) async fn handle_framework_error(error: poise::FrameworkError<'_, AppS
             ..
         } => {
             let secs = remaining_cooldown.as_secs().max(1);
-            let _ = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .content(format!(
-                            "⏳ Slow down! You can use `/{}` again in **{secs}s**.",
-                            ctx.command().name
-                        ))
-                        .ephemeral(true),
-                )
-                .await;
+            send_ephemeral_error(
+                ctx,
+                format!(
+                    "⏳ Slow down! You can use `/{}` again in **{secs}s**.",
+                    ctx.command().name
+                ),
+            )
+            .await;
         }
         poise::FrameworkError::ArgumentParse {
             error, input, ctx, ..
         } => {
-            let bad = input.map(|v| format!(" (`{v}`)")).unwrap_or_default();
-            let _ = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .content(format!("Couldn't read that option{bad}: {error}"))
-                        .ephemeral(true),
-                )
-                .await;
+            warn!(
+                command = %ctx.command().name,
+                input = ?input,
+                error = %error,
+                "Failed to parse slash command argument"
+            );
+            let bad = input
+                .as_deref()
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .map(|v| format!(" (`{}`)", crate::serde_snowflake::truncate_chars(v, 40)))
+                .unwrap_or_default();
+            send_ephemeral_error(
+                ctx,
+                format!(
+                    "Couldn't understand that option{bad}. Please check the value and try again."
+                ),
+            )
+            .await;
         }
         poise::FrameworkError::NotAnOwner { ctx, .. } => {
-            let _ = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .content("Only the bot owner can run that command.")
-                        .ephemeral(true),
-                )
-                .await;
+            send_ephemeral_error(ctx, "Only the bot owner can run that command.").await;
         }
         poise::FrameworkError::GuildOnly { ctx, .. } => {
-            let _ = ctx
-                .send(
-                    poise::CreateReply::default()
-                        .content("You can only use that command inside a server.")
-                        .ephemeral(true),
-                )
-                .await;
+            send_ephemeral_error(ctx, "You can only use that command inside a server.").await;
+        }
+        poise::FrameworkError::SubcommandRequired { ctx } => {
+            send_ephemeral_error(
+                ctx,
+                format!(
+                    "Please pick one of the subcommands under `/{}`.",
+                    ctx.command().name
+                ),
+            )
+            .await;
         }
         other => {
-            if let Err(err) = poise::builtins::on_error(other).await {
-                error!(error = %err, "Failed to handle poise framework error");
+            if let Some(ctx) = other.ctx() {
+                error!(command = %ctx.command().name, error = %other, "Unhandled poise command error");
+                send_ephemeral_error(
+                    ctx,
+                    "Couldn't run that command right now. Please try again in a moment.",
+                )
+                .await;
+            } else {
+                error!(error = %other, "Unhandled poise framework error");
             }
         }
     }

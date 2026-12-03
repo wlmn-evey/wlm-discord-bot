@@ -143,26 +143,32 @@ export function ModerationLogsTab({
           placeholder="Search details..."
           className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white placeholder-gray-500"
         />
-        <input
-          type="date"
-          value={logFrom}
-          onChange={(e) => {
-            setLogFrom(e.target.value);
-            setLogOffset(0);
-          }}
-          aria-label="From date"
-          className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
-        />
-        <input
-          type="date"
-          value={logTo}
-          onChange={(e) => {
-            setLogTo(e.target.value);
-            setLogOffset(0);
-          }}
-          aria-label="To date"
-          className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
-        />
+        <label className="flex items-center gap-1.5 text-xs text-gray-400">
+          <span className="shrink-0">From</span>
+          <input
+            type="date"
+            value={logFrom}
+            onChange={(e) => {
+              setLogFrom(e.target.value);
+              setLogOffset(0);
+            }}
+            aria-label="From date"
+            className="flex-1 min-w-0 rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-2 text-xs text-white"
+          />
+        </label>
+        <label className="flex items-center gap-1.5 text-xs text-gray-400">
+          <span className="shrink-0">To</span>
+          <input
+            type="date"
+            value={logTo}
+            onChange={(e) => {
+              setLogTo(e.target.value);
+              setLogOffset(0);
+            }}
+            aria-label="To date"
+            className="flex-1 min-w-0 rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-2 text-xs text-white"
+          />
+        </label>
         <label className="flex items-center gap-2 text-xs text-gray-200 px-2 cursor-pointer">
           <input
             type="checkbox"

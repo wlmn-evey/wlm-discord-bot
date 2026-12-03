@@ -194,6 +194,28 @@ pub async fn ban(
         .await?;
         return Ok(());
     }
+    if user.bot() {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("You can't moderate a bot.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Validate cached hierarchy BEFORE opening the modal so invalid targets never waste typed input.
+    let cached_target = ctx
+        .cache()
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&user.id).cloned());
+    if let Some(ref target_member) = cached_target
+        && let Err(msg) = check_hierarchy(ctx, guild_id, target_member).await
+    {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
 
     let delete_secs = u32::from(delete_days.unwrap_or(0)) * 86_400;
     let is_softban = softban.unwrap_or(false);
@@ -237,7 +259,14 @@ pub async fn ban(
     }
 
     let modal_id = format!("ban_cmd_modal_{}", ctx.id());
-    let modal = build_ban_modal(&modal_id, &user, delete_secs, is_softban, should_dm);
+    let modal = build_ban_modal(
+        &modal_id,
+        &user,
+        delete_secs,
+        is_softban,
+        should_dm,
+        duration_minutes,
+    );
     let Some(modal_sub) =
         open_command_modal(ctx, &modal_id, modal, REMOVAL_MODAL_WAIT_SECS).await?
     else {

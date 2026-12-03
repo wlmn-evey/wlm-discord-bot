@@ -7,15 +7,17 @@ use axum::http::StatusCode;
 use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
 use serenity::{
-    ChannelId, ChannelType, CreateAllowedMentions, GuildId, Permissions, RoleId, UserId,
+    ChannelId, ChannelType, CreateAllowedMentions, GuildId, Member, Permissions, RoleId, UserId,
 };
 use tracing::{error, info, warn};
 
 use super::{internal_db_error, parse_optional_snowflake};
-use crate::api::auth::{ApiError, WelcomeWagonAuth};
+use crate::api::auth::{ApiError, StaffSession, WelcomeWagonAuth};
+use crate::bot::moderation::{check_member_hierarchy_in_guild, member_is_staff_moderator};
 use crate::bot::ui::v2_channel_message;
 use crate::bot::welcome_wagon::{
     build_batch_graduation_celebration_v2, build_graduation_celebration_v2,
+    member_has_welcome_wagon_permission,
 };
 use crate::db;
 use crate::serde_snowflake::parse_snowflake;
@@ -158,6 +160,185 @@ async fn resolve_announcement_channel(
     }
 }
 
+/// Verify non-bot, non-self, non-staff, and Discord role hierarchy constraints before
+/// modifying a member's `New In Town` role via the Welcome Wagon dashboard routes.
+#[allow(clippy::too_many_arguments)]
+fn verify_welcome_wagon_target_authority(
+    handle: &DiscordHandle,
+    state: &AppState,
+    guild_id: GuildId,
+    nit_role_id: RoleId,
+    staff: &StaffSession,
+    staff_uid: Option<u64>,
+    target: &Member,
+    allow_admin_on_staff: bool,
+) -> Result<(), ApiError> {
+    if target.user.bot() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Bots cannot be placed in or graduated from New In Town.",
+        ));
+    }
+
+    if staff_uid == Some(target.user.id.get()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "You cannot modify your own New In Town status.",
+        ));
+    }
+
+    let is_bot_owner = staff_uid.is_some_and(|id| state.config.bot_owner_ids.contains(&id));
+    let target_is_staff = member_is_staff_moderator(&handle.cache, guild_id, target, state)
+        || member_has_welcome_wagon_permission(&handle.cache, guild_id, target, state);
+
+    let bot_id = handle.cache.current_user().id;
+    let check = handle.cache.guild(guild_id).map(|guild| {
+        if target.user.id == guild.owner_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "You cannot change New In Town status for the server owner.",
+            ));
+        }
+
+        let target_is_admin_or_staff =
+            target_is_staff || guild.member_permissions(target).administrator();
+        if target_is_admin_or_staff {
+            if !allow_admin_on_staff {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Staff members cannot be returned to the New In Town program.",
+                ));
+            }
+            if !staff.capabilities.is_admin && !is_bot_owner {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Only admins can graduate staff members from New In Town.",
+                ));
+            }
+        }
+
+        let top_rank = |roles: &[RoleId]| -> (i16, std::cmp::Reverse<u64>) {
+            roles
+                .iter()
+                .filter_map(|r| {
+                    guild
+                        .roles
+                        .get(r)
+                        .map(|role| (role.position, std::cmp::Reverse(role.id.get())))
+                })
+                .max()
+                .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
+        };
+
+        if let Some(nit_role) = guild.roles.get(&nit_role_id) {
+            let nit_rank = (nit_role.position, std::cmp::Reverse(nit_role.id.get()));
+            let bot_rank = guild
+                .members
+                .get(&bot_id)
+                .map(|bm| top_rank(&bm.roles))
+                .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
+            if bot_rank <= nit_rank {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "The bot's highest role must be above the New In Town role.",
+                ));
+            }
+        }
+
+        if let Some(actor_raw) = staff_uid {
+            if let Err(msg) = check_member_hierarchy_in_guild(
+                &guild,
+                UserId::new(actor_raw),
+                target,
+                &state.config.bot_owner_ids,
+            ) {
+                return Err((StatusCode::FORBIDDEN, msg));
+            }
+        } else if !staff.capabilities.is_admin {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Could not verify your live server role hierarchy right now.",
+            ));
+        }
+
+        Ok(())
+    });
+
+    match check {
+        Some(Ok(())) => Ok(()),
+        Some(Err((status, msg))) => Err(ApiError::new(status, msg)),
+        None => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server role cache is temporarily unavailable. Please try again in a moment.",
+        )),
+    }
+}
+
+/// Check whether `user_id` is a known non-staff server member in local PostgreSQL tables before
+/// allowing offline graduation queueing while the Discord bot is disconnected.
+async fn verify_offline_graduation_candidate(
+    state: &AppState,
+    guild_id_raw: u64,
+    user_id: u64,
+    staff: &StaffSession,
+    staff_uid: Option<u64>,
+) -> Result<(), ApiError> {
+    if staff_uid == Some(user_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "You cannot graduate yourself.",
+        ));
+    }
+
+    let known: bool = sqlx::query_scalar(
+        r#"
+        SELECT (
+            EXISTS (SELECT 1 FROM users WHERE guild_id = $1 AND user_id = $2)
+            OR EXISTS (SELECT 1 FROM activity WHERE user_id = $2)
+            OR EXISTS (SELECT 1 FROM tomato_stats WHERE user_id = $2)
+        )
+        "#,
+    )
+    .bind(guild_id_raw as i64)
+    .bind(user_id as i64)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|err| internal_db_error("verify_offline_graduation_candidate", err))?;
+
+    if !known {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Bot is offline and that user ID cannot be verified as a server member.",
+        ));
+    }
+
+    let is_bot_owner = staff_uid.is_some_and(|id| state.config.bot_owner_ids.contains(&id));
+    if !staff.capabilities.is_admin && !is_bot_owner {
+        let target_known_staff: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM sessions
+                WHERE user_id = $1
+                  AND (is_admin OR is_moderator OR is_welcome_wagon)
+            )
+            "#,
+        )
+        .bind(user_id as i64)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|err| internal_db_error("verify_offline_graduation_staff_check", err))?;
+        if target_known_staff {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "Only admins can graduate staff members from New In Town.",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 pub async fn graduate_member(
     WelcomeWagonAuth(staff): WelcomeWagonAuth,
     State(state): State<AppState>,
@@ -210,49 +391,32 @@ pub async fn graduate_member(
         };
 
         let target_uid = UserId::new(user_id_nz.get());
-        let cached = handle.cache.guild(guild_id).and_then(|g| {
-            g.members.get(&target_uid).map(|m| {
-                (
-                    m.user.bot(),
-                    m.roles.contains(&role_id),
-                    m.display_name().to_string(),
-                    m.face(),
-                )
-            })
-        });
-        let (is_bot, has_nit, display_name, avatar_url) = match cached {
-            Some(v) => v,
-            None => match guild_id.member(&handle.http, target_uid).await {
-                Ok(m) => (
-                    m.user.bot(),
-                    m.roles.contains(&role_id),
-                    m.display_name().to_string(),
-                    m.face(),
-                ),
-                Err(serenity::Error::Http(ref http_err))
-                    if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
-                {
-                    let _ = db::graduations::remove_from_queue(&state.pool, user_id as i64).await;
-                    return Err(ApiError::new(
-                        StatusCode::NOT_FOUND,
-                        "Member was not found in the server.",
-                    ));
-                }
-                Err(_) => {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "Could not verify member roles with Discord right now.",
-                    ));
-                }
-            },
+        let member = match guild_id.member(&handle.http, target_uid).await {
+            Ok(m) => m,
+            Err(serenity::Error::Http(ref http_err))
+                if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                let _ = db::graduations::remove_from_queue(&state.pool, user_id as i64).await;
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "Member was not found in the server.",
+                ));
+            }
+            Err(_) => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "Could not verify member roles with Discord right now.",
+                ));
+            }
         };
 
-        if is_bot {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Bots cannot be graduated from New In Town.",
-            ));
-        }
+        verify_welcome_wagon_target_authority(
+            &handle, &state, guild_id, role_id, &staff, staff_uid, &member, true,
+        )?;
+
+        let has_nit = member.roles.contains(&role_id);
+        let display_name = member.display_name().to_string();
+        let avatar_url = member.face();
         if !has_nit {
             let _ = db::graduations::remove_from_queue(&state.pool, user_id as i64).await;
             return Err(ApiError::with_code(
@@ -320,6 +484,8 @@ pub async fn graduate_member(
             announced,
         }));
     }
+
+    verify_offline_graduation_candidate(&state, guild_id_raw, user_id, &staff, staff_uid).await?;
 
     let inserted = db::graduations::enqueue_graduation(&state.pool, user_id, staff_uid)
         .await
@@ -501,12 +667,11 @@ pub async fn ungraduate_member(
             )
         })?;
 
-    if member.user.bot() {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "Bots cannot be placed in New In Town.",
-        ));
-    }
+    let staff_uid = staff.user_id.parse::<u64>().ok().filter(|&id| id > 0);
+    verify_welcome_wagon_target_authority(
+        &handle, &state, guild_id, role_id, &staff, staff_uid, &member, false,
+    )?;
+
     if state
         .config
         .approval_unapproved_role_id

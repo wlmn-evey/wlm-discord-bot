@@ -13,10 +13,10 @@ use tracing::{info, warn};
 use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, StaffAuth, StaffSession};
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::qa::{
-    ForumReconcileSummary, delete_forum_answer_message, notify_author_answer_moderated,
-    notify_author_question_moderated, post_qa_hub_panel, reconcile_all_forum_replies_once,
-    sync_answer_forum_message, sync_answer_mod_alert, sync_question_and_answers_forum,
-    sync_question_forum_post, sync_question_mod_alert,
+    ForumReconcileSummary, QaForumSyncError, delete_forum_answer_message,
+    notify_author_answer_moderated, notify_author_question_moderated, post_qa_hub_panel,
+    reconcile_all_forum_replies_once, sync_answer_forum_message, sync_answer_mod_alert,
+    sync_question_and_answers_forum, sync_question_forum_post, sync_question_mod_alert,
 };
 use crate::db;
 use crate::db::qa::{
@@ -304,10 +304,53 @@ pub struct SetupQaPanelRequest {
     pub channel_id: String,
 }
 
+async fn resolve_public_non_mod_author(
+    state: &AppState,
+    guild_id: u64,
+    user_id: i64,
+    show_author_name: bool,
+) -> (String, bool) {
+    if !show_author_name {
+        return ("Anonymous".to_string(), false);
+    }
+    let Some(uid) = from_db_id(user_id) else {
+        return ("Community Member".to_string(), false);
+    };
+    if let Some(handle) = state.discord_handle().await
+        && let Some(guild) = handle.cache.guild(GuildId::new(guild_id))
+        && let Some(member) = guild.members.get(&UserId::new(uid.get()))
+    {
+        return (member.display_name().to_string(), true);
+    }
+    ("Community Member".to_string(), false)
+}
+
+fn redact_question_for_non_mod(q: &mut QaQuestionRow) {
+    q.internal_close_note = None;
+    q.moderation_reason = None;
+    q.moderated_by = None;
+    q.mod_alert_channel_id = None;
+    q.mod_alert_message_id = None;
+    if !q.show_author_name {
+        q.author_id = 0;
+    }
+}
+
+fn redact_answer_for_non_mod(a: &mut QaAnswerRow) {
+    a.moderation_reason = None;
+    a.moderated_by = None;
+    a.mod_alert_channel_id = None;
+    a.mod_alert_message_id = None;
+    if !a.show_author_name {
+        a.author_id = 0;
+    }
+}
+
 async fn enrich_questions(
     state: &AppState,
     guild_id: u64,
     rows: Vec<QaQuestionRow>,
+    can_moderate: bool,
 ) -> Result<Vec<StaffQuestionDto>, ApiError> {
     let qids: Vec<i64> = rows.iter().map(|q| q.id).collect();
     let mut tags_map: HashMap<i64, Vec<QaTagRow>> =
@@ -316,17 +359,32 @@ async fn enrich_questions(
             .map_err(map_qa_error)?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for q in rows {
-        let author_ctx = resolve_author_mod_context(state, guild_id, q.author_id).await;
+    for mut q in rows {
         let tags = tags_map.remove(&q.id).unwrap_or_default();
-        out.push(StaffQuestionDto {
-            question: q,
-            author_name: author_ctx.display_name,
-            author_in_guild: author_ctx.in_guild,
-            author_timed_out_until: author_ctx.timed_out_until,
-            author_active_warnings: author_ctx.active_warnings,
-            tags,
-        });
+        if can_moderate {
+            let author_ctx = resolve_author_mod_context(state, guild_id, q.author_id).await;
+            out.push(StaffQuestionDto {
+                question: q,
+                author_name: author_ctx.display_name,
+                author_in_guild: author_ctx.in_guild,
+                author_timed_out_until: author_ctx.timed_out_until,
+                author_active_warnings: author_ctx.active_warnings,
+                tags,
+            });
+        } else {
+            let (author_name, author_in_guild) =
+                resolve_public_non_mod_author(state, guild_id, q.author_id, q.show_author_name)
+                    .await;
+            redact_question_for_non_mod(&mut q);
+            out.push(StaffQuestionDto {
+                question: q,
+                author_name,
+                author_in_guild,
+                author_timed_out_until: None,
+                author_active_warnings: 0,
+                tags,
+            });
+        }
     }
     Ok(out)
 }
@@ -436,7 +494,10 @@ pub async fn action_setup_qa_panel(
         }
         format!("#{}", ch.base.name)
     } else {
-        format!("<#{target_cid}>")
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server channel cache is temporarily unavailable. Please try again in a moment.",
+        ));
     };
 
     post_qa_hub_panel(&handle.http, &state, guild_id, ChannelId::new(target_cid))
@@ -448,6 +509,17 @@ pub async fn action_setup_qa_panel(
                 "Discord rejected posting to that channel. Check Send Messages permissions.",
             )
         })?;
+
+    let _ = db::moderation::record_action(
+        &state.pool,
+        guild_id,
+        "qa_panel_posted",
+        None,
+        Some(target_cid),
+        staff_actor_id(&staff),
+        &format!("Posted Q&A Hub panel in {channel_label} via dashboard"),
+    )
+    .await;
 
     info!(by = %staff.username, channel_id = target_cid, "Posted Q&A Hub panel via dashboard");
     Ok(Json(ActionResultResponse {
@@ -482,7 +554,7 @@ pub async fn get_qa_pending(
     )
     .await
     .map_err(map_qa_error)?;
-    let questions = enrich_questions(&state, guild_id, raw_questions).await?;
+    let questions = enrich_questions(&state, guild_id, raw_questions, true).await?;
 
     let (raw_answers, answers_total) =
         qa::list_pending_answers(&state.pool, guild_id, limit, offset)
@@ -507,11 +579,12 @@ pub async fn get_qa_pending(
 }
 
 pub async fn list_qa_questions(
-    StaffAuth(_staff): StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Query(query): Query<QaListQuery>,
 ) -> Result<Json<QaQuestionsListResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
+    let can_mod = staff.capabilities.can_moderate();
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
     let status = query
@@ -520,14 +593,23 @@ pub async fn list_qa_questions(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    if !can_mod && status.is_some_and(|s| s != "approved" && s != "closed") {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Moderator permissions are required to view pending or rejected Q&A questions.",
+        ));
+    }
+
     let (rows, total) = if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
-        qa::search_questions(
+        qa::search_questions_filtered(
             &state.pool,
             guild_id,
             q,
             status,
             query.category_id,
+            query.tag_id,
+            !can_mod,
             limit,
             offset,
         )
@@ -542,6 +624,7 @@ pub async fn list_qa_questions(
                 category_id: query.category_id,
                 tag_id: query.tag_id,
                 author_id: None,
+                approved_or_closed_only: !can_mod,
                 limit,
                 offset,
             },
@@ -550,7 +633,7 @@ pub async fn list_qa_questions(
         .map_err(map_qa_error)?
     };
 
-    let questions = enrich_questions(&state, guild_id, rows).await?;
+    let questions = enrich_questions(&state, guild_id, rows, can_mod).await?;
     Ok(Json(QaQuestionsListResponse {
         questions,
         total,
@@ -560,40 +643,66 @@ pub async fn list_qa_questions(
 }
 
 pub async fn get_qa_question_detail(
-    StaffAuth(_staff): StaffAuth,
+    StaffAuth(staff): StaffAuth,
     State(state): State<AppState>,
     Path(question_id): Path<i64>,
 ) -> Result<Json<QaQuestionDetailResponse>, ApiError> {
     let guild_id = require_guild_id(&state)?;
+    let can_mod = staff.capabilities.can_moderate();
     let row = qa::get_question(&state.pool, guild_id, question_id)
         .await
         .map_err(map_qa_error)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Question not found."))?;
 
-    let mut enriched = enrich_questions(&state, guild_id, vec![row]).await?;
+    if !can_mod && row.status != "approved" && row.status != "closed" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Moderator permissions are required to view pending or rejected Q&A questions.",
+        ));
+    }
+
+    let mut enriched = enrich_questions(&state, guild_id, vec![row], can_mod).await?;
     let question = enriched
         .pop()
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Question not found."))?;
 
     let (raw_answers, answers_total) =
-        qa::list_answers(&state.pool, guild_id, question_id, false, 100, 0)
+        qa::list_answers(&state.pool, guild_id, question_id, !can_mod, 100, 0)
             .await
             .map_err(map_qa_error)?;
     let mut answers = Vec::with_capacity(raw_answers.len());
-    for a in raw_answers {
-        let author_ctx = resolve_author_mod_context(&state, guild_id, a.author_id).await;
-        answers.push(StaffAnswerDto {
-            answer: a,
-            author_name: author_ctx.display_name,
-            author_in_guild: author_ctx.in_guild,
-            author_timed_out_until: author_ctx.timed_out_until,
-            author_active_warnings: author_ctx.active_warnings,
-        });
+    for mut a in raw_answers {
+        if can_mod {
+            let author_ctx = resolve_author_mod_context(&state, guild_id, a.author_id).await;
+            answers.push(StaffAnswerDto {
+                answer: a,
+                author_name: author_ctx.display_name,
+                author_in_guild: author_ctx.in_guild,
+                author_timed_out_until: author_ctx.timed_out_until,
+                author_active_warnings: author_ctx.active_warnings,
+            });
+        } else {
+            let (author_name, author_in_guild) =
+                resolve_public_non_mod_author(&state, guild_id, a.author_id, a.show_author_name)
+                    .await;
+            redact_answer_for_non_mod(&mut a);
+            answers.push(StaffAnswerDto {
+                answer: a,
+                author_name,
+                author_in_guild,
+                author_timed_out_until: None,
+                author_active_warnings: 0,
+            });
+        }
     }
 
-    let escalation_logs = qa::list_escalation_logs(&state.pool, guild_id, question_id)
-        .await
-        .map_err(map_qa_error)?;
+    let escalation_logs = if can_mod {
+        qa::list_escalation_logs(&state.pool, guild_id, question_id)
+            .await
+            .map_err(map_qa_error)?
+    } else {
+        vec![]
+    };
 
     Ok(Json(QaQuestionDetailResponse {
         question,
@@ -846,11 +955,28 @@ pub async fn sync_qa_question_forum(
         question_id,
     )
     .await
-    .ok_or_else(|| {
-        ApiError::new(
+    .map_err(|err| match err {
+        QaForumSyncError::NotConfigured => ApiError::new(
             StatusCode::BAD_REQUEST,
             "No Q&A Forum channel is configured (or Forum sync is disabled). Configure a Forum channel in Q&A Settings or on this Category first.",
-        )
+        ),
+        QaForumSyncError::QuestionNotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "Question not found.")
+        }
+        QaForumSyncError::NotPublishable => ApiError::new(
+            StatusCode::CONFLICT,
+            "Only approved or closed questions can be synced to a Discord Forum.",
+        ),
+        QaForumSyncError::Discord(detail) => {
+            warn!(question_id, error = %detail, "Discord rejected Q&A Forum sync");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "Discord rejected syncing this Q&A Forum post. Check Forum channel permissions.",
+            )
+        }
+        QaForumSyncError::Database(detail) => {
+            super::internal_db_error("sync_qa_question_forum", detail)
+        }
     })?;
 
     let _ = db::moderation::record_action(

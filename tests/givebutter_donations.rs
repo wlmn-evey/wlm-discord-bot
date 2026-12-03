@@ -117,7 +117,7 @@ async fn givebutter_webhook_signature_verification_idempotency_and_refund_auto_r
     })
     .to_string();
 
-    // 1. Missing or invalid signature is rejected (401) and logged as invalid_signature.
+    // 1. Missing or invalid signature is rejected (401) and NEVER floods PostgreSQL.
     let (st_missing, _) = send_webhook(&app, &tx_body, None).await;
     assert_eq!(st_missing, StatusCode::UNAUTHORIZED);
 
@@ -128,6 +128,28 @@ async fn givebutter_webhook_signature_verification_idempotency_and_refund_auto_r
     let body_hmac = hmac_sha256_hex(WEBHOOK_SECRET.as_bytes(), tx_body.as_bytes());
     let (st_hmac, _) = send_webhook(&app, &tx_body, Some(&format!("sha256={body_hmac}"))).await;
     assert_eq!(st_hmac, StatusCode::UNAUTHORIZED);
+
+    // Confirm ZERO invalid_signature rows were inserted into PostgreSQL (anti-DB-DoS).
+    let (invalid_db_rows,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM donation_webhook_events WHERE status = 'invalid_signature'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(invalid_db_rows, 0);
+
+    // In-memory invalid-signature counter is still surfaced in admin overview metrics.
+    let (st_ov, body_ov) = send_req(
+        &app,
+        Method::GET,
+        "/api/admin/donations/overview",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_ov, StatusCode::OK);
+    let ov_json: Value = serde_json::from_str(&body_ov).unwrap();
+    assert_eq!(ov_json["stats"]["failed_webhooks_24h"], 3);
 
     // 2. The raw signing secret in the `Signature` header succeeds without browser CSRF headers.
     let sig = WEBHOOK_SECRET.to_string();
@@ -349,7 +371,7 @@ async fn self_service_oauth_claim_flow_via_mock_resend_and_replay_protection() {
     );
     assert_eq!(captured_emails.lock().await.len(), 0);
 
-    // 3. Matching email returns identical 202 and sends a 6-digit code via mock Resend.
+    // 3. Matching email returns identical 202 and sends a 6-digit code asynchronously via mock Resend.
     let (st_req, _) = send_req(
         &app,
         Method::POST,
@@ -360,7 +382,14 @@ async fn self_service_oauth_claim_flow_via_mock_resend_and_replay_protection() {
     .await;
     assert_eq!(st_req, StatusCode::ACCEPTED);
 
-    let sent = captured_emails.lock().await.clone();
+    let mut sent = Vec::new();
+    for _ in 0..200 {
+        sent = captured_emails.lock().await.clone();
+        if !sent.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(sent.len(), 1);
     let text_body = sent[0]["text"].as_str().unwrap();
     let code_regex = regex::Regex::new(r"verification code is: (\d{6})").unwrap();
@@ -420,7 +449,15 @@ async fn self_service_oauth_claim_flow_via_mock_resend_and_replay_protection() {
     )
     .await;
     assert_eq!(st_req_b, StatusCode::ACCEPTED);
-    let sent_after_b = captured_emails.lock().await.clone();
+    let mut sent_after_b = Vec::new();
+    for _ in 0..200 {
+        sent_after_b = captured_emails.lock().await.clone();
+        if sent_after_b.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(sent_after_b.len(), 2);
     let code_b = code_regex
         .captures(sent_after_b[1]["text"].as_str().unwrap())
         .unwrap()
@@ -638,8 +675,28 @@ async fn admin_donor_links_crud_settings_validation_and_rbac() {
     .await;
     assert_eq!(st_bad_cfg, StatusCode::BAD_REQUEST);
 
-    // 3. Valid settings update persists cleanly.
-    let (st_good_cfg, body_cfg) = send_req(
+    // 3. Reserved supporter_role_id (@everyone) is rejected with 400, and changing to a new
+    // supporter_role_id while Discord is offline fails closed with 503.
+    let (st_everyone, _) = send_req(
+        &app,
+        Method::PUT,
+        "/api/admin/donations/settings",
+        Some(&admin_cookie),
+        Some(json!({
+            "donation_url": "https://givebutter.com/wlmn-2026",
+            "supporter_role_id": GUILD_ID.to_string(),
+            "alert_channel_id": null,
+            "self_service_claim_enabled": true,
+            "auto_revoke_on_refund": true,
+            "send_confirmation_dm": false,
+            "code_ttl_minutes": 20,
+            "max_verify_attempts": 4
+        })),
+    )
+    .await;
+    assert_eq!(st_everyone, StatusCode::BAD_REQUEST);
+
+    let (st_offline_role, _) = send_req(
         &app,
         Method::PUT,
         "/api/admin/donations/settings",
@@ -656,10 +713,30 @@ async fn admin_donor_links_crud_settings_validation_and_rbac() {
         })),
     )
     .await;
+    assert_eq!(st_offline_role, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Valid settings update without changing supporter_role_id offline persists cleanly.
+    let (st_good_cfg, body_cfg) = send_req(
+        &app,
+        Method::PUT,
+        "/api/admin/donations/settings",
+        Some(&admin_cookie),
+        Some(json!({
+            "donation_url": "https://givebutter.com/wlmn-2026",
+            "supporter_role_id": null,
+            "alert_channel_id": "999000000000000888",
+            "self_service_claim_enabled": true,
+            "auto_revoke_on_refund": true,
+            "send_confirmation_dm": false,
+            "code_ttl_minutes": 20,
+            "max_verify_attempts": 4
+        })),
+    )
+    .await;
     assert_eq!(st_good_cfg, StatusCode::OK, "body={body_cfg}");
     let cfg_json: Value = serde_json::from_str(&body_cfg).unwrap();
     assert_eq!(cfg_json["donation_url"], "https://givebutter.com/wlmn-2026");
-    assert_eq!(cfg_json["supporter_role_id"], "999000000000000777");
+    assert!(cfg_json["supporter_role_id"].is_null());
 
     // 4. Create pending link -> list pending -> verify by ID -> revoke by ID (zero plaintext email needed!).
     let (st_create, body_create) = send_req(
@@ -864,4 +941,142 @@ async fn donations_gdpr_export_erasure_retention_and_backup_isolation() {
         .await
         .unwrap();
     assert_eq!(retention.donation_challenges_pruned, 1);
+}
+
+#[tokio::test]
+async fn givebutter_failed_webhook_retry_partial_refund_unknown_status_snowflake_and_sql_search() {
+    let state = test_state_with_overrides(HashMap::new()).await;
+    let app = build_router(state.clone());
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-gb-hardening", ADMIN_ID, true, true, true).await;
+
+    // 1. Seed a previously 'failed' webhook row and verify retry reclaims and processes it cleanly!
+    sqlx::query(
+        r#"
+        INSERT INTO donation_webhook_events (
+            guild_id, provider, idempotency_key, event_type, status, detail_json
+        )
+        VALUES ($1, 'givebutter', 'givebutter:evt_retry_1', 'transaction.succeeded', 'failed', '{"reason":"transient"}')
+        "#,
+    )
+    .bind(GUILD_ID as i64)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let retry_body = json!({
+        "id": "evt_retry_1",
+        "event": "transaction.succeeded",
+        "data": {
+            "id": "tx_retry_1",
+            "amount": 50.0,
+            "currency": "USD",
+            "status": "succeeded",
+            "contact": { "email": "retry.donor@example.com" }
+        }
+    })
+    .to_string();
+    let (st_retry, body_retry) = send_webhook(&app, &retry_body, Some(WEBHOOK_SECRET)).await;
+    assert_eq!(st_retry, StatusCode::OK, "body={body_retry}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body_retry).unwrap()["status"],
+        "processed",
+        "failed webhook must be reclaimed on retry rather than dropped as duplicate"
+    );
+
+    // Link MEMBER_A to retry.donor@example.com and verify
+    let link = db::donations::create_or_reactivate_admin_link(
+        &state.pool,
+        GUILD_ID,
+        MEMBER_A,
+        "retry.donor@example.com",
+        ADMIN_ID,
+        true,
+        HASH_SECRET,
+    )
+    .await
+    .unwrap();
+
+    // 2. Partial refund.created WITHOUT nested transaction preserves original $50 amount
+    // and keeps status as partially_refunded (NOT misclassified as full refund!).
+    let partial_ref_body = json!({
+        "id": "evt_part_ref_1",
+        "event": "refund.created",
+        "data": {
+            "id": "ref_part_1",
+            "transaction_id": "tx_retry_1",
+            "amount": 10.0,
+            "contact": { "email": "retry.donor@example.com" }
+        }
+    })
+    .to_string();
+    let (st_part, _) = send_webhook(&app, &partial_ref_body, Some(WEBHOOK_SECRET)).await;
+    assert_eq!(st_part, StatusCode::OK);
+
+    let (amt, ref_c, status): (i64, i64, String) = sqlx::query_as(
+        "SELECT amount_cents, refunded_cents, status FROM donation_records WHERE external_transaction_id = 'tx_retry_1'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(amt, 5000);
+    assert_eq!(ref_c, 1000);
+    assert_eq!(status, "partially_refunded");
+
+    let link_still_verified = db::donations::get_link_by_id(&state.pool, GUILD_ID, link.link.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link_still_verified.status, "verified");
+
+    // 3. Unknown transaction status fails closed to 'pending' (non-qualifying).
+    let unknown_body = json!({
+        "id": "evt_unknown_status_1",
+        "event": "transaction.created",
+        "data": {
+            "id": "tx_unknown_1",
+            "amount": 100.0,
+            "currency": "USD",
+            "status": "in_review",
+            "contact": { "email": "unsettled@example.com" }
+        }
+    })
+    .to_string();
+    let (st_unk, _) = send_webhook(&app, &unknown_body, Some(WEBHOOK_SECRET)).await;
+    assert_eq!(st_unk, StatusCode::OK);
+    let unk_hash = hash_donor_email("unsettled@example.com", HASH_SECRET).unwrap();
+    assert!(
+        !db::donations::email_hash_has_qualifying_donation(&state.pool, GUILD_ID, &unk_hash)
+            .await
+            .unwrap()
+    );
+
+    // 4. Snowflake guild_id serialized as JSON string on admin webhook events endpoint.
+    let (st_wh, body_wh) = send_req(
+        &app,
+        Method::GET,
+        "/api/admin/donations/webhooks",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_wh, StatusCode::OK);
+    let wh_json: Value = serde_json::from_str(&body_wh).unwrap();
+    assert_eq!(
+        wh_json["events"][0]["guild_id"],
+        Value::String(GUILD_ID.to_string())
+    );
+
+    // 5. SQL-backed donor link text search works cleanly with special LIKE characters escaped.
+    let (st_search, body_search) = send_req(
+        &app,
+        Method::GET,
+        "/api/admin/donations/links?search=r***r%40e***.com",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st_search, StatusCode::OK, "body={body_search}");
+    let search_json: Value = serde_json::from_str(&body_search).unwrap();
+    assert_eq!(search_json["total"], 1);
 }

@@ -12,6 +12,7 @@ import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TimeDisplay from '../components/TimeDisplay';
+import { safeHttpsUrl } from '../utils/format';
 import { ASK_MOD_TOPICS, topicLabel } from '../components/askmod/constants';
 import {
   AskModCloseModal,
@@ -28,7 +29,7 @@ export default function AskAMod({ user }) {
   const { textChannels, roles } = useGuildMetadata();
 
   const caps = user?.capabilities;
-  const isAdmin = !caps || caps.is_admin;
+  const isAdmin = Boolean(caps && caps.is_admin);
   const currentUserId = user?.user_id || user?.id;
 
   const [tab, setTab] = useState('active');
@@ -71,6 +72,11 @@ export default function AskAMod({ user }) {
     if (searchText.trim()) params.set('q', searchText.trim());
 
     const res = await apiFetch(`/api/ask-mod/inquiries?${params.toString()}`);
+    const total = res.total ?? 0;
+    if (offset > 0 && (total === 0 || offset >= total)) {
+      setOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
+      return;
+    }
     setListData(res);
     if (res.counts) setCounts(res.counts);
   }, [tab, activeSubfilter, topicFilter, searchText, offset, currentUserId]);
@@ -327,9 +333,15 @@ export default function AskAMod({ user }) {
         </div>
 
         {/* Tab Bar */}
-        <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3">
+        <div
+          className="flex flex-wrap gap-2 border-b border-gray-800 pb-3"
+          role="tablist"
+          aria-label="Ask a Mod views"
+        >
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'active'}
             onClick={() => {
               setTab('active');
               setOffset(0);
@@ -349,6 +361,8 @@ export default function AskAMod({ user }) {
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'archive'}
             onClick={() => {
               setTab('archive');
               setOffset(0);
@@ -364,6 +378,8 @@ export default function AskAMod({ user }) {
           {isAdmin && (
             <button
               type="button"
+              role="tab"
+              aria-selected={tab === 'settings'}
               onClick={() => setTab('settings')}
               className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
                 tab === 'settings'
@@ -517,21 +533,23 @@ export default function AskAMod({ user }) {
                           </span>
                           <span>·</span>
                           <span>
-                            Updated <TimeDisplay iso={item.last_message_at} />
+                            Updated <TimeDisplay value={item.last_message_at} />
                           </span>
                         </div>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <a
-                          href={item.thread_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-gray-900 hover:bg-gray-700 text-sky-300 border border-gray-700"
-                        >
-                          Discord
-                          <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
-                        </a>
+                        {safeHttpsUrl(item.thread_url) && (
+                          <a
+                            href={safeHttpsUrl(item.thread_url)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-gray-900 hover:bg-gray-700 text-sky-300 border border-gray-700"
+                          >
+                            Discord
+                            <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
+                          </a>
+                        )}
                         {isActive && (
                           <button
                             type="button"

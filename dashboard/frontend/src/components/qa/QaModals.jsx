@@ -14,6 +14,8 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import TimeDisplay from '../TimeDisplay';
+import { useModalEscape } from '../modalStack';
+import { safeHttpsUrl } from '../../utils/format';
 
 export function StatusBadge({ status }) {
   const styles = {
@@ -44,6 +46,8 @@ export function RejectFeedbackModal({ target, busy, onCancel, onSubmit }) {
     );
   }, [target]);
 
+  useModalEscape(Boolean(target), onCancel, busy);
+
   if (!target) return null;
 
   const isQuestion = target.kind === 'question';
@@ -55,6 +59,9 @@ export function RejectFeedbackModal({ target, busy, onCancel, onSubmit }) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="qa-reject-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onCancel?.();
+      }}
     >
       <div className="bg-gray-900 border border-gray-700 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-4">
         <div className="flex items-start justify-between gap-3">
@@ -68,8 +75,9 @@ export function RejectFeedbackModal({ target, busy, onCancel, onSubmit }) {
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onCancel}
-            className="text-gray-400 hover:text-white p-1"
+            className="text-gray-400 hover:text-white p-1 disabled:opacity-40"
             aria-label="Close modal"
           >
             <XMarkIcon className="h-5 w-5" />
@@ -140,6 +148,8 @@ export function CloseQuestionModal({ question, busy, onCancel, onSubmit }) {
     setInternalNote('');
   }, [question]);
 
+  useModalEscape(Boolean(question), onCancel, busy);
+
   if (!question) return null;
 
   return (
@@ -148,6 +158,9 @@ export function CloseQuestionModal({ question, busy, onCancel, onSubmit }) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="qa-close-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onCancel?.();
+      }}
     >
       <div className="bg-gray-900 border border-gray-700 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-4">
         <div className="flex items-start justify-between gap-3">
@@ -159,8 +172,9 @@ export function CloseQuestionModal({ question, busy, onCancel, onSubmit }) {
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onCancel}
-            className="text-gray-400 hover:text-white p-1"
+            className="text-gray-400 hover:text-white p-1 disabled:opacity-40"
             aria-label="Close modal"
           >
             <XMarkIcon className="h-5 w-5" />
@@ -248,10 +262,15 @@ export function QuestionDetailModal({
     }
   }, [detail]);
 
+  useModalEscape(Boolean(detail || loading), onClose, busy);
+
   if (!detail && !loading) return null;
 
   const q = detail?.question;
   const isSelfQuestion = q && currentUserId && String(q.author_id) === String(currentUserId);
+  const forumPostUrl = q?.forum_thread_id
+    ? safeHttpsUrl(`https://discord.com/channels/${q.guild_id}/${q.forum_thread_id}`)
+    : null;
 
   const toggleTag = (tagId) => {
     setSelectedTagIds((prev) => {
@@ -271,6 +290,9 @@ export function QuestionDetailModal({
       role="dialog"
       aria-modal="true"
       aria-label="Question details"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose?.();
+      }}
     >
       <div className="bg-gray-900 border border-gray-700 rounded-xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl">
         <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-gray-800">
@@ -287,11 +309,11 @@ export function QuestionDetailModal({
                 <span className="text-xs text-gray-400">
                   {q.show_author_name ? 'Public: Name shown' : 'Public: Anonymous'}
                 </span>
-                {q.forum_thread_id && (
+                {forumPostUrl && (
                   <a
-                    href={`https://discord.com/channels/${q.guild_id}/${q.forum_thread_id}`}
+                    href={forumPostUrl}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/25"
                   >
                     Forum Post <ArrowTopRightOnSquareIcon className="h-3 w-3" />
@@ -301,22 +323,27 @@ export function QuestionDetailModal({
               <h3 className="text-lg font-semibold text-white">{q.title}</h3>
               <p className="text-xs text-gray-400 mt-1">
                 Submitted by{' '}
-                <button
-                  type="button"
-                  onClick={() => onOpenDossier?.(q.author_id)}
-                  className="text-indigo-300 hover:underline font-medium"
-                >
-                  {q.author_name}
-                </button>{' '}
-                · <TimeDisplay iso={q.created_at} /> · ▲ {q.vote_score} · 👀 {q.view_count} · 💬{' '}
+                {canModerate && onOpenDossier ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenDossier(q.author_id)}
+                    className="text-indigo-300 hover:underline font-medium"
+                  >
+                    {q.author_name}
+                  </button>
+                ) : (
+                  <span className="text-gray-200 font-medium">{q.author_name}</span>
+                )}{' '}
+                · <TimeDisplay value={q.created_at} /> · ▲ {q.vote_score} · 👀 {q.view_count} · 💬{' '}
                 {q.answer_count}
               </p>
             </div>
           )}
           <button
             type="button"
+            disabled={busy}
             onClick={onClose}
-            className="text-gray-400 hover:text-white p-1"
+            className="text-gray-400 hover:text-white p-1 disabled:opacity-40"
             aria-label="Close details"
           >
             <XMarkIcon className="h-6 w-6" />
@@ -475,12 +502,18 @@ export function QuestionDetailModal({
                         <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
                           <span className="font-mono">#{ans.id}</span>
                           <StatusBadge status={ans.status} />
-                          {ans.source === 'forum' && (
-                            q.forum_thread_id && ans.forum_message_id ? (
+                          {ans.source === 'forum' && (() => {
+                            const forumReplyUrl =
+                              q.forum_thread_id && ans.forum_message_id
+                                ? safeHttpsUrl(
+                                    `https://discord.com/channels/${q.guild_id}/${q.forum_thread_id}/${ans.forum_message_id}`
+                                  )
+                                : null;
+                            return forumReplyUrl ? (
                               <a
-                                href={`https://discord.com/channels/${q.guild_id}/${q.forum_thread_id}/${ans.forum_message_id}`}
+                                href={forumReplyUrl}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/25 font-medium"
                               >
                                 Forum Reply <ArrowTopRightOnSquareIcon className="h-3 w-3" />
@@ -489,20 +522,24 @@ export function QuestionDetailModal({
                               <span className="px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-medium">
                                 Forum Reply
                               </span>
-                            )
-                          )}
+                            );
+                          })()}
                           {ans.is_accepted && (
                             <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 font-medium">
                               Accepted
                             </span>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => onOpenDossier?.(ans.author_id, ans.author_name)}
-                            className="text-indigo-300 hover:underline font-medium"
-                          >
-                            {ans.author_name}
-                          </button>
+                          {canModerate && onOpenDossier ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenDossier(ans.author_id, ans.author_name)}
+                              className="text-indigo-300 hover:underline font-medium"
+                            >
+                              {ans.author_name}
+                            </button>
+                          ) : (
+                            <span className="text-gray-200 font-medium">{ans.author_name}</span>
+                          )}
                           <span>({ans.show_author_name ? 'Name shown' : 'Anonymous'})</span>
                           {isTimedOut && (
                             <span className="px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-200 border border-orange-500/40 font-medium">
@@ -516,7 +553,7 @@ export function QuestionDetailModal({
                           )}
                           <span>· ▲ {ans.vote_score}</span>
                           <span>
-                            · <TimeDisplay iso={ans.created_at} />
+                            · <TimeDisplay value={ans.created_at} />
                           </span>
                         </div>
                       </div>
@@ -663,7 +700,7 @@ export function QuestionDetailModal({
                       <span>
                         Level {log.level} · <code className="text-indigo-300">{log.action}</code>
                       </span>
-                      <TimeDisplay iso={log.created_at} />
+                      <TimeDisplay value={log.created_at} />
                     </div>
                   ))}
                 </div>

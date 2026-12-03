@@ -329,6 +329,7 @@ async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
     assert_eq!(ms_json["sample_results"][7]["matches"], false);
 
     let invalid_test = router
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -349,6 +350,39 @@ async fn config_cleared_fields_prevent_env_snapback_and_regex_tester_works() {
             .unwrap();
     assert_eq!(it_json["valid"], false);
     assert!(it_json["error"].as_str().unwrap().contains("isn't valid"));
+
+    // Oversized sample nickname (>128 chars) is rejected cleanly without unbounded regex matching
+    let oversized_sample = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/test-pronoun-regex")
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "pattern": r"\(.+/.+\)",
+                        "sample_nicknames": ["a".repeat(200)]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized_sample.status(), StatusCode::OK);
+    let os_json: serde_json::Value = serde_json::from_slice(
+        &oversized_sample
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(os_json["valid"], false);
+    assert!(os_json["error"].as_str().unwrap().contains("128"));
 }
 
 #[tokio::test]

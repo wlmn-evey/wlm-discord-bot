@@ -7,9 +7,10 @@ use tracing::warn;
 
 use crate::bot::levels::show_rank_for_member;
 use crate::bot::moderation::{
-    ModLogCard, build_note_modal, build_warn_modal, check_hierarchy_for_actor, execute_warn_modal,
-    is_staff_moderator, member_is_staff_moderator, open_dossier_workstation, resolve_item_button,
-    resolve_live_member, save_note_from_modal, send_mod_log_v2, send_warning_dm_v2,
+    ModLogCard, build_note_modal, build_warn_modal, can_actor_manage_staff_notes_for,
+    check_hierarchy, check_hierarchy_for_actor, execute_warn_modal, is_staff_moderator,
+    member_is_staff_moderator, open_dossier_workstation, resolve_item_button, resolve_live_member,
+    save_note_from_modal, send_mod_log_v2, send_warning_dm_v2,
 };
 use crate::bot::tomato_game::execute_tomato_throw;
 use crate::bot::ui::{
@@ -128,6 +129,30 @@ pub async fn ctx_quick_warn(ctx: BotContext<'_>, user: User) -> Result<(), BotEr
         .await?;
         return Ok(());
     }
+    let cached_target = ctx
+        .cache()
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&user.id).cloned());
+    let target_member = match cached_target {
+        Some(m) => m,
+        None => match guild_id.member(ctx.http(), user.id).await {
+            Ok(m) => m,
+            Err(_) => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content("That person isn't in the server anymore.")
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        },
+    };
+    if let Err(msg) = check_hierarchy(ctx, guild_id, &target_member).await {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
 
     let modal_id = format!("ctx_warn_modal_{}", ctx.id());
     let modal = build_warn_modal(&modal_id, &user);
@@ -179,6 +204,22 @@ pub async fn ctx_add_staff_note(ctx: BotContext<'_>, user: User) -> Result<(), B
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
+    let Some(invoker) = ctx.author_member().await else {
+        ctx.send(
+            poise::CreateReply::default()
+                .content("Couldn't verify your server roles right now.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    };
+    if let Err(msg) =
+        can_actor_manage_staff_notes_for(ctx.cache(), guild_id, &invoker, user.id, &ctx.data())
+    {
+        ctx.send(poise::CreateReply::default().content(msg).ephemeral(true))
+            .await?;
+        return Ok(());
+    }
 
     let modal_id = format!("ctx_note_modal_{}", ctx.id());
     let modal = build_note_modal(&modal_id, &user);
@@ -247,6 +288,34 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
         ctx.send(
             poise::CreateReply::default()
                 .content("You can't warn yourself.")
+                .ephemeral(true),
+        )
+        .await?;
+        return Ok(());
+    }
+    let cached_target = ctx
+        .cache()
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&msg.author.id).cloned());
+    let precheck_member = match cached_target {
+        Some(m) => m,
+        None => match guild_id.member(ctx.http(), msg.author.id).await {
+            Ok(m) => m,
+            Err(_) => {
+                ctx.send(
+                    poise::CreateReply::default()
+                        .content("That person isn't in the server anymore.")
+                        .ephemeral(true),
+                )
+                .await?;
+                return Ok(());
+            }
+        },
+    };
+    if let Err(err_msg) = check_hierarchy(ctx, guild_id, &precheck_member).await {
+        ctx.send(
+            poise::CreateReply::default()
+                .content(err_msg)
                 .ephemeral(true),
         )
         .await?;
@@ -462,7 +531,7 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
         }
     }
 
-    let _ = db::moderation::record_action(
+    let case_id = db::moderation::record_action(
         &state.pool,
         guild_id.get(),
         &format!("warn_{}", flag_type.as_str()),
@@ -471,7 +540,8 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
         actor.user.id.get(),
         &stored_reason,
     )
-    .await;
+    .await
+    .ok();
 
     let guild_name = ctx
         .cache()
@@ -490,6 +560,7 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
         &guild_name,
         flag_type,
         &safe_reason,
+        case_id,
     )
     .await
     {
@@ -498,7 +569,16 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
         "Couldn't DM (DMs off)"
     };
 
-    let mut log_card = ModLogCard::new(format!("⚠️ Message Warned (#{warn_id})"), dm_color)
+    let quoted_block = quote_preview
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut log_card = ModLogCard::new(format!("⚠️ Message Warned (#{warn_id})"), dm_color);
+    if let Some(cid) = case_id {
+        log_card = log_card.field("Case ID", format!("#{cid}"));
+    }
+    let mut log_card = log_card
         .field("Member", format!("<@{}>", target_member.user.id.get()))
         .field("Channel", format!("<#{}>", msg.channel_id.get()))
         .field("Severity", flag_type.as_str().to_uppercase())
@@ -511,7 +591,7 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
         .field("DM Notice", dm_status)
         .block(
             "Reason & Quoted Message",
-            format!("{safe_reason}\n\n> {quote_preview}"),
+            format!("{safe_reason}\n\n{quoted_block}"),
         );
     if !should_delete || deleted_status != "Deleted" {
         log_card = log_card.button(

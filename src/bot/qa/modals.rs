@@ -33,17 +33,18 @@ fn build_tags_select<'a>(
     tags: &[QaTagRow],
     selected_ids: &HashSet<i64>,
 ) -> Option<CreateModalComponent<'a>> {
-    if tags.is_empty() || tags.len() > MAX_DISCORD_SELECT_OPTIONS {
+    if tags.is_empty() {
         return None;
     }
-    let options: Vec<CreateSelectMenuOption<'a>> = tags
+    let visible_tags: Vec<&QaTagRow> = tags.iter().take(MAX_DISCORD_SELECT_OPTIONS).collect();
+    let options: Vec<CreateSelectMenuOption<'a>> = visible_tags
         .iter()
         .map(|t| {
             CreateSelectMenuOption::new(truncate_chars(&t.name, 100), t.id.to_string())
                 .default_selection(selected_ids.contains(&t.id))
         })
         .collect();
-    let max_vals = (tags.len().min(MAX_TAGS_PER_QUESTION)) as u8;
+    let max_vals = (visible_tags.len().min(MAX_TAGS_PER_QUESTION)) as u8;
     let menu = CreateSelectMenu::new(
         FIELD_TAGS,
         CreateSelectMenuKind::String {
@@ -55,11 +56,16 @@ fn build_tags_select<'a>(
     .max_values(max_vals)
     .required(false);
 
-    Some(modal_select_menu(
-        "Tags (optional)",
-        format!("Pick up to {max_vals} tags to help people find this question."),
-        menu,
-    ))
+    let desc = if tags.len() > MAX_DISCORD_SELECT_OPTIONS {
+        format!(
+            "Pick up to {max_vals} tags (showing first {MAX_DISCORD_SELECT_OPTIONS} of {}).",
+            tags.len()
+        )
+    } else {
+        format!("Pick up to {max_vals} tags to help people find this question.")
+    };
+
+    Some(modal_select_menu("Tags (optional)", desc, menu))
 }
 
 /// One-form Modals V2 dialog for asking a question (used when 1..=25 enabled categories exist).

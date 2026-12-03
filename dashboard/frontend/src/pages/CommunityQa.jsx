@@ -22,6 +22,7 @@ import QaSettingsTab from '../components/qa/QaSettingsTab';
 import QaResponseModerationModal from '../components/qa/QaResponseModerationModal';
 
 const PAGE_SIZE = 25;
+const PENDING_PAGE_SIZE = 50;
 
 function CommunityQa({ user }) {
   const toast = useToast();
@@ -29,8 +30,8 @@ function CommunityQa({ user }) {
   const { textChannels, forumChannels, roles } = useGuildMetadata();
 
   const caps = user?.capabilities;
-  const canModerate = !caps || caps.is_admin || caps.is_moderator;
-  const isAdmin = !caps || caps.is_admin;
+  const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
+  const isAdmin = Boolean(caps && caps.is_admin);
   const currentUserId = user?.user_id || user?.id;
 
   const [tab, setTab] = useState(canModerate ? 'queue' : 'questions');
@@ -42,9 +43,14 @@ function CommunityQa({ user }) {
 
   // Moderation queue state
   const [pendingData, setPendingData] = useState(null);
+  const [pendingOffset, setPendingOffset] = useState(0);
+  const [pendingLoading, setPendingLoading] = useState(canModerate);
+  const [pendingError, setPendingError] = useState(null);
 
   // All questions browse/search state
   const [questionsData, setQuestionsData] = useState(null);
+  const [questionsLoading, setQuestionsLoading] = useState(true);
+  const [questionsError, setQuestionsError] = useState(null);
   const [statusFilter, setStatusFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
   const [tagFilter, setTagFilter] = useState('');
@@ -74,22 +80,62 @@ function CommunityQa({ user }) {
 
   const loadPending = useCallback(async () => {
     if (!canModerate) return;
-    const res = await apiFetch('/api/qa/pending?limit=50&offset=0');
-    setPendingData(res);
-  }, [canModerate]);
+    setPendingLoading(true);
+    try {
+      const res = await apiFetch(
+        `/api/qa/pending?limit=${PENDING_PAGE_SIZE}&offset=${pendingOffset}`
+      );
+      const maxTotal = Math.max(
+        res.questions_total ?? res.counts?.pending_questions ?? 0,
+        res.answers_total ?? res.counts?.pending_answers ?? 0
+      );
+      if (pendingOffset > 0 && pendingOffset >= maxTotal) {
+        const clamped =
+          maxTotal > 0 ? Math.floor((maxTotal - 1) / PENDING_PAGE_SIZE) * PENDING_PAGE_SIZE : 0;
+        setPendingOffset(clamped);
+        return;
+      }
+      setPendingData(res);
+      setPendingError(null);
+    } catch (err) {
+      setPendingError(err.message || 'Failed to load pending Q&A queue.');
+      throw err;
+    } finally {
+      setPendingLoading(false);
+    }
+  }, [canModerate, pendingOffset]);
 
   const loadQuestions = useCallback(async () => {
-    const params = new URLSearchParams({
-      limit: String(PAGE_SIZE),
-      offset: String(offset),
-    });
-    if (statusFilter) params.set('status', statusFilter);
-    if (categoryFilter) params.set('category_id', categoryFilter);
-    if (tagFilter && !searchText.trim()) params.set('tag_id', tagFilter);
-    if (searchText.trim()) params.set('q', searchText.trim());
-    const res = await apiFetch(`/api/qa/questions?${params.toString()}`);
-    setQuestionsData(res);
-  }, [statusFilter, categoryFilter, tagFilter, searchText, offset]);
+    setQuestionsLoading(true);
+    try {
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE),
+        offset: String(offset),
+      });
+      const effectiveStatus =
+        !canModerate && (statusFilter === 'pending' || statusFilter === 'rejected')
+          ? ''
+          : statusFilter;
+      if (effectiveStatus) params.set('status', effectiveStatus);
+      if (categoryFilter) params.set('category_id', categoryFilter);
+      if (tagFilter && !searchText.trim()) params.set('tag_id', tagFilter);
+      if (searchText.trim()) params.set('q', searchText.trim());
+      const res = await apiFetch(`/api/qa/questions?${params.toString()}`);
+      const total = res.total ?? 0;
+      if (offset > 0 && offset >= total) {
+        const clamped = total > 0 ? Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE : 0;
+        setOffset(clamped);
+        return;
+      }
+      setQuestionsData(res);
+      setQuestionsError(null);
+    } catch (err) {
+      setQuestionsError(err.message || 'Failed to load Q&A questions.');
+      throw err;
+    } finally {
+      setQuestionsLoading(false);
+    }
+  }, [canModerate, statusFilter, categoryFilter, tagFilter, searchText, offset]);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -206,12 +252,9 @@ function CommunityQa({ user }) {
     }
   }, [refreshTick, openQuestionId, openQuestionDetail]);
 
-  const handleResponseModComplete = async (questionId) => {
+  const handleResponseModComplete = async () => {
     notifyMutation();
     await Promise.all([loadPending(), loadQuestions()]);
-    if (detailData?.question?.id === questionId) {
-      await openQuestionDetail(questionId);
-    }
   };
 
   const handleCloseQuestion = async (reason, internalNote) => {
@@ -340,8 +383,10 @@ function CommunityQa({ user }) {
       await apiFetch(`/api/qa/categories/${id}`, { method: 'DELETE' });
       toast.success('Deleted category.');
       await loadTaxonomyAndSettings();
+      return true;
     } catch (err) {
       toast.error(err.message || 'Failed to delete category.');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -371,8 +416,10 @@ function CommunityQa({ user }) {
       await apiFetch(`/api/qa/tags/${id}`, { method: 'DELETE' });
       toast.success('Deleted tag.');
       await loadTaxonomyAndSettings();
+      return true;
     } catch (err) {
       toast.error(err.message || 'Failed to delete tag.');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -410,10 +457,15 @@ function CommunityQa({ user }) {
   };
 
   const pendingTotal = pendingData?.counts?.total_pending ?? 0;
+  const pendingQuestionsTotal =
+    pendingData?.questions_total ?? pendingData?.counts?.pending_questions ?? 0;
+  const pendingAnswersTotal =
+    pendingData?.answers_total ?? pendingData?.counts?.pending_answers ?? 0;
+  const maxPendingTotal = Math.max(pendingQuestionsTotal, pendingAnswersTotal);
 
   return (
     <PageGuideLayout
-      guideKey="qa"
+      pageKey="qa"
       title="Community Q&A"
       subtitle="Review pending questions and answers, organize topics and tags, and manage the Discord Q&A Hub."
       actions={
@@ -447,8 +499,14 @@ function CommunityQa({ user }) {
       <div className="space-y-6">
         {settings && !settings.enabled && (
           <div className="bg-amber-900/40 border border-amber-600/50 rounded-xl px-4 py-3 text-sm text-amber-200">
-            Community Q&A is currently <strong>paused</strong> for members in Discord. Re-enable it in the{' '}
-            <strong>Settings &amp; Hub Panel</strong> tab whenever you&apos;re ready.
+            Community Q&amp;A is currently <strong>paused</strong> for members in Discord.{' '}
+            {isAdmin ? (
+              <>
+                Re-enable it in the <strong>Settings &amp; Hub Panel</strong> tab whenever you&apos;re ready.
+              </>
+            ) : (
+              <>Ask a server admin to re-enable it in Settings &amp; Hub Panel.</>
+            )}
           </div>
         )}
 
@@ -524,191 +582,249 @@ function CommunityQa({ user }) {
         {/* Tab 1: Moderation Queue */}
         {tab === 'queue' && canModerate && (
           <div className="space-y-6">
-            {/* Pending Questions */}
-            <section className="space-y-3">
-              <h2 className="text-base font-semibold text-white">
-                Pending Questions ({pendingData?.counts?.pending_questions ?? 0})
-              </h2>
-              {!pendingData || pendingData.questions.length === 0 ? (
-                <div className="bg-gray-800/40 border border-gray-800 rounded-xl p-6 text-center text-sm text-gray-400">
-                  All caught up — no questions waiting for review.
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {pendingData.questions.map((q) => {
-                    const isSelf =
-                      currentUserId && String(q.author_id) === String(currentUserId);
-                    return (
-                      <div
-                        key={q.id}
-                        className="bg-gray-800/60 border border-gray-700/80 rounded-xl p-4 space-y-3"
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="min-w-0 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
-                              <span className="font-mono">#{q.id}</span>
-                              <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-gray-300">
-                                {q.category_name}
-                              </span>
-                              {(q.tags || []).map((t) => (
-                                <span
-                                  key={t.id}
-                                  className="px-2 py-0.5 rounded-full bg-indigo-600/20 text-indigo-200 border border-indigo-500/30"
-                                >
-                                  #{t.name}
-                                </span>
-                              ))}
-                              <span>
-                                by{' '}
+            {!pendingData && pendingLoading ? (
+              <div className="bg-gray-800/40 border border-gray-800 rounded-xl p-8 text-center text-sm text-gray-400">
+                Loading moderation queue…
+              </div>
+            ) : !pendingData && pendingError ? (
+              <div className="bg-red-950/40 border border-red-700/60 rounded-xl p-6 flex flex-wrap items-center justify-between gap-3 text-sm text-red-200">
+                <span>Could not load moderation queue: {pendingError}</span>
+                <button
+                  type="button"
+                  onClick={() => loadPending().catch((err) => toast.error(err.message))}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* Pending Questions */}
+                <section className="space-y-3">
+                  <h2 className="text-base font-semibold text-white">
+                    Pending Questions ({pendingQuestionsTotal})
+                  </h2>
+                  {!pendingData || pendingData.questions.length === 0 ? (
+                    <div className="bg-gray-800/40 border border-gray-800 rounded-xl p-6 text-center text-sm text-gray-400">
+                      {pendingOffset > 0 && pendingQuestionsTotal > 0
+                        ? 'No pending questions on this page.'
+                        : 'All caught up — no questions waiting for review.'}
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {pendingData.questions.map((q) => {
+                        const isSelf =
+                          currentUserId && String(q.author_id) === String(currentUserId);
+                        return (
+                          <div
+                            key={q.id}
+                            className="bg-gray-800/60 border border-gray-700/80 rounded-xl p-4 space-y-3"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2 text-xs text-gray-400">
+                                  <span className="font-mono">#{q.id}</span>
+                                  <span className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-gray-300">
+                                    {q.category_name}
+                                  </span>
+                                  {(q.tags || []).map((t) => (
+                                    <span
+                                      key={t.id}
+                                      className="px-2 py-0.5 rounded-full bg-indigo-600/20 text-indigo-200 border border-indigo-500/30"
+                                    >
+                                      #{t.name}
+                                    </span>
+                                  ))}
+                                  <span>
+                                    by{' '}
+                                    {canModerate ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => openDossier(q.author_id)}
+                                        className="text-indigo-300 hover:underline font-medium"
+                                      >
+                                        {q.author_name}
+                                      </button>
+                                    ) : (
+                                      <span className="text-gray-200 font-medium">{q.author_name}</span>
+                                    )}{' '}
+                                    ({q.show_author_name ? 'Name shown' : 'Anonymous'})
+                                  </span>
+                                  <span>
+                                    · <TimeDisplay value={q.created_at} />
+                                  </span>
+                                </div>
                                 <button
                                   type="button"
-                                  onClick={() => openDossier(q.author_id)}
-                                  className="text-indigo-300 hover:underline font-medium"
+                                  onClick={() => openQuestionDetail(q.id)}
+                                  className="text-left text-base font-semibold text-white hover:text-indigo-300"
                                 >
-                                  {q.author_name}
-                                </button>{' '}
-                                ({q.show_author_name ? 'Name shown' : 'Anonymous'})
-                              </span>
-                              <span>
-                                · <TimeDisplay iso={q.created_at} />
-                              </span>
+                                  {q.title}
+                                </button>
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => openQuestionDetail(q.id)}
+                                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
+                                >
+                                  Inspect / Tags
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy || isSelf}
+                                  title={
+                                    isSelf
+                                      ? 'You cannot moderate your own question.'
+                                      : 'Approve and publish'
+                                  }
+                                  onClick={() => handleModerateQuestion(q, 'approved')}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40"
+                                >
+                                  <CheckCircleIcon className="h-4 w-4" /> Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy || isSelf}
+                                  title={
+                                    isSelf
+                                      ? 'You cannot moderate your own question.'
+                                      : 'Reject with optional feedback'
+                                  }
+                                  onClick={() =>
+                                    setRejectTarget({ kind: 'question', id: q.id, item: q, preview: q.title })
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
+                                >
+                                  <XCircleIcon className="h-4 w-4" /> Reject
+                                </button>
+                              </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => openQuestionDetail(q.id)}
-                              className="text-left text-base font-semibold text-white hover:text-indigo-300"
-                            >
-                              {q.title}
-                            </button>
+                            <p className="text-sm text-gray-200 whitespace-pre-wrap line-clamp-4">
+                              {q.body}
+                            </p>
                           </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
 
-                          <div className="flex items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => openQuestionDetail(q.id)}
-                              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
-                            >
-                              Inspect / Tags
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy || isSelf}
-                              title={
-                                isSelf
-                                  ? 'You cannot moderate your own question.'
-                                  : 'Approve and publish'
-                              }
-                              onClick={() => handleModerateQuestion(q, 'approved')}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40"
-                            >
-                              <CheckCircleIcon className="h-4 w-4" /> Approve
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy || isSelf}
-                              title={
-                                isSelf
-                                  ? 'You cannot moderate your own question.'
-                                  : 'Reject with optional feedback'
-                              }
-                              onClick={() =>
-                                setRejectTarget({ kind: 'question', id: q.id, item: q, preview: q.title })
-                              }
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
-                            >
-                              <XCircleIcon className="h-4 w-4" /> Reject
-                            </button>
+                {/* Pending Answers */}
+                <section className="space-y-3">
+                  <h2 className="text-base font-semibold text-white">
+                    Pending Answers ({pendingAnswersTotal})
+                  </h2>
+                  {!pendingData || pendingData.answers.length === 0 ? (
+                    <div className="bg-gray-800/40 border border-gray-800 rounded-xl p-6 text-center text-sm text-gray-400">
+                      {pendingOffset > 0 && pendingAnswersTotal > 0
+                        ? 'No pending answers on this page.'
+                        : 'No answers waiting for review.'}
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {pendingData.answers.map((ans) => {
+                        const isSelf =
+                          currentUserId && String(ans.author_id) === String(currentUserId);
+                        return (
+                          <div
+                            key={ans.id}
+                            className="bg-gray-800/60 border border-gray-700/80 rounded-xl p-4 space-y-2.5"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="min-w-0 space-y-1">
+                                <p className="text-xs text-gray-400">
+                                  Answer <span className="font-mono">#{ans.id}</span> on{' '}
+                                  <button
+                                    type="button"
+                                    onClick={() => openQuestionDetail(ans.question_id)}
+                                    className="text-indigo-300 hover:underline font-medium"
+                                  >
+                                    #{ans.question_id} — {ans.question_title}
+                                  </button>
+                                </p>
+                                <p className="text-xs text-gray-400">
+                                  Submitted by{' '}
+                                  {canModerate ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => openDossier(ans.author_id)}
+                                      className="text-indigo-300 hover:underline font-medium"
+                                    >
+                                      {ans.author_name}
+                                    </button>
+                                  ) : (
+                                    <span className="text-gray-200 font-medium">{ans.author_name}</span>
+                                  )}{' '}
+                                  ({ans.show_author_name ? 'Name shown' : 'Anonymous'}) ·{' '}
+                                  <TimeDisplay value={ans.created_at} />
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={busy || isSelf}
+                                  title={isSelf ? 'You cannot moderate your own answer.' : 'Approve answer'}
+                                  onClick={() => handleModerateAnswer(ans, 'approved')}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40"
+                                >
+                                  <CheckCircleIcon className="h-4 w-4" /> Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy || isSelf}
+                                  title={isSelf ? 'You cannot moderate your own answer.' : 'Reject answer'}
+                                  onClick={() =>
+                                    setRejectTarget({
+                                      kind: 'answer',
+                                      id: ans.id,
+                                      item: ans,
+                                      preview: `On "${ans.question_title}"`,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
+                                >
+                                  <XCircleIcon className="h-4 w-4" /> Reject
+                                </button>
+                              </div>
+                            </div>
+                            <p className="text-sm text-gray-100 whitespace-pre-wrap">{ans.body}</p>
                           </div>
-                        </div>
-                        <p className="text-sm text-gray-200 whitespace-pre-wrap line-clamp-4">
-                          {q.body}
-                        </p>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
 
-            {/* Pending Answers */}
-            <section className="space-y-3">
-              <h2 className="text-base font-semibold text-white">
-                Pending Answers ({pendingData?.counts?.pending_answers ?? 0})
-              </h2>
-              {!pendingData || pendingData.answers.length === 0 ? (
-                <div className="bg-gray-800/40 border border-gray-800 rounded-xl p-6 text-center text-sm text-gray-400">
-                  No answers waiting for review.
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {pendingData.answers.map((ans) => {
-                    const isSelf =
-                      currentUserId && String(ans.author_id) === String(currentUserId);
-                    return (
-                      <div
-                        key={ans.id}
-                        className="bg-gray-800/60 border border-gray-700/80 rounded-xl p-4 space-y-2.5"
+                {maxPendingTotal > PENDING_PAGE_SIZE && (
+                  <div className="flex items-center justify-between px-4 py-3 rounded-xl bg-gray-800/50 border border-gray-800 text-xs text-gray-400">
+                    <span>
+                      Page {Math.floor(pendingOffset / PENDING_PAGE_SIZE) + 1} of{' '}
+                      {Math.ceil(maxPendingTotal / PENDING_PAGE_SIZE)} ({pendingTotal} pending total)
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={pendingOffset === 0 || pendingLoading}
+                        onClick={() => setPendingOffset((o) => Math.max(0, o - PENDING_PAGE_SIZE))}
+                        className="px-3 py-1 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
                       >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="min-w-0 space-y-1">
-                            <p className="text-xs text-gray-400">
-                              Answer <span className="font-mono">#{ans.id}</span> on{' '}
-                              <button
-                                type="button"
-                                onClick={() => openQuestionDetail(ans.question_id)}
-                                className="text-indigo-300 hover:underline font-medium"
-                              >
-                                #{ans.question_id} — {ans.question_title}
-                              </button>
-                            </p>
-                            <p className="text-xs text-gray-400">
-                              Submitted by{' '}
-                              <button
-                                type="button"
-                                onClick={() => openDossier(ans.author_id)}
-                                className="text-indigo-300 hover:underline font-medium"
-                              >
-                                {ans.author_name}
-                              </button>{' '}
-                              ({ans.show_author_name ? 'Name shown' : 'Anonymous'}) ·{' '}
-                              <TimeDisplay iso={ans.created_at} />
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <button
-                              type="button"
-                              disabled={busy || isSelf}
-                              title={isSelf ? 'You cannot moderate your own answer.' : 'Approve answer'}
-                              onClick={() => handleModerateAnswer(ans, 'approved')}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40"
-                            >
-                              <CheckCircleIcon className="h-4 w-4" /> Approve
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy || isSelf}
-                              title={isSelf ? 'You cannot moderate your own answer.' : 'Reject answer'}
-                              onClick={() =>
-                                setRejectTarget({
-                                  kind: 'answer',
-                                  id: ans.id,
-                                  item: ans,
-                                  preview: `On "${ans.question_title}"`,
-                                })
-                              }
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
-                            >
-                              <XCircleIcon className="h-4 w-4" /> Reject
-                            </button>
-                          </div>
-                        </div>
-                        <p className="text-sm text-gray-100 whitespace-pre-wrap">{ans.body}</p>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+                        Prev
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pendingOffset + PENDING_PAGE_SIZE >= maxPendingTotal || pendingLoading}
+                        onClick={() => setPendingOffset((o) => o + PENDING_PAGE_SIZE)}
+                        className="px-3 py-1 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
           </div>
         )}
 
@@ -739,9 +855,9 @@ function CommunityQa({ user }) {
                 className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
               >
                 <option value="">All Statuses</option>
-                <option value="pending">Pending</option>
+                {canModerate && <option value="pending">Pending</option>}
                 <option value="approved">Approved</option>
-                <option value="rejected">Rejected</option>
+                {canModerate && <option value="rejected">Rejected</option>}
                 <option value="closed">Closed</option>
               </select>
 
@@ -762,15 +878,20 @@ function CommunityQa({ user }) {
               </select>
 
               <select
-                value={tagFilter}
+                value={searchText.trim() ? '' : tagFilter}
                 disabled={Boolean(searchText.trim())}
+                title={
+                  searchText.trim()
+                    ? 'Tag filtering is paused while full-text search is active.'
+                    : 'Filter by tag'
+                }
                 onChange={(e) => {
                   setTagFilter(e.target.value);
                   setOffset(0);
                 }}
                 className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white disabled:opacity-40"
               >
-                <option value="">All Tags</option>
+                <option value="">{searchText.trim() ? 'All Tags (paused during search)' : 'All Tags'}</option>
                 {tags.map((t) => (
                   <option key={t.id} value={t.id}>
                     #{t.name}
@@ -778,8 +899,28 @@ function CommunityQa({ user }) {
                 ))}
               </select>
             </div>
+            {searchText.trim() && tagFilter && (
+              <p className="text-xs text-amber-300/90 px-1">
+                Tag filter is temporarily paused while full-text search is active. Clear the search box to filter by tag again.
+              </p>
+            )}
 
-            {!questionsData || questionsData.questions.length === 0 ? (
+            {!questionsData && questionsLoading ? (
+              <div className="bg-gray-800/40 border border-gray-800 rounded-xl p-8 text-center text-sm text-gray-400">
+                Loading questions…
+              </div>
+            ) : !questionsData && questionsError ? (
+              <div className="bg-red-950/40 border border-red-700/60 rounded-xl p-6 flex flex-wrap items-center justify-between gap-3 text-sm text-red-200">
+                <span>Could not load questions: {questionsError}</span>
+                <button
+                  type="button"
+                  onClick={() => loadQuestions().catch((err) => toast.error(err.message))}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : !questionsData || questionsData.questions.length === 0 ? (
               <div className="bg-gray-800/40 border border-gray-800 rounded-xl p-8 text-center text-sm text-gray-400">
                 No questions match the current filters.
               </div>
@@ -810,7 +951,7 @@ function CommunityQa({ user }) {
                         <p className="text-sm font-medium text-white truncate">{q.title}</p>
                         <p className="text-xs text-gray-400">
                           by {q.author_name} ({q.show_author_name ? 'Name shown' : 'Anonymous'}) ·{' '}
-                          <TimeDisplay iso={q.created_at} />
+                          <TimeDisplay value={q.created_at} />
                         </p>
                       </div>
                       <div className="flex items-center gap-4 text-xs text-gray-300 shrink-0">
@@ -895,7 +1036,7 @@ function CommunityQa({ user }) {
         currentUserId={currentUserId}
         busy={busy}
         onClose={() => setDetailData(null)}
-        onOpenDossier={openDossier}
+        onOpenDossier={canModerate ? openDossier : null}
         onApproveQuestion={(q) => handleModerateQuestion(q, 'approved')}
         onRejectQuestion={(q) =>
           setRejectTarget({ kind: 'question', id: q.id, item: q, preview: q.title })
