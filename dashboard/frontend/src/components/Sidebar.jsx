@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
 import { NavLink } from 'react-router-dom';
+import { BrandBadge } from './BrandLogo';
 import {
   ChatBubbleLeftRightIcon,
   Cog6ToothIcon,
@@ -93,10 +94,13 @@ function SidebarContent({ user, guildName, onNavigate, onBeforeNavigate }) {
   const visibleNav = navigation.filter((item) => item.allowed(caps));
   return (
     <div className="flex flex-col h-full overflow-hidden bg-gray-900 border-r border-gray-800 text-gray-300 w-64 p-4">
-      <div className="flex items-center justify-between mb-7 px-2 shrink-0">
-        <div className="min-w-0">
-          <p className="text-lg font-bold text-white tracking-tight truncate">WLM Staff</p>
-          <p className="text-xs text-gray-400 truncate">{guildName || 'Community Control Panel'}</p>
+      <div className="flex items-center justify-between gap-2 mb-7 px-2 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <BrandBadge size="md" />
+          <div className="min-w-0">
+            <p className="text-lg font-bold text-white tracking-tight truncate">WLM Staff</p>
+            <p className="text-xs text-gray-400 truncate">{guildName || 'Wanna Learn More Network'}</p>
+          </div>
         </div>
         {onNavigate && (
           <button

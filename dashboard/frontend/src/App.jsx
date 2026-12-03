@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Routes, Route, Navigate, Link, useLocation, useNavigate } from 'react-router-dom';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
+import BrandLogo from './components/BrandLogo';
 import Dashboard from './pages/Dashboard';
 import Members from './pages/Members';
 import WelcomeWagon from './pages/WelcomeWagon';
@@ -344,8 +345,9 @@ function AppInner() {
 
   if (loading) {
     return (
-      <div className="bg-gray-900 text-white h-screen flex items-center justify-center">
-        Loading WLM Staff Dashboard...
+      <div className="bg-gray-900 text-white h-screen flex flex-col items-center justify-center gap-4 p-6">
+        <BrandLogo className="h-20 w-auto opacity-95" />
+        <p className="text-sm text-gray-300">Loading WLM Staff Dashboard...</p>
       </div>
     );
   }
@@ -354,6 +356,7 @@ function AppInner() {
     return (
       <div className="bg-gray-900 text-white h-screen flex flex-col items-center justify-center p-6">
         <div className="bg-gray-800 border border-red-500/80 rounded-xl p-6 max-w-lg w-full">
+          <BrandLogo className="h-14 w-auto mb-4" />
           <h1 className="text-xl font-bold text-red-400 mb-2">Can&apos;t Reach the Bot Right Now</h1>
           <p className="text-sm text-gray-300 mb-4">
             The dashboard couldn&apos;t connect to the bot server ({error}).
@@ -378,6 +381,7 @@ function AppInner() {
     return (
       <div className="min-h-screen bg-gray-900 text-white flex items-center justify-center p-4">
         <div className="bg-gray-800 border border-amber-500/70 rounded-xl shadow-xl p-8 max-w-lg w-full">
+          <BrandLogo className="h-14 w-auto mb-4" />
           <h1 className="text-xl font-bold text-amber-300 mb-2">Dashboard Access Blocked</h1>
           <p className="text-sm text-gray-300 leading-relaxed mb-4">
             {localAuthBlockedMessage ||
@@ -399,6 +403,7 @@ function AppInner() {
     return (
       <div className="min-h-screen bg-gray-900 text-white flex items-center justify-center p-4">
         <div className="bg-gray-800 border border-gray-700 rounded-xl shadow-xl p-8 max-w-md w-full text-center">
+          <BrandLogo className="h-24 w-auto mx-auto mb-5" />
           <h1 className="text-2xl font-bold mb-2">WLM Staff Dashboard</h1>
           <p className="text-sm text-gray-400 mb-6">
             Sign in with your Discord staff account to help new members, review flags, check channel health, and tune server settings.
