@@ -60,8 +60,8 @@ pub use stats::{
 pub(crate) use throw::execute_tomato_throw;
 pub use throw::tomato;
 
-/// Refund the caller's Poise `user_cooldown` when a Tomato command rejects on early validation.
-pub(super) fn refund_user_cooldown(ctx: BotContext<'_>) {
+/// Refund the caller's Poise `user_cooldown` when a command rejects on early validation.
+pub(crate) fn refund_user_cooldown(ctx: BotContext<'_>) {
     let dur = ctx
         .command()
         .cooldown_config
@@ -325,7 +325,25 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
+    // Never interrupt active private Ask a Mod threads with chat drops or notices.
+    let is_known_top_level_channel = ctx.cache.guild(guild_id).is_some_and(|g| {
+        g.viewable_channels
+            .contains_key(&serenity::ChannelId::new(message.channel_id.get()))
+    });
+    if !is_known_top_level_channel
+        && db::ask_mod::get_inquiry_by_thread(&state.pool, guild_id.get(), message.channel_id.get())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return;
+    }
+
     let user_id = message.author.id.get();
+    if db::privacy::is_restricted_fail_closed(&state.pool, user_id, "game_participation").await {
+        return;
+    }
     let now_inst = Instant::now();
     let cooldown_dur = Duration::from_secs(TOMATO_MSG_COOLDOWN_SECS);
     if let Some(last) = state.tomato_msg_cooldowns.get(&user_id)

@@ -1,10 +1,14 @@
 use std::time::Duration;
 
 use poise::serenity_prelude as serenity;
-use serenity::{ButtonStyle, ChannelId, Color, CreateAllowedMentions, CreateButton, RoleId};
+use serenity::{
+    ButtonStyle, ChannelId, Color, CreateAllowedMentions, CreateButton, GuildId, RoleId, UserId,
+};
 use tracing::{info, warn};
 
+use crate::bot::levels::grant_level_rewards_with_handles;
 use crate::bot::ui::{button_row, container, divider, text, unicode_emoji, v2_channel_message};
+use crate::db;
 use crate::db::qa::{self, QaQuestionRow};
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 use crate::state::AppState;
@@ -57,10 +61,31 @@ pub async fn run_qa_xp_sweep(state: &AppState) -> usize {
         return 0;
     };
 
+    let discord = state.discord_handle().await;
     let mut awarded_count = 0usize;
     for cand in candidates {
+        // GDPR Art. 21 fail-closed enforcement: never grant or create XP rows for opted-out members.
+        if db::privacy::is_restricted_fail_closed(&state.pool, cand.user_id, "xp_tracking").await {
+            continue;
+        }
         match qa::record_xp_award_and_grant(&state.pool, guild_id, &cand).await {
-            Ok(Some(_)) => awarded_count += 1,
+            Ok(Some(adj)) => {
+                awarded_count += 1;
+                if adj.new_level > adj.old_level
+                    && let Some(ref handle) = discord
+                {
+                    let _ = grant_level_rewards_with_handles(
+                        &handle.http,
+                        &handle.cache,
+                        GuildId::new(guild_id),
+                        UserId::new(cand.user_id),
+                        adj.old_level,
+                        adj.new_level,
+                        state,
+                    )
+                    .await;
+                }
+            }
             Ok(None) => {}
             Err(err) => {
                 warn!(
@@ -109,8 +134,14 @@ pub async fn run_qa_escalation_sweep(state: &AppState) -> usize {
         return 0;
     }
 
-    let discord = state.discord_handle().await;
-    let helper_ch = cfg.helper_channel_id.and_then(from_db_id);
+    // Do not burn escalation tiers unless the bot is connected AND a helper channel is configured
+    // so staff actually receive the escalation alert.
+    let Some(handle) = state.discord_handle().await else {
+        return 0;
+    };
+    let Some(helper_ch) = cfg.helper_channel_id.and_then(from_db_id) else {
+        return 0;
+    };
     let helper_role = cfg.helper_role_id.and_then(from_db_id);
 
     let mut escalated = 0usize;
@@ -124,7 +155,7 @@ pub async fn run_qa_escalation_sweep(state: &AppState) -> usize {
         for q in stale {
             let detail = serde_json::json!({
                 "tier_hours": hours,
-                "helper_channel_id": helper_ch.map(|c| c.get().to_string()),
+                "helper_channel_id": helper_ch.get().to_string(),
                 "helper_role_id": helper_role.map(|r| r.get().to_string()),
             })
             .to_string();
@@ -132,17 +163,15 @@ pub async fn run_qa_escalation_sweep(state: &AppState) -> usize {
             match qa::record_escalation(&state.pool, guild_id, q.id, level, action, &detail).await {
                 Ok(true) => {
                     escalated += 1;
-                    if let (Some(handle), Some(ch)) = (&discord, helper_ch) {
-                        post_stale_escalation_alert(
-                            &handle.http,
-                            ChannelId::new(ch.get()),
-                            helper_role.map(|r| RoleId::new(r.get())),
-                            &q,
-                            level,
-                            label,
-                        )
-                        .await;
-                    }
+                    post_stale_escalation_alert(
+                        &handle.http,
+                        ChannelId::new(helper_ch.get()),
+                        helper_role.map(|r| RoleId::new(r.get())),
+                        &q,
+                        level,
+                        label,
+                    )
+                    .await;
                 }
                 Ok(false) => {}
                 Err(err) => {

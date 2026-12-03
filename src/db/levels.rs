@@ -51,16 +51,20 @@ impl XpAwardOutcome {
 /// Cumulative XP required to reach `level` (level 1 starts at 0 XP).
 /// Smooth quadratic curve: XP needed from level L to L+1 is `5*L^2 + 50*L + 100`.
 pub fn xp_needed_for_next_level(level: i64) -> i64 {
-    let l = level.max(1);
-    5 * l * l + 50 * l + 100
+    let l = level.clamp(1, MAX_ACHIEVABLE_LEVEL + 1);
+    5_i64
+        .saturating_mul(l)
+        .saturating_mul(l)
+        .saturating_add(50_i64.saturating_mul(l))
+        .saturating_add(100)
 }
 
 /// Cumulative total XP threshold where `level` begins.
 pub fn cumulative_xp_for_level(level: i64) -> i64 {
-    let target = level.max(1);
-    let mut total = 0;
+    let target = level.clamp(1, MAX_ACHIEVABLE_LEVEL + 1);
+    let mut total = 0_i64;
     for l in 1..target {
-        total += xp_needed_for_next_level(l);
+        total = total.saturating_add(xp_needed_for_next_level(l));
     }
     total
 }
@@ -136,9 +140,18 @@ pub async fn award_message_xp(
         });
     }
 
-    let new_xp = current_xp
-        .saturating_add(xp_gain.max(0))
-        .clamp(0, MAX_USER_XP);
+    if xp_gain <= 0 {
+        tx.commit().await?;
+        return Ok(XpAwardOutcome {
+            awarded: false,
+            xp_gained: 0,
+            total_xp: current_xp,
+            old_level: current_level,
+            new_level: current_level,
+        });
+    }
+
+    let new_xp = current_xp.saturating_add(xp_gain).clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
     let now_str = now.to_rfc3339();
 
@@ -333,6 +346,8 @@ pub async fn get_xp_leaderboard(
     limit: i64,
     offset: i64,
 ) -> sqlx::Result<Vec<UserProfileRow>> {
+    let clamped_limit = limit.clamp(1, 500);
+    let clamped_offset = offset.max(0);
     sqlx::query_as(
         r#"
         SELECT
@@ -344,8 +359,8 @@ pub async fn get_xp_leaderboard(
         "#,
     )
     .bind(guild_id as i64)
-    .bind(limit)
-    .bind(offset)
+    .bind(clamped_limit)
+    .bind(clamped_offset)
     .fetch_all(pool)
     .await
 }
@@ -534,6 +549,63 @@ pub async fn get_level_rewards_in_range(
     .bind(new_level)
     .fetch_all(pool)
     .await
+}
+
+/// Atomically claim a level milestone's Tomato Coin bonus once per `(guild_id, user_id, level)`
+/// and credit the coins to `tomato_stats` (clamped to `MAX_TOMATO_COINS`) inside one transaction.
+/// Returns `Ok(true)` if newly claimed and credited, or `Ok(false)` if already claimed or `<= 0`.
+pub async fn claim_level_bonus_coins(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    level: i64,
+    bonus_coins: i64,
+) -> sqlx::Result<bool> {
+    if bonus_coins <= 0 {
+        return Ok(false);
+    }
+
+    let mut tx = pool.begin().await?;
+    let inserted = sqlx::query(
+        r#"
+        INSERT INTO level_coin_rewards_claimed (guild_id, user_id, level, coins_awarded)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (guild_id, user_id, level) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(level)
+    .bind(bonus_coins)
+    .execute(&mut *tx)
+    .await?;
+
+    if inserted.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(false);
+    }
+
+    sqlx::query("INSERT INTO tomato_stats (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
+        .bind(user_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE tomato_stats
+        SET coins = LEAST(coins + $1, $2),
+            updated_at = utc_now_iso()
+        WHERE user_id = $3
+        "#,
+    )
+    .bind(bonus_coins)
+    .bind(crate::db::tomato::MAX_TOMATO_COINS)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Return `(target_rank, xp_gap)` for the member ranked directly ahead of `user_id`, if any.

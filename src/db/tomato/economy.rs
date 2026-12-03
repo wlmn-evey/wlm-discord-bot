@@ -6,8 +6,8 @@ use sqlx::PgPool;
 use super::inventory::add_to_inventory_tx;
 use super::{
     DAILY_COOLDOWN_HOURS, DAILY_STREAK_GRACE_HOURS, ITEM_FRESH_BASIL, SELECT_STATS_BY_USER_SQL,
-    STARTER_COINS, TomatoEconomySummary, TomatoStatField, TomatoStats, ensure_stats_row,
-    roll_lootbox_with_pity,
+    STARTER_COINS, TomatoEconomySummary, TomatoStatField, TomatoStats, ensure_and_lock_stats_rows,
+    ensure_stats_row, roll_lootbox_with_pity,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,12 +70,13 @@ pub async fn claim_starter_tomatoes(pool: &PgPool, user_id: u64) -> sqlx::Result
         r#"
         UPDATE tomato_stats
         SET claimed_starter = TRUE,
-            coins = coins + $1,
+            coins = LEAST(coins + $1, $2),
             updated_at = utc_now_iso()
-        WHERE user_id = $2 AND claimed_starter = FALSE
+        WHERE user_id = $3 AND claimed_starter = FALSE
         "#,
     )
     .bind(STARTER_COINS)
+    .bind(MAX_TOMATO_COINS)
     .bind(user_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -154,7 +155,9 @@ pub async fn process_daily_claim_with_bonus(
     let best_streak = prev_best.max(next_streak);
     let streak_bonus = 10 * (next_streak - 1).clamp(0, 10);
     let total_reward = base_reward_coins.max(0).saturating_add(streak_bonus);
-    let new_balance = current_coins.saturating_add(total_reward);
+    let new_balance = current_coins
+        .saturating_add(total_reward)
+        .clamp(0, MAX_TOMATO_COINS);
     let now_str = now.to_rfc3339();
 
     let (weekly_bonus_item, new_pity) = if next_streak % 7 == 0 {
@@ -211,14 +214,34 @@ pub async fn increment_stat(
             "stat increment delta must be non-negative".into(),
         ));
     }
+    // Never overwrite a FastestReflex personal best with 0 ms (would drop the player from leaderboards).
+    if field == TomatoStatField::FastestReflex && delta == 0 {
+        return Ok(());
+    }
     let mut tx = pool.begin().await?;
     ensure_stats_row(&mut *tx, user_id).await?;
 
-    sqlx::query(field.increment_sql())
-        .bind(delta)
+    if field == TomatoStatField::Coins {
+        sqlx::query(
+            r#"
+            UPDATE tomato_stats
+            SET coins = LEAST(coins + $1, $2),
+                updated_at = utc_now_iso()
+            WHERE user_id = $3
+            "#,
+        )
+        .bind(delta.min(MAX_TOMATO_COINS))
+        .bind(MAX_TOMATO_COINS)
         .bind(user_id as i64)
         .execute(&mut *tx)
         .await?;
+    } else {
+        sqlx::query(field.increment_sql())
+            .bind(delta)
+            .bind(user_id as i64)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     tx.commit().await?;
     Ok(())
@@ -355,8 +378,7 @@ pub async fn transfer_coins(
         return Ok(CoinTransferResult::InsufficientFunds { sender_balance });
     }
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, sender_id).await?;
-    ensure_stats_row(&mut *tx, recipient_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[sender_id, recipient_id]).await?;
 
     let updated = sqlx::query(
         r#"
@@ -385,13 +407,14 @@ pub async fn transfer_coins(
     let (recipient_balance,): (i64,) = sqlx::query_as(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + $1,
+        SET coins = LEAST(coins + $1, $2),
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE user_id = $3
         RETURNING coins
         "#,
     )
-    .bind(amount)
+    .bind(amount.min(MAX_TOMATO_COINS))
+    .bind(MAX_TOMATO_COINS)
     .bind(recipient_id as i64)
     .fetch_one(&mut *tx)
     .await?;

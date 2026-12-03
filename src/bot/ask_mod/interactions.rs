@@ -7,7 +7,7 @@ use serenity::{
 use tracing::warn;
 
 use crate::bot::moderation::member_is_staff_moderator;
-use crate::bot::ui::{ModalValues, container, text, update_v2_component, v2_channel_message};
+use crate::bot::ui::{ModalValues, container, text, v2_channel_message};
 use crate::db;
 use crate::db::ask_mod::{self, AskModFilter};
 use crate::serde_snowflake::from_db_id;
@@ -15,7 +15,9 @@ use crate::state::AppState;
 
 use super::cards::{
     HUB_BTN_MINE, HUB_BTN_OPEN, LIST_PAGE_SIZE, MINE_PAGE_PREFIX, THREAD_BTN_CLAIM_PREFIX,
-    THREAD_BTN_CLOSE_PREFIX, THREAD_BTN_REOPEN_PREFIX, build_info_card, build_mine_card,
+    THREAD_BTN_CLOSE_CANCEL, THREAD_BTN_CLOSE_CONFIRM_PREFIX, THREAD_BTN_CLOSE_PREFIX,
+    THREAD_BTN_REOPEN_PREFIX, THREAD_BTN_TAKEOVER_PREFIX, THREAD_BTN_UNCLAIM_PREFIX,
+    build_author_close_confirm_card, build_info_card, build_mine_card,
     build_opened_confirmation_card,
 };
 use super::modals::{
@@ -144,7 +146,11 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             reply_comp_ephemeral(
                 &ctx.http,
                 comp,
-                build_info_card(Color::GOLD, "Can't Open Thread Right Now", err.to_string()),
+                build_info_card(
+                    Color::GOLD,
+                    "Can't Open Thread Right Now",
+                    err.user_message(),
+                ),
             )
             .await;
             return;
@@ -178,8 +184,9 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
 
     // ── Mine: Pagination (`modq:mine:page:<page>`) ──────────────────────────
     if let Some(raw_page) = cid.strip_prefix(MINE_PAGE_PREFIX) {
-        let page = raw_page.parse::<i64>().unwrap_or(1).max(1);
-        let offset = (page - 1) * LIST_PAGE_SIZE;
+        let page = raw_page.parse::<i64>().unwrap_or(1).clamp(1, 10_000);
+        let offset = page.saturating_sub(1).saturating_mul(LIST_PAGE_SIZE);
+        let _ = comp.defer(&ctx.http).await;
         let (items, total) = ask_mod::list_inquiries(
             &state.pool,
             gid,
@@ -193,12 +200,26 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         .await
         .unwrap_or_default();
         let card = build_mine_card(&items, gid, page, total);
-        let _ = update_v2_component(&ctx.http, comp, card, CreateAllowedMentions::new()).await;
+        edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
 
-    // ── Claim / Unclaim button (`modq:claim:<id>`) ──────────────────────────
-    if let Some(raw_id) = cid.strip_prefix(THREAD_BTN_CLAIM_PREFIX) {
+    // ── Claim / Take Over / Unclaim buttons ─────────────────────────────────
+    enum ClaimIntent {
+        ClaimOrLegacyToggle,
+        TakeOver,
+        Unclaim,
+    }
+    let claim_op = if let Some(raw_id) = cid.strip_prefix(THREAD_BTN_TAKEOVER_PREFIX) {
+        Some((ClaimIntent::TakeOver, raw_id))
+    } else if let Some(raw_id) = cid.strip_prefix(THREAD_BTN_UNCLAIM_PREFIX) {
+        Some((ClaimIntent::Unclaim, raw_id))
+    } else {
+        cid.strip_prefix(THREAD_BTN_CLAIM_PREFIX)
+            .map(|raw_id| (ClaimIntent::ClaimOrLegacyToggle, raw_id))
+    };
+
+    if let Some((intent, raw_id)) = claim_op {
         let Ok(inquiry_id) = raw_id.parse::<i64>() else {
             return;
         };
@@ -209,7 +230,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 build_info_card(
                     Color::RED,
                     "Moderator Permission Required",
-                    "Only server moderators can claim Ask a Mod threads.",
+                    "Only server moderators can claim or unclaim Ask a Mod threads.",
                 ),
             )
             .await;
@@ -226,18 +247,62 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             return;
         };
 
-        let next_claim = if existing.claimed_by == Some(uid as i64) {
-            None
-        } else {
-            Some(uid)
+        let next_claim = match intent {
+            ClaimIntent::TakeOver => {
+                if existing.claimed_by == Some(uid as i64) {
+                    edit_comp_deferred(
+                        &ctx.http,
+                        comp,
+                        build_info_card(
+                            Color::BLURPLE,
+                            "Already Claimed",
+                            format!("You already have Ask a Mod **#{inquiry_id}** claimed."),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+                Some(uid)
+            }
+            ClaimIntent::Unclaim => {
+                if existing.claimed_by.is_none() {
+                    edit_comp_deferred(
+                        &ctx.http,
+                        comp,
+                        build_info_card(
+                            Color::BLURPLE,
+                            "Already Unclaimed",
+                            format!("Ask a Mod **#{inquiry_id}** is already unclaimed."),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+                None
+            }
+            ClaimIntent::ClaimOrLegacyToggle => {
+                if existing.claimed_by == Some(uid as i64) {
+                    None
+                } else {
+                    Some(uid)
+                }
+            }
         };
+
+        let was_claimed_by_other =
+            existing.claimed_by.is_some() && existing.claimed_by != Some(uid as i64);
+
         match ask_mod::claim_inquiry(&state.pool, gid, inquiry_id, next_claim).await {
             Ok(updated) => {
                 sync_inquiry_cards(&ctx.http, Some(&ctx.cache), state, gid, &updated).await;
                 let actor = actor_display_name(comp.member.as_deref(), &comp.user);
                 if let Some(tid_nz) = from_db_id(updated.thread_id) {
                     let note = if next_claim.is_some() {
-                        format!("🙋 **{actor}** claimed this Ask a Mod thread.")
+                        if was_claimed_by_other {
+                            format!("🙋 **{actor}** took over this Ask a Mod thread.")
+                        } else {
+                            format!("🙋 **{actor}** claimed this Ask a Mod thread.")
+                        }
                     } else {
                         format!("↩️ **{actor}** unclaimed this Ask a Mod thread.")
                     };
@@ -253,9 +318,13 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                         .await;
                 }
                 let msg = if next_claim.is_some() {
-                    format!("You claimed Ask a Mod **#{inquiry_id}**.")
+                    if was_claimed_by_other {
+                        format!("You took over Ask a Mod **#{inquiry_id}**.")
+                    } else {
+                        format!("You claimed Ask a Mod **#{inquiry_id}**.")
+                    }
                 } else {
-                    format!("You unclaimed Ask a Mod **#{inquiry_id}**.")
+                    format!("Unclaimed Ask a Mod **#{inquiry_id}**.")
                 };
                 edit_comp_deferred(
                     &ctx.http,
@@ -268,7 +337,91 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 edit_comp_deferred(
                     &ctx.http,
                     comp,
-                    build_info_card(Color::GOLD, "Couldn't Update Claim", err.to_string()),
+                    build_info_card(Color::GOLD, "Couldn't Update Claim", err.user_message()),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // ── Author self-close confirmation cancel (`modq:close_cancel`) ─────────
+    if cid == THREAD_BTN_CLOSE_CANCEL {
+        let _ = comp.defer(&ctx.http).await;
+        edit_comp_deferred(
+            &ctx.http,
+            comp,
+            build_info_card(
+                Color::DARK_GREY,
+                "Cancelled",
+                "Your Ask a Mod thread remains open.",
+            ),
+        )
+        .await;
+        return;
+    }
+
+    // ── Author self-close confirmation (`modq:close_confirm:<id>`) ──────────
+    if let Some(raw_id) = cid.strip_prefix(THREAD_BTN_CLOSE_CONFIRM_PREFIX) {
+        let Ok(inquiry_id) = raw_id.parse::<i64>() else {
+            return;
+        };
+        let _ = comp.defer(&ctx.http).await;
+        let Ok(Some(existing)) = ask_mod::get_inquiry(&state.pool, gid, inquiry_id).await else {
+            edit_comp_deferred(
+                &ctx.http,
+                comp,
+                build_info_card(Color::GOLD, "Not Found", "Ask a Mod inquiry not found."),
+            )
+            .await;
+            return;
+        };
+        let is_staff =
+            caller_is_staff_mod(ctx, guild_id, comp.member.as_deref(), comp.user.id, state);
+        let is_author = existing.author_id == uid as i64;
+        if !is_staff && !is_author {
+            edit_comp_deferred(
+                &ctx.http,
+                comp,
+                build_info_card(
+                    Color::RED,
+                    "Permission Required",
+                    "Only moderators or the member who opened this thread can close it.",
+                ),
+            )
+            .await;
+            return;
+        }
+        match ask_mod::close_inquiry(
+            &state.pool,
+            gid,
+            inquiry_id,
+            uid,
+            true,
+            Some("Marked resolved by the member."),
+        )
+        .await
+        {
+            Ok(closed) => {
+                let actor = actor_display_name(comp.member.as_deref(), &comp.user);
+                apply_close_to_discord(&ctx.http, Some(&ctx.cache), state, gid, &closed, &actor)
+                    .await;
+                edit_comp_deferred(
+                    &ctx.http,
+                    comp,
+                    build_info_card(
+                        Color::DARK_GREEN,
+                        "Thread Marked Resolved",
+                        "Your Ask a Mod thread has been marked resolved and archived. Feel free to open a new one anytime!",
+                    ),
+                )
+                .await;
+            }
+            Err(err) => {
+                edit_comp_deferred(
+                    &ctx.http,
+                    comp,
+                    build_info_card(Color::GOLD, "Couldn't Close Thread", err.user_message()),
                 )
                 .await;
             }
@@ -328,42 +481,13 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             return;
         }
 
-        // Thread author marking their own question resolved.
-        let _ = comp.defer_ephemeral(&ctx.http).await;
-        match ask_mod::close_inquiry(
-            &state.pool,
-            gid,
-            inquiry_id,
-            uid,
-            true,
-            Some("Marked resolved by the member."),
+        // Thread author: require explicit confirmation before irreversibly locking & archiving.
+        reply_comp_ephemeral(
+            &ctx.http,
+            comp,
+            build_author_close_confirm_card(inquiry_id, &existing.subject),
         )
-        .await
-        {
-            Ok(closed) => {
-                let actor = actor_display_name(comp.member.as_deref(), &comp.user);
-                apply_close_to_discord(&ctx.http, Some(&ctx.cache), state, gid, &closed, &actor)
-                    .await;
-                edit_comp_deferred(
-                    &ctx.http,
-                    comp,
-                    build_info_card(
-                        Color::DARK_GREEN,
-                        "Thread Marked Resolved",
-                        "Your Ask a Mod thread has been marked resolved and archived. Feel free to open a new one anytime!",
-                    ),
-                )
-                .await;
-            }
-            Err(err) => {
-                edit_comp_deferred(
-                    &ctx.http,
-                    comp,
-                    build_info_card(Color::GOLD, "Couldn't Close Thread", err.to_string()),
-                )
-                .await;
-            }
-        }
+        .await;
         return;
     }
 
@@ -416,7 +540,7 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 edit_comp_deferred(
                     &ctx.http,
                     comp,
-                    build_info_card(Color::GOLD, "Couldn't Reopen Thread", err.to_string()),
+                    build_info_card(Color::GOLD, "Couldn't Reopen Thread", err.user_message()),
                 )
                 .await;
             }
@@ -471,7 +595,7 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                 edit_modal_deferred(
                     &ctx.http,
                     modal,
-                    build_info_card(Color::GOLD, "Couldn't Open Thread", err.to_string()),
+                    build_info_card(Color::GOLD, "Couldn't Open Thread", err.user_message()),
                 )
                 .await;
             }
@@ -518,7 +642,10 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                     Some(closed.author_id as u64),
                     Some(closed.thread_id as u64),
                     uid,
-                    summary.unwrap_or("Closed Ask a Mod thread"),
+                    closed
+                        .close_summary
+                        .as_deref()
+                        .unwrap_or("Closed Ask a Mod thread"),
                 )
                 .await;
                 edit_modal_deferred(
@@ -540,7 +667,7 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                 edit_modal_deferred(
                     &ctx.http,
                     modal,
-                    build_info_card(Color::GOLD, "Couldn't Close Thread", err.to_string()),
+                    build_info_card(Color::GOLD, "Couldn't Close Thread", err.user_message()),
                 )
                 .await;
             }

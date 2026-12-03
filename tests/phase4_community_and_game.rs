@@ -305,3 +305,117 @@ async fn tomato_fastest_reflex_and_duel_wins_leaderboards() {
     assert!(s.updated_at.is_some());
     assert_eq!(format_with_commas(1_250_000), "1,250,000");
 }
+
+#[tokio::test]
+async fn levels_and_welcome_wagon_hardening_guards() {
+    let pool = test_pool().await;
+    let gid = 1501306370723414068u64;
+    let uid = 91_001u64;
+
+    // 1. Level milestone bonus_coins can only be claimed once per (guild_id, user_id, level)
+    let first = db::levels::claim_level_bonus_coins(&pool, gid, uid, 5, 250)
+        .await
+        .unwrap();
+    assert!(first);
+    let second = db::levels::claim_level_bonus_coins(&pool, gid, uid, 5, 250)
+        .await
+        .unwrap();
+    assert!(!second);
+    let stats = db::tomato::get_stats(&pool, uid).await.unwrap().unwrap();
+    assert_eq!(stats.coins, 250);
+
+    // 2. Non-positive xp_gain returns awarded: false and does not mutate XP
+    let neg = db::levels::award_message_xp(&pool, uid, gid, 0, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(!neg.awarded);
+    let neg2 = db::levels::award_message_xp(&pool, uid, gid, -10, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(!neg2.awarded);
+
+    // 3. Leaderboard clamping & extreme level curve bounds never panic/overflow
+    let lb = db::levels::get_xp_leaderboard(&pool, gid, -5, -100)
+        .await
+        .unwrap();
+    assert!(lb.is_empty());
+    let _ = db::levels::cumulative_xp_for_level(i64::MAX);
+    let _ = db::levels::xp_needed_for_next_level(i64::MAX);
+
+    // 4. Welcome Wagon offline graduate/ungraduate reject unverified queueing (503)
+    //    and graduation history respects ModLogsQuery filters
+    let mut state = build_local_admin_state(pool.clone());
+    state.config.welcome_new_in_town_role_id = Some(999_888_777_666_555_444);
+    let app = api::build_router(state);
+
+    let grad_offline = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/welcome-wagon/graduate/123456789012345678")
+                .header("x-requested-with", "fetch")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"reason":"offline test"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grad_offline.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let ungrad_offline = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/welcome-wagon/ungraduate/123456789012345678")
+                .header("x-requested-with", "fetch")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"reason":"offline test"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ungrad_offline.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    db::moderation::record_action(
+        &pool,
+        gid,
+        "graduate",
+        Some(uid),
+        None,
+        555,
+        "Alpha graduation milestone",
+    )
+    .await
+    .unwrap();
+    db::moderation::record_action(
+        &pool,
+        gid,
+        "graduate",
+        Some(uid + 1),
+        None,
+        555,
+        "Beta graduation milestone",
+    )
+    .await
+    .unwrap();
+
+    let hist_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/welcome-wagon/history?q=Alpha")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_resp.status(), StatusCode::OK);
+    let hist_bytes = axum::body::to_bytes(hist_resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let hist_json: serde_json::Value = serde_json::from_slice(&hist_bytes).unwrap();
+    assert_eq!(hist_json["total_count"], 1);
+    assert_eq!(hist_json["logs"].as_array().unwrap().len(), 1);
+}

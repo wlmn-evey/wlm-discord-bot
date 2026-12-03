@@ -15,8 +15,24 @@ pub struct QuestionFilter<'a> {
     pub category_id: Option<i64>,
     pub tag_id: Option<i64>,
     pub author_id: Option<u64>,
+    /// When `true`, restrict results to `status IN ('approved', 'closed')` even if `status` is `None`.
+    pub approved_or_closed_only: bool,
     pub limit: i64,
     pub offset: i64,
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 macro_rules! question_select_sql {
@@ -268,16 +284,18 @@ pub async fn list_questions(
         FROM qa_questions q
         WHERE q.guild_id = $1
           AND ($2::text IS NULL OR q.status = $2)
-          AND ($3::bigint IS NULL OR q.category_id = $3)
-          AND ($4::bigint IS NULL OR q.author_id = $4)
-          AND ($5::bigint IS NULL OR EXISTS (
+          AND (NOT $3 OR q.status IN ('approved', 'closed'))
+          AND ($4::bigint IS NULL OR q.category_id = $4)
+          AND ($5::bigint IS NULL OR q.author_id = $5)
+          AND ($6::bigint IS NULL OR EXISTS (
               SELECT 1 FROM qa_question_tags qt
-              WHERE qt.question_id = q.id AND qt.tag_id = $5
+              WHERE qt.question_id = q.id AND qt.tag_id = $6
           ))
         "#,
     )
     .bind(guild_id as i64)
     .bind(status)
+    .bind(filter.approved_or_closed_only)
     .bind(filter.category_id)
     .bind(filter.author_id.map(|id| id as i64))
     .bind(filter.tag_id)
@@ -287,17 +305,19 @@ pub async fn list_questions(
     let rows: Vec<QaQuestionRow> = sqlx::query_as(question_select_sql!(
         "WHERE q.guild_id = $1 \
          AND ($2::text IS NULL OR q.status = $2) \
-         AND ($3::bigint IS NULL OR q.category_id = $3) \
-         AND ($4::bigint IS NULL OR q.author_id = $4) \
-         AND ($5::bigint IS NULL OR EXISTS ( \
+         AND (NOT $3 OR q.status IN ('approved', 'closed')) \
+         AND ($4::bigint IS NULL OR q.category_id = $4) \
+         AND ($5::bigint IS NULL OR q.author_id = $5) \
+         AND ($6::bigint IS NULL OR EXISTS ( \
              SELECT 1 FROM qa_question_tags qt \
-             WHERE qt.question_id = q.id AND qt.tag_id = $5 \
+             WHERE qt.question_id = q.id AND qt.tag_id = $6 \
          )) \
          ORDER BY q.created_at DESC, q.id DESC \
-         LIMIT $6 OFFSET $7"
+         LIMIT $7 OFFSET $8"
     ))
     .bind(guild_id as i64)
     .bind(status)
+    .bind(filter.approved_or_closed_only)
     .bind(filter.category_id)
     .bind(filter.author_id.map(|id| id as i64))
     .bind(filter.tag_id)
@@ -310,13 +330,40 @@ pub async fn list_questions(
 }
 
 /// Full-text search backed by PostgreSQL GIN `to_tsvector('english', ...)` + `plainto_tsquery`
-/// (with automatic `ILIKE` fallback for punctuation/stopword-only queries).
+/// (with escaped `ILIKE` fallback for punctuation/stopword-only queries).
 pub async fn search_questions(
     pool: &PgPool,
     guild_id: u64,
     query: &str,
     status_filter: Option<&str>,
     category_id: Option<i64>,
+    limit: i64,
+    offset: i64,
+) -> QaResult<(Vec<QaQuestionRow>, i64)> {
+    search_questions_filtered(
+        pool,
+        guild_id,
+        query,
+        status_filter,
+        category_id,
+        None,
+        false,
+        limit,
+        offset,
+    )
+    .await
+}
+
+/// Full-text search supporting optional `tag_id` and `approved_or_closed_only` visibility enforcement.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_questions_filtered(
+    pool: &PgPool,
+    guild_id: u64,
+    query: &str,
+    status_filter: Option<&str>,
+    category_id: Option<i64>,
+    tag_id: Option<i64>,
+    approved_or_closed_only: bool,
     limit: i64,
     offset: i64,
 ) -> QaResult<(Vec<QaQuestionRow>, i64)> {
@@ -337,7 +384,7 @@ pub async fn search_questions(
     let offset = offset.max(0);
     let status = status_filter.map(str::trim).filter(|s| !s.is_empty());
 
-    // Check whether plainto_tsquery yields any non-empty lexemes; otherwise fall back to ILIKE.
+    // Check whether plainto_tsquery yields any non-empty lexemes; otherwise fall back to escaped ILIKE.
     let (has_tsquery,): (bool,) =
         sqlx::query_as("SELECT plainto_tsquery('english', $1)::text <> ''")
             .bind(trimmed)
@@ -352,13 +399,20 @@ pub async fn search_questions(
             WHERE q.guild_id = $1
               AND to_tsvector('english', q.title || ' ' || q.body) @@ plainto_tsquery('english', $2)
               AND ($3::text IS NULL OR q.status = $3)
-              AND ($4::bigint IS NULL OR q.category_id = $4)
+              AND (NOT $4 OR q.status IN ('approved', 'closed'))
+              AND ($5::bigint IS NULL OR q.category_id = $5)
+              AND ($6::bigint IS NULL OR EXISTS (
+                  SELECT 1 FROM qa_question_tags qt
+                  WHERE qt.question_id = q.id AND qt.tag_id = $6
+              ))
             "#,
         )
         .bind(guild_id as i64)
         .bind(trimmed)
         .bind(status)
+        .bind(approved_or_closed_only)
         .bind(category_id)
+        .bind(tag_id)
         .fetch_one(pool)
         .await?;
 
@@ -366,15 +420,22 @@ pub async fn search_questions(
             "WHERE q.guild_id = $1 \
              AND to_tsvector('english', q.title || ' ' || q.body) @@ plainto_tsquery('english', $2) \
              AND ($3::text IS NULL OR q.status = $3) \
-             AND ($4::bigint IS NULL OR q.category_id = $4) \
+             AND (NOT $4 OR q.status IN ('approved', 'closed')) \
+             AND ($5::bigint IS NULL OR q.category_id = $5) \
+             AND ($6::bigint IS NULL OR EXISTS ( \
+                 SELECT 1 FROM qa_question_tags qt \
+                 WHERE qt.question_id = q.id AND qt.tag_id = $6 \
+             )) \
              ORDER BY ts_rank(to_tsvector('english', q.title || ' ' || q.body), plainto_tsquery('english', $2)) DESC, \
                       q.vote_score DESC, q.created_at DESC \
-             LIMIT $5 OFFSET $6"
+             LIMIT $7 OFFSET $8"
         ))
         .bind(guild_id as i64)
         .bind(trimmed)
         .bind(status)
+        .bind(approved_or_closed_only)
         .bind(category_id)
+        .bind(tag_id)
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
@@ -383,36 +444,50 @@ pub async fn search_questions(
         return Ok((rows, total));
     }
 
-    let pattern = format!("%{trimmed}%");
+    let pattern = format!("%{}%", escape_like_pattern(trimmed));
     let (total,): (i64,) = sqlx::query_as(
         r#"
         SELECT COUNT(*)
         FROM qa_questions q
         WHERE q.guild_id = $1
-          AND (q.title ILIKE $2 OR q.body ILIKE $2)
+          AND (q.title ILIKE $2 ESCAPE '\' OR q.body ILIKE $2 ESCAPE '\')
           AND ($3::text IS NULL OR q.status = $3)
-          AND ($4::bigint IS NULL OR q.category_id = $4)
+          AND (NOT $4 OR q.status IN ('approved', 'closed'))
+          AND ($5::bigint IS NULL OR q.category_id = $5)
+          AND ($6::bigint IS NULL OR EXISTS (
+              SELECT 1 FROM qa_question_tags qt
+              WHERE qt.question_id = q.id AND qt.tag_id = $6
+          ))
         "#,
     )
     .bind(guild_id as i64)
     .bind(&pattern)
     .bind(status)
+    .bind(approved_or_closed_only)
     .bind(category_id)
+    .bind(tag_id)
     .fetch_one(pool)
     .await?;
 
     let rows: Vec<QaQuestionRow> = sqlx::query_as(question_select_sql!(
         "WHERE q.guild_id = $1 \
-         AND (q.title ILIKE $2 OR q.body ILIKE $2) \
+         AND (q.title ILIKE $2 ESCAPE '\\' OR q.body ILIKE $2 ESCAPE '\\') \
          AND ($3::text IS NULL OR q.status = $3) \
-         AND ($4::bigint IS NULL OR q.category_id = $4) \
+         AND (NOT $4 OR q.status IN ('approved', 'closed')) \
+         AND ($5::bigint IS NULL OR q.category_id = $5) \
+         AND ($6::bigint IS NULL OR EXISTS ( \
+             SELECT 1 FROM qa_question_tags qt \
+             WHERE qt.question_id = q.id AND qt.tag_id = $6 \
+         )) \
          ORDER BY q.vote_score DESC, q.created_at DESC \
-         LIMIT $5 OFFSET $6"
+         LIMIT $7 OFFSET $8"
     ))
     .bind(guild_id as i64)
     .bind(&pattern)
     .bind(status)
+    .bind(approved_or_closed_only)
     .bind(category_id)
+    .bind(tag_id)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -422,7 +497,7 @@ pub async fn search_questions(
 }
 
 /// Author edits their own question. Editing an `approved` or `rejected` question returns it to
-/// `pending` moderation review.
+/// `pending` moderation review. Enforces `cfg.enabled`, transactional status check, and atomic tag update.
 pub async fn edit_question(
     pool: &PgPool,
     guild_id: u64,
@@ -434,24 +509,72 @@ pub async fn edit_question(
 ) -> QaResult<(QaQuestionRow, bool)> {
     let (clean_title, clean_body) = validate_title_and_body(new_title, new_body)?;
 
-    let existing = get_question(pool, guild_id, question_id)
-        .await?
-        .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+    let cfg = settings::get_settings(pool, guild_id).await?;
+    if !cfg.enabled {
+        return Err(QaError::Forbidden(
+            "The Q&A system is currently disabled.".to_string(),
+        ));
+    }
 
-    if existing.author_id != actor_id as i64 {
+    let unique_tags: Option<Vec<i64>> = if let Some(tags) = new_tag_ids {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for &id in tags {
+            if seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        if unique.len() > MAX_TAGS_PER_QUESTION {
+            return Err(QaError::Validation(format!(
+                "A question can have at most {MAX_TAGS_PER_QUESTION} tags."
+            )));
+        }
+        Some(unique)
+    } else {
+        None
+    };
+
+    let mut tx = pool.begin().await?;
+
+    let (existing_author_id, existing_status): (i64, String) = sqlx::query_as(
+        "SELECT author_id, status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(question_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+
+    if existing_author_id != actor_id as i64 {
         return Err(QaError::Forbidden(
             "Only the question author can edit this question.".to_string(),
         ));
     }
-    if existing.status == "closed" {
+    if existing_status == "closed" {
         return Err(QaError::Conflict(
             "Closed questions cannot be edited.".to_string(),
         ));
     }
 
-    let returned_to_pending = existing.status != "pending";
+    if let Some(ref tags) = unique_tags {
+        for &tid in tags {
+            let valid: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM qa_tags WHERE id = $1 AND guild_id = $2")
+                    .bind(tid)
+                    .bind(guild_id as i64)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if valid.is_none() {
+                return Err(QaError::Validation(format!(
+                    "Tag #{tid} does not exist in this server."
+                )));
+            }
+        }
+    }
 
-    sqlx::query(
+    let returned_to_pending = existing_status != "pending";
+
+    let updated_res = sqlx::query(
         r#"
         UPDATE qa_questions
         SET title = $1,
@@ -461,19 +584,37 @@ pub async fn edit_question(
             moderated_at = NULL,
             moderation_reason = NULL,
             updated_at = utc_now_iso()
-        WHERE id = $3 AND guild_id = $4
+        WHERE id = $3 AND guild_id = $4 AND status != 'closed'
         "#,
     )
     .bind(&clean_title)
     .bind(&clean_body)
     .bind(question_id)
     .bind(guild_id as i64)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
-    if let Some(tags) = new_tag_ids {
-        super::taxonomy::set_question_tags(pool, guild_id, question_id, tags).await?;
+    if updated_res.rows_affected() == 0 {
+        return Err(QaError::Conflict(
+            "Closed questions cannot be edited.".to_string(),
+        ));
     }
+
+    if let Some(ref tags) = unique_tags {
+        sqlx::query("DELETE FROM qa_question_tags WHERE question_id = $1")
+            .bind(question_id)
+            .execute(&mut *tx)
+            .await?;
+        for &tid in tags {
+            sqlx::query("INSERT INTO qa_question_tags (question_id, tag_id) VALUES ($1, $2)")
+                .bind(question_id)
+                .bind(tid)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+
+    tx.commit().await?;
 
     let updated = get_question(pool, guild_id, question_id)
         .await?
@@ -546,23 +687,30 @@ pub async fn moderate_question(
         )));
     }
 
-    let existing = get_question(pool, guild_id, question_id)
-        .await?
-        .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+    let mut tx = pool.begin().await?;
 
-    if existing.author_id == moderator_id as i64 {
+    let (existing_author_id, existing_status): (i64, String) = sqlx::query_as(
+        "SELECT author_id, status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(question_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+
+    if existing_author_id == moderator_id as i64 {
         return Err(QaError::Forbidden(
             "You cannot moderate your own question. Another staff member must review it."
                 .to_string(),
         ));
     }
-    if existing.status == "closed" {
+    if existing_status == "closed" {
         return Err(QaError::Conflict(
             "This question is closed and cannot be approved or rejected.".to_string(),
         ));
     }
 
-    sqlx::query(
+    let res = sqlx::query(
         r#"
         UPDATE qa_questions
         SET status = $1,
@@ -570,7 +718,7 @@ pub async fn moderate_question(
             moderated_at = utc_now_iso(),
             moderation_reason = $3,
             updated_at = utc_now_iso()
-        WHERE id = $4 AND guild_id = $5
+        WHERE id = $4 AND guild_id = $5 AND status != 'closed'
         "#,
     )
     .bind(new_status)
@@ -578,8 +726,16 @@ pub async fn moderate_question(
     .bind(&clean_reason)
     .bind(question_id)
     .bind(guild_id as i64)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(QaError::Conflict(
+            "This question is closed and cannot be approved or rejected.".to_string(),
+        ));
+    }
+
+    tx.commit().await?;
 
     get_question(pool, guild_id, question_id)
         .await?
@@ -613,17 +769,24 @@ pub async fn close_question(
         )));
     }
 
-    let existing = get_question(pool, guild_id, question_id)
-        .await?
-        .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+    let mut tx = pool.begin().await?;
 
-    if existing.status == "closed" {
+    let (existing_status,): (String,) = sqlx::query_as(
+        "SELECT status FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE",
+    )
+    .bind(question_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| QaError::NotFound("Question not found.".to_string()))?;
+
+    if existing_status == "closed" {
         return Err(QaError::Conflict(
             "This question is already closed.".to_string(),
         ));
     }
 
-    sqlx::query(
+    let res = sqlx::query(
         r#"
         UPDATE qa_questions
         SET status = 'closed',
@@ -632,7 +795,7 @@ pub async fn close_question(
             close_reason = $2,
             internal_close_note = $3,
             updated_at = utc_now_iso()
-        WHERE id = $4 AND guild_id = $5
+        WHERE id = $4 AND guild_id = $5 AND status != 'closed'
         "#,
     )
     .bind(moderator_id as i64)
@@ -640,8 +803,16 @@ pub async fn close_question(
     .bind(&clean_internal)
     .bind(question_id)
     .bind(guild_id as i64)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(QaError::Conflict(
+            "This question is already closed.".to_string(),
+        ));
+    }
+
+    tx.commit().await?;
 
     get_question(pool, guild_id, question_id)
         .await?
@@ -942,7 +1113,7 @@ pub async fn search_public_questions(
         return Ok((rows, total));
     }
 
-    let pattern = format!("%{trimmed}%");
+    let pattern = format!("%{}%", escape_like_pattern(trimmed));
     let (total,): (i64,) = sqlx::query_as(
         r#"
         SELECT COUNT(*)
@@ -951,7 +1122,7 @@ pub async fn search_public_questions(
         WHERE q.guild_id = $1
           AND q.status = 'approved'
           AND c.enabled = TRUE
-          AND (q.title ILIKE $2 OR q.body ILIKE $2)
+          AND (q.title ILIKE $2 ESCAPE '\' OR q.body ILIKE $2 ESCAPE '\')
           AND ($3::bigint IS NULL OR q.category_id = $3)
           AND ($4::bigint IS NULL OR EXISTS (
               SELECT 1 FROM qa_question_tags qt
@@ -970,7 +1141,7 @@ pub async fn search_public_questions(
         "WHERE q.guild_id = $1 \
          AND q.status = 'approved' \
          AND c.enabled = TRUE \
-         AND (q.title ILIKE $2 OR q.body ILIKE $2) \
+         AND (q.title ILIKE $2 ESCAPE '\\' OR q.body ILIKE $2 ESCAPE '\\') \
          AND ($3::bigint IS NULL OR q.category_id = $3) \
          AND ($4::bigint IS NULL OR EXISTS ( \
              SELECT 1 FROM qa_question_tags qt \

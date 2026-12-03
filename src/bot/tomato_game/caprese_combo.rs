@@ -146,6 +146,32 @@ pub(super) async fn handle_caprese_combo_click(
     let state = ctx.data();
     let pool = &state.pool;
 
+    if db::privacy::is_restricted_fail_closed(pool, comp.user.id.get(), "game_participation").await
+    {
+        spawn_ephemeral_notice(
+            ctx.serenity_context().http.clone(),
+            comp,
+            "You've opted out of game participation via `/privacy opt-out`. Run `/privacy opt-in` to join!"
+                .to_string(),
+        );
+        return Ok(CapreseClickOutcome::Handled {
+            extend_deadline: false,
+        });
+    }
+    if db::privacy::is_restricted_fail_closed(pool, defender.0.get(), "game_participation").await {
+        spawn_ephemeral_notice(
+            ctx.serenity_context().http.clone(),
+            comp,
+            format!(
+                "🛡️ **{}** has opted out of game participation via privacy settings.",
+                defender.1
+            ),
+        );
+        return Ok(CapreseClickOutcome::Handled {
+            extend_deadline: false,
+        });
+    }
+
     if is_wipe {
         if comp.user.id == defender.0 {
             spawn_ephemeral_notice(
@@ -451,27 +477,32 @@ pub(super) async fn handle_caprese_combo_click(
                     defender.0,
                 )
                 .await;
-                if let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
-                    ctx.http(),
-                    &state,
-                    gid.get(),
-                    ctx.channel_id().get(),
-                    comp.user.id.get(),
-                    crate::db::goose::GooseSpawnSource::Caprese,
-                )
-                .await
-                    && banner.channel_id != ctx.channel_id().get()
-                {
-                    let _ = ctx
-                        .channel_id()
-                        .send_message(
-                            ctx.http(),
-                            serenity::CreateMessage::new()
-                                .content(banner.chat_shoutout(ctx.channel_id().get()))
-                                .allowed_mentions(CreateAllowedMentions::new()),
-                        )
-                        .await;
-                }
+                let http = ctx.serenity_context().http.clone();
+                let st = state.clone();
+                let ch_id = ctx.channel_id();
+                let actor_uid = comp.user.id.get();
+                tokio::spawn(async move {
+                    if let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
+                        &http,
+                        &st,
+                        gid.get(),
+                        ch_id.get(),
+                        actor_uid,
+                        crate::db::goose::GooseSpawnSource::Caprese,
+                    )
+                    .await
+                        && banner.channel_id != ch_id.get()
+                    {
+                        let _ = ch_id
+                            .send_message(
+                                &http,
+                                serenity::CreateMessage::new()
+                                    .content(banner.chat_shoutout(ch_id.get()))
+                                    .allowed_mentions(CreateAllowedMentions::new()),
+                            )
+                            .await;
+                    }
+                });
             }
             Ok(CapreseClickOutcome::Plated)
         }

@@ -18,7 +18,7 @@ use super::ensure_configured_guild;
 
 pub const DEFAULT_SPLATTED_ROLE_NAME: &str = "🍅 Splatted";
 
-/// Check whether `role_id` is `@everyone` or one of the configured staff / onboarding roles
+/// Check whether `role_id` is `@everyone` or one of the configured staff / onboarding / supporter roles
 /// that must never be used as a temporary cosmetic `🍅 Splatted` badge.
 pub fn is_reserved_splatted_role(guild_id: u64, role_id: u64, config: &AppConfig) -> bool {
     role_id == guild_id
@@ -26,7 +26,23 @@ pub fn is_reserved_splatted_role(guild_id: u64, role_id: u64, config: &AppConfig
         || config.approval_unapproved_role_id == Some(role_id)
         || config.welcome_wagon_role_id == Some(role_id)
         || config.welcome_new_in_town_role_id == Some(role_id)
+        || config.supporter_role_id == Some(role_id)
         || config.flag_moderator_role_ids.contains(&role_id)
+}
+
+async fn guild_supporter_role_id(state: &AppState, guild_id: GuildId) -> Option<u64> {
+    db::donations::get_settings(
+        &state.pool,
+        guild_id.get(),
+        "",
+        state.config.supporter_role_id,
+    )
+    .await
+    .ok()
+    .and_then(|s| s.supporter_role_id)
+    .and_then(from_db_id)
+    .map(|nz| nz.get())
+    .or(state.config.supporter_role_id)
 }
 
 fn dangerous_splatted_permissions() -> Permissions {
@@ -261,6 +277,10 @@ async fn ensure_splatted_role_priority_locked(
     let Some(role) = live_roles.get(&role_id) else {
         return;
     };
+    if guild_supporter_role_id(state, guild_id).await == Some(role_id.get()) {
+        state.splatted_role_priority_checked.insert(role_id.get());
+        return;
+    }
     if !role.name.eq_ignore_ascii_case(DEFAULT_SPLATTED_ROLE_NAME) {
         state.splatted_role_priority_checked.insert(role_id.get());
         return;
@@ -461,11 +481,20 @@ async fn resolve_or_create_splatted_role(
             return None;
         }
     };
+    let supporter_rid = guild_supporter_role_id(state, guild_id).await;
     if let Some(ref s) = settings {
         if s.is_field_cleared("tomato_splatted_role_id") {
             return None;
         }
         if let Some(raw) = s.tomato_splatted_role_id.and_then(from_db_id) {
+            if supporter_rid == Some(raw.get()) {
+                warn!(
+                    guild_id = guild_id.get(),
+                    role_id = raw.get(),
+                    "Configured 🍅 Splatted role matches Supporter role; refusing to assign"
+                );
+                return None;
+            }
             let rid = RoleId::new(raw.get());
             match inspect_saved_splatted_role(cache, guild_id, rid, &state.config) {
                 SavedRoleState::Valid(valid_id) => {
@@ -508,6 +537,14 @@ async fn resolve_or_create_splatted_role(
             return None;
         }
         if let Some(raw) = s.tomato_splatted_role_id.and_then(from_db_id) {
+            if supporter_rid == Some(raw.get()) {
+                warn!(
+                    guild_id = guild_id.get(),
+                    role_id = raw.get(),
+                    "Configured 🍅 Splatted role matches Supporter role; refusing to assign"
+                );
+                return None;
+            }
             let rid = RoleId::new(raw.get());
             match inspect_saved_splatted_role(cache, guild_id, rid, &state.config) {
                 SavedRoleState::Valid(valid_id) => {
@@ -546,6 +583,14 @@ async fn resolve_or_create_splatted_role(
     // Check if a `🍅 Splatted` role already exists in the guild cache (requiring bot member cached).
     match inspect_default_named_splatted_role(cache, guild_id, &state.config) {
         DefaultRoleScan::FoundSafe(rid) => {
+            if supporter_rid == Some(rid.get()) {
+                warn!(
+                    guild_id = guild_id.get(),
+                    role_id = rid.get(),
+                    "Existing 🍅 Splatted role matches Supporter role; skipping"
+                );
+                return None;
+            }
             let _ = db::settings::set_tomato_splatted_role_id(
                 &state.pool,
                 guild_id.get(),
@@ -617,24 +662,20 @@ async fn resolve_or_create_splatted_role(
 }
 
 /// Mark a member as visibly `🍅 SPLATTED` for 30 minutes and assign the cosmetic `🍅 Splatted` role.
-/// Returns `Some(until_unix)` if marked, or `None` if the member switched to Basil-Only / Opted Out
-/// mid-throw (or on DB failure).
+/// Returns `Ok(Some(until_unix))` if marked, `Ok(None)` if the member is in Basil-Only / Opted Out
+/// mode, or `Err(sqlx::Error)` on database failure.
 pub(crate) async fn apply_splatted_status(
     http: &serenity::Http,
     cache: &serenity::Cache,
     state: &AppState,
     guild_id: GuildId,
     user_id: UserId,
-) -> Option<i64> {
+) -> Result<Option<i64>, sqlx::Error> {
     let until = Utc::now() + chrono::Duration::seconds(SPLATTED_DURATION_SECS);
     let until_iso = until.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    match db::tomato::mark_user_splatted(&state.pool, user_id.get(), &until_iso).await {
-        Ok(true) => {}
-        Ok(false) => return None,
-        Err(err) => {
-            warn!(user_id = user_id.get(), error = %err, "Failed to persist splatted_until");
-            return None;
-        }
+    let marked = db::tomato::mark_user_splatted(&state.pool, user_id.get(), &until_iso).await?;
+    if !marked {
+        return Ok(None);
     }
 
     if let Some(role_id) = resolve_or_create_splatted_role(http, cache, state, guild_id).await {
@@ -662,7 +703,7 @@ pub(crate) async fn apply_splatted_status(
         }
     }
 
-    Some(until.timestamp())
+    Ok(Some(until.timestamp()))
 }
 
 enum RemoveCheck {
@@ -682,6 +723,9 @@ async fn remove_role_if_safe(
     check_cached_member_has_role: bool,
     audit_reason: &str,
 ) -> bool {
+    if guild_supporter_role_id(state, guild_id).await == Some(role_id.get()) {
+        return true;
+    }
     let bot_id = cache.current_user().id;
     let check = match cache.guild(guild_id) {
         None => RemoveCheck::RetryLater,

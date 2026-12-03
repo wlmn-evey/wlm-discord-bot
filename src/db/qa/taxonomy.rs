@@ -184,9 +184,21 @@ pub async fn update_category(
     enabled: Option<bool>,
     forum_channel_id: Option<Option<u64>>,
 ) -> QaResult<QaCategoryRow> {
-    let existing = get_category(pool, guild_id, category_id)
-        .await?
-        .ok_or_else(|| QaError::NotFound("Category not found.".to_string()))?;
+    let mut tx = pool.begin().await?;
+
+    let existing: (String, String, Option<String>, i64, bool, Option<i64>) = sqlx::query_as(
+        r#"
+        SELECT name, slug, description, display_order, enabled, forum_channel_id
+        FROM qa_categories
+        WHERE id = $1 AND guild_id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(category_id)
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| QaError::NotFound("Category not found.".to_string()))?;
 
     let (new_name, new_slug) = if let Some(raw_name) = name {
         let trimmed = raw_name.trim();
@@ -203,7 +215,7 @@ pub async fn update_category(
         }
         (trimmed.to_string(), slug)
     } else {
-        (existing.name.clone(), existing.slug.clone())
+        (existing.0, existing.1)
     };
 
     let new_desc = match description {
@@ -220,14 +232,14 @@ pub async fn update_category(
             }
         }
         Some(None) => None,
-        None => existing.description.clone(),
+        None => existing.2,
     };
 
-    let new_order = display_order.unwrap_or(existing.display_order);
-    let new_enabled = enabled.unwrap_or(existing.enabled);
+    let new_order = display_order.unwrap_or(existing.3);
+    let new_enabled = enabled.unwrap_or(existing.4);
     let new_forum_channel_id = match forum_channel_id {
         Some(opt) => opt.map(|id| id as i64),
-        None => existing.forum_channel_id,
+        None => existing.5,
     };
 
     let res = sqlx::query(
@@ -251,7 +263,7 @@ pub async fn update_category(
     .bind(new_forum_channel_id)
     .bind(category_id)
     .bind(guild_id as i64)
-    .execute(pool)
+    .execute(&mut *tx)
     .await;
 
     if let Err(err) = res {
@@ -262,6 +274,8 @@ pub async fn update_category(
         }
         return Err(err.into());
     }
+
+    tx.commit().await?;
 
     get_category(pool, guild_id, category_id)
         .await?
@@ -399,7 +413,7 @@ pub async fn set_question_tags(
     let mut tx = pool.begin().await?;
 
     let exists: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM qa_questions WHERE id = $1 AND guild_id = $2")
+        sqlx::query_as("SELECT id FROM qa_questions WHERE id = $1 AND guild_id = $2 FOR UPDATE")
             .bind(question_id)
             .bind(guild_id as i64)
             .fetch_optional(&mut *tx)

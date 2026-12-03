@@ -123,6 +123,7 @@ pub(super) async fn execute_quick_graduate_batch(
 
     let mut celebrated_in: Option<u64> = None;
     let mut skipped_readonly = false;
+    let mut celebration_failed = false;
     if announce && !graduated_entries.is_empty() {
         let configured_ch = resolve_celebration_channel(state, guild_id).await;
         let can_post = configured_ch.is_some()
@@ -145,15 +146,22 @@ pub(super) async fn execute_quick_graduate_batch(
                     .collect();
                 build_batch_graduation_celebration_v2(&pairs, clean_note.as_deref())
             };
-            if target_ch
+            match target_ch
                 .send_message(
                     http,
                     v2_channel_message(card, CreateAllowedMentions::new().users(mention_users)),
                 )
                 .await
-                .is_ok()
             {
-                celebrated_in = Some(target_ch.get());
+                Ok(_) => celebrated_in = Some(target_ch.get()),
+                Err(err) => {
+                    warn!(
+                        channel_id = target_ch.get(),
+                        error = %err,
+                        "Failed to post Quick Graduate celebration card"
+                    );
+                    celebration_failed = true;
+                }
             }
         }
     }
@@ -183,6 +191,8 @@ pub(super) async fn execute_quick_graduate_batch(
         extras.push(format!("celebrated in <#{ch_id}>"));
     } else if skipped_readonly {
         extras.push("skipped celebration (you need Send Messages here)".to_string());
+    } else if celebration_failed {
+        extras.push("couldn't post celebration card (check channel permissions)".to_string());
     }
     if send_dm && !graduated_entries.is_empty() {
         extras.push(format!("DMed {dm_sent}/{}", graduated_entries.len()));
@@ -284,9 +294,16 @@ pub async fn handle_suggest_quick_grad_interaction(
                 return;
             }
 
-            let default_celeb_ch = resolve_celebration_channel(state, guild_id)
-                .await
-                .map(|c| c.get());
+            let default_celeb_ch = settings
+                .as_ref()
+                .and_then(|s| {
+                    s.resolve_opt_u64(
+                        s.welcome_celebration_channel_id,
+                        "welcome_celebration_channel_id",
+                        None,
+                    )
+                })
+                .filter(|&id| id > 0);
             let modal = build_quick_graduate_modal(
                 MODAL_WW_SUGGEST_GRAD,
                 &entries,

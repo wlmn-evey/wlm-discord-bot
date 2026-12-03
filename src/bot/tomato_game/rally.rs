@@ -74,11 +74,6 @@ pub(super) async fn execute_single_throw(
         .stream();
 
     let mut sent_msg = if round == 1 {
-        if let Err(err) = ctx.defer().await {
-            drop(target_lock);
-            let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
-            return Err(err.into());
-        }
         match send_v2_deferred(
             ctx,
             windup_card,
@@ -185,9 +180,11 @@ pub(super) async fn execute_single_throw(
     let (final_text, final_color, caught_kind, was_splat) = match resolved {
         Ok(res) => res,
         Err(err) => {
+            // Best-effort refund so a transient DB error never permanently eats the player's tomato.
+            let _ = db::tomato::add_to_inventory(pool, attacker.0.get(), item_name, 1).await;
             let err_card = action_card(
                 Color::DARK_GREY,
-                "⚠️ Something went wrong with that throw. Sorry about that!",
+                "⚠️ Something went wrong with that throw, so your tomato was returned to your bag!",
                 None,
                 vec![],
             );
@@ -290,29 +287,37 @@ pub(super) async fn execute_single_throw(
         warn!(error = %err, "Could not edit tomato throw result card");
     }
 
-    // Roll spontaneous Goose Chaos Event once per throw (round 1 only).
+    // Roll spontaneous Goose Chaos Event asynchronously so Throw Back! / Wipe Clean! buttons
+    // never miss their 3-second interaction ACK window while Goose spawns.
     if round == 1
         && let Some(gid) = ctx.guild_id()
-        && let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
-            ctx.http(),
-            &state,
-            gid.get(),
-            ctx.channel_id().get(),
-            attacker.0.get(),
-            crate::db::goose::GooseSpawnSource::TomatoThrow,
-        )
-        .await
-        && banner.channel_id != ctx.channel_id().get()
     {
-        let _ = ctx
-            .channel_id()
-            .send_message(
-                ctx.http(),
-                serenity::CreateMessage::new()
-                    .content(banner.chat_shoutout(ctx.channel_id().get()))
-                    .allowed_mentions(CreateAllowedMentions::new()),
+        let http = ctx.serenity_context().http.clone();
+        let st = state.clone();
+        let ch_id = ctx.channel_id();
+        let actor_uid = attacker.0.get();
+        tokio::spawn(async move {
+            if let Some(banner) = crate::bot::goose::maybe_trigger_natural_spawn(
+                &http,
+                &st,
+                gid.get(),
+                ch_id.get(),
+                actor_uid,
+                crate::db::goose::GooseSpawnSource::TomatoThrow,
             )
-            .await;
+            .await
+                && banner.channel_id != ch_id.get()
+            {
+                let _ = ch_id
+                    .send_message(
+                        &http,
+                        serenity::CreateMessage::new()
+                            .content(banner.chat_shoutout(ch_id.get()))
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await;
+            }
+        });
     }
 
     Ok(Some(RoundResult {
@@ -475,7 +480,10 @@ async fn resolve_throw_outcome(
                 .await?;
                 set_target_grace_cooldown(state, defender.0.get());
                 let splat_until = if let Some(gid) = ctx.guild_id() {
-                    apply_splatted_status(ctx.http(), ctx.cache(), state, gid, defender.0).await
+                    apply_splatted_status(ctx.http(), ctx.cache(), state, gid, defender.0)
+                        .await
+                        .ok()
+                        .flatten()
                 } else {
                     None
                 };
@@ -512,7 +520,7 @@ async fn resolve_throw_outcome(
             MysteryOutcome::Boomerang => {
                 db::tomato::record_boomerang(pool, attacker.0.get()).await?;
                 let splat_tag = if let Some(gid) = ctx.guild_id()
-                    && let Some(until) =
+                    && let Ok(Some(until)) =
                         apply_splatted_status(ctx.http(), ctx.cache(), state, gid, attacker.0).await
                 {
                     format!(
@@ -563,7 +571,10 @@ async fn resolve_throw_outcome(
             .await?;
     set_target_grace_cooldown(state, defender.0.get());
     let splat_until = if let Some(gid) = ctx.guild_id() {
-        apply_splatted_status(ctx.http(), ctx.cache(), state, gid, defender.0).await
+        apply_splatted_status(ctx.http(), ctx.cache(), state, gid, defender.0)
+            .await
+            .ok()
+            .flatten()
     } else {
         None
     };

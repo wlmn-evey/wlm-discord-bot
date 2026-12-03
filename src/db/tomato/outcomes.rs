@@ -1,7 +1,10 @@
 use sqlx::PgPool;
 
+use super::economy::MAX_TOMATO_COINS;
 use super::inventory::{add_to_inventory_tx, remove_from_inventory_tx};
-use super::{BASIL_BUFF_BONUS_COINS, ITEM_TOMATO_UMBRELLA, ensure_stats_row};
+use super::{
+    BASIL_BUFF_BONUS_COINS, ITEM_TOMATO_UMBRELLA, ensure_and_lock_stats_rows, ensure_stats_row,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThrowHitOutcome {
@@ -41,11 +44,10 @@ pub async fn record_throw_hit(
     count_target_hit: bool,
 ) -> sqlx::Result<ThrowHitOutcome> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, thrower_id).await?;
-    ensure_stats_row(&mut *tx, target_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
 
     let (prev_streak, prev_buff): (i64, i64) = sqlx::query_as(
-        "SELECT current_hit_streak, basil_buff_charges FROM tomato_stats WHERE user_id = $1 FOR UPDATE",
+        "SELECT current_hit_streak, basil_buff_charges FROM tomato_stats WHERE user_id = $1",
     )
     .bind(thrower_id as i64)
     .fetch_one(&mut *tx)
@@ -65,22 +67,24 @@ pub async fn record_throw_hit(
     let total_coins_earned = base_coins
         .max(0)
         .saturating_add(streak_bonus_coins)
-        .saturating_add(basil_bonus_coins);
+        .saturating_add(basil_bonus_coins)
+        .min(MAX_TOMATO_COINS);
 
     sqlx::query(
         r#"
         UPDATE tomato_stats
         SET tomatoes_thrown = tomatoes_thrown + 1,
             tomatoes_landed = tomatoes_landed + 1,
-            coins = coins + $1,
-            current_hit_streak = $2,
-            best_hit_streak = GREATEST(best_hit_streak, $2),
-            basil_buff_charges = $3,
+            coins = LEAST(coins + $1, $2),
+            current_hit_streak = $3,
+            best_hit_streak = GREATEST(best_hit_streak, $3),
+            basil_buff_charges = $4,
             updated_at = utc_now_iso()
-        WHERE user_id = $4
+        WHERE user_id = $5
         "#,
     )
     .bind(total_coins_earned)
+    .bind(MAX_TOMATO_COINS)
     .bind(hit_streak)
     .bind(next_buff)
     .bind(thrower_id as i64)
@@ -119,11 +123,10 @@ pub async fn record_throw_dodge(
     dodge_coins: i64,
 ) -> sqlx::Result<DodgeOutcome> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, thrower_id).await?;
-    ensure_stats_row(&mut *tx, target_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
 
     let (prev_buff,): (i64,) =
-        sqlx::query_as("SELECT basil_buff_charges FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
+        sqlx::query_as("SELECT basil_buff_charges FROM tomato_stats WHERE user_id = $1")
             .bind(target_id as i64)
             .fetch_one(&mut *tx)
             .await?;
@@ -132,22 +135,26 @@ pub async fn record_throw_dodge(
     } else {
         (0, 0)
     };
-    let total_coins_earned = dodge_coins.max(0).saturating_add(basil_bonus_coins);
+    let total_coins_earned = dodge_coins
+        .max(0)
+        .saturating_add(basil_bonus_coins)
+        .min(MAX_TOMATO_COINS);
 
     let (dodge_streak, best_dodge_streak): (i64, i64) = sqlx::query_as(
         r#"
         UPDATE tomato_stats
         SET tomatoes_dodged = tomatoes_dodged + 1,
-            coins = coins + $1,
+            coins = LEAST(coins + $1, $2),
             current_dodge_streak = current_dodge_streak + 1,
             best_dodge_streak = GREATEST(best_dodge_streak, current_dodge_streak + 1),
-            basil_buff_charges = $2,
+            basil_buff_charges = $3,
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE user_id = $4
         RETURNING current_dodge_streak, best_dodge_streak
         "#,
     )
     .bind(total_coins_earned)
+    .bind(MAX_TOMATO_COINS)
     .bind(next_buff)
     .bind(target_id as i64)
     .fetch_one(&mut *tx)
@@ -185,11 +192,10 @@ pub async fn record_perfect_catch(
 ) -> sqlx::Result<PerfectCatchOutcome> {
     let clamped_ms = elapsed_ms.max(1);
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, thrower_id).await?;
-    ensure_stats_row(&mut *tx, target_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
 
     let (prev_fastest,): (Option<i64>,) =
-        sqlx::query_as("SELECT fastest_dodge_ms FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
+        sqlx::query_as("SELECT fastest_dodge_ms FROM tomato_stats WHERE user_id = $1")
             .bind(target_id as i64)
             .fetch_one(&mut *tx)
             .await?;
@@ -247,8 +253,7 @@ pub async fn record_umbrella_block(
     target_id: u64,
 ) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, thrower_id).await?;
-    ensure_stats_row(&mut *tx, target_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
 
     let consumed = remove_from_inventory_tx(&mut tx, target_id, ITEM_TOMATO_UMBRELLA, 1).await?;
     if !consumed {
@@ -326,13 +331,14 @@ pub async fn record_confetti_dud(
         r#"
         UPDATE tomato_stats
         SET tomatoes_thrown = tomatoes_thrown + 1,
-            coins = coins + $1,
+            coins = LEAST(coins + $1, $2),
             current_hit_streak = 0,
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE user_id = $3
         "#,
     )
-    .bind(consolation_coins.max(0))
+    .bind(consolation_coins.clamp(0, MAX_TOMATO_COINS))
+    .bind(MAX_TOMATO_COINS)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -348,21 +354,21 @@ pub async fn record_mystery_pinata(
     coins_each: i64,
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, thrower_id).await?;
-    ensure_stats_row(&mut *tx, target_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[thrower_id, target_id]).await?;
 
-    let amt = coins_each.max(0);
+    let amt = coins_each.clamp(0, MAX_TOMATO_COINS);
     sqlx::query(
         r#"
         UPDATE tomato_stats
         SET tomatoes_thrown = tomatoes_thrown + 1,
             tomatoes_landed = tomatoes_landed + 1,
-            coins = coins + $1,
+            coins = LEAST(coins + $1, $2),
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE user_id = $3
         "#,
     )
     .bind(amt)
+    .bind(MAX_TOMATO_COINS)
     .bind(thrower_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -370,12 +376,13 @@ pub async fn record_mystery_pinata(
     sqlx::query(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + $1,
+        SET coins = LEAST(coins + $1, $2),
             updated_at = utc_now_iso()
-        WHERE user_id = $2
+        WHERE user_id = $3
         "#,
     )
     .bind(amt)
+    .bind(MAX_TOMATO_COINS)
     .bind(target_id as i64)
     .execute(&mut *tx)
     .await?;
@@ -401,8 +408,7 @@ pub async fn escrow_duel_wager(
     }
 
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, challenger_id).await?;
-    ensure_stats_row(&mut *tx, opponent_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[challenger_id, opponent_id]).await?;
 
     for uid in [challenger_id, opponent_id] {
         let updated = sqlx::query(
@@ -439,19 +445,20 @@ pub async fn refund_duel_wager(
         return Ok(());
     }
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, challenger_id).await?;
-    ensure_stats_row(&mut *tx, opponent_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[challenger_id, opponent_id]).await?;
 
+    let amt = wager.min(MAX_TOMATO_COINS);
     for uid in [challenger_id, opponent_id] {
         sqlx::query(
             r#"
             UPDATE tomato_stats
-            SET coins = coins + $1,
+            SET coins = LEAST(coins + $1, $2),
                 updated_at = utc_now_iso()
-            WHERE user_id = $2
+            WHERE user_id = $3
             "#,
         )
-        .bind(wager)
+        .bind(amt)
+        .bind(MAX_TOMATO_COINS)
         .bind(uid as i64)
         .execute(&mut *tx)
         .await?;
@@ -473,12 +480,11 @@ pub async fn settle_escrowed_duel(
             "invalid duel settlement participants or negative wager".into(),
         ));
     }
-    let pot = wager.saturating_mul(2);
+    let pot = wager.saturating_mul(2).min(MAX_TOMATO_COINS);
     let record_wl: i64 = if wager > 0 { 1 } else { 0 };
 
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, winner_id).await?;
-    ensure_stats_row(&mut *tx, loser_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[winner_id, loser_id]).await?;
 
     sqlx::query(
         r#"
@@ -496,14 +502,15 @@ pub async fn settle_escrowed_duel(
     let (winner_balance,): (i64,) = sqlx::query_as(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + $1,
-            duels_won = duels_won + $2,
+        SET coins = LEAST(coins + $1, $2),
+            duels_won = duels_won + $3,
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE user_id = $4
         RETURNING coins
         "#,
     )
     .bind(pot)
+    .bind(MAX_TOMATO_COINS)
     .bind(record_wl)
     .bind(winner_id as i64)
     .fetch_one(&mut *tx)
@@ -529,11 +536,10 @@ pub async fn record_duel_result(
         ));
     }
     let mut tx = pool.begin().await?;
-    ensure_stats_row(&mut *tx, winner_id).await?;
-    ensure_stats_row(&mut *tx, loser_id).await?;
+    ensure_and_lock_stats_rows(&mut tx, &[winner_id, loser_id]).await?;
 
     let (loser_balance,): (i64,) =
-        sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1 FOR UPDATE")
+        sqlx::query_as("SELECT coins FROM tomato_stats WHERE user_id = $1")
             .bind(loser_id as i64)
             .fetch_one(&mut *tx)
             .await?;
@@ -559,14 +565,15 @@ pub async fn record_duel_result(
     let (winner_balance,): (i64,) = sqlx::query_as(
         r#"
         UPDATE tomato_stats
-        SET coins = coins + $1,
-            duels_won = duels_won + $2,
+        SET coins = LEAST(coins + $1, $2),
+            duels_won = duels_won + $3,
             updated_at = utc_now_iso()
-        WHERE user_id = $3
+        WHERE user_id = $4
         RETURNING coins
         "#,
     )
-    .bind(paid_amount)
+    .bind(paid_amount.min(MAX_TOMATO_COINS))
+    .bind(MAX_TOMATO_COINS)
     .bind(record_wl)
     .bind(winner_id as i64)
     .fetch_one(&mut *tx)

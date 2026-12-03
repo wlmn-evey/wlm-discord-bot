@@ -77,8 +77,8 @@ pub async fn find_stale_unanswered_questions(
           AND q.status = 'approved'
           AND q.answer_count = 0
           AND q.escalation_level < $2
-          AND q.created_at <= $3
-        ORDER BY q.created_at ASC, q.id ASC
+          AND COALESCE(q.moderated_at, q.created_at) <= $3
+        ORDER BY COALESCE(q.moderated_at, q.created_at) ASC, q.id ASC
         LIMIT $4
         "#,
     )
@@ -179,6 +179,7 @@ pub async fn list_xp_candidates(
         WHERE a.guild_id = $1
           AND a.status = 'approved'
           AND a.is_accepted = TRUE
+          AND a.author_id > 0
           AND NOT EXISTS (
               SELECT 1 FROM qa_xp_awards x
               WHERE x.guild_id = a.guild_id
@@ -210,6 +211,7 @@ pub async fn list_xp_candidates(
         WHERE q.guild_id = $1
           AND q.status IN ('approved', 'closed')
           AND q.vote_score >= $2
+          AND q.author_id > 0
           AND NOT EXISTS (
               SELECT 1 FROM qa_xp_awards x
               WHERE x.guild_id = q.guild_id
@@ -242,6 +244,7 @@ pub async fn list_xp_candidates(
         WHERE a.guild_id = $1
           AND a.status = 'approved'
           AND a.vote_score >= $2
+          AND a.author_id > 0
           AND NOT EXISTS (
               SELECT 1 FROM qa_xp_awards x
               WHERE x.guild_id = a.guild_id

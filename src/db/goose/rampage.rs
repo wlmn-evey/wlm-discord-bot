@@ -1,10 +1,29 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use sqlx::PgPool;
 
 use crate::serde_snowflake;
+
+fn serialize_u64_snowflake<S>(val: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&val.to_string())
+}
+
+fn serialize_vec_u64_snowflakes<S>(vals: &[u64], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(vals.len()))?;
+    for v in vals {
+        seq.serialize_element(&v.to_string())?;
+    }
+    seq.end()
+}
 
 use super::{
     ACTIVITY_RECHARGE_MINUTES, ACTIVITY_RECHARGE_UNIQUE_USERS, ACTIVITY_TARGET_WINDOW_SECONDS,
@@ -115,7 +134,9 @@ pub struct GooseFeedOutcome {
     pub actual_added_minutes: i64,
     pub capped_at_max: bool,
     pub new_expires_at: String,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub watch_thread_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub channel_id: Option<i64>,
 }
 
@@ -126,7 +147,9 @@ pub struct GooseActivityRechargeOutcome {
     pub goose_name: Option<String>,
     pub added_minutes: i64,
     pub new_expires_at: Option<String>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub watch_thread_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub channel_id: Option<i64>,
 }
 
@@ -136,12 +159,15 @@ pub struct GooseNewMemberBonusOutcome {
     pub goose_name: String,
     pub added_minutes: i64,
     pub new_expires_at: String,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub watch_thread_id: Option<i64>,
+    #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub channel_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GooseAwardHolder {
+    #[serde(serialize_with = "serialize_u64_snowflake")]
     pub member_id: u64,
     pub count: i64,
 }
@@ -155,6 +181,7 @@ pub struct GooseGazetteData {
     pub total_honks: i64,
     pub nemesis: Option<GooseAwardHolder>,
     pub champion: Option<GooseAwardHolder>,
+    #[serde(serialize_with = "serialize_vec_u64_snowflakes")]
     pub goose_crew_member_ids: Vec<u64>,
     pub peak_chaos_level: GooseChaosLevel,
     pub duration_minutes: i64,
@@ -267,22 +294,25 @@ pub async fn create_rampage(
     }
 }
 
+/// Attach broadcast channel, watch thread, and optional temporary webhook to an active rampage.
+/// Returns `Ok(true)` if the rampage was still active and updated, or `Ok(false)` if it already ended
+/// (preventing orphaned webhook records from attaching to a finalized rampage).
 pub async fn attach_broadcast_targets(
     pool: &PgPool,
     rampage_id: i64,
     channel_id: u64,
     watch_thread_id: Option<u64>,
     webhook: Option<(u64, String)>,
-) -> GooseResult<()> {
+) -> GooseResult<bool> {
     let mut tx = pool.begin().await?;
 
-    sqlx::query(
+    let updated = sqlx::query(
         r#"
         UPDATE goose_rampages
         SET channel_id = $2,
             watch_thread_id = $3,
             updated_at = utc_now_iso()
-        WHERE id = $1
+        WHERE id = $1 AND ended_at IS NULL
         "#,
     )
     .bind(rampage_id)
@@ -290,6 +320,11 @@ pub async fn attach_broadcast_targets(
     .bind(watch_thread_id.map(|id| id as i64))
     .execute(&mut *tx)
     .await?;
+
+    if updated.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(false);
+    }
 
     if let Some((webhook_id, webhook_token)) = webhook {
         sqlx::query(
@@ -309,7 +344,7 @@ pub async fn attach_broadcast_targets(
     }
 
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 pub async fn get_rampage_webhook(
@@ -561,6 +596,20 @@ pub async fn record_random_action(
     Ok((action, updated))
 }
 
+/// Update `detail_json` on an already-recorded Goose action once its mechanical effect settles.
+pub async fn update_action_detail(
+    pool: &PgPool,
+    action_id: i64,
+    detail: serde_json::Value,
+) -> GooseResult<()> {
+    sqlx::query("UPDATE goose_actions SET detail_json = $2 WHERE id = $1")
+        .bind(action_id)
+        .bind(detail.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Record a human chatter in `goose_activity` while a rampage is active and check whether 5+
 /// unique chatters in the last 15 minutes trigger a `+10 min` activity recharge.
 pub async fn record_activity_and_check_recharge(
@@ -594,22 +643,26 @@ pub async fn record_activity_and_check_recharge(
     }
 
     let now_iso = format_utc_iso(now);
+    let window_cutoff = format_utc_iso(now - Duration::seconds(ACTIVITY_WINDOW_SECONDS));
     sqlx::query(
         r#"
         INSERT INTO goose_activity (guild_id, user_id, last_active_at, counted_for_recharge)
         VALUES ($1, $2, $3, FALSE)
         ON CONFLICT (guild_id, user_id) DO UPDATE SET
             last_active_at = EXCLUDED.last_active_at,
-            counted_for_recharge = FALSE
+            counted_for_recharge = CASE
+                WHEN goose_activity.last_active_at < $4 THEN FALSE
+                ELSE goose_activity.counted_for_recharge
+            END
         "#,
     )
     .bind(guild_id as i64)
     .bind(user_id as i64)
     .bind(&now_iso)
+    .bind(&window_cutoff)
     .execute(pool)
     .await?;
 
-    let window_cutoff = format_utc_iso(now - Duration::seconds(ACTIVITY_WINDOW_SECONDS));
     let (uncounted,): (i64,) = sqlx::query_as(
         r#"
         SELECT COUNT(*)
@@ -654,6 +707,19 @@ pub async fn record_activity_and_check_recharge(
             channel_id: None,
         });
     };
+
+    if rampage.is_expired(now) {
+        tx.commit().await?;
+        return Ok(GooseActivityRechargeOutcome {
+            recharged: false,
+            rampage_id: Some(rampage.id),
+            goose_name: Some(rampage.goose_name),
+            added_minutes: 0,
+            new_expires_at: None,
+            watch_thread_id: rampage.watch_thread_id,
+            channel_id: rampage.channel_id,
+        });
+    }
 
     // Re-check count under row lock so two concurrent messages never fire double recharges.
     let (locked_count,): (i64,) = sqlx::query_as(
@@ -826,6 +892,24 @@ pub async fn apply_new_member_bonus(
         return Ok(None);
     }
 
+    // Deduplicate per (rampage_id, member_id) under the rampage row lock so leave/rejoin
+    // cycling cannot extend the same rampage repeatedly.
+    let already_awarded: Option<(i32,)> = sqlx::query_as(
+        r#"
+        SELECT 1
+        FROM goose_actions
+        WHERE rampage_id = $1 AND action_type = 'new_member_bonus' AND actor_id = $2
+        LIMIT 1
+        "#,
+    )
+    .bind(rampage.id)
+    .bind(member_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if already_awarded.is_some() {
+        return Ok(None);
+    }
+
     let started_dt = parse_utc_iso(&rampage.started_at).unwrap_or(now);
     let current_exp = parse_utc_iso(&rampage.expires_at).unwrap_or(now);
     let max_exp = started_dt + Duration::minutes(settings.max_duration_minutes);
@@ -843,18 +927,11 @@ pub async fn apply_new_member_bonus(
     let new_expires_iso = format_utc_iso(new_exp);
     let now_iso = format_utc_iso(now);
 
-    sqlx::query("UPDATE goose_rampages SET expires_at = $2, updated_at = $3 WHERE id = $1")
-        .bind(rampage.id)
-        .bind(&new_expires_iso)
-        .bind(&now_iso)
-        .execute(&mut *tx)
-        .await?;
-
     let detail = serde_json::json!({
         "added_minutes": added_minutes,
     })
     .to_string();
-    sqlx::query(
+    let inserted = sqlx::query(
         r#"
         INSERT INTO goose_actions (
             rampage_id, guild_id, action_type, actor_id, target_id, channel_id, detail_json, created_at
@@ -869,7 +946,20 @@ pub async fn apply_new_member_bonus(
     .bind(detail)
     .bind(&now_iso)
     .execute(&mut *tx)
-    .await?;
+    .await;
+
+    match inserted {
+        Ok(_) => {}
+        Err(err) if is_unique_violation(&err) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+
+    sqlx::query("UPDATE goose_rampages SET expires_at = $2, updated_at = $3 WHERE id = $1")
+        .bind(rampage.id)
+        .bind(&new_expires_iso)
+        .bind(&now_iso)
+        .execute(&mut *tx)
+        .await?;
 
     tx.commit().await?;
 
@@ -1048,26 +1138,32 @@ pub async fn force_clear_stuck_rampage(
     now: DateTime<Utc>,
 ) -> GooseResult<Option<GooseRampageWebhook>> {
     let mut tx = pool.begin().await?;
-    let webhook: Option<GooseRampageWebhook> = sqlx::query_as(
-        "SELECT rampage_id, webhook_id, webhook_token FROM goose_rampage_webhooks WHERE rampage_id = $1",
-    )
-    .bind(rampage_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-
     let now_iso = format_utc_iso(now);
-    sqlx::query(
+    let updated = sqlx::query(
         r#"
         UPDATE goose_rampages
         SET ended_at = $2,
             end_reason = 'recovery_cleared',
             updated_at = $2
-        WHERE id = $1 AND ended_at IS NULL
+        WHERE id = $1 AND guild_id = $3 AND ended_at IS NULL
         "#,
     )
     .bind(rampage_id)
     .bind(&now_iso)
+    .bind(guild_id as i64)
     .execute(&mut *tx)
+    .await?;
+
+    if updated.rows_affected() == 0 {
+        tx.commit().await?;
+        return Ok(None);
+    }
+
+    let webhook: Option<GooseRampageWebhook> = sqlx::query_as(
+        "SELECT rampage_id, webhook_id, webhook_token FROM goose_rampage_webhooks WHERE rampage_id = $1",
+    )
+    .bind(rampage_id)
+    .fetch_optional(&mut *tx)
     .await?;
 
     sqlx::query("DELETE FROM goose_rampage_webhooks WHERE rampage_id = $1")
@@ -1194,7 +1290,7 @@ pub async fn compute_player_stats(
             COALESCE(SUM(CASE WHEN action_type = 'blessing' AND target_id = $2 THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN action_type = 'feed' AND actor_id = $2 THEN 1 ELSE 0 END), 0)
         FROM goose_actions
-        WHERE guild_id = $1
+        WHERE guild_id = $1 AND (target_id = $2 OR actor_id = $2)
         "#,
     )
     .bind(gid)
@@ -1208,7 +1304,7 @@ pub async fn compute_player_stats(
             COALESCE(SUM(CASE WHEN nemesis_id = $2 THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN champion_id = $2 THEN 1 ELSE 0 END), 0)
         FROM goose_rampages
-        WHERE guild_id = $1 AND ended_at IS NOT NULL
+        WHERE guild_id = $1 AND ended_at IS NOT NULL AND (nemesis_id = $2 OR champion_id = $2)
         "#,
     )
     .bind(gid)

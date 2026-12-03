@@ -27,6 +27,7 @@ use crate::bot::ui::{
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 fn roll_xp() -> i64 {
@@ -63,6 +64,22 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
     if state.config.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
+        return;
+    }
+
+    // Automatically skip private Ask-a-Mod inquiry threads so sensitive mod conversations
+    // never get interrupted by chat XP or level-up cards (only query DB for threads).
+    let maybe_thread = ctx.cache.guild(guild_id).is_none_or(|g| {
+        !g.viewable_channels
+            .contains_key(&ChannelId::new(message.channel_id.get()))
+    });
+    if maybe_thread
+        && db::ask_mod::get_inquiry_by_thread(&state.pool, guild_id.get(), message.channel_id.get())
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    {
         return;
     }
 
@@ -113,7 +130,9 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
             }
         };
 
-    state.xp_cooldowns.insert(uid, now_inst);
+    if outcome.awarded {
+        state.xp_cooldowns.insert(uid, now_inst);
+    }
 
     if !outcome.leveled_up() {
         return;
@@ -407,6 +426,9 @@ pub(crate) async fn show_rank_for_member(
     };
 
     let next_reward = rewards.into_iter().find(|r| r.level > level);
+    let xp_opted_out = db::privacy::is_restricted(pool, target_id, "xp_tracking")
+        .await
+        .unwrap_or(false);
     let header_lines = vec![
         format!("## ✨ {display_name}'s Rank"),
         format!(
@@ -421,26 +443,68 @@ pub(crate) async fn show_rank_for_member(
         format_with_commas(needed),
         format_with_commas(remaining)
     );
+    let bot_id = ctx.framework().bot_id();
     let milestone_line = next_reward.map(|nr| {
         let bonus = if nr.bonus_coins > 0 {
             format!(" + **{}c**", format_with_commas(nr.bonus_coins))
         } else {
             String::new()
         };
+        let role_invalid = from_db_id(nr.role_id).is_none_or(|nz| {
+            let rid = serenity::RoleId::new(nz.get());
+            ctx.cache().guild(guild_id).is_some_and(|g| {
+                let Some(role) = g.roles.get(&rid) else {
+                    return true;
+                };
+                if role.id.get() == guild_id.get() || role.managed() {
+                    return true;
+                }
+                g.members.get(&bot_id).is_some_and(|bm| {
+                    let bot_top = bm
+                        .roles
+                        .iter()
+                        .filter_map(|r| {
+                            g.roles
+                                .get(r)
+                                .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
+                        })
+                        .max()
+                        .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
+                    bot_top <= (role.position, std::cmp::Reverse(role.id.get()))
+                })
+            })
+        });
+        let role_warn = if role_invalid {
+            " *(⚠️ role currently unavailable)*"
+        } else {
+            ""
+        };
         format!(
-            "🎁 **Next Milestone:** Level **{}** unlocks <@&{}>{bonus}",
+            "🎁 **Next Milestone:** Level **{}** unlocks <@&{}>{bonus}{role_warn}",
             nr.level, nr.role_id
         )
     });
-    let base_footer = format!(
-        "-# 💬 {} {} · Earn 15–25 XP a minute just by chatting",
-        format_with_commas(msg_count),
-        if msg_count == 1 {
-            "message"
-        } else {
-            "messages"
-        }
-    );
+    let base_footer = if xp_opted_out {
+        format!(
+            "-# 💬 {} {} · 🔒 XP tracking is paused via `/privacy opt-out`",
+            format_with_commas(msg_count),
+            if msg_count == 1 {
+                "message"
+            } else {
+                "messages"
+            }
+        )
+    } else {
+        format!(
+            "-# 💬 {} {} · Earn 15–25 XP a minute just by chatting",
+            format_with_commas(msg_count),
+            if msg_count == 1 {
+                "message"
+            } else {
+                "messages"
+            }
+        )
+    };
 
     if ephemeral {
         send_ephemeral_with_share(ctx, "Share in Chat", |share_btn, shared_by| {

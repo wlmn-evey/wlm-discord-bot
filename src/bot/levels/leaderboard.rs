@@ -5,7 +5,8 @@ use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
-    CreateComponent, CreateInteractionResponse, CreateInteractionResponseFollowup, GuildId,
+    CreateComponent, CreateInteractionResponse, CreateInteractionResponseFollowup,
+    EditInteractionResponse, GuildId, MessageFlags,
 };
 use tracing::warn;
 
@@ -13,7 +14,7 @@ use crate::bot::busy::{handle_paginated_share_click, make_share_button, make_sha
 use crate::bot::moderation::invoker_display_name;
 use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, safe_v2_text,
-    send_v2_deferred, spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component,
+    send_v2_deferred, spawn_ephemeral_click_notice, text, unicode_emoji,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
@@ -337,6 +338,7 @@ pub async fn leaderboard(
             current_page = (((r - 1) / 10) + 1).clamp(1, total_pages);
             shared = false;
         }
+        let _ = comp.defer(ctx.http()).await;
         match render_xp_leaderboard(
             &state.pool,
             guild_id,
@@ -359,21 +361,29 @@ pub async fn leaderboard(
                 current_page = board.current_page;
                 total_pages = board.total_pages;
                 caller_rank = board.caller_rank;
-                let _ = update_v2_component(
-                    ctx.http(),
-                    &comp,
-                    board.components,
-                    CreateAllowedMentions::new(),
-                )
-                .await;
+                if let Err(err) = comp
+                    .edit_response(
+                        ctx.http(),
+                        EditInteractionResponse::new()
+                            .flags(MessageFlags::IS_COMPONENTS_V2)
+                            .components(board.components)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await
+                {
+                    warn!(error = %err, "Failed to edit deferred XP leaderboard page");
+                }
             }
             Err(err) => {
                 warn!(error = %err, "Failed to render XP leaderboard page");
-                spawn_ephemeral_click_notice(
-                    ctx.serenity_context().http.clone(),
-                    comp,
-                    "Couldn't load that page right now. Try again in a moment!",
-                );
+                let _ = comp
+                    .create_followup(
+                        ctx.http(),
+                        CreateInteractionResponseFollowup::new()
+                            .content("Couldn't load that page right now. Try again in a moment!")
+                            .ephemeral(true),
+                    )
+                    .await;
             }
         }
     }

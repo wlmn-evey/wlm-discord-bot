@@ -8,7 +8,7 @@ use serenity::model::id::{ChannelId, GuildId, UserId};
 use crate::api::auth::{AdminAuth, ApiError, ModeratorAuth, StaffAuth, StaffSession};
 use crate::bot::suggestions::{
     cleanup_suggestion_discord_messages, notify_author_suggestion_updated,
-    post_suggestion_hub_panel, suggestion_board_url, sync_suggestion_board_post,
+    post_suggestion_hub_panel, suggestion_board_url, sync_suggestion_board_post_with_status,
     sync_suggestion_mod_alert,
 };
 use crate::db;
@@ -79,6 +79,8 @@ pub struct StaffSuggestionDto {
     pub moderated_by_name: Option<String>,
     pub status_updated_by_name: Option<String>,
     pub board_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board_synced: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -142,13 +144,25 @@ async fn enrich_suggestion(
     state: &AppState,
     guild_id: u64,
     mut row: SuggestionRow,
-    can_view_internal_note: bool,
+    can_moderate: bool,
 ) -> StaffSuggestionDto {
-    if !can_view_internal_note {
+    let (author_name, author_in_guild) = if !can_moderate && !row.show_author_name {
+        row.author_id = 0;
+        ("Anonymous".to_string(), false)
+    } else {
+        resolve_member_info(state, guild_id, row.author_id).await
+    };
+    if !can_moderate {
         row.internal_note = None;
+        row.mod_alert_channel_id = None;
+        row.mod_alert_message_id = None;
     }
-    let (author_name, author_in_guild) = resolve_member_info(state, guild_id, row.author_id).await;
-    let moderated_by_name = resolve_opt_member_name(state, guild_id, row.moderated_by).await;
+    let moderated_by_name = if can_moderate {
+        resolve_opt_member_name(state, guild_id, row.moderated_by).await
+    } else {
+        row.moderated_by = None;
+        None
+    };
     let status_updated_by_name =
         resolve_opt_member_name(state, guild_id, row.status_updated_by).await;
     let board_url = suggestion_board_url(guild_id, &row);
@@ -159,6 +173,7 @@ async fn enrich_suggestion(
         moderated_by_name,
         status_updated_by_name,
         board_url,
+        board_synced: None,
     }
 }
 
@@ -230,7 +245,13 @@ pub async fn action_setup_suggestion_panel(
     let target_cid = parse_optional_snowflake(Some(&payload.channel_id), "channel_id")?
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Please select a target channel."))?;
 
-    let channel_label = if let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) {
+    let channel_label = {
+        let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) else {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Guild cache is not ready yet. Please try again in a moment.",
+            ));
+        };
         let cid = ChannelId::new(target_cid);
         let Some(ch) = guild.viewable_channels.get(&cid) else {
             return Err(ApiError::new(
@@ -245,16 +266,22 @@ pub async fn action_setup_suggestion_panel(
             ));
         }
         format!("#{}", ch.base.name)
-    } else {
-        format!("<#{target_cid}>")
     };
 
     let msg = post_suggestion_hub_panel(&handle.http, &state, guild_id, ChannelId::new(target_cid))
         .await
         .map_err(|err| {
+            tracing::warn!(
+                guild_id,
+                channel_id = target_cid,
+                error = %err,
+                "Failed to post Suggestion Box panel"
+            );
             ApiError::new(
                 StatusCode::BAD_GATEWAY,
-                format!("Failed to post Suggestion Box panel in {channel_label}: {err}"),
+                format!(
+                    "Failed to post Suggestion Box panel in {channel_label}. Please verify the bot has View Channel and Send Messages permissions there."
+                ),
             )
         })?;
 
@@ -289,15 +316,24 @@ pub async fn list_suggestions(
     let sort = SuggestionSort::from_str_opt(query.sort.as_deref());
     let can_mod = staff.capabilities.can_moderate();
 
-    let counts = suggestions::count_by_status(&state.pool, guild_id)
+    let mut counts = suggestions::count_by_status(&state.pool, guild_id)
         .await
         .map_err(map_suggestion_error)?;
+    if !can_mod {
+        counts.pending = 0;
+        counts.rejected = 0;
+        counts.total = counts.open
+            + counts.under_review
+            + counts.planned
+            + counts.implemented
+            + counts.declined;
+    }
     let (rows, total) = suggestions::list_suggestions(
         &state.pool,
         guild_id,
         &SuggestionFilter {
             status: query.status.as_deref(),
-            public_only: false,
+            public_only: !can_mod,
             category: query.category.as_deref(),
             author_id: None,
             search: query.q.as_deref(),
@@ -329,12 +365,19 @@ pub async fn get_suggestion_detail(
     Path(id): Path<i64>,
 ) -> Result<Json<StaffSuggestionDto>, ApiError> {
     let guild_id = require_guild_id(&state)?;
+    let can_mod = staff.capabilities.can_moderate();
     let row = suggestions::get_suggestion(&state.pool, guild_id, id)
         .await
         .map_err(map_suggestion_error)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Suggestion not found."))?;
+    if !can_mod && !suggestions::is_public_status(&row.status) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Suggestion not found.",
+        ));
+    }
     Ok(Json(
-        enrich_suggestion(&state, guild_id, row, staff.capabilities.can_moderate()).await,
+        enrich_suggestion(&state, guild_id, row, can_mod).await,
     ))
 }
 
@@ -358,13 +401,19 @@ pub async fn moderate_suggestion(
     .await
     .map_err(map_suggestion_error)?;
 
-    let final_row = if let Some(handle) = state.discord_handle().await {
-        let synced = if payload.approve {
-            sync_suggestion_board_post(&handle.http, Some(&handle.cache), &state, guild_id, id)
-                .await
-                .unwrap_or(updated)
+    let (final_row, board_synced) = if let Some(handle) = state.discord_handle().await {
+        let (synced, board_ok) = if payload.approve {
+            let (row_opt, ok) = sync_suggestion_board_post_with_status(
+                &handle.http,
+                Some(&handle.cache),
+                &state,
+                guild_id,
+                id,
+            )
+            .await;
+            (row_opt.unwrap_or(updated), ok)
         } else {
-            updated
+            (updated, true)
         };
         sync_suggestion_mod_alert(
             &handle.http,
@@ -374,7 +423,7 @@ pub async fn moderate_suggestion(
             &staff.display_name,
         )
         .await;
-        notify_author_suggestion_updated(
+        let _ = notify_author_suggestion_updated(
             &handle.http,
             guild_id,
             &synced,
@@ -385,9 +434,9 @@ pub async fn moderate_suggestion(
             },
         )
         .await;
-        synced
+        (synced, board_ok)
     } else {
-        updated
+        (updated, !payload.approve)
     };
 
     let _ = db::moderation::record_action(
@@ -401,8 +450,8 @@ pub async fn moderate_suggestion(
         Some(final_row.author_id as u64),
         final_row.board_channel_id.map(|v| v as u64),
         actor_id,
-        payload
-            .reason
+        final_row
+            .staff_response
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(if payload.approve {
@@ -413,9 +462,9 @@ pub async fn moderate_suggestion(
     )
     .await;
 
-    Ok(Json(
-        enrich_suggestion(&state, guild_id, final_row, true).await,
-    ))
+    let mut dto = enrich_suggestion(&state, guild_id, final_row, true).await;
+    dto.board_synced = Some(board_synced);
+    Ok(Json(dto))
 }
 
 pub async fn update_suggestion_status(
@@ -442,11 +491,16 @@ pub async fn update_suggestion_status(
     .await
     .map_err(map_suggestion_error)?;
 
-    let final_row = if let Some(handle) = state.discord_handle().await {
-        let synced =
-            sync_suggestion_board_post(&handle.http, Some(&handle.cache), &state, guild_id, id)
-                .await
-                .unwrap_or(updated);
+    let (final_row, board_synced) = if let Some(handle) = state.discord_handle().await {
+        let (row_opt, ok) = sync_suggestion_board_post_with_status(
+            &handle.http,
+            Some(&handle.cache),
+            &state,
+            guild_id,
+            id,
+        )
+        .await;
+        let synced = row_opt.unwrap_or(updated);
         sync_suggestion_mod_alert(
             &handle.http,
             Some(&handle.cache),
@@ -456,12 +510,13 @@ pub async fn update_suggestion_status(
         )
         .await;
         if payload.notify_author {
-            notify_author_suggestion_updated(&handle.http, guild_id, &synced, "status_updated")
-                .await;
+            let _ =
+                notify_author_suggestion_updated(&handle.http, guild_id, &synced, "status_updated")
+                    .await;
         }
-        synced
+        (synced, ok)
     } else {
-        updated
+        (updated, false)
     };
 
     let _ = db::moderation::record_action(
@@ -478,9 +533,9 @@ pub async fn update_suggestion_status(
     )
     .await;
 
-    Ok(Json(
-        enrich_suggestion(&state, guild_id, final_row, true).await,
-    ))
+    let mut dto = enrich_suggestion(&state, guild_id, final_row, true).await;
+    dto.board_synced = Some(board_synced);
+    Ok(Json(dto))
 }
 
 pub async fn update_suggestion_note(
