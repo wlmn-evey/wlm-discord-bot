@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Bars3Icon, ComputerDesktopIcon } from '@heroicons/react/24/outline';
+import { BrandBadge } from './BrandLogo';
 import MySessionsModal from './MySessionsModal';
 
 function roleBadges(capabilities) {
@@ -34,6 +35,7 @@ function Header({ status, user, onLogout, onSignedOutEverywhere, onOpenMenu }) {
           >
             <Bars3Icon className="h-6 w-6" />
           </button>
+          <BrandBadge size="sm" className="md:hidden" />
           <h1 className="text-lg md:text-xl font-semibold truncate">WLM Staff Dashboard</h1>
           <span
             className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium shrink-0 ${

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircleIcon, ShieldCheckIcon, InformationCircleIcon } from '@heroicons/react/24/outline';
+import { BrandBadge } from '../components/BrandLogo';
 import { apiFetch } from '../api';
 
 export default function PublicPrivacyRequest() {
@@ -75,6 +76,15 @@ export default function PublicPrivacyRequest() {
   return (
     <div className="min-h-screen bg-gray-900 text-gray-100 py-10 px-4 sm:px-6">
       <div className="max-w-2xl mx-auto space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-1 border-b border-gray-800">
+          <Link to="/" className="inline-flex items-center gap-2.5 text-white hover:text-indigo-200 transition">
+            <BrandBadge size="sm" />
+            <span className="text-sm font-semibold tracking-tight">Wanna Learn More Network</span>
+          </Link>
+          <Link to="/" className="text-sm text-gray-400 hover:text-gray-200">
+            Staff Dashboard
+          </Link>
+        </div>
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
           <Link to="/legal/privacy" className="text-indigo-300 hover:text-indigo-200">
             Read Privacy Policy
@@ -82,9 +92,6 @@ export default function PublicPrivacyRequest() {
           <div className="flex items-center gap-4">
             <Link to="/privacy" className="text-indigo-300 hover:text-indigo-200">
               Sign In for Instant Self-Service
-            </Link>
-            <Link to="/" className="text-gray-400 hover:text-gray-200">
-              Staff Dashboard
             </Link>
           </div>
         </div>

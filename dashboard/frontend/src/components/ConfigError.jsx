@@ -1,10 +1,12 @@
 import React from 'react';
 import { ExclamationTriangleIcon } from '@heroicons/react/24/solid';
+import BrandLogo from './BrandLogo';
 
 function ConfigError({ missingKeys, onRetry }) {
   return (
     <div className="min-h-screen bg-gray-900 flex flex-col items-center justify-center text-white p-4">
       <div className="bg-gray-800 border border-red-500/80 rounded-xl shadow-xl p-8 max-w-2xl w-full">
+        <BrandLogo className="h-14 w-auto mb-5" />
         <div className="flex items-center mb-5">
           <ExclamationTriangleIcon className="h-11 w-11 text-red-400 mr-4 shrink-0" />
           <div>

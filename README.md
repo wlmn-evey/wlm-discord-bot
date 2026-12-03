@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="dashboard/frontend/public/wlmn-logo-white.png" />
+    <source media="(prefers-color-scheme: light)" srcset="dashboard/frontend/public/wlmn-logo-dark.png" />
+    <img alt="Wanna Learn More Network" src="dashboard/frontend/public/wlmn-logo-dark.png" width="320" />
+  </picture>
+</p>
+
 # WLM Network Discord Bot & Staff Dashboard
 
 A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn More Network**, powered by `poise` / `serenity`, `axum`, `sqlx` (async PostgreSQL with Rustls TLS), and a React + Vite + Tailwind CSS v4 frontend.
