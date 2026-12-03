@@ -242,6 +242,8 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
         toast.success(`Softbanned ${displayName}${res.dm_sent ? ' (DM sent)' : ''}.`);
       } else if (res.temp_ban_expires_at) {
         toast.success(`Temporarily banned ${displayName}${res.dm_sent ? ' (DM sent)' : ''}.`);
+      } else if (res.temp_ban_warning) {
+        toast.warning(res.temp_ban_warning);
       } else {
         toast.success(`Banned ${displayName}${res.dm_sent ? ' (DM sent)' : ''}.`);
       }

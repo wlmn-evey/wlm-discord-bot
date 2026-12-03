@@ -147,11 +147,17 @@ export default function SuggestionBox({ user }) {
         method: 'POST',
         body: JSON.stringify({ approve, reason }),
       });
-      toast.success(
-        approve
-          ? `Approved Suggestion #${item.id} and published to the board.`
-          : `Rejected Suggestion #${item.id} and notified author.`
-      );
+      if (approve && updated?.board_synced === false) {
+        toast.warning(
+          `Approved Suggestion #${item.id}, but syncing to the Discord board failed. Check the bot connection and board channel.`
+        );
+      } else {
+        toast.success(
+          approve
+            ? `Approved Suggestion #${item.id} and published to the board.`
+            : `Rejected Suggestion #${item.id} and notified author.`
+        );
+      }
       setRejectTarget(null);
       if (detailItem?.id === item.id) setDetailItem(updated);
       await Promise.all([loadPending(), loadList()]);
@@ -169,7 +175,13 @@ export default function SuggestionBox({ user }) {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      toast.success(`Updated Suggestion #${id} and synced to Discord.`);
+      if (updated?.board_synced === false) {
+        toast.warning(
+          `Updated Suggestion #${id}, but syncing to the Discord board failed. Check the bot connection and board channel.`
+        );
+      } else {
+        toast.success(`Updated Suggestion #${id} and synced to Discord.`);
+      }
       setDetailItem(updated);
       await Promise.all([loadPending(), loadList()]);
     } catch (err) {

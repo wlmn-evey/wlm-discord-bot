@@ -112,7 +112,11 @@ function CommunityQa({ user }) {
         limit: String(PAGE_SIZE),
         offset: String(offset),
       });
-      if (statusFilter) params.set('status', statusFilter);
+      const effectiveStatus =
+        !canModerate && (statusFilter === 'pending' || statusFilter === 'rejected')
+          ? ''
+          : statusFilter;
+      if (effectiveStatus) params.set('status', effectiveStatus);
       if (categoryFilter) params.set('category_id', categoryFilter);
       if (tagFilter && !searchText.trim()) params.set('tag_id', tagFilter);
       if (searchText.trim()) params.set('q', searchText.trim());
@@ -131,7 +135,7 @@ function CommunityQa({ user }) {
     } finally {
       setQuestionsLoading(false);
     }
-  }, [statusFilter, categoryFilter, tagFilter, searchText, offset]);
+  }, [canModerate, statusFilter, categoryFilter, tagFilter, searchText, offset]);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -851,9 +855,9 @@ function CommunityQa({ user }) {
                 className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
               >
                 <option value="">All Statuses</option>
-                <option value="pending">Pending</option>
+                {canModerate && <option value="pending">Pending</option>}
                 <option value="approved">Approved</option>
-                <option value="rejected">Rejected</option>
+                {canModerate && <option value="rejected">Rejected</option>}
                 <option value="closed">Closed</option>
               </select>
 

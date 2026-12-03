@@ -282,6 +282,54 @@ pub async fn on_message_update(ctx: &serenity::Context, msg: &Message, state: &A
     evaluate_and_enforce_message(ctx, msg, state, true).await
 }
 
+/// Pure guild-resolution guard ensuring private DMs (`msg_guild_id == None`) are never
+/// evaluated as guild messages by Automod.
+fn resolve_automod_guild_id_from_parts(
+    msg_guild_id: Option<GuildId>,
+    configured_guild_id: Option<u64>,
+    is_edit: bool,
+    has_member_payload: bool,
+    channel_in_configured_guild: bool,
+) -> Option<GuildId> {
+    let cfg_gid = configured_guild_id?;
+    match msg_guild_id {
+        Some(gid) if gid.get() == cfg_gid => Some(gid),
+        Some(_) => None,
+        // Discord always sets `guild_id` on guild MESSAGE_CREATE and omits it on DMs.
+        None if !is_edit => None,
+        // Partial MESSAGE_UPDATE payloads may omit `guild_id`; only accept when `msg.member`
+        // or the guild cache confirms the channel belongs to the configured guild.
+        None if has_member_payload || channel_in_configured_guild => Some(GuildId::new(cfg_gid)),
+        None => None,
+    }
+}
+
+fn resolve_automod_guild_id(
+    ctx: &serenity::Context,
+    msg: &Message,
+    state: &AppState,
+    is_edit: bool,
+) -> Option<GuildId> {
+    let channel_in_configured_guild = if is_edit && msg.guild_id.is_none() {
+        state.config.guild_id.is_some_and(|cfg_gid| {
+            ctx.cache.guild(GuildId::new(cfg_gid)).is_some_and(|g| {
+                g.viewable_channels
+                    .contains_key(&serenity::ChannelId::new(msg.channel_id.get()))
+                    || g.threads.iter().any(|t| t.id.get() == msg.channel_id.get())
+            })
+        })
+    } else {
+        false
+    };
+    resolve_automod_guild_id_from_parts(
+        msg.guild_id,
+        state.config.guild_id,
+        is_edit,
+        msg.member.is_some(),
+        channel_in_configured_guild,
+    )
+}
+
 async fn evaluate_and_enforce_message(
     ctx: &serenity::Context,
     msg: &Message,
@@ -291,15 +339,9 @@ async fn evaluate_and_enforce_message(
     if msg.author.bot() {
         return false;
     }
-    let Some(guild_id) = msg
-        .guild_id
-        .or_else(|| state.config.guild_id.map(GuildId::new))
-    else {
+    let Some(guild_id) = resolve_automod_guild_id(ctx, msg, state, is_edit) else {
         return false;
     };
-    if state.config.guild_id != Some(guild_id.get()) {
-        return false;
-    }
 
     let gid = guild_id.get();
     let uid = msg.author.id.get();
@@ -1230,4 +1272,67 @@ pub fn spawn_raid_mode_expiry_task(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dm_messages_and_dm_edits_are_never_evaluated_by_automod() {
+        let cfg = Some(123_456_789_u64);
+        let other = Some(GuildId::new(999_999_999));
+
+        // Incoming DM (`guild_id == None`, `is_edit == false`) is always ignored.
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, false, false, false),
+            None
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, false, true, true),
+            None
+        );
+
+        // Edited DM (`guild_id == None`, `is_edit == true`, no member, channel not in guild) is ignored.
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, true, false, false),
+            None
+        );
+
+        // Edited guild message with omitted `guild_id` is accepted when member or guild channel cache matches.
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, true, true, false),
+            Some(GuildId::new(123_456_789))
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(None, cfg, true, false, true),
+            Some(GuildId::new(123_456_789))
+        );
+
+        // Regular guild message matches configured guild and ignores other guilds / unconfigured bot.
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(
+                Some(GuildId::new(123_456_789)),
+                cfg,
+                false,
+                false,
+                false
+            ),
+            Some(GuildId::new(123_456_789))
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(other, cfg, false, true, true),
+            None
+        );
+        assert_eq!(
+            resolve_automod_guild_id_from_parts(
+                Some(GuildId::new(123_456_789)),
+                None,
+                false,
+                true,
+                true
+            ),
+            None
+        );
+    }
 }

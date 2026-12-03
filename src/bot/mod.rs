@@ -599,7 +599,7 @@ async fn handle_event(
             }
         }
         FullEvent::Message { new_message, .. } => {
-            if is_ask_mod_private_thread(ctx, state, new_message).await {
+            if is_ask_mod_private_thread(ctx, state, new_message, false).await {
                 ask_mod::on_thread_message(ctx, new_message, state).await;
                 return Ok(());
             }
@@ -615,7 +615,7 @@ async fn handle_event(
             ask_mod::on_thread_message(ctx, new_message, state).await;
         }
         FullEvent::MessageUpdate { event, .. } => {
-            if is_ask_mod_private_thread(ctx, state, &event.message).await {
+            if is_ask_mod_private_thread(ctx, state, &event.message, true).await {
                 ask_mod::on_thread_message_update(ctx, &event.message, state).await;
                 return Ok(());
             }
@@ -678,12 +678,16 @@ async fn handle_event(
 }
 
 /// Returns `true` when `msg` was posted inside a tracked `/ask-a-mod` private thread,
-/// skipping regular top-level guild channels via cache with zero DB queries.
+/// skipping DMs and regular top-level guild channels via cache with zero DB queries.
 async fn is_ask_mod_private_thread(
     ctx: &serenity::Context,
     state: &AppState,
     msg: &serenity::Message,
+    is_edit: bool,
 ) -> bool {
+    if !is_edit && msg.guild_id.is_none() {
+        return false;
+    }
     let Some(gid) = msg.guild_id.map(|g| g.get()).or(state.config.guild_id) else {
         return false;
     };
