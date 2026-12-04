@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -8,11 +8,13 @@ import {
   UserCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, guildPath } from '../api';
+import { apiFetch, guildPath, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import { actionBadgeClasses, formatNumber, humanizeAction, roleColorHex } from '../utils/format';
+import { handleRovingKeyDown } from '../utils/a11y';
 import TimeDisplay from './TimeDisplay';
 import ConfirmDialog from './ConfirmDialog';
 import { SkeletonLine } from './Skeleton';
@@ -48,54 +50,57 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
   const [deletingNote, setDeletingNote] = useState(false);
   const [resolvingWarnId, setResolvingWarnId] = useState(null);
   const drawerRef = useRef(null);
+  const tabRefs = useRef([]);
+  const tabPrefix = useId();
+  const dossierGuard = useAbortableRequest();
 
   const canModerate = Boolean(
     user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
   );
 
   const loadDossier = useCallback(
-    async (userId, { silent = false, isCancelled = () => false } = {}) => {
+    async (userId, { silent = false } = {}) => {
       if (!userId || !canModerate) return;
+      const { signal, isCurrent } = dossierGuard.begin();
       try {
         if (!silent) {
           setLoading(true);
           setError(null);
         }
-        const data = await apiFetch(`/api/members/${encodeURIComponent(userId)}`);
-        if (!isCancelled()) {
-          setDossier(data);
-          setError(null);
-        }
+        const data = await apiFetch(`/api/members/${encodeURIComponent(userId)}`, { signal });
+        if (!isCurrent()) return;
+        setDossier(data);
+        setError(null);
       } catch (err) {
-        if (!isCancelled()) {
-          if (silent) {
-            toast.error(`Couldn't refresh dossier: ${err.message}`);
-          } else {
-            setError(err.message);
-          }
+        if (isAbortError(err) || !isCurrent()) return;
+        if (silent) {
+          toast.error(`Couldn't refresh dossier: ${err.message}`);
+        } else {
+          setError(err.message);
         }
       } finally {
-        if (!isCancelled() && !silent) {
+        if (isCurrent() && !silent) {
           setLoading(false);
         }
       }
     },
-    [canModerate, toast]
+    [canModerate, toast, dossierGuard]
   );
 
   useEffect(() => {
-    let cancelled = false;
     setActiveTab('overview');
     setNoteText('');
     setDossier(null);
     setError(null);
     if (target?.userId && canModerate) {
-      loadDossier(target.userId, { isCancelled: () => cancelled });
+      loadDossier(target.userId);
+    } else {
+      dossierGuard.abort();
     }
     return () => {
-      cancelled = true;
+      dossierGuard.abort();
     };
-  }, [target?.userId, canModerate, loadDossier]);
+  }, [target?.userId, canModerate, loadDossier, dossierGuard]);
 
   const isOpen = Boolean(target && canModerate);
   useFocusTrap(drawerRef, isOpen);
@@ -247,10 +252,10 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                   <button
                     type="button"
                     onClick={closeDossier}
-                    className="wlm-pressable text-ink-muted hover:text-ink p-1.5 rounded-lg hover:bg-hover"
+                    className="wlm-pressable inline-flex items-center justify-center min-h-[40px] min-w-[40px] text-ink-muted hover:text-ink p-2 rounded-lg hover:bg-hover"
                     aria-label="Close member dossier"
                   >
-                    <XMarkIcon className="h-5 w-5" />
+                    <XMarkIcon className="h-5 w-5" aria-hidden="true" />
                   </button>
                 </div>
 
@@ -261,14 +266,29 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                     role="tablist"
                     aria-label="Dossier sections"
                   >
-                    {DOSSIER_TABS.map((t) => {
+                    {DOSSIER_TABS.map((t, idx) => {
                       const selected = activeTab === t.id;
                       return (
                         <button
                           key={t.id}
+                          id={`${tabPrefix}-tab-${t.id}`}
+                          ref={(el) => {
+                            tabRefs.current[idx] = el;
+                          }}
                           type="button"
                           role="tab"
                           aria-selected={selected}
+                          aria-controls={`${tabPrefix}-panel-${t.id}`}
+                          tabIndex={selected ? 0 : -1}
+                          onKeyDown={(e) =>
+                            handleRovingKeyDown(
+                              e,
+                              DOSSIER_TABS,
+                              idx,
+                              (next) => setActiveTab(next.id),
+                              tabRefs
+                            )
+                          }
                           onClick={() => setActiveTab(t.id)}
                           className={`relative px-2 py-1.5 rounded-lg text-xs font-semibold truncate transition-colors ${
                             selected ? 'text-on-accent' : 'text-ink-secondary hover:text-ink'
@@ -317,6 +337,9 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                 ) : dossier ? (
                   <motion.div
                     key={activeTab}
+                    id={`${tabPrefix}-panel-${activeTab}`}
+                    role="tabpanel"
+                    aria-labelledby={`${tabPrefix}-tab-${activeTab}`}
                     initial={{ opacity: 0, y: 6 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}

@@ -69,7 +69,7 @@ export default function QaTaxonomyTab({
                 value={catName}
                 onChange={(e) => setCatName(e.target.value)}
                 placeholder="Category name (e.g. Pronouns & Language)"
-                className="sm:col-span-2 rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="sm:col-span-2 rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
               />
               <input
                 type="number"
@@ -77,7 +77,7 @@ export default function QaTaxonomyTab({
                 onChange={(e) => setCatOrder(e.target.value)}
                 placeholder="Order"
                 title="Display order (lower first)"
-                className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white focus-visible:ring-2 focus-visible:ring-accent"
               />
             </div>
             <div className="flex flex-wrap gap-2">
@@ -87,14 +87,14 @@ export default function QaTaxonomyTab({
                 value={catDesc}
                 onChange={(e) => setCatDesc(e.target.value)}
                 placeholder="Short description shown in Discord dropdown (optional)"
-                className="flex-1 min-w-[200px] rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="flex-1 min-w-[200px] rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
               />
               {(forumChannels || []).length > 0 && (
                 <select
                   value={catForumId}
                   onChange={(e) => setCatForumId(e.target.value)}
                   title="Optional Discord Forum override for this category"
-                  className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   <option value="">Default Q&amp;A Forum</option>
                   {(forumChannels || []).map((ch) => (
@@ -223,7 +223,7 @@ export default function QaTaxonomyTab({
               value={tagName}
               onChange={(e) => setTagName(e.target.value)}
               placeholder="New tag name (e.g. workplace, family, healthcare)"
-              className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
             />
             <button
               type="submit"

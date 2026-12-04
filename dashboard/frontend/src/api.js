@@ -1,3 +1,23 @@
+export class ApiError extends Error {
+  constructor(message, { status = null, code = null } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isAbortError(err) {
+  return Boolean(
+    err &&
+      (err.name === 'AbortError' ||
+        err.code === 'ABORT_ERR' ||
+        (typeof DOMException !== 'undefined' &&
+          err instanceof DOMException &&
+          err.name === 'AbortError'))
+  );
+}
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 let unauthorizedHandler = null;
@@ -208,10 +228,7 @@ export async function apiFetch(path, options = {}) {
     if (response.status === 401 && !suppressUnauthorized && unauthorizedHandler) {
       unauthorizedHandler(detail, code);
     }
-    const err = new Error(detail);
-    err.status = response.status;
-    err.code = code;
-    throw err;
+    throw new ApiError(detail, { status: response.status, code });
   }
 
   if (response.status === 204) {
@@ -231,6 +248,7 @@ export async function apiDownload(path, options = {}) {
     suppressUnauthorized = false,
     guildId,
     skipGuildScope = false,
+    signal,
   } = options;
 
   const { resolvedPath, headerGuildId } = resolveApiPath(path, { guildId, skipGuildScope });
@@ -238,6 +256,7 @@ export async function apiDownload(path, options = {}) {
   const response = await fetch(apiUrl(resolvedPath), {
     method,
     credentials: 'include',
+    signal,
     headers: {
       'X-Requested-With': 'fetch',
       ...(headerGuildId ? { 'X-WLM-Guild-Id': headerGuildId } : {}),
@@ -250,10 +269,7 @@ export async function apiDownload(path, options = {}) {
     if (response.status === 401 && !suppressUnauthorized && unauthorizedHandler) {
       unauthorizedHandler(detail, code);
     }
-    const err = new Error(detail);
-    err.status = response.status;
-    err.code = code;
-    throw err;
+    throw new ApiError(detail, { status: response.status, code });
   }
 
   const disposition = response.headers.get('Content-Disposition') || '';

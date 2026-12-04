@@ -206,7 +206,7 @@ export default function ChannelAccessMatrix({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Filter channels or categories..."
-              className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus:outline-none"
+              className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent"
             />
           </div>
 

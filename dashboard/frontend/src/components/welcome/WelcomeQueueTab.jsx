@@ -121,8 +121,8 @@ export default function WelcomeQueueTab({
     }
   };
 
-  const handleRevertEngaged = async (userId, displayName, targetGuildId = null) => {
-    const scopedGuildId = targetGuildId || selectedGuildId || user?.guild_id || null;
+  const handleRevertEngaged = async (userId, displayName, originGuildId = null) => {
+    const scopedGuildId = originGuildId || selectedGuildId || getActiveGuildId() || user?.guild_id || null;
     try {
       setBusyUserId(userId);
       await apiFetch(`/api/welcome-wagon/queue/${encodeURIComponent(userId)}/revert`, {
@@ -141,16 +141,16 @@ export default function WelcomeQueueTab({
   };
 
   const handleEngage = async (item) => {
-    const capturedGuildId = selectedGuildId || user?.guild_id || null;
+    const originGuildId = selectedGuildId || getActiveGuildId() || user?.guild_id || null;
     try {
       setBusyUserId(item.user_id);
       await apiFetch(`/api/welcome-wagon/queue/${encodeURIComponent(item.user_id)}/engage`, {
         method: 'POST',
-        ...(capturedGuildId ? { guildId: capturedGuildId } : {}),
+        ...(originGuildId ? { guildId: originGuildId } : {}),
       });
       toast.success(`Marked ${item.display_name} as engaged.`, 8500, {
         label: 'Undo',
-        onClick: () => handleRevertEngaged(item.user_id, item.display_name, capturedGuildId),
+        onClick: () => handleRevertEngaged(item.user_id, item.display_name, originGuildId),
       });
       await onRefresh();
     } catch (err) {

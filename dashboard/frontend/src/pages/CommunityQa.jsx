@@ -5,7 +5,8 @@ import {
   MagnifyingGlassIcon,
   XCircleIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
@@ -66,25 +67,39 @@ function CommunityQa({ user }) {
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [syncingForumReplies, setSyncingForumReplies] = useState(false);
+  const taxonomyGuard = useAbortableRequest();
+  const pendingGuard = useAbortableRequest();
+  const questionsGuard = useAbortableRequest();
+  const detailGuard = useAbortableRequest();
 
   const loadTaxonomyAndSettings = useCallback(async () => {
-    const [catRes, tagRes, cfgRes] = await Promise.all([
-      apiFetch('/api/qa/categories'),
-      apiFetch('/api/qa/tags'),
-      apiFetch('/api/qa/settings'),
-    ]);
-    setCategories(catRes.categories || []);
-    setTags(tagRes.tags || []);
-    setSettings(cfgRes);
-  }, []);
+    const { signal, isCurrent } = taxonomyGuard.begin();
+    try {
+      const [catRes, tagRes, cfgRes] = await Promise.all([
+        apiFetch('/api/qa/categories', { signal }),
+        apiFetch('/api/qa/tags', { signal }),
+        apiFetch('/api/qa/settings', { signal }),
+      ]);
+      if (!isCurrent()) return;
+      setCategories(catRes.categories || []);
+      setTags(tagRes.tags || []);
+      setSettings(cfgRes);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      throw err;
+    }
+  }, [taxonomyGuard]);
 
   const loadPending = useCallback(async () => {
     if (!canModerate) return;
+    const { signal, isCurrent } = pendingGuard.begin();
     setPendingLoading(true);
     try {
       const res = await apiFetch(
-        `/api/qa/pending?limit=${PENDING_PAGE_SIZE}&offset=${pendingOffset}`
+        `/api/qa/pending?limit=${PENDING_PAGE_SIZE}&offset=${pendingOffset}`,
+        { signal }
       );
+      if (!isCurrent()) return;
       const maxTotal = Math.max(
         res.questions_total ?? res.counts?.pending_questions ?? 0,
         res.answers_total ?? res.counts?.pending_answers ?? 0
@@ -98,14 +113,16 @@ function CommunityQa({ user }) {
       setPendingData(res);
       setPendingError(null);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setPendingError(err.message || 'Failed to load pending Q&A queue.');
       throw err;
     } finally {
-      setPendingLoading(false);
+      if (isCurrent()) setPendingLoading(false);
     }
-  }, [canModerate, pendingOffset]);
+  }, [canModerate, pendingOffset, pendingGuard]);
 
   const loadQuestions = useCallback(async () => {
+    const { signal, isCurrent } = questionsGuard.begin();
     setQuestionsLoading(true);
     try {
       const params = new URLSearchParams({
@@ -120,7 +137,8 @@ function CommunityQa({ user }) {
       if (categoryFilter) params.set('category_id', categoryFilter);
       if (tagFilter && !searchText.trim()) params.set('tag_id', tagFilter);
       if (searchText.trim()) params.set('q', searchText.trim());
-      const res = await apiFetch(`/api/qa/questions?${params.toString()}`);
+      const res = await apiFetch(`/api/qa/questions?${params.toString()}`, { signal });
+      if (!isCurrent()) return;
       const total = res.total ?? 0;
       if (offset > 0 && offset >= total) {
         const clamped = total > 0 ? Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE : 0;
@@ -130,12 +148,13 @@ function CommunityQa({ user }) {
       setQuestionsData(res);
       setQuestionsError(null);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setQuestionsError(err.message || 'Failed to load Q&A questions.');
       throw err;
     } finally {
-      setQuestionsLoading(false);
+      if (isCurrent()) setQuestionsLoading(false);
     }
-  }, [canModerate, statusFilter, categoryFilter, tagFilter, searchText, offset]);
+  }, [canModerate, statusFilter, categoryFilter, tagFilter, searchText, offset, questionsGuard]);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
@@ -146,46 +165,54 @@ function CommunityQa({ user }) {
         loadQuestions(),
       ]);
     } catch (err) {
-      toast.error(err.message || 'Failed to load Community Q&A data.');
+      if (!isAbortError(err)) {
+        toast.error(err.message || 'Failed to load Community Q&A data.');
+      }
     } finally {
       setRefreshing(false);
     }
   }, [loadTaxonomyAndSettings, loadPending, loadQuestions, toast]);
 
   useEffect(() => {
-    loadTaxonomyAndSettings().catch((err) =>
-      toast.error(err.message || 'Failed to load Q&A taxonomy.')
-    );
+    loadTaxonomyAndSettings().catch((err) => {
+      if (!isAbortError(err)) toast.error(err.message || 'Failed to load Q&A taxonomy.');
+    });
   }, [loadTaxonomyAndSettings, toast]);
 
   useEffect(() => {
-    loadPending().catch((err) =>
-      toast.error(err.message || 'Failed to load pending Q&A queue.')
-    );
+    loadPending().catch((err) => {
+      if (!isAbortError(err)) toast.error(err.message || 'Failed to load pending Q&A queue.');
+    });
   }, [loadPending, toast]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      loadQuestions().catch((err) =>
-        toast.error(err.message || 'Failed to load Q&A questions.')
-      );
+      loadQuestions().catch((err) => {
+        if (!isAbortError(err)) toast.error(err.message || 'Failed to load Q&A questions.');
+      });
     }, 180);
-    return () => clearTimeout(timer);
-  }, [loadQuestions, toast]);
+    return () => {
+      clearTimeout(timer);
+      questionsGuard.abort();
+    };
+  }, [loadQuestions, toast, questionsGuard]);
 
   const openQuestionDetail = useCallback(
     async (questionId) => {
+      const { signal, isCurrent } = detailGuard.begin();
       setDetailLoading(true);
       try {
-        const res = await apiFetch(`/api/qa/questions/${questionId}`);
+        const res = await apiFetch(`/api/qa/questions/${questionId}`, { signal });
+        if (!isCurrent()) return;
         setDetailData(res);
       } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         toast.error(err.message || 'Failed to load question details.');
       } finally {
-        setDetailLoading(false);
+        if (isCurrent()) setDetailLoading(false);
       }
     },
-    [toast]
+    [toast, detailGuard]
   );
 
   const handleModerateQuestion = async (question, status, reason = null) => {
@@ -842,7 +869,7 @@ function CommunityQa({ user }) {
                     setOffset(0);
                   }}
                   placeholder="Full-text search titles and details…"
-                  className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
                 />
               </div>
 

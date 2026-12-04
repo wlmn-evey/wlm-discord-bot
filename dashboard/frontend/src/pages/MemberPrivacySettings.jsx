@@ -360,29 +360,29 @@ export default function MemberPrivacySettings() {
           onSelectGuild={handleSelectGuild}
         />
 
-        <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
+        <div className="wlm-surface p-6 sm:p-8 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3.5">
-              <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
-                <ShieldCheckIcon className="h-7 w-7" />
+              <div className="p-3 rounded-xl bg-accent-soft border border-accent-border text-accent-ink">
+                <ShieldCheckIcon className="h-7 w-7" aria-hidden="true" />
               </div>
               <div>
-                <h1 className="text-2xl font-bold text-white">Your Privacy Settings</h1>
-                <p className="text-sm text-gray-400">
+                <h1 className="font-display text-2xl font-bold text-ink">Your Privacy Settings</h1>
+                <p className="text-sm text-ink-muted">
                   Manage feature opt-outs, consents, data exports, and personal data deletion.
                 </p>
               </div>
             </div>
             {member && (
               <div className="flex items-center gap-3">
-                <span className="text-sm text-gray-300">
+                <span className="text-sm text-ink-secondary">
                   Signed in as{' '}
-                  <strong className="text-white">{member.display_name || member.username}</strong>
+                  <strong className="text-ink">{member.display_name || member.username}</strong>
                 </span>
                 <button
                   type="button"
                   onClick={handleSignOut}
-                  className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-1.5 text-xs font-semibold text-gray-100 transition"
+                  className="wlm-pressable rounded-lg bg-inset hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink transition-colors"
                 >
                   Sign Out
                 </button>
@@ -391,21 +391,24 @@ export default function MemberPrivacySettings() {
           </div>
 
           {authErrorParam && !member && (
-            <div className="p-3.5 rounded-xl bg-amber-900/40 border border-amber-600/60 text-amber-200 text-sm">
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm"
+            >
               {AUTH_ERROR_MESSAGES[authErrorParam] ||
                 'Discord sign-in could not be completed. Please try again.'}
             </div>
           )}
 
           {erasureDone && (
-            <div className="rounded-xl bg-emerald-950/50 border border-emerald-600/60 p-5 space-y-2">
-              <div className="flex items-center gap-2 text-emerald-300 font-semibold">
-                <CheckCircleIcon className="h-5 w-5" />
+            <div className="rounded-xl bg-sage-bg border border-sage-border p-5 space-y-2">
+              <div className="flex items-center gap-2 text-sage-ink font-semibold">
+                <CheckCircleIcon className="h-5 w-5" aria-hidden="true" />
                 {erasureDone.scope === 'guild'
                   ? 'Server Personal Data Deleted'
                   : 'All Personal Data Deleted'}
               </div>
-              <p className="text-sm text-emerald-100/90">
+              <p className="text-sm text-ink-secondary">
                 Removed {erasureDone.summary.total_deleted} personal record(s), redacted/anonymized{' '}
                 {erasureDone.summary.total_anonymized} community contribution(s), and kept{' '}
                 {erasureDone.summary.total_exempt} safety/moderation record(s).
@@ -416,22 +419,29 @@ export default function MemberPrivacySettings() {
           )}
 
           {loading ? (
-            <div className="py-12 text-center text-gray-400 text-sm">
+            <div className="py-12 text-center text-ink-muted text-sm">
               Loading your privacy controls...
             </div>
           ) : error ? (
             <div
               role="alert"
-              className="p-4 rounded-xl bg-red-900/40 border border-red-600/60 text-red-200 text-sm"
+              className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm flex items-center justify-between gap-3"
             >
-              {error}
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => loadAll()}
+                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
+              >
+                Retry
+              </button>
             </div>
           ) : !member ? (
-            <div className="bg-gray-900/70 border border-gray-700 rounded-xl p-6 text-center space-y-4">
-              <h2 className="text-lg font-semibold text-white">
+            <div className="wlm-inset p-6 text-center space-y-4">
+              <h2 className="font-display text-lg font-semibold text-ink">
                 Sign in with Discord to manage your data
               </h2>
-              <p className="text-sm text-gray-300 max-w-lg mx-auto">
+              <p className="text-sm text-ink-secondary max-w-lg mx-auto">
                 Verify your Discord account to pause XP or game tracking, download your data in JSON
                 or CSV, or erase your personal data instantly.
               </p>
@@ -442,13 +452,13 @@ export default function MemberPrivacySettings() {
                       withGuildQuery('/privacy', selectedGuildId)
                     )}`
                   )}
-                  className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white transition"
+                  className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover px-5 py-2.5 text-sm font-semibold text-on-accent transition-colors"
                 >
                   Sign in with Discord
                 </a>
                 <Link
                   to={withGuildQuery('/privacy/request', selectedGuildId)}
-                  className="inline-flex items-center justify-center rounded-lg bg-gray-700 hover:bg-gray-600 px-5 py-2.5 text-sm font-semibold text-gray-100 transition"
+                  className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-card hover:bg-hover border border-line px-5 py-2.5 text-sm font-semibold text-ink transition-colors"
                 >
                   No Longer in Server? Use No-Login Form
                 </Link>
@@ -458,8 +468,8 @@ export default function MemberPrivacySettings() {
             state && (
               <div className="space-y-8">
                 {state.privacy_scope_shared && (
-                  <div className="rounded-xl bg-indigo-950/60 border border-indigo-500/40 px-4 py-3 text-xs text-indigo-100 flex items-start gap-2.5">
-                    <GlobeAltIcon className="h-4 w-4 text-indigo-300 shrink-0 mt-0.5" />
+                  <div className="rounded-xl bg-accent-soft border border-accent-border px-4 py-3 text-xs text-accent-ink flex items-start gap-2.5">
+                    <GlobeAltIcon className="h-4 w-4 text-accent-ink shrink-0 mt-0.5" aria-hidden="true" />
                     <p>
                       <strong>Community Network Privacy:</strong> Your feature opt-outs and consents
                       apply automatically across all servers in the{' '}
@@ -471,12 +481,12 @@ export default function MemberPrivacySettings() {
                 {/* Opt-Outs / Processing Restrictions */}
                 <section className="space-y-3">
                   <div>
-                    <h2 className="text-lg font-semibold text-white">
+                    <h2 className="font-display text-lg font-semibold text-ink">
                       Pause Feature Data Collection
                     </h2>
-                    <p className="text-xs text-gray-400 mt-0.5">
+                    <p className="text-xs text-ink-muted mt-0.5">
                       Toggle any feature below to stop new collection right away. Changes also sync
-                      with <code>/privacy</code> in Discord.
+                      with <code className="text-ink-secondary">/privacy</code> in Discord.
                     </p>
                   </div>
                   <div className="space-y-2.5">
@@ -485,11 +495,11 @@ export default function MemberPrivacySettings() {
                       return (
                         <div
                           key={opt.key}
-                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-gray-900/60 border border-gray-700 p-4"
+                          className="wlm-inset p-4 flex flex-wrap items-center justify-between gap-3"
                         >
                           <div>
-                            <p className="text-sm font-semibold text-white">{opt.label}</p>
-                            <p className="text-xs text-gray-400">
+                            <p className="text-sm font-semibold text-ink">{opt.label}</p>
+                            <p className="text-xs text-ink-muted">
                               {opt.active
                                 ? 'Paused — no new data is being collected.'
                                 : 'Active — normal participation.'}
@@ -499,10 +509,10 @@ export default function MemberPrivacySettings() {
                             type="button"
                             disabled={Boolean(busyKey)}
                             onClick={() => toggleRestriction(opt)}
-                            className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
+                            className={`wlm-pressable rounded-xl px-3.5 py-2 text-xs font-semibold transition-opacity disabled:opacity-60 ${
                               opt.active
-                                ? 'bg-emerald-600 hover:bg-emerald-500 text-on-accent'
-                                : 'bg-amber-600 hover:bg-amber-500 text-on-accent'
+                                ? 'bg-sage-fill hover:opacity-90 text-on-accent'
+                                : 'bg-ochre-fill hover:opacity-90 text-on-accent'
                             }`}
                           >
                             {isBusy
@@ -516,18 +526,18 @@ export default function MemberPrivacySettings() {
                     })}
                   </div>
                   {state.opt_out_persistence_notice && (
-                    <div className="rounded-xl bg-indigo-950/40 border border-indigo-500/30 p-3.5 text-xs text-indigo-100 flex gap-2.5">
-                      <LockClosedIcon className="h-4 w-4 text-indigo-300 shrink-0 mt-0.5" />
+                    <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 text-xs text-accent-ink flex gap-2.5">
+                      <LockClosedIcon className="h-4 w-4 text-accent-ink shrink-0 mt-0.5" aria-hidden="true" />
                       <p>{state.opt_out_persistence_notice}</p>
                     </div>
                   )}
                 </section>
 
                 {/* Consents */}
-                <section className="space-y-3 border-t border-gray-700 pt-6">
+                <section className="space-y-3 border-t border-line pt-6">
                   <div>
-                    <h2 className="text-lg font-semibold text-white">Optional Consents</h2>
-                    <p className="text-xs text-gray-400 mt-0.5">
+                    <h2 className="font-display text-lg font-semibold text-ink">Optional Consents</h2>
+                    <p className="text-xs text-ink-muted mt-0.5">
                       Control optional sharing and visibility choices across WLM community features.
                     </p>
                   </div>
@@ -537,11 +547,11 @@ export default function MemberPrivacySettings() {
                       return (
                         <div
                           key={opt.key}
-                          className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-gray-900/60 border border-gray-700 p-4"
+                          className="wlm-inset p-4 flex flex-wrap items-center justify-between gap-3"
                         >
                           <div>
-                            <p className="text-sm font-semibold text-white">{opt.label}</p>
-                            <p className="text-xs text-gray-400">
+                            <p className="text-sm font-semibold text-ink">{opt.label}</p>
+                            <p className="text-xs text-ink-muted">
                               {opt.active ? 'Enabled' : 'Not enabled'}
                             </p>
                           </div>
@@ -549,10 +559,10 @@ export default function MemberPrivacySettings() {
                             type="button"
                             disabled={Boolean(busyKey)}
                             onClick={() => toggleConsent(opt)}
-                            className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
+                            className={`wlm-pressable rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-60 ${
                               opt.active
-                                ? 'bg-gray-700 hover:bg-gray-600 text-gray-100'
-                                : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                                ? 'bg-card hover:bg-hover border border-line text-ink'
+                                : 'bg-accent hover:bg-accent-hover text-on-accent'
                             }`}
                           >
                             {isBusy
@@ -568,10 +578,12 @@ export default function MemberPrivacySettings() {
                 </section>
 
                 {/* Data Export */}
-                <section className="space-y-3 border-t border-gray-700 pt-6">
+                <section className="space-y-3 border-t border-line pt-6">
                   <div>
-                    <h2 className="text-lg font-semibold text-white">Download a Copy of Your Data</h2>
-                    <p className="text-xs text-gray-400 mt-0.5">
+                    <h2 className="font-display text-lg font-semibold text-ink">
+                      Download a Copy of Your Data
+                    </h2>
+                    <p className="text-xs text-ink-muted mt-0.5">
                       Export all personal records we hold for your account (XP, Tomato Game stats,
                       community profile, Q&amp;A, Suggestions, Ask a Mod, restrictions, consents, and
                       safety records) in JSON or spreadsheet-safe CSV.
@@ -579,7 +591,7 @@ export default function MemberPrivacySettings() {
                   </div>
 
                   <div
-                    className="inline-flex rounded-lg bg-gray-900 border border-gray-700 p-1 text-xs"
+                    className="inline-flex rounded-xl bg-inset border border-line p-1 text-xs"
                     role="group"
                     aria-label="Export scope"
                   >
@@ -587,10 +599,10 @@ export default function MemberPrivacySettings() {
                       type="button"
                       aria-pressed={exportScope === 'guild'}
                       onClick={() => setExportScope('guild')}
-                      className={`px-3 py-1.5 rounded-md font-medium transition ${
+                      className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
                         exportScope === 'guild'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-gray-300 hover:text-white'
+                          ? 'bg-accent text-on-accent'
+                          : 'text-ink-secondary hover:text-ink'
                       }`}
                     >
                       This server only
@@ -599,17 +611,17 @@ export default function MemberPrivacySettings() {
                       type="button"
                       aria-pressed={exportScope === 'all'}
                       onClick={() => setExportScope('all')}
-                      className={`px-3 py-1.5 rounded-md font-medium transition ${
+                      className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
                         exportScope === 'all'
-                          ? 'bg-indigo-600 text-white'
-                          : 'text-gray-300 hover:text-white'
+                          ? 'bg-accent text-on-accent'
+                          : 'text-ink-secondary hover:text-ink'
                       }`}
                     >
                       All servers
                     </button>
                   </div>
 
-                  <p className="text-xs text-gray-400">
+                  <p className="text-xs text-ink-muted">
                     {exportScope === 'guild'
                       ? 'Exports records tied to the currently selected server (plus any shared Community Network data it uses).'
                       : 'Exports all of your records across every Discord server using this bot.'}
@@ -620,36 +632,39 @@ export default function MemberPrivacySettings() {
                       type="button"
                       disabled={busyKey === 'export:json'}
                       onClick={() => handleDownload('json')}
-                      className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-white transition"
+                      className="wlm-pressable inline-flex items-center gap-2 rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-on-accent transition-colors"
                     >
-                      <ArrowDownTrayIcon className="h-4 w-4" />
+                      <ArrowDownTrayIcon className="h-4 w-4" aria-hidden="true" />
                       {busyKey === 'export:json' ? 'Preparing JSON...' : 'Download JSON'}
                     </button>
                     <button
                       type="button"
                       disabled={busyKey === 'export:csv'}
                       onClick={() => handleDownload('csv')}
-                      className="inline-flex items-center gap-2 rounded-lg bg-gray-700 hover:bg-gray-600 disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-gray-100 transition"
+                      className="wlm-pressable inline-flex items-center gap-2 rounded-xl bg-inset hover:bg-hover border border-line disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-ink transition-colors"
                     >
-                      <ArrowDownTrayIcon className="h-4 w-4" />
+                      <ArrowDownTrayIcon className="h-4 w-4" aria-hidden="true" />
                       {busyKey === 'export:csv' ? 'Preparing CSV...' : 'Download CSV'}
                     </button>
                   </div>
                 </section>
 
                 {/* Self-Service Deletion */}
-                <section className="space-y-3 border-t border-gray-700 pt-6">
-                  <div className="rounded-xl bg-red-950/30 border border-red-700/60 p-5 space-y-4">
+                <section className="space-y-3 border-t border-line pt-6">
+                  <div className="rounded-xl bg-clay-bg/60 border border-clay-border p-5 space-y-4">
                     <div className="flex items-start gap-3">
-                      <ExclamationTriangleIcon className="h-6 w-6 text-red-400 shrink-0 mt-0.5" />
+                      <ExclamationTriangleIcon
+                        className="h-6 w-6 text-clay-ink shrink-0 mt-0.5"
+                        aria-hidden="true"
+                      />
                       <div>
-                        <h2 className="text-base font-semibold text-red-200">
+                        <h2 className="font-display text-base font-semibold text-clay-ink">
                           Delete My Personal Data
                         </h2>
-                        <p className="text-xs text-red-100/80 mt-1 leading-relaxed">
+                        <p className="text-xs text-ink-secondary mt-1 leading-relaxed">
                           Choose whether to erase your personal data for{' '}
-                          <strong>this server only</strong> or across{' '}
-                          <strong>all servers using this bot</strong>. Safety warnings and
+                          <strong className="text-ink">this server only</strong> or across{' '}
+                          <strong className="text-ink">all servers using this bot</strong>. Safety warnings and
                           moderation audit logs remain exempt for community safety.
                         </p>
                       </div>
@@ -657,7 +672,7 @@ export default function MemberPrivacySettings() {
 
                     <div className="space-y-1.5">
                       <div
-                        className="inline-flex rounded-lg bg-gray-900 border border-red-800/70 p-1 text-xs"
+                        className="inline-flex rounded-xl bg-card border border-clay-border p-1 text-xs"
                         role="group"
                         aria-label="Deletion scope"
                       >
@@ -670,10 +685,10 @@ export default function MemberPrivacySettings() {
                             setErasurePreview(null);
                             setConfirmErasureOpen(false);
                           }}
-                          className={`px-3 py-1.5 rounded-md font-medium transition ${
+                          className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
                             deleteScope === 'guild'
-                              ? 'bg-red-600 text-white'
-                              : 'text-gray-300 hover:text-white'
+                              ? 'bg-clay-fill text-on-accent'
+                              : 'text-ink-secondary hover:text-ink'
                           }`}
                         >
                           This server only
@@ -687,16 +702,16 @@ export default function MemberPrivacySettings() {
                             setErasurePreview(null);
                             setConfirmErasureOpen(false);
                           }}
-                          className={`px-3 py-1.5 rounded-md font-medium transition ${
+                          className={`px-3 py-1.5 rounded-lg font-medium transition-colors ${
                             deleteScope === 'all'
-                              ? 'bg-red-600 text-white'
-                              : 'text-gray-300 hover:text-white'
+                              ? 'bg-clay-fill text-on-accent'
+                              : 'text-ink-secondary hover:text-ink'
                           }`}
                         >
                           All servers
                         </button>
                       </div>
-                      <p className="text-xs text-red-100/75">
+                      <p className="text-xs text-ink-secondary">
                         {deleteScope === 'guild'
                           ? 'Removes your XP, profile, and server-local records for the selected server only. Shared Community Network data used by other active servers is kept intact unless you choose "All servers".'
                           : 'Permanently erases your XP, Tomato Game progress, profiles, donor links, votes, preferences, and active sessions across EVERY Discord server on this bot and signs you out.'}
@@ -708,9 +723,9 @@ export default function MemberPrivacySettings() {
                         type="button"
                         disabled={busyKey === 'erasure:preview'}
                         onClick={handlePreviewErasure}
-                        className="inline-flex items-center gap-2 rounded-lg bg-clay-fill hover:opacity-90 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-on-accent transition"
+                        className="wlm-pressable inline-flex items-center gap-2 rounded-xl bg-clay-fill hover:opacity-90 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-on-accent transition-opacity"
                       >
-                        <TrashIcon className="h-4 w-4" />
+                        <TrashIcon className="h-4 w-4" aria-hidden="true" />
                         {busyKey === 'erasure:preview'
                           ? 'Checking Records...'
                           : deleteScope === 'guild'
@@ -718,23 +733,25 @@ export default function MemberPrivacySettings() {
                             : 'Preview All-Servers Deletion'}
                       </button>
                     ) : (
-                      <div className="rounded-lg bg-gray-900/90 border border-red-600/50 p-4 space-y-3 text-xs text-gray-200">
-                        <p className="font-semibold text-red-200 text-sm">
+                      <div className="rounded-xl bg-card border border-clay-border p-4 space-y-3 text-xs text-ink-secondary">
+                        <p className="font-semibold text-clay-ink text-sm">
                           Deletion Impact Preview (
                           {previewScope === 'guild' ? 'This Server Only' : 'All Servers'})
                         </p>
                         <p>
-                          <strong>Will be permanently deleted ({previewSummary.total_deleted}):</strong>{' '}
+                          <strong className="text-ink">
+                            Will be permanently deleted ({previewSummary.total_deleted}):
+                          </strong>{' '}
                           {formatStepBreakdown(previewSummary.steps, ['hard_delete'])}
                         </p>
                         <p>
-                          <strong>
+                          <strong className="text-ink">
                             Will be redacted &amp; anonymized ({previewSummary.total_anonymized}):
                           </strong>{' '}
                           {formatStepBreakdown(previewSummary.steps, ['anonymize', 'sentinel'])}
                         </p>
                         {retainedSharedCount > 0 && (
-                          <p className="text-indigo-200">
+                          <p className="text-accent-ink">
                             <strong>
                               Retained for other servers in your Community Network (
                               {retainedSharedCount}):
@@ -743,7 +760,7 @@ export default function MemberPrivacySettings() {
                           </p>
                         )}
                         <p>
-                          <strong>
+                          <strong className="text-ink">
                             Retained for safety / legal accountability ({previewSummary.total_exempt}
                             ):
                           </strong>{' '}
@@ -754,7 +771,7 @@ export default function MemberPrivacySettings() {
                             type="button"
                             disabled={busyKey === 'erasure:confirm'}
                             onClick={() => setConfirmErasureOpen(true)}
-                            className="rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white transition"
+                            className="wlm-pressable rounded-xl bg-clay-fill hover:opacity-90 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-on-accent transition-opacity"
                           >
                             {busyKey === 'erasure:confirm'
                               ? 'Deleting...'
@@ -769,7 +786,7 @@ export default function MemberPrivacySettings() {
                               setErasurePreview(null);
                               setConfirmErasureOpen(false);
                             }}
-                            className="rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2 text-xs font-semibold text-gray-100 transition"
+                            className="wlm-pressable rounded-xl bg-inset hover:bg-hover border border-line px-4 py-2 text-xs font-semibold text-ink transition-colors"
                           >
                             Cancel
                           </button>

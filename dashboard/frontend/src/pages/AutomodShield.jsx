@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   ArrowTrendingUpIcon,
@@ -9,7 +9,9 @@ import {
   ShieldExclamationIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { handleRovingKeyDown } from '../utils/a11y';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
@@ -105,24 +107,30 @@ export default function AutomodShield() {
   const [promoteTarget, setPromoteTarget] = useState(null);
   const [deleteRuleTarget, setDeleteRuleTarget] = useState(null);
   const [deleteTierTarget, setDeleteTierTarget] = useState(null);
+  const fieldId = useId();
+  const tabRefs = useRef([]);
+  const loadGuard = useAbortableRequest();
 
   const loadAll = useCallback(async () => {
+    const { signal, isCurrent } = loadGuard.begin();
     setLoading(true);
     try {
       const [raidRes, rulesRes, tiersRes] = await Promise.all([
-        apiFetch('/api/moderation/raid-mode'),
-        apiFetch('/api/automod/rules'),
-        apiFetch('/api/moderation/escalation'),
+        apiFetch('/api/moderation/raid-mode', { signal }),
+        apiFetch('/api/automod/rules', { signal }),
+        apiFetch('/api/moderation/escalation', { signal }),
       ]);
+      if (!isCurrent()) return;
       setRaidMode(raidRes);
       setRules(rulesRes.rules || []);
       setTiers(tiersRes.tiers || []);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message || 'Failed to load Automod & Raid Shield data.');
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [toast]);
+  }, [toast, loadGuard]);
 
   useEffect(() => {
     loadAll();
@@ -390,8 +398,9 @@ export default function AutomodShield() {
           {!raidMode?.active && (
             <form onSubmit={handleActivateRaid} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
               <div>
-                <label className="block text-xs text-gray-300 mb-1">Duration (minutes)</label>
+                <label htmlFor={`${fieldId}-raid-dur`} className="block text-xs text-gray-300 mb-1">Duration (minutes)</label>
                 <input
+                  id={`${fieldId}-raid-dur`}
                   type="number"
                   min={5}
                   max={360}
@@ -401,8 +410,9 @@ export default function AutomodShield() {
                 />
               </div>
               <div className="md:col-span-2">
-                <label className="block text-xs text-gray-300 mb-1">Reason (logged to #mod-log)</label>
+                <label htmlFor={`${fieldId}-raid-reason`} className="block text-xs text-gray-300 mb-1">Reason (logged to #mod-log)</label>
                 <input
+                  id={`${fieldId}-raid-reason`}
                   type="text"
                   maxLength={300}
                   value={raidReason}
@@ -434,36 +444,58 @@ export default function AutomodShield() {
         </section>
 
         {/* Tabs */}
-        <div
-          className="flex flex-wrap gap-2 border-b border-gray-800 pb-3"
-          role="tablist"
-          aria-label="Automod sections"
-        >
-          {[
+        {(() => {
+          const automodTabs = [
             { id: 'rules', label: `Automod Rules (${rules.length})` },
             { id: 'tester', label: 'Live Rule Tester' },
             { id: 'escalation', label: `Escalation Ladder (${tiers.length})` },
-          ].map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === t.id}
-              onClick={() => setTab(t.id)}
-              className={`rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === t.id
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-gray-800 text-gray-300 hover:bg-gray-700 border border-gray-700'
-              }`}
+          ];
+          return (
+            <div
+              className="flex flex-wrap gap-2 border-b border-gray-800 pb-3"
+              role="tablist"
+              aria-label="Automod sections"
             >
-              {t.label}
-            </button>
-          ))}
-        </div>
+              {automodTabs.map((t, idx) => {
+                const selected = tab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    id={`${fieldId}-tab-${t.id}`}
+                    ref={(el) => {
+                      tabRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    aria-controls={`${fieldId}-panel-${t.id}`}
+                    tabIndex={selected ? 0 : -1}
+                    onKeyDown={(e) =>
+                      handleRovingKeyDown(e, automodTabs, idx, (next) => setTab(next.id), tabRefs)
+                    }
+                    onClick={() => setTab(t.id)}
+                    className={`rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                      selected
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-gray-800 text-gray-300 hover:bg-gray-700 border border-gray-700'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {/* Tab 1: Automod Rules */}
         {tab === 'rules' && (
-          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+          <div
+            id={`${fieldId}-panel-rules`}
+            role="tabpanel"
+            aria-labelledby={`${fieldId}-tab-rules`}
+            className="grid grid-cols-1 lg:grid-cols-5 gap-6"
+          >
             <form
               onSubmit={handleSaveRule}
               className="lg:col-span-2 bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3.5 h-fit"
@@ -473,8 +505,9 @@ export default function AutomodShield() {
                 {ruleForm.id ? `Edit Rule #${ruleForm.id}` : 'Create Automod Rule'}
               </h3>
               <div>
-                <label className="block text-xs text-gray-300 mb-1">Rule Name</label>
+                <label htmlFor={`${fieldId}-rule-name`} className="block text-xs text-gray-300 mb-1">Rule Name</label>
                 <input
+                  id={`${fieldId}-rule-name`}
                   type="text"
                   required
                   maxLength={80}
@@ -486,8 +519,9 @@ export default function AutomodShield() {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Rule Type</label>
+                  <label htmlFor={`${fieldId}-rule-type`} className="block text-xs text-gray-300 mb-1">Rule Type</label>
                   <select
+                    id={`${fieldId}-rule-type`}
                     value={ruleForm.rule_type}
                     onChange={(e) => setRuleForm((p) => ({ ...p, rule_type: e.target.value }))}
                     className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
@@ -500,8 +534,9 @@ export default function AutomodShield() {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Rollout Tier</label>
+                  <label htmlFor={`${fieldId}-rule-tier`} className="block text-xs text-gray-300 mb-1">Rollout Tier</label>
                   <select
+                    id={`${fieldId}-rule-tier`}
                     value={ruleForm.tier}
                     onChange={(e) => setRuleForm((p) => ({ ...p, tier: e.target.value }))}
                     className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
@@ -517,7 +552,7 @@ export default function AutomodShield() {
                 ruleForm.rule_type === 'regex' ||
                 ruleForm.rule_type === 'link_filter') && (
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">
+                  <label htmlFor={`${fieldId}-rule-pattern`} className="block text-xs text-gray-300 mb-1">
                     {ruleForm.rule_type === 'regex'
                       ? 'Regex Pattern (max 200 chars)'
                       : ruleForm.rule_type === 'link_filter'
@@ -525,6 +560,7 @@ export default function AutomodShield() {
                         : 'Keywords / Phrases (comma or newline separated)'}
                   </label>
                   <textarea
+                    id={`${fieldId}-rule-pattern`}
                     rows={2}
                     required
                     value={ruleForm.pattern}
@@ -543,8 +579,9 @@ export default function AutomodShield() {
 
               {ruleForm.rule_type === 'link_filter' && (
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Link Filter Mode</label>
+                  <label htmlFor={`${fieldId}-link-mode`} className="block text-xs text-gray-300 mb-1">Link Filter Mode</label>
                   <select
+                    id={`${fieldId}-link-mode`}
                     value={ruleForm.link_mode}
                     onChange={(e) => setRuleForm((p) => ({ ...p, link_mode: e.target.value }))}
                     className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
@@ -558,8 +595,9 @@ export default function AutomodShield() {
               {ruleForm.rule_type === 'spam_rate' && (
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs text-gray-300 mb-1">Max Messages</label>
+                    <label htmlFor={`${fieldId}-max-msgs`} className="block text-xs text-gray-300 mb-1">Max Messages</label>
                     <input
+                      id={`${fieldId}-max-msgs`}
                       type="number"
                       min={2}
                       max={50}
@@ -569,8 +607,9 @@ export default function AutomodShield() {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-gray-300 mb-1">Window (seconds)</label>
+                    <label htmlFor={`${fieldId}-win-secs`} className="block text-xs text-gray-300 mb-1">Window (seconds)</label>
                     <input
+                      id={`${fieldId}-win-secs`}
                       type="number"
                       min={2}
                       max={300}
@@ -586,8 +625,9 @@ export default function AutomodShield() {
 
               {ruleForm.rule_type === 'mention_limit' && (
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Max Mentions per Message</label>
+                  <label htmlFor={`${fieldId}-max-mentions`} className="block text-xs text-gray-300 mb-1">Max Mentions per Message</label>
                   <input
+                    id={`${fieldId}-max-mentions`}
                     type="number"
                     min={1}
                     max={50}
@@ -600,8 +640,9 @@ export default function AutomodShield() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Enforce Action</label>
+                  <label htmlFor={`${fieldId}-enforce-action`} className="block text-xs text-gray-300 mb-1">Enforce Action</label>
                   <select
+                    id={`${fieldId}-enforce-action`}
                     value={ruleForm.action}
                     onChange={(e) => setRuleForm((p) => ({ ...p, action: e.target.value }))}
                     className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
@@ -613,8 +654,9 @@ export default function AutomodShield() {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Escalation Track</label>
+                  <label htmlFor={`${fieldId}-esc-track`} className="block text-xs text-gray-300 mb-1">Escalation Track</label>
                   <select
+                    id={`${fieldId}-esc-track`}
                     value={ruleForm.track}
                     onChange={(e) => setRuleForm((p) => ({ ...p, track: e.target.value }))}
                     className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
@@ -627,8 +669,9 @@ export default function AutomodShield() {
 
               {ruleForm.action === 'timeout' && (
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Timeout Duration (minutes)</label>
+                  <label htmlFor={`${fieldId}-timeout-dur`} className="block text-xs text-gray-300 mb-1">Timeout Duration (minutes)</label>
                   <input
+                    id={`${fieldId}-timeout-dur`}
                     type="number"
                     min={1}
                     max={40320}
@@ -643,11 +686,11 @@ export default function AutomodShield() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Exempt Channels</label>
+                  <label htmlFor={`${fieldId}-exempt-ch`} className="block text-xs text-gray-300 mb-1">Exempt Channels</label>
                   <select
+                    id={`${fieldId}-exempt-ch`}
                     multiple
                     size={3}
-                    aria-label="Exempt Channels"
                     value={ruleForm.exempt_channel_ids}
                     onChange={(e) =>
                       setRuleForm((p) => ({
@@ -668,11 +711,11 @@ export default function AutomodShield() {
                   </p>
                 </div>
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Exempt Roles</label>
+                  <label htmlFor={`${fieldId}-exempt-roles`} className="block text-xs text-gray-300 mb-1">Exempt Roles</label>
                   <select
+                    id={`${fieldId}-exempt-roles`}
                     multiple
                     size={3}
-                    aria-label="Exempt Roles"
                     value={ruleForm.exempt_role_ids}
                     onChange={(e) =>
                       setRuleForm((p) => ({
@@ -834,13 +877,19 @@ export default function AutomodShield() {
 
         {/* Tab 2: Live Dry-Run Tester */}
         {tab === 'tester' && (
-          <div className="bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-4">
+          <div
+            id={`${fieldId}-panel-tester`}
+            role="tabpanel"
+            aria-labelledby={`${fieldId}-tab-tester`}
+            className="bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-4"
+          >
             <h3 className="text-sm font-semibold text-white flex items-center gap-2">
               <BeakerIcon className="h-5 w-5 text-indigo-400" />
               Dry-Run Message Against Enabled Rules
             </h3>
             <form onSubmit={handleRunTest} className="space-y-3">
               <textarea
+                aria-label="Sample message for dry-run check"
                 rows={3}
                 value={testContent}
                 onChange={(e) => setTestContent(e.target.value)}
@@ -849,8 +898,9 @@ export default function AutomodShield() {
               />
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Simulated Mentions</label>
+                  <label htmlFor={`${fieldId}-test-mentions`} className="block text-xs text-gray-300 mb-1">Simulated Mentions</label>
                   <input
+                    id={`${fieldId}-test-mentions`}
                     type="number"
                     min={0}
                     max={100}
@@ -860,8 +910,9 @@ export default function AutomodShield() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Simulated Recent Messages</label>
+                  <label htmlFor={`${fieldId}-test-msgs`} className="block text-xs text-gray-300 mb-1">Simulated Recent Messages</label>
                   <input
+                    id={`${fieldId}-test-msgs`}
                     type="number"
                     min={1}
                     max={100}
@@ -871,8 +922,9 @@ export default function AutomodShield() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Channel (tests exemptions)</label>
+                  <label htmlFor={`${fieldId}-test-ch`} className="block text-xs text-gray-300 mb-1">Channel (tests exemptions)</label>
                   <select
+                    id={`${fieldId}-test-ch`}
                     value={testChannel}
                     onChange={(e) => setTestChannel(e.target.value)}
                     className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
@@ -937,7 +989,12 @@ export default function AutomodShield() {
 
         {/* Tab 3: Advisory Escalation Ladder */}
         {tab === 'escalation' && (
-          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+          <div
+            id={`${fieldId}-panel-escalation`}
+            role="tabpanel"
+            aria-labelledby={`${fieldId}-tab-escalation`}
+            className="grid grid-cols-1 lg:grid-cols-5 gap-6"
+          >
             <form
               onSubmit={handleSaveTier}
               className="lg:col-span-2 bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3.5 h-fit"
@@ -950,8 +1007,9 @@ export default function AutomodShield() {
               </p>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Track</label>
+                  <label htmlFor={`${fieldId}-tier-track`} className="block text-xs text-gray-300 mb-1">Track</label>
                   <select
+                    id={`${fieldId}-tier-track`}
                     value={tierForm.track}
                     onChange={(e) => setTierForm((p) => ({ ...p, track: e.target.value }))}
                     className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
@@ -961,8 +1019,9 @@ export default function AutomodShield() {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Tier Order</label>
+                  <label htmlFor={`${fieldId}-tier-order`} className="block text-xs text-gray-300 mb-1">Tier Order</label>
                   <input
+                    id={`${fieldId}-tier-order`}
                     type="number"
                     min={1}
                     max={50}
@@ -975,8 +1034,9 @@ export default function AutomodShield() {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Severity Threshold</label>
+                  <label htmlFor={`${fieldId}-tier-sev`} className="block text-xs text-gray-300 mb-1">Severity Threshold</label>
                   <input
+                    id={`${fieldId}-tier-sev`}
                     type="number"
                     step="0.5"
                     min="0.5"
@@ -990,8 +1050,9 @@ export default function AutomodShield() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-gray-300 mb-1">Recommended Action</label>
+                  <label htmlFor={`${fieldId}-tier-action`} className="block text-xs text-gray-300 mb-1">Recommended Action</label>
                   <select
+                    id={`${fieldId}-tier-action`}
                     value={tierForm.recommended_action}
                     onChange={(e) =>
                       setTierForm((p) => ({ ...p, recommended_action: e.target.value }))
@@ -1006,8 +1067,9 @@ export default function AutomodShield() {
                 </div>
               </div>
               <div>
-                <label className="block text-xs text-gray-300 mb-1">Label</label>
+                <label htmlFor={`${fieldId}-tier-label`} className="block text-xs text-gray-300 mb-1">Label</label>
                 <input
+                  id={`${fieldId}-tier-label`}
                   type="text"
                   required
                   maxLength={80}
@@ -1018,10 +1080,11 @@ export default function AutomodShield() {
                 />
               </div>
               <div>
-                <label className="block text-xs text-gray-300 mb-1">
+                <label htmlFor={`${fieldId}-tier-dur`} className="block text-xs text-gray-300 mb-1">
                   Suggested Duration (minutes, optional)
                 </label>
                 <input
+                  id={`${fieldId}-tier-dur`}
                   type="number"
                   min={1}
                   max={525600}

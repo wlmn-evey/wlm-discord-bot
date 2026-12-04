@@ -151,7 +151,6 @@ export function PreferencesProvider({ children }) {
         Math.max(y, window.innerHeight - y)
       );
 
-      document.documentElement.classList.add('wlm-theme-transitioning');
       const vt = document.startViewTransition(() => {
         flushSync(() => {
           setThemePreferenceState(safe);
@@ -184,9 +183,7 @@ export function PreferencesProvider({ children }) {
         .catch(() => {
           // Ignore aborted transitions when rapidly toggled
         })
-        .finally(() => {
-          document.documentElement.classList.remove('wlm-theme-transitioning');
-        });
+        .finally(() => {});
     },
     [isCalmMotion, resolvedTheme, systemDark]
   );

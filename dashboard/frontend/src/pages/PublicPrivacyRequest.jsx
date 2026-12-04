@@ -21,13 +21,16 @@ export default function PublicPrivacyRequest() {
 
   useEffect(() => {
     document.title = 'Data Rights Request · WLM Community';
-    let cancelled = false;
+    const controller = new AbortController();
+    setLoading(true);
+    setLoadError(null);
     apiFetch('/api/public/privacy/request', {
       suppressUnauthorized: true,
       guildId: selectedGuildId,
+      signal: controller.signal,
     })
       .then((data) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setSchema(data);
           if (data?.request_types?.length > 0) {
             setRequestType(data.request_types[0].value);
@@ -35,13 +38,14 @@ export default function PublicPrivacyRequest() {
         }
       })
       .catch((err) => {
-        if (!cancelled) setLoadError(err.message || 'Could not load the request form right now.');
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        setLoadError(err.message || 'Could not load the request form right now.');
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedGuildId]);
 
@@ -49,8 +53,8 @@ export default function PublicPrivacyRequest() {
     e.preventDefault();
     setSubmitError(null);
     const cleanedId = discordUserId.trim();
-    if (!/^\d{17,20}$/.test(cleanedId)) {
-      setSubmitError('Please enter your numeric Discord User ID (17 to 20 digits).');
+    if (!/^\d{15,22}$/.test(cleanedId)) {
+      setSubmitError('Please enter your numeric Discord User ID (15 to 22 digits).');
       return;
     }
     if (!requestType) {
@@ -84,16 +88,16 @@ export default function PublicPrivacyRequest() {
       <div className="max-w-3xl mx-auto space-y-6 wlm-page-enter">
         <MemberPortalHeader activePortal="request" selectedGuildId={selectedGuildId} />
 
-        <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
+        <div className="wlm-surface p-6 sm:p-8 space-y-6">
           <div className="flex items-start gap-4">
-            <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 shrink-0">
-              <ShieldCheckIcon className="h-7 w-7" />
+            <div className="p-3 rounded-xl bg-accent-soft border border-accent-border text-accent-ink shrink-0">
+              <ShieldCheckIcon className="h-7 w-7" aria-hidden="true" />
             </div>
             <div>
-              <h1 className="text-2xl font-bold text-white">
+              <h1 className="font-display text-2xl font-bold text-ink">
                 {schema?.title || 'Submit a Data Rights Request'}
               </h1>
-              <p className="text-sm text-gray-300 mt-1">
+              <p className="text-sm text-ink-secondary mt-1">
                 {schema?.intro ||
                   'Use this form to ask for a copy of your data, request deletion, or update how we use your data, with no login required.'}
               </p>
@@ -101,22 +105,27 @@ export default function PublicPrivacyRequest() {
           </div>
 
           {loading && (
-            <div className="py-10 text-center text-gray-400 text-sm">Loading request options...</div>
+            <div className="py-10 text-center text-ink-muted text-sm">Loading request options...</div>
           )}
 
           {loadError && (
-            <div className="p-4 rounded-xl bg-red-900/40 border border-red-600/60 text-red-200 text-sm">
+            <div
+              role="alert"
+              className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm"
+            >
               {loadError}
             </div>
           )}
 
           {confirmation ? (
-            <div className="rounded-xl bg-emerald-950/50 border border-emerald-600/60 p-6 space-y-4">
+            <div className="rounded-xl bg-sage-bg border border-sage-border p-6 space-y-4">
               <div className="flex items-start gap-3">
-                <CheckCircleIcon className="h-6 w-6 text-emerald-400 shrink-0 mt-0.5" />
+                <CheckCircleIcon className="h-6 w-6 text-sage-ink shrink-0 mt-0.5" aria-hidden="true" />
                 <div className="space-y-1">
-                  <h2 className="text-lg font-semibold text-emerald-200">Request Received</h2>
-                  <p className="text-sm text-emerald-100/90 leading-relaxed">{confirmation.message}</p>
+                  <h2 className="font-display text-lg font-semibold text-sage-ink">
+                    Request Received
+                  </h2>
+                  <p className="text-sm text-ink-secondary leading-relaxed">{confirmation.message}</p>
                 </div>
               </div>
               <div className="flex flex-wrap gap-3 pt-2">
@@ -126,13 +135,13 @@ export default function PublicPrivacyRequest() {
                     setConfirmation(null);
                     setNotes('');
                   }}
-                  className="rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2 text-sm font-semibold text-white transition"
+                  className="wlm-pressable rounded-xl bg-card hover:bg-hover border border-line px-4 py-2 text-sm font-semibold text-ink transition-colors"
                 >
                   Submit Another Request
                 </button>
                 <Link
                   to="/legal/privacy"
-                  className="rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 px-4 py-2 text-sm font-semibold text-indigo-200 transition"
+                  className="wlm-pressable rounded-xl bg-accent-soft hover:bg-accent-soft-hover border border-accent-border px-4 py-2 text-sm font-semibold text-accent-ink transition-colors"
                 >
                   Read Privacy Policy
                 </Link>
@@ -142,14 +151,17 @@ export default function PublicPrivacyRequest() {
             schema && (
               <form onSubmit={handleSubmit} className="space-y-5">
                 {submitError && (
-                  <div className="p-3.5 rounded-xl bg-red-900/40 border border-red-500/60 text-red-200 text-sm">
+                  <div
+                    role="alert"
+                    className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm"
+                  >
                     {submitError}
                   </div>
                 )}
 
                 <div>
-                  <label htmlFor="dsr-user-id" className="block text-sm font-medium text-gray-200 mb-1.5">
-                    Your Discord User ID <span className="text-red-400">*</span>
+                  <label htmlFor="dsr-user-id" className="block text-sm font-medium text-ink mb-1.5">
+                    Your Discord User ID <span className="text-clay-ink">*</span>
                   </label>
                   <input
                     id="dsr-user-id"
@@ -159,16 +171,16 @@ export default function PublicPrivacyRequest() {
                     value={discordUserId}
                     onChange={(e) => setDiscordUserId(e.target.value)}
                     placeholder="e.g. 123456789012345678"
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3.5 py-2.5 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus:outline-none"
+                    className="w-full rounded-xl bg-inset border border-line-strong px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                   />
-                  <p className="mt-1.5 text-xs text-gray-400">
-                    In Discord, turn on <strong>Settings → Advanced → Developer Mode</strong>, then click your profile and choose <strong>Copy User ID</strong>.
+                  <p className="mt-1.5 text-xs text-ink-muted">
+                    In Discord, turn on <strong className="text-ink-secondary">Settings → Advanced → Developer Mode</strong>, then click your profile and choose <strong className="text-ink-secondary">Copy User ID</strong>.
                   </p>
                 </div>
 
                 <div>
-                  <label htmlFor="dsr-username" className="block text-sm font-medium text-gray-200 mb-1.5">
-                    Discord Username <span className="text-gray-400 font-normal">(optional)</span>
+                  <label htmlFor="dsr-username" className="block text-sm font-medium text-ink mb-1.5">
+                    Discord Username <span className="text-ink-muted font-normal">(optional)</span>
                   </label>
                   <input
                     id="dsr-username"
@@ -177,23 +189,23 @@ export default function PublicPrivacyRequest() {
                     value={discordUsername}
                     onChange={(e) => setDiscordUsername(e.target.value)}
                     placeholder="e.g. alex_wlm"
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3.5 py-2.5 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus:outline-none"
+                    className="w-full rounded-xl bg-inset border border-line-strong px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                   />
                 </div>
 
                 <fieldset className="space-y-2.5">
-                  <legend className="text-sm font-medium text-gray-200 mb-1">
-                    What would you like us to do? <span className="text-red-400">*</span>
+                  <legend className="text-sm font-medium text-ink mb-1">
+                    What would you like us to do? <span className="text-clay-ink">*</span>
                   </legend>
                   {(schema.request_types || []).map((opt) => {
                     const selected = requestType === opt.value;
                     return (
                       <label
                         key={opt.value}
-                        className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition ${
+                        className={`flex items-start gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors ${
                           selected
-                            ? 'bg-indigo-600/15 border-indigo-500 text-white'
-                            : 'bg-gray-900/60 border-gray-700 text-gray-200 hover:border-gray-500'
+                            ? 'bg-accent-soft border-accent-border text-ink'
+                            : 'bg-inset border-line text-ink-secondary hover:border-line-strong hover:bg-hover'
                         }`}
                       >
                         <input
@@ -202,11 +214,11 @@ export default function PublicPrivacyRequest() {
                           value={opt.value}
                           checked={selected}
                           onChange={() => setRequestType(opt.value)}
-                          className="mt-1 accent-indigo-500"
+                          className="mt-1 accent-[var(--accent)]"
                         />
                         <div className="space-y-0.5">
-                          <span className="block text-sm font-semibold">{opt.label}</span>
-                          <span className="block text-xs text-gray-400 leading-relaxed">
+                          <span className="block text-sm font-semibold text-ink">{opt.label}</span>
+                          <span className="block text-xs text-ink-muted leading-relaxed">
                             {opt.description}
                           </span>
                         </div>
@@ -216,8 +228,8 @@ export default function PublicPrivacyRequest() {
                 </fieldset>
 
                 <div>
-                  <label htmlFor="dsr-notes" className="block text-sm font-medium text-gray-200 mb-1.5">
-                    Additional Details <span className="text-gray-400 font-normal">(optional, up to 1,000 characters)</span>
+                  <label htmlFor="dsr-notes" className="block text-sm font-medium text-ink mb-1.5">
+                    Additional Details <span className="text-ink-muted font-normal">(optional, up to 1,000 characters)</span>
                   </label>
                   <textarea
                     id="dsr-notes"
@@ -226,14 +238,14 @@ export default function PublicPrivacyRequest() {
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
                     placeholder="Share anything that helps our team understand or verify your request (for example, what needs correcting or the best way to reach you)."
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3.5 py-2.5 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus:outline-none"
+                    className="w-full rounded-xl bg-inset border border-line-strong px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                   />
                 </div>
 
-                <div className="rounded-xl bg-gray-900/80 border border-gray-700 p-3.5 text-xs text-gray-300 flex gap-2.5">
-                  <InformationCircleIcon className="h-4 w-4 text-indigo-300 shrink-0 mt-0.5" />
+                <div className="wlm-inset p-3.5 text-xs text-ink-secondary flex gap-2.5">
+                  <InformationCircleIcon className="h-4 w-4 text-accent-ink shrink-0 mt-0.5" aria-hidden="true" />
                   <p>
-                    We respond to all requests within <strong>{schema.response_window_days || 30} days</strong>.
+                    We respond to all requests within <strong className="text-ink">{schema.response_window_days || 30} days</strong>.
                     Before releasing or deleting data, an administrator will verify your identity to protect your account.
                   </p>
                 </div>
@@ -241,7 +253,7 @@ export default function PublicPrivacyRequest() {
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-4 py-3 text-sm font-semibold text-white transition"
+                  className="wlm-pressable w-full rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 px-4 py-3 text-sm font-semibold text-on-accent transition-colors"
                 >
                   {submitting ? 'Submitting Request...' : 'Submit Data Request'}
                 </button>

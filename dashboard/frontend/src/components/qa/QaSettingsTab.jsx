@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { PaperAirplaneIcon } from '@heroicons/react/24/outline';
 
 export default function QaSettingsTab({
@@ -12,6 +12,7 @@ export default function QaSettingsTab({
 }) {
   const [form, setForm] = useState(null);
   const [panelChannelId, setPanelChannelId] = useState('');
+  const fieldId = useId();
 
   useEffect(() => {
     if (settings) {
@@ -77,9 +78,10 @@ export default function QaSettingsTab({
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <select
+            aria-label="Channel for permanent Q&A Hub Panel"
             value={panelChannelId}
             onChange={(e) => setPanelChannelId(e.target.value)}
-            className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus-visible:ring-2 focus-visible:ring-accent"
           >
             <option value="">Choose a Discord channel…</option>
             {(textChannels || []).map((ch) => (
@@ -135,10 +137,11 @@ export default function QaSettingsTab({
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-mod-alert`} className="block text-xs font-medium text-gray-300 mb-1">
               Staff Moderation Alert Channel
             </label>
             <select
+              id={`${fieldId}-mod-alert`}
               value={form.mod_alert_channel_id}
               onChange={(e) => update('mod_alert_channel_id', e.target.value)}
               className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -156,10 +159,11 @@ export default function QaSettingsTab({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-helper-ch`} className="block text-xs font-medium text-gray-300 mb-1">
               Stale Question Helper Channel
             </label>
             <select
+              id={`${fieldId}-helper-ch`}
               value={form.helper_channel_id}
               onChange={(e) => update('helper_channel_id', e.target.value)}
               className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -177,10 +181,11 @@ export default function QaSettingsTab({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-helper-role`} className="block text-xs font-medium text-gray-300 mb-1">
               Helper Role to Ping (optional)
             </label>
             <select
+              id={`${fieldId}-helper-role`}
               value={form.helper_role_id}
               onChange={(e) => update('helper_role_id', e.target.value)}
               className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -224,10 +229,11 @@ export default function QaSettingsTab({
             }`}
           >
             <div>
-              <label className="block text-xs font-medium text-gray-300 mb-1">
+              <label htmlFor={`${fieldId}-forum-ch`} className="block text-xs font-medium text-gray-300 mb-1">
                 Default Q&amp;A Forum Channel
               </label>
               <select
+                id={`${fieldId}-forum-ch`}
                 value={form.default_forum_channel_id}
                 onChange={(e) => update('default_forum_channel_id', e.target.value)}
                 className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -265,10 +271,11 @@ export default function QaSettingsTab({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-gray-700/70">
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-q-per-day`} className="block text-xs font-medium text-gray-300 mb-1">
               Max Questions per Member (24h)
             </label>
             <input
+              id={`${fieldId}-q-per-day`}
               type="number"
               min={1}
               max={100}
@@ -278,10 +285,11 @@ export default function QaSettingsTab({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-a-per-day`} className="block text-xs font-medium text-gray-300 mb-1">
               Max Answers per Member (24h)
             </label>
             <input
+              id={`${fieldId}-a-per-day`}
               type="number"
               min={1}
               max={200}
@@ -320,8 +328,9 @@ export default function QaSettingsTab({
             }`}
           >
             <div>
-              <label className="block text-xs text-gray-400 mb-1">Accepted Answer XP</label>
+              <label htmlFor={`${fieldId}-xp-accepted`} className="block text-xs text-gray-400 mb-1">Accepted Answer XP</label>
               <input
+                id={`${fieldId}-xp-accepted`}
                 type="number"
                 min={1}
                 max={1000}
@@ -331,8 +340,9 @@ export default function QaSettingsTab({
               />
             </div>
             <div>
-              <label className="block text-xs text-gray-400 mb-1">Top Question XP</label>
+              <label htmlFor={`${fieldId}-xp-top-q`} className="block text-xs text-gray-400 mb-1">Top Question XP</label>
               <input
+                id={`${fieldId}-xp-top-q`}
                 type="number"
                 min={1}
                 max={1000}
@@ -342,8 +352,9 @@ export default function QaSettingsTab({
               />
             </div>
             <div>
-              <label className="block text-xs text-gray-400 mb-1">Question Vote Goal</label>
+              <label htmlFor={`${fieldId}-vote-q`} className="block text-xs text-gray-400 mb-1">Question Vote Goal</label>
               <input
+                id={`${fieldId}-vote-q`}
                 type="number"
                 min={1}
                 max={500}
@@ -353,8 +364,9 @@ export default function QaSettingsTab({
               />
             </div>
             <div>
-              <label className="block text-xs text-gray-400 mb-1">Top Answer XP</label>
+              <label htmlFor={`${fieldId}-xp-top-a`} className="block text-xs text-gray-400 mb-1">Top Answer XP</label>
               <input
+                id={`${fieldId}-xp-top-a`}
                 type="number"
                 min={1}
                 max={1000}
@@ -364,8 +376,9 @@ export default function QaSettingsTab({
               />
             </div>
             <div>
-              <label className="block text-xs text-gray-400 mb-1">Answer Vote Goal</label>
+              <label htmlFor={`${fieldId}-vote-a`} className="block text-xs text-gray-400 mb-1">Answer Vote Goal</label>
               <input
+                id={`${fieldId}-vote-a`}
                 type="number"
                 min={1}
                 max={500}

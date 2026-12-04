@@ -44,7 +44,7 @@ export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeN
         id="cfg-splatted-role"
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded-lg bg-gray-950 border border-gray-700 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+        className="w-full rounded-lg bg-gray-950 border border-gray-700 px-3 py-2 text-sm text-white focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent"
       >
         <option value="auto">Auto-create &quot;🍅 Splatted&quot; role (Recommended)</option>
         <option value="__disabled__">Disabled (show SPLATTED badge on bot cards only)</option>

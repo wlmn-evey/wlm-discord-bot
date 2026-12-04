@@ -274,7 +274,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const [hasUnsavedRoles, setHasUnsavedRoles] = useState(false);
   const [pendingHref, setPendingHref] = useState(null);
   const mainRef = useRef(null);
-  const { guildName } = useGuildMetadata();
+  const { guildName, error: metadataError, loading: metadataLoading, refreshMetadata } = useGuildMetadata();
   const { connectedGuilds, isBotOwner } = useGuilds();
   const { target: dossierTarget, closeDossier } = useDossier();
   const location = useLocation();
@@ -394,6 +394,24 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
         {status && !status.logged_in && (
           <div className="bg-ochre-bg border-b border-ochre-border px-6 py-2.5 text-sm text-ochre-ink">
             The bot is currently reconnecting to Discord. Live server actions will wait until it returns online.
+          </div>
+        )}
+        {metadataError && (
+          <div
+            role="alert"
+            className="bg-clay-bg border-b border-clay-border px-6 py-2.5 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>
+              Could not load Discord channels and roles ({metadataError}). Some pickers may be temporarily incomplete.
+            </span>
+            <button
+              type="button"
+              disabled={metadataLoading}
+              onClick={refreshMetadata}
+              className="wlm-pressable px-3 py-1 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent disabled:opacity-50 shrink-0"
+            >
+              {metadataLoading ? 'Retrying...' : 'Retry'}
+            </button>
           </div>
         )}
         {activeGuild && !activeGuild.setup_completed && isAdmin && subPath !== '/configuration' && (

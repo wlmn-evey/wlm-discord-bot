@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AcademicCapIcon,
   ArrowPathIcon,
@@ -6,10 +6,12 @@ import {
   PaperAirplaneIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber } from '../utils/format';
+import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TimeDisplay from '../components/TimeDisplay';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -50,9 +52,13 @@ function WelcomeWagon({ user }) {
   const [ungradBusy, setUngradBusy] = useState(false);
   const [sendingReport, setSendingReport] = useState(false);
   const [cancellingQueueId, setCancellingQueueId] = useState(null);
+  const tabPrefix = useId();
+  const tabRefs = useRef([]);
+  const loadGuard = useAbortableRequest();
 
   const loadAll = useCallback(
     async (isRefresh = false) => {
+      const { signal, isCurrent } = loadGuard.begin();
       const hasData = Boolean(dataRef.current);
       try {
         if (isRefresh && hasData) setRefreshing(true);
@@ -61,16 +67,17 @@ function WelcomeWagon({ user }) {
           setError(null);
         }
         const [newRes, queueRes, waitRes, histRes] = await Promise.allSettled([
-          apiFetch('/api/welcome-wagon/new-members'),
-          apiFetch('/api/welcome-wagon/queue'),
-          apiFetch('/api/welcome-wagon/waiting-room'),
-          apiFetch('/api/welcome-wagon/history?limit=50'),
+          apiFetch('/api/welcome-wagon/new-members', { signal }),
+          apiFetch('/api/welcome-wagon/queue', { signal }),
+          apiFetch('/api/welcome-wagon/waiting-room', { signal }),
+          apiFetch('/api/welcome-wagon/history?limit=50', { signal }),
         ]);
+        if (!isCurrent()) return;
         if (newRes.status === 'fulfilled') {
           dataRef.current = newRes.value;
           setData(newRes.value);
           setNewMembersNotice(null);
-        } else {
+        } else if (!isAbortError(newRes.reason)) {
           setNewMembersNotice(newRes.reason?.message || 'New In Town role is not configured yet.');
         }
         if (queueRes.status === 'fulfilled') {
@@ -91,14 +98,17 @@ function WelcomeWagon({ user }) {
         }
         setError(null);
       } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         if (isRefresh && hasData) toast.error(err.message);
         else setError(err.message);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (isCurrent()) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [toast]
+    [toast, loadGuard]
   );
 
   useEffect(() => {
@@ -351,32 +361,65 @@ function WelcomeWagon({ user }) {
           )}
 
           {/* Tab Bar */}
-          <div className="flex flex-wrap gap-2 border-b border-gray-700 pb-3" role="tablist" aria-label="Welcome Wagon sections">
-            {[
+          {(() => {
+            const wwTabs = [
               { id: 'welcome-queue', label: `Welcome Queue (${queueData?.items?.length || 0})` },
               { id: 'new-members', label: `New In Town (${data?.members?.length || 0})` },
               { id: 'waiting-room', label: `Waiting Room (${waitingRoom?.count || 0})` },
               { id: 'history', label: `History (${history?.total_count || 0})` },
               { id: 'checkins', label: 'Check-Ins & Quiet' },
               { id: 'roles-census', label: 'Self-Roles & Census' },
-            ].map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === t.id}
-                onClick={() => setTab(t.id)}
-                className={`px-3.5 py-2 rounded-lg text-sm font-medium transition ${
-                  tab === t.id
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-gray-800 text-gray-300 hover:bg-gray-700 border border-gray-700'
-                }`}
+            ];
+            return (
+              <div
+                className="flex flex-wrap gap-2 border-b border-gray-700 pb-3"
+                role="tablist"
+                aria-label="Welcome Wagon sections"
               >
-                {t.label}
-              </button>
-            ))}
-          </div>
+                {wwTabs.map((t, idx) => {
+                  const selected = tab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      id={`${tabPrefix}-tab-${t.id}`}
+                      ref={(el) => {
+                        tabRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      aria-controls={`${tabPrefix}-panel-${t.id}`}
+                      tabIndex={selected ? 0 : -1}
+                      onKeyDown={(e) =>
+                        handleRovingKeyDown(
+                          e,
+                          wwTabs,
+                          idx,
+                          (next) => setTab(next.id),
+                          tabRefs
+                        )
+                      }
+                      onClick={() => setTab(t.id)}
+                      className={`px-3.5 py-2 rounded-lg text-sm font-medium transition ${
+                        selected
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-gray-800 text-gray-300 hover:bg-gray-700 border border-gray-700'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })()}
 
+          <div
+            id={`${tabPrefix}-panel-${tab}`}
+            role="tabpanel"
+            aria-labelledby={`${tabPrefix}-tab-${tab}`}
+            className="space-y-4"
+          >
           {tab === 'welcome-queue' && (
             <WelcomeQueueTab
               queueData={queueData}
@@ -598,6 +641,7 @@ function WelcomeWagon({ user }) {
               onUngraduate={setUngradTarget}
             />
           )}
+          </div>
         </div>
       )}
 

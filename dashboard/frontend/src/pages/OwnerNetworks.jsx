@@ -13,7 +13,8 @@ import {
   StarIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch } from '../api';
+import { apiDownload, apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuilds } from '../context/GuildContext';
 import { useToast } from '../context/ToastContext';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -83,12 +84,15 @@ export default function OwnerNetworks() {
   // Platform ops
   const [syncingCmds, setSyncingCmds] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
+  const loadGuard = useAbortableRequest();
 
   const loadData = useCallback(async () => {
+    const { signal, isCurrent } = loadGuard.begin();
     try {
       setLoading(true);
       setError(null);
-      const data = await apiFetch('/api/owner/guilds');
+      const data = await apiFetch('/api/owner/guilds', { signal });
+      if (!isCurrent()) return;
       const gList = data.guilds || [];
       const nList = data.networks || [];
       setGuilds(gList);
@@ -107,11 +111,12 @@ export default function OwnerNetworks() {
         return nList.length > 0 ? String(nList[0].id) : '';
       });
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setError(err.message || 'Could not load owner networks console.');
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, []);
+  }, [loadGuard]);
 
   useEffect(() => {
     document.title = 'Community Networks & Servers · WLM Owner Console';

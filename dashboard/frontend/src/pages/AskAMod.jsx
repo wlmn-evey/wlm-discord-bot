@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   ArrowTopRightOnSquareIcon,
@@ -6,13 +6,15 @@ import {
   HandRaisedIcon,
   MagnifyingGlassIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TimeDisplay from '../components/TimeDisplay';
 import { safeHttpsUrl } from '../utils/format';
+import { handleRovingKeyDown } from '../utils/a11y';
 import { ASK_MOD_TOPICS, topicLabel } from '../components/askmod/constants';
 import {
   AskModCloseModal,
@@ -46,14 +48,35 @@ export default function AskAMod({ user }) {
   const [closeTarget, setCloseTarget] = useState(null);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const tabPrefix = useId();
+  const tabRefs = useRef([]);
+  const askModTabs = useMemo(
+    () => [
+      { id: 'active', label: 'Active Threads' },
+      { id: 'archive', label: 'Archive' },
+      ...(isAdmin ? [{ id: 'settings', label: 'Settings & Panel' }] : []),
+    ],
+    [isAdmin]
+  );
+  const settingsGuard = useAbortableRequest();
+  const inquiriesGuard = useAbortableRequest();
+  const detailGuard = useAbortableRequest();
 
   const loadSettings = useCallback(async () => {
-    const cfg = await apiFetch('/api/ask-mod/settings');
-    setSettings(cfg);
-  }, []);
+    const { signal, isCurrent } = settingsGuard.begin();
+    try {
+      const cfg = await apiFetch('/api/ask-mod/settings', { signal });
+      if (!isCurrent()) return;
+      setSettings(cfg);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      throw err;
+    }
+  }, [settingsGuard]);
 
   const loadInquiries = useCallback(async () => {
     if (tab === 'settings') return;
+    const { signal, isCurrent } = inquiriesGuard.begin();
     const params = new URLSearchParams({
       limit: String(PAGE_SIZE),
       offset: String(offset),
@@ -71,45 +94,61 @@ export default function AskAMod({ user }) {
     if (topicFilter) params.set('topic', topicFilter);
     if (searchText.trim()) params.set('q', searchText.trim());
 
-    const res = await apiFetch(`/api/ask-mod/inquiries?${params.toString()}`);
-    const total = res.total ?? 0;
-    if (offset > 0 && (total === 0 || offset >= total)) {
-      setOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
-      return;
+    try {
+      const res = await apiFetch(`/api/ask-mod/inquiries?${params.toString()}`, { signal });
+      if (!isCurrent()) return;
+      const total = res.total ?? 0;
+      if (offset > 0 && (total === 0 || offset >= total)) {
+        setOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
+        return;
+      }
+      setListData(res);
+      if (res.counts) setCounts(res.counts);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      throw err;
     }
-    setListData(res);
-    if (res.counts) setCounts(res.counts);
-  }, [tab, activeSubfilter, topicFilter, searchText, offset, currentUserId]);
+  }, [tab, activeSubfilter, topicFilter, searchText, offset, currentUserId, inquiriesGuard]);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
     try {
       await Promise.all([loadSettings(), loadInquiries()]);
     } catch (err) {
-      toast.error(err.message || 'Failed to load Ask a Mod inquiries.');
+      if (!isAbortError(err)) {
+        toast.error(err.message || 'Failed to load Ask a Mod inquiries.');
+      }
     } finally {
       setRefreshing(false);
     }
   }, [loadSettings, loadInquiries, toast]);
 
   useEffect(() => {
-    loadSettings().catch((err) => toast.error(err.message || 'Failed to load Ask a Mod settings.'));
+    loadSettings().catch((err) => {
+      if (!isAbortError(err)) toast.error(err.message || 'Failed to load Ask a Mod settings.');
+    });
   }, [loadSettings, toast]);
 
   useEffect(() => {
     const t = setTimeout(() => {
-      loadInquiries().catch((err) =>
-        toast.error(err.message || 'Failed to load Ask a Mod threads.')
-      );
+      loadInquiries().catch((err) => {
+        if (!isAbortError(err)) toast.error(err.message || 'Failed to load Ask a Mod threads.');
+      });
     }, 180);
-    return () => clearTimeout(t);
-  }, [loadInquiries, toast]);
+    return () => {
+      clearTimeout(t);
+      inquiriesGuard.abort();
+    };
+  }, [loadInquiries, toast, inquiriesGuard]);
 
   const openDetail = async (id) => {
+    const { signal, isCurrent } = detailGuard.begin();
     try {
-      const res = await apiFetch(`/api/ask-mod/inquiries/${id}`);
+      const res = await apiFetch(`/api/ask-mod/inquiries/${id}`, { signal });
+      if (!isCurrent()) return;
       setDetailData(res);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message || 'Failed to load inquiry thread.');
     }
   };
@@ -338,63 +377,68 @@ export default function AskAMod({ user }) {
           role="tablist"
           aria-label="Ask a Mod views"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'active'}
-            onClick={() => {
-              setTab('active');
-              setOffset(0);
-            }}
-            className={`px-4 py-2 rounded-lg text-sm font-medium transition inline-flex items-center gap-2 ${
-              tab === 'active'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
-            }`}
-          >
-            Active Threads
-            {(counts?.active ?? 0) > 0 && (
-              <span className="px-2 py-0.5 text-xs rounded-full bg-sky-500/25 text-sky-200 border border-sky-400/40">
-                {counts.active}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'archive'}
-            onClick={() => {
-              setTab('archive');
-              setOffset(0);
-            }}
-            className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
-              tab === 'archive'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
-            }`}
-          >
-            Archive ({(counts?.resolved ?? 0) + (counts?.closed ?? 0)})
-          </button>
-          {isAdmin && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'settings'}
-              onClick={() => setTab('settings')}
-              className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
-                tab === 'settings'
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
-              }`}
-            >
-              Settings &amp; Panel
-            </button>
-          )}
+          {askModTabs.map((t, idx) => {
+            const selected = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                id={`${tabPrefix}-tab-${t.id}`}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`${tabPrefix}-panel-${t.id}`}
+                tabIndex={selected ? 0 : -1}
+                onKeyDown={(e) =>
+                  handleRovingKeyDown(
+                    e,
+                    askModTabs,
+                    idx,
+                    (next) => {
+                      setTab(next.id);
+                      if (next.id !== 'settings') setOffset(0);
+                    },
+                    tabRefs
+                  )
+                }
+                onClick={() => {
+                  setTab(t.id);
+                  if (t.id !== 'settings') setOffset(0);
+                }}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition inline-flex items-center gap-2 ${
+                  selected
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                }`}
+              >
+                {t.id === 'active' && (
+                  <>
+                    Active Threads
+                    {(counts?.active ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 text-xs rounded-full bg-sky-500/25 text-sky-200 border border-sky-400/40">
+                        {counts.active}
+                      </span>
+                    )}
+                  </>
+                )}
+                {t.id === 'archive' &&
+                  `Archive (${(counts?.resolved ?? 0) + (counts?.closed ?? 0)})`}
+                {t.id === 'settings' && 'Settings & Panel'}
+              </button>
+            );
+          })}
         </div>
 
         {/* Active / Archive List */}
         {tab !== 'settings' && (
-          <div className="space-y-4">
+          <div
+            id={`${tabPrefix}-panel-${tab}`}
+            role="tabpanel"
+            aria-labelledby={`${tabPrefix}-tab-${tab}`}
+            className="space-y-4"
+          >
             <div className="flex flex-wrap items-center gap-3 bg-gray-800/50 border border-gray-700/80 rounded-xl p-4">
               {tab === 'active' && (
                 <div className="flex flex-wrap gap-1.5">
@@ -427,9 +471,10 @@ export default function AskAMod({ user }) {
               )}
 
               <div className="relative flex-1 min-w-[200px]">
-                <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                 <input
                   type="text"
+                  aria-label="Search Ask a Mod threads"
                   value={searchText}
                   onChange={(e) => {
                     setSearchText(e.target.value);
@@ -441,6 +486,7 @@ export default function AskAMod({ user }) {
               </div>
 
               <select
+                aria-label="Filter by topic"
                 value={topicFilter}
                 onChange={(e) => {
                   setTopicFilter(e.target.value);
@@ -605,14 +651,20 @@ export default function AskAMod({ user }) {
 
         {/* Settings Tab */}
         {tab === 'settings' && isAdmin && (
-          <AskModSettingsTab
-            settings={settings}
-            textChannels={textChannels}
-            roles={roles}
-            busy={busy}
-            onSaveSettings={handleSaveSettings}
-            onPostHubPanel={handlePostHubPanel}
-          />
+          <div
+            id={`${tabPrefix}-panel-settings`}
+            role="tabpanel"
+            aria-labelledby={`${tabPrefix}-tab-settings`}
+          >
+            <AskModSettingsTab
+              settings={settings}
+              textChannels={textChannels}
+              roles={roles}
+              busy={busy}
+              onSaveSettings={handleSaveSettings}
+              onPostHubPanel={handlePostHubPanel}
+            />
+          </div>
         )}
       </div>
 

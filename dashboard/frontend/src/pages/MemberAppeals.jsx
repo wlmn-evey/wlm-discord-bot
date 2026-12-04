@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import {
   CheckCircleIcon,
   ClockIcon,
@@ -14,10 +14,10 @@ import MemberServerPicker from '../components/MemberServerPicker';
 import { humanizeAction } from '../utils/format';
 
 const APPEAL_BADGES = {
-  pending: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
-  upheld: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
-  reduced: 'bg-sky-500/15 text-sky-300 border-sky-500/40',
-  overturned: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
+  pending: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+  upheld: 'bg-clay-bg text-clay-ink border-clay-border',
+  reduced: 'bg-sky-bg text-sky-ink border-sky-border',
+  overturned: 'bg-sage-bg text-sage-ink border-sage-border',
 };
 
 const AUTH_ERROR_MESSAGES = {
@@ -188,28 +188,28 @@ export default function MemberAppeals() {
           allowExternalSelection
         />
 
-        <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
+        <div className="wlm-surface p-6 sm:p-8 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3.5">
-              <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
-                <ScaleIcon className="h-7 w-7" />
+              <div className="p-3 rounded-xl bg-accent-soft border border-accent-border text-accent-ink">
+                <ScaleIcon className="h-7 w-7" aria-hidden="true" />
               </div>
               <div>
-                <h1 className="text-2xl font-bold text-white">Moderation Appeals</h1>
-                <p className="text-sm text-gray-400">
+                <h1 className="font-display text-2xl font-bold text-ink">Moderation Appeals</h1>
+                <p className="text-sm text-ink-muted">
                   Request an independent staff review of a warning, timeout, kick, or ban on your account.
                 </p>
               </div>
             </div>
             {member && (
               <div className="flex items-center gap-3">
-                <span className="text-sm text-gray-300">
-                  Signed in as <strong className="text-white">{member.display_name || member.username}</strong>
+                <span className="text-sm text-ink-secondary">
+                  Signed in as <strong className="text-ink">{member.display_name || member.username}</strong>
                 </span>
                 <button
                   type="button"
                   onClick={handleSignOut}
-                  className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-1.5 text-xs font-semibold text-gray-100"
+                  className="wlm-pressable rounded-lg bg-inset hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink transition-colors"
                 >
                   Sign Out
                 </button>
@@ -218,21 +218,36 @@ export default function MemberAppeals() {
           </div>
 
           {authErrorParam && !member && (
-            <div className="p-3.5 rounded-xl bg-amber-900/40 border border-amber-600/60 text-amber-200 text-sm">
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm"
+            >
               {AUTH_ERROR_MESSAGES[authErrorParam] || 'Discord sign-in could not be completed. Please try again.'}
             </div>
           )}
 
           {loading ? (
-            <div className="py-12 text-center text-gray-400 text-sm">Loading your appeal records...</div>
+            <div className="py-12 text-center text-ink-muted text-sm">Loading your appeal records...</div>
           ) : error ? (
-            <div className="p-4 rounded-xl bg-red-900/40 border border-red-600/60 text-red-200 text-sm">
-              {error}
+            <div
+              role="alert"
+              className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm flex items-center justify-between gap-3"
+            >
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => loadAll()}
+                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
+              >
+                Retry
+              </button>
             </div>
           ) : !member ? (
-            <div className="bg-gray-900/70 border border-gray-700 rounded-xl p-6 text-center space-y-4">
-              <h2 className="text-lg font-semibold text-white">Sign in with Discord to review your cases</h2>
-              <p className="text-sm text-gray-300 max-w-lg mx-auto">
+            <div className="wlm-inset p-6 text-center space-y-4">
+              <h2 className="font-display text-lg font-semibold text-ink">
+                Sign in with Discord to review your cases
+              </h2>
+              <p className="text-sm text-ink-secondary max-w-lg mx-auto">
                 This portal works even if you were kicked or banned from the server. Appeals are always reviewed by a different moderator within 72 hours.
               </p>
               <a
@@ -241,7 +256,7 @@ export default function MemberAppeals() {
                     withGuildQuery('/appeals', selectedGuildId)
                   )}`
                 )}
-                className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white transition"
+                className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover px-5 py-2.5 text-sm font-semibold text-on-accent transition-colors"
               >
                 Sign in with Discord
               </a>
@@ -251,12 +266,12 @@ export default function MemberAppeals() {
               <div className="space-y-8">
                 {/* Appealable Cases */}
                 <section className="space-y-3">
-                  <h2 className="text-lg font-semibold text-white flex items-center gap-2">
-                    <ShieldExclamationIcon className="h-5 w-5 text-amber-400" />
+                  <h2 className="font-display text-lg font-semibold text-ink flex items-center gap-2">
+                    <ShieldExclamationIcon className="h-5 w-5 text-ochre-ink" aria-hidden="true" />
                     Moderation Cases on Your Account
                   </h2>
                   {data.cases.length === 0 ? (
-                    <div className="rounded-xl bg-gray-900/60 border border-gray-700 p-5 text-sm text-gray-400">
+                    <div className="wlm-inset p-5 text-sm text-ink-muted">
                       No active appealable moderation cases found on your account.
                     </div>
                   ) : (
@@ -264,24 +279,24 @@ export default function MemberAppeals() {
                       {data.cases.map((c) => (
                         <div
                           key={c.id}
-                          className="rounded-xl bg-gray-900/60 border border-gray-700 p-4 flex flex-wrap items-start justify-between gap-3"
+                          className="wlm-inset p-4 flex flex-wrap items-start justify-between gap-3"
                         >
                           <div className="space-y-1 min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono text-xs text-gray-400">Case #{c.id}</span>
-                              <span className="rounded-full bg-gray-700 px-2.5 py-0.5 text-xs font-semibold text-white">
+                              <span className="font-mono text-xs text-ink-muted">Case #{c.id}</span>
+                              <span className="rounded-full bg-card border border-line px-2.5 py-0.5 text-xs font-semibold text-ink">
                                 {humanizeAction(c.action)}
                               </span>
-                              <span className="text-xs text-gray-400">
+                              <span className="text-xs text-ink-muted">
                                 <TimeDisplay value={c.created_at} />
                               </span>
                             </div>
-                            <p className="text-sm text-gray-200 break-words">{c.reason}</p>
+                            <p className="text-sm text-ink-secondary break-words">{c.reason}</p>
                           </div>
                           {c.already_appealed ? (
                             <span
                               className={`rounded-full border px-2.5 py-1 text-xs font-semibold capitalize ${
-                                APPEAL_BADGES[c.appeal_status] || 'bg-gray-700 text-gray-200 border-gray-600'
+                                APPEAL_BADGES[c.appeal_status] || 'bg-card text-ink-secondary border-line'
                               }`}
                             >
                               Appealed ({c.appeal_status})
@@ -293,7 +308,7 @@ export default function MemberAppeals() {
                                 setSelectedCase(c);
                                 setReason('');
                               }}
-                              className="rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white transition"
+                              className="wlm-pressable rounded-xl bg-accent hover:bg-accent-hover px-3.5 py-1.5 text-xs font-semibold text-on-accent transition-colors"
                             >
                               Appeal Case #{c.id}
                             </button>
@@ -308,15 +323,19 @@ export default function MemberAppeals() {
                 {selectedCase && (
                   <form
                     onSubmit={handleSubmit}
-                    className="rounded-xl bg-indigo-950/35 border border-indigo-500/40 p-5 space-y-3"
+                    className="rounded-xl bg-accent-soft/60 border border-accent-border p-5 space-y-3"
                   >
-                    <h3 className="text-base font-semibold text-white">
+                    <h3 className="font-display text-base font-semibold text-ink">
                       Submit Appeal for Case #{selectedCase.id} ({humanizeAction(selectedCase.action)})
                     </h3>
-                    <p className="text-xs text-indigo-200/80">
+                    <p className="text-xs text-ink-secondary">
                       Explain calmly why you believe this action was mistaken or should be reduced. A different moderator will review your request within 72 hours.
                     </p>
+                    <label htmlFor="appeal-reason-input" className="sr-only">
+                      Appeal explanation for Case #{selectedCase.id}
+                    </label>
                     <textarea
+                      id="appeal-reason-input"
                       rows={4}
                       required
                       minLength={10}
@@ -324,20 +343,20 @@ export default function MemberAppeals() {
                       value={reason}
                       onChange={(e) => setReason(e.target.value)}
                       placeholder="Provide context or anything you'd like the reviewing staff member to know (10–1,500 characters)..."
-                      className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3.5 py-2.5 text-sm text-white placeholder-gray-500"
+                      className="w-full rounded-xl bg-card border border-line-strong px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
                     />
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="submit"
                         disabled={submitting}
-                        className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white"
+                        className="wlm-pressable rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 px-4 py-2 text-xs font-semibold text-on-accent transition-colors"
                       >
                         {submitting ? 'Submitting...' : 'Submit Appeal'}
                       </button>
                       <button
                         type="button"
                         onClick={() => setSelectedCase(null)}
-                        className="rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2 text-xs font-semibold text-gray-100"
+                        className="wlm-pressable rounded-xl bg-card hover:bg-hover border border-line px-4 py-2 text-xs font-semibold text-ink transition-colors"
                       >
                         Cancel
                       </button>
@@ -346,46 +365,46 @@ export default function MemberAppeals() {
                 )}
 
                 {/* Existing Appeals */}
-                <section className="space-y-3 border-t border-gray-700 pt-6">
-                  <h2 className="text-lg font-semibold text-white flex items-center gap-2">
-                    <ClockIcon className="h-5 w-5 text-indigo-400" />
+                <section className="space-y-3 border-t border-line pt-6">
+                  <h2 className="font-display text-lg font-semibold text-ink flex items-center gap-2">
+                    <ClockIcon className="h-5 w-5 text-accent-ink" aria-hidden="true" />
                     Your Submitted Appeals
                   </h2>
                   {data.appeals.length === 0 ? (
-                    <p className="text-sm text-gray-400">You have not submitted any appeals yet.</p>
+                    <p className="text-sm text-ink-muted">You have not submitted any appeals yet.</p>
                   ) : (
                     <div className="space-y-3">
                       {data.appeals.map((a) => (
                         <div
                           key={a.id}
-                          className="rounded-xl bg-gray-900/60 border border-gray-700 p-4 space-y-2"
+                          className="wlm-inset p-4 space-y-2"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
-                              <span className="font-mono text-xs text-gray-400">
+                              <span className="font-mono text-xs text-ink-muted">
                                 Appeal #{a.id} · Case #{a.case_id}
                               </span>
-                              <span className="text-xs text-gray-300">{humanizeAction(a.action)}</span>
+                              <span className="text-xs text-ink-secondary">{humanizeAction(a.action)}</span>
                             </div>
                             <span
                               className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold capitalize ${
-                                APPEAL_BADGES[a.status] || 'bg-gray-700 text-gray-200 border-gray-600'
+                                APPEAL_BADGES[a.status] || 'bg-card text-ink-secondary border-line'
                               }`}
                             >
                               {a.status}
                             </span>
                           </div>
-                          <p className="text-sm text-gray-200">{a.reason}</p>
+                          <p className="text-sm text-ink">{a.reason}</p>
                           {a.reviewer_reason && (
-                            <div className="rounded-lg bg-gray-800 border border-gray-700 p-3 text-xs text-gray-200 flex items-start gap-2">
-                              <CheckCircleIcon className="h-4 w-4 text-indigo-300 shrink-0 mt-0.5" />
+                            <div className="rounded-lg bg-card border border-line p-3 text-xs text-ink-secondary flex items-start gap-2">
+                              <CheckCircleIcon className="h-4 w-4 text-accent-ink shrink-0 mt-0.5" aria-hidden="true" />
                               <div>
-                                <p className="font-semibold text-gray-300 mb-0.5">Staff Decision Note</p>
+                                <p className="font-semibold text-ink mb-0.5">Staff Decision Note</p>
                                 <p>{a.reviewer_reason}</p>
                               </div>
                             </div>
                           )}
-                          <p className="text-xs text-gray-400">
+                          <p className="text-xs text-ink-muted">
                             Submitted <TimeDisplay value={a.created_at} />
                             {a.status === 'pending' && a.timeout_at && (
                               <>

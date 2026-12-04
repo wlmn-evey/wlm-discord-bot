@@ -9,7 +9,7 @@ function ConfigError({ missingKeys, onRetry }) {
       <div className="fixed top-4 right-4 z-30">
         <ComfortControls />
       </div>
-      <div className="wlm-surface wlm-dialog-enter p-7 sm:p-8 max-w-2xl w-full space-y-5">
+      <div className="wlm-surface p-7 sm:p-8 max-w-2xl w-full space-y-5">
         <BrandLogo className="h-12 w-auto" />
         <div className="flex items-start gap-3.5">
           <div className="p-2.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink shrink-0">

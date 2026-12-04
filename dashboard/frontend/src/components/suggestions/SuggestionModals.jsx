@@ -97,7 +97,7 @@ export function SuggestionRejectModal({ suggestion, busy, onCancel, onSubmit }) 
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             placeholder="Share a brief, friendly note explaining why this wasn't published (sent via DM if DMs are open)..."
-            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
           />
         </div>
 

@@ -8,7 +8,8 @@ import {
   ListBulletIcon,
   Squares2X2Icon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { usePreferences } from '../context/PreferencesContext';
@@ -75,27 +76,37 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
-  const initialStep = searchParams.get('step');
+  const urlStep = searchParams.get('step');
   const [activeStepId, setActiveStepId] = useState(() =>
-    SETUP_STEPS.some((s) => s.id === initialStep) ? initialStep : 'onboarding'
+    SETUP_STEPS.some((s) => s.id === urlStep) ? urlStep : 'onboarding'
   );
   const [showAllSettings, setShowAllSettings] = useState(false);
   const [sampleNick, setSampleNick] = useState('Alex (she/her)');
   const [botNamePreview, setBotNamePreview] = useState('');
+  const configGuard = useAbortableRequest();
+
+  useEffect(() => {
+    if (urlStep && SETUP_STEPS.some((s) => s.id === urlStep)) {
+      setActiveStepId(urlStep);
+    }
+  }, [urlStep]);
 
   const loadConfig = useCallback(async () => {
+    const { signal, isCurrent } = configGuard.begin();
     try {
       setLoading(true);
       setError(null);
-      const data = await apiFetch('/api/config');
+      const data = await apiFetch('/api/config', { signal });
+      if (!isCurrent()) return;
       setConfig(data);
       setForm(formFromConfig(data));
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setError(err.message);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, []);
+  }, [configGuard]);
 
   useEffect(() => {
     loadConfig();

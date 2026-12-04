@@ -14,6 +14,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { useGuilds } from '../context/GuildContext';
 import { useToast } from '../context/ToastContext';
+import { safeHttpsUrl } from '../utils/format';
 import MolecularField from '../components/MolecularField';
 import SpotlightSurface from '../components/SpotlightSurface';
 
@@ -64,6 +65,7 @@ export default function ServerPicker() {
     allowlistEnabled,
     isBotOwner,
     loading,
+    error,
     refreshGuilds,
   } = useGuilds();
 
@@ -138,6 +140,26 @@ export default function ServerPicker() {
           </div>
         </div>
       </motion.section>
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-clay-bg border border-clay-border px-4 py-3 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <ExclamationTriangleIcon className="h-5 w-5 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>Could not load your Discord server list: {error}</span>
+          </div>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={handleRefresh}
+            className="wlm-pressable px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent disabled:opacity-50"
+          >
+            {loading ? 'Retrying...' : 'Retry'}
+          </button>
+        </div>
+      )}
 
       {allowlistEnabled && (
         <div className="rounded-2xl bg-ochre-bg border border-ochre-border px-4 py-3 text-xs text-ochre-ink flex items-start gap-2.5">
@@ -313,33 +335,36 @@ export default function ServerPicker() {
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {invitableGuilds.map((g) => (
-              <div
-                key={g.guild_id}
-                className="wlm-surface p-4 flex items-center justify-between gap-3"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <GuildIcon guild={g} />
-                  <div className="min-w-0">
-                    <p className="text-sm font-semibold text-ink truncate">{g.name}</p>
-                    <p className="text-[11px] text-ink-muted">Bot not installed yet</p>
+            {invitableGuilds.map((g) => {
+              const safeInvite = safeHttpsUrl(g.invite_url);
+              return (
+                <div
+                  key={g.guild_id}
+                  className="wlm-surface p-4 flex items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <GuildIcon guild={g} />
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-ink truncate">{g.name}</p>
+                      <p className="text-[11px] text-ink-muted">Bot not installed yet</p>
+                    </div>
                   </div>
+                  {safeInvite ? (
+                    <a
+                      href={safeInvite}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="wlm-pressable shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent"
+                    >
+                      <PlusCircleIcon className="h-4 w-4" aria-hidden="true" />
+                      Add Bot
+                    </a>
+                  ) : (
+                    <span className="text-[11px] text-ink-muted shrink-0">Set Client ID</span>
+                  )}
                 </div>
-                {g.invite_url ? (
-                  <a
-                    href={g.invite_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="wlm-pressable shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent"
-                  >
-                    <PlusCircleIcon className="h-4 w-4" aria-hidden="true" />
-                    Add Bot
-                  </a>
-                ) : (
-                  <span className="text-[11px] text-ink-muted shrink-0">Set Client ID</span>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

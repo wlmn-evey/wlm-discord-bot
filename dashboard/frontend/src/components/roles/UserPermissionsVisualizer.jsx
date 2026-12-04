@@ -445,7 +445,7 @@ export default function UserPermissionsVisualizer({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search by display name, @username, or Discord user ID..."
-            className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus:outline-none"
+            className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent"
           />
         </div>
 
@@ -807,7 +807,7 @@ export default function UserPermissionsVisualizer({
                       aria-label="Test adding a role"
                       value={addRoleId}
                       onChange={(e) => setAddRoleId(e.target.value)}
-                      className="rounded-lg bg-gray-900 border border-gray-700 text-xs text-gray-200 px-2 py-1 focus:border-indigo-500 focus:outline-none max-w-[165px]"
+                      className="rounded-lg bg-gray-900 border border-gray-700 text-xs text-gray-200 px-2 py-1 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent max-w-[165px]"
                     >
                       <option value="">+ Test adding role...</option>
                       {availableToAddRoles.map((r) => (
@@ -938,7 +938,7 @@ export default function UserPermissionsVisualizer({
                     value={channelSearch}
                     onChange={(e) => setChannelSearch(e.target.value)}
                     placeholder="Filter channels..."
-                    className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-gray-900 border border-gray-700 text-xs text-white placeholder-gray-500 focus:border-indigo-500 focus:outline-none"
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-gray-900 border border-gray-700 text-xs text-white placeholder-gray-500 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent"
                   />
                 </div>
                 <div className="flex flex-wrap gap-1">

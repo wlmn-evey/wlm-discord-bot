@@ -69,9 +69,14 @@ function ServerSwitcher({
 }) {
   const [open, setOpen] = useState(false);
   const menuRef = useRef(null);
+  const triggerRef = useRef(null);
+  const optionRefs = useRef([]);
   const navigate = useNavigate();
 
-  useModalEscape(open, () => setOpen(false), false);
+  useModalEscape(open, () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  }, false);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -86,6 +91,18 @@ function ServerSwitcher({
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!open || connectedGuilds.length === 0) return;
+    const selectedIdx = Math.max(
+      0,
+      connectedGuilds.findIndex((g) => g.guild_id === guildId)
+    );
+    const frame = window.requestAnimationFrame(() => {
+      optionRefs.current[selectedIdx]?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, connectedGuilds, guildId]);
+
   const goTo = (dest) => {
     if (onBeforeNavigate && !onBeforeNavigate(dest)) {
       setOpen(false);
@@ -94,6 +111,23 @@ function ServerSwitcher({
     setOpen(false);
     navigate(dest);
     onNavigate?.();
+  };
+
+  const handleOptionKeyDown = (e, idx) => {
+    if (connectedGuilds.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      optionRefs.current[(idx + 1) % connectedGuilds.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      optionRefs.current[(idx - 1 + connectedGuilds.length) % connectedGuilds.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      optionRefs.current[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      optionRefs.current[connectedGuilds.length - 1]?.focus();
+    }
   };
 
   const displayName = activeGuild?.name || guildName || 'Select a Server';
@@ -108,8 +142,15 @@ function ServerSwitcher({
   return (
     <div ref={menuRef} className="relative mb-3 shrink-0">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
+        onKeyDown={(e) => {
+          if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
         aria-expanded={open}
         aria-haspopup="listbox"
         className="wlm-pressable w-full flex items-center justify-between gap-2 rounded-xl bg-card hover:bg-hover border border-line hover:border-line-strong px-2.5 py-2 text-left shadow-2xs"
@@ -132,8 +173,6 @@ function ServerSwitcher({
       <AnimatePresence>
         {open && (
           <motion.div
-            role="listbox"
-            aria-label="Switch Discord server"
             initial={{ opacity: 0, y: -6, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -4, scale: 0.98 }}
@@ -145,39 +184,45 @@ function ServerSwitcher({
                 Your Servers
               </div>
             )}
-            {connectedGuilds.map((g) => {
-              const isSelected = g.guild_id === guildId;
-              return (
-                <button
-                  key={g.guild_id}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  onClick={() => goTo(`/g/${g.guild_id}`)}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-left transition-colors ${
-                    isSelected
-                      ? 'bg-accent-soft text-accent-ink'
-                      : 'text-ink-secondary hover:bg-hover hover:text-ink'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <GuildAvatar guild={g} size="sm" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold truncate">{g.name}</p>
-                      <p className="text-[11px] text-ink-muted truncate">
-                        {g.network_name
-                          ? g.network_name
-                          : g.is_primary
-                            ? 'Primary'
-                            : 'Standalone'}
-                        {!g.setup_completed ? ' · Needs setup' : ''}
-                      </p>
+            <div role="listbox" aria-label="Switch Discord server">
+              {connectedGuilds.map((g, idx) => {
+                const isSelected = g.guild_id === guildId;
+                return (
+                  <button
+                    key={g.guild_id}
+                    ref={(el) => {
+                      optionRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    onKeyDown={(e) => handleOptionKeyDown(e, idx)}
+                    onClick={() => goTo(`/g/${g.guild_id}`)}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-left transition-colors ${
+                      isSelected
+                        ? 'bg-accent-soft text-accent-ink'
+                        : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <GuildAvatar guild={g} size="sm" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold truncate">{g.name}</p>
+                        <p className="text-[11px] text-ink-muted truncate">
+                          {g.network_name
+                            ? g.network_name
+                            : g.is_primary
+                              ? 'Primary'
+                              : 'Standalone'}
+                          {!g.setup_completed ? ' · Needs setup' : ''}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                  {isSelected && <CheckIcon className="h-4 w-4 text-accent-ink shrink-0" />}
-                </button>
-              );
-            })}
+                    {isSelected && <CheckIcon className="h-4 w-4 text-accent-ink shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
 
             <div className="my-1.5 border-t border-line" />
             <button
@@ -185,7 +230,7 @@ function ServerSwitcher({
               onClick={() => goTo('/servers')}
               className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-accent-ink hover:bg-hover transition-colors"
             >
-              <PlusCircleIcon className="h-4 w-4 shrink-0" />
+              <PlusCircleIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
               All Servers &amp; Add Bot
             </button>
             {isBotOwner && (
@@ -194,7 +239,7 @@ function ServerSwitcher({
                 onClick={() => goTo('/owner/networks')}
                 className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-ochre-ink hover:bg-hover transition-colors"
               >
-                <GlobeAltIcon className="h-4 w-4 shrink-0" />
+                <GlobeAltIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
                 Networks &amp; Servers (Owner)
               </button>
             )}

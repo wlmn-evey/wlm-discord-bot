@@ -324,6 +324,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
             </p>
             <input
               type="text"
+              aria-label="Member pronouns"
               maxLength={28}
               value={pronouns}
               onChange={(e) => setPronouns(e.target.value)}
@@ -332,6 +333,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
             />
             <input
               type="text"
+              aria-label="Preferred nickname"
               maxLength={24}
               value={preferredName}
               onChange={(e) => setPreferredName(e.target.value)}
@@ -533,6 +535,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
               </div>
               <input
                 type="text"
+                aria-label="Promotion or demotion reason"
                 maxLength={300}
                 value={promoReason}
                 onChange={(e) => setPromoReason(e.target.value)}
@@ -561,6 +564,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                   </label>
                   {promoAnnounce && (
                     <select
+                      aria-label="Promotion announcement channel"
                       required
                       value={promoChannelId}
                       onChange={(e) => setPromoChannelId(e.target.value)}
@@ -693,6 +697,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
             </div>
             <input
               type="text"
+              aria-label="Role change audit reason"
               maxLength={300}
               value={roleReason}
               onChange={(e) => setRoleReason(e.target.value)}

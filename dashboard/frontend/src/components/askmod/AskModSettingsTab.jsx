@@ -85,7 +85,7 @@ export default function AskModSettingsTab({
           <select
             value={panelChannelId}
             onChange={(e) => setPanelChannelId(e.target.value)}
-            className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus-visible:ring-2 focus-visible:ring-accent"
           >
             <option value="">Choose a Discord channel…</option>
             {(textChannels || []).map((ch) => (
