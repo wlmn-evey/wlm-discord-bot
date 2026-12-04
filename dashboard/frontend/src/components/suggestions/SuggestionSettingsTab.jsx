@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { PaperAirplaneIcon } from '@heroicons/react/24/outline';
 
 export default function SuggestionSettingsTab({
@@ -9,6 +9,7 @@ export default function SuggestionSettingsTab({
   onSaveSettings,
   onPostHubPanel,
 }) {
+  const fieldId = useId();
   const [form, setForm] = useState(null);
   const [panelChannelId, setPanelChannelId] = useState('');
 
@@ -58,6 +59,7 @@ export default function SuggestionSettingsTab({
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <select
+            aria-label="Channel for permanent Suggestion Box panel"
             value={panelChannelId}
             onChange={(e) => setPanelChannelId(e.target.value)}
             className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus-visible:ring-2 focus-visible:ring-accent"
@@ -105,10 +107,11 @@ export default function SuggestionSettingsTab({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-board-channel`} className="block text-xs font-medium text-gray-300 mb-1">
               Public Suggestion Board Channel (Text or Forum)
             </label>
             <select
+              id={`${fieldId}-board-channel`}
               value={form.board_channel_id}
               onChange={(e) => update('board_channel_id', e.target.value)}
               className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -139,10 +142,11 @@ export default function SuggestionSettingsTab({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-alert-channel`} className="block text-xs font-medium text-gray-300 mb-1">
               Staff Moderation Alert Channel
             </label>
             <select
+              id={`${fieldId}-alert-channel`}
               value={form.mod_alert_channel_id}
               onChange={(e) => update('mod_alert_channel_id', e.target.value)}
               className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -209,10 +213,11 @@ export default function SuggestionSettingsTab({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-gray-700/70">
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-suggestions-per-day`} className="block text-xs font-medium text-gray-300 mb-1">
               Max Suggestions per Member (24h)
             </label>
             <input
+              id={`${fieldId}-suggestions-per-day`}
               type="number"
               min={1}
               max={100}
