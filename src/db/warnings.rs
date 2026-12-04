@@ -286,6 +286,31 @@ pub async fn count_channel_warnings_since(
     Ok(row.0)
 }
 
+/// Count non-deleted channel flags (`/yellow` or `/red`, where `user_id IS NULL`) raised by a
+/// specific user in a guild since the given UTC timestamp (used for the rolling 24h member cap).
+pub async fn count_user_channel_flags_since(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    since: DateTime<Utc>,
+) -> sqlx::Result<i64> {
+    let since_str = since.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let row: (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*) FROM warnings
+        WHERE guild_id = $1 AND user_id IS NULL AND moderator_id = $2
+          AND deleted_at IS NULL AND created_at > $3
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(since_str)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row.0)
+}
+
 /// Count `(total_warnings, active_warnings)` for a specific user (used for escalation visibility).
 pub async fn count_user_warnings(
     pool: &PgPool,

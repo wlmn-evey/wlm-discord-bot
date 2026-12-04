@@ -524,16 +524,17 @@ export function ModerationStepPanel({ form, updateField, onFocusStep }) {
         onChange={(v) => updateField('flag_alert_channel_id', v)}
         onFocusField={onFocusStep}
         emptyLabel="Not assigned (flag alerts disabled)"
-        helperText="Receives live Yellow and Red alerts when staff flag a heated channel with /yellow or /red."
+        helperText="Receives live Yellow and Red alerts when members or staff flag a channel with /yellow or /red."
       />
 
       <div className="space-y-2.5">
         <label htmlFor="cfg-mod-roles" className="block text-sm font-medium text-gray-200">
-          Moderator Roles (Dashboard &amp; Flag Access)
+          Moderator Roles (Dashboard, Flag Pings &amp; Triage)
         </label>
         <p className="text-xs text-gray-400">
-          Server Administrators always have full access. Add any additional Moderator roles that
-          should receive flag pings and unlock Moderator dashboard tabs.
+          Server Administrators always have full access. Any approved member can raise /yellow and
+          /red safety flags; add Moderator roles here to receive /red pings, resolve /flags, and
+          unlock Moderator dashboard tabs.
         </p>
         <div className="flex gap-2">
           <select

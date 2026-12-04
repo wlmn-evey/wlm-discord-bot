@@ -221,6 +221,10 @@ pub struct AppState {
     pub busy_tomato_channel_cooldowns: Arc<DashMap<u64, Instant>>,
     /// Per-`(guild_id, user_id)` cooldown for clicking `📢 Share in Chat` from private info cards.
     pub share_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
+    /// Per-`(guild_id, user_id)` cooldown `(raised_at, flag_type)` for member `/yellow` and `/red` flags.
+    pub flag_user_cooldowns: Arc<DashMap<(u64, u64), (Instant, crate::db::warnings::FlagType)>>,
+    /// Per-`(guild_id, channel_id)` recent flag dedup `(raised_at, flag_type)` for `/yellow` and `/red`.
+    pub flag_channel_cooldowns: Arc<DashMap<(u64, u64), (Instant, crate::db::warnings::FlagType)>>,
     /// Sliding 1-hour window of Q&A vote direction flips per `(guild_id, voter_id, target_type, target_id)`.
     pub qa_vote_flips: Arc<DashMap<QaVoteFlipKey, VecDeque<Instant>>>,
     /// Sliding 1-hour window of public DSR submissions per client key (3/hour limit).
@@ -314,6 +318,8 @@ impl AppState {
             busy_notice_cooldowns: Arc::new(DashMap::new()),
             busy_tomato_channel_cooldowns: Arc::new(DashMap::new()),
             share_cooldowns: Arc::new(DashMap::new()),
+            flag_user_cooldowns: Arc::new(DashMap::new()),
+            flag_channel_cooldowns: Arc::new(DashMap::new()),
             qa_vote_flips: Arc::new(DashMap::new()),
             public_dsr_rate_limits: Arc::new(DashMap::new()),
             automod_spam_windows: Arc::new(DashMap::new()),
@@ -781,6 +787,9 @@ impl AppState {
         self.pronoun_warning_cooldowns
             .retain(|(g, _), _| *g != guild_id);
         self.share_cooldowns.retain(|(g, _), _| *g != guild_id);
+        self.flag_user_cooldowns.retain(|(g, _), _| *g != guild_id);
+        self.flag_channel_cooldowns
+            .retain(|(g, _), _| *g != guild_id);
         self.qa_vote_flips.retain(|(g, _, _, _), _| *g != guild_id);
         self.automod_spam_windows.retain(|(g, _), _| *g != guild_id);
         self.goose_activity_dedup.retain(|(g, _), _| *g != guild_id);

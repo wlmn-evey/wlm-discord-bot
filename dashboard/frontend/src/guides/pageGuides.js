@@ -201,6 +201,8 @@ export const PAGE_GUIDES = {
       'Overturning an appeal or voiding a case preserves the immutable audit trail while optionally unbanning or lifting an active timeout in Discord.',
     ],
     discordCommands: [
+      { cmd: '/yellow & /red', desc: 'Member-usable channel safety flags that anonymously nudge chat and alert moderators' },
+      { cmd: '/flags & /resolve-flag', desc: 'Review and resolve open channel flags and member warnings' },
       { cmd: '/dossier @member', desc: 'Open a member profile with quick actions' },
       { cmd: '/warn & /ban [duration_hours]', desc: 'Issue warnings or permanent/temporary bans' },
       { cmd: '/modundo case_id reason', desc: 'Void a case and optionally reverse an active ban/timeout' },
