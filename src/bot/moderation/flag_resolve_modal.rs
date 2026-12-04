@@ -191,7 +191,7 @@ pub(super) async fn verify_actor_warning_action(
 
     enum FetchedMember {
         NotNeeded,
-        Present(serenity::Member),
+        Present(Box<serenity::Member>),
         NotInGuild,
         Unavailable,
     }
@@ -205,10 +205,10 @@ pub(super) async fn verify_actor_warning_action(
             .guild(guild_id)
             .and_then(|g| g.members.get(&target_user_id).cloned())
         {
-            FetchedMember::Present(cached)
+            FetchedMember::Present(Box::new(cached))
         } else {
             match guild_id.member(http, target_user_id).await {
-                Ok(m) => FetchedMember::Present(m),
+                Ok(m) => FetchedMember::Present(Box::new(m)),
                 Err(serenity::Error::Http(ref e))
                     if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
                 {
@@ -233,10 +233,10 @@ pub(super) async fn verify_actor_warning_action(
             .guild(guild_id)
             .and_then(|g| g.members.get(&orig_user_id).cloned())
         {
-            FetchedMember::Present(cached)
+            FetchedMember::Present(Box::new(cached))
         } else {
             match guild_id.member(http, orig_user_id).await {
-                Ok(m) => FetchedMember::Present(m),
+                Ok(m) => FetchedMember::Present(Box::new(m)),
                 Err(serenity::Error::Http(ref e))
                     if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
                 {
@@ -264,7 +264,7 @@ pub(super) async fn verify_actor_warning_action(
     let issuing_mod_lookup = match &fetched_orig_mod {
         FetchedMember::NotNeeded => IssuingModRankLookup::NotApplicable,
         FetchedMember::Present(om) => IssuingModRankLookup::Present {
-            is_admin: guild.member_permissions(om).administrator(),
+            is_admin: guild.member_permissions(om.as_ref()).administrator(),
             top_rank: top_role_rank(&guild, &om.roles),
         },
         FetchedMember::NotInGuild => IssuingModRankLookup::NotInGuild,

@@ -278,37 +278,40 @@ pub(crate) async fn grant_level_rewards_with_handles(
                     )
                 });
 
-            if role_check.is_ok() {
-                let audit = format!("Reached Level {} milestone reward", reward.level);
-                match http
-                    .add_member_role(guild_id, user_id, role_id, Some(&audit))
-                    .await
-                {
-                    Ok(()) => {
-                        parts.push(format!("<@&{}>", role_id.get()));
-                        info!(
-                            user_id = user_id.get(),
-                            level = reward.level,
-                            role_id = role_id.get(),
-                            "Granted level milestone role reward"
-                        );
-                    }
-                    Err(err) => {
-                        warn!(
-                            user_id = user_id.get(),
-                            role_id = role_id.get(),
-                            error = %err,
-                            "Failed to grant level milestone role"
-                        );
+            match role_check {
+                Ok(()) => {
+                    let audit = format!("Reached Level {} milestone reward", reward.level);
+                    match http
+                        .add_member_role(guild_id, user_id, role_id, Some(&audit))
+                        .await
+                    {
+                        Ok(()) => {
+                            parts.push(format!("<@&{}>", role_id.get()));
+                            info!(
+                                user_id = user_id.get(),
+                                level = reward.level,
+                                role_id = role_id.get(),
+                                "Granted level milestone role reward"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                user_id = user_id.get(),
+                                role_id = role_id.get(),
+                                error = %err,
+                                "Failed to grant level milestone role"
+                            );
+                        }
                     }
                 }
-            } else {
-                warn!(
-                    role_id = role_id.get(),
-                    level = reward.level,
-                    reason = role_check.unwrap_err(),
-                    "Skipping unsafe or unassignable level milestone role"
-                );
+                Err(reason) => {
+                    warn!(
+                        role_id = role_id.get(),
+                        level = reward.level,
+                        reason,
+                        "Skipping unsafe or unassignable level milestone role"
+                    );
+                }
             }
         }
 
