@@ -1068,13 +1068,75 @@ pub async fn preview_member_erasure_scoped(
             "anonymize",
             count_guilds_rows(
                 pool,
-                "SELECT COUNT(*) FROM xp_ledger WHERE actor_id = $1 AND user_id <> $1",
-                "SELECT COUNT(*) FROM xp_ledger WHERE actor_id = $1 AND user_id <> $1 AND guild_id = ANY($2)",
+                "SELECT COUNT(*) FROM xp_ledger WHERE user_id <> $1 AND (actor_id = $1 OR strpos(reason, '[admin:' || $1::text || ']') > 0)",
+                "SELECT COUNT(*) FROM xp_ledger WHERE user_id <> $1 AND (actor_id = $1 OR strpos(reason, '[admin:' || $1::text || ']') > 0) AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
             .await?,
             "Admin actor ID scrubbed while preserving immutable member XP ledger",
+        ),
+        step(
+            "staff_actor_refs",
+            "Staff Authored Notes & Moderation/Community Actor References",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM member_notes WHERE user_id <> $1 AND author_id = $1",
+                "SELECT COUNT(*) FROM member_notes WHERE user_id <> $1 AND author_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM ask_mod_threads WHERE claimed_by = $1 OR closed_by = $1",
+                    "SELECT COUNT(*) FROM ask_mod_threads WHERE (claimed_by = $1 OR closed_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM moderation_case_comments WHERE author_id = $1",
+                    "SELECT COUNT(*) FROM moderation_case_comments WHERE author_id = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM qa_questions WHERE moderated_by = $1 OR closed_by = $1",
+                    "SELECT COUNT(*) FROM qa_questions WHERE (moderated_by = $1 OR closed_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM qa_answers WHERE moderated_by = $1",
+                    "SELECT COUNT(*) FROM qa_answers WHERE moderated_by = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM suggestions WHERE moderated_by = $1 OR status_updated_by = $1",
+                    "SELECT COUNT(*) FROM suggestions WHERE (moderated_by = $1 OR status_updated_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM moderation_appeals WHERE reviewer_id = $1",
+                    "SELECT COUNT(*) FROM moderation_appeals WHERE reviewer_id = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?,
+            "Staff actor IDs scrubbed while preserving server moderation and community records",
         ),
         step(
             "qa_questions",
@@ -1318,8 +1380,15 @@ pub(crate) async fn execute_member_erasure_in_tx(
     .await?;
     let anon_xp_ledger_actor = exec_guilds(
         tx,
-        "UPDATE xp_ledger SET actor_id = NULL WHERE actor_id = $1",
-        "UPDATE xp_ledger SET actor_id = NULL WHERE actor_id = $1 AND guild_id = ANY($2)",
+        "UPDATE xp_ledger
+         SET actor_id = CASE WHEN actor_id = $1 THEN NULL ELSE actor_id END,
+             reason = REPLACE(reason, '[admin:' || $1::text || ']', '[admin:redacted]')
+         WHERE actor_id = $1 OR strpos(reason, '[admin:' || $1::text || ']') > 0",
+        "UPDATE xp_ledger
+         SET actor_id = CASE WHEN actor_id = $1 THEN NULL ELSE actor_id END,
+             reason = REPLACE(reason, '[admin:' || $1::text || ']', '[admin:redacted]')
+         WHERE (actor_id = $1 OR strpos(reason, '[admin:' || $1::text || ']') > 0)
+           AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -1518,6 +1587,15 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    let anon_member_notes_author = exec_guilds(
+        tx,
+        "UPDATE member_notes SET author_id = 0, author_name = '[erased]' WHERE author_id = $1",
+        "UPDATE member_notes SET author_id = 0, author_name = '[erased]' WHERE author_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
     // Delete Suggestion votes and recompute cached tallies in the same tx.
     let deleted_sug_votes: Vec<(i64,)> = match guild_filter {
         Some(gids) => sqlx::query_as(
@@ -1632,19 +1710,8 @@ pub(crate) async fn execute_member_erasure_in_tx(
             .await?
             .rows_affected() as i64;
 
-            let _ = sqlx::query(
-                r#"
-                DELETE FROM session_guild_revocations
-                WHERE guild_id = ANY($2)
-                  AND session_id IN (SELECT id FROM sessions WHERE user_id = $1)
-                "#,
-            )
-            .bind(uid)
-            .bind(gids)
-            .execute(&mut **tx)
-            .await?;
-
-            // Delete orphaned `sessions` rows carrying user PII once zero guild access rows remain.
+            // Delete orphaned `sessions` rows carrying user PII once zero guild access rows remain
+            // (ON DELETE CASCADE also cleans up `session_guild_revocations` for deleted sessions).
             let removed_orphan_sessions = sqlx::query(
                 r#"
                 DELETE FROM sessions s
@@ -1656,6 +1723,24 @@ pub(crate) async fn execute_member_erasure_in_tx(
             .execute(&mut **tx)
             .await?
             .rows_affected() as i64;
+
+            // For any surviving multi-guild session, durably record per-guild revocations so live
+            // Discord role checks cannot silently re-hydrate access for the erased guild(s).
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO session_guild_revocations (session_id, guild_id, revoked_at)
+                SELECT s.id, g.gid, utc_now_iso()
+                FROM sessions s
+                CROSS JOIN UNNEST($2::bigint[]) AS g(gid)
+                WHERE s.user_id = $1
+                ON CONFLICT (session_id, guild_id) DO UPDATE SET
+                    revoked_at = utc_now_iso()
+                "#,
+            )
+            .bind(uid)
+            .bind(gids)
+            .execute(&mut **tx)
+            .await?;
 
             removed_access.max(removed_orphan_sessions)
         }
@@ -1736,14 +1821,27 @@ pub(crate) async fn execute_member_erasure_in_tx(
             .filter(|(_, status)| status == "verified")
             .filter_map(|(gid, _)| from_db_id(gid).map(|nz| nz.get()))
             .collect();
-        if had_verified
-            && let PrivacyScope::Network {
-                givebutter_participating_guild_ids,
-                ..
-            } = scope
-        {
-            for &g in givebutter_participating_guild_ids {
-                donor_gids.insert(g);
+        if had_verified {
+            match scope {
+                PrivacyScope::Network {
+                    givebutter_participating_guild_ids,
+                    ..
+                } => {
+                    for &g in givebutter_participating_guild_ids {
+                        donor_gids.insert(g);
+                    }
+                }
+                PrivacyScope::PlatformAll => {
+                    let participating =
+                        crate::db::guilds::list_givebutter_participating_guild_ids_exec(
+                            &mut **tx, None,
+                        )
+                        .await?;
+                    for g in participating {
+                        donor_gids.insert(g);
+                    }
+                }
+                PrivacyScope::Guild { .. } => {}
             }
         }
 
@@ -1950,6 +2048,89 @@ pub(crate) async fn execute_member_erasure_in_tx(
         guild_filter,
     )
     .await?;
+
+    // Scrub staff-actor columns referencing the erased user across moderation & community tables.
+    let anon_ask_mod_staff = exec_guilds(
+        tx,
+        "UPDATE ask_mod_threads
+         SET claimed_by = CASE WHEN claimed_by = $1 THEN NULL ELSE claimed_by END,
+             closed_by = CASE WHEN closed_by = $1 THEN NULL ELSE closed_by END,
+             updated_at = utc_now_iso()
+         WHERE claimed_by = $1 OR closed_by = $1",
+        "UPDATE ask_mod_threads
+         SET claimed_by = CASE WHEN claimed_by = $1 THEN NULL ELSE claimed_by END,
+             closed_by = CASE WHEN closed_by = $1 THEN NULL ELSE closed_by END,
+             updated_at = utc_now_iso()
+         WHERE (claimed_by = $1 OR closed_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_case_comments = exec_guilds(
+        tx,
+        "UPDATE moderation_case_comments SET author_id = 0 WHERE author_id = $1",
+        "UPDATE moderation_case_comments SET author_id = 0 WHERE author_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_qa_q_staff = exec_guilds(
+        tx,
+        "UPDATE qa_questions
+         SET moderated_by = CASE WHEN moderated_by = $1 THEN NULL ELSE moderated_by END,
+             closed_by = CASE WHEN closed_by = $1 THEN NULL ELSE closed_by END
+         WHERE moderated_by = $1 OR closed_by = $1",
+        "UPDATE qa_questions
+         SET moderated_by = CASE WHEN moderated_by = $1 THEN NULL ELSE moderated_by END,
+             closed_by = CASE WHEN closed_by = $1 THEN NULL ELSE closed_by END
+         WHERE (moderated_by = $1 OR closed_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_qa_a_staff = exec_guilds(
+        tx,
+        "UPDATE qa_answers SET moderated_by = NULL WHERE moderated_by = $1",
+        "UPDATE qa_answers SET moderated_by = NULL WHERE moderated_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_sug_staff = exec_guilds(
+        tx,
+        "UPDATE suggestions
+         SET moderated_by = CASE WHEN moderated_by = $1 THEN NULL ELSE moderated_by END,
+             status_updated_by = CASE WHEN status_updated_by = $1 THEN NULL ELSE status_updated_by END
+         WHERE moderated_by = $1 OR status_updated_by = $1",
+        "UPDATE suggestions
+         SET moderated_by = CASE WHEN moderated_by = $1 THEN NULL ELSE moderated_by END,
+             status_updated_by = CASE WHEN status_updated_by = $1 THEN NULL ELSE status_updated_by END
+         WHERE (moderated_by = $1 OR status_updated_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_appeal_reviewer = exec_guilds(
+        tx,
+        "UPDATE moderation_appeals SET reviewer_id = NULL WHERE reviewer_id = $1",
+        "UPDATE moderation_appeals SET reviewer_id = NULL WHERE reviewer_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_staff_actor_refs = anon_member_notes_author
+        + anon_ask_mod_staff
+        + anon_case_comments
+        + anon_qa_q_staff
+        + anon_qa_a_staff
+        + anon_sug_staff
+        + anon_appeal_reviewer;
 
     // Count legal-exempt moderation records (retained per GDPR Art. 17(3)(e))
     let exempt_warnings = count_guilds_rows_in_tx(
@@ -2173,6 +2354,13 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "anonymize",
             anon_xp_ledger_actor,
             "Admin actor ID scrubbed while preserving immutable member XP ledger",
+        ),
+        step(
+            "staff_actor_refs",
+            "Staff Authored Notes & Moderation/Community Actor References",
+            "anonymize",
+            anon_staff_actor_refs,
+            "Staff actor IDs scrubbed while preserving server moderation and community records",
         ),
         step(
             "qa_questions",

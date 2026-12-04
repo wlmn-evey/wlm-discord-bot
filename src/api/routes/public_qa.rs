@@ -148,7 +148,7 @@ fn with_public_cache_headers<T: Serialize>(body: T, cacheable: bool) -> Response
     let mut resp = Json(body).into_response();
     resp.headers_mut().insert(
         header::VARY,
-        HeaderValue::from_static("Cookie, Authorization, X-WLM-Guild-Id"),
+        HeaderValue::from_static("Cookie, Authorization, X-WLM-Guild-Id, X-WLM-User-Id"),
     );
     if cacheable {
         resp.headers_mut().insert(
@@ -503,6 +503,20 @@ pub async fn get_public_qa_meta(
         .await
         .map_err(map_qa_error)?;
 
+    if !cfg.enabled || !cfg.public_web_enabled {
+        return Ok(with_public_cache_headers(
+            PublicQaMetaResponse {
+                enabled: false,
+                public_web_enabled: false,
+                guild_name: None,
+                approved_question_count: 0,
+                categories: vec![],
+                tags: vec![],
+            },
+            true,
+        ));
+    }
+
     let guild_name = if let Some(handle) = state.discord_handle().await {
         handle
             .cache
@@ -511,20 +525,6 @@ pub async fn get_public_qa_meta(
     } else {
         None
     };
-
-    if !cfg.enabled || !cfg.public_web_enabled {
-        return Ok(with_public_cache_headers(
-            PublicQaMetaResponse {
-                enabled: cfg.enabled,
-                public_web_enabled: cfg.public_web_enabled,
-                guild_name,
-                approved_question_count: 0,
-                categories: vec![],
-                tags: vec![],
-            },
-            true,
-        ));
-    }
 
     let categories: Vec<PublicQaCategoryDto> = qa::list_public_categories(&state.pool, guild_id)
         .await

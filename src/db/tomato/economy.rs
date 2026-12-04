@@ -146,11 +146,15 @@ pub async fn process_daily_claim_with_bonus(
     let grace = Duration::hours(DAILY_STREAK_GRACE_HOURS);
     let mut next_streak = 1i64;
 
+    let now_secs = DateTime::<Utc>::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+
     if let Some(last_str) = last_claim
         && let Ok(last_dt) = DateTime::parse_from_rfc3339(&last_str)
     {
-        let last_utc = last_dt.with_timezone(&Utc);
-        let elapsed = now.signed_duration_since(last_utc);
+        let last_utc_raw = last_dt.with_timezone(&Utc);
+        let last_utc =
+            DateTime::<Utc>::from_timestamp(last_utc_raw.timestamp(), 0).unwrap_or(last_utc_raw);
+        let elapsed = now_secs.signed_duration_since(last_utc);
         if elapsed < cooldown {
             let remaining = cooldown - elapsed;
             let total_minutes = remaining.num_minutes().max(0);
@@ -175,7 +179,7 @@ pub async fn process_daily_claim_with_bonus(
     let new_balance = current_coins
         .saturating_add(total_reward)
         .clamp(0, MAX_TOMATO_COINS);
-    let now_str = now.to_rfc3339();
+    let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
     let (weekly_bonus_item, new_pity) = if next_streak % 7 == 0 {
         let (item, updated_pity) = roll_lootbox_with_pity(prev_pity, weekly_bonus_roll);
@@ -509,43 +513,60 @@ pub async fn transfer_coins(
     let mut tx = pool.begin().await?;
     ensure_and_lock_stats_rows(&mut tx, scope_key, &[sender_id, recipient_id]).await?;
 
-    let updated = sqlx::query(
-        r#"
-        UPDATE tomato_stats
-        SET coins = coins - $1,
-            updated_at = utc_now_iso()
-        WHERE scope_key = $2 AND user_id = $3 AND coins >= $1
-        "#,
-    )
-    .bind(amount)
-    .bind(scope_key)
-    .bind(sender_id as i64)
-    .execute(&mut *tx)
-    .await?;
-
-    let (sender_balance,): (i64,) =
+    let (sender_coins,): (i64,) =
         sqlx::query_as("SELECT coins FROM tomato_stats WHERE scope_key = $1 AND user_id = $2")
             .bind(scope_key)
             .bind(sender_id as i64)
             .fetch_one(&mut *tx)
             .await?;
 
-    if updated.rows_affected() == 0 {
+    if sender_coins < amount {
         tx.commit().await?;
-        return Ok(CoinTransferResult::InsufficientFunds { sender_balance });
+        return Ok(CoinTransferResult::InsufficientFunds {
+            sender_balance: sender_coins,
+        });
     }
+
+    let (recipient_coins,): (i64,) =
+        sqlx::query_as("SELECT coins FROM tomato_stats WHERE scope_key = $1 AND user_id = $2")
+            .bind(scope_key)
+            .bind(recipient_id as i64)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    // Check cap BEFORE debiting sender so coins can never be silently destroyed on transfer.
+    if recipient_coins.saturating_add(amount) > MAX_TOMATO_COINS {
+        tx.rollback().await?;
+        return Err(sqlx::Error::Protocol(format!(
+            "recipient coin balance would exceed MAX_TOMATO_COINS ({MAX_TOMATO_COINS})"
+        )));
+    }
+
+    let (sender_balance,): (i64,) = sqlx::query_as(
+        r#"
+        UPDATE tomato_stats
+        SET coins = coins - $1,
+            updated_at = utc_now_iso()
+        WHERE scope_key = $2 AND user_id = $3
+        RETURNING coins
+        "#,
+    )
+    .bind(amount)
+    .bind(scope_key)
+    .bind(sender_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
 
     let (recipient_balance,): (i64,) = sqlx::query_as(
         r#"
         UPDATE tomato_stats
-        SET coins = LEAST(coins + $1, $2),
+        SET coins = coins + $1,
             updated_at = utc_now_iso()
-        WHERE scope_key = $3 AND user_id = $4
+        WHERE scope_key = $2 AND user_id = $3
         RETURNING coins
         "#,
     )
-    .bind(amount.min(MAX_TOMATO_COINS))
-    .bind(MAX_TOMATO_COINS)
+    .bind(amount)
     .bind(scope_key)
     .bind(recipient_id as i64)
     .fetch_one(&mut *tx)
@@ -667,7 +688,11 @@ pub async fn admin_reset_daily(
         .unwrap_or(prev_streak);
     let next_best = prev_best.max(next_streak);
     let next_last_claim: Option<String> = if next_streak > 0 {
-        Some((Utc::now() - Duration::hours(DAILY_COOLDOWN_HOURS + 1)).to_rfc3339())
+        Some(
+            (Utc::now() - Duration::hours(DAILY_COOLDOWN_HOURS + 1))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
+        )
     } else {
         None
     };

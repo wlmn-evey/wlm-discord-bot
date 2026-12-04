@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -547,99 +547,195 @@ pub async fn set_primary_guild(pool: &PgPool, guild_id: u64) -> sqlx::Result<()>
     Ok(())
 }
 
-/// Attach or detach an existing registered guild from a Community Network, transactionally
-/// synchronizing GDPR `processing_restrictions` & `privacy_consents` across scope transitions so
-/// opt-outs and consents are never silently dropped or orphaned.
-/// Returns `Err(sqlx::Error::RowNotFound)` if `guild_id` (or target `network_id`) does not exist.
+/// Attach or detach an existing registered guild from a Community Network in a single atomic
+/// transaction:
+/// - Acquires `community_networks FOR UPDATE` (in ascending ID order) BEFORE `guilds FOR UPDATE`
+///   to prevent AB-BA deadlocks with `update_network` / `delete_network_with_tomato_destination`.
+/// - Synchronizes GDPR `processing_restrictions` & `privacy_consents` across scope transitions,
+///   clearing stale active `net:<old_nid>` rows when the last guild detaches from a network.
+/// - Optionally merges `guild:<gid>` Tomato economy into `net:<new_nid>` inside the same
+///   transaction when `merge_tomato` is true and the target network shares Tomato economy.
+///
+/// Returns `(updated_guild_row, merged_tomato_profiles)`, or `Err(sqlx::Error::RowNotFound)` if
+/// `guild_id` (or target `network_id`) does not exist.
 pub async fn set_guild_network(
     pool: &PgPool,
     guild_id: u64,
     network_id: Option<i64>,
-) -> sqlx::Result<GuildRow> {
-    let mut tx = pool.begin().await?;
+    merge_tomato: bool,
+) -> sqlx::Result<(GuildRow, u64)> {
+    for _attempt in 0..4 {
+        let mut tx = pool.begin().await?;
 
-    let existing: GuildRow = sqlx::query_as(
-        r#"
-        SELECT
-            guild_id, network_id, name, icon_hash, is_active, is_primary,
-            setup_completed_at, joined_at, last_seen_at, updated_at
-        FROM guilds
-        WHERE guild_id = $1
-        FOR UPDATE
-        "#,
-    )
-    .bind(guild_id as i64)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(sqlx::Error::RowNotFound)?;
+        // Peek current network assignment BEFORE locking `guilds` so we can lock all involved
+        // `community_networks` rows in ascending ID order first.
+        let peek: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT network_id FROM guilds WHERE guild_id = $1")
+                .bind(guild_id as i64)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((peeked_old_nid,)) = peek else {
+            return Err(sqlx::Error::RowNotFound);
+        };
 
-    if existing.network_id != network_id {
+        let mut lock_net_ids = BTreeSet::new();
+        if let Some(old_nid) = peeked_old_nid {
+            lock_net_ids.insert(old_nid);
+        }
+        if let Some(new_nid) = network_id {
+            lock_net_ids.insert(new_nid);
+        }
+
+        let mut locked_nets: HashMap<i64, (bool, bool)> = HashMap::new();
+        if !lock_net_ids.is_empty() {
+            let ids_vec: Vec<i64> = lock_net_ids.iter().copied().collect();
+            let rows: Vec<(i64, bool, bool)> = sqlx::query_as(
+                r#"
+                SELECT id, share_tomato_economy, share_privacy_preferences
+                FROM community_networks
+                WHERE id = ANY($1)
+                ORDER BY id ASC
+                FOR UPDATE
+                "#,
+            )
+            .bind(&ids_vec)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (nid, share_tomato, share_privacy) in rows {
+                locked_nets.insert(nid, (share_tomato, share_privacy));
+            }
+        }
+
+        if let Some(new_nid) = network_id
+            && !locked_nets.contains_key(&new_nid)
+        {
+            return Err(sqlx::Error::RowNotFound);
+        }
+
+        let existing: GuildRow = sqlx::query_as(
+            r#"
+            SELECT
+                guild_id, network_id, name, icon_hash, is_active, is_primary,
+                setup_completed_at, joined_at, last_seen_at, updated_at
+            FROM guilds
+            WHERE guild_id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(guild_id as i64)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+
+        // If a concurrent writer moved this guild onto a network we haven't locked yet,
+        // roll back and retry to strictly preserve `community_networks -> guilds` lock order.
+        if let Some(actual_old_nid) = existing.network_id
+            && !locked_nets.contains_key(&actual_old_nid)
+        {
+            tx.rollback().await?;
+            continue;
+        }
+
         let g_scope = guild_scope_key(guild_id);
 
-        if let Some(old_nid) = existing.network_id {
-            let old_shares_privacy: Option<(bool,)> = sqlx::query_as(
-                "SELECT share_privacy_preferences FROM community_networks WHERE id = $1",
-            )
-            .bind(old_nid)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if old_shares_privacy.is_some_and(|(shared,)| shared) {
-                crate::db::networks::copy_active_privacy_preferences_in_tx(
-                    &mut tx,
-                    &network_scope_key(old_nid),
-                    &g_scope,
-                )
-                .await?;
+        if existing.network_id != network_id {
+            if let Some(old_nid) = existing.network_id {
+                let old_shares_privacy = locked_nets
+                    .get(&old_nid)
+                    .is_some_and(|(_, share_privacy)| *share_privacy);
+                if old_shares_privacy {
+                    let old_net_scope = network_scope_key(old_nid);
+                    crate::db::networks::copy_active_privacy_preferences_in_tx(
+                        &mut tx,
+                        &old_net_scope,
+                        &g_scope,
+                    )
+                    .await?;
+
+                    // When the last guild detaches from `old_nid`, clear active `net:<old_nid>`
+                    // privacy rows so stale opt-outs/consents cannot resurrect on future attaches.
+                    let (remaining_peers,): (i64,) = sqlx::query_as(
+                        "SELECT COUNT(*) FROM guilds WHERE network_id = $1 AND guild_id <> $2",
+                    )
+                    .bind(old_nid)
+                    .bind(guild_id as i64)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if remaining_peers == 0 {
+                        crate::db::networks::clear_active_privacy_preferences_in_tx(
+                            &mut tx,
+                            &old_net_scope,
+                        )
+                        .await?;
+                    }
+                }
+            }
+
+            if let Some(new_nid) = network_id {
+                let new_shares_privacy = locked_nets
+                    .get(&new_nid)
+                    .is_some_and(|(_, share_privacy)| *share_privacy);
+                if new_shares_privacy {
+                    crate::db::networks::move_privacy_preferences_between_scopes_in_tx(
+                        &mut tx,
+                        &g_scope,
+                        &network_scope_key(new_nid),
+                    )
+                    .await?;
+                }
             }
         }
 
-        if let Some(new_nid) = network_id {
-            let (new_shares_privacy,): (bool,) = sqlx::query_as(
-                "SELECT share_privacy_preferences FROM community_networks WHERE id = $1",
+        let merged_tomato_profiles = if merge_tomato
+            && let Some(new_nid) = network_id
+            && locked_nets
+                .get(&new_nid)
+                .is_some_and(|(share_tomato, _)| *share_tomato)
+        {
+            crate::db::networks::merge_tomato_scopes_in_tx(
+                &mut tx,
+                &g_scope,
+                &network_scope_key(new_nid),
             )
-            .bind(new_nid)
-            .fetch_optional(&mut *tx)
             .await?
-            .ok_or(sqlx::Error::RowNotFound)?;
+        } else {
+            0
+        };
 
-            if new_shares_privacy {
-                crate::db::networks::move_privacy_preferences_between_scopes_in_tx(
-                    &mut tx,
-                    &g_scope,
-                    &network_scope_key(new_nid),
-                )
-                .await?;
-            }
-        }
+        let updated: GuildRow = sqlx::query_as(
+            r#"
+            UPDATE guilds
+            SET network_id = $2,
+                updated_at = utc_now_iso()
+            WHERE guild_id = $1
+            RETURNING
+                guild_id, network_id, name, icon_hash, is_active, is_primary,
+                setup_completed_at, joined_at, last_seen_at, updated_at
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(network_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        return Ok((updated, merged_tomato_profiles));
     }
 
-    let updated: GuildRow = sqlx::query_as(
-        r#"
-        UPDATE guilds
-        SET network_id = $2,
-            updated_at = utc_now_iso()
-        WHERE guild_id = $1
-        RETURNING
-            guild_id, network_id, name, icon_hash, is_active, is_primary,
-            setup_completed_at, joined_at, last_seen_at, updated_at
-        "#,
-    )
-    .bind(guild_id as i64)
-    .bind(network_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    Ok(updated)
+    Err(sqlx::Error::Protocol(
+        "concurrent network reassignment conflict; please retry".into(),
+    ))
 }
 
-/// List all active guild IDs eligible to participate in the shared organization Givebutter ledger:
-/// ONLY the primary guild and active guilds attached to the **primary guild's** Community Network
-/// when that network has `share_givebutter_supporters = TRUE`.
-pub async fn list_givebutter_participating_guild_ids(
-    pool: &PgPool,
+/// List all active guild IDs eligible to participate in the shared organization Givebutter ledger
+/// using any PostgreSQL executor (pool or active transaction).
+pub(crate) async fn list_givebutter_participating_guild_ids_exec<'e, E>(
+    executor: E,
     fallback_primary_guild_id: Option<u64>,
-) -> sqlx::Result<Vec<u64>> {
+) -> sqlx::Result<Vec<u64>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let rows: Vec<(i64,)> = sqlx::query_as(
         r#"
         WITH primary_guild AS (
@@ -666,7 +762,7 @@ pub async fn list_givebutter_participating_guild_ids(
         ORDER BY g.is_primary DESC, g.guild_id ASC
         "#,
     )
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
 
     let mut ids: Vec<u64> = rows
@@ -679,6 +775,16 @@ pub async fn list_givebutter_participating_guild_ids(
         ids.push(primary);
     }
     Ok(ids)
+}
+
+/// List all active guild IDs eligible to participate in the shared organization Givebutter ledger:
+/// ONLY the primary guild and active guilds attached to the **primary guild's** Community Network
+/// when that network has `share_givebutter_supporters = TRUE`.
+pub async fn list_givebutter_participating_guild_ids(
+    pool: &PgPool,
+    fallback_primary_guild_id: Option<u64>,
+) -> sqlx::Result<Vec<u64>> {
+    list_givebutter_participating_guild_ids_exec(pool, fallback_primary_guild_id).await
 }
 
 /// Resolve full per-guild configuration from PostgreSQL (falling back to `.env` ONLY for the

@@ -351,44 +351,21 @@ pub async fn set_owner_guild_network(
         ));
     }
 
-    if !db::guilds::guild_exists(&state.pool, gid)
-        .await
-        .map_err(|err| internal_db_error("guild_exists", err))?
-    {
-        return Err(ApiError::with_code(
+    let (_updated, merged_tomato_profiles) = db::guilds::set_guild_network(
+        &state.pool,
+        gid,
+        payload.network_id,
+        payload.merge_tomato_into_network,
+    )
+    .await
+    .map_err(|err| match err {
+        sqlx::Error::RowNotFound => ApiError::with_code(
             StatusCode::NOT_FOUND,
             "guild_not_found",
-            "Discord server is not registered with this bot.",
-        ));
-    }
-
-    let mut merged_tomato_profiles = 0u64;
-    if let Some(nid) = payload.network_id {
-        let network = db::networks::get_network(&state.pool, nid)
-            .await
-            .map_err(|err| internal_db_error("get_network", err))?
-            .ok_or_else(|| {
-                ApiError::new(StatusCode::NOT_FOUND, "Target Community Network not found.")
-            })?;
-
-        if payload.merge_tomato_into_network && network.share_tomato_economy {
-            merged_tomato_profiles =
-                db::networks::merge_guild_tomato_into_network(&state.pool, gid, nid)
-                    .await
-                    .map_err(|err| internal_db_error("merge_guild_tomato_into_network", err))?;
-        }
-    }
-
-    db::guilds::set_guild_network(&state.pool, gid, payload.network_id)
-        .await
-        .map_err(|err| match err {
-            sqlx::Error::RowNotFound => ApiError::with_code(
-                StatusCode::NOT_FOUND,
-                "guild_not_found",
-                "Discord server or target Community Network was not found.",
-            ),
-            other => internal_db_error("set_guild_network", other),
-        })?;
+            "Discord server or target Community Network was not found.",
+        ),
+        other => internal_db_error("set_guild_network", other),
+    })?;
     state.invalidate_all_guild_configs();
 
     info!(
@@ -552,14 +529,18 @@ pub async fn execute_owner_network_privacy_erasure(
     }
 
     let actor_id = owner.user_id.parse::<u64>().unwrap_or(0);
-    let guild_count = db::networks::list_network_guild_ids(&state.pool, network_id)
+    let network_guild_ids = db::networks::list_network_guild_ids(&state.pool, network_id)
         .await
-        .map_err(|err| internal_db_error("list_network_guild_ids", err))?
-        .len();
+        .map_err(|err| internal_db_error("list_network_guild_ids", err))?;
+    let guild_count = network_guild_ids.len();
     let (summary, verified_donor_guilds) =
         db::privacy::execute_network_member_erasure(&state.pool, network_id, uid, actor_id)
             .await
             .map_err(map_owner_privacy_error)?;
+
+    for &gid in &network_guild_ids {
+        state.voice_xp_sessions.remove(&(gid, uid));
+    }
 
     super::privacy::revoke_erased_supporter_roles(
         &state,

@@ -36,8 +36,44 @@ impl TomatoPlayMode {
     }
 }
 
+async fn clear_splatted_states_for_scope_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope_key: &str,
+    guild_id: u64,
+    user_id: u64,
+) -> sqlx::Result<()> {
+    if let Some(net_id) = scope_key
+        .strip_prefix("net:")
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        sqlx::query(
+            r#"
+            DELETE FROM tomato_splatted_states
+            WHERE user_id = $1
+              AND (
+                  guild_id = $2
+                  OR guild_id IN (SELECT guild_id FROM guilds WHERE network_id = $3)
+              )
+            "#,
+        )
+        .bind(user_id as i64)
+        .bind(guild_id as i64)
+        .bind(net_id)
+        .execute(&mut **tx)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM tomato_splatted_states WHERE guild_id = $1 AND user_id = $2")
+            .bind(guild_id as i64)
+            .bind(user_id as i64)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Persist a user's chosen play mode (`Full`, `BasilOnly`, or `OptedOut`) in `scope_key`,
-/// clearing any active cosmetic splat state for `guild_id` when leaving Full mode.
+/// clearing any active cosmetic splat state across `guild_id` (and all guilds sharing `scope_key`
+/// when `scope_key = 'net:<id>'`) when leaving Full mode.
 pub async fn set_play_mode(
     pool: &PgPool,
     scope_key: &str,
@@ -71,11 +107,7 @@ pub async fn set_play_mode(
     .await?;
 
     if clear_splat {
-        sqlx::query("DELETE FROM tomato_splatted_states WHERE guild_id = $1 AND user_id = $2")
-            .bind(guild_id as i64)
-            .bind(user_id as i64)
-            .execute(&mut *tx)
-            .await?;
+        clear_splatted_states_for_scope_tx(&mut tx, scope_key, guild_id, user_id).await?;
     }
 
     tx.commit().await?;
@@ -109,11 +141,7 @@ pub async fn toggle_opt_out(
     .await?;
 
     if opted_out {
-        sqlx::query("DELETE FROM tomato_splatted_states WHERE guild_id = $1 AND user_id = $2")
-            .bind(guild_id as i64)
-            .bind(user_id as i64)
-            .execute(&mut *tx)
-            .await?;
+        clear_splatted_states_for_scope_tx(&mut tx, scope_key, guild_id, user_id).await?;
     }
 
     tx.commit().await?;

@@ -936,7 +936,7 @@ pub async fn admin_adjust_xp_audited(
     let new_level = level_for_total_xp(new_xp);
     let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     if effective_delta != 0 {
-        let ledger_reason = format_admin_ledger_reason(actor_id, reason);
+        let ledger_reason = format_admin_ledger_reason(reason);
         insert_ledger_entry_in_tx(
             &mut tx,
             guild_id,
@@ -1032,7 +1032,7 @@ pub async fn admin_set_xp_audited(
     let new_level = level_for_total_xp(new_xp);
     let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     if effective_delta != 0 {
-        let ledger_reason = format_admin_ledger_reason(actor_id, reason);
+        let ledger_reason = format_admin_ledger_reason(reason);
         insert_ledger_entry_in_tx(
             &mut tx,
             guild_id,
@@ -1169,12 +1169,12 @@ pub async fn award_system_xp(
     })
 }
 
-fn format_admin_ledger_reason(actor_id: u64, reason: &str) -> String {
+fn format_admin_ledger_reason(reason: &str) -> String {
     let clean = sanitize_ledger_reason(reason);
     if clean.is_empty() {
-        format!("[admin:{actor_id}] Manual XP adjustment")
+        "Manual XP adjustment".to_string()
     } else {
-        sanitize_ledger_reason(&format!("[admin:{actor_id}] {clean}"))
+        clean
     }
 }
 
@@ -1917,24 +1917,24 @@ pub async fn execute_guild_reset(
         ));
     }
 
-    let members: Vec<(i64, i64)> =
-        sqlx::query_as("SELECT user_id, xp FROM users WHERE guild_id = $1 AND xp > 0 FOR UPDATE")
-            .bind(guild_id as i64)
-            .fetch_all(&mut *tx)
-            .await?;
+    let members: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT user_id, xp FROM users WHERE guild_id = $1 AND xp > 0 ORDER BY user_id ASC FOR UPDATE",
+    )
+    .bind(guild_id as i64)
+    .fetch_all(&mut *tx)
+    .await?;
 
-    let ledger_reason = format_admin_ledger_reason(
-        requested_by,
-        if reason.trim().is_empty() {
-            "Guild-wide XP reset"
-        } else {
-            reason
-        },
-    );
+    let ledger_reason = format_admin_ledger_reason(if reason.trim().is_empty() {
+        "Guild-wide XP reset"
+    } else {
+        reason
+    });
 
     let mut total_cleared = 0i64;
+    let mut reset_user_ids: Vec<i64> = Vec::with_capacity(members.len());
     for (uid, xp) in &members {
         total_cleared = total_cleared.saturating_add(*xp);
+        reset_user_ids.push(*uid);
         insert_ledger_entry_in_tx(
             &mut tx,
             guild_id,
@@ -1949,18 +1949,21 @@ pub async fn execute_guild_reset(
         .await?;
     }
 
-    sqlx::query(
-        r#"
-        UPDATE users
-        SET xp = 0,
-            level = 1,
-            updated_at = utc_now_iso()
-        WHERE guild_id = $1 AND (xp <> 0 OR level <> 1)
-        "#,
-    )
-    .bind(guild_id as i64)
-    .execute(&mut *tx)
-    .await?;
+    if !reset_user_ids.is_empty() {
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET xp = 0,
+                level = 1,
+                updated_at = utc_now_iso()
+            WHERE guild_id = $1 AND user_id = ANY($2)
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(&reset_user_ids)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     tx.commit().await?;
     Ok(GuildResetExecution {

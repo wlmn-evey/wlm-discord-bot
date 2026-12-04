@@ -97,17 +97,28 @@ pub(crate) async fn revoke_erased_supporter_roles(
     }
 }
 
-fn build_export_download(
-    export: &privacy::MemberDataExport,
-    format: Option<&str>,
-    filename_prefix: &str,
-) -> Result<Response, ApiError> {
+fn canonicalize_export_format(format: Option<&str>) -> Result<&'static str, ApiError> {
     let fmt = format
         .map(str::trim)
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "json".to_string());
-
     match fmt.as_str() {
+        "json" => Ok("json"),
+        "csv" => Ok("csv"),
+        _ => Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "Format must be `json` or `csv`.",
+        )),
+    }
+}
+
+fn build_export_download(
+    export: &privacy::MemberDataExport,
+    canonical_format: &'static str,
+    filename_prefix: &str,
+) -> Result<Response, ApiError> {
+    match canonical_format {
         "csv" => {
             let csv = privacy::render_member_export_csv(export);
             let mut resp = (StatusCode::OK, csv).into_response();
@@ -391,6 +402,7 @@ pub async fn export_my_data(
     Query(query): Query<ExportFormatQuery>,
 ) -> Result<Response, ApiError> {
     let uid = require_real_member_id(&member.user_id)?;
+    let fmt = canonicalize_export_format(query.format.as_deref())?;
     let export = if query
         .scope
         .as_deref()
@@ -408,7 +420,7 @@ pub async fn export_my_data(
             .await
             .map_err(map_privacy_error)?
     };
-    build_export_download(&export, query.format.as_deref(), "wlm-my-data")
+    build_export_download(&export, fmt, "wlm-my-data")
 }
 
 #[derive(Debug, Deserialize)]
@@ -462,6 +474,23 @@ pub async fn delete_my_data(
         privacy::execute_member_erasure_scoped(&state.pool, uid, &target_scope)
             .await
             .map_err(map_privacy_error)?;
+
+    // Evict in-memory voice XP session state so erased members never accrue retroactive voice XP.
+    match &target_scope {
+        PrivacyScope::Guild { guild_id, .. } => {
+            state.voice_xp_sessions.remove(&(*guild_id, uid));
+        }
+        PrivacyScope::PlatformAll => {
+            state
+                .voice_xp_sessions
+                .retain(|&(_, session_uid), _| session_uid != uid);
+        }
+        PrivacyScope::Network { guild_ids, .. } => {
+            for &gid in guild_ids {
+                state.voice_xp_sessions.remove(&(gid, uid));
+            }
+        }
+    }
 
     // Revoke Discord Supporter role if the member held any active verified donor links so
     // erasing donor_member_links cannot be used to bypass future refund revocation.
@@ -806,6 +835,10 @@ pub async fn export_admin_dsr_data(
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Invalid subject Discord user ID."))?
         .get();
 
+    // Validate & canonicalize format BEFORE writing the audit log so invalid format requests
+    // never leave misleading `privacy_dsr_export` entries or unvalidated format strings.
+    let fmt = canonicalize_export_format(query.format.as_deref())?;
+
     // Fail-closed audit write BEFORE flushing personal data to client
     db::moderation::record_action(
         &state.pool,
@@ -814,10 +847,7 @@ pub async fn export_admin_dsr_data(
         Some(uid),
         None,
         admin_id,
-        &format!(
-            "Exported data for verified DSR #{dsr_id} (format={})",
-            query.format.as_deref().unwrap_or("json")
-        ),
+        &format!("Exported data for verified DSR #{dsr_id} (format={fmt})"),
     )
     .await
     .map_err(|err| {
@@ -834,11 +864,7 @@ pub async fn export_admin_dsr_data(
     let export = privacy::export_member_data_scoped(&state.pool, uid, &scope)
         .await
         .map_err(map_privacy_error)?;
-    build_export_download(
-        &export,
-        query.format.as_deref(),
-        &format!("wlm-dsr-{dsr_id}-export"),
-    )
+    build_export_download(&export, fmt, &format!("wlm-dsr-{dsr_id}-export"))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -916,6 +942,9 @@ pub async fn execute_admin_dsr_erasure(
         privacy::execute_dsr_erasure_with_audit(&state.pool, guild_id, dsr_id, admin_id)
             .await
             .map_err(map_privacy_error)?;
+
+    // Evict in-memory voice XP session state for the erased member in this guild.
+    state.voice_xp_sessions.remove(&(guild_id, uid));
 
     // Revoke Discord Supporter role if the member held any active verified donor links so
     // erasing donor_member_links cannot be used to bypass future refund revocation.
