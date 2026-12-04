@@ -21,7 +21,7 @@ const DEFAULT_DESCRIPTIONS = {
 class ErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
-    this.state = { hasError: false, error: null };
+    this.state = { hasError: false, error: null, prevResetKey: props.resetKey };
     this.handleRetry = this.handleRetry.bind(this);
     this.handleDismiss = this.handleDismiss.bind(this);
     this.handleReload = this.handleReload.bind(this);
@@ -30,6 +30,17 @@ class ErrorBoundary extends React.Component {
 
   static getDerivedStateFromError(error) {
     return { hasError: true, error };
+  }
+
+  static getDerivedStateFromProps(props, state) {
+    if (props.resetKey !== state.prevResetKey) {
+      return {
+        hasError: false,
+        error: null,
+        prevResetKey: props.resetKey,
+      };
+    }
+    return null;
   }
 
   componentDidCatch(error, errorInfo) {

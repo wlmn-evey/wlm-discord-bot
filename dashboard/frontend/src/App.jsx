@@ -416,7 +416,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
         </main>
       </div>
       <ErrorBoundary
-        key={dossierTarget?.userId || 'closed'}
+        resetKey={dossierTarget?.userId || 'closed'}
         variant="drawer"
         title="Couldn't display member dossier"
         description="An unexpected display error occurred while rendering this member's dossier. The rest of your dashboard is unaffected."
