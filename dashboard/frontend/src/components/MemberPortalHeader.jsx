@@ -3,9 +3,11 @@ import { Link } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
   HeartIcon,
+  HomeIcon,
   IdentificationIcon,
   LockClosedIcon,
   ScaleIcon,
+  TrophyIcon,
 } from '@heroicons/react/24/outline';
 import { BrandBadge } from './BrandLogo';
 import ComfortControls from './ComfortControls';
@@ -13,6 +15,8 @@ import MolecularField from './MolecularField';
 import { withGuildQuery } from '../api';
 
 const PORTAL_TABS = [
+  { id: 'portal', label: 'My Hub', path: '/portal', icon: HomeIcon },
+  { id: 'leaderboard', label: 'Leaderboards', path: '/leaderboard', icon: TrophyIcon },
   { id: 'profile', label: 'Profile', path: '/profile', icon: IdentificationIcon },
   { id: 'privacy', label: 'Privacy', path: '/privacy', icon: LockClosedIcon },
   { id: 'appeals', label: 'Appeals', path: '/appeals', icon: ScaleIcon },

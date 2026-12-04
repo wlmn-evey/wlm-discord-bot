@@ -18,8 +18,9 @@ pub use basil_caprese::{
 pub use economy::{
     ActivityMilestoneProgress, CoinAdjustMode, CoinAdjustment, CoinTransferResult,
     DailyClaimResult, MAX_TOMATO_COINS, MemberTomatoBrief, admin_adjust_coins, admin_reset_daily,
-    claim_starter_tomatoes, count_leaderboard_players, get_all_member_tomato_briefs,
-    get_economy_summary, get_leaderboard, get_leaderboard_page, get_or_create_stats, get_stats,
+    claim_starter_tomatoes, count_leaderboard_players, count_public_leaderboard_players,
+    get_all_member_tomato_briefs, get_economy_summary, get_leaderboard, get_leaderboard_page,
+    get_or_create_stats, get_public_leaderboard_page, get_public_user_rank, get_stats,
     get_user_rank, increment_stat, process_daily_claim, process_daily_claim_with_bonus,
     record_activity_message, transfer_coins,
 };
@@ -223,6 +224,42 @@ macro_rules! leaderboard_query {
     };
 }
 
+macro_rules! public_leaderboard_query {
+    ($col:literal) => {
+        concat!(
+            "SELECT ",
+            stats_select_cols!(),
+            " FROM tomato_stats ts WHERE ts.scope_key = $1 AND ts.opted_out = FALSE AND ts.",
+            $col,
+            " > 0 AND NOT EXISTS (SELECT 1 FROM processing_restrictions pr WHERE pr.scope_key = $2 AND pr.user_id = ts.user_id AND pr.restriction_type = 'game_participation' AND pr.lifted_at IS NULL) ORDER BY ts.",
+            $col,
+            " DESC, ts.user_id ASC LIMIT $3 OFFSET $4"
+        )
+    };
+}
+
+macro_rules! public_count_query {
+    ($col:literal) => {
+        concat!(
+            "SELECT COUNT(*)::bigint FROM tomato_stats ts WHERE ts.scope_key = $1 AND ts.opted_out = FALSE AND ts.",
+            $col,
+            " > 0 AND NOT EXISTS (SELECT 1 FROM processing_restrictions pr WHERE pr.scope_key = $2 AND pr.user_id = ts.user_id AND pr.restriction_type = 'game_participation' AND pr.lifted_at IS NULL)"
+        )
+    };
+}
+
+macro_rules! public_rank_query {
+    ($col:literal) => {
+        concat!(
+            "SELECT COUNT(*)::bigint + 1 FROM tomato_stats ts WHERE ts.scope_key = $1 AND ts.opted_out = FALSE AND (ts.",
+            $col,
+            " > $3 OR (ts.",
+            $col,
+            " = $3 AND ts.user_id < $4)) AND NOT EXISTS (SELECT 1 FROM processing_restrictions pr WHERE pr.scope_key = $2 AND pr.user_id = ts.user_id AND pr.restriction_type = 'game_participation' AND pr.lifted_at IS NULL)"
+        )
+    };
+}
+
 pub(super) const SELECT_STATS_BY_USER_SQL: &str = concat!(
     "SELECT ",
     stats_select_cols!(),
@@ -399,6 +436,62 @@ impl TomatoStatField {
             TomatoStatField::CapresePlated => {
                 "SELECT COUNT(*) + 1 FROM tomato_stats WHERE scope_key = $1 AND (caprese_plated > $2 OR (caprese_plated = $2 AND user_id < $3))"
             }
+        }
+    }
+
+    pub(super) fn public_leaderboard_sql(&self) -> &'static str {
+        match self {
+            TomatoStatField::TomatoesThrown => public_leaderboard_query!("tomatoes_thrown"),
+            TomatoStatField::TomatoesLanded => public_leaderboard_query!("tomatoes_landed"),
+            TomatoStatField::TomatoesDodged => public_leaderboard_query!("tomatoes_dodged"),
+            TomatoStatField::TimesHit => public_leaderboard_query!("times_hit"),
+            TomatoStatField::Coins => public_leaderboard_query!("coins"),
+            TomatoStatField::PerfectCatches => public_leaderboard_query!("perfect_catches"),
+            TomatoStatField::BestHitStreak => public_leaderboard_query!("best_hit_streak"),
+            TomatoStatField::DuelsWon => public_leaderboard_query!("duels_won"),
+            TomatoStatField::FastestReflex => concat!(
+                "SELECT ",
+                stats_select_cols!(),
+                " FROM tomato_stats ts WHERE ts.scope_key = $1 AND ts.opted_out = FALSE AND ts.fastest_dodge_ms IS NOT NULL AND ts.fastest_dodge_ms > 0 AND NOT EXISTS (SELECT 1 FROM processing_restrictions pr WHERE pr.scope_key = $2 AND pr.user_id = ts.user_id AND pr.restriction_type = 'game_participation' AND pr.lifted_at IS NULL) ORDER BY ts.fastest_dodge_ms ASC, ts.user_id ASC LIMIT $3 OFFSET $4"
+            ),
+            TomatoStatField::BasilGiven => public_leaderboard_query!("basil_given"),
+            TomatoStatField::CapresePlated => public_leaderboard_query!("caprese_plated"),
+        }
+    }
+
+    pub(super) fn public_count_sql(&self) -> &'static str {
+        match self {
+            TomatoStatField::TomatoesThrown => public_count_query!("tomatoes_thrown"),
+            TomatoStatField::TomatoesLanded => public_count_query!("tomatoes_landed"),
+            TomatoStatField::TomatoesDodged => public_count_query!("tomatoes_dodged"),
+            TomatoStatField::TimesHit => public_count_query!("times_hit"),
+            TomatoStatField::Coins => public_count_query!("coins"),
+            TomatoStatField::PerfectCatches => public_count_query!("perfect_catches"),
+            TomatoStatField::BestHitStreak => public_count_query!("best_hit_streak"),
+            TomatoStatField::DuelsWon => public_count_query!("duels_won"),
+            TomatoStatField::FastestReflex => {
+                "SELECT COUNT(*)::bigint FROM tomato_stats ts WHERE ts.scope_key = $1 AND ts.opted_out = FALSE AND ts.fastest_dodge_ms IS NOT NULL AND ts.fastest_dodge_ms > 0 AND NOT EXISTS (SELECT 1 FROM processing_restrictions pr WHERE pr.scope_key = $2 AND pr.user_id = ts.user_id AND pr.restriction_type = 'game_participation' AND pr.lifted_at IS NULL)"
+            }
+            TomatoStatField::BasilGiven => public_count_query!("basil_given"),
+            TomatoStatField::CapresePlated => public_count_query!("caprese_plated"),
+        }
+    }
+
+    pub(super) fn public_rank_sql(&self) -> &'static str {
+        match self {
+            TomatoStatField::TomatoesThrown => public_rank_query!("tomatoes_thrown"),
+            TomatoStatField::TomatoesLanded => public_rank_query!("tomatoes_landed"),
+            TomatoStatField::TomatoesDodged => public_rank_query!("tomatoes_dodged"),
+            TomatoStatField::TimesHit => public_rank_query!("times_hit"),
+            TomatoStatField::Coins => public_rank_query!("coins"),
+            TomatoStatField::PerfectCatches => public_rank_query!("perfect_catches"),
+            TomatoStatField::BestHitStreak => public_rank_query!("best_hit_streak"),
+            TomatoStatField::DuelsWon => public_rank_query!("duels_won"),
+            TomatoStatField::FastestReflex => {
+                "SELECT COUNT(*)::bigint + 1 FROM tomato_stats ts WHERE ts.scope_key = $1 AND ts.opted_out = FALSE AND ts.fastest_dodge_ms IS NOT NULL AND ts.fastest_dodge_ms > 0 AND (ts.fastest_dodge_ms < $3 OR (ts.fastest_dodge_ms = $3 AND ts.user_id < $4)) AND NOT EXISTS (SELECT 1 FROM processing_restrictions pr WHERE pr.scope_key = $2 AND pr.user_id = ts.user_id AND pr.restriction_type = 'game_participation' AND pr.lifted_at IS NULL)"
+            }
+            TomatoStatField::BasilGiven => public_rank_query!("basil_given"),
+            TomatoStatField::CapresePlated => public_rank_query!("caprese_plated"),
         }
     }
 

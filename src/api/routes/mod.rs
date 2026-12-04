@@ -13,6 +13,7 @@ mod member_actions;
 mod member_approval;
 mod member_bulk;
 mod member_directory;
+mod member_portal;
 mod member_removals;
 mod member_roles;
 mod member_tomato;
@@ -23,6 +24,7 @@ mod onboarding;
 mod overview;
 mod owner;
 mod privacy;
+mod public_leaderboard;
 mod public_qa;
 mod qa;
 mod roles;
@@ -130,6 +132,12 @@ pub use member_directory::{
     StaffBreakdownDto, StatBucketDto, TopRoleStatDto, export_member_directory_csv,
     get_member_directory, get_member_stats,
 };
+pub use member_portal::{
+    MemberPortalOverviewResponse, PortalAppealCaseBriefDto, PortalAppealsSummaryDto,
+    PortalGooseAmmoDto, PortalInventoryItemDto, PortalNextRewardDto, PortalProfileSummaryDto,
+    PortalQaRecentQuestionDto, PortalQaSummaryDto, PortalSupporterPrivacyDto,
+    PortalTomatoSummaryDto, PortalXpSummaryDto, get_member_portal,
+};
 pub use member_removals::{
     BanMemberRequest, BanMemberResponse, BansListQuery, GuildBanDto, GuildBansResponse,
     KickMemberRequest, KickMemberResponse, UnbanMemberRequest, UnbanMemberResponse, ban_member,
@@ -207,6 +215,15 @@ pub use privacy::{
     get_public_privacy_policy, grant_my_consent, lift_my_restriction, list_admin_dsr_archive,
     list_admin_dsrs, revoke_my_consent, run_admin_privacy_retention, submit_public_dsr,
     update_admin_dsr, update_admin_privacy_settings, verify_admin_dsr_identity,
+};
+pub use public_leaderboard::{
+    PublicLeaderboardGuildDto, PublicLeaderboardGuildsResponse, PublicLeaderboardMetaResponse,
+    PublicTomatoLeaderDto, PublicTomatoLeaderboardQuery, PublicTomatoLeaderboardResponse,
+    PublicTomatoMyStandingDto, PublicXpLeaderDto, PublicXpLeaderboardQuery,
+    PublicXpLeaderboardResponse, PublicXpMyStandingDto, UpdatePublicLeaderboardSettingsRequest,
+    get_public_leaderboard_meta, get_public_leaderboard_settings_api,
+    get_public_tomato_leaderboard, get_public_xp_leaderboard, list_public_leaderboard_guilds,
+    update_public_leaderboard_settings_api,
 };
 pub use public_qa::{
     MyQaListQuery, MyQaQuestionDto, MyQaQuestionsListResponse, PublicAskQuestionRequest,

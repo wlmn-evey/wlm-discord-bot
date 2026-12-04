@@ -238,6 +238,24 @@ pub fn build_router(state: AppState) -> Router {
                 .put(routes::upsert_my_profile)
                 .delete(routes::delete_my_profile),
         )
+        // Unified Member Self-Service Portal & Privacy-Safe Public Web Leaderboards
+        .route("/member/portal", get(routes::get_member_portal))
+        .route(
+            "/public/leaderboard/guilds",
+            get(routes::list_public_leaderboard_guilds),
+        )
+        .route(
+            "/public/leaderboard/meta",
+            get(routes::get_public_leaderboard_meta),
+        )
+        .route(
+            "/public/leaderboard/xp",
+            get(routes::get_public_xp_leaderboard),
+        )
+        .route(
+            "/public/leaderboard/tomato",
+            get(routes::get_public_tomato_leaderboard),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_public_member_middleware,
@@ -496,6 +514,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Community, XP Engine, Q&A & SAM
         .route("/community/stats", get(routes::get_community_stats))
+        .route(
+            "/community/public-leaderboard/settings",
+            get(routes::get_public_leaderboard_settings_api)
+                .put(routes::update_public_leaderboard_settings_api),
+        )
         .route("/community/xp/{user_id}", post(routes::adjust_member_xp))
         .route(
             "/xp/settings",

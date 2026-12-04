@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
+  ArrowTopRightOnSquareIcon,
   ClipboardDocumentListIcon,
   Cog6ToothIcon,
   GlobeAltIcon,
   SparklesIcon,
   TrophyIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch } from '../api';
+import { apiDownload, apiFetch, withGuildQuery } from '../api';
 import { useDossier } from '../context/DossierContext';
+import { useGuilds } from '../context/GuildContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
@@ -33,12 +36,20 @@ const TOMATO_CATEGORIES = [
   { id: 'perfect_catches', label: 'Perfect Catches', metric: (r) => `${formatNumber(r.perfect_catches)} catches` },
   { id: 'best_hit_streak', label: 'Best Hit Streak', metric: (r) => `${formatNumber(r.best_hit_streak)} streak` },
   { id: 'duels_won', label: 'Duel Wins', metric: (r) => `${formatNumber(r.duels_won)}W / ${formatNumber(r.duels_lost)}L` },
+  {
+    id: 'fastest_reflex',
+    label: 'Fastest Reflex',
+    metric: (r) => (r.fastest_dodge_ms ? `${formatNumber(r.fastest_dodge_ms)} ms` : 'Not recorded'),
+  },
+  { id: 'basil_given', label: 'Most Basil Gifted', metric: (r) => `${formatNumber(r.basil_given)} basil` },
+  { id: 'caprese_plated', label: 'Most Caprese Plated', metric: (r) => `${formatNumber(r.caprese_plated)} plated` },
   { id: 'times_hit', label: 'Most Splat Hits', metric: (r) => `${formatNumber(r.times_hit)} hits` },
 ];
 
 function Community({ user }) {
   const toast = useToast();
   const { openDossier, refreshTick } = useDossier();
+  const { selectedGuildId } = useGuilds();
   const canModerate = Boolean(
     user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
   );
@@ -46,6 +57,10 @@ function Community({ user }) {
 
   const [activeTab, setActiveTab] = useState('leaderboards');
   const [subTabRefreshKey, setSubTabRefreshKey] = useState(0);
+
+  // Admin Public Web Leaderboard opt-in settings
+  const [publicLbSettings, setPublicLbSettings] = useState(null);
+  const [publicLbSaving, setPublicLbSaving] = useState(false);
 
   const [data, setData] = useState(null);
   const dataRef = useRef(null);
@@ -106,9 +121,50 @@ function Community({ user }) {
     loadStats(Boolean(dataRef.current));
   }, [xpOffset, xpWindow, tomatoCategory, refreshTick, loadStats]);
 
+  const loadPublicLbSettings = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const res = await apiFetch('/api/community/public-leaderboard/settings');
+      setPublicLbSettings(res);
+    } catch {
+      // Non-fatal: keep card hidden if unavailable
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
+    loadPublicLbSettings();
+  }, [loadPublicLbSettings, selectedGuildId, refreshTick]);
+
+  const handleUpdatePublicLb = async (patch) => {
+    if (!publicLbSettings || publicLbSaving) return;
+    const next = {
+      enabled: Boolean(patch.enabled ?? publicLbSettings.enabled),
+      show_xp: Boolean(patch.show_xp ?? publicLbSettings.show_xp),
+      show_tomato: Boolean(patch.show_tomato ?? publicLbSettings.show_tomato),
+    };
+    try {
+      setPublicLbSaving(true);
+      const saved = await apiFetch('/api/community/public-leaderboard/settings', {
+        method: 'PUT',
+        body: JSON.stringify(next),
+      });
+      setPublicLbSettings(saved);
+      toast.success(
+        saved.enabled
+          ? 'Public web leaderboards updated and live.'
+          : 'Public web leaderboards disabled for this server.'
+      );
+    } catch (err) {
+      toast.error(err.message || 'Could not update public leaderboard settings.');
+    } finally {
+      setPublicLbSaving(false);
+    }
+  };
+
   const handleRefreshActive = () => {
     if (activeTab === 'leaderboards') {
       loadStats(true);
+      loadPublicLbSettings();
     } else {
       setSubTabRefreshKey((k) => k + 1);
     }
@@ -250,6 +306,77 @@ function Community({ user }) {
         </div>
       ) : data ? (
         <div className="space-y-6">
+          {/* Admin Public Web Leaderboards Opt-In Control */}
+          {isAdmin && publicLbSettings && (
+            <section className="rounded-xl bg-gray-800 border border-gray-700 p-4 sm:p-5 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <GlobeAltIcon className="h-5 w-5 text-indigo-400 shrink-0" />
+                    <h3 className="text-sm font-semibold text-white">Public Web Leaderboards</h3>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                        publicLbSettings.enabled
+                          ? 'bg-emerald-900/50 border-emerald-700 text-emerald-200'
+                          : 'bg-gray-900 border-gray-700 text-gray-400'
+                      }`}
+                    >
+                      {publicLbSettings.enabled ? 'Publicly Visible' : 'Private (Off)'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-400 max-w-2xl">
+                    Opt in to publish a privacy-safe web leaderboard at{' '}
+                    <code className="text-indigo-300">/leaderboard</code>. Members with active XP
+                    or Tomato opt-outs are excluded automatically, and raw Discord user IDs are
+                    never exposed.
+                  </p>
+                </div>
+                <Link
+                  to={withGuildQuery('/leaderboard', selectedGuildId)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-900 hover:bg-gray-700 text-indigo-200 border border-gray-700 shrink-0"
+                >
+                  Open Public Leaderboard
+                  <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
+                </Link>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-gray-700/70 text-xs">
+                <label className="inline-flex items-center gap-2 text-gray-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    disabled={publicLbSaving}
+                    checked={Boolean(publicLbSettings.enabled)}
+                    onChange={(e) => handleUpdatePublicLb({ enabled: e.target.checked })}
+                    className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500"
+                  />
+                  <span className="font-medium">Enable Public Leaderboard</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 text-gray-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    disabled={publicLbSaving || !publicLbSettings.enabled}
+                    checked={Boolean(publicLbSettings.show_xp)}
+                    onChange={(e) => handleUpdatePublicLb({ show_xp: e.target.checked })}
+                    className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500 disabled:opacity-40"
+                  />
+                  <span>Show Server XP &amp; Levels</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 text-gray-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    disabled={publicLbSaving || !publicLbSettings.enabled}
+                    checked={Boolean(publicLbSettings.show_tomato)}
+                    onChange={(e) => handleUpdatePublicLb({ show_tomato: e.target.checked })}
+                    className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500 disabled:opacity-40"
+                  />
+                  <span>Show Tomato Game 2.0</span>
+                </label>
+              </div>
+            </section>
+          )}
+
           {/* Tomato Economy KPI Strip */}
           {economy && (
             <div className="space-y-2.5">
