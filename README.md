@@ -8,41 +8,73 @@
 
 # WLM Network Discord Bot & Staff Dashboard
 
-A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn More Network**, powered by `poise` / `serenity`, `axum`, `sqlx` (async PostgreSQL with Rustls TLS), and a React + Vite + Tailwind CSS v4 frontend.
+A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn More Network**, powered by `poise` / `serenity`, `axum`, `sqlx` (async PostgreSQL with Rustls TLS), and a React 19 + Vite 6 + Tailwind CSS v4 frontend (**The Sunlit Atelier** design system).
 
-## Features
+Ships **82 slash commands**, **6 Discord context menus**, **23 background workers**, a multi-server **Staff Console**, and **6 unified Member Self-Service Portals**.
 
-- **Core & Help**: `/help` (categorized command browser), `/ping`, `/about`, `/serverinfo`, owner-only `/sync` and graceful `/shutdown`
-- **Member Approval & Pronoun Policy**: Assigns the unapproved role on join, greets new members with persistent pronoun buttons (`she/her`, `he/him`, `they/them`, `Custom` modal), self-service `/pronouns`, permanent `/setup-waiting-room` panel, automatic approval on nickname update, and a safe hourly compliance loop (skipping bots, server owner, and higher roles)
-- **Welcome Wagon**: Tracks non-bot server message activity, `/newmembers`, `/graduate`, daily graduation suggestions to a configured report channel, and one-click graduation from the staff dashboard
-- **Moderation & Two-Tier Channel Safety Flags**:
-  - Channel safety flags: member-usable `/yellow` (anonymous gentle reminder + `#flag-alerts` / `#mod-log` heads-up) and `/red` (anonymous urgent stop notice + moderator role pings + instant staff DMs) with anti-abuse safeguards; staff triage via `/flags`, `/resolve-flag`, `/reopen-flag`
-  - Member moderation: `/warn`, `/warnings`, `/timeout`, `/kick`, `/ban`, `/note`, `/notes` — all hierarchy-checked and recorded in PostgreSQL audit logs + optional `mod_log_channel_id`
-- **Levels & XP Engine**: Configurable Message, Voice (interval-based with anti-solo-farming minimum human check & AFK/exclusion skipping), and Reaction XP (blocking self-reactions), per-role XP multipliers (`0.1×–10.0×`, highest role wins), per-source UTC daily caps & admin daily award cap (HTTP `429` guardrail), quadratic leveling curve, optional level-up announcements & milestone role rewards, `/rank`, windowed `/leaderboard [all_time|7d|30d]` with zero-XP nudge, `/xp multipliers|ledger|settings`, append-only immutable `xp_ledger` with PostgreSQL mutation trigger & GDPR/retention integration, two-step guild-wide XP reset, and formula-safe CSV leaderboard export
-- **Community Q&A**: Interactive Components V2 & Modals V2 `/qa` (`ask`, `browse`, `search`, `mine`) with anonymous-by-default attribution, member-selected & staff-editable tags, PostgreSQL GIN full-text search, permanent `/setup-qa-panel` Hub message, Discord staff-channel Approve/Reject alert cards, best-effort author moderation DMs, optional XP rewards, and 24h/48h/72h stale-question helper escalation
-- **Suggestion Box**: Public voting board (`/suggest submit|browse|mine`, `/setup-suggestion-panel`) supporting both Text channels (with optional auto-created discussion threads) and Discord Forum channels (with auto-synced status tags), configurable moderator pre-approval (default ON), anonymous-by-default submissions (with staff accountability), live 👍/👎 voting buttons, public staff status updates (`Open`, `Under Review`, `Planned`, `Implemented`, `Declined`), best-effort author DMs, and a dedicated Staff Dashboard queue & settings view
-- **Ask a Mod**: Private member-to-moderator question threads (`/ask-a-mod open|mine`, `/setup-ask-mod-panel`) that automatically spin up a locked-invite Discord private thread for the member and configured moderator roles, post optional staff alert cards, sync live thread messages (including edits, attachments, and soft-deletes) into the Staff Dashboard, and support moderator claiming, dashboard-to-Discord replies, private staff notes, and resolve/close/reopen thread lifecycle management
-- **SAM Channel Health Appraisal**: Daily channel health scoring (topic, pins, naming convention, announcement permissions, and 14-day utilization) persisted natively in PostgreSQL with 180-day appraisal history, trend deltas, sortable dashboard view, CSV export, `/sam-report`, and `/sam-update`
-- **Tomato Throwing Game**: `/claim`, `/daily` (22-hour cooldown), `/balance`, `/lootbox` (atomic coin deduction), `/inventory`, `/tomato` (interactive 8-second `Dodge!` button + Rotten/Golden effects), `/tomatostats`, `/give` (atomic coin transfers), `/tomatoleaderboard`, and persistent chat activity milestones
-- **Goose Chaos Events**: Spontaneous guild-wide wild goose rampages triggered by Tomato/Basil/Caprese play (or staff Force Spawn), escalating collaborative chaos (`Normal` → `Energized` → `Rampage` → `Legendary`) via `/goose feed` or Spawn Alert buttons, dedicated Goose Watch thread broadcasts (persona webhook with automatic Components V2 fallback), 72-hour special ammo (`/goose use` — Splat Grenade, Golden Goose Tomato, Boomerang Tomato, Stealth Tomato, The Honkinator), end-of-rampage **Goose Gazette** crowning the *Nemesis* and *Champion Feeder*, Basil-Only splat shielding, full GDPR export/erasure/opt-out support, and a dedicated **Goose Events** staff dashboard page
-- **Givebutter Donor Integration**: `/donate` slash command, signing-secret verified Givebutter webhook ingress (`POST /api/webhooks/givebutter`) with idempotency & auto-revocation on full refunds, hourly Givebutter API v1 reconciliation worker, privacy-first HMAC-hashed + masked donor emails (zero plaintext storage), OAuth-bound self-service 6-digit email claim portal (`/donate` via Resend API or webhook fallback), automatic Discord Supporter role grant/revoke, GDPR export/erasure/retention support, and an admin **Supporters & Donations** dashboard page (`/donations`)
-- **Scheduled Announcements & Member Profiles / Birthdays**: PostgreSQL-backed scheduled channel announcements with 1-minute delivery loop, explicit mention policy controls, and visible permanent-failure handling (e.g. Discord error `10003`); private `/profile` Discord command (`view`, `edit` modal, `timezone`, `clear`) and self-service web editor (`/profile`); PII-hidden staff profile list with single-member detail view & Staff Dossier card; and a timezone-aware daily birthday announcement worker honoring GDPR `birthday_announcements` opt-outs and leap-year Feb 29 birthdays
-- **Multi-Server & Community Networks**: Invite the bot to any number of Discord servers with full tenant isolation (every server has its own settings, channels, roles, XP, moderation logs, warnings, automod, SAM reports, Q&A, suggestions, and staff RBAC — optionally guarded by `ALLOWED_GUILD_IDS`). Bot Owners can also group sister servers into **Community Networks** via `/owner/networks` to opt-in share Tomato Game wallets/inventory, member privacy opt-outs/consents, and Givebutter Supporter perks across linked servers.
-- **Authenticated Multi-Server Staff Dashboard**: Discord OAuth2 login with automatic server discovery (`/servers`), one-click bot invite links for manageable servers, a live Server Switcher (`/g/:guildId/*`), an editable per-server **Setup Wizard** (no `.env` edits needed to add servers), Bot Owner **Community Networks Console**, and multi-server member self-service portals (`/portal`, `/leaderboard`, `/privacy`, `/appeals`, `/donate`, `/profile`, `/privacy/request`, and `/legal/privacy` supporting `?guild_id=`)
+---
+
+## Features & Command Overview
+
+- **Core, Help & Operations**: `/help` (permission-aware categorized command browser + autocomplete), `/ping`, `/about`, `/serverinfo`, staff `/status` (live bot health, permissions, channels, and queues), and Bot Owner `/sync` & graceful `/shutdown` (with confirmation card)
+- **Onboarding, Approval, Pronouns & Self-Roles**:
+  - Pronoun policy & waiting room: assigns the unapproved role on join, greets newcomers with persistent pronoun buttons (`she/her`, `he/him`, `they/them`, `Custom` modal), `/pronouns`, permanent `/setup-waiting-room` panel, `/waitingroom`, `/approve`, automatic approval on nickname update, and an hourly compliance sweep (skipping bots, server owner, and higher roles)
+  - Self-assignable roles & Onboarding Census: `/roles` & `/setup-roles-panel` (guild-configurable single/multi-select role dropdown groups), `/census` & `/setup-census-panel` (post-approval dropdown categories mapping choices to Discord roles)
+- **Welcome Wagon**: Tracks non-bot activity, `/newmembers` (interactive Welcome Queue claiming, engaging, and graduation), `/graduate`, `/ungraduate`, daily graduation suggestion reports, Welcome Queue claiming/undo/escalation/notes in the dashboard (`/welcome-wagon`), automated post-approval check-in DMs, and 7-day falling-off detection
+- **Moderation, Safety Flags, Appeals, Locks & Dossier**:
+  - Two-tier channel safety flags: anonymous `/yellow` (gentle reminder + `#flag-alerts` / `#mod-log` heads-up) and `/red` (urgent stop notice + moderator role pings + instant staff DMs) with per-member 24h daily caps (`5/24h`) and cooldowns; staff triage via `/flags`, `/resolve-flag`, `/reopen-flag`
+  - Member moderation & dossier: `/dossier` (single-pane member workstation), `/warn`, `/warnings`, `/delwarn`, `/note`, `/notes`, `/delnote`, `/modlogs`, `/timeout`, `/untimeout`, `/kick`, `/ban` (permanent, softban, or temporary ban with auto-expiry worker), `/unban`, `/appeal` (`submit|status`, 72h review window with conflict-of-interest lock), `/modundo` (case voiding with optional Discord reversal), and guild-managed moderation reason templates
+  - Channel controls & roles: `/lock` (with optional auto-unlock timer), `/unlock`, `/locks`, `/slowmode`, `/purge` (filtered bulk delete with Confirm/Cancel card on high-impact purges), `/role` (`add|remove|hierarchy|move|organize`), and `/promote`
+- **Custom Automod, Advisory Escalation Ladder & Raid Mode**:
+  - `/raidmode` (`on|off|status`) timed emergency protection with automatic expiry
+  - Dashboard **Automod & Raid Shield** (`/automod`): 5 rule types (`keyword`, `regex`, `spam_rate`, `mention_limit`, `link_filter`), bypass-resistant NFKD/confusable normalization, staged `shadow` → `soft` → `enforce` rollout promotion, channel/role exemptions, and a 2-track time-decaying advisory **Escalation Ladder** (Content 90d / Conduct 180d)
+- **Roles & Permissions Matrix**: Dedicated Staff Console view (`/roles-permissions`) for visual role hierarchy reordering, channel-by-role permission overwrite editing, role clash/conflict auditing, and per-member effective permission debugging
+- **GDPR & Member Privacy Suite**:
+  - `/privacy` (`info|opt-out|opt-in|consent|revoke-consent|view-consent`): `opt-out`, `opt-in`, `consent`, `revoke-consent`, and `view-consent` are server-scoped (`guild_only`), while `/privacy info` can also be invoked in DMs to surface links to the web Privacy Portal (`/privacy`) and Data Rights Form (`/privacy/request`); enforces fail-closed restrictions across XP, Tomato/Goose games, Q&A, birthday announcements, and profile analytics
+  - Self-service web **Privacy Settings** (`/privacy`) for JSON/CSV personal data exports (excluding private staff notes), restriction/consent management, and atomic GDPR Art. 17 erasure
+  - Public **Privacy Policy** (`/legal/privacy`), rate-limited **No-Login Data Rights Request Form** (`/privacy/request`, linked in moderation DMs), Admin **Privacy & Data Requests** console (`/privacy-admin`), HMAC-hashed immutable compliance archive, and daily retention cleanup
+- **Levels & XP Engine**: Configurable Message, Voice (interval-based with anti-solo-farming minimum human check & AFK/exclusion skipping), and Reaction XP (blocking self-reactions), per-role XP multipliers (`0.1×–10.0×`), per-source UTC daily caps & admin daily award cap, quadratic leveling curve, optional level-up announcements & milestone role rewards, `/rank`, windowed `/leaderboard [all_time|7d|30d]`, `/xp` (`add|set|set-level|reset|exclude|settings|rewards|reward-add|reward-remove|multipliers|ledger`), append-only immutable `xp_ledger`, two-step guild-wide XP reset, and formula-safe CSV export
+- **Community Q&A & Public Member Q&A REST API**:
+  - Interactive Components V2 & Modals V2 `/qa` (`ask|browse|search|mine`) with anonymous-by-default attribution, member-selected & staff-editable tags, PostgreSQL GIN full-text search, `/setup-qa-panel`, Discord Forum channel sync, staff Approve/Reject cards, optional XP rewards, and 24h/48h/72h stale-question escalation
+  - Reusable **Public Member Q&A REST API** (`/api/public/qa/*`): unauthenticated privacy-safe read endpoints (`/meta`, `/categories`, `/tags`, `/questions`, `/questions/{id}`) plus authenticated write endpoints (`/my-questions`, create/edit question, answer, accept, vote) supporting both Discord Member OAuth and server-to-server `Authorization: Bearer <PUBLIC_QA_API_KEY>` + `X-WLM-User-Id`
+- **Suggestion Box**: Public voting board (`/suggest submit|browse|mine`, `/setup-suggestion-panel`) supporting Text channels (auto-created threads) and Discord Forum channels (auto-synced status tags), configurable pre-approval, anonymous-by-default submissions, live 👍/👎 buttons, public status updates (`Open`, `Under Review`, `Planned`, `Implemented`, `Declined`), and Staff Dashboard queue (`/suggestions`)
+- **Ask a Mod**: Private member-to-moderator question threads (`/ask-a-mod open|mine`, `/setup-ask-mod-panel`) creating locked-invite Discord private threads, syncing live messages/edits/attachments/soft-deletes to the Staff Dashboard (`/ask-a-mod`), with claiming, dashboard-to-Discord replies, private staff notes, and resolve/close/reopen lifecycle management
+- **SAM Channel Health Appraisal**: Daily channel health scoring persisted in PostgreSQL with 180-day appraisal history, trend deltas, sortable dashboard view (`/sam-reports`), CSV export, `/sam-report`, `/sam-update`, `/sam-channel`, `/sam-history`, `/sam-exclude` (`add|remove|list`), and `/sam-digest`
+- **Tomato Game 2.0 & Goose Chaos Events**:
+  - Tomato Game 2.0: `/claim`, `/daily` (22h cooldown + 7-day bonus box), `/balance`, `/lootbox`, `/tomato-shop`, `/inventory`, `/tomato` (interactive `Dodge!` button, Perfect Catches, Throw Backs, Rotten/Golden effects), `/basil` (cozy garnish & wiping off Splatted members), `/splatted`, `/caprese` (45-second co-op Kitchen Rush), `/tomato-duel` (High-Noon Quick-Draw wagers), `/tomato-optout` (Full / Basil-Only / Opted Out), `/tomato-info`, `/tomatostats`, `/give`, `/tomatoleaderboard`, and admin `/tomato-admin` (`give|coins|lootbox|splat`)
+  - Goose Chaos Events: `/goose` (`status|feed|use|arsenal|me|history|info`), spontaneous guild rampages escalating `Normal` → `Energized` → `Rampage` → `Legendary`, dedicated Goose Watch broadcasts, 72-hour special ammo (`Splat Grenade`, `Golden Goose Tomato`, `Boomerang Tomato`, `Stealth Tomato`, `The Honkinator`), end-of-rampage **Goose Gazette**, and Staff Dashboard **Goose Events** (`/goose`)
+- **Givebutter Donor Integration**: `/donate` slash command, signing-secret verified Givebutter webhook ingress (`POST /api/webhooks/givebutter`) with idempotency & refund auto-revocation, hourly Givebutter API v1 reconciliation worker, privacy-first HMAC-hashed + masked donor emails (zero plaintext storage), OAuth-bound 6-digit self-service email claim portal (`/donate`), automatic Discord Supporter role sync, and Admin **Supporters & Donations** console (`/donations`)
+- **Scheduled Announcements & Member Profiles / Birthdays**: PostgreSQL-backed scheduled channel posts (1-minute delivery loop, mention policy controls, permanent failure reporting), `/profile` (`view|edit|timezone|clear`), self-service web editor (`/profile`), PII-hidden staff profile list (`/announcements`), and timezone-aware daily birthday announcements honoring GDPR opt-outs and leap-year Feb 29 birthdays
+- **Discord Context Menus (6 total — 5 User + 1 Message)**:
+  - *User context menus* (Right-click member -> **Apps**): `🍅 Toss Tomato`, `✨ Check Rank`, `📋 Staff Dossier`, `⚠️ Quick Warn`, `📝 Add Staff Note`
+  - *Message context menu* (Right-click message -> **Apps**): `🚨 Warn & Log Message`
+- **Multi-Server Console, Community Networks & Unified Member Portals**:
+  - Discord OAuth2 login with automatic server discovery (`/servers`), live Server Switcher (`/g/:guildId/*`), `Cmd+K` / `Ctrl+K` Quick Jump palette, editable per-server **Setup Wizard** (`/configuration`), and Bot Owner **Community Networks Console** (`/owner/networks`) for opt-in sharing of Tomato economy, privacy preferences, and Givebutter Supporter perks across linked sister servers
+  - Unified Member Self-Service & Public Portals (all supporting `?guild_id=`): **My Hub** (`/portal`), **Public Leaderboards** (`/leaderboard`), **Community Profile** (`/profile`), **Privacy Settings** (`/privacy`), **Moderation Appeals** (`/appeals`), **Supporter Role Claim** (`/donate`), plus public **Privacy Policy** (`/legal/privacy`) and **No-Login Data Rights Request Form** (`/privacy/request`)
+
+---
+
+## Documentation
+
+- [Architecture Guide](docs/ARCHITECTURE.md) — single-binary layout, multi-guild scoping & Community Networks, RBAC tiers, migrations (`0001..0021`), 23 background workers, and caches
+- [Deployment Runbook](docs/DEPLOYMENT_RUNBOOK.md) — VPS & managed PostgreSQL deployment, log rotation, `pg_dump`/restore, `/api/health` checks, and rollback with [`scripts/deploy.example.sh`](scripts/deploy.example.sh)
+- [Security Policy](SECURITY.md) — vulnerability disclosure, secret rotation checklist, HTTPS/Givebutter requirements, fail-closed allowlist, proxy CIDRs, and GDPR guarantees
+- [Contributing Guide](CONTRIBUTING.md) — local setup, verification checklist, migration conventions, and PR workflow
+- [Frontend README](dashboard/frontend/README.md) · [Design System (`DESIGN.md`)](DESIGN.md) · [Product Principles (`PRODUCT.md`)](PRODUCT.md)
 
 ---
 
 ## Prerequisites
 
-- **Rust** 1.95+ (`rustup` / `cargo`)
-- **PostgreSQL** 14+ (local server, Docker `postgres:17-alpine`, or a managed provider such as Neon/Supabase/RDS)
-- **Node.js** 22+ & `npm` (for the React dashboard)
+- **Rust** 1.95+ (`rustup` / `cargo`, Edition 2024 — see [`Cargo.toml`](Cargo.toml))
+- **PostgreSQL** 17 recommended (CI & Docker Compose use `postgres:17-alpine`; PostgreSQL 14+ or managed providers such as Neon/Supabase/RDS also work)
+- **Node.js** 22+ & `npm` (for [`dashboard/frontend`](dashboard/frontend/README.md))
 - A Discord application in the [Discord Developer Portal](https://discord.com/developers/applications) with:
   - **Bot** enabled and all three **Privileged Gateway Intents** turned ON:
     - `Presence Intent`
     - `Server Members Intent`
     - `Message Content Intent`
-  - **OAuth2 Redirect URI** configured (e.g. `http://localhost:8080/api/auth/callback` for local dev) if using Discord OAuth2 staff login
+  - **OAuth2 Redirect URI** configured (e.g. `http://localhost:8080/api/auth/callback` for local dev) if using Discord OAuth2 sign-in
 
 ---
 
@@ -52,21 +84,21 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
    ```bash
    cp .env.example .env
    ```
-   Fill in your `DISCORD_BOT_TOKEN`, `BOT_OWNER_IDS`, and Discord OAuth2 settings in `.env` (per-server channels, roles, and optional modules like Pronoun Approval and Welcome Wagon are configured right inside each server's Dashboard Setup Wizard; `PRIMARY_GUILD_ID` / `GUILD_ID` and `ALLOWED_GUILD_IDS` are optional).
-   - For quick local testing on `127.0.0.1` without OAuth2 configured yet, you may temporarily set `DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL=true` (**debug builds only** — disabled in `--release` builds, and ignored automatically if `API_BIND_ADDR` is not a loopback address).
+   Fill in `DISCORD_BOT_TOKEN`, `BOT_OWNER_IDS`, `DATABASE_URL`, and Discord OAuth2 settings in `.env` (per-server channels, roles, and optional modules like Pronoun Approval and Welcome Wagon are configured inside each server's Dashboard Setup Wizard; `PRIMARY_GUILD_ID` / `GUILD_ID` and `ALLOWED_GUILD_IDS` are optional).
+   - **Local unauthenticated dev bypass (`DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL`):** For quick local testing on `127.0.0.1` without OAuth2 configured yet, you may temporarily set `DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL=true`. **Important:** this flag is **unconditionally disabled in `--release` builds** (`cfg!(debug_assertions)` in [`src/config.rs`](src/config.rs)), ignored on non-loopback `API_BIND_ADDR` binds, and blocked behind proxies.
 
-2. **Start the Rust bot & Axum API server:**
+2. **Start the Rust bot & Axum API server (debug build):**
    ```bash
    cargo run
    ```
    - PostgreSQL migrations in `migrations/` run automatically on startup.
    - If required `.env` keys are missing, the Discord client skips login while the Axum server stays online so the dashboard displays the `ConfigError` screen.
-   - `GET /api/health` returns container/database liveness without exposing secrets.
+   - `GET /api/health` returns `{"ok":true,"db":"ok","bot_logged_in":true|false}` without exposing secrets.
 
 3. **Start the React dashboard (development mode):**
    ```bash
    cd dashboard/frontend
-   npm install
+   npm ci
    npm run dev
    ```
    Open `http://localhost:5173`. Vite proxies `/api/*` requests to `http://127.0.0.1:8080`.
@@ -76,25 +108,28 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
    (cd dashboard/frontend && npm run build)
    STATIC_FRONTEND_DIR=dashboard/frontend/dist cargo run --release
    ```
+   > **Note:** Because `DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL` is compiled out in `--release` builds (`src/config.rs`), `cargo run --release` requires Discord OAuth2 (`DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_REDIRECT_URI`). To preview the built SPA locally without OAuth2 on `127.0.0.1`, omit `--release` (`STATIC_FRONTEND_DIR=dashboard/frontend/dist cargo run`).
 
 ---
 
 ## Docker Deployment
 
-### Self-Hosted PostgreSQL 17 (Recommended Default)
+See [docs/DEPLOYMENT_RUNBOOK.md](docs/DEPLOYMENT_RUNBOOK.md) for production VPS hardening, reverse-proxy TLS, `pg_dump`/restore procedures, and automated image rollback.
+
+### Self-Hosted PostgreSQL 17 (Default Compose Stack)
 
 ```bash
 cp .env.example .env
-# Set POSTGRES_PASSWORD (e.g. `openssl rand -hex 32`) plus Discord & OAuth2 credentials
+# Set a strong hex-only POSTGRES_PASSWORD (e.g. `openssl rand -hex 32`) plus Discord & OAuth2 credentials
 # Leave DATABASE_URL unset to connect automatically to the internal `postgres` service
 docker compose up -d --build
 ```
 
-`docker-compose.yml` runs a hardened `postgres:17-alpine` container (`scram-sha-256`, no public port, isolated on an air-gapped `db-internal` Docker network) alongside the minimal `debian:bookworm-slim` bot container. PostgreSQL data persists in the `wlm-pgdata` volume and runtime logs persist in `wlm-data`.
+`docker-compose.yml` runs a hardened `postgres:17-alpine` container (`scram-sha-256`, entrypoint check requiring `POSTGRES_PASSWORD`, no public port, isolated on an air-gapped `db-internal` network) alongside the minimal `debian:bookworm-slim` bot container (`stop_grace_period: 30s`, bounded `json-file` log rotation `20m × 5`). PostgreSQL data persists in `wlm-pgdata` and daily rolling application logs persist in `wlm-data`.
 
 ### Managed Cloud PostgreSQL (Neon / Supabase / RDS)
 
-Set `DATABASE_URL=postgres://user:pass@host:5432/wlm_bot?sslmode=require` in `.env` (TLS is handled natively via Rustls; `POSTGRES_PASSWORD` can be left unset/empty when skipping the local `postgres` service) and run only the bot container:
+Set `DATABASE_URL=postgres://user:pass@host:5432/wlm_bot?sslmode=require` in `.env` (TLS is handled natively via Rustls; `POSTGRES_PASSWORD` can be left unset/empty because `docker-compose.yml` validates it inside the `postgres` container entrypoint rather than at Compose parse time) and start only the bot container:
 
 ```bash
 docker compose up -d --no-deps --build wlm-bot
@@ -105,12 +140,11 @@ docker compose up -d --no-deps --build wlm-bot
 To migrate an existing SQLite database into PostgreSQL without losing member history, XP, warnings, notes, Tomato Game data, SAM history, or Q&A records (active dashboard `sessions` are intentionally skipped so staff sign in cleanly):
 
 ```bash
-# Inside the deployed Docker container (after PostgreSQL is healthy):
-docker compose exec wlm-bot /app/migrate_sqlite_to_pg /app/data/bot.db
-
-# Or locally via Cargo:
-DATABASE_URL=postgres://wlm:wlm@127.0.0.1:5432/wlm_bot \
-  cargo run --bin migrate_sqlite_to_pg -- data/bot.db
+# Run locally via Cargo (the `sqlite-import` feature is enabled in default builds;
+# production Docker images are built with `--no-default-features --bin wlm-discord-bot`
+# and do not bundle SQLite or `migrate_sqlite_to_pg`):
+DATABASE_URL="postgres://wlm:wlm@127.0.0.1:5432/wlm_bot" \
+  cargo run --release --bin migrate_sqlite_to_pg -- data/bot.db
 ```
 
 The importer runs all PostgreSQL migrations first, copies every table in foreign-key order with `ON CONFLICT DO NOTHING` (safe to re-run), converts SQLite `0`/`1` flags to native PostgreSQL booleans, and resets every `BIGSERIAL` sequence.
@@ -128,6 +162,10 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Frontend lint & production build
-cd dashboard/frontend && npm run lint && npm run build
+# Frontend unit/component tests (Vitest + Testing Library), ESLint, audit & production build
+cd dashboard/frontend
+npm test
+npm run lint
+npm audit --omit=dev --audit-level=high
+npm run build
 ```

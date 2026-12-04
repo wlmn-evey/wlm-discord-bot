@@ -1,0 +1,157 @@
+# Architecture Guide
+
+This document describes the runtime architecture, multi-server tenant model, authorization tiers, database evolution, background workers, and core security invariants of `wlm-discord-bot`.
+
+---
+
+## 1. Single-Binary Runtime Layout
+
+`wlm-discord-bot` compiles into a single Rust binary (`Cargo.toml`: Rust **1.95+**, Edition 2024) running everything on one Tokio async runtime (`src/main.rs`):
+
+```text
+                        ┌──────────────────────────────────────────────┐
+                        │        wlm-discord-bot (Tokio Runtime)       │
+                        │                                              │
+  Discord Gateway ◄────►│  Serenity + Poise Bot (src/bot/)             │
+  (9 Gateway Intents)   │  • 82 slash commands + 6 context menus       │
+                        │  • Components V2 / Modals V2 UI              │
+                        │  • 23 background workers (spawned on Ready)  │
+                        │                      │                       │
+                        │                Shared AppState               │
+                        │       (PgPool, DashMap caches, Locks,        │
+                        │        DiscordHandle, CancellationToken)     │
+                        │                      │                       │
+  Reverse Proxy   ◄────►│  Axum 0.8 HTTP Server (src/api/)             │
+  (TLS / HTTPS)         │  • Tier 1: Public & Member Portal APIs       │
+                        │  • Tier 2: Staff & Bot Owner APIs            │
+                        │  • Tier 3: Givebutter Webhook Ingress        │
+                        │  • Static Vite SPA (STATIC_FRONTEND_DIR)     │
+                        └──────────────────────┬───────────────────────┘
+                                               │ sqlx 0.9 (Rustls TLS)
+                                               ▼
+                                    PostgreSQL 17 Database
+                                  (migrations/0001..0021.sql)
+```
+
+### Core Components
+
+- **Startup & Degraded Mode (`src/main.rs`)**: Loads `.env` via `dotenvy`, builds `AppConfig`, initializes dual-sink `tracing` (stdout + 14-day daily rolling `bot.log` in `LOG_DIR`), opens the `sqlx` PostgreSQL pool (`max_connections = 16`, `min_connections = 1`, `acquire_timeout = 10s`, `test_before_acquire = true`), runs embedded migrations (`sqlx::migrate!("./migrations")`), bootstraps the primary guild from legacy `.env` keys if applicable, and prunes stale sessions. If required config (such as `DISCORD_BOT_TOKEN`) is missing or invalid, the Discord client skips login while the Axum HTTP server stays online so staff can view `ConfigError` and `/api/health` remains reachable.
+- **Bot Framework (`src/bot/mod.rs`)**: Uses `serenity` + `poise` with automatic exponential-backoff reconnect (5s up to 60s), global slash command registration (`all_commands()` = **82 slash commands + 6 context menus**) with guild-command deduplication, and 9 gateway intents (`GUILDS`, `GUILD_MEMBERS`, `GUILD_MODERATION`, `GUILD_PRESENCES`, `GUILD_VOICE_STATES`, `GUILD_MESSAGES`, `GUILD_MESSAGE_REACTIONS`, `DIRECT_MESSAGES`, `MESSAGE_CONTENT`).
+- **HTTP Server & Embedded SPA (`src/api/mod.rs`)**: Serves all JSON/CSV API endpoints under `/api` and optionally serves the built React 19 + Vite 6 + Tailwind v4 SPA (`ServeDir` with `index.html` fallback) when `STATIC_FRONTEND_DIR` points to a built `dist/` directory. Outer security headers (`CSP`, `X-Frame-Options`, `nosniff`, `Referrer-Policy`, conditional `HSTS`) wrap both `/api/*` and SPA responses.
+
+---
+
+## 2. Multi-Guild Scoping & Community Networks
+
+A single bot instance can serve any number of Discord servers (optionally constrained by fail-closed `ALLOWED_GUILD_IDS`).
+
+### Per-Guild Isolation
+
+Every server has isolated rows keyed by `guild_id` across guild settings, bot nickname, approval/onboarding, Welcome Wagon, XP & levels, warnings, moderation cases/appeals/temp-bans, custom automod rules, escalation tiers, raid mode, SAM appraisals, Q&A, suggestions, Ask a Mod threads, scheduled announcements, and member profiles.
+
+In the HTTP API (`src/api/mod.rs`, `src/api/auth/extractors.rs`), guild context is resolved in strict priority order:
+
+1. **Path prefix (`/api/guilds/{guild_id}/{rest}`)**: Intercepted by `guild_scope_rewrite_middleware` before route matching, validated as a Discord snowflake and against `ALLOWED_GUILD_IDS`, injected as `RequestedGuildId(gid)`, and rewritten to `/{rest}`.
+2. **`X-WLM-Guild-Id` request header** (validated + allowlist-checked).
+3. **`?guild_id=` query parameter** (primarily for member & public portal endpoints).
+4. **Primary guild fallback** (`guilds.is_primary` -> `PRIMARY_GUILD_ID`/`GUILD_ID` -> first active guild).
+
+### Community Networks (`guild:<id>` vs `net:<id>`)
+
+Bot Owners can group sister servers into **Community Networks** (`community_networks` table, managed at `/owner/networks`, implemented in `src/db/networks.rs` and `src/db/guilds.rs`). Standalone guilds always scope shared-capable data under `guild:<guild_id>`. Linked guilds opt in to sharing via three independent booleans:
+
+| Network Toggle | Isolated Scope Key | Shared Scope Key | Behavior When Enabled |
+| -------------- | ------------------ | ---------------- | --------------------- |
+| `share_tomato_economy` | `guild:<guild_id>` | `net:<network_id>` | Tomato Game wallets, stats, and inventory are shared across linked servers (with atomic merge/split helpers). |
+| `share_privacy_preferences` | `guild:<guild_id>` | `net:<network_id>` | Member GDPR processing restrictions and consents apply across all servers in the network. |
+| `share_givebutter_supporters` | Per-guild ledger | Primary/network ledger | Verified Givebutter donor status grants/revokes the Discord Supporter role across participating servers. |
+
+When a member requests single-guild GDPR erasure (`PrivacyScope::Guild` in `src/db/privacy/erasure.rs`), shared `net:<id>` data is preserved while active peer servers remain in the network; network-wide or platform-wide erasure removes shared scopes too.
+
+---
+
+## 3. RBAC Tiers & Session Security
+
+Authentication uses Discord OAuth2 (`identify guilds guilds.members.read`) backed by PostgreSQL sessions (`sessions`, `session_guild_access`, `session_guild_revocations`) and HMAC-signed `wlm_session` cookies (7-day TTL, `HttpOnly`, `SameSite=Lax`, `Secure` on HTTPS).
+
+| Tier | Axum Extractor | Derived From (`src/api/auth/discord.rs`) | Access Scope |
+| ---- | -------------- | ---------------------------------------- | ------------ |
+| **Public** | *(none / `ResolvedGuild`)* | Unauthenticated | `/api/health`, `/api/status`, `/api/public/qa/*` reads, `/api/public/leaderboard/*`, `/api/public/privacy/policy`, `/api/public/privacy/request` |
+| **Member** | `MemberAuth` | Discord OAuth2 (`mode=member` or staff session) | `/portal`, `/profile`, `/privacy`, `/appeals`, `/donate`, and authenticated `/api/public/qa/*` writes *(external backends can also use `PUBLIC_QA_API_KEY` + `X-WLM-User-Id`)* |
+| **Welcome Wagon** | `WelcomeWagonAuth` / `StaffAuth` | `WELCOME_WAGON_ROLE_ID` in target guild (or Admin) | `/welcome-wagon`, graduation & Welcome Queue actions, plus read/shared staff views (`Overview`, `Members`, `Q&A`, `Suggestions`, `Community`, `Goose`, `SAM`, `Roles & Permissions`) |
+| **Moderator** | `ModeratorAuth` | Discord `MODERATE_MEMBERS` permission or `FLAG_MODERATOR_ROLE_IDS` in target guild (or Admin) | `/moderation`, `/automod` (shadow/soft rules), `/ask-a-mod`, `/announcements`, member warnings/notes/timeouts/kicks/bans/appeals |
+| **Admin** | `AdminAuth` | Guild Owner, Discord `ADMINISTRATOR` or `MANAGE_GUILD` permission (or Bot Owner) | `/configuration` (Setup Wizard), `/privacy-admin`, `/donations`, automod `enforce` promotion, XP settings/resets, guild session revocation |
+| **Bot Owner** | `BotOwnerAuth` | Discord user ID in `BOT_OWNER_IDS` | `/owner/networks`, `/api/owner/*`, global command sync (`/sync`), `/shutdown`, cross-server sessions, logical JSON backups (`/api/owner/backup`, `/api/admin/backup`) |
+
+Live guild capabilities are verified against Serenity's guild cache with bounded concurrent Discord REST fallback (`buffered(4)`) and durable per-guild revocation records (`session_guild_revocations`).
+
+---
+
+## 4. PostgreSQL Schema Evolution (`migrations/0001..0021`)
+
+All 21 migrations in [`migrations/`](../migrations/) run automatically on startup via `sqlx::migrate!("./migrations")`:
+
+| Migration(s) | Scope |
+| ------------ | ----- |
+| `0001` | Core PostgreSQL schema: `users`, `activity`, `graduation_queue`, `warnings`, `moderation_logs`, `member_notes`, `channel_locks`, `tomato_*`, `sam_*`, `guild_settings`, `sessions`, `qa_*` |
+| `0002`–`0003` | Community Q&A Discord Forum channel integration & direct forum reply sync |
+| `0004` | Suggestion Box (`suggestions`, `suggestion_votes`, `suggestion_settings`) and Ask a Mod private threads (`ask_mod_*`) |
+| `0005` | Member OAuth sessions & Public Q&A API toggle |
+| `0006` | GDPR Privacy Suite (`processing_restrictions`, `privacy_consents`, `data_subject_requests`, `dsr_compliance_archive`, `privacy_settings`) |
+| `0007` | Moderation appeals, temporary bans, case voiding, internal case comments, and reason templates |
+| `0008` | Custom Automod rules, advisory escalation ladder tiers, and Raid Mode state |
+| `0009` | Goose Chaos Events (`goose_settings`, `goose_rampages`, `goose_actions`, `goose_arsenal`, `goose_activity`, `goose_rampage_webhooks`) |
+| `0010` | Givebutter donations (`donation_settings`, `donation_records`, `donor_member_links`, `donation_webhook_events`, `donation_reconciliation_runs`, `donation_claim_challenges`, `donation_claim_audit_events`) |
+| `0011`–`0013` | Security, privacy, session, moderation (temp-ban retry backoff, lock tokens), and community/games hardening |
+| `0014` | Scheduled channel announcements (`scheduled_messages`), member profiles (`member_profiles`), and birthday settings/log |
+| `0015` | XP System Upgrades: append-only `xp_ledger` with mutation-guard trigger, `xp_settings`, `xp_role_multipliers`, and `xp_guild_reset_tokens` |
+| `0016` | Multi-guild foundation (`guilds`, `community_networks`, `session_guild_access`, `scope_key` partitioning) |
+| `0017` | Audit hardening: XP reset ledger source, guild defaults, `session_guild_revocations`, atomic scheduled-message claims |
+| `0018` | Per-guild bot nickname (`bot_nickname` in `guild_settings`) |
+| `0019` | Onboarding & Welcome Wagon upgrades: self-assignable role groups/options, Onboarding Census categories/options/responses, Welcome Queue items, check-in DM settings/history |
+| `0020` | Per-guild opt-in Public Web Leaderboard settings (`public_leaderboard_settings`) |
+| `0021` | Wave 2 audit hardening: XP ledger GDPR redaction trigger update, GDPR/hot-path indexes, and index cleanup |
+
+---
+
+## 5. Background Workers & Graceful Shutdown
+
+### 23 Background Workers (`src/bot/mod.rs`)
+
+Spawned exactly once on Discord `Ready` (`spawn_background.swap(false, Ordering::SeqCst)`):
+
+- **Approval & Onboarding (2)**: `approval::spawn_onboarding_reconcile_task`, `approval::spawn_enforce_pronouns_task`
+- **Welcome Wagon (4)**: `welcome_wagon::spawn_suggest_graduates_task`, `welcome_wagon::spawn_graduation_queue_task`, `welcome_wagon::spawn_checkin_dm_task`, `welcome_wagon::spawn_falling_off_task`
+- **Moderation & Automod (4)**: `moderation::spawn_auto_unlock_task`, `moderation::spawn_temp_ban_expiry_task`, `moderation::spawn_appeal_timeout_task`, `automod::spawn_raid_mode_expiry_task`
+- **Community Q&A (4)**: `qa::spawn_qa_xp_award_task`, `qa::spawn_qa_stale_escalation_task`, `qa::spawn_qa_counter_reconciliation_task`, `qa::spawn_qa_forum_reply_reconcile_task`
+- **SAM Channel Health (1)**: `sam::spawn_daily_appraisal_task`
+- **Privacy / GDPR (1)**: `privacy::spawn_privacy_retention_task`
+- **Tomato & Goose Games (3)**: `tomato_game::spawn_splatted_cleanup_task`, `goose::spawn_goose_rampage_task`, `goose::spawn_goose_arsenal_cleanup_task`
+- **Givebutter Donations (1)**: `donations::spawn_donation_reconciliation_task`
+- **Announcements & Birthdays (2)**: `announcements::spawn_scheduled_messages_task`, `announcements::spawn_birthday_announcements_task`
+- **Levels & Voice XP (1)**: `levels::spawn_voice_xp_tick_task`
+
+### Graceful Shutdown
+
+A shared `tokio_util::sync::CancellationToken` (`state.shutdown`) coordinates shutdown across every subsystem (`src/main.rs`, `src/bot/mod.rs`):
+
+1. Triggered by `SIGTERM`, `SIGINT` (`Ctrl+C`), or Bot Owner `/shutdown`.
+2. Disconnects Discord gateway shards via `client.shard_manager.get_shutdown_trigger()`.
+3. Stops accepting new HTTP requests and drains active Axum connections (`axum::serve(...).with_graceful_shutdown(...)`).
+4. Exits background worker loops cleanly (`tokio::select!` on `shutdown.cancelled()`).
+5. Waits for `bot_handle` to complete and drops `_log_guard` to flush the non-blocking daily rolling log writer.
+6. `docker-compose.yml` configures `stop_grace_period: 30s` on `wlm-bot` to allow clean shard disconnect and log flush.
+
+---
+
+## 6. Key Caches, Concurrency Controls & Security Invariants
+
+- **Bounded Caches (`src/state.rs`)**:
+  - `guild_config_cache`: `DashMap<u64, (Instant, Arc<ResolvedGuildConfig>)>` — 60s TTL, max **512** entries with TTL pruning + oldest-25% eviction, invalidated immediately on settings/network writes.
+  - `member_not_found_cache`: 60s negative TTL, max **4,096** entries — prevents repeated sequential Discord REST `404` storms during multi-guild auth listing.
+  - `recent_bot_nicknames`: 10s post-REST confirmation cache preventing UI flicker before `GUILD_MEMBER_UPDATE` arrives.
+  - `public_qa_view_debounce`: per-instance debounce cache for public Q&A view increments.
+  - Runtime cleanup hooks (`cleanup_guild_runtime_state`, `cleanup_guild_channel_runtime_state`) prune in-memory state when a guild disconnects or channels are deleted.
+- **Bounded Rate-Limit Windows (`src/state.rs`)**: Amortized `O(1)` eviction across `oauth_rate_limits`, `webhook_rate_limits`, `public_dsr_rate_limits` (3/hr), `donation_claim_rate_limits`, `bot_nickname_rate_limits` (5/60s), `automod_spam_windows` (max 8,192), and `invalid_webhook_signatures` (max 10,000/guild, preventing unauthenticated DB flooding).
+- **Per-Guild & Global Serialization Locks (`src/state.rs`)**: Per-guild `Mutex` maps prevent overlapping sweeps in SAM (`sam_locks`), onboarding (`onboarding_reconcile_locks`), Q&A forum sync (`qa_forum_reconcile_locks`), voice XP (`voice_xp_locks`), Goose rampages (`goose_lifecycle_locks`), scheduled messages (`scheduled_messages_locks`), birthdays (`birthday_announce_locks`), and Splatted role creation (`splatted_role_locks`), alongside global `backup_lock` and `donation_reconcile_lock`.
+- **Core Security Invariants**: See [`../SECURITY.md`](../SECURITY.md) for HTTPS/Givebutter transport security, two-tier CORS/CSRF boundaries, `ALLOWED_GUILD_IDS` fail-closed validation, `TRUSTED_PROXY_IPS` CIDR handling, compile-time `--release` auth-bypass removal, and GDPR data-hygiene guarantees.

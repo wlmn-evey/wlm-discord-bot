@@ -149,7 +149,7 @@ A Restrained OKLCH dual-theme system pairing luminous alabaster daylight with de
 - **Spring Navigation Rail (`Sidebar.jsx`):** 4 collapsible sections with shared-element `layoutId` gliding active pill, spring-animated Server Switcher popover, and Quick Jump trigger.
 - **Top Bar & Comfort Controls (`Header.jsx`, `ComfortControls.jsx`):** Breadcrumbs, breathing online status dot, circular View-Transition Light/Dark button, and spring popover for Appearance, Calm Motion, and Spacing Density.
 - **Living Overview (`Dashboard.jsx`):** Atmospheric MolecularField hero banner, pointer-sheen **Needs Attention Now** triage rows with staggered spring entry, `AnimatedNumber` counts, animated SVG `RadialHealthGauge`, and drawn checkmark "All caught up" reassurance state.
-- **Unified Member Portals (`MemberPortalHeader.jsx`):** Shared luminous header band with gliding `layoutId` portal tabs across Profile, Privacy, Appeals, and Supporter portals.
+- **Unified Member Portals (`MemberPortalHeader.jsx`):** Shared luminous header band with gliding `layoutId` portal tabs across all 6 member portals — **My Hub** (`/portal`), **Leaderboards** (`/leaderboard`), **Profile** (`/profile`), **Privacy** (`/privacy`), **Appeals** (`/appeals`), and **Supporter** (`/donate`) — alongside quick links to the public **Privacy Policy** (`/legal/privacy`) and **No-Login Data Request** form (`/privacy/request`).
 
 ## 6. Do's and Don'ts
 
