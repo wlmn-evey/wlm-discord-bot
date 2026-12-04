@@ -97,14 +97,15 @@ pub async fn init_pool(database_url: &str) -> anyhow::Result<PgPool> {
     Ok(pool)
 }
 
-/// Consistent, sanitized logical JSON backup executed inside a single `REPEATABLE READ`
-/// read-only PostgreSQL transaction. Live authentication `sessions` rows are intentionally
-/// omitted so raw session tokens never leave the server inside downloaded backups.
-const BACKUP_TABLES: &[&str] = &[
+/// Persistent application tables included in consistent, sanitized logical JSON backups
+/// executed inside a single `REPEATABLE READ` read-only PostgreSQL transaction.
+/// Sensitive/ephemeral tables listed in [`BACKUP_EXCLUDED_TABLES`] are intentionally omitted.
+pub const BACKUP_TABLES: &[&str] = &[
     "community_networks",
     "guilds",
     "users",
     "level_role_rewards",
+    "level_coin_rewards_claimed",
     "activity",
     "graduation_queue",
     "warnings",
@@ -125,6 +126,7 @@ const BACKUP_TABLES: &[&str] = &[
     "goose_rampages",
     "goose_actions",
     "goose_arsenal",
+    "goose_activity",
     "sam_reports",
     "sam_appraisal_runs",
     "sam_report_history",
@@ -139,6 +141,7 @@ const BACKUP_TABLES: &[&str] = &[
     "qa_votes",
     "qa_escalation_log",
     "qa_xp_awards",
+    "qa_deleted_forum_messages",
     "suggestion_settings",
     "suggestions",
     "suggestion_votes",
@@ -163,7 +166,6 @@ const BACKUP_TABLES: &[&str] = &[
     "xp_ledger",
     "xp_settings",
     "xp_role_multipliers",
-    "xp_guild_reset_tokens",
     "self_role_groups",
     "self_role_options",
     "onboarding_census_settings",
@@ -174,6 +176,24 @@ const BACKUP_TABLES: &[&str] = &[
     "onboarding_checkin_settings",
     "onboarding_checkin_dms",
     "public_leaderboard_settings",
+];
+
+/// Tables intentionally excluded from logical JSON backups because they store live
+/// authentication tokens, webhook credentials, or short-lived verification/confirmation secrets
+/// that must never leave the database inside downloaded snapshots:
+/// - `sessions`: live staff/member dashboard session tokens
+/// - `session_guild_access`: ephemeral per-session guild capability snapshots tied to `sessions`
+/// - `session_guild_revocations`: ephemeral per-session guild revocation markers tied to `sessions`
+/// - `goose_rampage_webhooks`: ephemeral Discord webhook tokens for active goose rampages
+/// - `donation_claim_challenges`: short-lived 6-digit email verification challenges
+/// - `xp_guild_reset_tokens`: live plaintext confirmation tokens for two-step guild XP resets
+pub const BACKUP_EXCLUDED_TABLES: &[&str] = &[
+    "sessions",
+    "session_guild_access",
+    "session_guild_revocations",
+    "goose_rampage_webhooks",
+    "donation_claim_challenges",
+    "xp_guild_reset_tokens",
 ];
 
 pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {

@@ -86,7 +86,7 @@ async fn sqlite_to_postgres_importer_migrates_all_domains_idempotently() {
     .unwrap();
 
     sqlx::query(
-        "INSERT INTO qa_questions (id, guild_id, author_id, title, body, category_id, status, show_author_name, vote_score, answer_count) VALUES (19, ?, 1001, 'How do pronouns work?', 'Please explain the waiting room flow.', 7, 'approved', 0, 3, 1)",
+        "INSERT INTO qa_questions (id, guild_id, author_id, title, body, category_id, status, show_author_name, vote_score, answer_count, accepted_answer_id) VALUES (19, ?, 1001, 'How do pronouns work?', 'Please explain the waiting room flow.', 7, 'approved', 0, 3, 1, 23)",
     )
     .bind(guild_id)
     .execute(&sqlite_pool)
@@ -146,6 +146,11 @@ async fn sqlite_to_postgres_importer_migrates_all_domains_idempotently() {
         .unwrap();
     assert!(!q.show_author_name);
     assert_eq!(q.title, "How do pronouns work?");
+    assert_eq!(
+        q.accepted_answer_id,
+        Some(23),
+        "accepted_answer_id must survive cyclic FK import intact"
+    );
 
     let (answers, total) = db::qa::list_answers(&pg_pool, guild_id as u64, 19, true, 10, 0)
         .await
@@ -166,6 +171,12 @@ async fn sqlite_to_postgres_importer_migrates_all_domains_idempotently() {
         .await
         .expect("re-running import should be idempotent");
     assert_eq!(second.total_rows, 0);
+
+    let q_after = db::qa::get_question(&pg_pool, guild_id as u64, 19)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_after.accepted_answer_id, Some(23));
 
     // 6. BIGSERIAL sequences were reset so inserting a new note allocates id > 42.
     let new_note = db::notes::add_note(

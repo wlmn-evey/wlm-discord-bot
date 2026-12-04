@@ -28,13 +28,13 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
 - **Givebutter Donor Integration**: `/donate` slash command, signing-secret verified Givebutter webhook ingress (`POST /api/webhooks/givebutter`) with idempotency & auto-revocation on full refunds, hourly Givebutter API v1 reconciliation worker, privacy-first HMAC-hashed + masked donor emails (zero plaintext storage), OAuth-bound self-service 6-digit email claim portal (`/donate` via Resend API or webhook fallback), automatic Discord Supporter role grant/revoke, GDPR export/erasure/retention support, and an admin **Supporters & Donations** dashboard page (`/donations`)
 - **Scheduled Announcements & Member Profiles / Birthdays**: PostgreSQL-backed scheduled channel announcements with 1-minute delivery loop, explicit mention policy controls, and visible permanent-failure handling (e.g. Discord error `10003`); private `/profile` Discord command (`view`, `edit` modal, `timezone`, `clear`) and self-service web editor (`/profile`); PII-hidden staff profile list with single-member detail view & Staff Dossier card; and a timezone-aware daily birthday announcement worker honoring GDPR `birthday_announcements` opt-outs and leap-year Feb 29 birthdays
 - **Multi-Server & Community Networks**: Invite the bot to any number of Discord servers with full tenant isolation (every server has its own settings, channels, roles, XP, moderation logs, warnings, automod, SAM reports, Q&A, suggestions, and staff RBAC — optionally guarded by `ALLOWED_GUILD_IDS`). Bot Owners can also group sister servers into **Community Networks** via `/owner/networks` to opt-in share Tomato Game wallets/inventory, member privacy opt-outs/consents, and Givebutter Supporter perks across linked servers.
-- **Authenticated Multi-Server Staff Dashboard**: Discord OAuth2 login with automatic server discovery (`/servers`), one-click bot invite links for manageable servers, a live Server Switcher (`/g/:guildId/*`), an editable per-server **Setup Wizard** (no `.env` edits needed to add servers), Bot Owner **Community Networks Console**, and multi-server member self-service portals (`/privacy`, `/appeals`, `/donate`, `/profile`, `/privacy/request` supporting `?guild_id=`)
+- **Authenticated Multi-Server Staff Dashboard**: Discord OAuth2 login with automatic server discovery (`/servers`), one-click bot invite links for manageable servers, a live Server Switcher (`/g/:guildId/*`), an editable per-server **Setup Wizard** (no `.env` edits needed to add servers), Bot Owner **Community Networks Console**, and multi-server member self-service portals (`/portal`, `/leaderboard`, `/privacy`, `/appeals`, `/donate`, `/profile`, `/privacy/request`, and `/legal/privacy` supporting `?guild_id=`)
 
 ---
 
 ## Prerequisites
 
-- **Rust** 1.94+ (`rustup` / `cargo`)
+- **Rust** 1.95+ (`rustup` / `cargo`)
 - **PostgreSQL** 14+ (local server, Docker `postgres:17-alpine`, or a managed provider such as Neon/Supabase/RDS)
 - **Node.js** 22+ & `npm` (for the React dashboard)
 - A Discord application in the [Discord Developer Portal](https://discord.com/developers/applications) with:
@@ -53,7 +53,7 @@ A single-binary Rust Discord bot and web staff dashboard for the **Wanna Learn M
    cp .env.example .env
    ```
    Fill in your `DISCORD_BOT_TOKEN`, `BOT_OWNER_IDS`, and Discord OAuth2 settings in `.env` (per-server channels, roles, and optional modules like Pronoun Approval and Welcome Wagon are configured right inside each server's Dashboard Setup Wizard; `PRIMARY_GUILD_ID` / `GUILD_ID` and `ALLOWED_GUILD_IDS` are optional).
-   - For quick local testing on `127.0.0.1` without OAuth2 configured yet, you may temporarily set `DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL=true` (ignored automatically if `API_BIND_ADDR` is not a loopback address).
+   - For quick local testing on `127.0.0.1` without OAuth2 configured yet, you may temporarily set `DASHBOARD_ALLOW_UNAUTHENTICATED_LOCAL=true` (**debug builds only** — disabled in `--release` builds, and ignored automatically if `API_BIND_ADDR` is not a loopback address).
 
 2. **Start the Rust bot & Axum API server:**
    ```bash
@@ -94,7 +94,7 @@ docker compose up -d --build
 
 ### Managed Cloud PostgreSQL (Neon / Supabase / RDS)
 
-Set `DATABASE_URL=postgres://user:pass@host:5432/wlm_bot?sslmode=require` in `.env` (TLS is handled natively via Rustls) and run only the bot container:
+Set `DATABASE_URL=postgres://user:pass@host:5432/wlm_bot?sslmode=require` in `.env` (TLS is handled natively via Rustls; `POSTGRES_PASSWORD` can be left unset/empty when skipping the local `postgres` service) and run only the bot container:
 
 ```bash
 docker compose up -d --no-deps --build wlm-bot

@@ -1,5 +1,7 @@
 mod common;
 
+use std::collections::BTreeSet;
+
 use chrono::{Duration, Utc};
 
 use wlm_discord_bot::db;
@@ -426,4 +428,101 @@ async fn onboarding_history_restores_new_in_town_after_ungraduated_pronoun_rever
             .unwrap(),
         Some(false)
     );
+}
+
+#[tokio::test]
+async fn backup_table_lists_partition_all_schema_tables_without_overlap() {
+    let pool = test_pool().await;
+
+    let mut included = BTreeSet::new();
+    for &table in db::BACKUP_TABLES {
+        assert!(
+            included.insert(table.to_string()),
+            "duplicate table in BACKUP_TABLES: {table}"
+        );
+    }
+
+    let mut excluded = BTreeSet::new();
+    for &table in db::BACKUP_EXCLUDED_TABLES {
+        assert!(
+            excluded.insert(table.to_string()),
+            "duplicate table in BACKUP_EXCLUDED_TABLES: {table}"
+        );
+    }
+
+    let overlap: Vec<&String> = included.intersection(&excluded).collect();
+    assert!(
+        overlap.is_empty(),
+        "BACKUP_TABLES and BACKUP_EXCLUDED_TABLES must not overlap: {overlap:?}"
+    );
+
+    let db_tables: BTreeSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT tablename FROM pg_tables \
+         WHERE schemaname = current_schema() AND tablename <> '_sqlx_migrations'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("query pg_tables in current_schema()")
+    .into_iter()
+    .collect();
+
+    let combined: BTreeSet<String> = included.union(&excluded).cloned().collect();
+
+    let missing_from_lists: Vec<&String> = db_tables.difference(&combined).collect();
+    let stale_in_lists: Vec<&String> = combined.difference(&db_tables).collect();
+    assert!(
+        missing_from_lists.is_empty() && stale_in_lists.is_empty(),
+        "BACKUP_TABLES ∪ BACKUP_EXCLUDED_TABLES must match pg_tables exactly \
+         (unclassified tables: {missing_from_lists:?}; stale entries: {stale_in_lists:?})"
+    );
+
+    // Ensure sensitive token/secret tables stay excluded and newly added persistent tables are backed up.
+    for sensitive in [
+        "sessions",
+        "session_guild_access",
+        "session_guild_revocations",
+        "goose_rampage_webhooks",
+        "donation_claim_challenges",
+        "xp_guild_reset_tokens",
+    ] {
+        assert!(
+            excluded.contains(sensitive),
+            "expected `{sensitive}` in BACKUP_EXCLUDED_TABLES"
+        );
+        assert!(
+            !included.contains(sensitive),
+            "`{sensitive}` must never be included in BACKUP_TABLES"
+        );
+    }
+
+    for persistent in [
+        "level_coin_rewards_claimed",
+        "qa_deleted_forum_messages",
+        "goose_activity",
+    ] {
+        assert!(
+            included.contains(persistent),
+            "expected `{persistent}` in BACKUP_TABLES"
+        );
+    }
+
+    // Smoke-test that create_online_backup succeeds and exports the exact BACKUP_TABLES set.
+    let backup_path = std::env::temp_dir().join(format!(
+        "wlm-backup-partition-{}-{:x}.json",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    db::create_online_backup(&pool, &backup_path)
+        .await
+        .expect("create_online_backup should export all BACKUP_TABLES cleanly");
+    let raw = std::fs::read_to_string(&backup_path).expect("read backup json");
+    let _ = std::fs::remove_file(&backup_path);
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse backup json");
+    let exported: BTreeSet<String> = parsed["tables"]
+        .as_object()
+        .expect("tables object in backup json")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(exported, included);
 }
