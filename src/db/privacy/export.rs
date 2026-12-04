@@ -465,6 +465,51 @@ pub async fn export_member_data_scoped(
             ) t",
         ),
         (
+            "onboarding_census_responses",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT r.guild_id::text AS guild_id, c.name AS category, o.label AS choice, r.selected_at
+                FROM onboarding_census_responses r
+                JOIN onboarding_census_categories c ON c.id = r.category_id
+                JOIN onboarding_census_options o ON o.id = r.option_id
+                WHERE r.user_id = $1
+                ORDER BY r.selected_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT r.guild_id::text AS guild_id, c.name AS category, o.label AS choice, r.selected_at
+                FROM onboarding_census_responses r
+                JOIN onboarding_census_categories c ON c.id = r.category_id
+                JOIN onboarding_census_options o ON o.id = r.option_id
+                WHERE r.user_id = $1 AND r.guild_id = ANY($2)
+                ORDER BY r.selected_at DESC
+            ) t",
+        ),
+        (
+            "welcome_queue",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, status, approved_at, engaged_at,
+                       falling_off_flagged_at, updated_at
+                FROM welcome_queue_items WHERE user_id = $1 ORDER BY approved_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, status, approved_at, engaged_at,
+                       falling_off_flagged_at, updated_at
+                FROM welcome_queue_items WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY approved_at DESC
+            ) t",
+        ),
+        (
+            "onboarding_checkin_dms",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, step_index, scheduled_for, status,
+                       sent_at, member_response, responded_at, created_at
+                FROM onboarding_checkin_dms WHERE user_id = $1 ORDER BY step_index ASC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, step_index, scheduled_for, status,
+                       sent_at, member_response, responded_at, created_at
+                FROM onboarding_checkin_dms WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY step_index ASC
+            ) t",
+        ),
+        (
             "xp_guild_reset_tokens",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, affected_users, total_xp, expires_at, used_at, created_at

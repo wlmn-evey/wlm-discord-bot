@@ -47,6 +47,8 @@ const ADMIN_COMMANDS: &[&str] = &[
     "setup-qa-panel",
     "setup-suggestion-panel",
     "setup-ask-mod-panel",
+    "setup-roles-panel",
+    "setup-census-panel",
 ];
 const OWNER_ONLY_COMMANDS: &[&str] = &["sync", "shutdown"];
 
@@ -268,6 +270,8 @@ fn render_help_hub<'a>(
             Color::from_rgb(88, 101, 242),
             "## 🧭 Core & Safety".to_string(),
             "• `/pronouns` · Set or update your server pronouns\n\
+             • `/roles` · Pick your own optional ping, topic, and interest roles\n\
+             • `/census` · Complete or update your optional server Onboarding Census\n\
              • `/profile view|edit|timezone|clear` · View or update your private community profile and optional birthday\n\
              • `/yellow` · `/red` · Anonymously ask chat to pause (`/yellow`) or stop (`/red`) an uncomfortable conversation and alert moderators privately\n\
              • `/ask-a-mod open|mine` · Open a private thread with moderators or view your threads\n\
@@ -310,7 +314,7 @@ fn render_help_hub<'a>(
         "welcome" => (
             Color::DARK_GREEN,
             "## 👋 Welcome Wagon (Staff)".to_string(),
-            "• `/newmembers [ready_only]` · Browse New In Town members and graduate them right from the list\n\
+            "• `/newmembers [ready_only]` · Browse New In Town members, claim/engage in the Welcome Queue, and graduate them right from the list\n\
              • `/graduate @member [announce]` · Graduate a member from New In Town\n\
              • `/ungraduate @member` · Give New In Town back if someone graduated by mistake"
                 .to_string(),
@@ -369,6 +373,8 @@ fn render_help_hub<'a>(
                 lines.push("• `/setup-qa-panel [channel]` · Post the permanent Community Q&A Hub panel");
                 lines.push("• `/setup-suggestion-panel [channel]` · Post the permanent Suggestion Box panel");
                 lines.push("• `/setup-ask-mod-panel [channel]` · Post the permanent Ask a Mod panel");
+                lines.push("• `/setup-roles-panel [channel]` · Post the permanent self-assignable role picker panel");
+                lines.push("• `/setup-census-panel [channel]` · Post the permanent Onboarding Census panel");
                 lines.push("• `/sam-update` · Run a SAM channel health check right now");
                 lines.push("• `/sam-digest` · Configure automated daily, weekly, or alert-only SAM digests");
                 lines.push("• `/sam-exclude add|remove|list` · Manage channels and categories excluded from SAM");
@@ -387,7 +393,7 @@ fn render_help_hub<'a>(
         }
         _ => {
             let mut sections: Vec<String> = vec![
-                "**🧭 Core & Safety:** `/yellow` · `/red` · `/ask-a-mod` · `/pronouns` · `/profile` · `/suggest` · `/qa` · `/privacy` · `/donate` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
+                "**🧭 Core & Safety:** `/yellow` · `/red` · `/ask-a-mod` · `/pronouns` · `/roles` · `/census` · `/profile` · `/suggest` · `/qa` · `/privacy` · `/donate` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
                 "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
                 "**🍅 Tomato & 🪿 Goose Games:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/goose` · `/tomatostats` · `/tomatoleaderboard`".into(),
             ];

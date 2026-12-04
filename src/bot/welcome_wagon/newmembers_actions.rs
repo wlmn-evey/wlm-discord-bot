@@ -32,6 +32,9 @@ pub(super) async fn load_new_member_entries(
     role_id: RoleId,
 ) -> Result<Vec<NewMemberEntry>, sqlx::Error> {
     let snaps = db::activity::get_all_activity_snapshots(pool, guild_id.get()).await?;
+    let queue_map = db::onboarding::welcome_queue::get_welcome_queue_map(pool, guild_id.get())
+        .await
+        .unwrap_or_default();
     let entries = cache
         .guild(guild_id)
         .map(|guild| {
@@ -42,6 +45,7 @@ pub(super) async fn load_new_member_entries(
                 .map(|m| {
                     let uid = m.user.id.get();
                     let snap = snaps.get(&uid);
+                    let q = queue_map.get(&uid);
                     NewMemberEntry {
                         uid,
                         name: m.display_name().to_string(),
@@ -50,6 +54,13 @@ pub(super) async fn load_new_member_entries(
                         last_active: snap
                             .and_then(|s| s.updated_at.as_deref())
                             .and_then(parse_iso_unix),
+                        queue_status: q
+                            .map(|row| row.status.clone())
+                            .unwrap_or_else(|| "pending".to_string()),
+                        claimed_by: q
+                            .and_then(|row| row.claimed_by)
+                            .and_then(|id| (id > 0).then_some(id as u64)),
+                        falling_off: q.is_some_and(|row| row.falling_off_flagged_at.is_some()),
                     }
                 })
                 .collect()
@@ -101,6 +112,16 @@ pub(super) async fn execute_quick_graduate_batch(
             continue;
         }
         let _ = db::graduations::remove_from_queue(&state.pool, guild_id.get(), uid as i64).await;
+        let _ =
+            db::onboarding::welcome_queue::mark_welcome_graduated(&state.pool, guild_id.get(), uid)
+                .await;
+        let _ = db::onboarding::checkins::cancel_pending_checkins_for_user(
+            &state.pool,
+            guild_id.get(),
+            uid,
+            "cancelled",
+        )
+        .await;
         let _ = db::moderation::record_action(
             &state.pool,
             guild_id.get(),

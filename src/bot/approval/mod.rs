@@ -1,8 +1,10 @@
+pub mod census;
 mod commands;
 mod enforcement;
 mod events;
 mod pronouns;
 mod reconcile;
+pub mod self_roles;
 mod waiting_room;
 
 use std::sync::Arc;
@@ -13,10 +15,14 @@ use serenity::{Color, CreateAllowedMentions, GuildId, RoleId, UserId};
 use tracing::{error, warn};
 
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
-use crate::bot::ui::{container, divider, text, v2_channel_message};
+use crate::bot::ui::{button_row, container, divider, text, v2_channel_message};
 use crate::db;
 use crate::state::AppState;
 
+pub use census::{
+    build_census_panel_v2, build_welcome_dm_census_button, census_cmd, handle_census_interaction,
+    post_census_panel, setup_census_panel,
+};
 pub use commands::{approve, pronouns, setup_waiting_room};
 pub use enforcement::spawn_enforce_pronouns_task;
 pub use events::{on_interaction_create, on_member_join, on_member_update};
@@ -29,6 +35,11 @@ pub use reconcile::{
     classify_member_for_reconciliation, is_member_at_or_above_bot, is_restricted_role_name,
     is_staff_member, member_top_role_rank, reconcile_missed_joins_once,
     spawn_onboarding_reconcile_task, trigger_missed_join_reconciliation,
+};
+pub use self_roles::{
+    SelfAssignableRoleCheckInput, build_roles_panel_v2, handle_self_roles_interaction,
+    post_roles_panel, resolve_reserved_extra_roles, roles, setup_roles_panel,
+    validate_self_assignable_role_attrs, validate_self_assignable_role_in_guild,
 };
 pub use waiting_room::waitingroom;
 
@@ -478,6 +489,56 @@ async fn approve_member_inner(
         .map(|g| g.name.to_string())
         .unwrap_or_else(|| "the server".to_string());
 
+    // Post-approval onboarding hooks for brand-new arrivals (never re-queue or double-DM veterans).
+    let mut show_census_button = false;
+    if !is_returning_veteran {
+        let gcfg = state.guild_config(guild_id.get()).await;
+        if (gcfg.welcome_wagon_ready() || granted_new_in_town)
+            && let Err(err) = db::onboarding::welcome_queue::enqueue_welcome_item(
+                &state.pool,
+                guild_id.get(),
+                user_id.get(),
+                None,
+            )
+            .await
+        {
+            warn!(guild_id = guild_id.get(), user_id = user_id.get(), error = %err, "Failed to enqueue member into Welcome Queue");
+        }
+
+        if let Ok(checkin_cfg) =
+            db::onboarding::checkins::get_settings(&state.pool, guild_id.get()).await
+            && checkin_cfg.checkin_dms_enabled
+            && !state
+                .is_privacy_restricted(guild_id.get(), user_id.get(), "checkin_dms")
+                .await
+            && let Err(err) = db::onboarding::checkins::schedule_member_checkins(
+                &state.pool,
+                guild_id.get(),
+                user_id.get(),
+                chrono::Utc::now(),
+                &checkin_cfg.checkin_delays_hours,
+            )
+            .await
+        {
+            warn!(guild_id = guild_id.get(), user_id = user_id.get(), error = %err, "Failed to schedule onboarding check-in DMs");
+        }
+
+        if let Ok(census_cfg) =
+            db::onboarding::census::get_settings(&state.pool, guild_id.get()).await
+            && census_cfg.enabled
+            && census_cfg.prompt_in_welcome_dm
+            && let Ok(cats) = db::onboarding::census::list_categories_with_options(
+                &state.pool,
+                guild_id.get(),
+                true,
+            )
+            .await
+            && cats.iter().any(|c| !c.options.is_empty())
+        {
+            show_census_button = true;
+        }
+    }
+
     if let Ok(dm) = user_id.create_dm_channel(http).await {
         let heading_body = if is_returning_veteran {
             format!(
@@ -488,16 +549,21 @@ async fn approve_member_inner(
                 "## 🎉 Welcome to {guild_name}!\nYou're all set! Your nickname is updated and you now have full access to **{guild_name}**."
             )
         };
-        let card = vec![container(
-            Color::DARK_GREEN,
-            vec![
-                text(heading_body),
-                divider(),
-                text(
-                    "-# You can update your pronouns anytime with `/pronouns`, or check `/help` to explore server commands.",
-                ),
-            ],
-        )];
+        let mut children = vec![text(heading_body)];
+        if show_census_button {
+            children.push(divider());
+            children.push(text(
+                "**Optional quick step:** Tell us a little about your interests with the Onboarding Census below — it only takes a few seconds and can set up matching roles for you.",
+            ));
+            children.push(button_row(vec![build_welcome_dm_census_button(
+                guild_id.get(),
+            )]));
+        }
+        children.push(divider());
+        children.push(text(
+            "-# You can update your pronouns anytime with `/pronouns`, pick roles with `/roles`, or check `/help` to explore server commands.",
+        ));
+        let card = vec![container(Color::DARK_GREEN, children)];
         let _ = dm
             .id
             .widen()

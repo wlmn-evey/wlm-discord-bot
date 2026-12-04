@@ -14,6 +14,7 @@ pub mod moderation;
 pub mod moderation_cases;
 pub mod networks;
 pub mod notes;
+pub mod onboarding;
 pub mod privacy;
 pub mod profiles;
 pub mod qa;
@@ -163,6 +164,15 @@ const BACKUP_TABLES: &[&str] = &[
     "xp_settings",
     "xp_role_multipliers",
     "xp_guild_reset_tokens",
+    "self_role_groups",
+    "self_role_options",
+    "onboarding_census_settings",
+    "onboarding_census_categories",
+    "onboarding_census_options",
+    "onboarding_census_responses",
+    "welcome_queue_items",
+    "onboarding_checkin_settings",
+    "onboarding_checkin_dms",
 ];
 
 pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {

@@ -225,8 +225,12 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
         status::status(),
         core::sync(),
         core::shutdown(),
-        // Approval & Pronouns & Profiles
+        // Approval & Pronouns & Profiles & Onboarding
         approval::pronouns(),
+        approval::roles(),
+        approval::setup_roles_panel(),
+        approval::census_cmd(),
+        approval::setup_census_panel(),
         announcements::profile(),
         approval::approve(),
         approval::waitingroom(),
@@ -484,6 +488,8 @@ async fn handle_event(
                 approval::spawn_enforce_pronouns_task(state.clone());
                 welcome_wagon::spawn_suggest_graduates_task(state.clone());
                 welcome_wagon::spawn_graduation_queue_task(state.clone());
+                welcome_wagon::spawn_checkin_dm_task(state.clone());
+                welcome_wagon::spawn_falling_off_task(state.clone());
                 sam::spawn_daily_appraisal_task(state.clone());
                 moderation::spawn_auto_unlock_task(state.clone());
                 tomato_game::spawn_splatted_cleanup_task(state.clone());
@@ -676,6 +682,19 @@ async fn handle_event(
                     crate::db::sessions::revoke_user_guild_membership(&state.pool, uid, gid).await;
                 let _ =
                     crate::db::graduations::remove_from_queue(&state.pool, gid, uid as i64).await;
+                let _ = crate::db::onboarding::welcome_queue::mark_welcome_departed(
+                    &state.pool,
+                    gid,
+                    uid,
+                )
+                .await;
+                let _ = crate::db::onboarding::checkins::cancel_pending_checkins_for_user(
+                    &state.pool,
+                    gid,
+                    uid,
+                    "cancelled",
+                )
+                .await;
                 let _ = crate::db::tomato::clear_user_splatted(&state.pool, gid, uid).await;
                 let _ = crate::db::goose::clear_user_activity(&state.pool, gid, uid).await;
                 approval::cleanup_waiting_room_greeting(&ctx.http, state, gid, uid).await;
@@ -694,6 +713,19 @@ async fn handle_event(
                     crate::db::sessions::revoke_user_guild_membership(&state.pool, uid, gid).await;
                 let _ =
                     crate::db::graduations::remove_from_queue(&state.pool, gid, uid as i64).await;
+                let _ = crate::db::onboarding::welcome_queue::mark_welcome_departed(
+                    &state.pool,
+                    gid,
+                    uid,
+                )
+                .await;
+                let _ = crate::db::onboarding::checkins::cancel_pending_checkins_for_user(
+                    &state.pool,
+                    gid,
+                    uid,
+                    "cancelled",
+                )
+                .await;
                 let _ = crate::db::tomato::clear_user_splatted(&state.pool, gid, uid).await;
                 let _ = crate::db::goose::clear_user_activity(&state.pool, gid, uid).await;
                 approval::cleanup_waiting_room_greeting(&ctx.http, state, gid, uid).await;
@@ -804,6 +836,12 @@ async fn handle_event(
                 // Handled by persistent Ask a Mod component/modal dispatcher.
             } else if goose::handle_goose_interaction(ctx, interaction, state).await {
                 // Handled by persistent Goose Chaos Event component dispatcher.
+            } else if approval::handle_self_roles_interaction(ctx, interaction, state).await {
+                // Handled by persistent Self-Assignable Roles (/roles) dispatcher.
+            } else if approval::handle_census_interaction(ctx, interaction, state).await {
+                // Handled by persistent Onboarding Census (/census & Welcome DM) dispatcher.
+            } else if welcome_wagon::handle_checkin_interaction(ctx, interaction, state).await {
+                // Handled by persistent Check-In DM button dispatcher.
             } else if let Interaction::Component(component) = interaction
                 && component
                     .data

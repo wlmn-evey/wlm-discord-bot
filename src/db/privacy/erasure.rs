@@ -977,6 +977,78 @@ pub async fn preview_member_erasure_scoped(
             "Right to erasure",
         ),
         step(
+            "onboarding_census_responses",
+            "Onboarding Census Responses",
+            "hard_delete",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM onboarding_census_responses WHERE user_id = $1",
+                "SELECT COUNT(*) FROM onboarding_census_responses WHERE user_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
+            "welcome_queue_items",
+            "Welcome Queue Records",
+            "hard_delete",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM welcome_queue_items WHERE user_id = $1",
+                "SELECT COUNT(*) FROM welcome_queue_items WHERE user_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
+            "onboarding_checkin_dms",
+            "Onboarding Check-In DM History",
+            "hard_delete",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM onboarding_checkin_dms WHERE user_id = $1",
+                "SELECT COUNT(*) FROM onboarding_checkin_dms WHERE user_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
+            "onboarding_staff_actor_refs",
+            "Onboarding Staff Actor References",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM welcome_queue_items WHERE user_id <> $1 AND (claimed_by = $1 OR engaged_by = $1 OR escalated_by = $1)",
+                "SELECT COUNT(*) FROM welcome_queue_items WHERE user_id <> $1 AND (claimed_by = $1 OR engaged_by = $1 OR escalated_by = $1) AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM self_role_groups WHERE created_by = $1",
+                    "SELECT COUNT(*) FROM self_role_groups WHERE created_by = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM onboarding_census_categories WHERE created_by = $1",
+                    "SELECT COUNT(*) FROM onboarding_census_categories WHERE created_by = $1 AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
+                .await?,
+            "Staff actor IDs scrubbed while preserving server onboarding configuration",
+        ),
+        step(
             "scheduled_messages",
             "Scheduled Announcements Authored",
             "anonymize",
@@ -1723,6 +1795,72 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    let del_census_responses = exec_guilds(
+        tx,
+        "DELETE FROM onboarding_census_responses WHERE user_id = $1",
+        "DELETE FROM onboarding_census_responses WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let del_welcome_queue = exec_guilds(
+        tx,
+        "DELETE FROM welcome_queue_items WHERE user_id = $1",
+        "DELETE FROM welcome_queue_items WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let del_checkin_dms = exec_guilds(
+        tx,
+        "DELETE FROM onboarding_checkin_dms WHERE user_id = $1",
+        "DELETE FROM onboarding_checkin_dms WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_welcome_actors = exec_guilds(
+        tx,
+        "UPDATE welcome_queue_items
+         SET claimed_by = CASE WHEN claimed_by = $1 THEN NULL ELSE claimed_by END,
+             engaged_by = CASE WHEN engaged_by = $1 THEN NULL ELSE engaged_by END,
+             escalated_by = CASE WHEN escalated_by = $1 THEN NULL ELSE escalated_by END,
+             updated_at = utc_now_iso()
+         WHERE claimed_by = $1 OR engaged_by = $1 OR escalated_by = $1",
+        "UPDATE welcome_queue_items
+         SET claimed_by = CASE WHEN claimed_by = $1 THEN NULL ELSE claimed_by END,
+             engaged_by = CASE WHEN engaged_by = $1 THEN NULL ELSE engaged_by END,
+             escalated_by = CASE WHEN escalated_by = $1 THEN NULL ELSE escalated_by END,
+             updated_at = utc_now_iso()
+         WHERE (claimed_by = $1 OR engaged_by = $1 OR escalated_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_self_role_creators = exec_guilds(
+        tx,
+        "UPDATE self_role_groups SET created_by = NULL WHERE created_by = $1",
+        "UPDATE self_role_groups SET created_by = NULL WHERE created_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let anon_census_creators = exec_guilds(
+        tx,
+        "UPDATE onboarding_census_categories SET created_by = NULL WHERE created_by = $1",
+        "UPDATE onboarding_census_categories SET created_by = NULL WHERE created_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    let anon_onboarding_actors =
+        anon_welcome_actors + anon_self_role_creators + anon_census_creators;
+
     let anon_scheduled_msgs = exec_guilds(
         tx,
         "UPDATE scheduled_messages SET created_by = 0 WHERE created_by = $1",
@@ -1993,6 +2131,34 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "hard_delete",
             del_birthday_logs,
             "Right to erasure",
+        ),
+        step(
+            "onboarding_census_responses",
+            "Onboarding Census Responses",
+            "hard_delete",
+            del_census_responses,
+            "Right to erasure",
+        ),
+        step(
+            "welcome_queue_items",
+            "Welcome Queue Records",
+            "hard_delete",
+            del_welcome_queue,
+            "Right to erasure",
+        ),
+        step(
+            "onboarding_checkin_dms",
+            "Onboarding Check-In DM History",
+            "hard_delete",
+            del_checkin_dms,
+            "Right to erasure",
+        ),
+        step(
+            "onboarding_staff_actor_refs",
+            "Onboarding Staff Actor References",
+            "anonymize",
+            anon_onboarding_actors,
+            "Staff actor IDs scrubbed while preserving server onboarding configuration",
         ),
         step(
             "scheduled_messages",

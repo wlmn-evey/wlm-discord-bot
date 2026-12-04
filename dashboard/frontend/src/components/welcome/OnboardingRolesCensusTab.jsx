@@ -1,0 +1,998 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ChartBarIcon,
+  ClipboardDocumentCheckIcon,
+  PaperAirplaneIcon,
+  PlusIcon,
+  TagIcon,
+  TrashIcon,
+} from '@heroicons/react/24/outline';
+import { apiFetch } from '../../api';
+import { useGuildMetadata } from '../../context/GuildMetadataContext';
+import { useToast } from '../../context/ToastContext';
+import { formatNumber } from '../../utils/format';
+
+export default function OnboardingRolesCensusTab({ isAdmin }) {
+  const toast = useToast();
+  const { channels, roles } = useGuildMetadata();
+  const [section, setSection] = useState('roles'); // 'roles' | 'census'
+  const [loading, setLoading] = useState(true);
+
+  // Self-roles state
+  const [roleGroups, setRoleGroups] = useState([]);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupDesc, setNewGroupDesc] = useState('');
+  const [newGroupMode, setNewGroupMode] = useState('multi');
+  const [newGroupMax, setNewGroupMax] = useState(10);
+  const [rolesPanelChannel, setRolesPanelChannel] = useState('');
+  const [rolesPanelTitle, setRolesPanelTitle] = useState('');
+  const [optionDrafts, setOptionDrafts] = useState({}); // { [groupId]: { role_id, label, description, emoji } }
+
+  // Census state
+  const [censusData, setCensusData] = useState(null);
+  const [censusEnabled, setCensusEnabled] = useState(false);
+  const [censusInDm, setCensusInDm] = useState(true);
+  const [censusIntro, setCensusIntro] = useState('');
+  const [censusPanelChannel, setCensusPanelChannel] = useState('');
+  const [newCatName, setNewCatName] = useState('');
+  const [newCatPrompt, setNewCatPrompt] = useState('');
+  const [newCatMode, setNewCatMode] = useState('single');
+  const [newCatMax, setNewCatMax] = useState(1);
+  const [censusOptionDrafts, setCensusOptionDrafts] = useState({}); // { [catId]: { label, description, emoji, role_id } }
+
+  const [busyKey, setBusyKey] = useState(null);
+
+  const safeRoles = useMemo(
+    () => (roles || []).filter((r) => !r.managed && r.cosmetic_eligible !== false),
+    [roles]
+  );
+  const roleNameMap = useMemo(() => {
+    const map = new Map();
+    for (const r of roles || []) map.set(r.id, r.name);
+    return map;
+  }, [roles]);
+  const textChannels = useMemo(
+    () => (channels || []).filter((c) => c.kind === 'text' || c.kind === 'news'),
+    [channels]
+  );
+
+  const loadAll = useCallback(async () => {
+    try {
+      setLoading(true);
+      const [rolesRes, censusRes] = await Promise.all([
+        apiFetch('/api/onboarding/self-roles'),
+        apiFetch('/api/onboarding/census'),
+      ]);
+      setRoleGroups(rolesRes.groups || []);
+      setCensusData(censusRes);
+      if (censusRes?.settings) {
+        setCensusEnabled(Boolean(censusRes.settings.enabled));
+        setCensusInDm(Boolean(censusRes.settings.prompt_in_welcome_dm));
+        setCensusIntro(censusRes.settings.intro_text || '');
+      }
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  // --- Self-Roles handlers ---
+  const handleCreateGroup = async (e) => {
+    e.preventDefault();
+    if (!newGroupName.trim()) return;
+    try {
+      setBusyKey('create-group');
+      await apiFetch('/api/onboarding/self-roles/groups', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newGroupName.trim(),
+          description: newGroupDesc.trim(),
+          selection_mode: newGroupMode,
+          max_selections: newGroupMode === 'single' ? 1 : Number(newGroupMax) || 10,
+          is_enabled: true,
+        }),
+      });
+      setNewGroupName('');
+      setNewGroupDesc('');
+      toast.success('Created self-role group.');
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleToggleGroup = async (group) => {
+    try {
+      setBusyKey(`toggle-group-${group.id}`);
+      await apiFetch(`/api/onboarding/self-roles/groups/${group.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: group.name,
+          description: group.description,
+          selection_mode: group.selection_mode,
+          max_selections: group.max_selections,
+          sort_order: group.sort_order,
+          is_enabled: !group.is_enabled,
+        }),
+      });
+      toast.success(`${group.is_enabled ? 'Disabled' : 'Enabled'} "${group.name}".`);
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteGroup = async (group) => {
+    try {
+      setBusyKey(`del-group-${group.id}`);
+      await apiFetch(`/api/onboarding/self-roles/groups/${group.id}`, { method: 'DELETE' });
+      toast.info(`Deleted role group "${group.name}".`);
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAddRoleOption = async (e, groupId) => {
+    e.preventDefault();
+    const draft = optionDrafts[groupId] || {};
+    if (!draft.role_id) {
+      toast.error('Select a Discord role first.');
+      return;
+    }
+    const label = (draft.label || roleNameMap.get(draft.role_id) || '').trim();
+    if (!label) {
+      toast.error('Enter a display label for this option.');
+      return;
+    }
+    try {
+      setBusyKey(`add-opt-${groupId}`);
+      await apiFetch(`/api/onboarding/self-roles/groups/${groupId}/options`, {
+        method: 'POST',
+        body: JSON.stringify({
+          role_id: draft.role_id,
+          label,
+          description: (draft.description || '').trim(),
+          emoji: (draft.emoji || '').trim() || null,
+        }),
+      });
+      setOptionDrafts((prev) => ({
+        ...prev,
+        [groupId]: { role_id: '', label: '', description: '', emoji: '' },
+      }));
+      toast.success(`Added "${label}" to self-role group.`);
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteRoleOption = async (optionId) => {
+    try {
+      setBusyKey(`del-opt-${optionId}`);
+      await apiFetch(`/api/onboarding/self-roles/options/${optionId}`, { method: 'DELETE' });
+      toast.info('Removed role option.');
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePostRolesPanel = async () => {
+    if (!rolesPanelChannel) {
+      toast.error('Pick a channel first.');
+      return;
+    }
+    try {
+      setBusyKey('post-roles-panel');
+      const res = await apiFetch('/api/actions/setup-roles-panel', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel_id: rolesPanelChannel,
+          title: rolesPanelTitle.trim() || null,
+        }),
+      });
+      toast.success(res.message || 'Posted role picker panel!');
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  // --- Census handlers ---
+  const handleSaveCensusSettings = async (e) => {
+    e.preventDefault();
+    try {
+      setBusyKey('save-census-settings');
+      await apiFetch('/api/onboarding/census/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          enabled: censusEnabled,
+          prompt_in_welcome_dm: censusInDm,
+          intro_text: censusIntro.trim(),
+        }),
+      });
+      toast.success('Saved Onboarding Census settings.');
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleCreateCategory = async (e) => {
+    e.preventDefault();
+    if (!newCatName.trim()) return;
+    try {
+      setBusyKey('create-cat');
+      await apiFetch('/api/onboarding/census/categories', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newCatName.trim(),
+          prompt: newCatPrompt.trim(),
+          selection_mode: newCatMode,
+          max_selections: newCatMode === 'single' ? 1 : Number(newCatMax) || 5,
+          is_enabled: true,
+        }),
+      });
+      setNewCatName('');
+      setNewCatPrompt('');
+      toast.success('Created Census category.');
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteCategory = async (cat) => {
+    try {
+      setBusyKey(`del-cat-${cat.id}`);
+      await apiFetch(`/api/onboarding/census/categories/${cat.id}`, { method: 'DELETE' });
+      toast.info(`Deleted Census category "${cat.name}".`);
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAddCensusOption = async (e, catId) => {
+    e.preventDefault();
+    const draft = censusOptionDrafts[catId] || {};
+    if (!draft.label?.trim()) {
+      toast.error('Enter an option label.');
+      return;
+    }
+    try {
+      setBusyKey(`add-copt-${catId}`);
+      await apiFetch(`/api/onboarding/census/categories/${catId}/options`, {
+        method: 'POST',
+        body: JSON.stringify({
+          label: draft.label.trim(),
+          description: (draft.description || '').trim(),
+          emoji: (draft.emoji || '').trim() || null,
+          role_id: draft.role_id || null,
+        }),
+      });
+      setCensusOptionDrafts((prev) => ({
+        ...prev,
+        [catId]: { label: '', description: '', emoji: '', role_id: '' },
+      }));
+      toast.success(`Added option "${draft.label.trim()}".`);
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteCensusOption = async (optionId) => {
+    try {
+      setBusyKey(`del-copt-${optionId}`);
+      await apiFetch(`/api/onboarding/census/options/${optionId}`, { method: 'DELETE' });
+      toast.info('Removed Census option.');
+      await loadAll();
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePostCensusPanel = async () => {
+    if (!censusPanelChannel) {
+      toast.error('Pick a channel first.');
+      return;
+    }
+    try {
+      setBusyKey('post-census-panel');
+      const res = await apiFetch('/api/actions/setup-census-panel', {
+        method: 'POST',
+        body: JSON.stringify({ channel_id: censusPanelChannel }),
+      });
+      toast.success(res.message || 'Posted Onboarding Census panel!');
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  if (loading && !censusData) {
+    return <div className="text-sm text-ink-muted py-6">Loading self-roles &amp; census configuration...</div>;
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Sub-navigation */}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setSection('roles')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors ${
+            section === 'roles'
+              ? 'bg-accent text-on-accent border-accent'
+              : 'bg-card border-line text-ink-secondary hover:bg-hover hover:text-ink'
+          }`}
+        >
+          <TagIcon className="h-4 w-4" aria-hidden="true" />
+          Self-Assignable Roles ({roleGroups.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setSection('census')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors ${
+            section === 'census'
+              ? 'bg-accent text-on-accent border-accent'
+              : 'bg-card border-line text-ink-secondary hover:bg-hover hover:text-ink'
+          }`}
+        >
+          <ClipboardDocumentCheckIcon className="h-4 w-4" aria-hidden="true" />
+          Onboarding Census ({censusData?.categories?.length || 0})
+        </button>
+      </div>
+
+      {/* SECTION A: SELF-ASSIGNABLE ROLES */}
+      {section === 'roles' && (
+        <div className="space-y-5">
+          {isAdmin && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Create Group */}
+              <form onSubmit={handleCreateGroup} className="wlm-surface p-5 space-y-3">
+                <h3 className="font-display text-sm font-bold text-ink">
+                  New Self-Role Group (<code className="font-mono text-xs">/roles</code>)
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="text"
+                    required
+                    maxLength={80}
+                    value={newGroupName}
+                    onChange={(e) => setNewGroupName(e.target.value)}
+                    placeholder="Group name (e.g. Ping Roles)"
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                  />
+                  <select
+                    value={newGroupMode}
+                    onChange={(e) => setNewGroupMode(e.target.value)}
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+                  >
+                    <option value="multi">Multi-select (pick any)</option>
+                    <option value="single">Single-select (pick 1)</option>
+                  </select>
+                </div>
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={newGroupDesc}
+                  onChange={(e) => setNewGroupDesc(e.target.value)}
+                  placeholder="Optional short description shown in Discord..."
+                  className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  {newGroupMode === 'multi' ? (
+                    <label className="inline-flex items-center gap-2 text-xs text-ink-secondary">
+                      Max picks:
+                      <input
+                        type="number"
+                        min={1}
+                        max={25}
+                        value={newGroupMax}
+                        onChange={(e) => setNewGroupMax(e.target.value)}
+                        className="w-16 rounded-lg bg-inset border border-line px-2 py-1 text-xs text-ink"
+                      />
+                    </label>
+                  ) : (
+                    <span className="text-xs text-ink-muted">Members can hold 1 role in this group.</span>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={busyKey === 'create-group'}
+                    className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                  >
+                    <PlusIcon className="h-4 w-4" aria-hidden="true" />
+                    Add Group
+                  </button>
+                </div>
+              </form>
+
+              {/* Post Roles Panel */}
+              <div className="wlm-surface p-5 space-y-3">
+                <h3 className="font-display text-sm font-bold text-ink">
+                  Post Persistent Role Picker Panel
+                </h3>
+                <p className="text-xs text-ink-muted leading-relaxed">
+                  Posts a permanent Discord card with a &ldquo;Pick Your Roles&rdquo; button. Each
+                  member gets a private menu with their current roles pre-selected.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <select
+                    value={rolesPanelChannel}
+                    onChange={(e) => setRolesPanelChannel(e.target.value)}
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+                  >
+                    <option value="">Choose channel...</option>
+                    {textChannels.map((ch) => (
+                      <option key={ch.id} value={ch.id}>
+                        #{ch.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={rolesPanelTitle}
+                    onChange={(e) => setRolesPanelTitle(e.target.value)}
+                    placeholder="Optional panel heading..."
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={busyKey === 'post-roles-panel' || !rolesPanelChannel}
+                    onClick={handlePostRolesPanel}
+                    className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-accent-soft border border-accent-border text-accent-ink hover:opacity-90 disabled:opacity-50"
+                  >
+                    <PaperAirplaneIcon className="h-4 w-4" aria-hidden="true" />
+                    Post Role Picker Panel
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Existing Groups */}
+          {roleGroups.length === 0 ? (
+            <div className="wlm-surface p-8 text-center text-sm text-ink-muted">
+              No self-assignable role groups configured yet.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {roleGroups.map(({ group, options }) => {
+                const draft = optionDrafts[group.id] || {
+                  role_id: '',
+                  label: '',
+                  description: '',
+                  emoji: '',
+                };
+                return (
+                  <div key={group.id} className="wlm-surface p-5 space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <h4 className="font-display text-sm font-bold text-ink">{group.name}</h4>
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-inset border border-line text-ink-secondary">
+                            {group.selection_mode === 'single'
+                              ? 'Single-select'
+                              : `Multi (max ${group.max_selections})`}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                              group.is_enabled
+                                ? 'bg-sage-bg border-sage-border text-sage-ink'
+                                : 'bg-inset border-line text-ink-muted'
+                            }`}
+                          >
+                            {group.is_enabled ? 'Enabled' : 'Disabled'}
+                          </span>
+                        </div>
+                        {group.description && (
+                          <p className="text-xs text-ink-muted mt-1">{group.description}</p>
+                        )}
+                      </div>
+                      {isAdmin && (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={busyKey === `toggle-group-${group.id}`}
+                            onClick={() => handleToggleGroup(group)}
+                            className="px-2.5 py-1 rounded-lg text-xs font-medium bg-card border border-line hover:bg-hover text-ink-secondary"
+                          >
+                            {group.is_enabled ? 'Disable' : 'Enable'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyKey === `del-group-${group.id}`}
+                            onClick={() => handleDeleteGroup(group)}
+                            className="p-1.5 rounded-lg text-clay-ink hover:bg-clay-bg transition-colors"
+                            aria-label={`Delete group ${group.name}`}
+                          >
+                            <TrashIcon className="h-4 w-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Options list */}
+                    {options.length > 0 ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                        {options.map((opt) => (
+                          <div
+                            key={opt.id}
+                            className="flex items-center justify-between gap-2 rounded-xl bg-inset border border-line px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold text-ink truncate">
+                                {opt.emoji ? `${opt.emoji} ` : ''}
+                                {opt.label}
+                              </p>
+                              <p className="text-[11px] text-ink-muted truncate">
+                                @{roleNameMap.get(opt.role_id) || opt.role_id}
+                                {opt.description ? ` · ${opt.description}` : ''}
+                              </p>
+                            </div>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                disabled={busyKey === `del-opt-${opt.id}`}
+                                onClick={() => handleDeleteRoleOption(opt.id)}
+                                className="text-ink-muted hover:text-clay-ink p-1"
+                                aria-label={`Remove ${opt.label}`}
+                              >
+                                <TrashIcon className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-ink-muted">No role options in this group yet.</p>
+                    )}
+
+                    {/* Add Option form */}
+                    {isAdmin && options.length < 25 && (
+                      <form
+                        onSubmit={(e) => handleAddRoleOption(e, group.id)}
+                        className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-3 border-t border-line"
+                      >
+                        <select
+                          value={draft.role_id}
+                          onChange={(e) => {
+                            const rid = e.target.value;
+                            setOptionDrafts((prev) => ({
+                              ...prev,
+                              [group.id]: {
+                                ...draft,
+                                role_id: rid,
+                                label: draft.label || roleNameMap.get(rid) || '',
+                              },
+                            }));
+                          }}
+                          className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
+                        >
+                          <option value="">Safe role...</option>
+                          {safeRoles.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              @{r.name}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          maxLength={80}
+                          value={draft.label}
+                          onChange={(e) =>
+                            setOptionDrafts((prev) => ({
+                              ...prev,
+                              [group.id]: { ...draft, label: e.target.value },
+                            }))
+                          }
+                          placeholder="Label"
+                          className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
+                        />
+                        <input
+                          type="text"
+                          maxLength={100}
+                          value={draft.description}
+                          onChange={(e) =>
+                            setOptionDrafts((prev) => ({
+                              ...prev,
+                              [group.id]: { ...draft, description: e.target.value },
+                            }))
+                          }
+                          placeholder="Short description (optional)"
+                          className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
+                        />
+                        <input
+                          type="text"
+                          maxLength={16}
+                          value={draft.emoji}
+                          onChange={(e) =>
+                            setOptionDrafts((prev) => ({
+                              ...prev,
+                              [group.id]: { ...draft, emoji: e.target.value },
+                            }))
+                          }
+                          placeholder="Emoji"
+                          className="sm:col-span-1 rounded-xl bg-inset border border-line px-2 py-1.5 text-xs text-ink"
+                        />
+                        <button
+                          type="submit"
+                          disabled={busyKey === `add-opt-${group.id}`}
+                          className="sm:col-span-2 wlm-pressable rounded-xl bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold px-3 py-1.5 disabled:opacity-50"
+                        >
+                          Add Role
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SECTION B: ONBOARDING CENSUS */}
+      {section === 'census' && (
+        <div className="space-y-5">
+          {/* Anonymized Aggregate Summary */}
+          <div className="wlm-surface p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-sm font-bold text-ink flex items-center gap-2">
+                  <ChartBarIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
+                  Anonymized Census Breakdown
+                </h3>
+                <p className="text-xs text-ink-muted mt-0.5">
+                  Aggregate counts only — individual responses stay private to each member&apos;s
+                  GDPR export.
+                </p>
+              </div>
+              <span className="px-3 py-1 rounded-full text-xs font-semibold bg-accent-soft border border-accent-border text-accent-ink tabular-nums">
+                {formatNumber(censusData?.summary?.total_unique_respondents || 0)} respondents
+              </span>
+            </div>
+
+            {(censusData?.summary?.categories || []).length > 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {censusData.summary.categories.map((cat) => (
+                  <div key={cat.category_id} className="rounded-xl bg-inset border border-line p-3.5 space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <strong className="text-ink">{cat.name}</strong>
+                      <span className="text-ink-muted tabular-nums">
+                        {formatNumber(cat.unique_respondents)} answered
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {cat.options.map((opt) => {
+                        const pct =
+                          cat.unique_respondents > 0
+                            ? Math.round((opt.response_count / cat.unique_respondents) * 100)
+                            : 0;
+                        return (
+                          <div key={opt.option_id} className="space-y-0.5">
+                            <div className="flex items-center justify-between text-[11px] text-ink-secondary">
+                              <span className="truncate">{opt.label}</span>
+                              <span className="tabular-nums font-medium">
+                                {formatNumber(opt.response_count)} ({pct}%)
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-card overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-accent transition-all"
+                                style={{ width: `${Math.min(100, pct)}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-ink-muted">No Census categories configured yet.</p>
+            )}
+          </div>
+
+          {isAdmin && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Census Settings */}
+              <form onSubmit={handleSaveCensusSettings} className="wlm-surface p-5 space-y-3">
+                <h3 className="font-display text-sm font-bold text-ink">Census Settings</h3>
+                <label className="flex items-center gap-2 text-sm text-ink cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={censusEnabled}
+                    onChange={(e) => setCensusEnabled(e.target.checked)}
+                    className="rounded border-line text-accent focus:ring-accent"
+                  />
+                  Enable Onboarding Census (<code className="font-mono text-xs">/census</code>)
+                </label>
+                <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={censusInDm}
+                    onChange={(e) => setCensusInDm(e.target.checked)}
+                    className="rounded border-line text-accent focus:ring-accent"
+                  />
+                  Embed &ldquo;Complete Onboarding Census&rdquo; button inside the Welcome DM
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={500}
+                  value={censusIntro}
+                  onChange={(e) => setCensusIntro(e.target.value)}
+                  placeholder="Optional friendly intro copy shown above the census dropdowns..."
+                  className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={censusPanelChannel}
+                      onChange={(e) => setCensusPanelChannel(e.target.value)}
+                      className="rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
+                    >
+                      <option value="">Post panel in...</option>
+                      {textChannels.map((ch) => (
+                        <option key={ch.id} value={ch.id}>
+                          #{ch.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!censusPanelChannel || busyKey === 'post-census-panel'}
+                      onClick={handlePostCensusPanel}
+                      className="wlm-pressable px-3 py-1.5 rounded-xl text-xs font-semibold bg-accent-soft border border-accent-border text-accent-ink disabled:opacity-50"
+                    >
+                      Post Panel
+                    </button>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busyKey === 'save-census-settings'}
+                    className="wlm-pressable px-3.5 py-2 rounded-xl text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                  >
+                    Save Settings
+                  </button>
+                </div>
+              </form>
+
+              {/* Create Category */}
+              <form onSubmit={handleCreateCategory} className="wlm-surface p-5 space-y-3">
+                <h3 className="font-display text-sm font-bold text-ink">New Census Category</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="text"
+                    required
+                    maxLength={80}
+                    value={newCatName}
+                    onChange={(e) => setNewCatName(e.target.value)}
+                    placeholder="Category (e.g. Learning Goals)"
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink"
+                  />
+                  <select
+                    value={newCatMode}
+                    onChange={(e) => setNewCatMode(e.target.value)}
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink"
+                  >
+                    <option value="single">Single choice (pick 1)</option>
+                    <option value="multi">Multiple choice</option>
+                  </select>
+                </div>
+                <input
+                  type="text"
+                  maxLength={200}
+                  value={newCatPrompt}
+                  onChange={(e) => setNewCatPrompt(e.target.value)}
+                  placeholder="Optional question prompt..."
+                  className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-xs text-ink"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  {newCatMode === 'multi' ? (
+                    <label className="inline-flex items-center gap-2 text-xs text-ink-secondary">
+                      Max picks:
+                      <input
+                        type="number"
+                        min={1}
+                        max={25}
+                        value={newCatMax}
+                        onChange={(e) => setNewCatMax(e.target.value)}
+                        className="w-16 rounded-lg bg-inset border border-line px-2 py-1 text-xs text-ink"
+                      />
+                    </label>
+                  ) : (
+                    <span className="text-xs text-ink-muted">Single dropdown pick per member.</span>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={busyKey === 'create-cat'}
+                    className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                  >
+                    <PlusIcon className="h-4 w-4" aria-hidden="true" />
+                    Add Category
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* Category Cards */}
+          {(censusData?.categories || []).map(({ category, options }) => {
+            const draft = censusOptionDrafts[category.id] || {
+              label: '',
+              description: '',
+              emoji: '',
+              role_id: '',
+            };
+            return (
+              <div key={category.id} className="wlm-surface p-5 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h4 className="font-display text-sm font-bold text-ink">{category.name}</h4>
+                    {category.prompt && (
+                      <p className="text-xs text-ink-muted mt-0.5">{category.prompt}</p>
+                    )}
+                  </div>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      disabled={busyKey === `del-cat-${category.id}`}
+                      onClick={() => handleDeleteCategory(category)}
+                      className="p-1.5 rounded-lg text-clay-ink hover:bg-clay-bg"
+                      aria-label={`Delete category ${category.name}`}
+                    >
+                      <TrashIcon className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+
+                {options.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {options.map((opt) => (
+                      <div
+                        key={opt.id}
+                        className="flex items-center justify-between gap-2 rounded-xl bg-inset border border-line px-3 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-ink truncate">
+                            {opt.emoji ? `${opt.emoji} ` : ''}
+                            {opt.label}
+                          </p>
+                          <p className="text-[11px] text-ink-muted truncate">
+                            {opt.role_id
+                              ? `Grants @${roleNameMap.get(opt.role_id) || opt.role_id}`
+                              : 'Answer only (no role)'}
+                          </p>
+                        </div>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            disabled={busyKey === `del-copt-${opt.id}`}
+                            onClick={() => handleDeleteCensusOption(opt.id)}
+                            className="text-ink-muted hover:text-clay-ink p-1"
+                            aria-label={`Remove ${opt.label}`}
+                          >
+                            <TrashIcon className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-ink-muted">No options in this category yet.</p>
+                )}
+
+                {isAdmin && options.length < 25 && (
+                  <form
+                    onSubmit={(e) => handleAddCensusOption(e, category.id)}
+                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-3 border-t border-line"
+                  >
+                    <input
+                      type="text"
+                      required
+                      maxLength={80}
+                      value={draft.label}
+                      onChange={(e) =>
+                        setCensusOptionDrafts((prev) => ({
+                          ...prev,
+                          [category.id]: { ...draft, label: e.target.value },
+                        }))
+                      }
+                      placeholder="Choice label"
+                      className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
+                    />
+                    <input
+                      type="text"
+                      maxLength={100}
+                      value={draft.description}
+                      onChange={(e) =>
+                        setCensusOptionDrafts((prev) => ({
+                          ...prev,
+                          [category.id]: { ...draft, description: e.target.value },
+                        }))
+                      }
+                      placeholder="Description (optional)"
+                      className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
+                    />
+                    <select
+                      value={draft.role_id}
+                      onChange={(e) =>
+                        setCensusOptionDrafts((prev) => ({
+                          ...prev,
+                          [category.id]: { ...draft, role_id: e.target.value },
+                        }))
+                      }
+                      className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
+                    >
+                      <option value="">Optional mapped role (none)</option>
+                      {safeRoles.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          @{r.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      maxLength={16}
+                      value={draft.emoji}
+                      onChange={(e) =>
+                        setCensusOptionDrafts((prev) => ({
+                          ...prev,
+                          [category.id]: { ...draft, emoji: e.target.value },
+                        }))
+                      }
+                      placeholder="Emoji"
+                      className="sm:col-span-1 rounded-xl bg-inset border border-line px-2 py-1.5 text-xs text-ink"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busyKey === `add-copt-${category.id}`}
+                      className="sm:col-span-2 wlm-pressable rounded-xl bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold px-3 py-1.5 disabled:opacity-50"
+                    >
+                      Add Choice
+                    </button>
+                  </form>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

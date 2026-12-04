@@ -15,6 +15,9 @@ import TimeDisplay from '../components/TimeDisplay';
 import ConfirmDialog from '../components/ConfirmDialog';
 import { GraduateConfirmModal, QuickApproveModal } from '../components/welcome/WelcomeWagonModals';
 import { GraduationHistoryTab, WaitingRoomTab } from '../components/welcome/WelcomeWagonTabs';
+import WelcomeQueueTab from '../components/welcome/WelcomeQueueTab';
+import CheckinsFallingOffTab from '../components/welcome/CheckinsFallingOffTab';
+import OnboardingRolesCensusTab from '../components/welcome/OnboardingRolesCensusTab';
 
 function WelcomeWagon({ user }) {
   const toast = useToast();
@@ -22,10 +25,13 @@ function WelcomeWagon({ user }) {
   const canModerate = Boolean(
     user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
   );
+  const isAdmin = Boolean(user?.capabilities && user.capabilities.is_admin);
 
-  const [tab, setTab] = useState('new-members');
+  const [tab, setTab] = useState('welcome-queue');
   const [data, setData] = useState(null);
   const dataRef = useRef(null);
+  const [newMembersNotice, setNewMembersNotice] = useState(null);
+  const [queueData, setQueueData] = useState(null);
   const [waitingRoom, setWaitingRoom] = useState(null);
   const [history, setHistory] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -54,15 +60,35 @@ function WelcomeWagon({ user }) {
           setLoading(true);
           setError(null);
         }
-        const [newRes, waitRes, histRes] = await Promise.all([
+        const [newRes, queueRes, waitRes, histRes] = await Promise.allSettled([
           apiFetch('/api/welcome-wagon/new-members'),
+          apiFetch('/api/welcome-wagon/queue'),
           apiFetch('/api/welcome-wagon/waiting-room'),
           apiFetch('/api/welcome-wagon/history?limit=50'),
         ]);
-        dataRef.current = newRes;
-        setData(newRes);
-        setWaitingRoom(waitRes);
-        setHistory(histRes);
+        if (newRes.status === 'fulfilled') {
+          dataRef.current = newRes.value;
+          setData(newRes.value);
+          setNewMembersNotice(null);
+        } else {
+          setNewMembersNotice(newRes.reason?.message || 'New In Town role is not configured yet.');
+        }
+        if (queueRes.status === 'fulfilled') {
+          setQueueData(queueRes.value);
+        }
+        if (waitRes.status === 'fulfilled') {
+          setWaitingRoom(waitRes.value);
+        }
+        if (histRes.status === 'fulfilled') {
+          setHistory(histRes.value);
+        }
+        if (
+          newRes.status === 'rejected' &&
+          queueRes.status === 'rejected' &&
+          waitRes.status === 'rejected'
+        ) {
+          throw queueRes.reason || newRes.reason;
+        }
         setError(null);
       } catch (err) {
         if (isRefresh && hasData) toast.error(err.message);
@@ -253,9 +279,9 @@ function WelcomeWagon({ user }) {
         </div>
       }
     >
-      {loading && !data ? (
+      {loading && !data && !queueData ? (
         <div className="text-sm text-gray-400 py-8">Loading Welcome Wagon roster...</div>
-      ) : error && !data ? (
+      ) : error && !data && !queueData ? (
         <div className="rounded-xl bg-red-950/60 border border-red-700 p-5 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3">
           <span>Couldn&apos;t load Welcome Wagon: {error}</span>
           <button
@@ -266,10 +292,22 @@ function WelcomeWagon({ user }) {
             Try Again
           </button>
         </div>
-      ) : data ? (
+      ) : (
         <div className="space-y-5">
           {/* KPI Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="rounded-xl bg-gray-800 border border-gray-700 p-4">
+              <p className="text-xs text-gray-400">Needs Welcome</p>
+              <p className="text-2xl font-bold text-amber-300 mt-1">
+                {formatNumber(queueData?.counts?.pending || 0)}
+              </p>
+            </div>
+            <div className="rounded-xl bg-gray-800 border border-gray-700 p-4">
+              <p className="text-xs text-gray-400">Quiet / Falling Off</p>
+              <p className="text-2xl font-bold text-orange-300 mt-1">
+                {formatNumber(queueData?.counts?.falling_off || 0)}
+              </p>
+            </div>
             <div className="rounded-xl bg-gray-800 border border-gray-700 p-4">
               <p className="text-xs text-gray-400">In New In Town</p>
               <p className="text-2xl font-bold text-white mt-1">{formatNumber(data?.members?.length || 0)}</p>
@@ -277,10 +315,6 @@ function WelcomeWagon({ user }) {
             <div className="rounded-xl bg-gray-800 border border-emerald-700/50 p-4">
               <p className="text-xs text-emerald-300">Ready to Graduate ({threshold}+ msgs)</p>
               <p className="text-2xl font-bold text-emerald-300 mt-1">{formatNumber(data?.ready_count || 0)}</p>
-            </div>
-            <div className="rounded-xl bg-gray-800 border border-gray-700 p-4">
-              <p className="text-xs text-gray-400">Queued for Bot</p>
-              <p className="text-2xl font-bold text-amber-300 mt-1">{formatNumber(data?.queued_count || 0)}</p>
             </div>
             <div className="rounded-xl bg-gray-800 border border-gray-700 p-4">
               <p className="text-xs text-gray-400">In Waiting Room</p>
@@ -319,9 +353,12 @@ function WelcomeWagon({ user }) {
           {/* Tab Bar */}
           <div className="flex flex-wrap gap-2 border-b border-gray-700 pb-3" role="tablist" aria-label="Welcome Wagon sections">
             {[
+              { id: 'welcome-queue', label: `Welcome Queue (${queueData?.items?.length || 0})` },
               { id: 'new-members', label: `New In Town (${data?.members?.length || 0})` },
               { id: 'waiting-room', label: `Waiting Room (${waitingRoom?.count || 0})` },
-              { id: 'history', label: `Graduation History (${history?.total_count || 0})` },
+              { id: 'history', label: `History (${history?.total_count || 0})` },
+              { id: 'checkins', label: 'Check-Ins & Quiet' },
+              { id: 'roles-census', label: 'Self-Roles & Census' },
             ].map((t) => (
               <button
                 key={t.id}
@@ -340,7 +377,33 @@ function WelcomeWagon({ user }) {
             ))}
           </div>
 
-          {tab === 'new-members' && (
+          {tab === 'welcome-queue' && (
+            <WelcomeQueueTab
+              queueData={queueData}
+              user={user}
+              canModerate={canModerate}
+              isAdmin={isAdmin}
+              onOpenDossier={openDossier}
+              onRefresh={() => loadAll(true)}
+            />
+          )}
+
+          {tab === 'checkins' && (
+            <CheckinsFallingOffTab
+              isAdmin={isAdmin}
+              onRefreshQueue={() => loadAll(true)}
+            />
+          )}
+
+          {tab === 'roles-census' && <OnboardingRolesCensusTab isAdmin={isAdmin} />}
+
+          {tab === 'new-members' && newMembersNotice && !data && (
+            <div className="wlm-surface p-6 text-sm text-ink-secondary">
+              {newMembersNotice} Configure the New In Town role in Setup &amp; Settings to track graduation progress.
+            </div>
+          )}
+
+          {tab === 'new-members' && data && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
@@ -536,7 +599,7 @@ function WelcomeWagon({ user }) {
             />
           )}
         </div>
-      ) : null}
+      )}
 
       <GraduateConfirmModal
         open={gradModalMembers.length > 0}

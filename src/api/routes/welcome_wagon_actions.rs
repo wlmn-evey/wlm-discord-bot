@@ -444,6 +444,19 @@ pub async fn graduate_member(
             })?;
 
         let _ = db::graduations::remove_from_queue(&state.pool, guild_id_raw, user_id as i64).await;
+        let _ = db::onboarding::welcome_queue::mark_welcome_graduated(
+            &state.pool,
+            guild_id_raw,
+            user_id,
+        )
+        .await;
+        let _ = db::onboarding::checkins::cancel_pending_checkins_for_user(
+            &state.pool,
+            guild_id_raw,
+            user_id,
+            "cancelled",
+        )
+        .await;
         let _ = db::moderation::record_action(
             &state.pool,
             guild_id_raw,
@@ -701,6 +714,9 @@ pub async fn ungraduate_member(
         })?;
 
     let _ = db::graduations::remove_from_queue(&state.pool, guild_id_raw, user_id as i64).await;
+    let _ =
+        db::onboarding::welcome_queue::mark_welcome_ungraduated(&state.pool, guild_id_raw, user_id)
+            .await;
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
     let _ = db::moderation::record_action(
         &state.pool,

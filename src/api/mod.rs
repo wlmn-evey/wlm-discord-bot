@@ -294,6 +294,86 @@ pub fn build_router(state: AppState) -> Router {
             "/welcome-wagon/send-report",
             post(routes::send_graduation_report),
         )
+        // Onboarding Self-Roles, Census, Welcome Queue & Check-In DMs / Falling-Off
+        .route("/onboarding/self-roles", get(routes::list_self_roles_api))
+        .route(
+            "/onboarding/self-roles/groups",
+            post(routes::create_self_role_group_api),
+        )
+        .route(
+            "/onboarding/self-roles/groups/{id}",
+            put(routes::update_self_role_group_api).delete(routes::delete_self_role_group_api),
+        )
+        .route(
+            "/onboarding/self-roles/groups/{id}/options",
+            post(routes::add_self_role_option_api),
+        )
+        .route(
+            "/onboarding/self-roles/options/{id}",
+            put(routes::update_self_role_option_api).delete(routes::delete_self_role_option_api),
+        )
+        .route("/onboarding/census", get(routes::get_census_overview_api))
+        .route(
+            "/onboarding/census/settings",
+            put(routes::update_census_settings_api),
+        )
+        .route(
+            "/onboarding/census/categories",
+            post(routes::create_census_category_api),
+        )
+        .route(
+            "/onboarding/census/categories/{id}",
+            put(routes::update_census_category_api).delete(routes::delete_census_category_api),
+        )
+        .route(
+            "/onboarding/census/categories/{id}/options",
+            post(routes::add_census_option_api),
+        )
+        .route(
+            "/onboarding/census/options/{id}",
+            put(routes::update_census_option_api).delete(routes::delete_census_option_api),
+        )
+        .route("/welcome-wagon/queue", get(routes::get_welcome_queue_api))
+        .route(
+            "/welcome-wagon/queue/{user_id}/claim",
+            post(routes::claim_welcome_queue_item_api),
+        )
+        .route(
+            "/welcome-wagon/queue/{user_id}/unclaim",
+            post(routes::unclaim_welcome_queue_item_api),
+        )
+        .route(
+            "/welcome-wagon/queue/{user_id}/engage",
+            post(routes::engage_welcome_queue_item_api),
+        )
+        .route(
+            "/welcome-wagon/queue/{user_id}/revert",
+            post(routes::revert_welcome_queue_item_api),
+        )
+        .route(
+            "/welcome-wagon/queue/{user_id}/escalate",
+            post(routes::escalate_welcome_queue_item_api),
+        )
+        .route(
+            "/welcome-wagon/queue/{user_id}/resolve-escalation",
+            post(routes::resolve_welcome_escalation_api),
+        )
+        .route(
+            "/welcome-wagon/queue/{user_id}/note",
+            put(routes::update_welcome_queue_note_api),
+        )
+        .route(
+            "/welcome-wagon/checkins/overview",
+            get(routes::get_checkin_overview_api),
+        )
+        .route(
+            "/welcome-wagon/checkins/settings",
+            put(routes::update_checkin_settings_api),
+        )
+        .route(
+            "/welcome-wagon/falling-off/run",
+            post(routes::run_falling_off_sweep_api),
+        )
         // Flags, Warnings, Member Dossier & Moderation Logs
         .route("/flags", get(routes::get_flags))
         .route("/flags/{id}", delete(routes::delete_flag))
@@ -580,6 +660,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/actions/setup-ask-mod-panel",
             post(routes::action_setup_ask_mod_panel),
+        )
+        .route(
+            "/actions/setup-roles-panel",
+            post(routes::action_setup_roles_panel),
+        )
+        .route(
+            "/actions/setup-census-panel",
+            post(routes::action_setup_census_panel),
         )
         .route("/actions/sync-commands", post(routes::action_sync_commands))
         .route("/admin/sessions", get(auth::list_admin_sessions))
