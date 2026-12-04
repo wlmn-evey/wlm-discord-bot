@@ -1367,6 +1367,353 @@ pub async fn get_user_rank_window(
     }
 }
 
+#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+pub struct PublicLeaderboardSettingsRow {
+    #[serde(serialize_with = "crate::serde_snowflake::serialize_i64")]
+    pub guild_id: i64,
+    pub enabled: bool,
+    pub show_xp: bool,
+    pub show_tomato: bool,
+    pub updated_at: String,
+}
+
+impl PublicLeaderboardSettingsRow {
+    pub fn default_for(guild_id: u64) -> Self {
+        Self {
+            guild_id: guild_id as i64,
+            enabled: false,
+            show_xp: true,
+            show_tomato: true,
+            updated_at: String::new(),
+        }
+    }
+}
+
+pub async fn get_public_leaderboard_settings(
+    pool: &PgPool,
+    guild_id: u64,
+) -> XpResult<PublicLeaderboardSettingsRow> {
+    let row: Option<PublicLeaderboardSettingsRow> = sqlx::query_as(
+        "SELECT guild_id, enabled, show_xp, show_tomato, updated_at
+         FROM public_leaderboard_settings
+         WHERE guild_id = $1",
+    )
+    .bind(guild_id as i64)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or_else(|| PublicLeaderboardSettingsRow::default_for(guild_id)))
+}
+
+pub async fn upsert_public_leaderboard_settings(
+    pool: &PgPool,
+    guild_id: u64,
+    enabled: bool,
+    show_xp: bool,
+    show_tomato: bool,
+) -> XpResult<PublicLeaderboardSettingsRow> {
+    let row: PublicLeaderboardSettingsRow = sqlx::query_as(
+        "INSERT INTO public_leaderboard_settings (guild_id, enabled, show_xp, show_tomato, updated_at)
+         VALUES ($1, $2, $3, $4, utc_now_iso())
+         ON CONFLICT (guild_id) DO UPDATE SET
+             enabled = EXCLUDED.enabled,
+             show_xp = EXCLUDED.show_xp,
+             show_tomato = EXCLUDED.show_tomato,
+             updated_at = utc_now_iso()
+         RETURNING guild_id, enabled, show_xp, show_tomato, updated_at",
+    )
+    .bind(guild_id as i64)
+    .bind(enabled)
+    .bind(show_xp)
+    .bind(show_tomato)
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn list_public_leaderboard_enabled_settings(
+    pool: &PgPool,
+) -> XpResult<Vec<PublicLeaderboardSettingsRow>> {
+    let rows: Vec<PublicLeaderboardSettingsRow> = sqlx::query_as(
+        "SELECT guild_id, enabled, show_xp, show_tomato, updated_at
+         FROM public_leaderboard_settings
+         WHERE enabled = TRUE
+         ORDER BY guild_id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Privacy-filtered paginated public XP leaderboard excluding any member with an active
+/// `xp_tracking` processing restriction in `privacy_scope_key`.
+pub async fn get_public_leaderboard_window(
+    pool: &PgPool,
+    guild_id: u64,
+    privacy_scope_key: &str,
+    window: XpLeaderboardWindow,
+    limit: i64,
+    offset: i64,
+    now: DateTime<Utc>,
+) -> XpResult<Vec<WindowLeaderboardRow>> {
+    let clamped_limit = limit.clamp(1, 100);
+    let clamped_offset = offset.clamp(0, 100_000);
+
+    match window.cutoff_iso(now) {
+        None => {
+            let rows: Vec<WindowLeaderboardRow> = sqlx::query_as(
+                r#"
+                SELECT u.user_id, u.xp AS period_xp, u.xp AS total_xp, u.level
+                FROM users u
+                WHERE u.guild_id = $1
+                  AND u.xp > 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM processing_restrictions pr
+                      WHERE pr.scope_key = $2
+                        AND pr.user_id = u.user_id
+                        AND pr.restriction_type = 'xp_tracking'
+                        AND pr.lifted_at IS NULL
+                  )
+                ORDER BY u.xp DESC, u.user_id ASC
+                LIMIT $3 OFFSET $4
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(privacy_scope_key)
+            .bind(clamped_limit)
+            .bind(clamped_offset)
+            .fetch_all(pool)
+            .await?;
+            Ok(rows)
+        }
+        Some(cutoff) => {
+            let rows: Vec<WindowLeaderboardRow> = sqlx::query_as(
+                r#"
+                SELECT
+                    l.user_id,
+                    SUM(l.amount)::bigint AS period_xp,
+                    COALESCE(u.xp, 0)::bigint AS total_xp,
+                    COALESCE(u.level, 1)::bigint AS level
+                FROM xp_ledger l
+                LEFT JOIN users u
+                  ON u.guild_id = l.guild_id AND u.user_id = l.user_id
+                WHERE l.guild_id = $1
+                  AND l.source <> 'reset'
+                  AND l.created_at >= $2
+                  AND l.id > COALESCE(
+                      (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                      0
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM processing_restrictions pr
+                      WHERE pr.scope_key = $3
+                        AND pr.user_id = l.user_id
+                        AND pr.restriction_type = 'xp_tracking'
+                        AND pr.lifted_at IS NULL
+                  )
+                GROUP BY l.user_id, u.xp, u.level
+                HAVING SUM(l.amount) > 0
+                ORDER BY SUM(l.amount) DESC, l.user_id ASC
+                LIMIT $4 OFFSET $5
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(&cutoff)
+            .bind(privacy_scope_key)
+            .bind(clamped_limit)
+            .bind(clamped_offset)
+            .fetch_all(pool)
+            .await?;
+            Ok(rows)
+        }
+    }
+}
+
+pub async fn count_public_ranked_users_window(
+    pool: &PgPool,
+    guild_id: u64,
+    privacy_scope_key: &str,
+    window: XpLeaderboardWindow,
+    now: DateTime<Utc>,
+) -> XpResult<i64> {
+    match window.cutoff_iso(now) {
+        None => {
+            let (count,): (i64,) = sqlx::query_as(
+                r#"
+                SELECT COUNT(*)::bigint
+                FROM users u
+                WHERE u.guild_id = $1
+                  AND u.xp > 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM processing_restrictions pr
+                      WHERE pr.scope_key = $2
+                        AND pr.user_id = u.user_id
+                        AND pr.restriction_type = 'xp_tracking'
+                        AND pr.lifted_at IS NULL
+                  )
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(privacy_scope_key)
+            .fetch_one(pool)
+            .await?;
+            Ok(count)
+        }
+        Some(cutoff) => {
+            let (count,): (i64,) = sqlx::query_as(
+                r#"
+                SELECT COUNT(*)::bigint
+                FROM (
+                    SELECT l.user_id
+                    FROM xp_ledger l
+                    WHERE l.guild_id = $1
+                      AND l.source <> 'reset'
+                      AND l.created_at >= $2
+                      AND l.id > COALESCE(
+                          (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                          0
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM processing_restrictions pr
+                          WHERE pr.scope_key = $3
+                            AND pr.user_id = l.user_id
+                            AND pr.restriction_type = 'xp_tracking'
+                            AND pr.lifted_at IS NULL
+                      )
+                    GROUP BY l.user_id
+                    HAVING SUM(l.amount) > 0
+                ) ranked
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(&cutoff)
+            .bind(privacy_scope_key)
+            .fetch_one(pool)
+            .await?;
+            Ok(count)
+        }
+    }
+}
+
+pub async fn get_public_user_rank_window(
+    pool: &PgPool,
+    user_id: u64,
+    guild_id: u64,
+    privacy_scope_key: &str,
+    window: XpLeaderboardWindow,
+    now: DateTime<Utc>,
+) -> XpResult<Option<(i64, i64)>> {
+    // Opted-out users have no public rank.
+    let (opted_out,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS(
+            SELECT 1 FROM processing_restrictions
+            WHERE scope_key = $1 AND user_id = $2
+              AND restriction_type = 'xp_tracking' AND lifted_at IS NULL
+        )",
+    )
+    .bind(privacy_scope_key)
+    .bind(user_id as i64)
+    .fetch_one(pool)
+    .await?;
+    if opted_out {
+        return Ok(None);
+    }
+
+    match window.cutoff_iso(now) {
+        None => {
+            let row: Option<(i64,)> =
+                sqlx::query_as("SELECT xp FROM users WHERE guild_id = $1 AND user_id = $2")
+                    .bind(guild_id as i64)
+                    .bind(user_id as i64)
+                    .fetch_optional(pool)
+                    .await?;
+            let Some((xp,)) = row.filter(|(x,)| *x > 0) else {
+                return Ok(None);
+            };
+            let (higher,): (i64,) = sqlx::query_as(
+                r#"
+                SELECT COUNT(*)::bigint
+                FROM users u
+                WHERE u.guild_id = $1
+                  AND u.xp > 0
+                  AND (u.xp > $2 OR (u.xp = $2 AND u.user_id < $3))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM processing_restrictions pr
+                      WHERE pr.scope_key = $4
+                        AND pr.user_id = u.user_id
+                        AND pr.restriction_type = 'xp_tracking'
+                        AND pr.lifted_at IS NULL
+                  )
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(xp)
+            .bind(user_id as i64)
+            .bind(privacy_scope_key)
+            .fetch_one(pool)
+            .await?;
+            Ok(Some((higher + 1, xp)))
+        }
+        Some(cutoff) => {
+            let (my_period_xp,): (i64,) = sqlx::query_as(
+                r#"
+                SELECT COALESCE(SUM(amount), 0)::bigint
+                FROM xp_ledger
+                WHERE guild_id = $1
+                  AND user_id = $2
+                  AND source <> 'reset'
+                  AND created_at >= $3
+                  AND id > COALESCE(
+                      (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                      0
+                  )
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(user_id as i64)
+            .bind(&cutoff)
+            .fetch_one(pool)
+            .await?;
+            if my_period_xp <= 0 {
+                return Ok(None);
+            }
+            let (higher,): (i64,) = sqlx::query_as(
+                r#"
+                SELECT COUNT(*)::bigint
+                FROM (
+                    SELECT l.user_id, SUM(l.amount)::bigint AS total
+                    FROM xp_ledger l
+                    WHERE l.guild_id = $1
+                      AND l.source <> 'reset'
+                      AND l.created_at >= $2
+                      AND l.id > COALESCE(
+                          (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                          0
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM processing_restrictions pr
+                          WHERE pr.scope_key = $3
+                            AND pr.user_id = l.user_id
+                            AND pr.restriction_type = 'xp_tracking'
+                            AND pr.lifted_at IS NULL
+                      )
+                    GROUP BY l.user_id
+                    HAVING SUM(l.amount) > 0
+                ) t
+                WHERE t.total > $4 OR (t.total = $4 AND t.user_id < $5)
+                "#,
+            )
+            .bind(guild_id as i64)
+            .bind(&cutoff)
+            .bind(privacy_scope_key)
+            .bind(my_period_xp)
+            .bind(user_id as i64)
+            .fetch_one(pool)
+            .await?;
+            Ok(Some((higher + 1, my_period_xp)))
+        }
+    }
+}
+
 pub async fn get_member_daily_xp_usage(
     pool: &PgPool,
     guild_id: u64,

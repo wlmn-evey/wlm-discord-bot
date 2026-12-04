@@ -12,8 +12,10 @@ import { motion } from 'motion/react';
 import {
   ArrowRightIcon,
   HeartIcon,
+  HomeIcon,
   ScaleIcon,
   ShieldCheckIcon,
+  TrophyIcon,
   UserCircleIcon,
 } from '@heroicons/react/24/outline';
 import Sidebar from './components/Sidebar';
@@ -41,6 +43,8 @@ import DonationsAdmin from './pages/DonationsAdmin';
 import AnnouncementsProfiles from './pages/AnnouncementsProfiles';
 import ServerPicker from './pages/ServerPicker';
 import OwnerNetworks from './pages/OwnerNetworks';
+import MemberPortal from './pages/MemberPortal';
+import PublicLeaderboard from './pages/PublicLeaderboard';
 import MemberProfile from './pages/MemberProfile';
 import MemberDonateClaim from './pages/MemberDonateClaim';
 import PublicPrivacyPolicy from './pages/PublicPrivacyPolicy';
@@ -760,8 +764,10 @@ function AppInner() {
 
   if (status && status.auth_required && !user) {
     const portalLinks = [
-      { to: '/profile', label: 'Community Profile', desc: 'Your level, badges & bio', icon: UserCircleIcon },
-      { to: '/privacy', label: 'Privacy Settings', desc: 'Exports & visibility', icon: ShieldCheckIcon },
+      { to: '/portal', label: 'Member Hub', desc: 'Your XP, Tomato stats & activity', icon: HomeIcon },
+      { to: '/leaderboard', label: 'Leaderboards', desc: 'Public XP & Tomato rankings', icon: TrophyIcon },
+      { to: '/profile', label: 'Community Profile', desc: 'Your bio, pronouns & birthday', icon: UserCircleIcon },
+      { to: '/privacy', label: 'Privacy Settings', desc: 'Exports, opt-outs & visibility', icon: ShieldCheckIcon },
       { to: '/appeals', label: 'Moderation Appeals', desc: 'Check or submit an appeal', icon: ScaleIcon },
       { to: '/donate', label: 'Supporter Role', desc: 'Link your contribution', icon: HeartIcon },
     ];
@@ -918,6 +924,12 @@ function AppRouter() {
   const normalizedPath =
     location.pathname.length > 1 ? location.pathname.replace(/\/+$/, '') : location.pathname;
 
+  if (normalizedPath === '/portal') {
+    return <MemberPortal />;
+  }
+  if (normalizedPath === '/leaderboard') {
+    return <PublicLeaderboard />;
+  }
   if (normalizedPath === '/legal/privacy') {
     return <PublicPrivacyPolicy />;
   }

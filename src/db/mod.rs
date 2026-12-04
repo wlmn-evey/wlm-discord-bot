@@ -173,6 +173,7 @@ const BACKUP_TABLES: &[&str] = &[
     "welcome_queue_items",
     "onboarding_checkin_settings",
     "onboarding_checkin_dms",
+    "public_leaderboard_settings",
 ];
 
 pub async fn create_online_backup(pool: &PgPool, dest_path: &Path) -> anyhow::Result<()> {

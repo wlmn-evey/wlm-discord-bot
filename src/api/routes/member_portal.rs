@@ -1,0 +1,575 @@
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use chrono::Utc;
+use serde::Serialize;
+use serenity::model::id::{GuildId, RoleId, UserId};
+
+use crate::api::auth::{ApiError, MemberAuth};
+use crate::bot::tomato_game::flavor::player_title;
+use crate::db;
+use crate::db::privacy::restriction_label;
+use crate::db::tomato::{ALL_TOMATO_ITEMS, TomatoStats};
+use crate::db::xp_ledger::XpLeaderboardWindow;
+use crate::serde_snowflake::from_db_id;
+use crate::state::AppState;
+
+use super::internal_db_error;
+
+fn item_emoji(item_name: &str) -> &'static str {
+    match item_name {
+        "Regular Tomato" => "🍅",
+        "Rotten Tomato" => "🤢",
+        "Spicy Tomato" => "🌶️",
+        "Mystery Tomato" => "🎁",
+        "Golden Tomato" => "✨",
+        "Fresh Basil" => "🌿",
+        "Tomato Umbrella" => "☂️",
+        _ => "🍅",
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalNextRewardDto {
+    pub level: i64,
+    pub role_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalXpSummaryDto {
+    pub xp_opted_out: bool,
+    pub total_xp: i64,
+    pub level: i64,
+    pub xp_into_level: i64,
+    pub xp_for_next_level: i64,
+    pub all_time_rank: Option<i64>,
+    pub rank_7d: Option<i64>,
+    pub xp_7d: i64,
+    pub rank_30d: Option<i64>,
+    pub xp_30d: i64,
+    pub xp_to_next_rank: Option<i64>,
+    pub effective_multiplier: f64,
+    pub next_role_reward: Option<PortalNextRewardDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalInventoryItemDto {
+    pub name: String,
+    pub emoji: &'static str,
+    pub quantity: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalGooseAmmoDto {
+    pub ammo_type: String,
+    pub quantity: i64,
+    pub remaining_uses: Option<i64>,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalTomatoSummaryDto {
+    pub game_opted_out: bool,
+    pub play_mode: &'static str,
+    pub player_title: &'static str,
+    pub shared_across_network: bool,
+    pub coins: i64,
+    pub daily_streak: i64,
+    pub best_daily_streak: i64,
+    pub tomatoes_thrown: i64,
+    pub tomatoes_landed: i64,
+    pub tomatoes_dodged: i64,
+    pub times_hit: i64,
+    pub perfect_catches: i64,
+    pub best_hit_streak: i64,
+    pub fastest_dodge_ms: Option<i64>,
+    pub duels_won: i64,
+    pub duels_lost: i64,
+    pub basil_given: i64,
+    pub basil_received: i64,
+    pub basil_buff_charges: i64,
+    pub caprese_plated: i64,
+    pub splatted_until: Option<String>,
+    pub inventory: Vec<PortalInventoryItemDto>,
+    pub goose_arsenal: Vec<PortalGooseAmmoDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalQaRecentQuestionDto {
+    pub id: i64,
+    pub title: String,
+    pub status: String,
+    pub answer_count: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalQaSummaryDto {
+    pub qa_enabled: bool,
+    pub qa_opted_out: bool,
+    pub total_questions: i64,
+    pub approved_questions: i64,
+    pub pending_questions: i64,
+    pub total_answers: i64,
+    pub recent_questions: Vec<PortalQaRecentQuestionDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalProfileSummaryDto {
+    pub has_profile: bool,
+    pub display_name: Option<String>,
+    pub pronouns: Option<String>,
+    pub timezone: Option<String>,
+    pub birthday_set: bool,
+    pub birthday_opted_out: bool,
+    pub bio_preview: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalAppealCaseBriefDto {
+    pub id: i64,
+    pub action: String,
+    pub reason: String,
+    pub created_at: String,
+    pub appeal_status: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalAppealsSummaryDto {
+    pub total_appealable_cases: usize,
+    pub active_appeals_count: usize,
+    pub recent_cases: Vec<PortalAppealCaseBriefDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PortalSupporterPrivacyDto {
+    pub donations_enabled: bool,
+    pub has_supporter_link: bool,
+    pub active_restrictions_count: usize,
+    pub active_restriction_labels: Vec<String>,
+    pub active_consents_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemberPortalOverviewResponse {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub guild_id: String,
+    pub guild_name: String,
+    pub is_guild_member: bool,
+    pub network_name: Option<String>,
+    pub share_tomato_economy: bool,
+    pub share_privacy_preferences: bool,
+    pub share_givebutter_supporters: bool,
+    pub public_leaderboard_enabled: bool,
+    pub xp: PortalXpSummaryDto,
+    pub tomato: PortalTomatoSummaryDto,
+    pub qa: PortalQaSummaryDto,
+    pub profile: PortalProfileSummaryDto,
+    pub appeals: PortalAppealsSummaryDto,
+    pub supporter_privacy: PortalSupporterPrivacyDto,
+}
+
+pub async fn get_member_portal(
+    MemberAuth(member): MemberAuth,
+    State(state): State<AppState>,
+) -> Result<Json<MemberPortalOverviewResponse>, ApiError> {
+    let gid = member.require_guild_id()?;
+    let uid = member.user_id.parse::<u64>().unwrap_or(0);
+    if uid == 0 {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "member_identity_required",
+            "Sign in with a Discord account to view your personal Member Hub.",
+        ));
+    }
+
+    let gcfg = state.guild_config(gid).await;
+    let now = Utc::now();
+    let handle = state.discord_handle().await;
+    let guild_name = handle
+        .as_ref()
+        .and_then(|h| h.cache.guild(GuildId::new(gid)).map(|g| g.name.to_string()))
+        .or_else(|| gcfg.guild_name.clone())
+        .unwrap_or_else(|| "Community Server".to_string());
+
+    let lb_settings = db::xp_ledger::get_public_leaderboard_settings(&state.pool, gid)
+        .await
+        .unwrap_or_else(|_| db::xp_ledger::PublicLeaderboardSettingsRow::default_for(gid));
+
+    // 1. Privacy restrictions & consents
+    let restrictions = db::privacy::restrictions::list_active_restrictions(
+        &state.pool,
+        &gcfg.privacy_scope_key,
+        uid,
+    )
+    .await
+    .unwrap_or_default();
+    let consents =
+        db::privacy::consents::list_active_consents(&state.pool, &gcfg.privacy_scope_key, uid)
+            .await
+            .unwrap_or_default();
+    let has_restriction = |key: &str| restrictions.iter().any(|r| r.restriction_type == key);
+    let xp_opted_out = has_restriction("xp_tracking");
+    let game_opted_out = has_restriction("game_participation");
+    let qa_opted_out = has_restriction("qa_participation");
+    let birthday_opted_out = has_restriction("birthday_announcements");
+
+    let active_restriction_labels: Vec<String> = restrictions
+        .iter()
+        .map(|r| {
+            restriction_label(&r.restriction_type)
+                .unwrap_or(r.restriction_type.as_str())
+                .to_string()
+        })
+        .collect();
+
+    // 2. XP & Level summary
+    let user_xp_row = db::levels::get_user(&state.pool, uid, gid)
+        .await
+        .map_err(|err| internal_db_error("get_user", err))?;
+    let total_xp = user_xp_row.as_ref().map(|u| u.xp).unwrap_or(0);
+    let (level, xp_into_level, xp_for_next_level) = db::levels::level_progress(total_xp);
+    let all_time_rank = db::xp_ledger::get_user_rank_window(
+        &state.pool,
+        uid,
+        gid,
+        XpLeaderboardWindow::AllTime,
+        now,
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|(r, _)| r);
+    let (rank_7d, xp_7d) =
+        db::xp_ledger::get_user_rank_window(&state.pool, uid, gid, XpLeaderboardWindow::Days7, now)
+            .await
+            .ok()
+            .flatten()
+            .map(|(r, x)| (Some(r), x))
+            .unwrap_or((None, 0));
+    let (rank_30d, xp_30d) = db::xp_ledger::get_user_rank_window(
+        &state.pool,
+        uid,
+        gid,
+        XpLeaderboardWindow::Days30,
+        now,
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|(r, x)| (Some(r), x))
+    .unwrap_or((None, 0));
+    let xp_to_next_rank = db::levels::get_xp_gap_to_next_rank(&state.pool, uid, gid)
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, gap)| gap);
+
+    let member_role_ids: Vec<u64> = handle
+        .as_ref()
+        .and_then(|h| {
+            h.cache.guild(GuildId::new(gid)).and_then(|g| {
+                g.members
+                    .get(&UserId::new(uid))
+                    .map(|m| m.roles.iter().map(|r| r.get()).collect())
+            })
+        })
+        .unwrap_or_default();
+    let role_multipliers = db::xp_ledger::list_role_multipliers(&state.pool, gid)
+        .await
+        .unwrap_or_default();
+    let effective_multiplier =
+        db::xp_ledger::effective_multiplier_for_roles(&role_multipliers, &member_role_ids);
+
+    let rewards = db::levels::list_level_role_rewards(&state.pool, gid)
+        .await
+        .unwrap_or_default();
+    let next_role_reward = rewards.into_iter().find(|r| r.level > level).map(|r| {
+        let role_name = from_db_id(r.role_id)
+            .and_then(|rid| {
+                handle.as_ref().and_then(|h| {
+                    h.cache.guild(GuildId::new(gid)).and_then(|g| {
+                        g.roles
+                            .get(&RoleId::new(rid.get()))
+                            .map(|role| role.name.to_string())
+                    })
+                })
+            })
+            .unwrap_or_else(|| "Milestone Role".to_string());
+        PortalNextRewardDto {
+            level: r.level,
+            role_name,
+        }
+    });
+
+    // 3. Tomato Game 2.0 + Goose Arsenal summary
+    let stats_opt = db::tomato::get_stats(&state.pool, &gcfg.tomato_scope_key, uid)
+        .await
+        .map_err(|err| internal_db_error("get_tomato_stats", err))?;
+    let inv_map = db::tomato::get_inventory(&state.pool, &gcfg.tomato_scope_key, uid)
+        .await
+        .unwrap_or_default();
+    let splatted_until = db::tomato::get_user_splatted_until(&state.pool, gid, uid)
+        .await
+        .ok()
+        .flatten();
+    let goose_rows = db::goose::list_player_arsenal(&state.pool, gid, uid, now)
+        .await
+        .unwrap_or_default();
+
+    let tomato_stats = stats_opt.unwrap_or(TomatoStats {
+        user_id: uid as i64,
+        tomatoes_thrown: 0,
+        tomatoes_landed: 0,
+        tomatoes_dodged: 0,
+        times_hit: 0,
+        claimed_starter: false,
+        coins: 0,
+        last_daily_claim: None,
+        message_count: 0,
+        next_milestone: Some(25),
+        daily_streak: 0,
+        best_daily_streak: 0,
+        lootbox_pity: 0,
+        current_hit_streak: 0,
+        best_hit_streak: 0,
+        current_dodge_streak: 0,
+        best_dodge_streak: 0,
+        perfect_catches: 0,
+        fastest_dodge_ms: None,
+        duels_won: 0,
+        duels_lost: 0,
+        opted_out: false,
+        basil_only: false,
+        basil_given: 0,
+        basil_received: 0,
+        basil_buff_charges: 0,
+        caprese_plated: 0,
+        splatted_until: None,
+    });
+    let play_mode = if tomato_stats.opted_out || game_opted_out {
+        "opted_out"
+    } else if tomato_stats.basil_only {
+        "basil_only"
+    } else {
+        "full"
+    };
+    let effective_streak = tomato_stats.effective_daily_streak(now);
+    let inventory: Vec<PortalInventoryItemDto> = ALL_TOMATO_ITEMS
+        .iter()
+        .map(|&name| PortalInventoryItemDto {
+            name: name.to_string(),
+            emoji: item_emoji(name),
+            quantity: inv_map
+                .iter()
+                .find(|item| item.item_name == name)
+                .map(|item| item.quantity)
+                .unwrap_or(0),
+        })
+        .collect();
+    let goose_arsenal: Vec<PortalGooseAmmoDto> = goose_rows
+        .into_iter()
+        .map(|row| PortalGooseAmmoDto {
+            ammo_type: row.ammo_type,
+            quantity: row.quantity,
+            remaining_uses: row.remaining_uses,
+            expires_at: row.expires_at,
+        })
+        .collect();
+
+    // 4. Community Q&A summary
+    let qa_settings = db::qa::get_settings(&state.pool, gid).await.ok();
+    let qa_enabled = qa_settings.as_ref().is_some_and(|s| s.enabled);
+    let (total_q, approved_q, pending_q): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            COUNT(*)::bigint,
+            COUNT(*) FILTER (WHERE status = 'approved')::bigint,
+            COUNT(*) FILTER (WHERE status = 'pending')::bigint
+         FROM qa_questions
+         WHERE guild_id = $1 AND author_id = $2",
+    )
+    .bind(gid as i64)
+    .bind(uid as i64)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0, 0, 0));
+    let (total_answers,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint FROM qa_answers WHERE guild_id = $1 AND author_id = $2",
+    )
+    .bind(gid as i64)
+    .bind(uid as i64)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+    let recent_q_rows: Vec<(i64, String, String, i64, String)> = sqlx::query_as(
+        "SELECT id, title, status, answer_count, created_at
+         FROM qa_questions
+         WHERE guild_id = $1 AND author_id = $2
+         ORDER BY created_at DESC, id DESC
+         LIMIT 5",
+    )
+    .bind(gid as i64)
+    .bind(uid as i64)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    let recent_questions = recent_q_rows
+        .into_iter()
+        .map(
+            |(id, title, status, answer_count, created_at)| PortalQaRecentQuestionDto {
+                id,
+                title,
+                status,
+                answer_count,
+                created_at,
+            },
+        )
+        .collect();
+
+    // 5. Community Profile & Birthday summary
+    let profile_opt = db::profiles::get_profile(&state.pool, gid, uid)
+        .await
+        .ok()
+        .flatten();
+    let profile = match profile_opt {
+        Some(p) => PortalProfileSummaryDto {
+            has_profile: true,
+            display_name: Some(p.display_name),
+            pronouns: p.pronouns,
+            timezone: p.timezone,
+            birthday_set: p.birthday_month.is_some() && p.birthday_day.is_some(),
+            birthday_opted_out,
+            bio_preview: p
+                .bio
+                .map(|b| crate::serde_snowflake::truncate_chars(&b, 160)),
+        },
+        None => PortalProfileSummaryDto {
+            has_profile: false,
+            display_name: None,
+            pronouns: None,
+            timezone: None,
+            birthday_set: false,
+            birthday_opted_out,
+            bio_preview: None,
+        },
+    };
+
+    // 6. Moderation History & Appeals summary (accessible even if kicked/banned!)
+    let cases_rows = db::moderation_cases::list_user_appealable_cases(&state.pool, gid, uid)
+        .await
+        .unwrap_or_default();
+    let appeal_rows = db::moderation_cases::list_user_appeals(&state.pool, gid, uid)
+        .await
+        .unwrap_or_default();
+    let active_appeals_count = appeal_rows.iter().filter(|a| a.status == "pending").count();
+    let recent_cases = cases_rows
+        .iter()
+        .take(5)
+        .map(|c| {
+            let appeal_status = appeal_rows
+                .iter()
+                .find(|a| a.case_id == c.id)
+                .map(|a| a.status.clone());
+            PortalAppealCaseBriefDto {
+                id: c.id,
+                action: c.action.clone(),
+                reason: c.reason.clone(),
+                created_at: c.created_at.clone(),
+                appeal_status,
+            }
+        })
+        .collect();
+
+    // 7. Supporter donation link status
+    let donations_enabled = gcfg.share_givebutter_supporters;
+    let has_supporter_link = if donations_enabled {
+        let ledger_gid = state.primary_guild_id().await.unwrap_or(gid);
+        db::donations::list_links_for_member(&state.pool, ledger_gid, uid)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|l| l.status == "verified")
+    } else {
+        false
+    };
+
+    Ok(Json(MemberPortalOverviewResponse {
+        user_id: member.user_id,
+        username: member.username,
+        display_name: member.display_name,
+        avatar_url: member.avatar_url,
+        guild_id: gid.to_string(),
+        guild_name,
+        is_guild_member: member.is_guild_member,
+        network_name: gcfg.network_name.clone(),
+        share_tomato_economy: gcfg.share_tomato_economy,
+        share_privacy_preferences: gcfg.share_privacy_preferences,
+        share_givebutter_supporters: gcfg.share_givebutter_supporters,
+        public_leaderboard_enabled: lb_settings.enabled,
+        xp: PortalXpSummaryDto {
+            xp_opted_out,
+            total_xp,
+            level,
+            xp_into_level,
+            xp_for_next_level,
+            all_time_rank,
+            rank_7d,
+            xp_7d,
+            rank_30d,
+            xp_30d,
+            xp_to_next_rank,
+            effective_multiplier,
+            next_role_reward,
+        },
+        tomato: PortalTomatoSummaryDto {
+            game_opted_out: game_opted_out || tomato_stats.opted_out,
+            play_mode,
+            player_title: player_title(&tomato_stats),
+            shared_across_network: gcfg.share_tomato_economy,
+            coins: tomato_stats.coins,
+            daily_streak: effective_streak,
+            best_daily_streak: tomato_stats.best_daily_streak,
+            tomatoes_thrown: tomato_stats.tomatoes_thrown,
+            tomatoes_landed: tomato_stats.tomatoes_landed,
+            tomatoes_dodged: tomato_stats.tomatoes_dodged,
+            times_hit: tomato_stats.times_hit,
+            perfect_catches: tomato_stats.perfect_catches,
+            best_hit_streak: tomato_stats.best_hit_streak,
+            fastest_dodge_ms: tomato_stats.fastest_dodge_ms,
+            duels_won: tomato_stats.duels_won,
+            duels_lost: tomato_stats.duels_lost,
+            basil_given: tomato_stats.basil_given,
+            basil_received: tomato_stats.basil_received,
+            basil_buff_charges: tomato_stats.basil_buff_charges,
+            caprese_plated: tomato_stats.caprese_plated,
+            splatted_until,
+            inventory,
+            goose_arsenal,
+        },
+        qa: PortalQaSummaryDto {
+            qa_enabled,
+            qa_opted_out,
+            total_questions: total_q,
+            approved_questions: approved_q,
+            pending_questions: pending_q,
+            total_answers,
+            recent_questions,
+        },
+        profile,
+        appeals: PortalAppealsSummaryDto {
+            total_appealable_cases: cases_rows.len(),
+            active_appeals_count,
+            recent_cases,
+        },
+        supporter_privacy: PortalSupporterPrivacyDto {
+            donations_enabled,
+            has_supporter_link,
+            active_restrictions_count: restrictions.len(),
+            active_restriction_labels,
+            active_consents_count: consents.len(),
+        },
+    }))
+}

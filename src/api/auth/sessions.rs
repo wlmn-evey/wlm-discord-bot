@@ -96,6 +96,7 @@ pub struct MemberGuildSummary {
     pub icon_url: Option<String>,
     pub is_primary: bool,
     pub network_name: Option<String>,
+    pub share_tomato_economy: bool,
     pub share_privacy_preferences: bool,
     pub share_givebutter_supporters: bool,
 }
@@ -355,6 +356,7 @@ pub async fn list_member_guilds(
             icon_url,
             is_primary: gcfg.is_primary || primary_gid == Some(gid),
             network_name: gcfg.network_name.clone(),
+            share_tomato_economy: gcfg.share_tomato_economy,
             share_privacy_preferences: gcfg.share_privacy_preferences,
             share_givebutter_supporters: gcfg.share_givebutter_supporters,
         });

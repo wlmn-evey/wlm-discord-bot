@@ -61,6 +61,8 @@ pub struct TomatoLeaderDto {
     pub duels_won: i64,
     pub duels_lost: i64,
     pub fastest_dodge_ms: Option<i64>,
+    pub basil_given: i64,
+    pub caprese_plated: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,6 +111,9 @@ fn parse_tomato_category(raw: Option<&str>) -> (&'static str, TomatoStatField) {
         "perfect_catches" | "catches" => ("perfect_catches", TomatoStatField::PerfectCatches),
         "best_hit_streak" | "streak" => ("best_hit_streak", TomatoStatField::BestHitStreak),
         "duels_won" | "duels" => ("duels_won", TomatoStatField::DuelsWon),
+        "fastest_reflex" | "reflex" => ("fastest_reflex", TomatoStatField::FastestReflex),
+        "basil_given" | "basil" => ("basil_given", TomatoStatField::BasilGiven),
+        "caprese_plated" | "caprese" => ("caprese_plated", TomatoStatField::CapresePlated),
         _ => ("thrown", TomatoStatField::TomatoesThrown),
     }
 }
@@ -240,6 +245,8 @@ pub async fn get_community_stats(
                 duels_won: row.duels_won,
                 duels_lost: row.duels_lost,
                 fastest_dodge_ms: row.fastest_dodge_ms,
+                basil_given: row.basil_given,
+                caprese_plated: row.caprese_plated,
             })
             .collect()
     };
