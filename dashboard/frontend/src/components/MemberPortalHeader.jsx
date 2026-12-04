@@ -32,14 +32,18 @@ const TAB_SPRING = { type: 'spring', stiffness: 450, damping: 35, mass: 0.7 };
  */
 export default function MemberPortalHeader({ activePortal, selectedGuildId = null }) {
   return (
-    <header className="wlm-surface relative overflow-hidden p-4 sm:p-5 space-y-4">
-      <MolecularField density={14} />
+    <header className="wlm-surface relative z-30 p-4 sm:p-5 flex flex-col gap-4">
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-gradient-to-r from-card/85 via-card/45 to-transparent"
-      />
+        className="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit]"
+      >
+        <MolecularField density={14} />
+        <div
+          className="pointer-events-none absolute inset-0 bg-gradient-to-r from-card/85 via-card/45 to-transparent"
+        />
+      </div>
 
-      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-line">
+      <div className="relative z-20 flex flex-wrap items-center justify-between gap-3 pb-3.5 border-b border-line">
         <Link
           to="/"
           className="inline-flex items-center gap-2.5 text-ink hover:text-accent-ink transition-colors"

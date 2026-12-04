@@ -180,9 +180,13 @@ export function PreferencesProvider({ children }) {
           // Ignore aborted transitions when rapidly toggled
         });
 
-      vt.finished.finally(() => {
-        document.documentElement.classList.remove('wlm-theme-transitioning');
-      });
+      vt.finished
+        .catch(() => {
+          // Ignore aborted transitions when rapidly toggled
+        })
+        .finally(() => {
+          document.documentElement.classList.remove('wlm-theme-transitioning');
+        });
     },
     [isCalmMotion, resolvedTheme, systemDark]
   );

@@ -365,7 +365,7 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
                       {row.member_response ? RESPONSE_LABEL[row.member_response] || row.member_response : '—'}
                     </td>
                     <td className="py-2.5 px-4 text-ink-muted">
-                      <TimeDisplay iso={row.sent_at || row.scheduled_for} />
+                      <TimeDisplay value={row.sent_at || row.scheduled_for} />
                     </td>
                   </tr>
                 ))}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
@@ -98,7 +98,7 @@ export default function PublicLeaderboard() {
   const [guildsLoaded, setGuildsLoaded] = useState(false);
   const [guildsError, setGuildsError] = useState(null);
 
-  const [meta, setMeta] = useState(null);
+  const [metaState, setMetaState] = useState(null);
   const [metaLoading, setMetaLoading] = useState(false);
   const [metaError, setMetaError] = useState(null);
 
@@ -156,16 +156,16 @@ export default function PublicLeaderboard() {
   }, []);
 
   const activeGuildId = urlGuildId || guilds[0]?.guild_id || null;
+  const meta = useMemo(
+    () => (metaState && metaState._guildId === activeGuildId ? metaState : null),
+    [metaState, activeGuildId]
+  );
 
   const handleSelectGuild = (gid) => {
     const next = new URLSearchParams(searchParams);
     if (gid) next.set('guild_id', gid);
     else next.delete('guild_id');
     setSearchParams(next, { replace: false });
-    setXpOffset(0);
-    setTomatoOffset(0);
-    setXpData(null);
-    setTomatoData(null);
   };
 
   const handleSelectTab = (tab) => {
@@ -176,45 +176,62 @@ export default function PublicLeaderboard() {
     setSearchParams(next, { replace: true });
   };
 
-  // 2. Load server leaderboard metadata whenever activeGuildId changes
+  // 2. Reset guild-scoped state and load server leaderboard metadata whenever activeGuildId changes
   useEffect(() => {
+    if (boardAbortRef.current) {
+      boardAbortRef.current.abort();
+      boardAbortRef.current = null;
+    }
+    boardSeqRef.current += 1;
+
+    setMetaState(null);
+    setMetaError(null);
+    setXpData(null);
+    setTomatoData(null);
+    setXpOffset(0);
+    setTomatoOffset(0);
+    setBoardError(null);
+    setBoardLoading(false);
+
     if (!activeGuildId) {
-      setMeta(null);
       setMetaLoading(false);
       return undefined;
     }
+
+    const controller = new AbortController();
     let cancelled = false;
     setMetaLoading(true);
-    setMetaError(null);
+
     apiFetch('/api/public/leaderboard/meta', {
       suppressUnauthorized: true,
       guildId: activeGuildId,
+      signal: controller.signal,
     })
       .then((res) => {
-        if (cancelled) return;
-        setMeta(res);
+        if (cancelled || controller.signal.aborted) return;
+        setMetaState(res ? { ...res, _guildId: activeGuildId } : null);
         // Auto-select available board if current tab is disabled by server admins
         if (res?.enabled) {
-          if (activeTab === 'xp' && !res.show_xp && res.show_tomato) {
-            setActiveTab('tomato');
-          } else if (activeTab === 'tomato' && !res.show_tomato && res.show_xp) {
-            setActiveTab('xp');
-          }
+          setActiveTab((prev) => {
+            if (prev === 'xp' && !res.show_xp && res.show_tomato) return 'tomato';
+            if (prev === 'tomato' && !res.show_tomato && res.show_xp) return 'xp';
+            return prev;
+          });
         }
       })
       .catch((err) => {
-        if (!cancelled) {
-          setMeta(null);
-          setMetaError(err.message || 'Could not load server leaderboard settings.');
-        }
+        if (cancelled || err?.name === 'AbortError') return;
+        setMetaState(null);
+        setMetaError(err.message || 'Could not load server leaderboard settings.');
       })
       .finally(() => {
-        if (!cancelled) setMetaLoading(false);
+        if (!cancelled && !controller.signal.aborted) setMetaLoading(false);
       });
+
     return () => {
       cancelled = true;
+      controller.abort();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeGuildId]);
 
   // 3. Load active leaderboard rows (XP or Tomato)
@@ -395,7 +412,7 @@ export default function PublicLeaderboard() {
               </Link>
             </div>
           </section>
-        ) : metaLoading && !meta ? (
+        ) : (metaLoading || (Boolean(activeGuildId) && !meta && !metaError)) && !meta ? (
           <div className="wlm-surface p-8 text-center space-y-3">
             <ArrowPathIcon
               className="h-6 w-6 text-accent-ink animate-spin mx-auto"

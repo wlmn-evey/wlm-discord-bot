@@ -8,9 +8,11 @@ import {
   ShieldExclamationIcon,
   UserCircleIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, getActiveGuildId } from '../../api';
+import { useGuilds } from '../../context/GuildContext';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
+import { useModalEscape } from '../modalStack';
 import TimeDisplay from '../TimeDisplay';
 
 const STATUS_BADGE = {
@@ -47,12 +49,21 @@ export default function WelcomeQueueTab({
   onRefresh,
 }) {
   const toast = useToast();
+  const { selectedGuildId } = useGuilds();
   const [filter, setFilter] = useState('all');
   const [busyUserId, setBusyUserId] = useState(null);
   const [editingNoteId, setEditingNoteId] = useState(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [escalateTarget, setEscalateTarget] = useState(null);
   const [escalateReason, setEscalateReason] = useState('');
+
+  const escalateBusy = Boolean(escalateTarget && busyUserId === escalateTarget.user_id);
+  const closeEscalateModal = () => {
+    if (escalateBusy) return;
+    setEscalateTarget(null);
+    setEscalateReason('');
+  };
+  useModalEscape(Boolean(escalateTarget), closeEscalateModal, escalateBusy);
 
   const myUserId = user?.user_id || '';
   const counts = queueData?.counts || {
@@ -107,14 +118,18 @@ export default function WelcomeQueueTab({
     }
   };
 
-  const handleRevertEngaged = async (userId, displayName) => {
+  const handleRevertEngaged = async (userId, displayName, targetGuildId = null) => {
+    const scopedGuildId = targetGuildId || selectedGuildId || user?.guild_id || null;
     try {
       setBusyUserId(userId);
       await apiFetch(`/api/welcome-wagon/queue/${encodeURIComponent(userId)}/revert`, {
         method: 'POST',
+        ...(scopedGuildId ? { guildId: scopedGuildId } : {}),
       });
       toast.info(`Reverted ${displayName} from Engaged back to the active queue.`);
-      await onRefresh();
+      if (!scopedGuildId || getActiveGuildId() === scopedGuildId) {
+        await onRefresh();
+      }
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -123,14 +138,16 @@ export default function WelcomeQueueTab({
   };
 
   const handleEngage = async (item) => {
+    const capturedGuildId = selectedGuildId || user?.guild_id || null;
     try {
       setBusyUserId(item.user_id);
       await apiFetch(`/api/welcome-wagon/queue/${encodeURIComponent(item.user_id)}/engage`, {
         method: 'POST',
+        ...(capturedGuildId ? { guildId: capturedGuildId } : {}),
       });
       toast.success(`Marked ${item.display_name} as engaged.`, 8500, {
         label: 'Undo',
-        onClick: () => handleRevertEngaged(item.user_id, item.display_name),
+        onClick: () => handleRevertEngaged(item.user_id, item.display_name, capturedGuildId),
       });
       await onRefresh();
     } catch (err) {
@@ -292,7 +309,7 @@ export default function WelcomeQueueTab({
                         </span>
                         {item.approved_at && (
                           <span>
-                            Approved <TimeDisplay iso={item.approved_at} />
+                            Approved <TimeDisplay value={item.approved_at} />
                           </span>
                         )}
                         {item.claimed_by_name && (
@@ -465,18 +482,21 @@ export default function WelcomeQueueTab({
       {/* Escalate Modal */}
       {escalateTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-[2px]"
           style={{ backgroundColor: 'var(--scrim)' }}
           role="dialog"
           aria-modal="true"
-          aria-label="Escalate newcomer to moderators"
+          aria-labelledby="escalate-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeEscalateModal();
+          }}
         >
           <form
             onSubmit={handleConfirmEscalate}
             className="wlm-popover w-full max-w-md rounded-2xl p-6 space-y-4"
           >
             <div>
-              <h3 className="font-display text-base font-bold text-ink">
+              <h3 id="escalate-modal-title" className="font-display text-base font-bold text-ink">
                 Escalate {escalateTarget.display_name} to Moderators
               </h3>
               <p className="text-xs text-ink-muted mt-1 leading-relaxed">
@@ -502,17 +522,18 @@ export default function WelcomeQueueTab({
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setEscalateTarget(null)}
-                className="px-3.5 py-2 rounded-xl text-xs font-semibold text-ink-secondary hover:bg-hover"
+                disabled={escalateBusy}
+                onClick={closeEscalateModal}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold text-ink-secondary hover:bg-hover disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={busyUserId === escalateTarget.user_id || !escalateReason.trim()}
-                className="wlm-pressable px-4 py-2 rounded-xl text-xs font-semibold bg-clay-fill text-white hover:opacity-90 disabled:opacity-50"
+                disabled={escalateBusy || !escalateReason.trim()}
+                className="wlm-pressable px-4 py-2 rounded-xl text-xs font-semibold bg-clay-fill text-on-accent hover:opacity-90 disabled:opacity-50"
               >
-                Send Escalation
+                {escalateBusy ? 'Sending...' : 'Send Escalation'}
               </button>
             </div>
           </form>
