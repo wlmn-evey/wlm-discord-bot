@@ -1,9 +1,9 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, Member};
+use serenity::{Color, CreateAllowedMentions, Member};
 
 use crate::bot::busy::send_ephemeral_with_share;
 use crate::bot::levels::format_with_commas;
-use crate::bot::ui::{button_row, container, divider, section_thumb, text};
+use crate::bot::ui::{button_row, container, divider, section_thumb, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::tomato::BASIL_BUFF_MAX_CHARGES;
@@ -45,10 +45,37 @@ pub async fn tomatostats(
         },
     };
 
+    let is_self = uid == ctx.author().id.get();
     let state = ctx.data();
     let gcfg = state.guild_config(gid).await;
     let scope_key = gcfg.tomato_scope_key.as_str();
+    let privacy_restricted = state
+        .is_privacy_restricted(gid, uid, "game_participation")
+        .await;
+    if !is_self && privacy_restricted {
+        let card = container(
+            Color::RED,
+            vec![text(format!(
+                "## 🍅 {display_name}'s Tomato Stats\nTomato Game stats aren't available for this member."
+            ))],
+        );
+        send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
     let stats_opt = db::tomato::get_stats(&state.pool, scope_key, uid).await?;
+    let is_opted_out = privacy_restricted || stats_opt.as_ref().is_some_and(|s| s.opted_out);
+    if !is_self && is_opted_out {
+        let card = container(
+            Color::RED,
+            vec![text(format!(
+                "## 🍅 {display_name}'s Tomato Stats\nTomato Game stats aren't available for this member."
+            ))],
+        );
+        send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
     let inv = db::tomato::get_inventory(&state.pool, scope_key, uid).await?;
     let total_items: i64 = inv.iter().map(|i| i.quantity).sum();
 
@@ -74,7 +101,7 @@ pub async fn tomatostats(
         next_ms,
     ) = match stats_opt {
         Some(ref s) => {
-            let mode_badge = if s.opted_out {
+            let mode_badge = if is_opted_out {
                 " · 🛡️ *Opted Out*"
             } else if s.basil_only {
                 " · 🌿 *Basil-Only Cozy Mode*"
@@ -145,12 +172,7 @@ pub async fn tomatostats(
         .map(|ms| format!("{:.2}s", ms as f64 / 1000.0))
         .unwrap_or_else(|| "—".to_string());
 
-    let is_self = uid == ctx.author().id.get();
     let is_basil_only = stats_opt.as_ref().is_some_and(|s| s.basil_only);
-    let is_opted_out = stats_opt.as_ref().is_some_and(|s| s.opted_out)
-        || state
-            .is_privacy_restricted(gid, uid, "game_participation")
-            .await;
     let now = chrono::Utc::now();
     let splatted_until_unix = db::tomato::get_user_splatted_until(&state.pool, gid, uid)
         .await
@@ -225,27 +247,41 @@ pub async fn tomatostats(
         None => format!("-# 💬 {milestone_str}"),
     };
 
-    send_ephemeral_with_share(ctx, "Share in Chat", |share_btn, shared_by| {
-        let mut children = vec![
-            section_thumb(
-                header_lines.clone(),
-                avatar.clone(),
-                Some("Player avatar".into()),
-            ),
-            divider(),
-            text(stats_body.clone()),
-            divider(),
-            text(match shared_by {
-                Some(who) => format!("{base_footer}\n{who}"),
-                None => base_footer.clone(),
-            }),
-        ];
-        if let Some(btn) = share_btn {
-            children.push(divider());
-            children.push(button_row(vec![btn]));
-        }
-        vec![container(Color::RED, children)]
-    })
-    .await?;
+    if is_opted_out {
+        let card = container(
+            Color::RED,
+            vec![
+                section_thumb(header_lines, avatar, Some("Player avatar".into())),
+                divider(),
+                text(stats_body),
+                divider(),
+                text(base_footer),
+            ],
+        );
+        send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+    } else {
+        send_ephemeral_with_share(ctx, "Share in Chat", |share_btn, shared_by| {
+            let mut children = vec![
+                section_thumb(
+                    header_lines.clone(),
+                    avatar.clone(),
+                    Some("Player avatar".into()),
+                ),
+                divider(),
+                text(stats_body.clone()),
+                divider(),
+                text(match shared_by {
+                    Some(who) => format!("{base_footer}\n{who}"),
+                    None => base_footer.clone(),
+                }),
+            ];
+            if let Some(btn) = share_btn {
+                children.push(divider());
+                children.push(button_row(vec![btn]));
+            }
+            vec![container(Color::RED, children)]
+        })
+        .await?;
+    }
     Ok(())
 }

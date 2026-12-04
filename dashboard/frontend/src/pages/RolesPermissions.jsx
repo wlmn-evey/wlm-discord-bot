@@ -63,10 +63,40 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     [onDirtyChange]
   );
 
+  const applyTabSwitch = useCallback(
+    (tab) => {
+      setActiveTab(tab);
+      if (tab !== 'user' && searchParams.has('user')) {
+        const next = new URLSearchParams(searchParams);
+        next.delete('user');
+        setSearchParams(next, { replace: true });
+      }
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const guardTabAction = useCallback(
+    (targetTab, afterSwitch, meta = null) => {
+      if (activeTab === 'priorities' && targetTab !== 'priorities' && rolesDirty) {
+        setPendingTabAction({ targetTab, afterSwitch, ...meta });
+        return;
+      }
+      afterSwitch?.();
+      applyTabSwitch(targetTab);
+    },
+    [activeTab, rolesDirty, applyTabSwitch]
+  );
+
+  const guardTabActionRef = useRef(guardTabAction);
+  useEffect(() => {
+    guardTabActionRef.current = guardTabAction;
+  }, [guardTabAction]);
+
   useEffect(() => {
     if (urlUserId) {
-      setDebugUserId(urlUserId);
-      setActiveTab('user');
+      guardTabActionRef.current('user', () => setDebugUserId(urlUserId), {
+        clearUserParamOnCancel: true,
+      });
     }
   }, [urlUserId]);
 
@@ -190,24 +220,6 @@ export default function RolesPermissions({ user, onDirtyChange }) {
       toast.error(e.message || 'Could not reset channel overwrite.');
       throw e;
     }
-  };
-
-  const applyTabSwitch = (tab) => {
-    setActiveTab(tab);
-    if (tab !== 'user' && searchParams.has('user')) {
-      const next = new URLSearchParams(searchParams);
-      next.delete('user');
-      setSearchParams(next, { replace: true });
-    }
-  };
-
-  const guardTabAction = (targetTab, afterSwitch) => {
-    if (activeTab === 'priorities' && targetTab !== 'priorities' && rolesDirty) {
-      setPendingTabAction({ targetTab, afterSwitch });
-      return;
-    }
-    afterSwitch?.();
-    applyTabSwitch(targetTab);
   };
 
   const handleSwitchTab = (tab) => {
@@ -538,7 +550,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               actorCanEdit={Boolean(data.actor_can_edit)}
               onApplyFixAction={handleApplyFixAction}
               onInspectInCascade={handleInspectInCascade}
-              onOpenPriorities={() => setActiveTab('priorities')}
+              onOpenPriorities={() => handleSwitchTab('priorities')}
             />
           )}
 
@@ -627,7 +639,15 @@ export default function RolesPermissions({ user, onDirtyChange }) {
           next?.afterSwitch?.();
           if (next?.targetTab) applyTabSwitch(next.targetTab);
         }}
-        onCancel={() => setPendingTabAction(null)}
+        onCancel={() => {
+          const cancelled = pendingTabAction;
+          setPendingTabAction(null);
+          if (cancelled?.clearUserParamOnCancel && searchParams.has('user')) {
+            const next = new URLSearchParams(searchParams);
+            next.delete('user');
+            setSearchParams(next, { replace: true });
+          }
+        }}
       />
     </PageGuideLayout>
   );

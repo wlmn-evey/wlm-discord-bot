@@ -63,6 +63,7 @@ struct XpBoardControls<'a> {
 async fn render_xp_leaderboard<'a>(
     pool: &sqlx::PgPool,
     guild_id: GuildId,
+    privacy_scope_key: &str,
     caller_uid: u64,
     member_names: &HashMap<i64, String>,
     window: XpLeaderboardWindow,
@@ -72,19 +73,38 @@ async fn render_xp_leaderboard<'a>(
 ) -> Result<XpBoardState<'a>, BotError> {
     let now = Utc::now();
     let per_page = 10i64;
-    let total_ranked =
-        db::xp_ledger::count_ranked_users_window(pool, guild_id.get(), window, now).await?;
+    let total_ranked = db::xp_ledger::count_public_ranked_users_window(
+        pool,
+        guild_id.get(),
+        privacy_scope_key,
+        window,
+        now,
+    )
+    .await?;
     let total_pages = ((total_ranked + per_page - 1) / per_page).max(1);
     let current_page = page.clamp(1, total_pages);
     let offset = current_page.saturating_sub(1).saturating_mul(per_page);
 
-    let entries =
-        db::xp_ledger::get_leaderboard_window(pool, guild_id.get(), window, per_page, offset, now)
-            .await?;
-    let caller_rank =
-        db::xp_ledger::get_user_rank_window(pool, caller_uid, guild_id.get(), window, now)
-            .await?
-            .map(|(r, _)| r);
+    let entries = db::xp_ledger::get_public_leaderboard_window(
+        pool,
+        guild_id.get(),
+        privacy_scope_key,
+        window,
+        per_page,
+        offset,
+        now,
+    )
+    .await?;
+    let caller_rank = db::xp_ledger::get_public_user_rank_window(
+        pool,
+        caller_uid,
+        guild_id.get(),
+        privacy_scope_key,
+        window,
+        now,
+    )
+    .await?
+    .map(|(r, _)| r);
 
     let body = if entries.is_empty() {
         if current_page == 1 {
@@ -294,11 +314,14 @@ pub async fn leaderboard(
     let share_id = format!("xplb_share_{inv_id}");
 
     let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let privacy_scope_key = gcfg.privacy_scope_key.as_str();
     let caller_id = ctx.author().id;
     let mut shared = false;
     let initial = render_xp_leaderboard(
         &state.pool,
         guild_id,
+        privacy_scope_key,
         caller_id.get(),
         &member_names,
         active_window,
@@ -362,6 +385,7 @@ pub async fn leaderboard(
                 render_xp_leaderboard(
                     &state.pool,
                     guild_id,
+                    privacy_scope_key,
                     caller_id.get(),
                     &member_names,
                     active_window,
@@ -373,6 +397,7 @@ pub async fn leaderboard(
                 render_xp_leaderboard(
                     &state.pool,
                     guild_id,
+                    privacy_scope_key,
                     caller_id.get(),
                     &member_names,
                     active_window,
@@ -432,6 +457,7 @@ pub async fn leaderboard(
         match render_xp_leaderboard(
             &state.pool,
             guild_id,
+            privacy_scope_key,
             caller_id.get(),
             &member_names,
             active_window,
@@ -482,6 +508,7 @@ pub async fn leaderboard(
     if let Ok(final_board) = render_xp_leaderboard(
         &state.pool,
         guild_id,
+        privacy_scope_key,
         caller_id.get(),
         &member_names,
         active_window,

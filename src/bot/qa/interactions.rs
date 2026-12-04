@@ -1784,17 +1784,17 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                 let tags = qa::list_tags_for_question(&state.pool, gid, updated.id)
                     .await
                     .unwrap_or_default();
+                if updated.forum_thread_id.is_some() {
+                    let _ = sync_question_forum_post(
+                        &ctx.http,
+                        Some(&ctx.cache),
+                        &state.pool,
+                        gid,
+                        updated.id,
+                    )
+                    .await;
+                }
                 if returned_to_pending {
-                    if updated.forum_thread_id.is_some() {
-                        let _ = sync_question_forum_post(
-                            &ctx.http,
-                            Some(&ctx.cache),
-                            &state.pool,
-                            gid,
-                            updated.id,
-                        )
-                        .await;
-                    }
                     post_question_mod_alert(
                         &ctx.http,
                         Some(&ctx.cache),
@@ -1873,6 +1873,16 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
                     let tags = qa::list_tags_for_question(&state.pool, gid, qid)
                         .await
                         .unwrap_or_default();
+                    if updated.forum_thread_id.is_some() {
+                        let _ = sync_question_forum_post(
+                            &ctx.http,
+                            Some(&ctx.cache),
+                            &state.pool,
+                            gid,
+                            updated.id,
+                        )
+                        .await;
+                    }
                     sync_question_mod_alert(
                         &ctx.http,
                         Some(&ctx.cache),

@@ -30,10 +30,35 @@ use super::pronouns::{
     strip_existing_pronouns,
 };
 use super::{
-    ApprovalInFlightGuard, BTN_CUSTOM, BTN_HE_HIM, BTN_SHE_HER, BTN_SHE_THEY, BTN_THEY_THEM,
-    CHECKBOX_PRONOUNS, INPUT_PREFERRED_NAME, INPUT_PRONOUNS, MODAL_CUSTOM, RADIO_PRONOUNS,
-    RADIO_PRONOUNS_CUSTOM, approve_member,
+    ApprovalInFlightGuard, ApprovalPolicy, BTN_CUSTOM, BTN_HE_HIM, BTN_SHE_HER, BTN_SHE_THEY,
+    BTN_THEY_THEM, CHECKBOX_PRONOUNS, INPUT_PREFERRED_NAME, INPUT_PRONOUNS, MODAL_CUSTOM,
+    RADIO_PRONOUNS, RADIO_PRONOUNS_CUSTOM, approve_member_with_handle_policy,
 };
+
+/// Pure decision helper for `on_member_update` auto-approval eligibility.
+/// Returns `Some(ApprovalPolicy)` when the member update should proceed to pronoun-policy check
+/// and auto-approval, or `None` when auto-approval must be skipped.
+pub fn evaluate_member_update_auto_approve_policy(
+    completed_screening: bool,
+    before_nick_unchanged: bool,
+    has_restricted_role: bool,
+    has_unapproved_role: bool,
+    after_roles_empty: bool,
+) -> Option<ApprovalPolicy> {
+    if !completed_screening && before_nick_unchanged {
+        return None;
+    }
+    if has_restricted_role {
+        return None;
+    }
+    if has_unapproved_role || after_roles_empty {
+        return Some(ApprovalPolicy::Standard);
+    }
+    if completed_screening {
+        return Some(ApprovalPolicy::AllowOnboardingRoles);
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OnboardOutcome {
@@ -363,9 +388,8 @@ pub async fn on_member_update(
         return;
     }
 
-    if let Some(prev) = before
-        && prev.nick == after.nick
-    {
+    let before_nick_unchanged = before.is_some_and(|prev| prev.nick == after.nick);
+    if !completed_screening && before_nick_unchanged {
         return;
     }
 
@@ -377,14 +401,20 @@ pub async fn on_member_update(
         return;
     }
 
-    // Never auto-approve quarantined/restricted accounts or accounts with non-onboarding roles.
-    if super::member_has_restricted_role(&ctx.cache, after.guild_id, &after.roles) {
-        return;
-    }
+    // Never auto-approve quarantined/restricted accounts or accounts with non-onboarding roles
+    // (unless they just completed Membership Screening with Discord Server Onboarding roles).
+    let has_restricted =
+        super::member_has_restricted_role(&ctx.cache, after.guild_id, &after.roles);
     let has_unapproved = unapproved_role.is_some_and(|u| after.roles.contains(&u));
-    if !has_unapproved && !after.roles.is_empty() {
+    let Some(approval_policy) = evaluate_member_update_auto_approve_policy(
+        completed_screening,
+        before_nick_unchanged,
+        has_restricted,
+        has_unapproved,
+        after.roles.is_empty(),
+    ) else {
         return;
-    }
+    };
 
     let (re, _) = resolve_pronoun_config(state, after.guild_id).await;
     let display = after.nick.as_deref().or(after.user.global_name.as_deref());
@@ -392,12 +422,15 @@ pub async fn on_member_update(
         && matches_pronoun_policy(name, &re)
     {
         info!(user = %after.display_name(), "Member nickname matches pronouns; approving");
-        if let Err(err) = approve_member(
-            ctx,
+        if let Err(err) = approve_member_with_handle_policy(
+            &ctx.http,
+            &ctx.cache,
             after.guild_id,
             after.user.id,
             &after.roles,
             None,
+            None,
+            approval_policy,
             state,
         )
         .await

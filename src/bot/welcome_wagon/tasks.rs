@@ -4,7 +4,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{ChannelId, Color, CreateAllowedMentions, GuildId, RoleId, UserId};
 use tracing::{error, info, warn};
 
-use crate::bot::moderation::{check_member_hierarchy_in_guild, member_is_staff_moderator};
+use crate::bot::moderation::check_member_hierarchy_in_guild;
 use crate::bot::ui::{
     button_row, container, divider, safe_v2_text, text, unicode_emoji, v2_channel_message,
 };
@@ -13,8 +13,8 @@ use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
+use super::chunk_lines;
 use super::newmembers_actions::BTN_WW_SUGGEST_QUICK_GRAD;
-use super::{chunk_lines, member_has_welcome_wagon_permission_with_config};
 
 const JOB_SUGGEST_GRADUATES: &str = "suggest_graduates";
 
@@ -396,16 +396,18 @@ async fn process_graduation_queue_once(
         let safety_check: Option<(bool, bool, bool, Option<&'static str>)> =
             cache.guild(guild_id).map(|guild| {
                 let target_is_owner = member.user.id == guild.owner_id;
-                let target_is_staff =
-                    member_is_staff_moderator(cache, guild_id, &member, state, gcfg)
-                        || member
-                            .roles
-                            .iter()
-                            .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get()))
-                        || member_has_welcome_wagon_permission_with_config(
-                            cache, guild_id, &member, state, gcfg,
-                        )
-                        || guild.member_permissions(&member).administrator();
+                let target_perms = guild.member_permissions(&member);
+                let target_is_staff = state.config.bot_owner_ids.contains(&member.user.id.get())
+                    || target_is_owner
+                    || target_perms.administrator()
+                    || target_perms.contains(serenity::Permissions::MODERATE_MEMBERS)
+                    || member
+                        .roles
+                        .iter()
+                        .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get()))
+                    || gcfg
+                        .welcome_wagon_role_id
+                        .is_some_and(|role_id| member.roles.contains(&RoleId::new(role_id)));
                 let requester_is_admin = req_uid.is_some_and(|actor_raw| {
                     state.config.bot_owner_ids.contains(&actor_raw)
                         || actor_raw == guild.owner_id.get()

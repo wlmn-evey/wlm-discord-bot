@@ -124,6 +124,7 @@ fn spawn_signal_handler(shutdown: CancellationToken) {
         let ctrl_c = async {
             if let Err(err) = tokio::signal::ctrl_c().await {
                 error!(error = %err, "Failed to install Ctrl+C handler");
+                std::future::pending::<()>().await;
             }
         };
 

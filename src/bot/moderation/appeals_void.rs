@@ -8,7 +8,7 @@ use tracing::{info, warn};
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
-use crate::db::moderation_cases::{self, APPEAL_WINDOW_HOURS, ModCaseError};
+use crate::db::moderation_cases::{self, APPEAL_WINDOW_HOURS, ModCaseError, ReversalEligibility};
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 use crate::state::AppState;
 
@@ -43,8 +43,15 @@ fn friendly_case_error(err: ModCaseError) -> String {
     }
 }
 
+fn parse_audit_reason_id(prefix: &str, audit_reason: &str) -> Option<i64> {
+    let rest = audit_reason.strip_prefix(prefix)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().ok()
+}
+
 /// Best-effort reversal of an active Discord penalty (`ban`/`tempban` -> unban, `timeout` -> enable communication)
-/// for a voided case or overturned appeal.
+/// for a voided case or overturned appeal. Verifies active-case eligibility so voiding an older
+/// case never unbans or untimeouts a newer active penalty.
 pub async fn reverse_case_discord_action(
     http: &serenity::Http,
     state: &AppState,
@@ -53,32 +60,112 @@ pub async fn reverse_case_discord_action(
     target_user_id: u64,
     audit_reason: &str,
 ) -> String {
+    if !matches!(action, "ban" | "tempban" | "timeout") {
+        return "No active Discord penalty to reverse".to_string();
+    }
+
+    let resolved_case_id = if let Some(cid) = parse_audit_reason_id("Case #", audit_reason) {
+        Some(cid)
+    } else if let Some(appeal_id) = parse_audit_reason_id("Appeal #", audit_reason) {
+        match moderation_cases::get_appeal(&state.pool, guild_id.get(), appeal_id).await {
+            Ok(Some(appeal)) => Some(appeal.case_id),
+            Ok(None) => None,
+            Err(err) => {
+                warn!(
+                    guild_id = guild_id.get(),
+                    appeal_id,
+                    error = %err,
+                    "Failed to resolve case ID for appeal reversal; failing closed"
+                );
+                return "Skipped Discord reversal: couldn't verify active case state".to_string();
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some(case_id) = resolved_case_id else {
+        return "Skipped Discord reversal: could not identify case ID for active-case verification"
+            .to_string();
+    };
+
+    reverse_case_discord_action_for_case(
+        http,
+        state,
+        guild_id,
+        case_id,
+        action,
+        target_user_id,
+        audit_reason,
+    )
+    .await
+}
+
+/// Case-aware reversal of an active Discord penalty (`ban`/`tempban` -> unban, `timeout` -> enable communication).
+/// Only reverses when `case_id` is the target's latest non-voided ban/timeout (and matches the
+/// active `temp_bans.case_id` for `tempban`); otherwise skips Discord reversal and explains why.
+pub async fn reverse_case_discord_action_for_case(
+    http: &serenity::Http,
+    state: &AppState,
+    guild_id: GuildId,
+    case_id: i64,
+    action: &str,
+    target_user_id: u64,
+    audit_reason: &str,
+) -> String {
+    let active_temp_ban_id = match moderation_cases::check_case_reversal_eligibility(
+        &state.pool,
+        guild_id.get(),
+        case_id,
+        action,
+        target_user_id,
+    )
+    .await
+    {
+        Ok(ReversalEligibility::Allowed { active_temp_ban_id }) => active_temp_ban_id,
+        Ok(ReversalEligibility::Skip(reason)) => return reason,
+        Err(err) => {
+            warn!(
+                guild_id = guild_id.get(),
+                case_id,
+                user_id = target_user_id,
+                error = %err,
+                "Failed to verify active case eligibility before Discord reversal; failing closed"
+            );
+            return "Skipped Discord reversal: couldn't verify active case state".to_string();
+        }
+    };
+
     let target = UserId::new(target_user_id);
     match action {
         "ban" | "tempban" => {
             mark_bot_ban_event(state, guild_id.get(), target_user_id, false);
             match http.remove_ban(guild_id, target, Some(audit_reason)).await {
                 Ok(()) => {
-                    let _ = moderation_cases::mark_temp_ban_lifted(
-                        &state.pool,
-                        guild_id.get(),
-                        target_user_id,
-                        audit_reason,
-                    )
-                    .await;
+                    if let Some(tb_id) = active_temp_ban_id {
+                        let _ = moderation_cases::mark_temp_ban_lifted_by_id(
+                            &state.pool,
+                            guild_id.get(),
+                            tb_id,
+                            audit_reason,
+                        )
+                        .await;
+                    }
                     "Unbanned in Discord".to_string()
                 }
                 Err(serenity::Error::Http(ref e))
                     if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
                 {
                     clear_bot_ban_event(state, guild_id.get(), target_user_id, false);
-                    let _ = moderation_cases::mark_temp_ban_lifted(
-                        &state.pool,
-                        guild_id.get(),
-                        target_user_id,
-                        audit_reason,
-                    )
-                    .await;
+                    if let Some(tb_id) = active_temp_ban_id {
+                        let _ = moderation_cases::mark_temp_ban_lifted_by_id(
+                            &state.pool,
+                            guild_id.get(),
+                            tb_id,
+                            audit_reason,
+                        )
+                        .await;
+                    }
                     "User was already unbanned in Discord".to_string()
                 }
                 Err(err) => {
@@ -417,31 +504,103 @@ pub async fn modundo(
             .target_user_id
             .and_then(from_db_id)
             .map(|n| n.get())
-            && let Ok(target_member) = guild_id.member(ctx.http(), UserId::new(target_uid)).await
-            && let Err(msg) = check_hierarchy(ctx, guild_id, &target_member).await
         {
-            ctx.say(format!("🚫 {msg}")).await?;
-            return Ok(());
+            match guild_id.member(ctx.http(), UserId::new(target_uid)).await {
+                Ok(target_member) => {
+                    if let Err(msg) = check_hierarchy(ctx, guild_id, &target_member).await {
+                        ctx.say(format!("🚫 {msg}")).await?;
+                        return Ok(());
+                    }
+                }
+                Err(serenity::Error::Http(ref http_err))
+                    if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                {
+                    // Target member genuinely left the server (HTTP 404).
+                }
+                Err(err) => {
+                    warn!(
+                        guild_id = guild_id.get(),
+                        case_id,
+                        target_uid,
+                        error = %err,
+                        "Failed to fetch target member during /modundo hierarchy check; failing closed"
+                    );
+                    ctx.say(
+                        "⚠️ Couldn't verify the target member's current server roles right now. Try again in a moment.",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
         }
 
         // Require Administrator or strictly higher role than the issuing moderator when voiding another staff member's case.
         if existing.moderator_id > 0 && existing.moderator_id != actor_id as i64 {
-            let mod_rank_check = ctx.cache().guild(guild_id).map(|g| {
+            let cached_info = ctx.cache().guild(guild_id).map(|g| {
                 let actor_is_admin = g.member_permissions(actor_m).administrator();
-                if existing.moderator_id == g.owner_id.get() as i64 {
-                    return Err(
-                        "Only the server owner can void a moderation case issued by the server owner.",
-                    );
-                }
-                if let Some(orig_uid) = from_db_id(existing.moderator_id)
-                    && let Some(orig_member) = g.members.get(&UserId::new(orig_uid.get()))
-                {
-                    if g.member_permissions(orig_member).administrator() && !actor_is_admin {
-                        return Err(
-                            "Server Administrator permissions are required to void a case issued by an Administrator.",
-                        );
-                    }
-                    if !actor_is_admin {
+                let orig_is_owner = existing.moderator_id == g.owner_id.get() as i64;
+                let cached_orig = from_db_id(existing.moderator_id)
+                    .and_then(|uid| g.members.get(&UserId::new(uid.get())).cloned());
+                (actor_is_admin, orig_is_owner, cached_orig)
+            });
+            let Some((actor_is_admin, orig_is_owner, cached_orig)) = cached_info else {
+                ctx.say("⚠️ Server role cache is temporarily unavailable. Try again in a moment.")
+                    .await?;
+                return Ok(());
+            };
+            if orig_is_owner {
+                ctx.say(
+                    "🚫 Only the server owner can void a moderation case issued by the server owner.",
+                )
+                .await?;
+                return Ok(());
+            }
+            if !actor_is_admin {
+                let Some(orig_uid) = from_db_id(existing.moderator_id) else {
+                    ctx.say(
+                        "⚠️ Couldn't verify the issuing moderator's role hierarchy. Ask an Administrator to review this case.",
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                let orig_member_opt = match cached_orig {
+                    Some(m) => Some(m),
+                    None => match guild_id
+                        .member(ctx.http(), UserId::new(orig_uid.get()))
+                        .await
+                    {
+                        Ok(m) => Some(m),
+                        Err(serenity::Error::Http(ref http_err))
+                            if http_err.status_code()
+                                == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                        {
+                            // Issuing moderator genuinely left the server (HTTP 404).
+                            None
+                        }
+                        Err(err) => {
+                            warn!(
+                                guild_id = guild_id.get(),
+                                case_id,
+                                orig_mod_id = orig_uid.get(),
+                                error = %err,
+                                "Failed to fetch issuing moderator via REST during /modundo hierarchy check; failing closed"
+                            );
+                            ctx.say(
+                                "⚠️ Couldn't verify the issuing moderator's current server roles right now. Try again in a moment.",
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    },
+                };
+
+                if let Some(ref orig_member) = orig_member_opt {
+                    let mod_rank_check = ctx.cache().guild(guild_id).map(|g| {
+                        if g.member_permissions(orig_member).administrator() {
+                            return Err(
+                                "Server Administrator permissions are required to void a case issued by an Administrator.",
+                            );
+                        }
                         let actor_rank = top_role_rank(&g, &actor_m.roles);
                         let orig_rank = top_role_rank(&g, &orig_member.roles);
                         if actor_rank <= orig_rank {
@@ -449,22 +608,22 @@ pub async fn modundo(
                                 "Only an Administrator or a moderator with a higher role than the issuing moderator can void this case.",
                             );
                         }
+                        Ok(())
+                    });
+                    match mod_rank_check {
+                        Some(Ok(())) => {}
+                        Some(Err(msg)) => {
+                            ctx.say(format!("🚫 {msg}")).await?;
+                            return Ok(());
+                        }
+                        None => {
+                            ctx.say(
+                                "⚠️ Server role cache is temporarily unavailable. Try again in a moment.",
+                            )
+                            .await?;
+                            return Ok(());
+                        }
                     }
-                }
-                Ok(())
-            });
-            match mod_rank_check {
-                Some(Ok(())) => {}
-                Some(Err(msg)) => {
-                    ctx.say(format!("🚫 {msg}")).await?;
-                    return Ok(());
-                }
-                None => {
-                    ctx.say(
-                        "⚠️ Server role cache is temporarily unavailable. Try again in a moment.",
-                    )
-                    .await?;
-                    return Ok(());
                 }
             }
         }
@@ -522,10 +681,11 @@ pub async fn modundo(
     let reversal_status = if !should_reverse {
         "Skipped (`reverse: false`)".to_string()
     } else if let Some(target_uid) = target_uid_opt {
-        reverse_case_discord_action(
+        reverse_case_discord_action_for_case(
             ctx.http(),
             &state,
             guild_id,
+            case_id,
             &voided.action,
             target_uid,
             &format!("Case #{case_id} voided by staff: {reason}"),

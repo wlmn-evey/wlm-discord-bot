@@ -6,7 +6,9 @@ use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
-use crate::api::auth::{AdminAuth, ApiError, MemberAuth, RequiredGuild, SESSION_COOKIE_NAME};
+use crate::api::auth::{
+    AdminAuth, ApiError, MemberAuth, RequiredGuild, ResolvedGuild, SESSION_COOKIE_NAME,
+};
 use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
 use crate::bot::donations::{
     revoke_supporter_role_across_participating_guilds, revoke_supporter_role_and_notify,
@@ -214,7 +216,9 @@ pub struct PublicDsrSchemaResponse {
     pub opt_out_persistence_notice: &'static str,
 }
 
-pub async fn get_public_dsr_schema() -> Json<PublicDsrSchemaResponse> {
+pub async fn get_public_dsr_schema(
+    _guild: ResolvedGuild,
+) -> Result<Json<PublicDsrSchemaResponse>, ApiError> {
     let request_types = DSR_TYPE_METADATA
         .iter()
         .map(|&(value, label, description)| PublicDsrTypeOptionDto {
@@ -223,13 +227,13 @@ pub async fn get_public_dsr_schema() -> Json<PublicDsrSchemaResponse> {
             description,
         })
         .collect();
-    Json(PublicDsrSchemaResponse {
+    Ok(Json(PublicDsrSchemaResponse {
         title: "Submit a Data Rights Request",
         intro: "Use this form to ask for a copy of your data, request deletion, correct something we have wrong, or pause how we use your data — no login required.",
         response_window_days: 30,
         request_types,
         opt_out_persistence_notice: OPT_OUT_PERSISTENCE_NOTICE,
-    })
+    }))
 }
 
 #[derive(Debug, Deserialize)]

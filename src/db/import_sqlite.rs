@@ -97,7 +97,7 @@ async fn pg_table_columns(
     table: &str,
 ) -> anyhow::Result<HashSet<String>> {
     let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1",
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
     )
     .bind(table)
     .fetch_all(&mut **tx)
@@ -180,6 +180,11 @@ pub async fn import_sqlite_into_postgres(
         .context("failed registering imported legacy guild")?;
     }
 
+    // `qa_questions.accepted_answer_id` references `qa_answers(id)` while `qa_answers.question_id`
+    // references `qa_questions(id)`. Break the cycle by inserting `qa_questions` with NULL
+    // `accepted_answer_id` and backfilling inside the same transaction right after `qa_answers`.
+    let mut deferred_qa_accepted_answers: Vec<(i64, i64)> = Vec::new();
+
     for &(table, has_serial_id) in IMPORT_TABLES {
         if !existing_sqlite_tables.contains(table) {
             continue;
@@ -231,12 +236,27 @@ pub async fn import_sqlite_into_postgres(
 
         let mut inserted_for_table = 0u64;
         for row in rows {
+            let mut deferred_qa_id: Option<i64> = None;
+            let mut deferred_accepted_answer_id: Option<i64> = None;
+
             let mut qb: sqlx::QueryBuilder<sqlx::Postgres> = sqlx::QueryBuilder::new(format!(
                 "INSERT INTO \"{table}\" ({insert_col_list}) VALUES ("
             ));
             let mut sep = qb.separated(", ");
             for (idx, col_name) in common_cols.iter().enumerate() {
                 let raw = row.try_get_raw(idx)?;
+                if table == "qa_questions" && col_name == "accepted_answer_id" {
+                    if !raw.is_null() {
+                        let answer_id: i64 = row.try_get(idx)?;
+                        deferred_accepted_answer_id = Some(answer_id);
+                    }
+                    sep.push_bind(Option::<i64>::None);
+                    continue;
+                }
+                if table == "qa_questions" && col_name == "id" && !raw.is_null() {
+                    let question_id: i64 = row.try_get(idx)?;
+                    deferred_qa_id = Some(question_id);
+                }
                 if raw.is_null() {
                     if is_boolean_col(table, col_name) {
                         sep.push_bind(Option::<bool>::None);
@@ -285,6 +305,12 @@ pub async fn import_sqlite_into_postgres(
                 .execute(&mut *pg_tx)
                 .await
                 .with_context(|| format!("failed inserting row into PostgreSQL `{table}`"))?;
+            if res.rows_affected() > 0
+                && let (Some(question_id), Some(answer_id)) =
+                    (deferred_qa_id, deferred_accepted_answer_id)
+            {
+                deferred_qa_accepted_answers.push((question_id, answer_id));
+            }
             inserted_for_table += res.rows_affected();
         }
 
@@ -298,6 +324,27 @@ pub async fn import_sqlite_into_postgres(
                 .execute(&mut *pg_tx)
                 .await
                 .with_context(|| format!("failed resetting sequence for `{table}`"))?;
+        }
+
+        if table == "qa_answers" && !deferred_qa_accepted_answers.is_empty() {
+            for &(question_id, answer_id) in &deferred_qa_accepted_answers {
+                sqlx::query(
+                    "UPDATE qa_questions \
+                     SET accepted_answer_id = $2 \
+                     WHERE id = $1 \
+                       AND EXISTS (SELECT 1 FROM qa_answers WHERE id = $2)",
+                )
+                .bind(question_id)
+                .bind(answer_id)
+                .execute(&mut *pg_tx)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed backfilling accepted_answer_id={answer_id} on qa_questions.id={question_id}"
+                    )
+                })?;
+            }
+            deferred_qa_accepted_answers.clear();
         }
 
         summary

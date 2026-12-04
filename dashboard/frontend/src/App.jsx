@@ -53,6 +53,7 @@ import MemberPrivacySettings from './pages/MemberPrivacySettings';
 import MemberAppeals from './pages/MemberAppeals';
 import ConfigError from './components/ConfigError';
 import ConfirmDialog from './components/ConfirmDialog';
+import ErrorBoundary from './components/ErrorBoundary';
 import MemberDossierDrawer from './components/MemberDossierDrawer';
 import { useToast } from './context/ToastContext';
 import { ToastProvider } from './context/ToastProvider';
@@ -61,6 +62,7 @@ import { useGuilds } from './context/GuildContext';
 import { GuildProvider } from './context/GuildProvider';
 import { useGuildMetadata } from './context/GuildMetadataContext';
 import { GuildMetadataProvider } from './context/GuildMetadataProvider';
+import { useDossier } from './context/DossierContext';
 import { DossierProvider } from './context/DossierProvider';
 import { PAGE_TITLES, findNavMeta } from './navigation';
 import { apiFetch, apiUrl, setActiveGuildId, setUnauthorizedHandler } from './api';
@@ -148,9 +150,16 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
           </div>
         )}
         <main id="main-content" className="flex-1 overflow-y-auto">
-          <div key={location.pathname} className="wlm-page-enter">
-            {children}
-          </div>
+          <ErrorBoundary
+            key={location.pathname}
+            variant="section"
+            title="This view ran into a snag"
+            description="An unexpected display error occurred in this view. Your session is safe — try again or choose another section from the sidebar."
+          >
+            <div className="wlm-page-enter">
+              {children}
+            </div>
+          </ErrorBoundary>
         </main>
       </div>
       <QuickJumpModal
@@ -174,6 +183,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const [pendingHref, setPendingHref] = useState(null);
   const { guildName } = useGuildMetadata();
   const { connectedGuilds, isBotOwner } = useGuilds();
+  const { target: dossierTarget, closeDossier } = useDossier();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -294,8 +304,14 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
           </div>
         )}
         <main id="main-content" className="flex-1 overflow-y-auto">
-          <div key={location.pathname} className="wlm-page-enter">
-            <Routes>
+          <ErrorBoundary
+            key={location.pathname}
+            variant="section"
+            title="This section ran into a snag"
+            description="An unexpected display error occurred on this page. Your navigation and other tools are unaffected — try again or switch sections."
+          >
+            <div className="wlm-page-enter">
+              <Routes>
               <Route path="/" element={<Dashboard user={effectiveUser} activeGuild={activeGuild} />} />
               <Route path="/members" element={<Members user={effectiveUser} />} />
               <Route
@@ -383,7 +399,11 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
                 path="/configuration"
                 element={
                   isAdmin ? (
-                    <Configuration user={effectiveUser} onDirtyChange={setHasUnsavedConfig} />
+                    <Configuration
+                      user={effectiveUser}
+                      onDirtyChange={setHasUnsavedConfig}
+                      onBeforeNavigate={handleGuardedNavigate}
+                    />
                   ) : (
                     <Navigate to={guildHome} replace />
                   )
@@ -391,10 +411,19 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
               />
               <Route path="*" element={<Navigate to={guildHome} replace />} />
             </Routes>
-          </div>
+            </div>
+          </ErrorBoundary>
         </main>
       </div>
-      <MemberDossierDrawer user={effectiveUser} activeGuild={activeGuild} />
+      <ErrorBoundary
+        resetKey={dossierTarget?.userId || 'closed'}
+        variant="drawer"
+        title="Couldn't display member dossier"
+        description="An unexpected display error occurred while rendering this member's dossier. The rest of your dashboard is unaffected."
+        onReset={closeDossier}
+      >
+        <MemberDossierDrawer user={effectiveUser} activeGuild={activeGuild} />
+      </ErrorBoundary>
       <QuickJumpModal
         open={quickJumpOpen}
         onClose={() => setQuickJumpOpen(false)}
@@ -924,31 +953,38 @@ function AppRouter() {
   const normalizedPath =
     location.pathname.length > 1 ? location.pathname.replace(/\/+$/, '') : location.pathname;
 
-  if (normalizedPath === '/portal') {
-    return <MemberPortal />;
+  const portalElement =
+    normalizedPath === '/portal' ? (
+      <MemberPortal />
+    ) : normalizedPath === '/leaderboard' ? (
+      <PublicLeaderboard />
+    ) : normalizedPath === '/legal/privacy' ? (
+      <PublicPrivacyPolicy />
+    ) : normalizedPath === '/privacy/request' ? (
+      <PublicPrivacyRequest />
+    ) : normalizedPath === '/privacy' ? (
+      <MemberPrivacySettings />
+    ) : normalizedPath === '/profile' ? (
+      <MemberProfile />
+    ) : normalizedPath === '/appeals' ? (
+      <MemberAppeals />
+    ) : normalizedPath === '/donate' ? (
+      <MemberDonateClaim />
+    ) : null;
+
+  if (portalElement) {
+    return (
+      <ErrorBoundary key={location.pathname} variant="page">
+        {portalElement}
+      </ErrorBoundary>
+    );
   }
-  if (normalizedPath === '/leaderboard') {
-    return <PublicLeaderboard />;
-  }
-  if (normalizedPath === '/legal/privacy') {
-    return <PublicPrivacyPolicy />;
-  }
-  if (normalizedPath === '/privacy/request') {
-    return <PublicPrivacyRequest />;
-  }
-  if (normalizedPath === '/privacy') {
-    return <MemberPrivacySettings />;
-  }
-  if (normalizedPath === '/profile') {
-    return <MemberProfile />;
-  }
-  if (normalizedPath === '/appeals') {
-    return <MemberAppeals />;
-  }
-  if (normalizedPath === '/donate') {
-    return <MemberDonateClaim />;
-  }
-  return <AppInner />;
+
+  return (
+    <ErrorBoundary variant="page">
+      <AppInner />
+    </ErrorBoundary>
+  );
 }
 
 function App() {

@@ -6,11 +6,18 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-wlm_bot}
       POSTGRES_USER: ${POSTGRES_USER:-wlm}
-      # Generate a strong hex-only password (e.g. `openssl rand -hex 32`).
+      # Required when running the local `postgres` service (verified at container startup by the
+      # entrypoint below so Managed Cloud PG deploys with `--no-deps wlm-bot` do not fail Compose
+      # interpolation). Generate a strong hex-only password (e.g. `openssl rand -hex 32`).
       # Use hex/alphanumeric characters only — URL-reserved chars (`@`, `/`, `?`, `#`, `:`, `%`)
       # are not URL-encoded when interpolated into DATABASE_URL below.
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a strong hex-only POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    entrypoint:
+      - "sh"
+      - "-ec"
+      - 'if [ -z "$${POSTGRES_PASSWORD:-}" ]; then echo "ERROR: Set a strong hex-only POSTGRES_PASSWORD in .env (e.g. openssl rand -hex 32)" >&2; exit 1; fi; exec docker-entrypoint.sh "$$@"'
+      - "--"
     command:
       - "postgres"
       - "-c"
@@ -41,6 +48,11 @@ services:
       - no-new-privileges:true
     mem_limit: 512m
     pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wlm} -d ${POSTGRES_DB:-wlm_bot}"]
       interval: 10s
@@ -61,8 +73,9 @@ services:
       API_BIND_ADDR: 0.0.0.0:8080
       STATIC_FRONTEND_DIR: /app/dashboard/frontend/dist
       # Override DATABASE_URL in .env to use a managed PostgreSQL provider (Neon/Supabase/RDS)
-      # with TLS (`?sslmode=require`) and start only this service via `docker compose up -d --no-deps wlm-bot`.
-      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-wlm}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-wlm_bot}?sslmode=disable}
+      # with TLS (`?sslmode=require`) and start only this service via
+      # `docker compose up -d --no-deps --build wlm-bot` (no POSTGRES_PASSWORD required).
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-wlm}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-wlm_bot}?sslmode=disable}
       LOG_DIR: /app/data
     networks:
       - default
@@ -82,6 +95,12 @@ services:
       - no-new-privileges:true
     mem_limit: 256m
     pids_limit: 128
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
 networks:
   db-internal:

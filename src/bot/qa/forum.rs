@@ -432,7 +432,8 @@ pub async fn sync_question_forum_post_checked(
             has_thread_changes = true;
         }
 
-        if let Some(fcid) = forum_cid
+        if (question.status == "approved" || question.status == "closed")
+            && let Some(fcid) = forum_cid
             && let Some(applied) =
                 ensure_forum_tags_for_question(http, fcid, &question, &tags).await
         {
@@ -447,8 +448,11 @@ pub async fn sync_question_forum_post_checked(
             }
             has_thread_changes = true;
         } else if question.status == "pending" || question.status == "rejected" {
-            // Lock thread while an edited question awaits moderator re-review.
+            // Lock thread while an edited question awaits moderator re-review, and archive if rejected.
             edit_thread = edit_thread.locked(true);
+            if question.status == "rejected" {
+                edit_thread = edit_thread.archived(true);
+            }
             has_thread_changes = true;
         } else if question.status == "approved" {
             edit_thread = edit_thread.locked(false).archived(false);

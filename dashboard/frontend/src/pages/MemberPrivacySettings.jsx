@@ -55,6 +55,15 @@ export default function MemberPrivacySettings() {
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef(null);
+  const previewAbortRef = useRef(null);
+  const previewSeqRef = useRef(0);
+
+  const cancelPendingPreview = useCallback(() => {
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    previewSeqRef.current += 1;
+    setBusyKey((prev) => (prev === 'erasure:preview' ? null : prev));
+  }, []);
 
   const handleSelectGuild = useCallback(
     (gid, _guild, opts = {}) => {
@@ -62,12 +71,30 @@ export default function MemberPrivacySettings() {
       if (gid) next.set('guild_id', gid);
       else next.delete('guild_id');
       setSearchParams(next, { replace: Boolean(opts.replace) });
-      setErasurePreview(null);
-      setConfirmErasureOpen(false);
-      setErasureDone(null);
+      if (gid !== selectedGuildId) {
+        cancelPendingPreview();
+        setErasurePreview(null);
+        setConfirmErasureOpen(false);
+        setErasureDone(null);
+        setError(null);
+      }
     },
-    [searchParams, setSearchParams]
+    [searchParams, setSearchParams, selectedGuildId, cancelPendingPreview]
   );
+
+  // Reset destructive erasure workflow & abort any in-flight preview whenever
+  // the selected guild changes (including browser Back/Forward) or on unmount.
+  useEffect(() => {
+    cancelPendingPreview();
+    setErasurePreview(null);
+    setConfirmErasureOpen(false);
+    setErasureDone(null);
+    setError(null);
+    return () => {
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+    };
+  }, [selectedGuildId, cancelPendingPreview]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -83,13 +110,14 @@ export default function MemberPrivacySettings() {
   }, []);
 
   const resetSessionState = useCallback(() => {
+    cancelPendingPreview();
     setMember(null);
     setState(null);
     setErasurePreview(null);
     setConfirmErasureOpen(false);
     setErasureDone(null);
     setError(null);
-  }, []);
+  }, [cancelPendingPreview]);
 
   const handleMutationError = useCallback(
     (err, fallback) => {
@@ -244,31 +272,53 @@ export default function MemberPrivacySettings() {
 
   const handlePreviewErasure = async () => {
     if (busyKey) return;
+    const targetGuildId = selectedGuildId;
+    const scope = deleteScope;
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+    const seq = ++previewSeqRef.current;
+
     setBusyKey('erasure:preview');
     try {
       const res = await apiFetch('/api/member/privacy/delete', {
         method: 'POST',
         suppressUnauthorized: true,
-        guildId: selectedGuildId,
-        body: JSON.stringify({ confirm: false, scope: deleteScope }),
+        guildId: targetGuildId,
+        signal: controller.signal,
+        body: JSON.stringify({ confirm: false, scope }),
       });
-      setErasurePreview({ summary: res.summary, scope: deleteScope });
+      if (controller.signal.aborted || seq !== previewSeqRef.current) return;
+      setErasurePreview({ summary: res.summary, scope, guildId: targetGuildId });
     } catch (err) {
+      if (err?.name === 'AbortError' || seq !== previewSeqRef.current) return;
       handleMutationError(err, 'Could not preview deletion.');
     } finally {
-      setBusyKey(null);
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+      }
+      if (seq === previewSeqRef.current) {
+        setBusyKey((prev) => (prev === 'erasure:preview' ? null : prev));
+      }
     }
   };
 
   const handleConfirmErasure = async () => {
     if (busyKey || !erasurePreview) return;
+    if (erasurePreview.guildId !== selectedGuildId) {
+      setErasurePreview(null);
+      setConfirmErasureOpen(false);
+      toast.warning('Selected server changed. Please preview deletion again before confirming.');
+      return;
+    }
+    const targetGuildId = erasurePreview.guildId;
     const scopeToExecute = erasurePreview.scope;
     setBusyKey('erasure:confirm');
     try {
       const res = await apiFetch('/api/member/privacy/delete', {
         method: 'POST',
         suppressUnauthorized: true,
-        guildId: selectedGuildId,
+        guildId: targetGuildId,
         body: JSON.stringify({ confirm: true, scope: scopeToExecute }),
       });
       setErasureDone({ summary: res.summary, scope: scopeToExecute });
@@ -298,8 +348,11 @@ export default function MemberPrivacySettings() {
     }
   };
 
-  const previewSummary = erasurePreview?.summary || null;
-  const previewScope = erasurePreview?.scope || deleteScope;
+  const previewMatchesGuild = Boolean(
+    erasurePreview && erasurePreview.guildId === selectedGuildId
+  );
+  const previewSummary = previewMatchesGuild ? erasurePreview.summary : null;
+  const previewScope = previewMatchesGuild ? erasurePreview.scope : deleteScope;
   const retainedSharedCount = previewSummary
     ? countStepsByActions(previewSummary.steps, ['retained_shared_network'])
     : 0;
@@ -620,6 +673,7 @@ export default function MemberPrivacySettings() {
                           type="button"
                           aria-pressed={deleteScope === 'guild'}
                           onClick={() => {
+                            cancelPendingPreview();
                             setDeleteScope('guild');
                             setErasurePreview(null);
                             setConfirmErasureOpen(false);
@@ -636,6 +690,7 @@ export default function MemberPrivacySettings() {
                           type="button"
                           aria-pressed={deleteScope === 'all'}
                           onClick={() => {
+                            cancelPendingPreview();
                             setDeleteScope('all');
                             setErasurePreview(null);
                             setConfirmErasureOpen(false);
@@ -718,6 +773,7 @@ export default function MemberPrivacySettings() {
                           <button
                             type="button"
                             onClick={() => {
+                              cancelPendingPreview();
                               setErasurePreview(null);
                               setConfirmErasureOpen(false);
                             }}

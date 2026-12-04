@@ -25,7 +25,10 @@ pub use census::{
 };
 pub use commands::{approve, pronouns, setup_waiting_room};
 pub use enforcement::spawn_enforce_pronouns_task;
-pub use events::{on_interaction_create, on_member_join, on_member_update};
+pub use events::{
+    evaluate_member_update_auto_approve_policy, on_interaction_create, on_member_join,
+    on_member_update,
+};
 pub use pronouns::{
     build_pronoun_nickname, matches_pronoun_policy, post_waiting_room_panel, pronoun_buttons_row,
     resolve_pronoun_config,
@@ -90,6 +93,68 @@ pub enum ApprovalOutcome {
     Approved { granted_new_in_town: bool },
 }
 
+/// Controls whether non-staff auto-approval may approve newcomers holding non-waiting-room roles
+/// (such as Discord Server Onboarding self-assignable roles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalPolicy {
+    /// Standard self-service / interactive approval: requires either `Unapproved` or roleless
+    /// unless `approved_by.is_some()` (explicit staff `/approve`).
+    Standard,
+    /// Trusted onboarding auto-approval (downtime reconciliation or Membership Screening completion):
+    /// allows approving non-pending, non-guest, non-restricted newcomers who already hold
+    /// Discord Server Onboarding roles without weakening manual `/approve` or self-service guards.
+    AllowOnboardingRoles,
+}
+
+/// Pure eligibility guard verifying live member status and role-policy requirements before
+/// granting the `Member` role.
+pub fn validate_approval_eligibility(
+    pending: bool,
+    is_guest: bool,
+    has_restricted_role: bool,
+    has_unapproved_role: bool,
+    roles_empty: bool,
+    is_staff_approval: bool,
+    policy: ApprovalPolicy,
+) -> Result<(), String> {
+    if pending {
+        return Err(if is_staff_approval {
+            "This user hasn't completed Discord's Membership Screening rules yet and cannot be approved until they accept them."
+                .to_string()
+        } else {
+            "Please accept the server's welcome screening rules first before completing approval!"
+                .to_string()
+        });
+    }
+    if is_guest {
+        return Err(if is_staff_approval {
+            "Temporary guest accounts cannot be assigned the full Member role.".to_string()
+        } else {
+            "Temporary guest accounts cannot be self-approved for the Member role.".to_string()
+        });
+    }
+    if !is_staff_approval {
+        if has_restricted_role {
+            return Err(
+                "Your account currently has a moderation restriction role and cannot be self-approved. Please contact staff."
+                    .to_string(),
+            );
+        }
+        // Only allow self-service/auto-approval to grant `Member` if the account holds
+        // `Unapproved` (in waiting room), is cleanly roleless (stranded join), or the caller
+        // explicitly opted into `ApprovalPolicy::AllowOnboardingRoles` (reconciliation or
+        // Membership Screening completion for newcomers with Discord Server Onboarding roles).
+        let allow_onboarding_roles = matches!(policy, ApprovalPolicy::AllowOnboardingRoles);
+        if !has_unapproved_role && !roles_empty && !allow_onboarding_roles {
+            return Err(
+                "Your account isn't in the waiting room right now. Please ask a staff member to review your access."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Delete any tracked waiting-room join greeting for `(guild_id, user_id)` (on approval, leave, or ban).
 pub async fn cleanup_waiting_room_greeting(
     http: &serenity::Http,
@@ -145,14 +210,7 @@ pub async fn approve_member_with_handle(
     approved_by_label: Option<&str>,
     state: &AppState,
 ) -> Result<ApprovalOutcome, String> {
-    let Some(_guard) = ApprovalInFlightGuard::try_acquire(
-        &state.approvals_in_flight,
-        guild_id.get(),
-        user_id.get(),
-    ) else {
-        return Ok(ApprovalOutcome::AlreadyApproved);
-    };
-    approve_member_locked_handle(
+    approve_member_with_handle_policy(
         http,
         cache,
         guild_id,
@@ -160,6 +218,42 @@ pub async fn approve_member_with_handle(
         roles,
         approved_by,
         approved_by_label,
+        ApprovalPolicy::Standard,
+        state,
+    )
+    .await
+}
+
+/// Shared approval entry point accepting an explicit `ApprovalPolicy` (used by downtime
+/// reconciliation and Membership Screening auto-approval for newcomers with Discord Onboarding roles).
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_member_with_handle_policy(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    user_id: UserId,
+    roles: &[RoleId],
+    approved_by: Option<u64>,
+    approved_by_label: Option<&str>,
+    policy: ApprovalPolicy,
+    state: &AppState,
+) -> Result<ApprovalOutcome, String> {
+    let Some(_guard) = ApprovalInFlightGuard::try_acquire(
+        &state.approvals_in_flight,
+        guild_id.get(),
+        user_id.get(),
+    ) else {
+        return Ok(ApprovalOutcome::AlreadyApproved);
+    };
+    approve_member_locked_handle_policy(
+        http,
+        cache,
+        guild_id,
+        user_id,
+        roles,
+        approved_by,
+        approved_by_label,
+        policy,
         state,
     )
     .await
@@ -239,6 +333,34 @@ pub async fn approve_member_locked_handle(
     approved_by_label: Option<&str>,
     state: &AppState,
 ) -> Result<ApprovalOutcome, String> {
+    approve_member_locked_handle_policy(
+        http,
+        cache,
+        guild_id,
+        user_id,
+        roles,
+        approved_by,
+        approved_by_label,
+        ApprovalPolicy::Standard,
+        state,
+    )
+    .await
+}
+
+/// Inner approval routine accepting an explicit `ApprovalPolicy` for callers already holding
+/// `ApprovalInFlightGuard`.
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_member_locked_handle_policy(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    guild_id: GuildId,
+    user_id: UserId,
+    roles: &[RoleId],
+    approved_by: Option<u64>,
+    approved_by_label: Option<&str>,
+    policy: ApprovalPolicy,
+    state: &AppState,
+) -> Result<ApprovalOutcome, String> {
     let is_staff_approval = approved_by.is_some();
     let gcfg = state.guild_config(guild_id.get()).await;
     if !gcfg.approval_ready() {
@@ -290,6 +412,7 @@ pub async fn approve_member_locked_handle(
         new_in_town_role,
         approved_by,
         approved_by_label,
+        policy,
         state,
     )
     .await;
@@ -321,6 +444,7 @@ async fn approve_member_inner(
     new_in_town_role: Option<RoleId>,
     approved_by: Option<u64>,
     approved_by_label: Option<&str>,
+    policy: ApprovalPolicy,
     state: &AppState,
 ) -> Result<ApprovalOutcome, ApprovalInnerError> {
     let bypass_quarantine_guard = approved_by.is_some();
@@ -333,41 +457,18 @@ async fn approve_member_inner(
 
     // Security guards: never let self-service / auto-approval bypass Membership Screening,
     // temporary Guest accounts, or moderation quarantine/restricted roles.
-    if member.pending() {
-        return Err(ApprovalInnerError::Blocked(if bypass_quarantine_guard {
-            "This user hasn't completed Discord's Membership Screening rules yet and cannot be approved until they accept them."
-                .to_string()
-        } else {
-            "Please accept the server's welcome screening rules first before completing approval!"
-                .to_string()
-        }));
-    }
-    if member.flags.contains(serenity::GuildMemberFlags::IS_GUEST) {
-        return Err(ApprovalInnerError::Blocked(if bypass_quarantine_guard {
-            "Temporary guest accounts cannot be assigned the full Member role.".to_string()
-        } else {
-            "Temporary guest accounts cannot be self-approved for the Member role.".to_string()
-        }));
-    }
-    if !bypass_quarantine_guard {
-        if member_has_restricted_role(cache, guild_id, &member.roles) {
-            return Err(ApprovalInnerError::Blocked(
-                "Your account currently has a moderation restriction role and cannot be self-approved. Please contact staff."
-                    .to_string(),
-            ));
-        }
-        // Only allow self-service/auto-approval to grant `Member` if the account holds
-        // `Unapproved` (in waiting room) or is cleanly roleless (stranded join). Accounts
-        // with custom non-Unapproved roles require explicit staff `/approve`.
-        let has_unapproved = member.roles.contains(&unapproved_role);
-        let is_roleless = member.roles.is_empty();
-        if !has_unapproved && !is_roleless {
-            return Err(ApprovalInnerError::Blocked(
-                "Your account isn't in the waiting room right now. Please ask a staff member to review your access."
-                    .to_string(),
-            ));
-        }
-    }
+    let has_restricted =
+        !bypass_quarantine_guard && member_has_restricted_role(cache, guild_id, &member.roles);
+    validate_approval_eligibility(
+        member.pending(),
+        member.flags.contains(serenity::GuildMemberFlags::IS_GUEST),
+        has_restricted,
+        member.roles.contains(&unapproved_role),
+        member.roles.is_empty(),
+        bypass_quarantine_guard,
+        policy,
+    )
+    .map_err(ApprovalInnerError::Blocked)?;
 
     // Check prior onboarding history BEFORE recording this approval so returning veterans
     // (or members reverted by pronoun enforcement) are NOT re-enrolled into `New In Town`,

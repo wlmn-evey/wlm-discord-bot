@@ -237,6 +237,7 @@ async fn send_leaderboard(
     let state = ctx.data();
     let gcfg = state.guild_config(gid).await;
     let scope_key = gcfg.tomato_scope_key.as_str();
+    let privacy_scope_key = gcfg.privacy_scope_key.as_str();
     let shared_net = super::shared_network_label(&gcfg);
     let caller_id = ctx.author().id;
     let mut field = initial_field;
@@ -244,6 +245,7 @@ async fn send_leaderboard(
     let initial = render_tomato_board(
         &state.pool,
         scope_key,
+        privacy_scope_key,
         caller_id.get(),
         &member_names,
         field,
@@ -301,6 +303,7 @@ async fn send_leaderboard(
                 render_tomato_board(
                     &state.pool,
                     scope_key,
+                    privacy_scope_key,
                     caller_id.get(),
                     &member_names,
                     field,
@@ -313,6 +316,7 @@ async fn send_leaderboard(
                 render_tomato_board(
                     &state.pool,
                     scope_key,
+                    privacy_scope_key,
                     caller_id.get(),
                     &member_names,
                     field,
@@ -374,6 +378,7 @@ async fn send_leaderboard(
         match render_tomato_board(
             &state.pool,
             scope_key,
+            privacy_scope_key,
             caller_id.get(),
             &member_names,
             field,
@@ -410,6 +415,7 @@ async fn send_leaderboard(
     if let Ok(final_board) = render_tomato_board(
         &state.pool,
         scope_key,
+        privacy_scope_key,
         caller_id.get(),
         &member_names,
         field,

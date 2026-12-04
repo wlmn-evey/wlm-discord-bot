@@ -121,13 +121,16 @@ export default function MemberPortal() {
       if (gid) next.set('guild_id', gid);
       else next.delete('guild_id');
       setSearchParams(next, { replace: Boolean(opts.replace) });
-      setError(null);
+      if (gid !== selectedGuildId) {
+        setPortal(null);
+        setError(null);
+      }
     },
-    [searchParams, setSearchParams]
+    [searchParams, setSearchParams, selectedGuildId]
   );
 
   const loadPortal = useCallback(
-    async (isRefresh = false) => {
+    async (isRefresh = false, guildId = selectedGuildId) => {
       const seq = ++requestSeqRef.current;
       if (abortRef.current) {
         abortRef.current.abort();
@@ -135,8 +138,12 @@ export default function MemberPortal() {
       const controller = new AbortController();
       abortRef.current = controller;
 
-      if (isRefresh) setRefreshing(true);
-      else setLoading(true);
+      if (isRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+        setPortal(null);
+      }
       setError(null);
 
       let meResolved = false;
@@ -151,7 +158,7 @@ export default function MemberPortal() {
 
         const data = await apiFetch('/api/member/portal', {
           suppressUnauthorized: true,
-          guildId: selectedGuildId,
+          guildId,
           signal: controller.signal,
         });
         if (seq !== requestSeqRef.current) return;
@@ -164,7 +171,13 @@ export default function MemberPortal() {
           setPortal(null);
           setError(null);
         } else {
-          setError(err.message || 'Could not load your Member Hub right now.');
+          const msg = err.message || 'Could not load your Member Hub right now.';
+          if (isRefresh) {
+            toast.error(msg);
+          } else {
+            setPortal(null);
+            setError(msg);
+          }
         }
       } finally {
         if (seq === requestSeqRef.current) {
@@ -173,16 +186,18 @@ export default function MemberPortal() {
         }
       }
     },
-    [selectedGuildId]
+    [selectedGuildId, toast]
   );
 
   useEffect(() => {
     document.title = 'My Member Hub · WLM Community';
-    loadPortal(false);
+    setPortal(null);
+    setError(null);
+    loadPortal(false, selectedGuildId);
     return () => {
       if (abortRef.current) abortRef.current.abort();
     };
-  }, [loadPortal]);
+  }, [loadPortal, selectedGuildId]);
 
   const handleSignOut = async () => {
     try {
@@ -204,7 +219,11 @@ export default function MemberPortal() {
     )}`
   );
 
-  const effectiveGuildId = portal?.guild_id || selectedGuildId;
+  const portalMatchesGuild = Boolean(
+    portal && (!selectedGuildId || portal.guild_id === selectedGuildId)
+  );
+  const isSwitchingGuild = Boolean(portal && !portalMatchesGuild);
+  const effectiveGuildId = selectedGuildId || (portalMatchesGuild ? portal?.guild_id : null) || null;
   const xpPct =
     portal?.xp && portal.xp.xp_for_next_level > 0
       ? Math.min(100, Math.round((portal.xp.xp_into_level / portal.xp.xp_for_next_level) * 100))
@@ -237,7 +256,7 @@ export default function MemberPortal() {
           allowExternalSelection
         />
 
-        {loading && !portal ? (
+        {loading || isSwitchingGuild ? (
           <div className="wlm-surface p-8 text-center space-y-3">
             <div className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-accent-soft border border-accent-border text-accent-ink">
               <ArrowPathIcon className="h-5 w-5 animate-spin" aria-hidden="true" />
@@ -317,7 +336,7 @@ export default function MemberPortal() {
               </Link>
             </div>
           </motion.section>
-        ) : error && !portal ? (
+        ) : error ? (
           <div
             role="alert"
             className="wlm-surface p-6 border-clay-border bg-clay-bg/40 flex flex-wrap items-center justify-between gap-4"
@@ -328,13 +347,13 @@ export default function MemberPortal() {
             </div>
             <button
               type="button"
-              onClick={() => loadPortal(false)}
+              onClick={() => loadPortal(false, selectedGuildId)}
               className="wlm-pressable rounded-xl bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold px-4 py-2"
             >
               Try Again
             </button>
           </div>
-        ) : portal ? (
+        ) : portalMatchesGuild && portal ? (
           <motion.div
             initial={{ opacity: 0, y: 10 }}
             animate={{ opacity: 1, y: 0 }}
@@ -388,7 +407,7 @@ export default function MemberPortal() {
                 <button
                   type="button"
                   disabled={refreshing}
-                  onClick={() => loadPortal(true)}
+                  onClick={() => loadPortal(true, selectedGuildId)}
                   className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink text-xs font-semibold px-3 py-2"
                 >
                   <ArrowPathIcon

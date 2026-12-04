@@ -688,11 +688,24 @@ pub async fn load_resolved_guild_config(
     app_config: &AppConfig,
     guild_id: u64,
 ) -> sqlx::Result<ResolvedGuildConfig> {
+    let (resolved, _) =
+        load_resolved_guild_config_with_existence(pool, app_config, guild_id).await?;
+    Ok(resolved)
+}
+
+/// Resolve full per-guild configuration from PostgreSQL along with whether `guild_id`
+/// corresponds to a known guild (present in `guilds`, `guild_settings`, or `AppConfig.guild_id`).
+pub async fn load_resolved_guild_config_with_existence(
+    pool: &PgPool,
+    app_config: &AppConfig,
+    guild_id: u64,
+) -> sqlx::Result<(ResolvedGuildConfig, bool)> {
     let guild_row = get_guild_with_network(pool, guild_id).await?;
     let db_settings: Option<GuildSettingsRow> =
         settings::get_guild_settings(pool, guild_id).await?;
 
     let is_env_primary = app_config.guild_id == Some(guild_id);
+    let exists = guild_row.is_some() || db_settings.is_some() || is_env_primary;
     let is_primary = guild_row
         .as_ref()
         .map(|g| g.is_primary)
@@ -932,60 +945,63 @@ pub async fn load_resolved_guild_config(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    Ok(ResolvedGuildConfig {
-        guild_id,
-        guild_name: guild_row
-            .as_ref()
-            .map(|g| g.name.clone())
-            .filter(|s| !s.is_empty()),
-        icon_hash: guild_row.as_ref().and_then(|g| g.icon_hash.clone()),
-        is_active,
-        is_primary,
-        setup_completed_at: guild_row
-            .as_ref()
-            .and_then(|g| g.setup_completed_at.clone()),
-        network_id,
-        network_slug: guild_row.as_ref().and_then(|g| g.network_slug.clone()),
-        network_name: guild_row.as_ref().and_then(|g| g.network_name.clone()),
-        tomato_scope_key,
-        privacy_scope_key,
-        share_tomato_economy,
-        share_privacy_preferences,
-        share_givebutter_supporters,
-        bot_nickname,
-        approval_enabled,
-        approval_waiting_room_channel_id,
-        approval_unapproved_role_id,
-        approval_member_role_id,
-        pronoun_regex,
-        pronoun_format_hint,
-        welcome_wagon_enabled,
-        welcome_wagon_role_id,
-        welcome_new_in_town_role_id,
-        welcome_wagon_report_channel_id,
-        welcome_celebration_channel_id,
-        welcome_graduation_threshold,
-        flag_moderator_role_ids,
-        flag_notify_user_ids,
-        mod_log_channel_id,
-        flag_alert_channel_id,
-        level_up_channel_id,
-        level_up_announcements,
-        level_up_overflow_only,
-        sam_excluded_channel_ids,
-        sam_excluded_category_ids,
-        sam_report_channel_id,
-        sam_digest_cadence,
-        xp_excluded_channel_ids,
-        xp_excluded_category_ids,
-        tomato_splatted_role_id,
-        tomato_splatted_role_enabled,
-        tomato_splatted_role_disabled,
-        tomato_chat_drops_enabled,
-        busy_mode,
-        busy_exempt_channel_ids,
-        busy_exempt_category_ids,
-    })
+    Ok((
+        ResolvedGuildConfig {
+            guild_id,
+            guild_name: guild_row
+                .as_ref()
+                .map(|g| g.name.clone())
+                .filter(|s| !s.is_empty()),
+            icon_hash: guild_row.as_ref().and_then(|g| g.icon_hash.clone()),
+            is_active,
+            is_primary,
+            setup_completed_at: guild_row
+                .as_ref()
+                .and_then(|g| g.setup_completed_at.clone()),
+            network_id,
+            network_slug: guild_row.as_ref().and_then(|g| g.network_slug.clone()),
+            network_name: guild_row.as_ref().and_then(|g| g.network_name.clone()),
+            tomato_scope_key,
+            privacy_scope_key,
+            share_tomato_economy,
+            share_privacy_preferences,
+            share_givebutter_supporters,
+            bot_nickname,
+            approval_enabled,
+            approval_waiting_room_channel_id,
+            approval_unapproved_role_id,
+            approval_member_role_id,
+            pronoun_regex,
+            pronoun_format_hint,
+            welcome_wagon_enabled,
+            welcome_wagon_role_id,
+            welcome_new_in_town_role_id,
+            welcome_wagon_report_channel_id,
+            welcome_celebration_channel_id,
+            welcome_graduation_threshold,
+            flag_moderator_role_ids,
+            flag_notify_user_ids,
+            mod_log_channel_id,
+            flag_alert_channel_id,
+            level_up_channel_id,
+            level_up_announcements,
+            level_up_overflow_only,
+            sam_excluded_channel_ids,
+            sam_excluded_category_ids,
+            sam_report_channel_id,
+            sam_digest_cadence,
+            xp_excluded_channel_ids,
+            xp_excluded_category_ids,
+            tomato_splatted_role_id,
+            tomato_splatted_role_enabled,
+            tomato_splatted_role_disabled,
+            tomato_chat_drops_enabled,
+            busy_mode,
+            busy_exempt_channel_ids,
+            busy_exempt_category_ids,
+        },
+        exists,
+    ))
 }
 
 /// Idempotent startup bootstrap for deployments upgrading from single-guild `.env`:
@@ -1070,8 +1086,8 @@ pub async fn bootstrap_primary_guild_from_env(
     // Migrate any sentinel 0 / NULL rows cleanly without violating composite PKs.
     sqlx::query(
         r#"
-        INSERT INTO scheduled_job_runs (guild_id, job_name, last_run_at, status, details)
-        SELECT $1, job_name, last_run_at, status, details
+        INSERT INTO scheduled_job_runs (guild_id, job_name, last_run_at)
+        SELECT $1, job_name, last_run_at
         FROM scheduled_job_runs
         WHERE guild_id = 0 AND job_name <> 'donation_reconciliation'
         ON CONFLICT (guild_id, job_name) DO NOTHING

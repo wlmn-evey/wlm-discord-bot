@@ -12,13 +12,16 @@ import { SETUP_STEPS, evaluateStepReadiness } from './setupSteps';
 
 function DiscordFrame({ channelName, botName = DEFAULT_BOT_NAME, botAvatarUrl = null, accentColor = '#5865f2', children }) {
   return (
-    <div className="rounded-xl bg-[#313338] border border-[#1e1f22] shadow-inner overflow-hidden">
+    <div
+      data-theme="dark"
+      className="rounded-xl bg-[#313338] border border-[#1e1f22] text-[#dbdee1] shadow-inner overflow-hidden"
+    >
       <div className="px-3.5 py-2 bg-[#2b2d31] border-b border-[#1e1f22] flex items-center justify-between text-xs">
-        <span className="font-semibold text-gray-200 truncate">
-          <span className="text-gray-400 mr-1">#</span>
+        <span className="font-semibold text-[#f2f3f5] truncate">
+          <span className="text-[#949ba4] mr-1">#</span>
           {channelName}
         </span>
-        <span className="text-[10px] uppercase tracking-wider text-gray-400">
+        <span className="text-[10px] uppercase tracking-wider text-[#949ba4]">
           Live Discord Preview
         </span>
       </div>
@@ -30,7 +33,7 @@ function DiscordFrame({ channelName, botName = DEFAULT_BOT_NAME, botAvatarUrl = 
             className="h-9 w-9 rounded-full object-cover shrink-0 border border-[#3f4147]"
           />
         ) : (
-          <div className="h-9 w-9 rounded-full bg-indigo-600 flex items-center justify-center shrink-0 overflow-hidden p-1.5">
+          <div className="h-9 w-9 rounded-full bg-[#5865f2] flex items-center justify-center shrink-0 overflow-hidden p-1.5">
             <img
               src="/wlmn-mark-white.png"
               alt={botName}
@@ -40,14 +43,14 @@ function DiscordFrame({ channelName, botName = DEFAULT_BOT_NAME, botAvatarUrl = 
         )}
         <div className="flex-1 min-w-0 space-y-2">
           <div className="flex items-center gap-1.5">
-            <span className="text-sm font-semibold text-white truncate">{botName}</span>
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-[#5865f2] text-white">
+            <span className="text-sm font-semibold text-[#ffffff] truncate">{botName}</span>
+            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-[#5865f2] text-[#ffffff]">
               APP
             </span>
-            <span className="text-[11px] text-gray-400">Today at 2:15 PM</span>
+            <span className="text-[11px] text-[#949ba4]">Today at 2:15 PM</span>
           </div>
           <div
-            className="rounded-lg bg-[#2b2d31] border border-[#3f4147] p-3 text-xs text-gray-200 space-y-2"
+            className="rounded-lg bg-[#2b2d31] border border-[#3f4147] p-3 text-xs text-[#dbdee1] space-y-2"
             style={{ borderLeftWidth: '4px', borderLeftColor: accentColor }}
           >
             {children}
@@ -181,8 +184,8 @@ function DiscordPreviewCard({
                     key={btn}
                     className={`px-2 py-1 rounded text-[11px] font-medium ${
                       btn.includes('Custom')
-                        ? 'bg-[#5865f2] text-white'
-                        : 'bg-[#4e5058] text-gray-100'
+                        ? 'bg-[#5865f2] text-[#ffffff]'
+                        : 'bg-[#4e5058] text-[#f2f3f5]'
                     }`}
                   >
                     {btn}
