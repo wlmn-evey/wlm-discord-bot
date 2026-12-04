@@ -5,17 +5,18 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, ChannelType, Color, ComponentInteraction, ComponentInteractionCollector,
     ComponentInteractionDataKind, CreateAllowedMentions, CreateButton, CreateComponent,
-    CreateInteractionResponse, CreateInteractionResponseFollowup, CreateModal,
-    CreateRadioGroupOption, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption,
-    GuildChannel, GuildId, ModalInteraction,
+    CreateInteractionResponse, CreateModal, CreateRadioGroupOption, CreateSelectMenu,
+    CreateSelectMenuKind, CreateSelectMenuOption, GenericChannelId, GuildChannel, GuildId,
+    ModalInteraction,
 };
+use tracing::warn;
 
 use crate::bot::moderation::resolve_live_member;
 use crate::bot::ui::{
     ModalValues, PendingModal, V2_COLLECTOR_MAX_SECS, button_row, container, defer_modal_ephemeral,
     divider, edit_v2_deferred, modal_note, modal_radio, modal_select_menu, reply_modal_ephemeral,
-    revoked_access_card, safe_v2_text, select_row, send_v2_deferred, spawn_ephemeral_click_notice,
-    text, unicode_emoji,
+    revoked_access_card, safe_v2_text, select_row, send_text_followup, send_v2_deferred,
+    spawn_ephemeral_click_notice, text, unicode_emoji,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
@@ -29,12 +30,16 @@ const FIELD_SKIP_CHANNELS: &str = "sam_skip_channels";
 const SKIP_LIST_IDLE_SECS: u64 = 120;
 const SKIP_MODAL_WAIT_SECS: u64 = 120;
 
-fn classify_exclusion_target(channel: &GuildChannel) -> Option<(SamExclusionTarget, &'static str)> {
-    match channel.base.kind {
+fn classify_exclusion_kind(kind: ChannelType) -> Option<(SamExclusionTarget, &'static str)> {
+    match kind {
         ChannelType::Category => Some((SamExclusionTarget::Category, "category")),
         ChannelType::Text | ChannelType::News => Some((SamExclusionTarget::Channel, "channel")),
         _ => None,
     }
+}
+
+fn classify_exclusion_target(channel: &GuildChannel) -> Option<(SamExclusionTarget, &'static str)> {
+    classify_exclusion_kind(channel.base.kind)
 }
 
 /// Choose channels and categories for SAM to skip (Admin or Owner).
@@ -667,11 +672,19 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                                         "✅ Removed {kind_label} `{raw_id}` from the SAM skip list."
                                     )
                                 }
-                                Ok(_) => format!(
-                                    "ℹ️ `{raw_id}` was already removed from the skip list."
-                                ),
-                                Err(_) => "❌ Couldn't update the SAM skip list right now. Please try again."
-                                    .to_string(),
+                                Ok(_) => {
+                                    format!("ℹ️ `{raw_id}` was already removed from the skip list.")
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        guild_id = guild_id.get(),
+                                        target_id = raw_id,
+                                        error = %err,
+                                        "Failed removing item from SAM skip list"
+                                    );
+                                    "❌ Couldn't update the SAM skip list right now. Please try again."
+                                        .to_string()
+                                }
                             }
                         }
                         _ => "Couldn't read that skip-list selection.".to_string(),
@@ -682,15 +695,14 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                     {
                         edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
                     }
-                    let _ = comp
-                        .create_followup(
-                            ctx.http(),
-                            CreateInteractionResponseFollowup::new()
-                                .content(feedback)
-                                .ephemeral(true)
-                                .allowed_mentions(CreateAllowedMentions::new()),
-                        )
-                        .await;
+                    let _ = send_text_followup(
+                        ctx.http(),
+                        &comp.token,
+                        &feedback,
+                        CreateAllowedMentions::new(),
+                        true,
+                    )
+                    .await;
                     continue;
                 }
 
@@ -742,15 +754,36 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                 let mut failed = 0usize;
                 let mut skipped_uncached = 0usize;
                 for raw_id in &selected_ids {
-                    let classified = ctx.cache().guild(guild_id).and_then(|g| {
-                        g.viewable_channels
-                            .iter()
-                            .find(|c| c.id.get() == *raw_id)
-                            .and_then(|c| {
-                                classify_exclusion_target(c)
-                                    .map(|(t, lbl)| (t, lbl, c.base.name.to_string()))
-                            })
-                    });
+                    let classified = ctx
+                        .cache()
+                        .guild(guild_id)
+                        .and_then(|g| {
+                            g.viewable_channels
+                                .iter()
+                                .find(|c| c.id.get() == *raw_id)
+                                .and_then(|c| {
+                                    classify_exclusion_target(c)
+                                        .map(|(t, lbl)| (t, lbl, c.base.name.to_string()))
+                                })
+                        })
+                        .or_else(|| {
+                            modal_sub
+                                .data
+                                .resolved
+                                .channels
+                                .get(&GenericChannelId::new(*raw_id))
+                                .and_then(|ch| {
+                                    let base = ch.base();
+                                    classify_exclusion_kind(base.kind).map(|(t, lbl)| {
+                                        let name = base
+                                            .name
+                                            .as_deref()
+                                            .map(ToString::to_string)
+                                            .unwrap_or_else(|| raw_id.to_string());
+                                        (t, lbl, name)
+                                    })
+                                })
+                        });
                     let Some((target, kind_label, name)) = classified else {
                         skipped_uncached += 1;
                         continue;
@@ -791,7 +824,16 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                             .await;
                         }
                         Ok(_) => {}
-                        Err(_) => failed += 1,
+                        Err(err) => {
+                            warn!(
+                                guild_id = guild_id.get(),
+                                target_id = *raw_id,
+                                add,
+                                error = %err,
+                                "Failed mutating SAM skip list from modal"
+                            );
+                            failed += 1;
+                        }
                     }
                 }
 
@@ -843,10 +885,8 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
 
     let still_admin_on_exit = !revoked
         && (state.config.bot_owner_ids.contains(&caller_id.get())
-            || ctx
-                .cache()
-                .guild(guild_id)
-                .and_then(|g| g.members.get(&caller_id).cloned())
+            || resolve_live_member(ctx, guild_id, caller_id, None)
+                .await
                 .is_some_and(|m| member_is_admin_or_owner(ctx.cache(), guild_id, &m, &state)));
 
     if !still_admin_on_exit {

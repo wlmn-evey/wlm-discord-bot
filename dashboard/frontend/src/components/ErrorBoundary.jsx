@@ -47,6 +47,12 @@ class ErrorBoundary extends React.Component {
     console.error('[ErrorBoundary] Uncaught render error:', error, errorInfo);
   }
 
+  componentDidMount() {
+    if (this.props.variant === 'drawer' && this.state.hasError) {
+      window.addEventListener('keydown', this.handleKeyDown);
+    }
+  }
+
   componentDidUpdate(_prevProps, prevState) {
     if (this.props.variant !== 'drawer') return;
     if (!prevState.hasError && this.state.hasError) {

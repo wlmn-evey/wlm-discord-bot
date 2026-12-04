@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { GlobeAltIcon } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, isAbortError } from '../../api';
+import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
@@ -60,20 +61,26 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
   const [xpDetail, setXpDetail] = useState(null);
   const [xpDetailLoading, setXpDetailLoading] = useState(false);
   const [xpDetailError, setXpDetailError] = useState(null);
+  const xpDetailGuard = useAbortableRequest();
 
   const loadXpDetail = useCallback(async () => {
     if (!userId) return;
+    const { signal, isCurrent } = xpDetailGuard.begin();
     setXpDetailLoading(true);
     setXpDetailError(null);
     try {
-      const res = await apiFetch(`/api/xp/members/${encodeURIComponent(userId)}?limit=12`);
+      const res = await apiFetch(`/api/xp/members/${encodeURIComponent(userId)}?limit=12`, {
+        signal,
+      });
+      if (!isCurrent()) return;
       setXpDetail(res);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setXpDetailError(err.message);
     } finally {
-      setXpDetailLoading(false);
+      if (isCurrent()) setXpDetailLoading(false);
     }
-  }, [userId]);
+  }, [userId, xpDetailGuard]);
 
   useEffect(() => {
     loadXpDetail();
@@ -354,6 +361,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
               />
               <input
                 type="text"
+                aria-label="Tomato inventory adjustment reason"
                 maxLength={250}
                 value={itemReason}
                 onChange={(e) => setItemReason(e.target.value)}
@@ -434,6 +442,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
               )}
               <input
                 type="text"
+                aria-label="Tomato coins adjustment reason"
                 maxLength={250}
                 value={coinReason}
                 onChange={(e) => setCoinReason(e.target.value)}
@@ -487,6 +496,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
               />
               <input
                 type="text"
+                aria-label="Lootbox drop reward note"
                 maxLength={250}
                 value={boxReason}
                 onChange={(e) => setBoxReason(e.target.value)}

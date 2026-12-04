@@ -10,12 +10,18 @@ import {
   ViewColumnsIcon,
 } from '@heroicons/react/24/outline';
 import { usePreferences } from '../context/PreferencesContext';
+import { handleRovingKeyDown } from '../utils/a11y';
 import { useModalEscape } from './modalStack';
 
 const THEME_OPTIONS = [
   { id: 'light', label: 'Light', icon: SunIcon },
   { id: 'dark', label: 'Dark', icon: MoonIcon },
   { id: 'system', label: 'Auto', icon: ComputerDesktopIcon },
+];
+
+const DENSITY_OPTIONS = [
+  { id: 'comfortable', label: 'Comfortable', hint: 'More breathing room' },
+  { id: 'compact', label: 'Compact', hint: 'Fit more rows' },
 ];
 
 const SPRING_SNAPPY = { type: 'spring', stiffness: 460, damping: 34, mass: 0.7 };
@@ -39,6 +45,8 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
 
   const [open, setOpen] = useState(false);
   const rootRef = useRef(null);
+  const themeRadioRefs = useRef([]);
+  const densityRadioRefs = useRef([]);
 
   useModalEscape(open, () => setOpen(false), false);
 
@@ -157,17 +165,31 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
                 aria-label="Color theme"
                 className="grid grid-cols-3 gap-0.5 rounded-xl bg-inset border border-line p-1"
               >
-                {THEME_OPTIONS.map((opt) => {
+                {THEME_OPTIONS.map((opt, idx) => {
                   const Icon = opt.icon;
                   const active = themePreference === opt.id;
                   return (
                     <button
                       key={opt.id}
+                      ref={(el) => {
+                        themeRadioRefs.current[idx] = el;
+                      }}
                       type="button"
                       role="radio"
                       aria-checked={active}
+                      tabIndex={active ? 0 : -1}
+                      onKeyDown={(e) =>
+                        handleRovingKeyDown(
+                          e,
+                          THEME_OPTIONS,
+                          idx,
+                          (nextOpt, ev) => transitionTheme(nextOpt.id, ev),
+                          themeRadioRefs,
+                          { vertical: true }
+                        )
+                      }
                       onClick={(e) => transitionTheme(opt.id, e)}
-                      className={`relative inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                      className={`relative inline-flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-medium transition-colors ${
                         active ? 'text-ink' : 'text-ink-muted hover:text-ink'
                       }`}
                     >
@@ -239,17 +261,28 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
                 aria-label="Spacing density"
                 className="grid grid-cols-2 gap-1.5"
               >
-                {[
-                  { id: 'comfortable', label: 'Comfortable', hint: 'More breathing room' },
-                  { id: 'compact', label: 'Compact', hint: 'Fit more rows' },
-                ].map((opt) => {
+                {DENSITY_OPTIONS.map((opt, idx) => {
                   const active = density === opt.id;
                   return (
                     <button
                       key={opt.id}
+                      ref={(el) => {
+                        densityRadioRefs.current[idx] = el;
+                      }}
                       type="button"
                       role="radio"
                       aria-checked={active}
+                      tabIndex={active ? 0 : -1}
+                      onKeyDown={(e) =>
+                        handleRovingKeyDown(
+                          e,
+                          DENSITY_OPTIONS,
+                          idx,
+                          (nextOpt) => setDensity(nextOpt.id),
+                          densityRadioRefs,
+                          { vertical: true }
+                        )
+                      }
                       onClick={() => setDensity(opt.id)}
                       className={`wlm-pressable rounded-xl border px-2.5 py-2 text-left ${
                         active

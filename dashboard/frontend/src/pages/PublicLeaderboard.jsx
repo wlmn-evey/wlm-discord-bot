@@ -351,7 +351,7 @@ export default function PublicLeaderboard() {
                 aria-label="Select community server leaderboard"
                 value={activeGuildId || ''}
                 onChange={(e) => handleSelectGuild(e.target.value)}
-                className="rounded-xl bg-inset border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent focus:outline-none max-w-xs"
+                className="rounded-xl bg-inset border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent max-w-xs"
               >
                 {guilds.map((g) => (
                   <option key={g.guild_id} value={g.guild_id}>

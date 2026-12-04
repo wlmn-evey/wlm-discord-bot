@@ -6,7 +6,8 @@ import {
   ShieldExclamationIcon,
   UsersIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch } from '../../api';
+import { apiDownload, apiFetch, isAbortError } from '../../api';
+import { useAbortableRequest } from '../../hooks/useAbortableRequest';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { roleColorHex } from '../../utils/format';
@@ -56,19 +57,23 @@ function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
   const [backingUp, setBackingUp] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState(null);
   const [revoking, setRevoking] = useState(false);
+  const sessionsGuard = useAbortableRequest();
 
   const loadAdminSessions = useCallback(async () => {
+    const { signal, isCurrent } = sessionsGuard.begin();
     try {
       setLoadingSessions(true);
       setSessionsError(null);
-      const data = await apiFetch('/api/admin/sessions');
+      const data = await apiFetch('/api/admin/sessions', { signal });
+      if (!isCurrent()) return;
       setSessions(data.sessions || []);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setSessionsError(err.message || 'Could not load active staff sessions.');
     } finally {
-      setLoadingSessions(false);
+      if (isCurrent()) setLoadingSessions(false);
     }
-  }, []);
+  }, [sessionsGuard]);
 
   useEffect(() => {
     loadAdminSessions();

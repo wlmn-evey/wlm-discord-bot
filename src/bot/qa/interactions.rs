@@ -257,6 +257,19 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         return;
     };
     let gid = guild_id.get();
+    if !state.is_guild_allowed(gid) {
+        reply_comp_ephemeral(
+            &ctx.http,
+            comp,
+            build_info_card(
+                Color::DARK_GREY,
+                "Q&A Unavailable",
+                "Community Q&A isn't enabled in this server.",
+            ),
+        )
+        .await;
+        return;
+    }
     let uid = comp.user.id.get();
     let cid = comp.data.custom_id.as_str();
 
@@ -574,7 +587,8 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let (answers, total) = qa::list_user_answers(&state.pool, gid, uid, LIST_PAGE_SIZE, 0)
             .await
             .unwrap_or_default();
-        let card = build_mine_answers_card(&answers, 1, total, None);
+        let forum_ids = load_forum_answer_ids(&state.pool, gid, &answers).await;
+        let card = build_mine_answers_card(&answers, &forum_ids, 1, total, None);
         edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
@@ -586,7 +600,8 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let (answers, total) = qa::list_user_answers(&state.pool, gid, uid, LIST_PAGE_SIZE, offset)
             .await
             .unwrap_or_default();
-        let card = build_mine_answers_card(&answers, page, total, None);
+        let forum_ids = load_forum_answer_ids(&state.pool, gid, &answers).await;
+        let card = build_mine_answers_card(&answers, &forum_ids, page, total, None);
         edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
@@ -609,8 +624,10 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             edit_comp_deferred(&ctx.http, comp, qa_opt_out_card()).await;
             return;
         }
-        let notice = match qa::set_answer_attribution(&state.pool, gid, aid, uid, show_name).await {
-            Ok(_) => {
+        let notice = match toggle_mine_answer_attribution(&state.pool, gid, aid, uid, show_name)
+            .await
+        {
+            Ok(ToggleAnswerAttributionOutcome::Updated) => {
                 let _ =
                     sync_answer_forum_message(&ctx.http, Some(&ctx.cache), &state.pool, gid, aid)
                         .await;
@@ -619,6 +636,11 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
                 } else {
                     format!("🕶️ Answer #{aid} is now anonymous publicly.")
                 }
+            }
+            Ok(ToggleAnswerAttributionOutcome::ForumMessageImmutable) => {
+                format!(
+                    "ℹ️ Answer #{aid} was posted directly in a Discord Forum thread. Direct Discord Forum messages remain attributed to your Discord account unless deleted directly in Discord."
+                )
             }
             Err(err) => {
                 log_qa_error("mine_ans_attr", &err);
@@ -629,7 +651,8 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         let (answers, total) = qa::list_user_answers(&state.pool, gid, uid, LIST_PAGE_SIZE, offset)
             .await
             .unwrap_or_default();
-        let card = build_mine_answers_card(&answers, page, total, Some(&notice));
+        let forum_ids = load_forum_answer_ids(&state.pool, gid, &answers).await;
+        let card = build_mine_answers_card(&answers, &forum_ids, page, total, Some(&notice));
         edit_comp_deferred(&ctx.http, comp, card).await;
         return;
     }
@@ -1602,6 +1625,47 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
 
     let _ = modal.defer_ephemeral(&ctx.http).await;
 
+    if !state.is_guild_allowed(gid) {
+        edit_modal_deferred(
+            &ctx.http,
+            modal,
+            build_info_card(
+                Color::DARK_GREY,
+                "Q&A Unavailable",
+                "Community Q&A isn't enabled in this server.",
+            ),
+        )
+        .await;
+        return;
+    }
+
+    let is_staff_reject_modal =
+        cid.starts_with(MODAL_REJECT_Q_PREFIX) || cid.starts_with(MODAL_REJECT_A_PREFIX);
+    if !is_staff_reject_modal {
+        let Ok(cfg) = qa::get_settings(&state.pool, gid).await else {
+            edit_modal_deferred(
+                &ctx.http,
+                modal,
+                build_info_card(Color::RED, "Temporary Error", "Couldn't load Q&A settings."),
+            )
+            .await;
+            return;
+        };
+        if !cfg.enabled {
+            edit_modal_deferred(
+                &ctx.http,
+                modal,
+                build_info_card(
+                    Color::DARK_GREY,
+                    "Q&A Unavailable",
+                    "The Q&A system is currently paused by server staff.",
+                ),
+            )
+            .await;
+            return;
+        }
+    }
+
     // 1. Ask Question submit (one-form or step-2).
     if cid == MODAL_ASK || cid.starts_with(MODAL_ASK_CAT_PREFIX) {
         if is_qa_restricted(state, gid, uid).await {
@@ -1777,7 +1841,20 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
             .iter()
             .filter_map(|s| s.parse::<i64>().ok())
             .collect();
-        let tag_opt = has_tag_field.then_some(parsed_tags.as_slice());
+        let merged_tags: Option<Vec<i64>> = if has_tag_field {
+            let all_tags = qa::list_tags(&state.pool, gid).await.unwrap_or_default();
+            let existing_tags = qa::list_tags_for_question(&state.pool, gid, qid)
+                .await
+                .unwrap_or_default();
+            Some(super::modals::merge_modal_edited_tag_ids(
+                &all_tags,
+                &existing_tags,
+                &parsed_tags,
+            ))
+        } else {
+            None
+        };
+        let tag_opt = merged_tags.as_deref();
 
         match qa::edit_question(&state.pool, gid, qid, uid, title, body, tag_opt).await {
             Ok((updated, returned_to_pending)) => {
@@ -1853,6 +1930,16 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
 
         if let Some(qid_str) = cid.strip_prefix(MODAL_REJECT_Q_PREFIX) {
             let Ok(qid) = qid_str.parse::<i64>() else {
+                edit_modal_deferred(
+                    &ctx.http,
+                    modal,
+                    build_info_card(
+                        Color::GOLD,
+                        "Invalid Question",
+                        "That question ID is invalid.",
+                    ),
+                )
+                .await;
                 return;
             };
             match qa::moderate_question(&state.pool, gid, qid, uid, "rejected", reason).await {
@@ -1984,4 +2071,58 @@ async fn handle_modal(ctx: &serenity::Context, modal: &ModalInteraction, state: 
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleAnswerAttributionOutcome {
+    Updated,
+    ForumMessageImmutable,
+}
+
+/// Return the subset of answer IDs in `answers` whose `source` is `"forum"` (direct Discord Forum
+/// messages that remain attributed to the author's Discord account in Discord).
+pub async fn load_forum_answer_ids(
+    pool: &sqlx::PgPool,
+    guild_id: u64,
+    answers: &[qa::QaPendingAnswerRow],
+) -> std::collections::HashSet<i64> {
+    if answers.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let ids: Vec<i64> = answers.iter().map(|a| a.id).collect();
+    sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM qa_answers WHERE guild_id = $1 AND id = ANY($2) AND source = 'forum'",
+    )
+    .bind(guild_id as i64)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect()
+}
+
+/// Toggle public attribution for an author's own answer, rejecting direct Discord Forum messages
+/// (`source == "forum"`) so the UI never promises false anonymity for messages posted directly by
+/// the user's Discord account in a Forum thread.
+pub async fn toggle_mine_answer_attribution(
+    pool: &sqlx::PgPool,
+    guild_id: u64,
+    answer_id: i64,
+    actor_id: u64,
+    show_author_name: bool,
+) -> qa::QaResult<ToggleAnswerAttributionOutcome> {
+    let existing = qa::get_answer(pool, guild_id, answer_id)
+        .await?
+        .ok_or_else(|| qa::QaError::NotFound("Answer not found.".to_string()))?;
+    if existing.author_id != actor_id as i64 {
+        return Err(qa::QaError::Forbidden(
+            "Only the answer author can change name visibility.".to_string(),
+        ));
+    }
+    if existing.source == "forum" {
+        return Ok(ToggleAnswerAttributionOutcome::ForumMessageImmutable);
+    }
+    qa::set_answer_attribution(pool, guild_id, answer_id, actor_id, show_author_name).await?;
+    Ok(ToggleAnswerAttributionOutcome::Updated)
 }

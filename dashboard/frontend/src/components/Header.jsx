@@ -141,7 +141,7 @@ function Header({
             <button
               type="button"
               onClick={onOpenQuickJump}
-              className="wlm-pressable md:hidden inline-flex items-center justify-center rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink p-1.5"
+              className="wlm-pressable md:hidden inline-flex items-center justify-center min-h-[40px] min-w-[40px] rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink p-2"
               aria-label="Quick jump to page"
               title="Quick jump"
             >

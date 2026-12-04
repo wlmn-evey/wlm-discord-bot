@@ -23,6 +23,18 @@ pub enum ProfileError {
     Database(String),
 }
 
+impl ProfileError {
+    /// User-safe error message suitable for Discord responses (never leaks raw SQL / DB details).
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Validation(m) | Self::NotFound(m) => m.clone(),
+            Self::Database(_) => {
+                "A temporary database error occurred. Please try again in a moment.".to_string()
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for ProfileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -320,6 +332,82 @@ pub async fn upsert_profile(
     Ok(row)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UpsertProfileModalInput {
+    pub display_name: String,
+    pub pronouns: Option<String>,
+    pub bio: Option<String>,
+    pub location: Option<String>,
+    pub birthday_month: Option<i16>,
+    pub birthday_day: Option<i16>,
+}
+
+/// Partial upsert for Discord `/profile edit` modal submissions that atomically preserves
+/// existing `timezone` and `avatar_url` values (avoiding data loss on concurrent web edits
+/// or pre-modal read failures).
+pub async fn upsert_profile_modal_fields(
+    pool: &PgPool,
+    guild_id: u64,
+    user_id: u64,
+    input: &UpsertProfileModalInput,
+) -> ProfileResult<MemberProfileRow> {
+    let display_name = clean_opt_field(
+        Some(&input.display_name),
+        DISPLAY_NAME_MAX_LEN,
+        "Display name",
+        false,
+    )?
+    .ok_or_else(|| ProfileError::Validation("Display name is required.".to_string()))?;
+    let pronouns = clean_opt_field(
+        input.pronouns.as_deref(),
+        PRONOUNS_MAX_LEN,
+        "Pronouns",
+        false,
+    )?;
+    let bio = clean_opt_field(input.bio.as_deref(), BIO_MAX_LEN, "Bio", true)?;
+    let location = clean_opt_field(
+        input.location.as_deref(),
+        LOCATION_MAX_LEN,
+        "Location",
+        false,
+    )?;
+    let (birthday_month, birthday_day) =
+        validate_birthday(input.birthday_month, input.birthday_day)?;
+
+    let row: MemberProfileRow = sqlx::query_as(
+        r#"
+        INSERT INTO member_profiles (
+            guild_id, user_id, display_name, pronouns, bio, location, timezone,
+            birthday_month, birthday_day, avatar_url, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, NULL, utc_now_iso())
+        ON CONFLICT (guild_id, user_id) DO UPDATE SET
+            display_name = EXCLUDED.display_name,
+            pronouns = EXCLUDED.pronouns,
+            bio = EXCLUDED.bio,
+            location = EXCLUDED.location,
+            birthday_month = EXCLUDED.birthday_month,
+            birthday_day = EXCLUDED.birthday_day,
+            updated_at = utc_now_iso()
+        RETURNING
+            id, guild_id, user_id, display_name, pronouns, bio, location, timezone,
+            birthday_month, birthday_day, avatar_url, created_at, updated_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(&display_name)
+    .bind(&pronouns)
+    .bind(&bio)
+    .bind(&location)
+    .bind(birthday_month)
+    .bind(birthday_day)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(row)
+}
+
 pub async fn get_profile(
     pool: &PgPool,
     guild_id: u64,
@@ -494,6 +582,71 @@ pub async fn find_unannounced_birthdays_for_date(
     .await?;
 
     Ok(rows)
+}
+
+/// Atomically claim unannounced celebrants in `birthday_announcement_log` BEFORE posting to
+/// Discord so a post-send database outage can never cause duplicate birthday posts on retry.
+/// Returns the subset of `user_ids` newly claimed by this call (preserving input order).
+pub async fn claim_birthdays_for_announcement(
+    pool: &PgPool,
+    guild_id: u64,
+    user_ids: &[u64],
+    local_date: NaiveDate,
+) -> ProfileResult<Vec<u64>> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let date_key = local_date.format("%Y-%m-%d").to_string();
+    let mut tx = pool.begin().await?;
+    let mut claimed = Vec::with_capacity(user_ids.len());
+    for &uid in user_ids {
+        let inserted: Option<i64> = sqlx::query_scalar(
+            r#"
+            INSERT INTO birthday_announcement_log (guild_id, user_id, announced_date)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (guild_id, user_id, announced_date) DO NOTHING
+            RETURNING user_id
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(uid as i64)
+        .bind(&date_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if inserted.is_some() {
+            claimed.push(uid);
+        }
+    }
+    tx.commit().await?;
+    Ok(claimed)
+}
+
+/// Release previously claimed birthday rows when Discord delivery fails so the next tick retries.
+pub async fn unclaim_birthdays_for_announcement(
+    pool: &PgPool,
+    guild_id: u64,
+    user_ids: &[u64],
+    local_date: NaiveDate,
+) -> ProfileResult<u64> {
+    if user_ids.is_empty() {
+        return Ok(0);
+    }
+    let date_key = local_date.format("%Y-%m-%d").to_string();
+    let ids_i64: Vec<i64> = user_ids.iter().map(|&id| id as i64).collect();
+    let res = sqlx::query(
+        r#"
+        DELETE FROM birthday_announcement_log
+        WHERE guild_id = $1
+          AND announced_date = $2
+          AND user_id = ANY($3::bigint[])
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&date_key)
+    .bind(&ids_i64)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Record that birthday announcements were sent for `user_ids` on `local_date` (idempotent).

@@ -20,9 +20,11 @@ use crate::serde_snowflake::from_db_id;
 
 pub use reconcile::{run_donation_reconciliation, spawn_donation_reconciliation_task};
 pub use roles::{
-    grant_supporter_role_across_participating_guilds, grant_supporter_role_and_notify,
-    is_reserved_supporter_role, member_has_role_in_cache, resync_supporter_role_on_join,
-    revoke_supporter_role_across_participating_guilds, revoke_supporter_role_and_notify,
+    SupporterRevocationOutcome, grant_supporter_role_across_participating_guilds,
+    grant_supporter_role_and_notify, grant_supporter_role_with_options, is_reserved_supporter_role,
+    member_has_role_in_cache, resync_supporter_role_on_join,
+    revoke_supporter_role_across_participating_guilds,
+    revoke_supporter_role_across_participating_guilds_checked, revoke_supporter_role_and_notify,
     validate_supporter_role,
 };
 
@@ -169,14 +171,16 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
     let missing_supporter_role = if active_verified.is_some()
         && guild_id > 0
         && let Some(role_nz) = settings.supporter_role_id.and_then(from_db_id)
-        && let Some(handle) = state.discord_handle().await
     {
-        member_has_role_in_cache(
-            &handle,
-            GuildId::new(guild_id),
-            ctx.author().id,
-            RoleId::new(role_nz.get()),
-        ) == Some(false)
+        let rid = RoleId::new(role_nz.get());
+        if let Some(member) = ctx.author_member().await {
+            !member.roles.contains(&rid)
+        } else if let Some(handle) = state.discord_handle().await {
+            member_has_role_in_cache(&handle, GuildId::new(guild_id), ctx.author().id, rid)
+                == Some(false)
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -311,13 +315,14 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
         let status_msg = if !still_verified {
             "⚠️ Your verified donor link is no longer active. Please re-claim or open `/ask-a-mod open` for help."
-        } else if grant_supporter_role_and_notify(
+        } else if grant_supporter_role_with_options(
             &state,
             guild_id,
             caller_id.get(),
             verified_link.id,
             &settings,
             "Member re-synced verified Supporter role via /donate",
+            false,
         )
         .await
         {

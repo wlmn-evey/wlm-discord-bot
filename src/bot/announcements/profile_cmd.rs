@@ -10,8 +10,8 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::profiles::{
-    UpsertMemberProfileInput, format_birthday_display, parse_birthday_mmdd,
-    validate_optional_timezone_db,
+    UpsertMemberProfileInput, UpsertProfileModalInput, format_birthday_display,
+    parse_birthday_mmdd, validate_optional_timezone_db,
 };
 
 const FIELD_DISPLAY_NAME: &str = "prof_display_name";
@@ -35,7 +35,6 @@ const COMMON_TIMEZONES: &[&str] = &[
     "America/Vancouver",
     "America/Sao_Paulo",
     "Europe/London",
-    "Europe/Dublin",
     "Europe/Paris",
     "Europe/Berlin",
     "Europe/Madrid",
@@ -225,10 +224,19 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
     let state = ctx.data();
     let uid = ctx.author().id.get();
 
-    let existing = db::profiles::get_profile(&state.pool, guild_id.get(), uid)
-        .await
-        .ok()
-        .flatten();
+    let existing = match db::profiles::get_profile(&state.pool, guild_id.get(), uid).await {
+        Ok(prof) => prof,
+        Err(err) => {
+            warn!(user_id = uid, error = %err, "Failed to load member profile before opening edit modal");
+            ctx.send(
+                poise::CreateReply::default()
+                    .content(format!("❌ {}", err.user_message()))
+                    .ephemeral(true),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
 
     let default_name = existing
         .as_ref()
@@ -321,23 +329,23 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
     let (birthday_month, birthday_day) = match parse_birthday_mmdd(bday_raw) {
         Ok(pair) => pair,
         Err(err) => {
-            reply_modal_ephemeral(ctx.http(), &modal_sub, format!("❌ {err}")).await;
+            reply_modal_ephemeral(ctx.http(), &modal_sub, format!("❌ {}", err.user_message()))
+                .await;
             return Ok(());
         }
     };
 
-    let input = UpsertMemberProfileInput {
+    let input = UpsertProfileModalInput {
         display_name,
         pronouns,
         bio,
         location,
-        timezone: existing.as_ref().and_then(|p| p.timezone.clone()),
         birthday_month,
         birthday_day,
-        avatar_url: existing.as_ref().and_then(|p| p.avatar_url.clone()),
     };
 
-    match db::profiles::upsert_profile(&state.pool, guild_id.get(), uid, &input).await {
+    match db::profiles::upsert_profile_modal_fields(&state.pool, guild_id.get(), uid, &input).await
+    {
         Ok(saved) => {
             let bday_note = match (saved.birthday_month, saved.birthday_day) {
                 (Some(m), Some(d)) => {
@@ -360,7 +368,8 @@ pub async fn edit(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
         Err(err) => {
             warn!(user_id = uid, error = %err, "Failed to save member profile from modal");
-            reply_modal_ephemeral(ctx.http(), &modal_sub, format!("❌ {err}")).await;
+            reply_modal_ephemeral(ctx.http(), &modal_sub, format!("❌ {}", err.user_message()))
+                .await;
         }
     }
     Ok(())
@@ -385,12 +394,20 @@ pub async fn timezone(
     let validated = match validate_optional_timezone_db(&state.pool, timezone.as_deref()).await {
         Ok(tz) => tz,
         Err(err) => {
-            ctx.say(format!("❌ {err}")).await?;
+            warn!(user_id = uid, error = %err, "Failed to validate profile timezone");
+            ctx.say(format!("❌ {}", err.user_message())).await?;
             return Ok(());
         }
     };
 
-    let existing = db::profiles::get_profile(&state.pool, guild_id.get(), uid).await?;
+    let existing = match db::profiles::get_profile(&state.pool, guild_id.get(), uid).await {
+        Ok(p) => p,
+        Err(err) => {
+            warn!(user_id = uid, error = %err, "Failed to load profile for timezone update");
+            ctx.say(format!("❌ {}", err.user_message())).await?;
+            return Ok(());
+        }
+    };
     let fallback_name = ctx
         .author_member()
         .await
@@ -415,7 +432,11 @@ pub async fn timezone(
         },
     };
 
-    db::profiles::upsert_profile(&state.pool, guild_id.get(), uid, &input).await?;
+    if let Err(err) = db::profiles::upsert_profile(&state.pool, guild_id.get(), uid, &input).await {
+        warn!(user_id = uid, error = %err, "Failed to save profile timezone");
+        ctx.say(format!("❌ {}", err.user_message())).await?;
+        return Ok(());
+    }
     let msg = match validated {
         Some(tz) => format!("✅ Your profile timezone is now set to `{tz}`."),
         None => "✅ Cleared your saved profile timezone.".to_string(),
@@ -498,4 +519,20 @@ pub async fn clear(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_timezones_fit_discord_25_option_limit_including_auckland() {
+        assert!(
+            COMMON_TIMEZONES.len() <= 25,
+            "COMMON_TIMEZONES has {} entries, exceeding Discord's 25-option autocomplete limit",
+            COMMON_TIMEZONES.len()
+        );
+        assert!(COMMON_TIMEZONES.contains(&"Pacific/Auckland"));
+        assert!(COMMON_TIMEZONES.contains(&"UTC"));
+    }
 }

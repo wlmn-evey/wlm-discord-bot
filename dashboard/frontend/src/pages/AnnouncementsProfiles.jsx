@@ -11,7 +11,8 @@ import {
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useDossier } from '../context/DossierContext';
 import { useToast } from '../context/ToastContext';
@@ -203,8 +204,14 @@ export default function AnnouncementsProfiles({ user }) {
       settingsMeta?.settings?.birthday_channel_id
   );
 
+  const schedGuard = useAbortableRequest();
+  const settingsGuard = useAbortableRequest();
+  const profilesGuard = useAbortableRequest();
+  const profileDetailGuard = useAbortableRequest();
+
   const loadScheduled = useCallback(async () => {
     if (!isAdmin) return;
+    const { signal, isCurrent } = schedGuard.begin();
     setSchedLoading(true);
     setSchedError(null);
     try {
@@ -213,20 +220,24 @@ export default function AnnouncementsProfiles({ user }) {
         limit: String(PAGE_SIZE),
         offset: String(schedOffset),
       });
-      const res = await apiFetch(`/api/announcements/scheduled?${params.toString()}`);
+      const res = await apiFetch(`/api/announcements/scheduled?${params.toString()}`, { signal });
+      if (!isCurrent()) return;
       setSchedData(res);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setSchedError(err.message || 'Could not load scheduled announcements.');
     } finally {
-      setSchedLoading(false);
+      if (isCurrent()) setSchedLoading(false);
     }
-  }, [isAdmin, statusFilter, schedOffset]);
+  }, [isAdmin, statusFilter, schedOffset, schedGuard]);
 
   const loadSettings = useCallback(async () => {
     if (!isAdmin) return;
+    const { signal, isCurrent } = settingsGuard.begin();
     setSettingsLoading(true);
     try {
-      const res = await apiFetch('/api/announcements/settings');
+      const res = await apiFetch('/api/announcements/settings', { signal });
+      if (!isCurrent()) return;
       setSettingsMeta(res);
       const s = res.settings;
       setFormScheduledEnabled(Boolean(s.scheduled_announcements_enabled));
@@ -239,13 +250,15 @@ export default function AnnouncementsProfiles({ user }) {
           '🎂 Happy Birthday to {mentions}! Wishing you a wonderful day!'
       );
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message || 'Could not load announcement settings.');
     } finally {
-      setSettingsLoading(false);
+      if (isCurrent()) setSettingsLoading(false);
     }
-  }, [isAdmin, toast]);
+  }, [isAdmin, toast, settingsGuard]);
 
   const loadProfiles = useCallback(async () => {
+    const { signal, isCurrent } = profilesGuard.begin();
     setProfilesLoading(true);
     setProfilesError(null);
     try {
@@ -256,14 +269,16 @@ export default function AnnouncementsProfiles({ user }) {
       if (profileSearch.trim()) {
         params.set('search', profileSearch.trim());
       }
-      const res = await apiFetch(`/api/admin/member-profiles?${params.toString()}`);
+      const res = await apiFetch(`/api/admin/member-profiles?${params.toString()}`, { signal });
+      if (!isCurrent()) return;
       setProfilesData(res);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setProfilesError(err.message || 'Could not load member profiles right now.');
     } finally {
-      setProfilesLoading(false);
+      if (isCurrent()) setProfilesLoading(false);
     }
-  }, [profileOffset, profileSearch]);
+  }, [profileOffset, profileSearch, profilesGuard]);
 
   useEffect(() => {
     if (activeTab === 'scheduled' && isAdmin) {
@@ -420,14 +435,19 @@ export default function AnnouncementsProfiles({ user }) {
   };
 
   const handleInspectProfile = async (userId) => {
+    const { signal, isCurrent } = profileDetailGuard.begin();
     setDetailLoading(true);
     try {
-      const res = await apiFetch(`/api/admin/member-profiles/${encodeURIComponent(userId)}`);
+      const res = await apiFetch(`/api/admin/member-profiles/${encodeURIComponent(userId)}`, {
+        signal,
+      });
+      if (!isCurrent()) return;
       setSelectedProfile(res);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message);
     } finally {
-      setDetailLoading(false);
+      if (isCurrent()) setDetailLoading(false);
     }
   };
 

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import {
   CakeIcon,
   GlobeAltIcon,
@@ -332,15 +332,15 @@ export default function MemberProfile() {
           onSelectGuild={handleSelectGuild}
         />
 
-        <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
+        <div className="wlm-surface p-6 sm:p-8 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3.5">
-              <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
-                <IdentificationIcon className="h-7 w-7" />
+              <div className="p-3 rounded-xl bg-accent-soft border border-accent-border text-accent-ink">
+                <IdentificationIcon className="h-7 w-7" aria-hidden="true" />
               </div>
               <div>
-                <h1 className="text-2xl font-bold text-white">My Community Profile</h1>
-                <p className="text-sm text-gray-400">
+                <h1 className="font-display text-2xl font-bold text-ink">My Community Profile</h1>
+                <p className="text-sm text-ink-muted">
                   Customize how you want to be known and optionally add your birthday (month &amp; day
                   only).
                 </p>
@@ -348,13 +348,13 @@ export default function MemberProfile() {
             </div>
             {member && (
               <div className="flex items-center gap-3">
-                <span className="text-sm text-gray-300">
-                  Signed in as <strong className="text-white">{member.display_name || member.username}</strong>
+                <span className="text-sm text-ink-secondary">
+                  Signed in as <strong className="text-ink">{member.display_name || member.username}</strong>
                 </span>
                 <button
                   type="button"
                   onClick={handleSignOut}
-                  className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-1.5 text-xs font-semibold text-gray-100"
+                  className="wlm-pressable rounded-lg bg-inset hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink transition-colors"
                 >
                   Sign Out
                 </button>
@@ -363,36 +363,39 @@ export default function MemberProfile() {
           </div>
 
           {authErrorParam && !member && (
-            <div className="p-3.5 rounded-xl bg-amber-900/40 border border-amber-600/60 text-amber-200 text-sm">
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm"
+            >
               {AUTH_ERROR_MESSAGES[authErrorParam] ||
                 'Discord sign-in could not be completed. Please try again.'}
             </div>
           )}
 
           {loading ? (
-            <div className="py-10 text-center text-sm text-gray-400">
+            <div className="py-10 text-center text-sm text-ink-muted">
               Loading your community profile...
             </div>
           ) : error ? (
             <div
               role="alert"
-              className="rounded-xl bg-red-950/60 border border-red-700 p-4 text-sm text-red-200 flex items-center justify-between gap-3"
+              className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex items-center justify-between gap-3"
             >
               <span>{error}</span>
               <button
                 type="button"
                 onClick={loadProfile}
-                className="px-3 py-1 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
+                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
               >
                 Retry
               </button>
             </div>
           ) : !member ? (
-            <div className="bg-gray-900/70 border border-gray-700 rounded-xl p-6 text-center space-y-4">
-              <h2 className="text-lg font-semibold text-white">
+            <div className="wlm-inset p-6 text-center space-y-4">
+              <h2 className="font-display text-lg font-semibold text-ink">
                 Sign in with Discord to edit your profile
               </h2>
-              <p className="text-sm text-gray-300 max-w-md mx-auto">
+              <p className="text-sm text-ink-secondary max-w-md mx-auto">
                 Your profile details are private by default and can be exported or erased anytime
                 under Privacy Settings.
               </p>
@@ -402,7 +405,7 @@ export default function MemberProfile() {
                     withGuildQuery('/profile', selectedGuildId)
                   )}`
                 )}
-                className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white transition"
+                className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover px-5 py-2.5 text-sm font-semibold text-on-accent transition-colors"
               >
                 Sign in with Discord
               </a>
@@ -413,7 +416,7 @@ export default function MemberProfile() {
                 <div>
                   <label
                     htmlFor="prof-name"
-                    className="block text-xs font-medium text-gray-300 mb-1.5"
+                    className="block text-xs font-medium text-ink-secondary mb-1.5"
                   >
                     Display Name *
                   </label>
@@ -424,13 +427,13 @@ export default function MemberProfile() {
                     maxLength={100}
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
                   />
                 </div>
                 <div>
                   <label
                     htmlFor="prof-pronouns"
-                    className="block text-xs font-medium text-gray-300 mb-1.5"
+                    className="block text-xs font-medium text-ink-secondary mb-1.5"
                   >
                     Pronouns (optional)
                   </label>
@@ -441,17 +444,17 @@ export default function MemberProfile() {
                     value={pronouns}
                     onChange={(e) => setPronouns(e.target.value)}
                     placeholder="e.g. she/her, they/them"
-                    className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
                   />
                 </div>
               </div>
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label htmlFor="prof-bio" className="text-xs font-medium text-gray-300">
+                  <label htmlFor="prof-bio" className="text-xs font-medium text-ink-secondary">
                     Bio (optional)
                   </label>
-                  <span className="text-[11px] text-gray-400">{bio.length} / 500</span>
+                  <span className="text-[11px] text-ink-muted tabular-nums">{bio.length} / 500</span>
                 </div>
                 <textarea
                   id="prof-bio"
@@ -460,7 +463,7 @@ export default function MemberProfile() {
                   value={bio}
                   onChange={(e) => setBio(e.target.value)}
                   placeholder="Share a bit about yourself..."
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+                  className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
                 />
               </div>
 
@@ -468,7 +471,7 @@ export default function MemberProfile() {
                 <div>
                   <label
                     htmlFor="prof-location"
-                    className="block text-xs font-medium text-gray-300 mb-1.5"
+                    className="block text-xs font-medium text-ink-secondary mb-1.5"
                   >
                     Location (optional, private)
                   </label>
@@ -479,20 +482,20 @@ export default function MemberProfile() {
                     value={location}
                     onChange={(e) => setLocation(e.target.value)}
                     placeholder="e.g. Seattle, WA"
-                    className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
                   />
                 </div>
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
-                    <label htmlFor="prof-tz" className="text-xs font-medium text-gray-300">
+                    <label htmlFor="prof-tz" className="text-xs font-medium text-ink-secondary">
                       Timezone (IANA, optional)
                     </label>
                     <button
                       type="button"
                       onClick={handleDetectTimezone}
-                      className="inline-flex items-center gap-1 text-[11px] text-indigo-300 hover:text-indigo-200"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-accent-ink hover:underline"
                     >
-                      <GlobeAltIcon className="h-3.5 w-3.5" />
+                      <GlobeAltIcon className="h-3.5 w-3.5" aria-hidden="true" />
                       Auto-detect
                     </button>
                   </div>
@@ -504,7 +507,7 @@ export default function MemberProfile() {
                     value={timezone}
                     onChange={(e) => setTimezone(e.target.value)}
                     placeholder="America/New_York"
-                    className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+                    className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
                   />
                   <datalist id="member-iana-tz">
                     {COMMON_TIMEZONES.map((tz) => (
@@ -514,9 +517,9 @@ export default function MemberProfile() {
                 </div>
               </div>
 
-              <div className="rounded-xl bg-gray-900/60 border border-gray-700 p-4 space-y-3">
-                <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                  <CakeIcon className="h-4 w-4 text-amber-300" />
+              <div className="wlm-inset p-4 space-y-3">
+                <div className="flex items-center gap-2 text-sm font-semibold text-ink">
+                  <CakeIcon className="h-4 w-4 text-ochre-ink" aria-hidden="true" />
                   Optional Birthday (Month &amp; Day Only)
                 </div>
                 <div className="grid grid-cols-2 gap-3">
@@ -533,7 +536,7 @@ export default function MemberProfile() {
                         if (Number(birthdayDay) > maxD) setBirthdayDay(String(maxD));
                       }
                     }}
-                    className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white"
+                    className="rounded-xl bg-card border border-line-strong px-3 py-2 text-sm text-ink focus:border-accent"
                   >
                     {MONTHS.map((m) => (
                       <option key={m.value || 'none'} value={m.value}>
@@ -547,7 +550,7 @@ export default function MemberProfile() {
                     required={Boolean(birthdayMonth)}
                     value={birthdayDay}
                     onChange={(e) => setBirthdayDay(e.target.value)}
-                    className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white disabled:opacity-40"
+                    className="rounded-xl bg-card border border-line-strong px-3 py-2 text-sm text-ink disabled:opacity-40 focus:border-accent"
                   >
                     <option value="">Day...</option>
                     {Array.from({ length: maxDayForMonth }, (_, idx) => (
@@ -558,7 +561,7 @@ export default function MemberProfile() {
                   </select>
                 </div>
                 {meta && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-gray-400">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-ink-muted">
                     <span>
                       {meta.birthday_opted_out
                         ? 'Birthday announcements are paused for your account.'
@@ -570,7 +573,7 @@ export default function MemberProfile() {
                       type="button"
                       disabled={optOutBusy}
                       onClick={handleToggleBirthdayOptOut}
-                      className="text-indigo-300 hover:text-indigo-200 font-medium"
+                      className="text-accent-ink hover:underline font-medium"
                     >
                       {optOutBusy
                         ? 'Updating...'
@@ -585,7 +588,7 @@ export default function MemberProfile() {
               <div>
                 <label
                   htmlFor="prof-avatar"
-                  className="block text-xs font-medium text-gray-300 mb-1.5"
+                  className="block text-xs font-medium text-ink-secondary mb-1.5"
                 >
                   Custom Avatar URL (Discord CDN HTTPS only, optional)
                 </label>
@@ -596,22 +599,22 @@ export default function MemberProfile() {
                   value={avatarUrl}
                   onChange={(e) => setAvatarUrl(e.target.value)}
                   placeholder="https://cdn.discordapp.com/avatars/..."
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+                  className="w-full rounded-xl bg-inset border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent"
                 />
-                <p className="text-[11px] text-gray-400 mt-1">
-                  Only HTTPS links hosted on <code className="text-gray-300">cdn.discordapp.com</code> or{' '}
-                  <code className="text-gray-300">media.discordapp.net</code> are accepted.
+                <p className="text-[11px] text-ink-muted mt-1">
+                  Only HTTPS links hosted on <code className="text-ink-secondary">cdn.discordapp.com</code> or{' '}
+                  <code className="text-ink-secondary">media.discordapp.net</code> are accepted.
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-700">
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-line">
                 {meta?.profile ? (
                   <button
                     type="button"
                     onClick={() => setConfirmDelete(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-red-900/40 hover:bg-red-700 text-red-200 border border-red-700/60 transition"
+                    className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-clay-bg hover:bg-clay-fill text-clay-ink hover:text-on-accent border border-clay-border transition-colors"
                   >
-                    <TrashIcon className="h-4 w-4" />
+                    <TrashIcon className="h-4 w-4" aria-hidden="true" />
                     Delete Profile
                   </button>
                 ) : (
@@ -620,7 +623,7 @@ export default function MemberProfile() {
                 <button
                   type="submit"
                   disabled={saving || !displayName.trim()}
-                  className="px-5 py-2.5 rounded-lg text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 transition"
+                  className="wlm-pressable px-5 py-2.5 rounded-xl text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50 transition-colors"
                 >
                   {saving ? 'Saving...' : 'Save Profile'}
                 </button>

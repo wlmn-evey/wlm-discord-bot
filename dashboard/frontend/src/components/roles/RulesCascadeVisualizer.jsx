@@ -240,7 +240,7 @@ export default function RulesCascadeVisualizer({
               id="cascade-channel-select"
               value={activeChannel.id}
               onChange={(e) => setSelectedChannelId(e.target.value)}
-              className="rounded-lg bg-gray-900 border border-gray-700 text-sm text-white px-3 py-1.5 focus:border-indigo-500 focus:outline-none min-w-[210px]"
+              className="rounded-lg bg-gray-900 border border-gray-700 text-sm text-white px-3 py-1.5 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent min-w-[210px]"
             >
               {channelGroups.map(([groupName, items]) => (
                 <optgroup key={groupName} label={groupName}>

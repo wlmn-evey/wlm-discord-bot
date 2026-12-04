@@ -29,8 +29,8 @@ use crate::state::AppState;
 
 use super::flags::format_staff_actor;
 use super::{
-    ActionResultResponse, AllowedChannelKinds, parse_optional_snowflake,
-    validate_guild_channel_strict,
+    ActionResultResponse, AllowedChannelKinds, batch_active_warning_counts,
+    parse_optional_snowflake, validate_guild_channel_strict,
 };
 
 fn map_qa_error(err: QaError) -> ApiError {
@@ -68,10 +68,12 @@ async fn resolve_member_display_name(state: &AppState, guild_id: u64, user_id: i
     format!("User {}", uid.get())
 }
 
-async fn resolve_author_mod_context(
-    state: &AppState,
+fn resolve_author_mod_context_from_batch(
+    handle: Option<&crate::state::DiscordHandle>,
     guild_id: u64,
     user_id: i64,
+    warning_counts: &HashMap<u64, i64>,
+    now_unix: i64,
 ) -> AuthorModContext {
     let Some(uid) = from_db_id(user_id) else {
         return AuthorModContext {
@@ -81,10 +83,8 @@ async fn resolve_author_mod_context(
             active_warnings: 0,
         };
     };
-    let now_unix = chrono::Utc::now().timestamp();
-    let (display_name, in_guild, timed_out_until) = if let Some(handle) =
-        state.discord_handle().await
-        && let Some(guild) = handle.cache.guild(GuildId::new(guild_id))
+    let (display_name, in_guild, timed_out_until) = if let Some(h) = handle
+        && let Some(guild) = h.cache.guild(GuildId::new(guild_id))
         && let Some(member) = guild.members.get(&UserId::new(uid.get()))
     {
         let timed_out = member
@@ -96,16 +96,30 @@ async fn resolve_author_mod_context(
         (format!("User {}", uid.get()), false, None)
     };
 
-    let (_, active_warnings) = db::warnings::count_user_warnings(&state.pool, guild_id, uid.get())
-        .await
-        .unwrap_or((0, 0));
-
+    let active_warnings = warning_counts.get(&uid.get()).copied().unwrap_or(0);
     AuthorModContext {
         display_name,
         in_guild,
         timed_out_until,
         active_warnings,
     }
+}
+
+async fn resolve_author_mod_context(
+    state: &AppState,
+    guild_id: u64,
+    user_id: i64,
+) -> AuthorModContext {
+    let handle = state.discord_handle().await;
+    let uids: Vec<u64> = from_db_id(user_id).map(|nz| nz.get()).into_iter().collect();
+    let warning_counts = batch_active_warning_counts(&state.pool, guild_id, &uids).await;
+    resolve_author_mod_context_from_batch(
+        handle.as_ref(),
+        guild_id,
+        user_id,
+        &warning_counts,
+        chrono::Utc::now().timestamp(),
+    )
 }
 
 // ── DTOs ────────────────────────────────────────────────────────────────────
@@ -353,11 +367,29 @@ async fn enrich_questions(
             .await
             .map_err(map_qa_error)?;
 
+    let handle = state.discord_handle().await;
+    let now_unix = chrono::Utc::now().timestamp();
+    let warning_counts = if can_moderate {
+        let author_uids: Vec<u64> = rows
+            .iter()
+            .filter_map(|q| from_db_id(q.author_id).map(|nz| nz.get()))
+            .collect();
+        batch_active_warning_counts(&state.pool, guild_id, &author_uids).await
+    } else {
+        HashMap::new()
+    };
+
     let mut out = Vec::with_capacity(rows.len());
     for mut q in rows {
         let tags = tags_map.remove(&q.id).unwrap_or_default();
         if can_moderate {
-            let author_ctx = resolve_author_mod_context(state, guild_id, q.author_id).await;
+            let author_ctx = resolve_author_mod_context_from_batch(
+                handle.as_ref(),
+                guild_id,
+                q.author_id,
+                &warning_counts,
+                now_unix,
+            );
             out.push(StaffQuestionDto {
                 question: q,
                 author_name: author_ctx.display_name,
@@ -735,10 +767,27 @@ pub async fn get_qa_question_detail(
         qa::list_answers(&state.pool, guild_id, question_id, !can_mod, 100, 0)
             .await
             .map_err(map_qa_error)?;
+    let handle = state.discord_handle().await;
+    let now_unix = chrono::Utc::now().timestamp();
+    let answer_warning_counts = if can_mod {
+        let author_uids: Vec<u64> = raw_answers
+            .iter()
+            .filter_map(|a| from_db_id(a.author_id).map(|nz| nz.get()))
+            .collect();
+        batch_active_warning_counts(&state.pool, guild_id, &author_uids).await
+    } else {
+        HashMap::new()
+    };
     let mut answers = Vec::with_capacity(raw_answers.len());
     for mut a in raw_answers {
         if can_mod {
-            let author_ctx = resolve_author_mod_context(&state, guild_id, a.author_id).await;
+            let author_ctx = resolve_author_mod_context_from_batch(
+                handle.as_ref(),
+                guild_id,
+                a.author_id,
+                &answer_warning_counts,
+                now_unix,
+            );
             answers.push(StaffAnswerDto {
                 answer: a,
                 author_name: author_ctx.display_name,
@@ -805,7 +854,7 @@ pub async fn moderate_qa_question(
         &state.pool,
         guild_id,
         action,
-        Some(updated.author_id as u64),
+        from_db_id(updated.author_id).map(|nz| nz.get()),
         None,
         actor_id,
         &format!(
@@ -896,7 +945,7 @@ pub async fn close_qa_question(
         &state.pool,
         guild_id,
         "qa_close_question",
-        Some(updated.author_id as u64),
+        from_db_id(updated.author_id).map(|nz| nz.get()),
         None,
         actor_id,
         &format!(
@@ -1155,7 +1204,7 @@ pub async fn moderate_qa_answer(
         &state.pool,
         guild_id,
         action,
-        Some(updated.author_id as u64),
+        from_db_id(updated.author_id).map(|nz| nz.get()),
         None,
         actor_id,
         &format!(
@@ -1341,11 +1390,14 @@ pub async fn delete_qa_answer(
         } else {
             "Failed to delete from Forum"
         };
+        let author_display = from_db_id(deleted.author_id)
+            .map(|uid| format!("<@{}>", uid.get()))
+            .unwrap_or_else(|| "Former member (anonymized)".to_string());
         let mut log_card = ModLogCard::new(
             format!("🗑️ Q&A Response Deleted (#{} · Dashboard)", deleted.id),
             Color::RED,
         )
-        .field("Author", format!("<@{}>", deleted.author_id))
+        .field("Author", author_display)
         .field("Question", format!("#{}", deleted.question_id))
         .field("Source", source_label)
         .field("Discord Message", discord_status)
@@ -1365,7 +1417,7 @@ pub async fn delete_qa_answer(
         &state.pool,
         guild_id,
         "qa_delete_answer",
-        Some(deleted.author_id as u64),
+        from_db_id(deleted.author_id).map(|nz| nz.get()),
         parent_q
             .as_ref()
             .and_then(|q| q.forum_thread_id)

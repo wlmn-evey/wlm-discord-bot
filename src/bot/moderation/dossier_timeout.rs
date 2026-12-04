@@ -240,7 +240,8 @@ pub(super) async fn process_dossier_timeout_modal(
         }
     };
 
-    let case_id = db::moderation::record_action(
+    let duration_minutes = ((total_secs + 59) / 60).max(1);
+    let case_id = match db::moderation::record_case(
         &ctx.data().pool,
         guild_id.get(),
         "timeout",
@@ -248,9 +249,23 @@ pub(super) async fn process_dossier_timeout_modal(
         Some(ctx.channel_id().get()),
         live_actor.user.id.get(),
         &format!("{human_dur}: {safe_reason}"),
+        "conduct",
+        db::moderation::default_severity_weight("timeout"),
+        Some(duration_minutes),
     )
     .await
-    .ok();
+    {
+        Ok(id) => Some(id),
+        Err(err) => {
+            error!(
+                guild_id = guild_id.get(),
+                user_id = member.user.id.get(),
+                error = %err,
+                "Failed to record dossier timeout case in moderation_logs"
+            );
+            None
+        }
+    };
 
     let guild_name = ctx
         .cache()

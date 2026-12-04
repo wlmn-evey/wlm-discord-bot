@@ -1,6 +1,6 @@
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, Member, Permissions};
+use serenity::{Color, CreateAllowedMentions, EditMessage, Member, MessageFlags, Permissions};
 use tracing::warn;
 
 use crate::bot::busy::send_ephemeral_with_share;
@@ -522,6 +522,8 @@ pub async fn feed(ctx: BotContext<'_>) -> Result<(), BotError> {
         );
         post_watch_thread_update(
             ctx.http(),
+            Some(ctx.cache()),
+            guild_id,
             outcome.watch_thread_id,
             outcome.channel_id,
             chaos_color(outcome.chaos_level),
@@ -689,7 +691,7 @@ pub async fn use_ammo(
             return reject_use_ammo(
                 ctx,
                 format!(
-                    "🛡️ **{}** has opted out of game participation via privacy settings.",
+                    "🛡️ **{}** is not currently participating in the Tomato & Goose games.",
                     t.display_name()
                 ),
             )
@@ -786,70 +788,117 @@ pub async fn use_ammo(
 
     match ammo_type {
         GooseAmmoType::StealthTomato => {
-            // Truly anonymous: post public channel card FIRST; only splat on success, refunding
-            // ammo and reporting honestly if posting fails.
+            // Truly anonymous: post the initial public card first so failed sends never apply a
+            // splat and refund the ammo preserving `original_expires_at`. Only announce `SPLATTED`
+            // after `apply_splatted_status` confirms the real expiry timestamp.
             let t = &targets[0];
-            let approx_until = (Utc::now()
-                + chrono::Duration::seconds(db::tomato::SPLATTED_DURATION_SECS))
-            .timestamp();
-            let splat_line = format!(
-                "\n🍅 **{}** is now **SPLATTED** *(fades <t:{approx_until}:R> · wipe clean with `/basil`!)*",
-                t.display_name()
-            );
+            let build_stealth_card = |splat_line: &str| {
+                vec![container(
+                    Color::from_rgb(55, 65, 81),
+                    vec![
+                        text("## 🥷 SPLAT from the Shadows!"),
+                        divider(),
+                        text(format!(
+                            "A **Stealth Tomato** flew out of nowhere and nailed <@{}> — whoever threw it vanished without a trace!{splat_line}",
+                            t.user.id.get()
+                        )),
+                        text(
+                            "-# Goose Chaos Arsenal · Wipe splats clean with `/basil` for a +5c hero bonus!",
+                        ),
+                    ],
+                )]
+            };
 
-            let public_card = vec![container(
-                Color::from_rgb(55, 65, 81),
-                vec![
-                    text("## 🥷 SPLAT from the Shadows!"),
-                    divider(),
-                    text(format!(
-                        "A **Stealth Tomato** flew out of nowhere and nailed <@{}> — whoever threw it vanished without a trace!{splat_line}",
-                        t.user.id.get()
-                    )),
-                    text(
-                        "-# Goose Chaos Arsenal · Wipe splats clean with `/basil` for a +5c hero bonus!",
-                    ),
-                ],
-            )];
-            if let Err(err) = ctx
+            let mut sent_msg = match ctx
                 .channel_id()
                 .send_message(
                     ctx.http(),
                     v2_channel_message(
-                        public_card,
+                        build_stealth_card(""),
                         CreateAllowedMentions::new().users(vec![t.user.id]),
                     ),
                 )
                 .await
             {
-                warn!(error = %err, "Failed to post anonymous Stealth Tomato card to channel; refunding ammo");
-                let _ = db::goose::refund_ammo(
-                    pool,
-                    guild_id,
-                    actor_id.get(),
-                    GooseAmmoType::StealthTomato,
-                    settings.ammo_expiry_hours,
-                    Utc::now(),
-                )
-                .await;
-                refund_user_cooldown(ctx);
-                let err_card = vec![container(
-                    Color::RED,
-                    vec![text(
-                        "⚠️ Couldn't deliver your **🥷 Stealth Tomato** in this channel (missing bot permissions or Discord error). Your ammo has been refunded!",
-                    )],
-                )];
-                send_v2_deferred(ctx, err_card, CreateAllowedMentions::new()).await?;
-                return Ok(());
-            }
+                Ok(msg) => msg,
+                Err(err) => {
+                    warn!(error = %err, "Failed to post anonymous Stealth Tomato card to channel; refunding ammo");
+                    if let Err(refund_err) = db::goose::refund_ammo(
+                        pool,
+                        guild_id,
+                        actor_id.get(),
+                        GooseAmmoType::StealthTomato,
+                        &consumed.original_expires_at,
+                        Utc::now(),
+                    )
+                    .await
+                    {
+                        warn!(
+                            user_id = actor_id.get(),
+                            error = %refund_err,
+                            "Failed to refund Stealth Tomato after send error"
+                        );
+                    }
+                    refund_user_cooldown(ctx);
+                    let err_card = vec![container(
+                        Color::RED,
+                        vec![text(
+                            "⚠️ Couldn't deliver your **🥷 Stealth Tomato** in this channel (missing bot permissions or Discord error). Your ammo has been refunded!",
+                        )],
+                    )];
+                    send_v2_deferred(ctx, err_card, CreateAllowedMentions::new()).await?;
+                    return Ok(());
+                }
+            };
 
-            let _ =
-                apply_splatted_status(ctx.http(), ctx.cache(), &ctx.data(), gid, t.user.id).await;
+            let splat_outcome_note =
+                match apply_splatted_status(ctx.http(), ctx.cache(), &ctx.data(), gid, t.user.id)
+                    .await
+                {
+                    Ok(Some(until_unix)) => {
+                        let splat_line = format!(
+                            "\n🍅 **{}** is now **SPLATTED** *(fades <t:{until_unix}:R> · wipe clean with `/basil`!)*",
+                            t.display_name()
+                        );
+                        if let Err(edit_err) = sent_msg
+                            .edit(
+                                ctx.http(),
+                                EditMessage::new()
+                                    .flags(MessageFlags::IS_COMPONENTS_V2)
+                                    .components(build_stealth_card(&splat_line))
+                                    .allowed_mentions(CreateAllowedMentions::new()),
+                            )
+                            .await
+                        {
+                            warn!(
+                                guild_id,
+                                message_id = sent_msg.id.get(),
+                                error = %edit_err,
+                                "Failed to append confirmed SPLATTED status to Stealth Tomato card"
+                            );
+                        }
+                        format!("🍅 Target is now **SPLATTED** *(fades <t:{until_unix}:R>)*.\n")
+                    }
+                    Ok(None) => {
+                        "ℹ️ Your Stealth Tomato landed, though the `🍅 Splatted` status did not apply.\n"
+                            .to_string()
+                    }
+                    Err(err) => {
+                        warn!(
+                            guild_id,
+                            user_id = t.user.id.get(),
+                            error = %err,
+                            "Failed to apply splatted status for Stealth Tomato"
+                        );
+                        "⚠️ Your Stealth Tomato landed, though the `🍅 Splatted` status couldn't be recorded right now.\n"
+                            .to_string()
+                    }
+                };
 
             let confirm = vec![container(
                 Color::from_rgb(55, 65, 81),
                 vec![text(format!(
-                    "🥷 **Stealth Tomato launched at {}!**\nNobody knows it was you.\n{remaining_note}",
+                    "🥷 **Stealth Tomato launched at {}!**\nNobody knows it was you.\n{splat_outcome_note}{remaining_note}",
                     t.display_name()
                 ))],
             )];
@@ -1142,10 +1191,26 @@ pub async fn history(ctx: BotContext<'_>) -> Result<(), BotError> {
             };
             let mut crowns = Vec::new();
             if let Some(nid) = r.nemesis_id.and_then(from_db_id) {
-                crowns.push(format!("🎯 <@{}>", nid.get()));
+                if ctx
+                    .data()
+                    .is_privacy_restricted(guild_id, nid.get(), "game_participation")
+                    .await
+                {
+                    crowns.push("🎯 *Private Member*".to_string());
+                } else {
+                    crowns.push(format!("🎯 <@{}>", nid.get()));
+                }
             }
             if let Some(cid) = r.champion_id.and_then(from_db_id) {
-                crowns.push(format!("🏆 <@{}>", cid.get()));
+                if ctx
+                    .data()
+                    .is_privacy_restricted(guild_id, cid.get(), "game_participation")
+                    .await
+                {
+                    crowns.push("🏆 *Private Member*".to_string());
+                } else {
+                    crowns.push(format!("🏆 <@{}>", cid.get()));
+                }
             }
             let crown_suffix = if crowns.is_empty() {
                 String::new()

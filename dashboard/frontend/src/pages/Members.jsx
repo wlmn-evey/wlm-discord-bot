@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   AcademicCapIcon,
@@ -8,7 +8,8 @@ import {
   TagIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch } from '../api';
+import { apiDownload, apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
@@ -64,6 +65,9 @@ function Members({ user }) {
   const [approveTarget, setApproveTarget] = useState(null);
   const [issueWarnOpen, setIssueWarnOpen] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+  const lastWrittenSearchRef = useRef(searchParams.toString());
+  const statsGuard = useAbortableRequest();
+  const dirGuard = useAbortableRequest();
 
   const buildFilterParams = useCallback(
     (includePagination = true) => {
@@ -84,6 +88,22 @@ function Members({ user }) {
     [search, status, roleId, presence, includeBots, sort, dir, pageSize, offset]
   );
 
+  // Re-sync filter state whenever external navigation or browser history updates URL query params
+  const searchString = searchParams.toString();
+  useEffect(() => {
+    if (searchString === lastWrittenSearchRef.current) return;
+    lastWrittenSearchRef.current = searchString;
+    const nextSort = searchParams.get('sort') || 'display_name';
+    setSearch(searchParams.get('q') || '');
+    setStatus(searchParams.get('status') || 'all');
+    setRoleId(searchParams.get('role_id') || '');
+    setPresence(searchParams.get('presence') || 'all');
+    setIncludeBots(searchParams.get('include_bots') === 'true');
+    setSort(nextSort);
+    setDir(searchParams.get('dir') || defaultDirForSort(nextSort));
+    setOffset(0);
+  }, [searchString, searchParams]);
+
   // Keep URL search params tidy for shareable filtered views
   useEffect(() => {
     const next = new URLSearchParams();
@@ -94,68 +114,74 @@ function Members({ user }) {
     if (includeBots) next.set('include_bots', 'true');
     if (sort !== 'display_name') next.set('sort', sort);
     if (dir !== defaultDirForSort(sort)) next.set('dir', dir);
-    setSearchParams(next, { replace: true });
+    const nextStr = next.toString();
+    if (nextStr !== lastWrittenSearchRef.current) {
+      lastWrittenSearchRef.current = nextStr;
+      setSearchParams(next, { replace: true });
+    }
   }, [search, status, roleId, presence, includeBots, sort, dir, setSearchParams]);
 
-  const loadStats = useCallback(async (isCancelled = () => false) => {
-    const data = await apiFetch('/api/members/stats');
-    if (!isCancelled()) setStats(data);
-  }, []);
+  const loadStats = useCallback(async () => {
+    const { signal, isCurrent } = statsGuard.begin();
+    try {
+      const data = await apiFetch('/api/members/stats', { signal });
+      if (!isCurrent()) return;
+      setStats(data);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      throw err;
+    }
+  }, [statsGuard]);
 
-  const loadDirectory = useCallback(
-    async (isCancelled = () => false) => {
-      try {
-        setLoadingDir(true);
-        const params = buildFilterParams(true);
-        const data = await apiFetch(`/api/members/directory?${params.toString()}`);
-        if (!isCancelled()) {
-          const totalFiltered = data.filtered_count ?? 0;
-          if (offset > 0 && (totalFiltered === 0 || offset >= totalFiltered)) {
-            setOffset(totalFiltered === 0 ? 0 : Math.floor((totalFiltered - 1) / pageSize) * pageSize);
-            return;
-          }
-          setDirectory(data);
-          // Cache loaded member summaries so bulk actions know onboarding state across pages
-          setSelectedCache((prev) => {
-            const next = { ...prev };
-            for (const m of data.members || []) {
-              next[m.id] = m;
-            }
-            return next;
-          });
-        }
-      } finally {
-        if (!isCancelled()) setLoadingDir(false);
+  const loadDirectory = useCallback(async () => {
+    const { signal, isCurrent } = dirGuard.begin();
+    try {
+      setLoadingDir(true);
+      const params = buildFilterParams(true);
+      const data = await apiFetch(`/api/members/directory?${params.toString()}`, { signal });
+      if (!isCurrent()) return;
+      const totalFiltered = data.filtered_count ?? 0;
+      if (offset > 0 && (totalFiltered === 0 || offset >= totalFiltered)) {
+        setOffset(totalFiltered === 0 ? 0 : Math.floor((totalFiltered - 1) / pageSize) * pageSize);
+        return;
       }
-    },
-    [buildFilterParams, offset, pageSize]
-  );
+      setDirectory(data);
+      // Cache loaded member summaries so bulk actions know onboarding state across pages
+      setSelectedCache((prev) => {
+        const next = { ...prev };
+        for (const m of data.members || []) {
+          next[m.id] = m;
+        }
+        return next;
+      });
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      throw err;
+    } finally {
+      if (isCurrent()) setLoadingDir(false);
+    }
+  }, [buildFilterParams, offset, pageSize, dirGuard]);
 
   // Load stats on mount & after mutations
   useEffect(() => {
-    let cancelled = false;
-    loadStats(() => cancelled).catch((err) => {
-      if (!cancelled) toast.error(`Couldn't load member stats: ${err.message}`);
+    loadStats().catch((err) => {
+      if (!isAbortError(err)) toast.error(`Couldn't load member stats: ${err.message}`);
     });
-    return () => {
-      cancelled = true;
-    };
   }, [loadStats, refreshTick, toast]);
 
   // Load directory whenever filters/pagination/mutations change (debounced for search typing)
   useEffect(() => {
-    let cancelled = false;
     const delay = search.trim() ? 220 : 0;
     const timer = window.setTimeout(() => {
-      loadDirectory(() => cancelled).catch((err) => {
-        if (!cancelled) toast.error(err.message);
+      loadDirectory().catch((err) => {
+        if (!isAbortError(err)) toast.error(err.message);
       });
     }, delay);
     return () => {
-      cancelled = true;
       window.clearTimeout(timer);
+      dirGuard.abort();
     };
-  }, [loadDirectory, search, refreshTick, toast]);
+  }, [loadDirectory, search, refreshTick, toast, dirGuard]);
 
   const refreshAll = useCallback(async () => {
     try {

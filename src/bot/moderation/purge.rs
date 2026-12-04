@@ -1,10 +1,18 @@
+use std::time::Duration as StdDuration;
+
 use chrono::{Duration, Utc};
+use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ChannelType, Color, EditChannel, EditThread, GenericChannelId, GetMessages, MessageType, User,
+    ButtonStyle, ChannelType, Color, ComponentInteractionCollector, CreateAllowedMentions,
+    CreateButton, EditChannel, EditThread, GenericChannelId, GetMessages, MessageType, User,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
+use crate::bot::ui::{
+    button_row, container, divider, edit_v2_deferred, safe_v2_text, send_v2_deferred,
+    spawn_ephemeral_click_notice, text, update_v2_component,
+};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::serde_snowflake::normalize_reason;
@@ -13,13 +21,7 @@ use super::channel_ops::{ChannelPermTarget, check_channel_permissions};
 use super::mod_log::{ModLogCard, send_mod_log_v2};
 
 /// Set or turn off slowmode in a text channel, forum, or thread.
-#[poise::command(
-    slash_command,
-    guild_only,
-    required_permissions = "MANAGE_CHANNELS",
-    required_bot_permissions = "MANAGE_CHANNELS",
-    default_member_permissions = "MANAGE_CHANNELS"
-)]
+#[poise::command(slash_command, guild_only)]
 pub async fn slowmode(
     ctx: BotContext<'_>,
     #[description = "Delay in seconds (0 = off, up to 21600 = 6 hours)"]
@@ -109,7 +111,7 @@ pub async fn slowmode(
     }
 
     let label = format_slowmode_duration(seconds);
-    db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
         "slowmode",
@@ -118,7 +120,15 @@ pub async fn slowmode(
         ctx.author().id.get(),
         &format!("Set slowmode to {label}: {safe_reason}"),
     )
-    .await?;
+    .await
+    {
+        warn!(
+            guild_id = guild_id.get(),
+            channel_id = target_id.get(),
+            error = %err,
+            "Failed to record slowmode audit action"
+        );
+    }
 
     let log_card = ModLogCard::new(
         "🐢 Channel Slowmode Updated",
@@ -224,16 +234,11 @@ pub async fn purge(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
-    let has_filter =
-        user.is_some() || only_bots || only_links || only_attachments || contains_needle.is_some();
 
     let allow_pinned = include_pinned.unwrap_or(false);
     let channel_id = ctx.channel_id();
-    let fetch_limit = if has_filter || !allow_pinned {
-        100
-    } else {
-        count
-    };
+    // Always fetch up to 100 messages so skipped system/>14d messages never under-fetch the requested count.
+    let fetch_limit = 100u8;
     let fetched = match channel_id
         .messages(ctx.http(), GetMessages::new().limit(fetch_limit))
         .await
@@ -256,6 +261,7 @@ pub async fn purge(
     let mut skipped_old = 0usize;
     let mut skipped_pinned = 0usize;
     let mut skipped_system = 0usize;
+    let mut matched_pinned = 0usize;
 
     for m in fetched {
         if to_delete.len() >= target_limit {
@@ -284,9 +290,12 @@ pub async fn purge(
             skipped_system += 1;
             continue;
         }
-        if m.pinned() && !allow_pinned {
-            skipped_pinned += 1;
-            continue;
+        if m.pinned() {
+            if !allow_pinned {
+                skipped_pinned += 1;
+                continue;
+            }
+            matched_pinned += 1;
         }
         if m.timestamp.unix_timestamp() < cutoff_unix {
             skipped_old += 1;
@@ -324,26 +333,6 @@ pub async fn purge(
         .map(|r| normalize_reason(r, 400))
         .unwrap_or_else(|| "Channel cleanup via /purge".to_string());
 
-    let deleted_count = to_delete.len();
-    let delete_res = if deleted_count == 1 {
-        ctx.http()
-            .delete_message(channel_id, to_delete[0], Some(&safe_reason))
-            .await
-    } else {
-        let payload = serde_json::json!({ "messages": to_delete });
-        ctx.http()
-            .delete_messages(channel_id, &payload, Some(&safe_reason))
-            .await
-    };
-    if let Err(err) = delete_res {
-        error!(channel_id = channel_id.get(), error = %err, "Bulk message delete failed");
-        ctx.say(
-            "Couldn't delete those messages. Make sure I have Manage Messages permission here.",
-        )
-        .await?;
-        return Ok(());
-    }
-
     let mut active_filters = Vec::new();
     if let Some(ref u) = user {
         active_filters.push(format!("user {}", u.name));
@@ -364,11 +353,146 @@ pub async fn purge(
         ));
     }
 
+    let deleted_count = to_delete.len();
     let msg_word = if deleted_count == 1 {
         "message"
     } else {
         "messages"
     };
+
+    // Require explicit ephemeral confirmation for high-impact purges (`include_pinned: true` or `count >= 25`).
+    let mut confirmed_comp = None;
+    if allow_pinned || count >= 25 {
+        let state = ctx.data();
+        let caller_id = ctx.author().id;
+        let inv_id = ctx.id();
+        let confirm_id = format!("purge_confirm_{inv_id}");
+        let cancel_id = format!("purge_cancel_{inv_id}");
+
+        let mut details = vec![format!(
+            "About to permanently delete **{deleted_count}** {msg_word} in <#{}>.",
+            channel_id.get()
+        )];
+        if allow_pinned {
+            let pin_note = if matched_pinned > 0 {
+                format!("⚠️ **Includes {matched_pinned} pinned message(s)!**")
+            } else {
+                "⚠️ **`include_pinned` is enabled** (0 pinned messages matched this batch)."
+                    .to_string()
+            };
+            details.push(pin_note);
+        }
+        if !active_filters.is_empty() {
+            details.push(format!("**Filters:** {}", active_filters.join(" · ")));
+        }
+        details.push(format!("**Reason:** {safe_reason}"));
+        details.push("-# This cannot be undone · Confirmation expires in 30 seconds.".to_string());
+
+        let confirm_card = vec![container(
+            Color::RED,
+            vec![
+                text("### ⚠️ Confirm High-Impact Message Purge"),
+                divider(),
+                text(safe_v2_text(&details.join("\n"), 1_500)),
+                divider(),
+                button_row(vec![
+                    CreateButton::new(confirm_id.clone())
+                        .label(format!("Confirm Purge ({deleted_count})"))
+                        .style(ButtonStyle::Danger),
+                    CreateButton::new(cancel_id.clone())
+                        .label("Cancel")
+                        .style(ButtonStyle::Secondary),
+                ]),
+            ],
+        )];
+        send_v2_deferred(ctx, confirm_card, CreateAllowedMentions::new()).await?;
+
+        let c_id = confirm_id.clone();
+        let x_id = cancel_id.clone();
+        let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+            .filter(move |i| {
+                let cid = i.data.custom_id.as_str();
+                cid == c_id || cid == x_id
+            })
+            .timeout(StdDuration::from_secs(30))
+            .stream();
+        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(30);
+
+        confirmed_comp = loop {
+            let click = tokio::select! {
+                _ = state.shutdown.cancelled() => None,
+                res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+            };
+            let Some(comp) = click else {
+                break None;
+            };
+            if comp.user.id != caller_id {
+                spawn_ephemeral_click_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "Only the moderator who ran `/purge` can confirm this.",
+                );
+                continue;
+            }
+            if comp.guild_id != Some(guild_id) {
+                spawn_ephemeral_click_notice(
+                    ctx.serenity_context().http.clone(),
+                    comp,
+                    "This confirmation only works in the server where you ran `/purge`.",
+                );
+                continue;
+            }
+            if comp.data.custom_id.as_str() == cancel_id {
+                let cancelled = vec![container(
+                    Color::DARK_GREY,
+                    vec![text("✅ Purge cancelled — no messages were deleted.")],
+                )];
+                let _ =
+                    update_v2_component(ctx.http(), &comp, cancelled, CreateAllowedMentions::new())
+                        .await;
+                return Ok(());
+            }
+            let _ = comp
+                .create_response(ctx.http(), serenity::CreateInteractionResponse::Acknowledge)
+                .await;
+            break Some(comp);
+        };
+
+        if confirmed_comp.is_none() {
+            let expired = vec![container(
+                Color::DARK_GREY,
+                vec![text(
+                    "⏱️ Purge confirmation timed out — no messages were deleted.",
+                )],
+            )];
+            edit_v2_deferred(ctx, expired, CreateAllowedMentions::new()).await;
+            return Ok(());
+        }
+    }
+
+    let delete_res = if deleted_count == 1 {
+        ctx.http()
+            .delete_message(channel_id, to_delete[0], Some(&safe_reason))
+            .await
+    } else {
+        let payload = serde_json::json!({ "messages": to_delete });
+        ctx.http()
+            .delete_messages(channel_id, &payload, Some(&safe_reason))
+            .await
+    };
+    if let Err(err) = delete_res {
+        error!(channel_id = channel_id.get(), error = %err, "Bulk message delete failed");
+        let err_msg =
+            "Couldn't delete those messages. Make sure I have Manage Messages permission here.";
+        if confirmed_comp.is_some() {
+            let err_card = vec![container(Color::RED, vec![text(format!("❌ {err_msg}"))])];
+            edit_v2_deferred(ctx, err_card, CreateAllowedMentions::new()).await;
+        } else {
+            ctx.say(err_msg).await?;
+        }
+        return Ok(());
+    }
+
     let target_uid = user.as_ref().map(|u| u.id.get());
     let filter_note = if active_filters.is_empty() {
         String::new()
@@ -377,7 +501,7 @@ pub async fn purge(
     };
     let audit_detail = format!("Purged {deleted_count} {msg_word}{filter_note}: {safe_reason}");
 
-    db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
         "purge",
@@ -386,7 +510,15 @@ pub async fn purge(
         ctx.author().id.get(),
         &audit_detail,
     )
-    .await?;
+    .await
+    {
+        warn!(
+            guild_id = guild_id.get(),
+            channel_id = channel_id.get(),
+            error = %err,
+            "Failed to record purge audit action after deleting messages"
+        );
+    }
 
     let mut sorted_authors: Vec<(u64, usize)> = author_counts.into_iter().collect();
     sorted_authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -431,11 +563,16 @@ pub async fn purge(
     } else {
         format!(" *({})*", extras.join(", "))
     };
-    ctx.say(format!(
+    let done_msg = format!(
         "🧹 Deleted **{deleted_count}** {msg_word} in <#{}>.{suffix}",
         channel_id.get()
-    ))
-    .await?;
+    );
+    if confirmed_comp.is_some() {
+        let done_card = vec![container(Color::DARK_GREEN, vec![text(done_msg)])];
+        edit_v2_deferred(ctx, done_card, CreateAllowedMentions::new()).await;
+    } else {
+        ctx.say(done_msg).await?;
+    }
     Ok(())
 }
 

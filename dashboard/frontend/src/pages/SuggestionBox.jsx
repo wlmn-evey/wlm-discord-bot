@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   CheckCircleIcon,
@@ -7,13 +7,15 @@ import {
   MagnifyingGlassIcon,
   XCircleIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TimeDisplay from '../components/TimeDisplay';
 import { SUGGESTION_CATEGORIES, categoryLabel } from '../components/suggestions/constants';
+import { handleRovingKeyDown } from '../utils/a11y';
 import {
   SuggestionDetailModal,
   SuggestionRejectModal,
@@ -63,30 +65,60 @@ export default function SuggestionBox({ user }) {
   const [rejectTarget, setRejectTarget] = useState(null);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const tabPrefix = useId();
+  const tabRefs = useRef([]);
+  const suggestionTabs = useMemo(
+    () => [
+      ...(canModerate ? [{ id: 'pending', label: 'Pending Review' }] : []),
+      { id: 'all', label: 'All Suggestions' },
+      ...(isAdmin ? [{ id: 'settings', label: 'Settings & Panel' }] : []),
+    ],
+    [canModerate, isAdmin]
+  );
+  const settingsGuard = useAbortableRequest();
+  const pendingGuard = useAbortableRequest();
+  const listGuard = useAbortableRequest();
+  const detailGuard = useAbortableRequest();
 
   const loadSettings = useCallback(async () => {
-    const cfg = await apiFetch('/api/suggestions/settings');
-    setSettings(cfg);
-  }, []);
+    const { signal, isCurrent } = settingsGuard.begin();
+    try {
+      const cfg = await apiFetch('/api/suggestions/settings', { signal });
+      if (!isCurrent()) return;
+      setSettings(cfg);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      throw err;
+    }
+  }, [settingsGuard]);
 
   const loadPending = useCallback(async () => {
     if (!canModerate) return;
-    const res = await apiFetch(
-      `/api/suggestions?status=pending&sort=oldest&limit=${PENDING_PAGE_SIZE}&offset=${pendingOffset}`
-    );
-    const total = res.total ?? (res.suggestions || []).length;
-    if (pendingOffset > 0 && (total === 0 || pendingOffset >= total)) {
-      setPendingOffset(
-        total === 0 ? 0 : Math.floor((total - 1) / PENDING_PAGE_SIZE) * PENDING_PAGE_SIZE
+    const { signal, isCurrent } = pendingGuard.begin();
+    try {
+      const res = await apiFetch(
+        `/api/suggestions?status=pending&sort=oldest&limit=${PENDING_PAGE_SIZE}&offset=${pendingOffset}`,
+        { signal }
       );
-      return;
+      if (!isCurrent()) return;
+      const total = res.total ?? (res.suggestions || []).length;
+      if (pendingOffset > 0 && (total === 0 || pendingOffset >= total)) {
+        setPendingOffset(
+          total === 0 ? 0 : Math.floor((total - 1) / PENDING_PAGE_SIZE) * PENDING_PAGE_SIZE
+        );
+        return;
+      }
+      setPendingItems(res.suggestions || []);
+      setPendingTotal(total);
+      if (res.counts) setCounts(res.counts);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      throw err;
     }
-    setPendingItems(res.suggestions || []);
-    setPendingTotal(total);
-    if (res.counts) setCounts(res.counts);
-  }, [canModerate, pendingOffset]);
+  }, [canModerate, pendingOffset, pendingGuard]);
 
   const loadList = useCallback(async () => {
+    const { signal, isCurrent } = listGuard.begin();
     const params = new URLSearchParams({
       limit: String(PAGE_SIZE),
       offset: String(offset),
@@ -95,47 +127,67 @@ export default function SuggestionBox({ user }) {
     if (statusFilter) params.set('status', statusFilter);
     if (categoryFilter) params.set('category', categoryFilter);
     if (searchText.trim()) params.set('q', searchText.trim());
-    const res = await apiFetch(`/api/suggestions?${params.toString()}`);
-    const total = res.total ?? 0;
-    if (offset > 0 && (total === 0 || offset >= total)) {
-      setOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
-      return;
+    try {
+      const res = await apiFetch(`/api/suggestions?${params.toString()}`, { signal });
+      if (!isCurrent()) return;
+      const total = res.total ?? 0;
+      if (offset > 0 && (total === 0 || offset >= total)) {
+        setOffset(total === 0 ? 0 : Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE);
+        return;
+      }
+      setListData(res);
+      if (res.counts) setCounts(res.counts);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      throw err;
     }
-    setListData(res);
-    if (res.counts) setCounts(res.counts);
-  }, [statusFilter, categoryFilter, sortBy, searchText, offset]);
+  }, [statusFilter, categoryFilter, sortBy, searchText, offset, listGuard]);
 
   const refreshAll = useCallback(async () => {
     setRefreshing(true);
     try {
       await Promise.all([loadSettings(), loadPending(), loadList()]);
     } catch (err) {
-      toast.error(err.message || 'Failed to load Suggestion Box.');
+      if (!isAbortError(err)) {
+        toast.error(err.message || 'Failed to load Suggestion Box.');
+      }
     } finally {
       setRefreshing(false);
     }
   }, [loadSettings, loadPending, loadList, toast]);
 
   useEffect(() => {
-    loadSettings().catch((err) => toast.error(err.message || 'Failed to load settings.'));
+    loadSettings().catch((err) => {
+      if (!isAbortError(err)) toast.error(err.message || 'Failed to load settings.');
+    });
   }, [loadSettings, toast]);
 
   useEffect(() => {
-    loadPending().catch((err) => toast.error(err.message || 'Failed to load pending queue.'));
+    loadPending().catch((err) => {
+      if (!isAbortError(err)) toast.error(err.message || 'Failed to load pending queue.');
+    });
   }, [loadPending, toast]);
 
   useEffect(() => {
     const t = setTimeout(() => {
-      loadList().catch((err) => toast.error(err.message || 'Failed to load suggestions.'));
+      loadList().catch((err) => {
+        if (!isAbortError(err)) toast.error(err.message || 'Failed to load suggestions.');
+      });
     }, 180);
-    return () => clearTimeout(t);
-  }, [loadList, toast]);
+    return () => {
+      clearTimeout(t);
+      listGuard.abort();
+    };
+  }, [loadList, toast, listGuard]);
 
   const openDetail = async (id) => {
+    const { signal, isCurrent } = detailGuard.begin();
     try {
-      const fresh = await apiFetch(`/api/suggestions/${id}`);
+      const fresh = await apiFetch(`/api/suggestions/${id}`, { signal });
+      if (!isCurrent()) return;
       setDetailItem(fresh);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message || 'Failed to load suggestion details.');
     }
   };
@@ -309,59 +361,61 @@ export default function SuggestionBox({ user }) {
           role="tablist"
           aria-label="Suggestion Box views"
         >
-          {canModerate && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'pending'}
-              onClick={() => setTab('pending')}
-              className={`px-4 py-2 rounded-lg text-sm font-medium transition inline-flex items-center gap-2 ${
-                tab === 'pending'
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
-              }`}
-            >
-              Pending Review
-              {(counts?.pending ?? 0) > 0 && (
-                <span className="px-2 py-0.5 text-xs rounded-full bg-amber-500/25 text-amber-200 border border-amber-400/40">
-                  {counts.pending}
-                </span>
-              )}
-            </button>
-          )}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'all'}
-            onClick={() => setTab('all')}
-            className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
-              tab === 'all'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
-            }`}
-          >
-            All Suggestions ({counts?.total ?? 0})
-          </button>
-          {isAdmin && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'settings'}
-              onClick={() => setTab('settings')}
-              className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
-                tab === 'settings'
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
-              }`}
-            >
-              Settings &amp; Panel
-            </button>
-          )}
+          {suggestionTabs.map((t, idx) => {
+            const selected = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                id={`${tabPrefix}-tab-${t.id}`}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`${tabPrefix}-panel-${t.id}`}
+                tabIndex={selected ? 0 : -1}
+                onKeyDown={(e) =>
+                  handleRovingKeyDown(
+                    e,
+                    suggestionTabs,
+                    idx,
+                    (next) => setTab(next.id),
+                    tabRefs
+                  )
+                }
+                onClick={() => setTab(t.id)}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition inline-flex items-center gap-2 ${
+                  selected
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                }`}
+              >
+                {t.id === 'pending' && (
+                  <>
+                    Pending Review
+                    {(counts?.pending ?? 0) > 0 && (
+                      <span className="px-2 py-0.5 text-xs rounded-full bg-amber-500/25 text-amber-200 border border-amber-400/40">
+                        {counts.pending}
+                      </span>
+                    )}
+                  </>
+                )}
+                {t.id === 'all' && `All Suggestions (${counts?.total ?? 0})`}
+                {t.id === 'settings' && 'Settings & Panel'}
+              </button>
+            );
+          })}
         </div>
 
         {/* Pending Queue Tab */}
         {tab === 'pending' && canModerate && (
-          <div className="space-y-3">
+          <div
+            id={`${tabPrefix}-panel-pending`}
+            role="tabpanel"
+            aria-labelledby={`${tabPrefix}-tab-pending`}
+            className="space-y-3"
+          >
             {pendingItems.length === 0 ? (
               <div className="rounded-xl bg-gray-800/50 border border-gray-700/80 p-8 text-center">
                 <p className="text-sm text-gray-300 font-medium">No suggestions awaiting approval!</p>
@@ -478,24 +532,31 @@ export default function SuggestionBox({ user }) {
 
         {/* All Suggestions Tab */}
         {tab === 'all' && (
-          <div className="space-y-4">
+          <div
+            id={`${tabPrefix}-panel-all`}
+            role="tabpanel"
+            aria-labelledby={`${tabPrefix}-tab-all`}
+            className="space-y-4"
+          >
             {/* Filters */}
             <div className="flex flex-wrap items-center gap-3 bg-gray-800/50 border border-gray-700/80 rounded-xl p-4">
               <div className="relative flex-1 min-w-[200px]">
-                <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                 <input
                   type="text"
+                  aria-label="Search suggestions"
                   value={searchText}
                   onChange={(e) => {
                     setSearchText(e.target.value);
                     setOffset(0);
                   }}
                   placeholder="Search title, body, or #ID…"
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 pl-9 pr-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full rounded-lg bg-gray-900 border border-gray-700 pl-9 pr-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
                 />
               </div>
 
               <select
+                aria-label="Filter suggestions by status"
                 value={statusFilter}
                 onChange={(e) => {
                   setStatusFilter(e.target.value);
@@ -511,6 +572,7 @@ export default function SuggestionBox({ user }) {
               </select>
 
               <select
+                aria-label="Filter suggestions by category"
                 value={categoryFilter}
                 onChange={(e) => {
                   setCategoryFilter(e.target.value);
@@ -527,6 +589,7 @@ export default function SuggestionBox({ user }) {
               </select>
 
               <select
+                aria-label="Sort suggestions"
                 value={sortBy}
                 onChange={(e) => {
                   setSortBy(e.target.value);
@@ -643,14 +706,20 @@ export default function SuggestionBox({ user }) {
 
         {/* Settings Tab */}
         {tab === 'settings' && isAdmin && (
-          <SuggestionSettingsTab
-            settings={settings}
-            textChannels={textChannels}
-            forumChannels={forumChannels}
-            busy={busy}
-            onSaveSettings={handleSaveSettings}
-            onPostHubPanel={handlePostHubPanel}
-          />
+          <div
+            id={`${tabPrefix}-panel-settings`}
+            role="tabpanel"
+            aria-labelledby={`${tabPrefix}-tab-settings`}
+          >
+            <SuggestionSettingsTab
+              settings={settings}
+              textChannels={textChannels}
+              forumChannels={forumChannels}
+              busy={busy}
+              onSaveSettings={handleSaveSettings}
+              onPostHubPanel={handlePostHubPanel}
+            />
+          </div>
         )}
       </div>
 

@@ -173,12 +173,17 @@ pub(super) async fn handle_caprese_combo_click(
     if state
         .is_privacy_restricted(gid, defender.0.get(), "game_participation")
         .await
+        || db::tomato::get_stats(pool, scope_key, defender.0.get())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.opted_out)
     {
         spawn_ephemeral_notice(
             ctx.serenity_context().http.clone(),
             comp,
             format!(
-                "🛡️ **{}** has opted out of game participation via privacy settings.",
+                "🛡️ **{}** is not currently participating in the Tomato Game.",
                 defender.1
             ),
         );
@@ -467,6 +472,9 @@ pub(super) async fn handle_caprese_combo_click(
         .and_then(|m| m.nick.as_deref())
         .unwrap_or_else(|| comp.user.display_name())
         .to_string();
+
+    // Re-check all Caprese participants' opt-out & GDPR restriction states right before DB
+    // settlement so no mid-window opt-out is credited coins or stats.
     let mut chef_ids = Vec::new();
     let mut chef_names = Vec::new();
     for (uid, name) in [
@@ -474,10 +482,37 @@ pub(super) async fn handle_caprese_combo_click(
         (mozz_uid.get(), mozz_name.as_str()),
         (comp.user.id.get(), basil_name.as_str()),
     ] {
-        if uid != defender.0.get() && !chef_ids.contains(&uid) {
-            chef_ids.push(uid);
-            chef_names.push(name.to_string());
+        if uid == defender.0.get() || chef_ids.contains(&uid) {
+            continue;
         }
+        if state
+            .is_privacy_restricted(gid, uid, "game_participation")
+            .await
+        {
+            continue;
+        }
+        let opted_out = match db::tomato::get_stats(pool, scope_key, uid).await {
+            Ok(opt) => opt.is_some_and(|s| s.opted_out),
+            Err(_) => true,
+        };
+        if opted_out {
+            continue;
+        }
+        chef_ids.push(uid);
+        chef_names.push(name.to_string());
+    }
+    if chef_ids.is_empty() {
+        state
+            .caprese_target_cooldowns
+            .remove(&(gid, defender.0.get()));
+        spawn_ephemeral_notice(
+            ctx.serenity_context().http.clone(),
+            comp,
+            "Couldn't plate that Caprese because the participating chefs opted out.".to_string(),
+        );
+        return Ok(CapreseClickOutcome::Handled {
+            extend_deadline: false,
+        });
     }
 
     match db::tomato::record_caprese_combo(pool, scope_key, gid, &chef_ids, defender.0.get()).await

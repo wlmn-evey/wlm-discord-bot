@@ -78,6 +78,14 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
+    // Fast-path in-memory cooldown BEFORE any database queries (`get_inquiry_by_thread`,
+    // `get_xp_settings`, `get_guild_settings`).
+    let uid = message.author.id.get();
+    let now_inst = Instant::now();
+    if state.is_xp_cooldown_active(gid, uid, now_inst) {
+        return;
+    }
+
     // Automatically skip private Ask-a-Mod inquiry threads so sensitive mod conversations
     // never get interrupted by chat XP or level-up cards (only query DB for threads).
     let maybe_thread = ctx.cache.guild(guild_id).is_none_or(|g| {
@@ -106,44 +114,53 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
-    let uid = message.author.id.get();
-    let now_inst = Instant::now();
     let cooldown_secs = xp_cfg.message_cooldown_seconds.max(1) as u64;
     let cooldown_dur = Duration::from_secs(cooldown_secs);
-
-    if state.is_xp_cooldown_active(gid, uid, now_inst) {
-        return;
-    }
 
     let settings = db::settings::get_guild_settings(&state.pool, guild_id.get())
         .await
         .ok()
         .flatten();
-    if exclusions::is_channel_xp_excluded(
+    if exclusions::is_channel_xp_excluded_async(
+        &ctx.http,
         &ctx.cache,
         guild_id,
         message.channel_id,
         settings.as_ref(),
-    ) {
-        return;
-    }
-
-    let member_role_ids: Vec<u64> = ctx
-        .cache
-        .guild(guild_id)
-        .and_then(|g| {
-            g.members
-                .get(&message.author.id)
-                .map(|m| m.roles.iter().map(|r| r.get()).collect())
-        })
-        .unwrap_or_default();
-    let excluded_roles = xp_cfg.excluded_roles();
-    if member_role_ids
-        .iter()
-        .any(|rid| excluded_roles.contains(rid))
+    )
+    .await
     {
         return;
     }
+
+    // Prefer `message.member` (live gateway payload) before guild member cache; fail closed when
+    // `excluded_roles` is non-empty and member roles cannot be resolved.
+    let member_role_ids_opt: Option<Vec<u64>> = message
+        .member
+        .as_ref()
+        .map(|m| m.roles.iter().map(|r| r.get()).collect())
+        .or_else(|| {
+            ctx.cache.guild(guild_id).and_then(|g| {
+                g.members
+                    .get(&message.author.id)
+                    .map(|m| m.roles.iter().map(|r| r.get()).collect())
+            })
+        });
+    let excluded_roles = xp_cfg.excluded_roles();
+    let member_role_ids = match member_role_ids_opt {
+        Some(roles) => {
+            if roles.iter().any(|rid| excluded_roles.contains(rid)) {
+                return;
+            }
+            roles
+        }
+        None => {
+            if !excluded_roles.is_empty() {
+                return;
+            }
+            Vec::new()
+        }
+    };
 
     // Fail-closed GDPR opt-out enforcement: skip XP tracking when the user has opted out.
     if state.is_privacy_restricted(gid, uid, "xp_tracking").await {
@@ -652,7 +669,7 @@ pub(crate) async fn show_rank_for_member(
     } else {
         format!("Earn XP by {}", earn_ways.join(", "))
     };
-    let base_footer = if xp_opted_out {
+    let base_footer = if xp_opted_out && ephemeral {
         format!(
             "-# 💬 {} {} · 🔒 XP tracking is paused via `/privacy opt-out`",
             format_with_commas(msg_count),

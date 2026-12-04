@@ -209,7 +209,7 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
                     value={delaysText}
                     onChange={(e) => setDelaysText(e.target.value)}
                     placeholder="24, 72, 168"
-                    className="w-full rounded-xl bg-card border border-line px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+                    className="w-full rounded-xl bg-card border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent focus:border-accent"
                   />
                   <p className="text-[11px] text-ink-muted mt-1">
                     Default: 24h (Day 1), 72h (Day 3), 168h (Day 7). Max 3 steps, up to 720h.
@@ -228,12 +228,13 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
                   ].map(([label, val, setter]) => (
                     <textarea
                       key={label}
+                      aria-label={label}
                       rows={2}
                       maxLength={1000}
                       value={val}
                       onChange={(e) => setter(e.target.value)}
                       placeholder={`${label} (optional)`}
-                      className="w-full rounded-xl bg-card border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                      className="w-full rounded-xl bg-card border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent focus:border-accent"
                     />
                   ))}
                 </div>
@@ -270,7 +271,7 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
                     max={60}
                     value={fallingOffDays}
                     onChange={(e) => setFallingOffDays(e.target.value)}
-                    className="w-32 rounded-xl bg-card border border-line px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+                    className="w-32 rounded-xl bg-card border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent focus:border-accent"
                   />
                 </div>
 
@@ -282,7 +283,7 @@ export default function CheckinsFallingOffTab({ isAdmin, onRefreshQueue }) {
                     id="falling-off-channel"
                     value={fallingOffChannelId}
                     onChange={(e) => setFallingOffChannelId(e.target.value)}
-                    className="w-full rounded-xl bg-card border border-line px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+                    className="w-full rounded-xl bg-card border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent focus:border-accent"
                   >
                     <option value="">Use default Welcome Wagon Report channel</option>
                     {textChannels.map((ch) => (

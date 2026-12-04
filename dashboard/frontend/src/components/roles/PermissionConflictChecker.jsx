@@ -248,7 +248,7 @@ export default function PermissionConflictChecker({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Filter by role, channel, rule..."
-              className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-gray-900 border border-gray-700 text-xs text-white placeholder-gray-500 focus:border-indigo-500 focus:outline-none"
+              className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-gray-900 border border-gray-700 text-xs text-white placeholder-gray-500 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent"
             />
           </div>
         </div>

@@ -439,15 +439,30 @@ pub async fn caprese(ctx: BotContext<'_>) -> Result<(), BotError> {
         );
     }
 
-    // Only credit chefs who contributed to at least 1 completed plate (no 1-click freeloading).
-    let mut ranked: Vec<(u64, i64, i64)> = chef_plates
-        .iter()
-        .filter(|(_, p)| **p > 0)
-        .map(|(&uid, &p)| {
-            let steps = chef_steps.get(&uid).copied().unwrap_or(0);
-            (uid, steps, p)
-        })
-        .collect();
+    // Only credit chefs who contributed to at least 1 completed plate (no 1-click freeloading)
+    // and who have not opted out / enabled GDPR `game_participation` restriction mid-rush.
+    let mut ranked: Vec<(u64, i64, i64)> = Vec::new();
+    for (&uid, &p) in &chef_plates {
+        if p <= 0 {
+            continue;
+        }
+        if state
+            .is_privacy_restricted(gid, uid, "game_participation")
+            .await
+        {
+            continue;
+        }
+        if db::tomato::get_stats(pool, scope_key, uid)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.opted_out)
+        {
+            continue;
+        }
+        let steps = chef_steps.get(&uid).copied().unwrap_or(0);
+        ranked.push((uid, steps, p));
+    }
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mvp_uid = ranked.first().map(|(uid, _, _)| *uid);

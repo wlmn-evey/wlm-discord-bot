@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import {
   ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
@@ -97,7 +97,7 @@ export function SuggestionRejectModal({ suggestion, busy, onCancel, onSubmit }) 
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             placeholder="Share a brief, friendly note explaining why this wasn't published (sent via DM if DMs are open)..."
-            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
           />
         </div>
 
@@ -137,6 +137,7 @@ export function SuggestionDetailModal({
   onSaveInternalNote,
   onDelete,
 }) {
+  const fieldId = useId();
   const [status, setStatus] = useState('open');
   const [staffResponse, setStaffResponse] = useState('');
   const [internalNote, setInternalNote] = useState('');
@@ -328,8 +329,9 @@ export function SuggestionDetailModal({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-gray-300 mb-1">Board Status</label>
+                  <label htmlFor={`${fieldId}-status`} className="block text-xs font-medium text-gray-300 mb-1">Board Status</label>
                   <select
+                    id={`${fieldId}-status`}
                     value={status}
                     onChange={(e) => setStatus(e.target.value)}
                     className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -355,10 +357,11 @@ export function SuggestionDetailModal({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-gray-300 mb-1">
+                <label htmlFor={`${fieldId}-staff-response`} className="block text-xs font-medium text-gray-300 mb-1">
                   Public Staff Response (shown on the Discord board card &amp; author DM)
                 </label>
                 <textarea
+                  id={`${fieldId}-staff-response`}
                   rows={3}
                   maxLength={1500}
                   value={staffResponse}
@@ -369,10 +372,11 @@ export function SuggestionDetailModal({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-gray-300 mb-1">
+                <label htmlFor={`${fieldId}-internal-note`} className="block text-xs font-medium text-gray-300 mb-1">
                   Staff-Only Internal Note (never shown publicly or in DMs)
                 </label>
                 <textarea
+                  id={`${fieldId}-internal-note`}
                   rows={2}
                   maxLength={1500}
                   value={internalNote}
@@ -397,10 +401,11 @@ export function SuggestionDetailModal({
           {/* Internal note for pending/rejected items */}
           {canModerate && (isPending || isRejected) && (
             <div className="bg-gray-800/40 border border-gray-700/70 rounded-xl p-4 space-y-2.5">
-              <label className="block text-xs font-medium text-gray-300">
+              <label htmlFor={`${fieldId}-pending-internal-note`} className="block text-xs font-medium text-gray-300">
                 Staff-Only Internal Note (never shown publicly)
               </label>
               <textarea
+                id={`${fieldId}-pending-internal-note`}
                 rows={2}
                 maxLength={1500}
                 value={internalNote}

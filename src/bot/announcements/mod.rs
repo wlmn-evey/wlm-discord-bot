@@ -431,14 +431,16 @@ pub fn spawn_scheduled_messages_task(state: AppState) {
     });
 }
 
-async fn record_birthdays_announced_with_retry(
+async fn unclaim_birthdays_with_retry(
     pool: &sqlx::PgPool,
     guild_id: u64,
     batch: &[u64],
     local_date: chrono::NaiveDate,
 ) -> bool {
     for attempt in 1..=3u8 {
-        match db::profiles::record_birthdays_announced(pool, guild_id, batch, local_date).await {
+        match db::profiles::unclaim_birthdays_for_announcement(pool, guild_id, batch, local_date)
+            .await
+        {
             Ok(_) => return true,
             Err(err) => {
                 warn!(
@@ -446,7 +448,7 @@ async fn record_birthdays_announced_with_retry(
                     count = batch.len(),
                     attempt,
                     error = %err,
-                    "Failed to record announced birthdays in PostgreSQL"
+                    "Failed to roll back unsent birthday announcement claims in PostgreSQL"
                 );
                 if attempt < 3 {
                     tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
@@ -494,7 +496,8 @@ pub async fn run_birthday_announcements_sweep(
             &settings.guild_timezone,
             Utc::now(),
         )
-        .await;
+        .await
+        .map_err(|e| format!("Failed to resolve guild timezone clock: {e}"))?;
         let local_date = local_clock.date;
         let local_date_str = local_date.format("%Y-%m-%d").to_string();
 
@@ -619,7 +622,22 @@ pub async fn run_birthday_announcements_sweep(
         let total_batches = batches.len();
 
         for (batch_idx, batch) in batches.iter().enumerate() {
-            let mentions_str = batch
+            // Atomically claim this batch in `birthday_announcement_log` BEFORE posting to Discord.
+            // If PostgreSQL is unavailable we abort without posting (zero duplicate posts); if
+            // Discord delivery fails we release the claim so the next sweep retries cleanly.
+            let claimed_batch = db::profiles::claim_birthdays_for_announcement(
+                &state.pool,
+                gid,
+                batch,
+                local_date,
+            )
+            .await
+            .map_err(|e| format!("Failed to claim birthday announcement batch: {e}"))?;
+            if claimed_batch.is_empty() {
+                continue;
+            }
+
+            let mentions_str = claimed_batch
                 .iter()
                 .map(|uid| format!("<@{uid}>"))
                 .collect::<Vec<_>>()
@@ -644,17 +662,18 @@ pub async fn run_birthday_announcements_sweep(
                     ),
                 ],
             )];
-            let user_ids: Vec<UserId> = batch.iter().copied().map(UserId::new).collect();
+            let user_ids: Vec<UserId> = claimed_batch.iter().copied().map(UserId::new).collect();
             let mentions = CreateAllowedMentions::new().users(user_ids);
 
             // Retry up to 3 times with cancellable 2s/4s backoff (respecting shutdown signal).
             let mut posted = false;
             let mut last_err = String::new();
+            let mut shutdown_interrupted = false;
             for attempt in 1..=3u8 {
                 if state.shutdown.is_cancelled() {
                     warn!("Birthday announcement retry interrupted by shutdown signal");
-                    summary.skipped_reason = Some("Interrupted by shutdown.".to_string());
-                    return Ok(summary);
+                    shutdown_interrupted = true;
+                    break;
                 }
                 let payload = v2_channel_message(card.clone(), mentions.clone());
                 match ChannelId::new(channel_id.get())
@@ -682,8 +701,8 @@ pub async fn run_birthday_announcements_sweep(
                         tokio::select! {
                             _ = state.shutdown.cancelled() => {
                                 warn!("Birthday announcement retry sleep cancelled by shutdown");
-                                summary.skipped_reason = Some("Interrupted by shutdown.".to_string());
-                                return Ok(summary);
+                                shutdown_interrupted = true;
+                                break;
                             }
                             _ = tokio::time::sleep(delay) => {}
                         }
@@ -692,18 +711,23 @@ pub async fn run_birthday_announcements_sweep(
             }
 
             if !posted {
+                if !unclaim_birthdays_with_retry(&state.pool, gid, &claimed_batch, local_date).await
+                {
+                    error!(
+                        guild_id = gid,
+                        batch_size = claimed_batch.len(),
+                        date = %summary.local_date,
+                        "Discord birthday post failed and claim rollback also failed after retries"
+                    );
+                }
+                if shutdown_interrupted {
+                    summary.skipped_reason = Some("Interrupted by shutdown.".to_string());
+                    return Ok(summary);
+                }
                 return Err(format!("Could not send birthday message to Discord: {last_err}"));
             }
 
-            if !record_birthdays_announced_with_retry(&state.pool, gid, batch, local_date).await {
-                error!(
-                    guild_id = gid,
-                    batch_size = batch.len(),
-                    date = %summary.local_date,
-                    "Birthday announcement posted to Discord but failed to record in birthday_announcement_log after retries"
-                );
-            }
-            summary.announced_count += batch.len();
+            summary.announced_count += claimed_batch.len();
         }
 
         let _ = db::jobs::record_run(&state.pool, gid, JOB_BIRTHDAY_ANNOUNCEMENTS).await;

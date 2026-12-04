@@ -15,19 +15,16 @@ use crate::serde_snowflake::format_discord_timestamp;
     default_member_permissions = "MODERATE_MEMBERS"
 )]
 pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
-    if !is_staff_moderator(ctx).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Only moderators or admins can run `/status`.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
     ctx.defer_ephemeral().await?;
+
+    if !is_staff_moderator(ctx).await {
+        ctx.say("Only moderators or admins can run `/status`.")
+            .await?;
+        return Ok(());
+    }
 
     let state = ctx.data();
     let cfg = &state.config;
@@ -82,6 +79,13 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
 
         let bot_member = guild.members.get(&bot_id);
+        if bot_member.is_none() {
+            issues += 1;
+            perm_lines.push(
+                "⚠️ Bot member record not cached yet — channel permissions, role hierarchy, and core permissions cannot be verified."
+                    .to_string(),
+            );
+        }
         for (label, opt_id, important) in &channels_to_check {
             match opt_id {
                 None => {
@@ -95,20 +99,26 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
                 Some(cid_raw) => {
                     let cid = ChannelId::new(*cid_raw);
                     match guild.viewable_channels.get(&cid) {
-                        Some(ch) => {
-                            let ok = bot_member.is_none_or(|bm| {
+                        Some(ch) => match bot_member {
+                            Some(bm) => {
                                 let p = guild.user_permissions_in(ch, bm);
-                                p.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
-                            });
-                            if ok {
-                                channel_lines.push(format!("✅ **{label}:** <#{cid_raw}>"));
-                            } else {
-                                issues += 1;
+                                if p.contains(
+                                    Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+                                ) {
+                                    channel_lines.push(format!("✅ **{label}:** <#{cid_raw}>"));
+                                } else {
+                                    issues += 1;
+                                    channel_lines.push(format!(
+                                        "❌ **{label}:** <#{cid_raw}> *(missing View/Send permission)*"
+                                    ));
+                                }
+                            }
+                            None => {
                                 channel_lines.push(format!(
-                                    "❌ **{label}:** <#{cid_raw}> *(missing View/Send permission)*"
+                                    "⚠️ **{label}:** <#{cid_raw}> *(bot cache warming — permissions unverified)*"
                                 ));
                             }
-                        }
+                        },
                         None => {
                             issues += 1;
                             channel_lines.push(format!(
@@ -132,9 +142,7 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
                 .max()
                 .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
         };
-        let bot_top = bot_member
-            .map(|bm| top_rank(&bm.roles))
-            .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
+        let bot_top = bot_member.map(|bm| top_rank(&bm.roles));
 
         for (label, opt_rid, required) in [
             (
@@ -173,13 +181,21 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
                         Some(role) => {
                             let role_rank = (role.position, std::cmp::Reverse(role.id.get()));
                             let check_order = label != "Welcome Wagon";
-                            if check_order && bot_top <= role_rank {
-                                issues += 1;
-                                role_lines.push(format!(
-                                    "❌ **{label}:** <@&{rid_raw}> *(above bot's highest role!)*"
-                                ));
-                            } else {
-                                role_lines.push(format!("✅ **{label}:** <@&{rid_raw}>"));
+                            match bot_top {
+                                Some(top) if check_order && top <= role_rank => {
+                                    issues += 1;
+                                    role_lines.push(format!(
+                                        "❌ **{label}:** <@&{rid_raw}> *(above bot's highest role!)*"
+                                    ));
+                                }
+                                None if check_order => {
+                                    role_lines.push(format!(
+                                        "⚠️ **{label}:** <@&{rid_raw}> *(bot cache warming — hierarchy unverified)*"
+                                    ));
+                                }
+                                _ => {
+                                    role_lines.push(format!("✅ **{label}:** <@&{rid_raw}>"));
+                                }
                             }
                         }
                         None => {
@@ -256,37 +272,80 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         issues += 1;
     }
 
-    let active_flags = db::warnings::count_active_flags(&state.pool, gid)
-        .await
-        .unwrap_or(0);
-    let active_locks = db::channel_locks::count_locked_channels(&state.pool, gid)
-        .await
-        .unwrap_or(0);
-    let pending_grads = db::graduations::list_pending_graduations(&state.pool, gid)
-        .await
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let tomato_summary = db::tomato::get_economy_summary(&state.pool, &gcfg.tomato_scope_key)
-        .await
-        .ok();
-    let job_runs = db::jobs::list_guild_runs(&state.pool, gid)
-        .await
-        .unwrap_or_default();
-    let find_job = |name: &str| {
-        job_runs
-            .iter()
-            .find(|j| j.job_name == name)
-            .map(|j| format_discord_timestamp(&j.last_run_at))
-            .unwrap_or_else(|| "Never yet".to_string())
+    let mut db_error_count = 0usize;
+    let active_flags_str = match db::warnings::count_active_flags(&state.pool, gid).await {
+        Ok(n) => format!("**{n}**"),
+        Err(err) => {
+            tracing::warn!(guild_id = gid, error = %err, "/status DB error counting active flags");
+            issues += 1;
+            db_error_count += 1;
+            "⚠️ DB error".to_string()
+        }
     };
-    let jobs_text = format!(
-        "• **Pronoun Check:** {}\n• **Welcome Suggestions:** {}\n• **Daily SAM Check:** {}",
-        find_job("enforce_pronouns"),
-        find_job("suggest_graduates"),
-        find_job("daily_sam_appraisal"),
-    );
+    let active_locks_str = match db::channel_locks::count_locked_channels(&state.pool, gid).await {
+        Ok(n) => format!("**{n}**"),
+        Err(err) => {
+            tracing::warn!(guild_id = gid, error = %err, "/status DB error counting locked channels");
+            issues += 1;
+            db_error_count += 1;
+            "⚠️ DB error".to_string()
+        }
+    };
+    let pending_grads_str = match db::graduations::list_pending_graduations(&state.pool, gid).await
+    {
+        Ok(v) => format!("**{}**", v.len()),
+        Err(err) => {
+            tracing::warn!(guild_id = gid, error = %err, "/status DB error listing pending graduations");
+            issues += 1;
+            db_error_count += 1;
+            "⚠️ DB error".to_string()
+        }
+    };
+    let tomato_players_part = match db::tomato::get_economy_summary(
+        &state.pool,
+        &gcfg.tomato_scope_key,
+    )
+    .await
+    {
+        Ok(s) => format!(" ({} players)", s.total_players),
+        Err(err) => {
+            tracing::warn!(guild_id = gid, error = %err, "/status DB error loading tomato economy summary");
+            issues += 1;
+            db_error_count += 1;
+            " (⚠️ DB error)".to_string()
+        }
+    };
+    let jobs_text = match db::jobs::list_guild_runs(&state.pool, gid).await {
+        Ok(job_runs) => {
+            let find_job = |name: &str| {
+                job_runs
+                    .iter()
+                    .find(|j| j.job_name == name)
+                    .map(|j| format_discord_timestamp(&j.last_run_at))
+                    .unwrap_or_else(|| "Never yet".to_string())
+            };
+            format!(
+                "• **Pronoun Check:** {}\n• **Welcome Suggestions:** {}\n• **Daily SAM Check:** {}",
+                find_job("enforce_pronouns"),
+                find_job("suggest_graduates"),
+                find_job("daily_sam_appraisal"),
+            )
+        }
+        Err(err) => {
+            tracing::warn!(guild_id = gid, error = %err, "/status DB error listing guild job runs");
+            issues += 1;
+            db_error_count += 1;
+            "❌ **Database error:** Couldn't query scheduled task history right now.".to_string()
+        }
+    };
 
-    let (accent, status_headline) = if issues == 0 {
+    let (accent, status_headline) = if db_error_count > 0 {
+        let word = if issues == 1 { "item" } else { "items" };
+        (
+            Color::RED,
+            format!("❌ Database degraded — {issues} {word} need attention"),
+        )
+    } else if issues == 0 {
         (Color::DARK_GREEN, "✅ All systems healthy".to_string())
     } else {
         let word = if issues == 1 { "item" } else { "items" };
@@ -303,13 +362,10 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
     } else {
         "server-only"
     };
-    let tomato_players_part = tomato_summary
-        .map(|s| format!(" ({} players)", s.total_players))
-        .unwrap_or_default();
     let scope_line =
         format!("🌐 {network_label} · 🍅 Tomato: **{tomato_scope_label}**{tomato_players_part}");
     let queue_line = format!(
-        "🚩 **{active_flags}** open flags · 🔒 **{active_locks}** locked channels · ⏳ **{waiting_count}** waiting (+{stranded_count} roleless) · 🎓 **{pending_grads}** queued grads"
+        "🚩 {active_flags_str} open flags · 🔒 {active_locks_str} locked channels · ⏳ **{waiting_count}** waiting (+{stranded_count} roleless) · 🎓 {pending_grads_str} queued grads"
     );
 
     let bot_name = state.bot_display_name(Some(gid)).await;

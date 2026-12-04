@@ -95,7 +95,7 @@ export function RejectFeedbackModal({ target, busy, onCancel, onSubmit }) {
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             placeholder="Explain gently why this wasn't approved (sent privately via DM)..."
-            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
           />
           <p className="text-xs text-gray-400 mt-1">
             {isQuestion
@@ -192,7 +192,7 @@ export function CloseQuestionModal({ question, busy, onCancel, onSubmit }) {
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             placeholder="Shown publicly on the closed question and DM'd to the author..."
-            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
           />
         </div>
 
@@ -207,7 +207,7 @@ export function CloseQuestionModal({ question, busy, onCancel, onSubmit }) {
             value={internalNote}
             onChange={(e) => setInternalNote(e.target.value)}
             placeholder="Private staff context..."
-            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
           />
         </div>
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -46,6 +46,8 @@ export default function QuickJumpModal({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const panelRef = useRef(null);
   const inputRef = useRef(null);
+  const optionRefs = useRef([]);
+  const listboxId = useId();
 
   useFocusTrap(panelRef, open, { initialFocusRef: inputRef });
   useModalEscape(open, onClose, false);
@@ -173,6 +175,13 @@ export default function QuickJumpModal({
   }, [allEntries, query]);
 
   const clampedIndex = filtered.length > 0 ? Math.min(selectedIndex, filtered.length - 1) : 0;
+  const activeOptionId =
+    filtered.length > 0 ? `${listboxId}-opt-${clampedIndex}` : undefined;
+
+  useEffect(() => {
+    if (!open || filtered.length === 0) return;
+    optionRefs.current[clampedIndex]?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, clampedIndex, filtered.length]);
 
   const activate = (entry, event = null) => {
     if (!entry) return;
@@ -224,6 +233,11 @@ export default function QuickJumpModal({
               <input
                 ref={inputRef}
                 type="text"
+                role="combobox"
+                aria-expanded={open}
+                aria-controls={listboxId}
+                aria-autocomplete="list"
+                aria-activedescendant={activeOptionId}
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value);
@@ -238,6 +252,12 @@ export default function QuickJumpModal({
                     setSelectedIndex((i) =>
                       filtered.length ? (i - 1 + filtered.length) % filtered.length : 0
                     );
+                  } else if (e.key === 'Home' && filtered.length) {
+                    e.preventDefault();
+                    setSelectedIndex(0);
+                  } else if (e.key === 'End' && filtered.length) {
+                    e.preventDefault();
+                    setSelectedIndex(filtered.length - 1);
                   } else if (e.key === 'Enter' && filtered[clampedIndex]) {
                     e.preventDefault();
                     activate(filtered[clampedIndex]);
@@ -245,19 +265,24 @@ export default function QuickJumpModal({
                 }}
                 placeholder="Jump to a page, switch server, or adjust comfort..."
                 aria-label="Search pages and settings"
-                className="flex-1 bg-transparent border-0 text-sm text-ink placeholder:text-ink-muted focus:outline-none"
+                className="flex-1 bg-transparent border-0 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent rounded-lg px-1"
               />
               <button
                 type="button"
                 onClick={onClose}
-                className="text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover transition-colors"
+                className="inline-flex items-center justify-center min-h-[36px] min-w-[36px] text-ink-muted hover:text-ink p-2 rounded-lg hover:bg-hover transition-colors"
                 aria-label="Close quick jump"
               >
-                <XMarkIcon className="h-4 w-4" />
+                <XMarkIcon className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
 
-            <div className="max-h-80 overflow-y-auto p-2 space-y-0.5">
+            <div
+              id={listboxId}
+              role="listbox"
+              aria-label="Quick jump results"
+              className="max-h-80 overflow-y-auto p-2 space-y-0.5"
+            >
               {filtered.length === 0 ? (
                 <div className="px-4 py-8 text-center text-sm text-ink-muted">
                   No matching pages or controls for &ldquo;{query}&rdquo;.
@@ -269,7 +294,14 @@ export default function QuickJumpModal({
                   return (
                     <button
                       key={entry.id}
+                      id={`${listboxId}-opt-${idx}`}
+                      ref={(el) => {
+                        optionRefs.current[idx] = el;
+                      }}
                       type="button"
+                      role="option"
+                      aria-selected={active}
+                      tabIndex={-1}
                       onMouseEnter={() => setSelectedIndex(idx)}
                       onClick={(e) => activate(entry, e)}
                       className={`relative w-full flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${

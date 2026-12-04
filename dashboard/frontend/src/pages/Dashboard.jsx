@@ -18,7 +18,8 @@ import {
   UserGroupIcon,
   UsersIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, guildPath } from '../api';
+import { apiFetch, guildPath, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
@@ -157,9 +158,11 @@ function Dashboard({ user, activeGuild = null }) {
   const canModerate = Boolean(caps && (caps.is_admin || caps.is_moderator));
   const canWelcome = Boolean(caps && (caps.is_admin || caps.is_welcome_wagon));
   const isAdmin = Boolean(caps && caps.is_admin);
+  const overviewGuard = useAbortableRequest();
 
   const loadOverview = useCallback(
     async (isRefresh = false) => {
+      const { signal, isCurrent } = overviewGuard.begin();
       const hasData = Boolean(overviewRef.current);
       try {
         if (isRefresh && hasData) setRefreshing(true);
@@ -167,19 +170,23 @@ function Dashboard({ user, activeGuild = null }) {
           setLoading(true);
           setError(null);
         }
-        const data = await apiFetch('/api/overview');
+        const data = await apiFetch('/api/overview', { signal });
+        if (!isCurrent()) return;
         overviewRef.current = data;
         setOverview(data);
         setError(null);
       } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         if (isRefresh && hasData) toast.error(err.message);
         else setError(err.message);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (isCurrent()) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [toast]
+    [toast, overviewGuard]
   );
 
   useEffect(() => {

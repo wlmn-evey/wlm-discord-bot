@@ -403,6 +403,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <input
                     type="text"
+                    aria-label="Self-role group name"
                     required
                     maxLength={80}
                     value={newGroupName}
@@ -411,6 +412,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                     className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                   />
                   <select
+                    aria-label="Self-role group selection mode"
                     value={newGroupMode}
                     onChange={(e) => setNewGroupMode(e.target.value)}
                     className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
@@ -421,6 +423,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                 </div>
                 <input
                   type="text"
+                  aria-label="Self-role group description"
                   maxLength={300}
                   value={newGroupDesc}
                   onChange={(e) => setNewGroupDesc(e.target.value)}
@@ -465,6 +468,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <select
+                    aria-label="Channel for persistent role picker panel"
                     value={rolesPanelChannel}
                     onChange={(e) => setRolesPanelChannel(e.target.value)}
                     className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
@@ -478,6 +482,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   </select>
                   <input
                     type="text"
+                    aria-label="Role picker panel heading"
                     maxLength={120}
                     value={rolesPanelTitle}
                     onChange={(e) => setRolesPanelTitle(e.target.value)}
@@ -623,6 +628,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                         className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-3 border-t border-line"
                       >
                         <select
+                          aria-label={`Safe role for ${group.name}`}
                           value={draft.role_id}
                           onChange={(e) => {
                             const rid = e.target.value;
@@ -646,6 +652,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                         </select>
                         <input
                           type="text"
+                          aria-label={`Role option label for ${group.name}`}
                           maxLength={80}
                           value={draft.label}
                           onChange={(e) =>
@@ -659,6 +666,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                         />
                         <input
                           type="text"
+                          aria-label={`Role option description for ${group.name}`}
                           maxLength={100}
                           value={draft.description}
                           onChange={(e) =>
@@ -672,6 +680,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                         />
                         <input
                           type="text"
+                          aria-label={`Role option emoji for ${group.name}`}
                           maxLength={16}
                           value={draft.emoji}
                           onChange={(e) =>
@@ -787,6 +796,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   Embed &ldquo;Complete Onboarding Census&rdquo; button inside the Welcome DM
                 </label>
                 <textarea
+                  aria-label="Onboarding census intro copy"
                   rows={2}
                   maxLength={500}
                   value={censusIntro}
@@ -797,6 +807,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <select
+                      aria-label="Channel for census panel"
                       value={censusPanelChannel}
                       onChange={(e) => setCensusPanelChannel(e.target.value)}
                       className="rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
@@ -833,6 +844,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <input
                     type="text"
+                    aria-label="New census category name"
                     required
                     maxLength={80}
                     value={newCatName}
@@ -841,6 +853,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                     className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink"
                   />
                   <select
+                    aria-label="New census category selection mode"
                     value={newCatMode}
                     onChange={(e) => setNewCatMode(e.target.value)}
                     className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink"
@@ -851,6 +864,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                 </div>
                 <input
                   type="text"
+                  aria-label="New census category question prompt"
                   maxLength={200}
                   value={newCatPrompt}
                   onChange={(e) => setNewCatPrompt(e.target.value)}
@@ -977,6 +991,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   >
                     <input
                       type="text"
+                      aria-label={`Choice label for ${category.name}`}
                       required
                       maxLength={80}
                       value={draft.label}
@@ -991,6 +1006,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                     />
                     <input
                       type="text"
+                      aria-label={`Choice description for ${category.name}`}
                       maxLength={100}
                       value={draft.description}
                       onChange={(e) =>
@@ -1003,6 +1019,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                       className="sm:col-span-3 rounded-xl bg-inset border border-line px-2.5 py-1.5 text-xs text-ink"
                     />
                     <select
+                      aria-label={`Mapped role for choice in ${category.name}`}
                       value={draft.role_id}
                       onChange={(e) =>
                         setCensusOptionDrafts((prev) => ({
@@ -1021,6 +1038,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                     </select>
                     <input
                       type="text"
+                      aria-label={`Choice emoji for ${category.name}`}
                       maxLength={16}
                       value={draft.emoji}
                       onChange={(e) =>

@@ -7,7 +7,8 @@ import {
   MagnifyingGlassIcon,
   PlayIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch, guildPath } from '../api';
+import { apiDownload, apiFetch, guildPath, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber, pluralize } from '../utils/format';
@@ -39,9 +40,11 @@ function SamReports({ user }) {
   const [search, setSearch] = useState('');
   const [filterChip, setFilterChip] = useState('all');
   const [selectedReport, setSelectedReport] = useState(null);
+  const reportsGuard = useAbortableRequest();
 
   const loadReports = useCallback(
     async (isRefresh = false, silentError = false) => {
+      const { signal, isCurrent } = reportsGuard.begin();
       const hasData = Boolean(dataRef.current);
       try {
         if (isRefresh && hasData) setRefreshing(true);
@@ -50,25 +53,29 @@ function SamReports({ user }) {
           setError(null);
         }
         const [repRes, histRes] = await Promise.all([
-          apiFetch('/api/sam/reports'),
-          apiFetch('/api/sam/history?limit=25'),
+          apiFetch('/api/sam/reports', { signal }),
+          apiFetch('/api/sam/history?limit=25', { signal }),
         ]);
+        if (!isCurrent()) return;
         dataRef.current = repRes;
         setData(repRes);
         setRuns(histRes.runs || []);
         setError(null);
       } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         if (isRefresh && hasData) {
           if (!silentError) toast.error(err.message);
         } else {
           setError(err.message);
         }
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (isCurrent()) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [toast]
+    [toast, reportsGuard]
   );
 
   useEffect(() => {

@@ -5,9 +5,11 @@ use poise::serenity_prelude as serenity;
 use serenity::{ChannelId, Color, CreateAllowedMentions};
 use tracing::{error, info, warn};
 
-use super::givebutter::fetch_givebutter_transactions;
-use super::roles::{revoke_supporter_role_across_participating_guilds, send_refund_revocation_dm};
-use crate::bot::ui::{container, divider, text, v2_channel_message};
+use super::givebutter::fetch_givebutter_transactions_with_meta;
+use super::roles::{
+    revoke_supporter_role_across_participating_guilds_checked, send_refund_revocation_dm,
+};
+use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
 use crate::db;
 use crate::db::donations::DonationReconciliationRunRow;
 use crate::serde_snowflake::from_db_id;
@@ -15,6 +17,38 @@ use crate::state::AppState;
 
 const RECONCILE_INTERVAL_SECS: u64 = 3600;
 const RECONCILE_STARTUP_DELAY_SECS: u64 = 45;
+const RECONCILE_MAX_PAGES: usize = 25;
+
+/// Mark a started reconciliation run as `"failed"` so no error path after `create_reconciliation_run`
+/// ever leaves an uncompleted row behind.
+pub async fn finalize_failed_reconciliation_run(
+    pool: &sqlx::PgPool,
+    run_id: i64,
+    initial_ledger_count: i64,
+    error_message: &str,
+) -> Result<DonationReconciliationRunRow, String> {
+    let completed = db::donations::complete_reconciliation_run(
+        pool,
+        run_id,
+        "failed",
+        0,
+        initial_ledger_count,
+        0,
+        0,
+        0,
+        0,
+        Some(error_message),
+    )
+    .await
+    .map_err(|e| format!("Failed to record failed reconciliation run: {e}"))?;
+    let _ = db::jobs::record_run(
+        pool,
+        db::jobs::GLOBAL_JOB_GUILD_ID,
+        "donation_reconciliation",
+    )
+    .await;
+    Ok(completed)
+}
 
 /// Run a serialized Givebutter ledger reconciliation sweep against the Givebutter REST API v1.
 pub async fn run_donation_reconciliation(
@@ -91,51 +125,50 @@ pub async fn run_donation_reconciliation(
     } else {
         None
     };
-    let settings = db::donations::get_settings(
+    let settings = match db::donations::get_settings(
         &state.pool,
         guild_id,
         &state.config.givebutter_donation_url,
         fallback_supporter_role,
     )
     .await
-    .map_err(|e| format!("Failed to load donation settings: {e}"))?;
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let err_msg = format!("Failed to load donation settings: {e}");
+            error!(guild_id, trigger, error = %err_msg, "Givebutter reconciliation aborted loading settings");
+            let _ = finalize_failed_reconciliation_run(
+                &state.pool,
+                run.id,
+                initial_ledger_count,
+                &err_msg,
+            )
+            .await;
+            return Err(err_msg);
+        }
+    };
 
-    let transactions = match fetch_givebutter_transactions(
+    let fetch_result = match fetch_givebutter_transactions_with_meta(
         &state.http_client,
         &state.config.givebutter_api_base_url,
         api_key,
-        25,
+        RECONCILE_MAX_PAGES,
     )
     .await
     {
-        Ok(list) => list,
+        Ok(res) => res,
         Err(err) => {
             error!(guild_id, trigger, error = %err, "Givebutter reconciliation fetch failed");
-            let completed = db::donations::complete_reconciliation_run(
-                &state.pool,
-                run.id,
-                "failed",
-                0,
-                initial_ledger_count,
-                0,
-                0,
-                0,
-                0,
-                Some(&err),
-            )
-            .await
-            .map_err(|e| format!("Failed to record failed reconciliation run: {e}"))?;
-            let _ = db::jobs::record_run(
-                &state.pool,
-                db::jobs::GLOBAL_JOB_GUILD_ID,
-                "donation_reconciliation",
-            )
-            .await;
+            let completed =
+                finalize_failed_reconciliation_run(&state.pool, run.id, initial_ledger_count, &err)
+                    .await?;
             notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
             return Ok(completed);
         }
     };
 
+    let truncated = fetch_result.truncated;
+    let transactions = fetch_result.transactions;
     let provider_count = transactions.len() as i64;
     let mut records_upserted = 0i64;
     let mut drift_count = 0i64;
@@ -176,11 +209,27 @@ pub async fn run_donation_reconciliation(
         }
     }
 
+    let mut participating_guilds =
+        db::guilds::list_givebutter_participating_guild_ids(&state.pool, Some(guild_id))
+            .await
+            .unwrap_or_else(|err| {
+                warn!(
+                    guild_id,
+                    error = %err,
+                    "Failed to list Givebutter-participating guilds; falling back to primary guild"
+                );
+                vec![guild_id]
+            });
+    if !participating_guilds.contains(&guild_id) {
+        participating_guilds.push(guild_id);
+    }
+
     if settings.auto_revoke_on_refund {
         for email_hash in refunded_email_hashes {
-            match db::donations::revoke_links_for_refunded_email(
+            match db::donations::revoke_links_for_refunded_email_across_guilds(
                 &state.pool,
                 guild_id,
+                &participating_guilds,
                 &email_hash,
                 "Automatically revoked after full Givebutter refund/chargeback",
             )
@@ -190,7 +239,7 @@ pub async fn run_donation_reconciliation(
                     for (link, still_has_other_verified) in revoked {
                         let _ = db::donations::append_claim_audit_event(
                             &state.pool,
-                            guild_id,
+                            link.guild_id as u64,
                             None,
                             from_db_id(link.member_id).map(|nz| nz.get()),
                             "donor_link.auto_revoked_refund",
@@ -202,20 +251,6 @@ pub async fn run_donation_reconciliation(
                             }),
                         )
                         .await;
-                        if !still_has_other_verified && let Some(uid) = from_db_id(link.member_id) {
-                            let removed = revoke_supporter_role_across_participating_guilds(
-                                state,
-                                uid.get(),
-                                "Auto-revoked after full Givebutter refund/chargeback",
-                            )
-                            .await;
-                            if removed > 0 {
-                                roles_revoked += removed as i64;
-                                if settings.send_confirmation_dm {
-                                    send_refund_revocation_dm(state, uid.get()).await;
-                                }
-                            }
-                        }
                     }
                 }
                 Err(err) => {
@@ -225,11 +260,77 @@ pub async fn run_donation_reconciliation(
         }
     }
 
+    // Sweep ALL revoked links whose Discord Supporter role removal has not yet been confirmed
+    // (including newly revoked links AND retries from earlier runs when Discord was offline or
+    // rate-limited). Links stay pending retry until Discord confirms every participating guild.
+    match db::donations::list_revoked_members_needing_role_cleanup(
+        &state.pool,
+        &participating_guilds,
+    )
+    .await
+    {
+        Ok(pending_cleanups) => {
+            for pending in pending_cleanups {
+                let outcome = revoke_supporter_role_across_participating_guilds_checked(
+                    state,
+                    pending.member_id,
+                    "Auto-revoked after full Givebutter refund/chargeback",
+                )
+                .await;
+                if outcome.removed_count > 0 {
+                    roles_revoked += outcome.removed_count as i64;
+                }
+                if outcome.all_guilds_confirmed {
+                    if let Err(err) = db::donations::mark_revoked_links_role_synced_for_member(
+                        &state.pool,
+                        &participating_guilds,
+                        pending.member_id,
+                    )
+                    .await
+                    {
+                        warn!(
+                            member_id = pending.member_id,
+                            error = %err,
+                            "Failed to mark revoked donor links role-synced after Discord cleanup"
+                        );
+                    }
+                    if outcome.removed_count > 0
+                        && pending.is_auto_refund
+                        && settings.send_confirmation_dm
+                    {
+                        send_refund_revocation_dm(state, pending.member_id).await;
+                    }
+                } else {
+                    warn!(
+                        member_id = pending.member_id,
+                        removed = outcome.removed_count,
+                        "Discord Supporter role cleanup incomplete (offline or transient error); will retry on next reconciliation run"
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            warn!(
+                guild_id,
+                error = %err,
+                "Failed to query pending revoked donor role cleanups"
+            );
+        }
+    }
+
     let final_ledger_count = db::donations::count_ledger_records(&state.pool, guild_id)
         .await
         .unwrap_or(initial_ledger_count);
 
-    let status = if drift_count > 0 && trigger == "scheduler" {
+    let truncation_warning = if truncated {
+        Some(format!(
+            "Pagination reached the {RECONCILE_MAX_PAGES}-page ceiling ({provider_count} transactions fetched); older Givebutter transactions or refunds may not have been scanned."
+        ))
+    } else {
+        None
+    };
+
+    let status = if truncated || (drift_count > 0 && trigger == "scheduler") {
         "drift_detected"
     } else {
         "ok"
@@ -245,7 +346,7 @@ pub async fn run_donation_reconciliation(
         refunds_processed,
         roles_revoked,
         drift_count,
-        None,
+        truncation_warning.as_deref(),
     )
     .await
     .map_err(|e| format!("Failed to finalize reconciliation run: {e}"))?;
@@ -266,10 +367,11 @@ pub async fn run_donation_reconciliation(
         drift_count,
         refunds_processed,
         roles_revoked,
+        truncated,
         "Givebutter donation reconciliation finished"
     );
 
-    if roles_revoked > 0 || (status == "drift_detected" && refunds_processed > 0) {
+    if truncated || roles_revoked > 0 || (status == "drift_detected" && refunds_processed > 0) {
         notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
     }
 
@@ -330,12 +432,21 @@ async fn notify_reconciliation_alert(
         ));
     }
     if let Some(err) = run.error_message.as_deref() {
-        lines.push(format!("**Error:** {err}"));
+        let label = if run.status == "failed" {
+            "Error"
+        } else {
+            "Warning"
+        };
+        lines.push(format!("**{label}:** {}", safe_v2_text(err, 1_500)));
     }
 
     let card = container(
         accent,
-        vec![text(heading), divider(), text(lines.join("\n"))],
+        vec![
+            text(heading),
+            divider(),
+            text(safe_v2_text(&lines.join("\n"), 3_500)),
+        ],
     );
     let ch = ChannelId::new(cid_nz.get()).widen();
     if let Err(err) = ch

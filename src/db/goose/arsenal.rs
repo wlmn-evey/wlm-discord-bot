@@ -38,6 +38,7 @@ pub struct GooseAmmoConsumeResult {
     pub ammo_type: GooseAmmoType,
     pub remaining_quantity: i64,
     pub remaining_uses: Option<i64>,
+    pub original_expires_at: String,
 }
 
 /// Grant `quantity` units of `ammo_type` to `member_id` in `guild_id`, accumulating onto any
@@ -155,45 +156,53 @@ pub async fn grant_random_ammo_from_pool(
 }
 
 /// Best-effort refund of one unit of non-boomerang ammo (e.g., when a Stealth Tomato channel send
-/// fails after atomic consumption). Restores quantity in-place to preserve the original expiry;
-/// falls back to `grant_ammo` only if the row was purged in between.
+/// fails after atomic consumption). Always preserves `original_expires_at` even if the last unit
+/// was consumed and purged so failed sends can never extend nearly-expired ammo back to 72h.
 pub async fn refund_ammo(
     pool: &PgPool,
     guild_id: u64,
     member_id: u64,
     ammo_type: GooseAmmoType,
-    fallback_expiry_hours: i64,
+    original_expires_at: &str,
     now: DateTime<Utc>,
 ) -> GooseResult<()> {
     let now_iso = format_utc_iso(now);
-    let res = sqlx::query(
+    if original_expires_at <= now_iso.as_str() {
+        return Ok(());
+    }
+    let default_uses = ammo_type.max_uses();
+    sqlx::query(
         r#"
-        UPDATE goose_arsenal
-        SET quantity = quantity + 1,
-            updated_at = $4
-        WHERE guild_id = $1 AND member_id = $2 AND ammo_type = $3
+        INSERT INTO goose_arsenal (
+            guild_id, member_id, ammo_type, quantity, remaining_uses,
+            expires_at, source_rampage_id, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, 1, $4, $5, NULL, $6, $6)
+        ON CONFLICT (guild_id, member_id, ammo_type) DO UPDATE SET
+            quantity = CASE
+                WHEN goose_arsenal.quantity <= 0 OR goose_arsenal.expires_at <= $6 THEN 1
+                ELSE goose_arsenal.quantity + 1
+            END,
+            remaining_uses = CASE
+                WHEN goose_arsenal.quantity <= 0 OR goose_arsenal.expires_at <= $6 THEN EXCLUDED.remaining_uses
+                ELSE COALESCE(goose_arsenal.remaining_uses, EXCLUDED.remaining_uses)
+            END,
+            expires_at = CASE
+                WHEN goose_arsenal.quantity <= 0 OR goose_arsenal.expires_at <= $6 THEN EXCLUDED.expires_at
+                ELSE goose_arsenal.expires_at
+            END,
+            updated_at = $6
         "#,
     )
     .bind(guild_id as i64)
     .bind(member_id as i64)
     .bind(ammo_type.as_str())
+    .bind(default_uses)
+    .bind(original_expires_at)
     .bind(&now_iso)
     .execute(pool)
     .await?;
 
-    if res.rows_affected() == 0 {
-        let _ = grant_ammo(
-            pool,
-            guild_id,
-            member_id,
-            ammo_type,
-            1,
-            None,
-            fallback_expiry_hours,
-            now,
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -326,6 +335,7 @@ pub async fn consume_ammo(
             ammo_type,
             remaining_quantity: row.quantity,
             remaining_uses: row.remaining_uses,
+            original_expires_at: row.expires_at,
         });
     }
 

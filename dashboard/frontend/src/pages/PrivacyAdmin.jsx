@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   ArchiveBoxIcon,
   ArrowDownTrayIcon,
@@ -9,12 +9,14 @@ import {
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch } from '../api';
+import { apiDownload, apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
+import { handleRovingKeyDown } from '../utils/a11y';
 
 const PAGE_SIZE = 50;
 
@@ -66,39 +68,59 @@ export default function PrivacyAdmin() {
 
   useModalEscape(Boolean(selectedDsr), closeDsrModal, busy);
 
-  const loadDsrs = useCallback(async () => {
-    const params = new URLSearchParams({
-      limit: String(PAGE_SIZE),
-      offset: String(dsrOffset),
-    });
-    if (statusFilter) params.set('status', statusFilter);
-    const res = await apiFetch(`/api/admin/privacy/dsrs?${params.toString()}`);
-    const total = res.total || 0;
-    if (dsrOffset > 0 && dsrOffset >= total) {
-      const clamped = total > 0 ? Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE : 0;
-      setDsrOffset(clamped);
-      return;
-    }
-    setDsrs(res.requests || []);
-    setDsrTotal(total);
-  }, [statusFilter, dsrOffset]);
+  const tabGuard = useAbortableRequest();
+  const dsrDetailGuard = useAbortableRequest();
+  const fieldId = useId();
+  const tabRefs = useRef([]);
+  const privacyTabs = [
+    { id: 'dsrs', label: `Data Requests (${dsrTotal})`, icon: ShieldCheckIcon },
+    { id: 'archive', label: `Compliance Archive (${archiveTotal})`, icon: ArchiveBoxIcon },
+    { id: 'settings', label: 'Settings & Retention', icon: Cog6ToothIcon },
+  ];
 
-  const loadArchive = useCallback(async () => {
-    const res = await apiFetch(
-      `/api/admin/privacy/dsr-archive?limit=${PAGE_SIZE}&offset=${archiveOffset}`
-    );
-    const total = res.total || 0;
-    if (archiveOffset > 0 && archiveOffset >= total) {
-      const clamped = total > 0 ? Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE : 0;
-      setArchiveOffset(clamped);
-      return;
-    }
-    setArchive(res.entries || []);
-    setArchiveTotal(total);
-  }, [archiveOffset]);
+  const loadDsrs = useCallback(
+    async (signal) => {
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE),
+        offset: String(dsrOffset),
+      });
+      if (statusFilter) params.set('status', statusFilter);
+      const res = await apiFetch(`/api/admin/privacy/dsrs?${params.toString()}`, { signal });
+      if (signal?.aborted) return;
+      const total = res.total || 0;
+      if (dsrOffset > 0 && dsrOffset >= total) {
+        const clamped = total > 0 ? Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE : 0;
+        setDsrOffset(clamped);
+        return;
+      }
+      setDsrs(res.requests || []);
+      setDsrTotal(total);
+    },
+    [statusFilter, dsrOffset]
+  );
 
-  const loadSettings = useCallback(async () => {
-    const cfg = await apiFetch('/api/admin/privacy/settings');
+  const loadArchive = useCallback(
+    async (signal) => {
+      const res = await apiFetch(
+        `/api/admin/privacy/dsr-archive?limit=${PAGE_SIZE}&offset=${archiveOffset}`,
+        { signal }
+      );
+      if (signal?.aborted) return;
+      const total = res.total || 0;
+      if (archiveOffset > 0 && archiveOffset >= total) {
+        const clamped = total > 0 ? Math.floor((total - 1) / PAGE_SIZE) * PAGE_SIZE : 0;
+        setArchiveOffset(clamped);
+        return;
+      }
+      setArchive(res.entries || []);
+      setArchiveTotal(total);
+    },
+    [archiveOffset]
+  );
+
+  const loadSettings = useCallback(async (signal) => {
+    const cfg = await apiFetch('/api/admin/privacy/settings', { signal });
+    if (signal?.aborted) return;
     setSettings(cfg);
     setSettingsForm({
       public_dsr_url: cfg.public_dsr_url || '',
@@ -108,17 +130,19 @@ export default function PrivacyAdmin() {
   }, []);
 
   const refreshCurrent = useCallback(async () => {
+    const { signal, isCurrent } = tabGuard.begin();
     setLoading(true);
     try {
-      if (tab === 'dsrs') await loadDsrs();
-      if (tab === 'archive') await loadArchive();
-      if (tab === 'settings') await loadSettings();
+      if (tab === 'dsrs') await loadDsrs(signal);
+      if (tab === 'archive') await loadArchive(signal);
+      if (tab === 'settings') await loadSettings(signal);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message || 'Failed to load privacy data.');
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [tab, loadDsrs, loadArchive, loadSettings, toast]);
+  }, [tab, loadDsrs, loadArchive, loadSettings, toast, tabGuard]);
 
   useEffect(() => {
     refreshCurrent();
@@ -126,23 +150,30 @@ export default function PrivacyAdmin() {
 
   // Preload Compliance Archive count on initial mount so the tab badge is accurate before switching tabs.
   useEffect(() => {
-    apiFetch('/api/admin/privacy/dsr-archive?limit=1&offset=0')
-      .then((res) => setArchiveTotal(res.total || 0))
+    const controller = new AbortController();
+    apiFetch('/api/admin/privacy/dsr-archive?limit=1&offset=0', { signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted) setArchiveTotal(res.total || 0);
+      })
       .catch(() => {});
+    return () => controller.abort();
   }, []);
 
   const openDsrDetail = async (id) => {
+    const { signal, isCurrent } = dsrDetailGuard.begin();
     setBusy(true);
     setErasurePreview(null);
     try {
-      const detail = await apiFetch(`/api/admin/privacy/dsrs/${id}`);
+      const detail = await apiFetch(`/api/admin/privacy/dsrs/${id}`, { signal });
+      if (!isCurrent()) return;
       setSelectedDsr(detail);
       setStatusDraft(detail.status);
       setNoteDraft(detail.admin_notes || '');
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message || 'Could not load DSR details.');
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   };
 
@@ -285,27 +316,41 @@ export default function PrivacyAdmin() {
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-800 pb-3">
           <div className="flex flex-wrap gap-2" role="tablist" aria-label="Privacy administration sections">
-            {[
-              { id: 'dsrs', label: `Data Requests (${dsrTotal})`, icon: ShieldCheckIcon },
-              { id: 'archive', label: `Compliance Archive (${archiveTotal})`, icon: ArchiveBoxIcon },
-              { id: 'settings', label: 'Settings & Retention', icon: Cog6ToothIcon },
-            ].map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === item.id}
-                onClick={() => setTab(item.id)}
-                className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                  tab === item.id
-                    ? 'bg-indigo-600/20 text-indigo-200 border border-indigo-500/40'
-                    : 'bg-gray-800/70 text-gray-300 border border-gray-700 hover:text-white'
-                }`}
-              >
-                <item.icon className="h-4 w-4" />
-                {item.label}
-              </button>
-            ))}
+            {privacyTabs.map((item, idx) => {
+              const selected = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  id={`${fieldId}-tab-${item.id}`}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  aria-controls={`${fieldId}-panel-${item.id}`}
+                  tabIndex={selected ? 0 : -1}
+                  onKeyDown={(e) =>
+                    handleRovingKeyDown(
+                      e,
+                      privacyTabs,
+                      idx,
+                      (next) => setTab(next.id),
+                      tabRefs
+                    )
+                  }
+                  onClick={() => setTab(item.id)}
+                  className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                    selected
+                      ? 'bg-indigo-600/20 text-indigo-200 border border-indigo-500/40'
+                      : 'bg-gray-800/70 text-gray-300 border border-gray-700 hover:text-white'
+                  }`}
+                >
+                  <item.icon className="h-4 w-4" aria-hidden="true" />
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
           <button
             type="button"
@@ -319,7 +364,12 @@ export default function PrivacyAdmin() {
         </div>
 
         {tab === 'dsrs' && (
-          <div className="space-y-4">
+          <div
+            id={`${fieldId}-panel-dsrs`}
+            role="tabpanel"
+            aria-labelledby={`${fieldId}-tab-dsrs`}
+            className="space-y-4"
+          >
             <div className="flex flex-wrap items-center gap-2">
               {['', 'pending', 'in_progress', 'completed', 'rejected'].map((st) => (
                 <button
@@ -447,7 +497,12 @@ export default function PrivacyAdmin() {
         )}
 
         {tab === 'archive' && (
-          <div className="space-y-3">
+          <div
+            id={`${fieldId}-panel-archive`}
+            role="tabpanel"
+            aria-labelledby={`${fieldId}-tab-archive`}
+            className="space-y-3"
+          >
             <p className="text-xs text-gray-400">
               Finalized requests older than the archive threshold are moved here with a one-way salted SHA-256 user hash (no plaintext Discord IDs, usernames, or free-text notes).
             </p>
@@ -529,17 +584,26 @@ export default function PrivacyAdmin() {
         )}
 
         {tab === 'settings' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div
+            id={`${fieldId}-panel-settings`}
+            role="tabpanel"
+            aria-labelledby={`${fieldId}-tab-settings`}
+            className="grid grid-cols-1 lg:grid-cols-2 gap-6"
+          >
             <form
               onSubmit={handleSaveSettings}
               className="bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-4"
             >
               <h2 className="text-lg font-semibold text-white">Privacy &amp; Retention Settings</h2>
               <div>
-                <label className="block text-sm font-medium text-gray-200 mb-1">
+                <label
+                  htmlFor={`${fieldId}-dsr-url`}
+                  className="block text-sm font-medium text-gray-200 mb-1"
+                >
                   Public Data Request URL (shown in moderation DMs)
                 </label>
                 <input
+                  id={`${fieldId}-dsr-url`}
                   type="url"
                   value={settingsForm.public_dsr_url}
                   onChange={(e) =>
@@ -554,10 +618,14 @@ export default function PrivacyAdmin() {
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-sm font-medium text-gray-200 mb-1">
+                  <label
+                    htmlFor={`${fieldId}-retention-days`}
+                    className="block text-sm font-medium text-gray-200 mb-1"
+                  >
                     General Retention Window (days)
                   </label>
                   <input
+                    id={`${fieldId}-retention-days`}
                     type="number"
                     min={30}
                     max={3650}
@@ -569,10 +637,14 @@ export default function PrivacyAdmin() {
                   />
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-200 mb-1">
+                  <label
+                    htmlFor={`${fieldId}-archive-days`}
+                    className="block text-sm font-medium text-gray-200 mb-1"
+                  >
                     Archive Finalized DSRs After (days)
                   </label>
                   <input
+                    id={`${fieldId}-archive-days`}
                     type="number"
                     min={7}
                     max={3650}
@@ -791,8 +863,14 @@ export default function PrivacyAdmin() {
               )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-gray-300 mb-1">Status</label>
+                  <label
+                    htmlFor={`${fieldId}-dsr-status`}
+                    className="block text-xs font-medium text-gray-300 mb-1"
+                  >
+                    Status
+                  </label>
                   <select
+                    id={`${fieldId}-dsr-status`}
                     value={statusDraft}
                     onChange={(e) => setStatusDraft(e.target.value)}
                     disabled={selectedDsr.status === 'completed' || selectedDsr.status === 'rejected'}
@@ -808,10 +886,14 @@ export default function PrivacyAdmin() {
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-medium text-gray-300 mb-1">
+                <label
+                  htmlFor={`${fieldId}-dsr-notes`}
+                  className="block text-xs font-medium text-gray-300 mb-1"
+                >
                   Internal Admin Notes (never exported to members)
                 </label>
                 <textarea
+                  id={`${fieldId}-dsr-notes`}
                   rows={3}
                   value={noteDraft}
                   disabled={isCompletedErasure}

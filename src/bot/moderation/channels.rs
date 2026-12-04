@@ -4,7 +4,7 @@ use serenity::{
     ButtonStyle, ChannelId, ChannelType, Color, CreateAllowedMentions, CreateButton, EditThread,
     GenericChannelId, GuildId, PermissionOverwriteType, Permissions, RoleId,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
 use crate::bot::{BotContext, BotError};
@@ -20,13 +20,7 @@ use super::locks::{BTN_UNLOCK_CHANNEL_PREFIX, autocomplete_locked_channels};
 use super::mod_log::{ModLogCard, send_mod_log_v2};
 
 /// Temporarily lock a channel or thread (with optional auto-unlock) and remember its permissions.
-#[poise::command(
-    slash_command,
-    guild_only,
-    required_permissions = "MANAGE_CHANNELS",
-    required_bot_permissions = "MANAGE_CHANNELS | MANAGE_ROLES",
-    default_member_permissions = "MANAGE_CHANNELS"
-)]
+#[poise::command(slash_command, guild_only)]
 pub async fn lock(
     ctx: BotContext<'_>,
     #[description = "Text channel, announcement channel, or thread to lock (defaults to here)"]
@@ -293,7 +287,7 @@ async fn finish_lock_reporting(
         ),
         None => safe_reason.to_string(),
     };
-    db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
         "lock",
@@ -302,7 +296,15 @@ async fn finish_lock_reporting(
         ctx.author().id.get(),
         &audit_reason,
     )
-    .await?;
+    .await
+    {
+        warn!(
+            guild_id = guild_id.get(),
+            channel_id = target_id.get(),
+            error = %err,
+            "Failed to record lock audit action after locking channel/thread"
+        );
+    }
 
     if announce {
         let heading = if is_thread {
@@ -382,13 +384,7 @@ async fn finish_lock_reporting(
 }
 
 /// Unlock a channel or thread locked with /lock and restore its permissions.
-#[poise::command(
-    slash_command,
-    guild_only,
-    required_permissions = "MANAGE_CHANNELS",
-    required_bot_permissions = "MANAGE_CHANNELS | MANAGE_ROLES",
-    default_member_permissions = "MANAGE_CHANNELS"
-)]
+#[poise::command(slash_command, guild_only)]
 pub async fn unlock(
     ctx: BotContext<'_>,
     #[description = "Locked channel or thread to unlock (defaults to here)"]

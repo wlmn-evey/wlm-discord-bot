@@ -50,9 +50,10 @@ pub use player_stats::tomatostats;
 pub(crate) use shop::SHOP_UMBRELLA_MAX;
 pub use shop::tomato_shop;
 pub use splatted::{
-    GuildRoleRankInfo, compute_target_splatted_role_position, is_reserved_splatted_role,
-    spawn_old_splatted_role_cleanup, spawn_splatted_cleanup_task, splatted,
-    validate_cosmetic_splatted_role, validate_cosmetic_splatted_role_attrs,
+    GuildRoleRankInfo, clear_splatted_across_tomato_network, clear_user_splatted_across_guilds,
+    compute_target_splatted_role_position, filter_public_splatted_rows, is_reserved_splatted_role,
+    resolve_tomato_network_guild_ids, spawn_old_splatted_role_cleanup, spawn_splatted_cleanup_task,
+    splatted, validate_cosmetic_splatted_role, validate_cosmetic_splatted_role_attrs,
 };
 pub(crate) use splatted::{apply_splatted_status, clear_splatted_role_or_queue_retry};
 pub use stats::{
@@ -76,6 +77,36 @@ pub(crate) fn refund_user_cooldown(ctx: BotContext<'_>) {
     {
         tracker.set_last_invocation(poise::CooldownType::User(ctx.author().id), past);
     }
+}
+
+/// Check whether `target` has `VIEW_CHANNEL` in the current command channel (or parent channel
+/// when invoked inside a thread) using the guild cache. Returns `false` if unknown/cannot view so
+/// callers avoid ghost-pinging unreachable members in private channels.
+pub(super) fn target_can_view_current_channel(
+    ctx: BotContext<'_>,
+    guild_id: serenity::GuildId,
+    target: &serenity::Member,
+) -> bool {
+    ctx.cache()
+        .guild(guild_id)
+        .and_then(|g| {
+            let cid = ctx.channel_id().get();
+            let ch = g
+                .viewable_channels
+                .iter()
+                .find(|c| c.id.get() == cid)
+                .or_else(|| {
+                    g.threads
+                        .iter()
+                        .find(|t| t.id.get() == cid)
+                        .and_then(|t| g.viewable_channels.get(&t.parent_id))
+                })?;
+            Some(
+                g.user_permissions_in(ch, target)
+                    .contains(serenity::Permissions::VIEW_CHANNEL),
+            )
+        })
+        .unwrap_or(false)
 }
 
 /// Reply ephemerally and refund the caller's command cooldown on early validation rejection.
@@ -359,6 +390,18 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
+    let user_id = message.author.id.get();
+    // Check the in-memory 45s per-user chat-drop cooldown BEFORE any database queries
+    // (`get_inquiry_by_thread`, `is_privacy_restricted`) to avoid hot-path DB load.
+    let now_inst = Instant::now();
+    let cooldown_dur = Duration::from_secs(TOMATO_MSG_COOLDOWN_SECS);
+    let cd_key = (gid, user_id);
+    if let Some(last) = state.tomato_msg_cooldowns.get(&cd_key)
+        && now_inst.duration_since(*last) < cooldown_dur
+    {
+        return;
+    }
+
     // Never interrupt active private Ask a Mod threads with chat drops or notices.
     let is_known_top_level_channel = ctx.cache.guild(guild_id).is_some_and(|g| {
         g.viewable_channels
@@ -374,18 +417,9 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
-    let user_id = message.author.id.get();
     if state
         .is_privacy_restricted(gid, user_id, "game_participation")
         .await
-    {
-        return;
-    }
-    let now_inst = Instant::now();
-    let cooldown_dur = Duration::from_secs(TOMATO_MSG_COOLDOWN_SECS);
-    let cd_key = (gid, user_id);
-    if let Some(last) = state.tomato_msg_cooldowns.get(&cd_key)
-        && now_inst.duration_since(*last) < cooldown_dur
     {
         return;
     }

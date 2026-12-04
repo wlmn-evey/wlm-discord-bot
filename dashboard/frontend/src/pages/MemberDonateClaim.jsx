@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import {
   ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
@@ -28,19 +28,19 @@ const AUTH_ERROR_MESSAGES = {
 const LINK_STATUS_BADGES = {
   verified: {
     label: '✓ Verified Supporter',
-    cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
+    cls: 'bg-sage-bg text-sage-ink border-sage-border',
   },
   pending: {
     label: '⏳ Pending Review',
-    cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
+    cls: 'bg-ochre-bg text-ochre-ink border-ochre-border',
   },
   revoked: {
     label: '✕ Revoked',
-    cls: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
+    cls: 'bg-clay-bg text-clay-ink border-clay-border',
   },
   expired: {
     label: '• Expired',
-    cls: 'bg-gray-600/30 text-gray-300 border-gray-500/40',
+    cls: 'bg-inset text-ink-muted border-line',
   },
 };
 
@@ -300,29 +300,29 @@ export default function MemberDonateClaim() {
           filterGivebutter
         />
 
-        <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
+        <div className="wlm-surface p-6 sm:p-8 space-y-6">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="flex items-start gap-3.5">
-              <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-300">
-                <HeartIcon className="h-7 w-7" />
+              <div className="p-3 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink">
+                <HeartIcon className="h-7 w-7" aria-hidden="true" />
               </div>
               <div>
-                <h1 className="text-2xl font-bold text-white">Support WLMN</h1>
-                <p className="text-sm text-gray-300 mt-1">
+                <h1 className="font-display text-2xl font-bold text-ink">Support WLMN</h1>
+                <p className="text-sm text-ink-secondary mt-1">
                   Donate via Givebutter to sustain community programs, and optionally claim your Discord{' '}
-                  <strong className="text-amber-200">Supporter</strong> role.
+                  <strong className="text-ochre-ink">Supporter</strong> role.
                 </p>
               </div>
             </div>
             {member && (
               <div className="flex items-center gap-3">
-                <span className="text-sm text-gray-300">
-                  Signed in as <strong className="text-white">{member.display_name || member.username}</strong>
+                <span className="text-sm text-ink-secondary">
+                  Signed in as <strong className="text-ink">{member.display_name || member.username}</strong>
                 </span>
                 <button
                   type="button"
                   onClick={handleSignOut}
-                  className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-1.5 text-xs font-semibold text-gray-100"
+                  className="wlm-pressable rounded-lg bg-inset hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink transition-colors"
                 >
                   Sign Out
                 </button>
@@ -330,12 +330,12 @@ export default function MemberDonateClaim() {
             )}
           </div>
 
-          <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="rounded-xl bg-ochre-bg border border-ochre-border p-4 flex flex-wrap items-center justify-between gap-4">
             <div className="space-y-1 max-w-xl">
-              <p className="text-sm font-semibold text-amber-200">
+              <p className="text-sm font-semibold text-ochre-ink">
                 Anonymous donations are always welcome
               </p>
-              <p className="text-xs text-amber-100/80">
+              <p className="text-xs text-ink-secondary">
                 Claiming your Supporter role is 100% optional. When you do claim, we immediately hash your email with
                 HMAC-SHA256 and never store your plaintext email address.
               </p>
@@ -344,44 +344,57 @@ export default function MemberDonateClaim() {
               href={donationUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-gray-950 font-semibold text-sm px-4 py-2.5 transition shrink-0"
+              className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl bg-ochre-fill hover:opacity-90 text-on-accent font-semibold text-sm px-4 py-2.5 transition-opacity shrink-0"
             >
               Donate via Givebutter
-              <ArrowTopRightOnSquareIcon className="h-4 w-4" />
+              <ArrowTopRightOnSquareIcon className="h-4 w-4" aria-hidden="true" />
             </a>
           </div>
 
           {authErrorParam && !member && (
-            <div className="p-3.5 rounded-xl bg-amber-900/40 border border-amber-600/60 text-amber-200 text-sm">
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm"
+            >
               {AUTH_ERROR_MESSAGES[authErrorParam] || 'Discord sign-in could not be completed. Please try again.'}
             </div>
           )}
 
           {verifiedBanner && (
-            <div className="rounded-xl bg-emerald-900/40 border border-emerald-500/50 p-4 flex items-start gap-3 text-emerald-200 text-sm">
-              <CheckCircleIcon className="h-5 w-5 shrink-0 mt-0.5 text-emerald-300" />
+            <div className="rounded-xl bg-sage-bg border border-sage-border p-4 flex items-start gap-3 text-sage-ink text-sm">
+              <CheckCircleIcon className="h-5 w-5 shrink-0 mt-0.5 text-sage-ink" aria-hidden="true" />
               <div>
-                <p className="font-semibold text-emerald-100">Supporter Role Verified!</p>
-                <p className="mt-0.5">{verifiedBanner}</p>
+                <p className="font-semibold text-sage-ink">Supporter Role Verified!</p>
+                <p className="mt-0.5 text-ink-secondary">{verifiedBanner}</p>
               </div>
             </div>
           )}
 
           {loading ? (
-            <div className="py-12 text-center text-gray-400 text-sm">
+            <div className="py-12 text-center text-ink-muted text-sm">
               Loading your supporter status...
             </div>
           ) : error ? (
-            <div className="p-4 rounded-xl bg-red-900/40 border border-red-600/60 text-red-200 text-sm">
-              {error}
+            <div
+              role="alert"
+              className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm flex items-center justify-between gap-3"
+            >
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => loadAll()}
+                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent transition-opacity"
+              >
+                Retry
+              </button>
             </div>
           ) : !member ? (
-            <div className="bg-gray-900/70 border border-gray-700 rounded-xl p-6 text-center space-y-4">
-              <SparklesIcon className="h-8 w-8 text-indigo-400 mx-auto" />
-              <h2 className="text-lg font-semibold text-white">
+            <div className="wlm-inset p-6 text-center space-y-4">
+              <SparklesIcon className="h-8 w-8 text-accent-ink mx-auto" aria-hidden="true" />
+              <h2 className="font-display text-lg font-semibold text-ink">
                 Already donated? Sign in with Discord to claim your Supporter role
               </h2>
-              <p className="text-sm text-gray-300 max-w-lg mx-auto">
+              <p className="text-sm text-ink-secondary max-w-lg mx-auto">
                 Sign in with your Discord account so we know who to grant the Supporter role to. You&apos;ll then confirm
                 ownership of the email address you donated with using a quick 6-digit code.
               </p>
@@ -391,17 +404,17 @@ export default function MemberDonateClaim() {
                     withGuildQuery('/donate', selectedGuildId)
                   )}`
                 )}
-                className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white transition"
+                className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover px-5 py-2.5 text-sm font-semibold text-on-accent transition-colors"
               >
                 Sign in with Discord
               </a>
             </div>
           ) : notEnabledForGuild ? (
-            <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-6 text-center space-y-2">
-              <h2 className="text-base font-semibold text-white">
+            <div className="wlm-inset p-6 text-center space-y-2">
+              <h2 className="font-display text-base font-semibold text-ink">
                 Supporter Role Claiming Not Enabled for This Server
               </h2>
-              <p className="text-sm text-gray-400 max-w-md mx-auto">
+              <p className="text-sm text-ink-muted max-w-md mx-auto">
                 Givebutter Supporter role perks are available on the primary WLM server and
                 connected Community Network servers. Use the server picker above if you belong to an
                 eligible server.
@@ -412,8 +425,8 @@ export default function MemberDonateClaim() {
               {/* Current Linked Status */}
               {statusData.links.length > 0 && (
                 <section className="space-y-3">
-                  <h2 className="text-base font-semibold text-white flex items-center gap-2">
-                    <SparklesIcon className="h-5 w-5 text-amber-400" />
+                  <h2 className="font-display text-base font-semibold text-ink flex items-center gap-2">
+                    <SparklesIcon className="h-5 w-5 text-ochre-ink" aria-hidden="true" />
                     Your Supporter Links
                   </h2>
                   <div className="space-y-2.5">
@@ -422,16 +435,16 @@ export default function MemberDonateClaim() {
                       return (
                         <div
                           key={link.id}
-                          className="rounded-xl bg-gray-900/70 border border-gray-700 p-4 flex flex-wrap items-center justify-between gap-3"
+                          className="wlm-inset p-4 flex flex-wrap items-center justify-between gap-3"
                         >
                           <div className="space-y-1">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono text-sm text-white">{link.masked_email}</span>
+                              <span className="font-mono text-sm text-ink">{link.masked_email}</span>
                               <span className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badge.cls}`}>
                                 {badge.label}
                               </span>
                             </div>
-                            <p className="text-xs text-gray-400">
+                            <p className="text-xs text-ink-muted">
                               Linked <TimeDisplay value={link.linked_at} />
                               {link.verified_at && (
                                 <>
@@ -440,16 +453,16 @@ export default function MemberDonateClaim() {
                               )}
                             </p>
                             {link.revocation_reason && link.status === 'revoked' && (
-                              <p className="text-xs text-rose-300/90">{link.revocation_reason}</p>
+                              <p className="text-xs text-clay-ink">{link.revocation_reason}</p>
                             )}
                           </div>
                           {link.status !== 'revoked' && (
                             <button
                               type="button"
                               onClick={() => setUnlinkTarget(link)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-gray-800 hover:bg-rose-900/50 border border-gray-700 hover:border-rose-600/60 px-3 py-1.5 text-xs font-semibold text-gray-200 hover:text-rose-200 transition"
+                              className="wlm-pressable inline-flex items-center gap-1 rounded-lg bg-card hover:bg-clay-bg border border-line hover:border-clay-border px-3 py-1.5 text-xs font-semibold text-ink-secondary hover:text-clay-ink transition-colors"
                             >
-                              <TrashIcon className="h-3.5 w-3.5" />
+                              <TrashIcon className="h-3.5 w-3.5" aria-hidden="true" />
                               Unlink
                             </button>
                           )}
@@ -462,34 +475,34 @@ export default function MemberDonateClaim() {
 
               {/* Claim Flow */}
               {!statusData.is_guild_member ? (
-                <div className="rounded-xl bg-amber-900/30 border border-amber-600/50 p-5 text-sm text-amber-200">
+                <div className="rounded-xl bg-ochre-bg border border-ochre-border p-5 text-sm text-ochre-ink">
                   Your Discord account is not currently in the WLMN Discord server. Join the server first, then return
                   here to claim your Supporter role.
                 </div>
               ) : !statusData.self_service_claim_enabled ? (
-                <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-5 text-sm text-gray-300">
+                <div className="wlm-inset p-5 text-sm text-ink-secondary">
                   Self-service Supporter claiming is currently paused. Please open{' '}
-                  <code className="text-indigo-300">/ask-a-mod</code> in Discord and share the email you donated with so
+                  <code className="text-accent-ink">/ask-a-mod</code> in Discord and share the email you donated with so
                   an admin can verify your Supporter role.
                 </div>
               ) : !statusData.claim_ready ? (
-                <div className="rounded-xl bg-gray-900/70 border border-amber-500/40 p-5 text-sm text-gray-300 space-y-2">
-                  <p className="font-semibold text-amber-200">Self-service email verification is almost ready</p>
+                <div className="rounded-xl bg-ochre-bg/60 border border-ochre-border p-5 text-sm text-ink-secondary space-y-2">
+                  <p className="font-semibold text-ochre-ink">Self-service email verification is almost ready</p>
                   <p>
                     Server admins haven&apos;t finished connecting transactional email delivery yet. In the meantime,
-                    open <code className="text-indigo-300">/ask-a-mod</code> in Discord and share your Givebutter email
+                    open <code className="text-accent-ink">/ask-a-mod</code> in Discord and share your Givebutter email
                     so an admin can verify your Supporter role manually.
                   </p>
                 </div>
               ) : (
-                <section className="rounded-xl bg-gray-900/70 border border-gray-700 p-5 sm:p-6 space-y-5">
+                <section className="wlm-inset p-5 sm:p-6 space-y-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="text-lg font-semibold text-white">
+                    <h2 className="font-display text-lg font-semibold text-ink">
                       {activeLinks.some((l) => l.status === 'verified')
                         ? 'Link Another Donation Email'
                         : 'Claim Your Supporter Role'}
                     </h2>
-                    <span className="text-xs text-gray-400">
+                    <span className="text-xs text-ink-muted tabular-nums">
                       Step {step === 'email' ? '1 of 2' : '2 of 2'}
                     </span>
                   </div>
@@ -499,12 +512,15 @@ export default function MemberDonateClaim() {
                       <div>
                         <label
                           htmlFor="donate-claim-email"
-                          className="block text-sm font-medium text-gray-200 mb-1.5"
+                          className="block text-sm font-medium text-ink mb-1.5"
                         >
                           Givebutter Donation Email
                         </label>
                         <div className="relative">
-                          <EnvelopeIcon className="h-5 w-5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <EnvelopeIcon
+                            className="h-5 w-5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2"
+                            aria-hidden="true"
+                          />
                           <input
                             id="donate-claim-email"
                             type="email"
@@ -513,18 +529,18 @@ export default function MemberDonateClaim() {
                             value={email}
                             onChange={(e) => setEmail(e.target.value)}
                             placeholder="you@example.com"
-                            className="w-full rounded-lg bg-gray-800 border border-gray-600 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 pl-10 pr-3.5 py-2.5 text-sm text-white placeholder-gray-500"
+                            className="w-full rounded-xl bg-card border border-line-strong focus:border-accent pl-10 pr-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted"
                           />
                         </div>
-                        <p className="text-xs text-gray-400 mt-1.5">
-                          Use the <strong>exact email address</strong> you entered when donating on Givebutter (it does
+                        <p className="text-xs text-ink-muted mt-1.5">
+                          Use the <strong className="text-ink-secondary">exact email address</strong> you entered when donating on Givebutter (it does
                           not need to match your Discord login email).
                         </p>
                       </div>
                       <button
                         type="submit"
                         disabled={submitting}
-                        className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-white transition"
+                        className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-on-accent transition-colors"
                       >
                         {submitting ? 'Sending Code...' : 'Send 6-Digit Verification Code'}
                       </button>
@@ -532,13 +548,13 @@ export default function MemberDonateClaim() {
                   ) : (
                     <form onSubmit={handleVerifyCode} className="space-y-4">
                       {requestNotice && (
-                        <div className="rounded-lg bg-indigo-950/60 border border-indigo-500/40 p-3.5 text-xs text-indigo-200">
+                        <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 text-xs text-accent-ink">
                           {requestNotice}
                         </div>
                       )}
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-300">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-secondary">
                         <span>
-                          Verifying email: <strong className="text-white">{email}</strong>
+                          Verifying email: <strong className="text-ink">{email}</strong>
                         </span>
                         <button
                           type="button"
@@ -546,7 +562,7 @@ export default function MemberDonateClaim() {
                             setStep('email');
                             setCode('');
                           }}
-                          className="text-indigo-300 hover:text-indigo-200 underline"
+                          className="text-accent-ink hover:underline font-medium"
                         >
                           Use a different email
                         </button>
@@ -554,12 +570,15 @@ export default function MemberDonateClaim() {
                       <div>
                         <label
                           htmlFor="donate-claim-code"
-                          className="block text-sm font-medium text-gray-200 mb-1.5"
+                          className="block text-sm font-medium text-ink mb-1.5"
                         >
                           6-Digit Verification Code
                         </label>
                         <div className="relative">
-                          <KeyIcon className="h-5 w-5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <KeyIcon
+                            className="h-5 w-5 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2"
+                            aria-hidden="true"
+                          />
                           <input
                             id="donate-claim-code"
                             type="text"
@@ -570,10 +589,10 @@ export default function MemberDonateClaim() {
                             value={code}
                             onChange={(e) => setCode(e.target.value)}
                             placeholder="123456"
-                            className="w-full rounded-lg bg-gray-800 border border-gray-600 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 pl-10 pr-3.5 py-2.5 text-base font-mono tracking-widest text-white placeholder-gray-500"
+                            className="w-full rounded-xl bg-card border border-line-strong focus:border-accent pl-10 pr-3.5 py-2.5 text-base font-mono tracking-widest text-ink placeholder:text-ink-muted"
                           />
                         </div>
-                        <p className="text-xs text-gray-400 mt-1.5">
+                        <p className="text-xs text-ink-muted mt-1.5">
                           Codes expire after {statusData.code_ttl_minutes} minutes. Switching between laptop and phone
                           works fine as long as you&apos;re signed into Discord here.
                         </p>
@@ -582,7 +601,7 @@ export default function MemberDonateClaim() {
                         <button
                           type="submit"
                           disabled={submitting}
-                          className="inline-flex items-center justify-center rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-white transition"
+                          className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-sage-fill hover:opacity-90 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-on-accent transition-opacity"
                         >
                           {submitting ? 'Verifying...' : 'Verify & Activate Supporter Role'}
                         </button>
@@ -590,7 +609,7 @@ export default function MemberDonateClaim() {
                           type="button"
                           disabled={submitting}
                           onClick={handleRequestCode}
-                          className="rounded-lg bg-gray-700 hover:bg-gray-600 disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-gray-100"
+                          className="wlm-pressable rounded-xl bg-card hover:bg-hover border border-line disabled:opacity-60 px-4 py-2.5 text-xs font-semibold text-ink transition-colors"
                         >
                           Resend Code
                         </button>
@@ -598,11 +617,11 @@ export default function MemberDonateClaim() {
                     </form>
                   )}
 
-                  <div className="pt-4 border-t border-gray-800 flex items-start gap-2.5 text-xs text-gray-400">
-                    <LockClosedIcon className="h-4 w-4 shrink-0 mt-0.5 text-gray-400" />
+                  <div className="pt-4 border-t border-line flex items-start gap-2.5 text-xs text-ink-muted">
+                    <LockClosedIcon className="h-4 w-4 shrink-0 mt-0.5 text-ink-muted" aria-hidden="true" />
                     <p>
                       Didn&apos;t receive an email after a few minutes? Check your spam folder, double-check you entered
-                      the same email used on Givebutter, or open <code className="text-indigo-300">/ask-a-mod</code> in
+                      the same email used on Givebutter, or open <code className="text-accent-ink">/ask-a-mod</code> in
                       Discord for manual verification.
                     </p>
                   </div>

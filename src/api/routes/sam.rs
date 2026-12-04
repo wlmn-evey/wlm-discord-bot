@@ -87,7 +87,10 @@ pub async fn get_sam_reports(
     };
     let underutilized_count = raw_reports.iter().filter(|r| r.is_underutilized).count();
     let last_appraised_at = raw_reports.iter().map(|r| r.updated_at.clone()).max();
-    let appraisal_in_progress = state.sam_lock_for(gid).try_lock().is_err();
+    let appraisal_in_progress = state
+        .sam_locks
+        .get(&gid)
+        .is_some_and(|lock| lock.try_lock().is_err());
 
     let reports: Vec<SamChannelReportDto> = raw_reports
         .into_iter()

@@ -504,19 +504,33 @@ pub async fn ctx_warn_message(ctx: BotContext<'_>, msg: Message) -> Result<(), B
             )
         });
         if can_del.is_none()
-            && let Ok(serenity::Channel::GuildThread(th)) =
-                ctx.http().get_channel(msg.channel_id).await
-            && th.base.guild_id == guild_id
+            && let Ok(fetched) = ctx.http().get_channel(msg.channel_id).await
         {
-            can_del = ctx.cache().guild(guild_id).and_then(|g| {
-                let parent = g.viewable_channels.get(&th.parent_id)?;
-                let perms = g.user_permissions_in(parent, &actor);
-                Some(
-                    g.owner_id == actor.user.id
-                        || perms.administrator()
-                        || perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_MESSAGES),
-                )
-            });
+            match fetched {
+                serenity::Channel::GuildViewable(ch) if ch.base.guild_id == guild_id => {
+                    can_del = ctx.cache().guild(guild_id).map(|g| {
+                        let perms = g.user_permissions_in(&ch, &actor);
+                        g.owner_id == actor.user.id
+                            || perms.administrator()
+                            || perms
+                                .contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_MESSAGES)
+                    });
+                }
+                serenity::Channel::GuildThread(th) if th.base.guild_id == guild_id => {
+                    can_del = ctx.cache().guild(guild_id).and_then(|g| {
+                        let parent = g.viewable_channels.get(&th.parent_id)?;
+                        let perms = g.user_permissions_in(parent, &actor);
+                        Some(
+                            g.owner_id == actor.user.id
+                                || perms.administrator()
+                                || perms.contains(
+                                    Permissions::VIEW_CHANNEL | Permissions::MANAGE_MESSAGES,
+                                ),
+                        )
+                    });
+                }
+                _ => {}
+            }
         }
         if !can_del.unwrap_or(false) {
             deleted_status = "Skipped (you need Manage Messages in this channel)";

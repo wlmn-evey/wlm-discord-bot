@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { apiFetch, setActiveGuildId } from '../api';
+import { apiFetch, isAbortError, setActiveGuildId } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { GuildContext } from './GuildContext';
 
 const LAST_GUILD_STORAGE_KEY = 'wlm_last_guild_id';
@@ -34,6 +35,8 @@ export function GuildProvider({ user, enabled, children }) {
   const [selectedGuildId, setSelectedGuildIdState] = useState(() => readStoredGuildId());
   const [loading, setLoading] = useState(false);
   const [loadedOnce, setLoadedOnce] = useState(false);
+  const [error, setError] = useState(null);
+  const guildsGuard = useAbortableRequest();
 
   // Sync immediate seed values whenever `user` changes (e.g., fresh login)
   useEffect(() => {
@@ -51,35 +54,45 @@ export function GuildProvider({ user, enabled, children }) {
 
   const refreshGuilds = useCallback(async () => {
     if (!enabled) return null;
+    const { signal, isCurrent } = guildsGuard.begin();
     try {
       setLoading(true);
-      const data = await apiFetch('/api/auth/guilds');
+      setError(null);
+      const data = await apiFetch('/api/auth/guilds', { signal });
+      if (!isCurrent()) return null;
       setConnectedGuilds(data.connected_guilds || []);
       setInvitableGuilds(data.invitable_guilds || []);
       setPrimaryGuildId(data.primary_guild_id || null);
       setBotClientId(data.bot_client_id || null);
       setAllowlistEnabled(Boolean(data.allowlist_enabled));
       setLoadedOnce(true);
+      setError(null);
       return data;
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return null;
       setLoadedOnce(true);
+      setError(err?.message || 'Could not load your Discord servers right now.');
       return null;
     } finally {
-      setLoading(false);
+      if (isCurrent()) {
+        setLoading(false);
+      }
     }
-  }, [enabled]);
+  }, [enabled, guildsGuard]);
 
   useEffect(() => {
     if (enabled) {
       refreshGuilds();
     } else {
+      guildsGuard.abort();
       setConnectedGuilds([]);
       setInvitableGuilds([]);
       setSelectedGuildIdState(null);
       setActiveGuildId(null);
       setLoadedOnce(false);
+      setError(null);
     }
-  }, [enabled, refreshGuilds]);
+  }, [enabled, refreshGuilds, guildsGuard]);
 
   const selectGuild = useCallback((guildId) => {
     const normalized =
@@ -125,6 +138,7 @@ export function GuildProvider({ user, enabled, children }) {
       activeGuild,
       loading,
       loadedOnce,
+      error,
       selectGuild,
       resolveDefaultGuildId,
       refreshGuilds,
@@ -140,6 +154,7 @@ export function GuildProvider({ user, enabled, children }) {
       activeGuild,
       loading,
       loadedOnce,
+      error,
       selectGuild,
       resolveDefaultGuildId,
       refreshGuilds,

@@ -4,8 +4,13 @@ use serenity::{
     CreateSelectMenuOption, InputTextStyle,
 };
 
-use crate::bot::ui::{modal_note, modal_radio, modal_select_menu, modal_text_input};
-use crate::db::ask_mod::{ASK_MOD_TOPICS, MESSAGE_MAX_LEN, SUBJECT_MAX_LEN, SUMMARY_MAX_LEN};
+use crate::bot::ui::{
+    modal_note, modal_radio, modal_select_menu, modal_text_input, modal_text_input_with_min,
+};
+use crate::db::ask_mod::{
+    ASK_MOD_TOPICS, MESSAGE_MAX_LEN, MESSAGE_MIN_LEN, SUBJECT_MAX_LEN, SUBJECT_MIN_LEN,
+    SUMMARY_MAX_LEN,
+};
 use crate::serde_snowflake::truncate_chars;
 
 pub const MODAL_OPEN: &str = "modq:modal:open";
@@ -41,7 +46,7 @@ pub fn build_ask_mod_modal<'a>() -> CreateModal<'a> {
     CreateModal::new(MODAL_OPEN, "Ask a Mod").components(vec![
         modal_note("Submitting creates a **private Discord thread** visible only to you and server moderators."),
         modal_select_menu("Topic", "Helps route your question to the right moderator.", topic_menu),
-        modal_text_input(
+        modal_text_input_with_min(
             "Subject",
             "A brief summary (3–100 characters).",
             FIELD_SUBJECT,
@@ -49,9 +54,10 @@ pub fn build_ask_mod_modal<'a>() -> CreateModal<'a> {
             Some("e.g. Question about event hosting rules".to_string()),
             None,
             true,
+            SUBJECT_MIN_LEN as u16,
             SUBJECT_MAX_LEN as u16,
         ),
-        modal_text_input(
+        modal_text_input_with_min(
             "Your question",
             "Share as much detail as you'd like — you can keep chatting in the private thread too.",
             FIELD_MESSAGE,
@@ -59,6 +65,7 @@ pub fn build_ask_mod_modal<'a>() -> CreateModal<'a> {
             Some("What would you like to ask the moderation team?".to_string()),
             None,
             true,
+            MESSAGE_MIN_LEN as u16,
             MESSAGE_MAX_LEN as u16,
         ),
     ])

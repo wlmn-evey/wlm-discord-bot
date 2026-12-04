@@ -1,3 +1,7 @@
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, ChannelType, Color, CreateAllowedMentions, CreateModal, CreateRadioGroupOption,
@@ -22,19 +26,18 @@ use super::admin::is_admin_or_owner;
 const FIELD_XP_EXCL_ACTION: &str = "xp_excl_action";
 const FIELD_XP_EXCL_TARGET: &str = "xp_excl_target";
 const EXCL_MODAL_WAIT_SECS: u64 = 120;
+const THREAD_PARENT_CACHE_TTL: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
-pub enum XpExcludeAction {
-    #[name = "Add channel/category to no-XP list"]
-    Add,
-    #[name = "Remove channel/category from no-XP list"]
-    Remove,
-    #[name = "List all no-XP channels & categories"]
-    List,
-}
+/// Short-TTL cache mapping uncached channel/thread IDs to their resolved `parent_id` (channel for
+/// threads, category for guild channels) so XP exclusion checks don't fail open on uncached threads.
+static THREAD_PARENT_CACHE: LazyLock<DashMap<u64, (Option<u64>, Instant)>> =
+    LazyLock::new(DashMap::new);
 
-/// Check whether a channel (or its thread parent / category) is excluded from earning chat XP.
-pub(super) fn is_channel_xp_excluded(
+/// Check whether a channel (or its thread parent / category) is excluded from earning XP using
+/// cache first, then a short-TTL REST lookup for uncached threads (failing closed on HTTP error
+/// whenever exclusions are configured).
+pub(super) async fn is_channel_xp_excluded_async(
+    http: &serenity::Http,
     cache: &serenity::Cache,
     guild_id: GuildId,
     channel_id: GenericChannelId,
@@ -53,24 +56,103 @@ pub(super) fn is_channel_xp_excluded(
     if excl_channels.contains(&raw_id) {
         return true;
     }
-    cache.guild(guild_id).is_some_and(|guild| {
+
+    let cached_resolution: Option<bool> = cache.guild(guild_id).and_then(|guild| {
         if let Some(ch) = guild.viewable_channels.get(&ChannelId::new(raw_id)) {
-            return ch
-                .parent_id
-                .is_some_and(|cat| excl_categories.contains(&cat.get()));
+            return Some(
+                ch.parent_id
+                    .is_some_and(|cat| excl_categories.contains(&cat.get())),
+            );
         }
         if let Some(th) = guild.threads.iter().find(|t| t.id.get() == raw_id) {
             if excl_channels.contains(&th.parent_id.get()) {
-                return true;
+                return Some(true);
             }
-            return guild
-                .viewable_channels
-                .get(&th.parent_id)
-                .and_then(|parent| parent.parent_id)
-                .is_some_and(|cat| excl_categories.contains(&cat.get()));
+            return Some(
+                guild
+                    .viewable_channels
+                    .get(&th.parent_id)
+                    .and_then(|parent| parent.parent_id)
+                    .is_some_and(|cat| excl_categories.contains(&cat.get())),
+            );
         }
-        false
+        None
+    });
+    if let Some(excluded) = cached_resolution {
+        return excluded;
+    }
+
+    // Channel/thread was not found in guild cache — resolve its parent via short-TTL cache or REST.
+    let now = Instant::now();
+    let parent_id_opt = if let Some(entry) = THREAD_PARENT_CACHE.get(&raw_id)
+        && now.saturating_duration_since(entry.1) < THREAD_PARENT_CACHE_TTL
+    {
+        Some(entry.0)
+    } else {
+        match channel_id.to_channel(http, None).await {
+            Ok(serenity::Channel::GuildThread(th)) => {
+                let pid = Some(th.parent_id.get());
+                if THREAD_PARENT_CACHE.len() > 2_000 {
+                    THREAD_PARENT_CACHE.retain(|_, (_, ts)| {
+                        now.saturating_duration_since(*ts) < THREAD_PARENT_CACHE_TTL
+                    });
+                }
+                THREAD_PARENT_CACHE.insert(raw_id, (pid, now));
+                Some(pid)
+            }
+            Ok(serenity::Channel::GuildViewable(ch)) => {
+                let pid = ch.parent_id.map(|p| p.get());
+                if THREAD_PARENT_CACHE.len() > 2_000 {
+                    THREAD_PARENT_CACHE.retain(|_, (_, ts)| {
+                        now.saturating_duration_since(*ts) < THREAD_PARENT_CACHE_TTL
+                    });
+                }
+                THREAD_PARENT_CACHE.insert(raw_id, (pid, now));
+                Some(pid)
+            }
+            Ok(_) => {
+                THREAD_PARENT_CACHE.insert(raw_id, (None, now));
+                Some(None)
+            }
+            Err(err) => {
+                warn!(
+                    guild_id = guild_id.get(),
+                    channel_id = raw_id,
+                    error = %err,
+                    "Could not resolve uncached channel/thread parent for XP exclusion check; failing closed"
+                );
+                None
+            }
+        }
+    };
+
+    let Some(parent_opt) = parent_id_opt else {
+        // Fail closed when exclusions exist and we could not determine the uncached thread's parent.
+        return true;
+    };
+    let Some(parent_id) = parent_opt else {
+        return false;
+    };
+    if excl_channels.contains(&parent_id) || excl_categories.contains(&parent_id) {
+        return true;
+    }
+    cache.guild(guild_id).is_some_and(|guild| {
+        guild
+            .viewable_channels
+            .get(&ChannelId::new(parent_id))
+            .and_then(|parent| parent.parent_id)
+            .is_some_and(|cat| excl_categories.contains(&cat.get()))
     })
+}
+
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum XpExcludeAction {
+    #[name = "Add channel/category to no-XP list"]
+    Add,
+    #[name = "Remove channel/category from no-XP list"]
+    Remove,
+    #[name = "List all no-XP channels & categories"]
+    List,
 }
 
 fn format_exclusion_list(channels: &[u64], categories: &[u64]) -> String {
@@ -230,7 +312,7 @@ pub async fn xp_exclude(
         return Ok(());
     }
 
-    // Open interactive Modals V2 dialog with ChannelSelect (Text + News + Forum + Category)
+    // Open interactive Modals V2 dialog with ChannelSelect (Text + News + Forum + Voice + Stage + Category)
     let modal_id = format!("xp_excl_modal_{}", ctx.id());
     let default_add = !matches!(action, Some(XpExcludeAction::Remove));
     let default_channels = channel
@@ -242,12 +324,14 @@ pub async fn xp_exclude(
                     ChannelType::Text
                         | ChannelType::News
                         | ChannelType::Forum
+                        | ChannelType::Voice
+                        | ChannelType::Stage
                         | ChannelType::Category
                 )
         })
         .map(|ch| vec![ch.id.widen()].into());
     let modal = CreateModal::new(&modal_id, "XP Excluded Channels").components(vec![
-        modal_note("Messages in excluded channels, their threads, and excluded categories won't award chat XP."),
+        modal_note("Messages, reactions, and voice activity in excluded channels, their threads, and excluded categories won't award XP."),
         modal_radio(
             "Action",
             "Choose whether to add or remove this channel/category from the no-XP list.",
@@ -262,7 +346,7 @@ pub async fn xp_exclude(
         ),
         modal_select_menu(
             "Channel or Category",
-            "Pick a channel or category to update.",
+            "Pick a text, voice, stage, forum, or category channel to update.",
             CreateSelectMenu::new(
                 FIELD_XP_EXCL_TARGET,
                 CreateSelectMenuKind::Channel {
@@ -271,6 +355,8 @@ pub async fn xp_exclude(
                             ChannelType::Text,
                             ChannelType::News,
                             ChannelType::Forum,
+                            ChannelType::Voice,
+                            ChannelType::Stage,
                             ChannelType::Category,
                         ]
                         .into(),

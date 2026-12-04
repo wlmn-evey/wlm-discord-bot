@@ -115,17 +115,20 @@ pub struct LocalWallClock {
     pub minute: i32,
 }
 
-/// Resolve `utc_now` into `(date, hour, minute)` for an IANA timezone using PostgreSQL `AT TIME ZONE`,
-/// falling back safely to `UTC` if the stored timezone name is unrecognized.
+/// Resolve `utc_now` into `(date, hour, minute)` for an IANA timezone using PostgreSQL `AT TIME ZONE`.
+/// Falls back to `UTC` ONLY if the stored timezone name is genuinely invalid (`Validation`);
+/// propagates transient database errors so callers abort instead of firing on the wrong UTC clock.
 pub async fn resolve_local_wall_clock(
     pool: &PgPool,
     timezone: &str,
     utc_now: DateTime<Utc>,
-) -> LocalWallClock {
-    let valid_tz = validate_iana_timezone_db(pool, timezone)
-        .await
-        .unwrap_or_else(|_| "UTC".to_string());
-    let row: Result<(NaiveDate, i32, i32), _> = sqlx::query_as(
+) -> AnnouncementResult<LocalWallClock> {
+    let valid_tz = match validate_iana_timezone_db(pool, timezone).await {
+        Ok(canonical) => canonical,
+        Err(AnnouncementError::Validation(_)) => "UTC".to_string(),
+        Err(err) => return Err(err),
+    };
+    let (date, hour, minute): (NaiveDate, i32, i32) = sqlx::query_as(
         r#"
         SELECT
             (timezone($1, $2))::date,
@@ -136,22 +139,14 @@ pub async fn resolve_local_wall_clock(
     .bind(&valid_tz)
     .bind(utc_now)
     .fetch_one(pool)
-    .await;
+    .await?;
 
-    match row {
-        Ok((date, hour, minute)) => LocalWallClock {
-            timezone: valid_tz,
-            date,
-            hour,
-            minute,
-        },
-        Err(_) => LocalWallClock {
-            timezone: "UTC".to_string(),
-            date: utc_now.date_naive(),
-            hour: chrono::Timelike::hour(&utc_now) as i32,
-            minute: chrono::Timelike::minute(&utc_now) as i32,
-        },
-    }
+    Ok(LocalWallClock {
+        timezone: valid_tz,
+        date,
+        hour,
+        minute,
+    })
 }
 
 #[derive(Debug, Clone)]

@@ -542,40 +542,77 @@ pub async fn run_falling_off_sweep_once(
         let Some(uid) = from_db_id(cand.user_id).map(|nz| nz.get()) else {
             continue;
         };
-        let in_guild = match cache
+        let member_state: Option<Option<Vec<RoleId>>> = match cache
             .guild(gid)
-            .map(|g| g.members.contains_key(&UserId::new(uid)))
+            .and_then(|g| g.members.get(&UserId::new(uid)).map(|m| m.roles.to_vec()))
         {
-            Some(true) => true,
-            _ => match gid.member(http, UserId::new(uid)).await {
-                Ok(_) => true,
+            Some(roles) => Some(Some(roles)),
+            None => match gid.member(http, UserId::new(uid)).await {
+                Ok(member) => Some(Some(member.roles.to_vec())),
                 Err(serenity::Error::Http(http_err))
                     if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
                 {
-                    false
+                    None
                 }
-                Err(_) => true, // Fail open on transient API blip rather than falsely marking departed
+                Err(err) => {
+                    warn!(
+                        guild_id,
+                        user_id = uid,
+                        error = %err,
+                        "Transient Discord error verifying falling-off newcomer; failing open"
+                    );
+                    Some(None) // Fail open on transient API blip rather than falsely marking departed
+                }
             },
         };
 
-        if !in_guild {
+        let Some(maybe_roles) = member_state else {
             let _ = welcome_queue::mark_welcome_departed(&state.pool, guild_id, uid).await;
             let _ =
                 checkins::cancel_pending_checkins_for_user(&state.pool, guild_id, uid, "cancelled")
                     .await;
             departed_cleaned += 1;
             continue;
+        };
+
+        if let Some(roles) = maybe_roles.as_deref() {
+            if gcfg.approval_enabled
+                && gcfg
+                    .approval_unapproved_role_id
+                    .is_some_and(|rid| roles.contains(&RoleId::new(rid)))
+            {
+                continue;
+            }
+            if gcfg.welcome_wagon_enabled
+                && let Some(nit_rid) = gcfg.welcome_new_in_town_role_id
+                && !roles.contains(&RoleId::new(nit_rid))
+            {
+                if let Err(err) =
+                    welcome_queue::mark_welcome_graduated(&state.pool, guild_id, uid).await
+                {
+                    warn!(
+                        guild_id,
+                        user_id = uid,
+                        error = %err,
+                        "Failed marking newcomer without New In Town role as graduated during falling-off sweep"
+                    );
+                }
+                let _ = checkins::cancel_pending_checkins_for_user(
+                    &state.pool,
+                    guild_id,
+                    uid,
+                    "cancelled",
+                )
+                .await;
+                continue;
+            }
         }
+
         active_flagged.push((uid, cand.approved_at, cand.claimed_by));
     }
 
     let flagged_ids: Vec<u64> = active_flagged.iter().map(|(uid, _, _)| *uid).collect();
-    if !flagged_ids.is_empty() {
-        welcome_queue::mark_falling_off_flagged(&state.pool, guild_id, &flagged_ids)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-
+    let mut flagged_count = 0usize;
     let mut posted_channel_id = None;
     if !active_flagged.is_empty() {
         let target_ch = settings
@@ -588,6 +625,9 @@ pub async fn run_falling_off_sweep_once(
             .filter(|ch| crate::bot::channel_belongs_to_guild(cache, guild_id, ch.get()));
 
         if let Some(ch) = target_ch {
+            if state.shutdown.is_cancelled() {
+                return Err("Shutdown requested during falling-off sweep".into());
+            }
             let lines: Vec<String> = active_flagged
                 .iter()
                 .take(25)
@@ -627,19 +667,40 @@ pub async fn run_falling_off_sweep_once(
                     ),
                 ],
             )];
-            if ch
+            match ch
                 .widen()
                 .send_message(http, v2_channel_message(card, CreateAllowedMentions::new()))
                 .await
-                .is_ok()
             {
-                posted_channel_id = Some(ch.get());
+                Ok(_) => {
+                    posted_channel_id = Some(ch.get());
+                    welcome_queue::mark_falling_off_flagged(&state.pool, guild_id, &flagged_ids)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    flagged_count = active_flagged.len();
+                }
+                Err(err) => {
+                    warn!(
+                        guild_id,
+                        channel_id = ch.get(),
+                        candidates = active_flagged.len(),
+                        error = %err,
+                        "Failed to post falling-off alert card; leaving candidates unflagged for retry"
+                    );
+                    return Err(format!("Failed to post falling-off alert card: {err}"));
+                }
             }
+        } else {
+            warn!(
+                guild_id,
+                candidates = active_flagged.len(),
+                "No valid falling-off or Welcome Wagon report channel configured; leaving candidates unflagged until a channel is set"
+            );
         }
     }
 
     Ok(FallingOffSweepResult {
-        flagged_count: active_flagged.len(),
+        flagged_count,
         departed_cleaned,
         posted_channel_id,
     })

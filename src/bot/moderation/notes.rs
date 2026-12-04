@@ -158,13 +158,47 @@ pub async fn note(
 }
 
 #[derive(Clone, Copy)]
-struct NotesControls<'a> {
+struct NotesControlIds<'a> {
     add_id: &'a str,
     del_id: &'a str,
+    del_confirm_id: &'a str,
+    del_cancel_id: &'a str,
+    prev_id: &'a str,
+    ind_id: &'a str,
+    next_id: &'a str,
+}
+
+impl<'a> NotesControlIds<'a> {
+    fn with<'b>(
+        self,
+        can_manage: bool,
+        pending_delete: Option<(i64, &'b str)>,
+    ) -> NotesControls<'a, 'b> {
+        NotesControls {
+            add_id: self.add_id,
+            del_id: self.del_id,
+            del_confirm_id: self.del_confirm_id,
+            del_cancel_id: self.del_cancel_id,
+            prev_id: self.prev_id,
+            ind_id: self.ind_id,
+            next_id: self.next_id,
+            can_manage,
+            pending_delete,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NotesControls<'a, 'b> {
+    add_id: &'a str,
+    del_id: &'a str,
+    del_confirm_id: &'a str,
+    del_cancel_id: &'a str,
     prev_id: &'a str,
     ind_id: &'a str,
     next_id: &'a str,
     can_manage: bool,
+    pending_delete: Option<(i64, &'b str)>,
 }
 
 async fn render_notes_card<'a>(
@@ -174,7 +208,7 @@ async fn render_notes_card<'a>(
     target_name: &str,
     avatar_url: &str,
     page: i64,
-    controls: Option<NotesControls<'_>>,
+    controls: Option<NotesControls<'_, '_>>,
 ) -> Result<(Vec<CreateComponent<'a>>, i64, i64), BotError> {
     let total = db::notes::count_notes(pool, guild_id.get(), user.id.get()).await?;
     let total_pages = ((total + NOTES_PER_PAGE - 1) / NOTES_PER_PAGE).max(1);
@@ -240,33 +274,50 @@ async fn render_notes_card<'a>(
             children.push(divider());
         }
         if ctrl.can_manage {
-            children.push(button_row(vec![
-                CreateButton::new(ctrl.add_id.to_string())
-                    .label("Add Note")
-                    .emoji(unicode_emoji("📝"))
-                    .style(ButtonStyle::Primary),
-            ]));
-            if !rows.is_empty() {
-                let del_opts: Vec<CreateSelectMenuOption<'a>> = rows
-                    .iter()
-                    .take(10)
-                    .map(|n| {
-                        CreateSelectMenuOption::new(
-                            truncate_chars(&format!("Delete #{}: {}", n.id, n.content), 95),
-                            n.id.to_string(),
+            if let Some((pending_id, pending_preview)) = ctrl.pending_delete {
+                children.push(text(safe_v2_text(
+                    &format!(
+                        "⚠️ **Confirm permanent deletion of staff note #{pending_id}?**\n> {pending_preview}\n-# This permanently removes the note and logs the deletion to `#mod-log`."
+                    ),
+                    500,
+                )));
+                children.push(button_row(vec![
+                    CreateButton::new(ctrl.del_confirm_id.to_string())
+                        .label(format!("Confirm Delete #{pending_id}"))
+                        .style(ButtonStyle::Danger),
+                    CreateButton::new(ctrl.del_cancel_id.to_string())
+                        .label("Cancel")
+                        .style(ButtonStyle::Secondary),
+                ]));
+            } else {
+                children.push(button_row(vec![
+                    CreateButton::new(ctrl.add_id.to_string())
+                        .label("Add Note")
+                        .emoji(unicode_emoji("📝"))
+                        .style(ButtonStyle::Primary),
+                ]));
+                if !rows.is_empty() {
+                    let del_opts: Vec<CreateSelectMenuOption<'a>> = rows
+                        .iter()
+                        .take(10)
+                        .map(|n| {
+                            CreateSelectMenuOption::new(
+                                truncate_chars(&format!("Delete #{}: {}", n.id, n.content), 95),
+                                n.id.to_string(),
+                            )
+                            .description("Opens confirmation before deleting this note")
+                        })
+                        .collect();
+                    children.push(select_row(
+                        CreateSelectMenu::new(
+                            ctrl.del_id.to_string(),
+                            CreateSelectMenuKind::String {
+                                options: del_opts.into(),
+                            },
                         )
-                        .description("Removes this note and logs to #mod-log")
-                    })
-                    .collect();
-                children.push(select_row(
-                    CreateSelectMenu::new(
-                        ctrl.del_id.to_string(),
-                        CreateSelectMenuKind::String {
-                            options: del_opts.into(),
-                        },
-                    )
-                    .placeholder("Delete a note..."),
-                ));
+                        .placeholder("Delete a note..."),
+                    ));
+                }
             }
         }
         if total_pages > 1 {
@@ -353,18 +404,22 @@ pub async fn notes(
     let inv_id = ctx.id();
     let add_id = format!("notes_add_{inv_id}");
     let del_id = format!("notes_del_{inv_id}");
+    let del_confirm_id = format!("notes_del_confirm_{inv_id}");
+    let del_cancel_id = format!("notes_del_cancel_{inv_id}");
     let prev_id = format!("notes_prev_{inv_id}");
     let ind_id = format!("notes_ind_{inv_id}");
     let next_id = format!("notes_next_{inv_id}");
     let mut can_manage =
         can_actor_manage_staff_notes_for(ctx.cache(), guild_id, &invoker, user.id, &state).is_ok();
-    let make_ctrl = |manage: bool| NotesControls {
+    let mut pending_delete: Option<(i64, String)> = None;
+    let ctrl_ids = NotesControlIds {
         add_id: &add_id,
         del_id: &del_id,
+        del_confirm_id: &del_confirm_id,
+        del_cancel_id: &del_cancel_id,
         prev_id: &prev_id,
         ind_id: &ind_id,
         next_id: &next_id,
-        can_manage: manage,
     };
 
     let (card, mut current_page, mut total_pages) = render_notes_card(
@@ -374,7 +429,7 @@ pub async fn notes(
         &target_name,
         &avatar_url,
         page.unwrap_or(1).clamp(1, 100),
-        Some(make_ctrl(can_manage)),
+        Some(ctrl_ids.with(can_manage, None)),
     )
     .await?;
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
@@ -383,6 +438,8 @@ pub async fn notes(
     let ids = [
         add_id.clone(),
         del_id.clone(),
+        del_confirm_id.clone(),
+        del_cancel_id.clone(),
         prev_id.clone(),
         next_id.clone(),
     ];
@@ -495,6 +552,48 @@ pub async fn notes(
                             )
                             .await;
                         acked = true;
+                        if let Err(err_msg) = can_actor_manage_staff_notes_for(
+                            ctx.cache(),
+                            guild_id,
+                            &actor,
+                            user.id,
+                            &state,
+                        ) {
+                            pending_delete = None;
+                            delete_feedback = Some(err_msg.to_string());
+                        } else {
+                            match db::notes::get_note_by_id(&state.pool, guild_id.get(), nid).await
+                            {
+                                Ok(Some(note_row)) if note_row.user_id == user.id.get() as i64 => {
+                                    pending_delete =
+                                        Some((nid, truncate_chars(&note_row.content, 200)));
+                                }
+                                Ok(_) => {
+                                    pending_delete = None;
+                                    delete_feedback = Some(format!(
+                                        "ℹ️ Staff note **#{nid}** was already deleted."
+                                    ));
+                                }
+                                Err(err) => {
+                                    warn!(note_id = nid, error = %err, "Failed to load note for delete confirmation");
+                                    pending_delete = None;
+                                    delete_feedback = Some(
+                                        "Couldn't load that staff note right now. Please try again."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else if cid == del_confirm_id {
+                    let _ = comp
+                        .create_response(
+                            ctx.http(),
+                            serenity::CreateInteractionResponse::Acknowledge,
+                        )
+                        .await;
+                    acked = true;
+                    if let Some((nid, _)) = pending_delete.take() {
                         match delete_note_and_log(ctx, guild_id, &actor, nid, Some(user.id.get()))
                             .await
                         {
@@ -519,12 +618,19 @@ pub async fn notes(
                             }
                         }
                     }
+                } else if cid == del_cancel_id {
+                    pending_delete = None;
                 } else if cid == prev_id {
+                    pending_delete = None;
                     current_page = (current_page - 1).max(1);
                 } else if cid == next_id {
+                    pending_delete = None;
                     current_page = (current_page + 1).min(total_pages);
                 }
 
+                let pending_ref = pending_delete
+                    .as_ref()
+                    .map(|(nid, text)| (*nid, text.as_str()));
                 match render_notes_card(
                     &state.pool,
                     guild_id,
@@ -532,7 +638,7 @@ pub async fn notes(
                     &target_name,
                     &avatar_url,
                     current_page,
-                    Some(make_ctrl(can_manage)),
+                    Some(ctrl_ids.with(can_manage, pending_ref)),
                 )
                 .await
                 {
@@ -607,6 +713,7 @@ pub async fn notes(
                         )
                         .await;
                         current_page = 1;
+                        pending_delete = None;
                         if let Ok((updated, p, tp)) = render_notes_card(
                             &state.pool,
                             guild_id,
@@ -614,7 +721,7 @@ pub async fn notes(
                             &target_name,
                             &avatar_url,
                             current_page,
-                            Some(make_ctrl(can_manage)),
+                            Some(ctrl_ids.with(can_manage, None)),
                         )
                         .await
                         {

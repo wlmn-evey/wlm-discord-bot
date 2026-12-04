@@ -352,12 +352,38 @@ pub async fn get_rampage_webhook(
     rampage_id: i64,
 ) -> GooseResult<Option<GooseRampageWebhook>> {
     let row = sqlx::query_as(
-        "SELECT rampage_id, webhook_id, webhook_token FROM goose_rampage_webhooks WHERE rampage_id = $1",
+        r#"
+        SELECT w.rampage_id, w.webhook_id, w.webhook_token
+        FROM goose_rampage_webhooks w
+        INNER JOIN goose_rampages r ON r.id = w.rampage_id
+        WHERE w.rampage_id = $1
+          AND r.ended_at IS NULL
+        "#,
     )
     .bind(rampage_id)
     .fetch_optional(pool)
     .await?;
     Ok(row)
+}
+
+/// List temporary Goose webhooks whose parent rampage has already ended (`ended_at IS NOT NULL`)
+/// but whose Discord deletion has not yet been confirmed (for example when Discord was offline or
+/// webhook deletion transiently failed).
+pub async fn list_orphaned_ended_rampage_webhooks(
+    pool: &PgPool,
+) -> GooseResult<Vec<GooseRampageWebhook>> {
+    let rows = sqlx::query_as(
+        r#"
+        SELECT w.rampage_id, w.webhook_id, w.webhook_token
+        FROM goose_rampage_webhooks w
+        INNER JOIN goose_rampages r ON r.id = w.rampage_id
+        WHERE r.ended_at IS NOT NULL
+        ORDER BY w.rampage_id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
 
 pub async fn delete_rampage_webhook(pool: &PgPool, rampage_id: i64) -> GooseResult<()> {
@@ -1176,11 +1202,8 @@ pub async fn finalize_rampage(
         .fetch_one(&mut *tx)
         .await?;
 
-    sqlx::query("DELETE FROM goose_rampage_webhooks WHERE rampage_id = $1")
-        .bind(rampage.id)
-        .execute(&mut *tx)
-        .await?;
-
+    // Retain the `goose_rampage_webhooks` row until Discord confirms webhook deletion (204/404)
+    // so offline force-ends or transient Discord errors never leak temporary webhooks.
     sqlx::query("DELETE FROM goose_activity WHERE guild_id = $1")
         .bind(guild_id as i64)
         .execute(&mut *tx)
@@ -1258,10 +1281,7 @@ pub async fn force_clear_stuck_rampage(
     .fetch_optional(&mut *tx)
     .await?;
 
-    sqlx::query("DELETE FROM goose_rampage_webhooks WHERE rampage_id = $1")
-        .bind(rampage_id)
-        .execute(&mut *tx)
-        .await?;
+    // Retain the `goose_rampage_webhooks` row until Discord confirms deletion (204/404).
     sqlx::query("DELETE FROM goose_activity WHERE guild_id = $1")
         .bind(guild_id as i64)
         .execute(&mut *tx)

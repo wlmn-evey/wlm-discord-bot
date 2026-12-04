@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useState } from 'react';
 import {
   ArrowPathIcon,
   BoltIcon,
@@ -10,7 +10,8 @@ import {
   StopCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useDossier } from '../context/DossierContext';
 import { useToast } from '../context/ToastContext';
@@ -140,6 +141,12 @@ function GooseEvents({ user }) {
   const [memberSearching, setMemberSearching] = useState(false);
   const [arsenalData, setArsenalData] = useState(null);
   const [arsenalLoading, setArsenalLoading] = useState(false);
+  const fieldId = useId();
+  const activeGuard = useAbortableRequest();
+  const historyGuard = useAbortableRequest();
+  const detailGuard = useAbortableRequest();
+  const searchGuard = useAbortableRequest();
+  const arsenalGuard = useAbortableRequest();
 
   useModalEscape(detailRampageId != null, () => setDetailRampageId(null), false);
 
@@ -162,10 +169,12 @@ function GooseEvents({ user }) {
 
   const loadActive = useCallback(
     async (isRefresh = false, syncForm = false) => {
+      const { signal, isCurrent } = activeGuard.begin();
       try {
         if (!isRefresh) setLoading(true);
         setError(null);
-        const activeRes = await apiFetch('/api/goose/active');
+        const activeRes = await apiFetch('/api/goose/active', { signal });
+        if (!isCurrent()) return;
         setActive(activeRes.active || null);
         setRecentActions(activeRes.recent_actions || []);
         setSettings(activeRes.settings || null);
@@ -173,21 +182,25 @@ function GooseEvents({ user }) {
           syncSettingsForm(activeRes.settings);
         }
       } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         if (isRefresh) toast.error(err.message);
         else setError(err.message);
       } finally {
-        if (!isRefresh) setLoading(false);
+        if (isCurrent() && !isRefresh) setLoading(false);
       }
     },
-    [syncSettingsForm, toast]
+    [syncSettingsForm, toast, activeGuard]
   );
 
   const loadHistory = useCallback(
     async (isRefresh = false) => {
+      const { signal, isCurrent } = historyGuard.begin();
       try {
         const historyRes = await apiFetch(
-          `/api/goose/history?limit=${HISTORY_PAGE_SIZE}&offset=${historyOffset}`
+          `/api/goose/history?limit=${HISTORY_PAGE_SIZE}&offset=${historyOffset}`,
+          { signal }
         );
+        if (!isCurrent()) return;
         const total = historyRes.total || 0;
         if (historyOffset > 0 && historyOffset >= total) {
           const clamped =
@@ -198,11 +211,12 @@ function GooseEvents({ user }) {
         setHistory(historyRes.rampages || []);
         setHistoryTotal(total);
       } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         if (isRefresh) toast.error(err.message);
         else setError((prev) => prev || err.message);
       }
     },
-    [historyOffset, toast]
+    [historyOffset, toast, historyGuard]
   );
 
   const loadOverviewAndHistory = useCallback(
@@ -245,19 +259,23 @@ function GooseEvents({ user }) {
 
   const loadRampageDetail = useCallback(
     async (rampageId, offset = 0) => {
+      const { signal, isCurrent } = detailGuard.begin();
       try {
         setDetailLoading(true);
         const res = await apiFetch(
-          `/api/goose/history/${rampageId}?limit=${DETAIL_PAGE_SIZE}&offset=${offset}`
+          `/api/goose/history/${rampageId}?limit=${DETAIL_PAGE_SIZE}&offset=${offset}`,
+          { signal }
         );
+        if (!isCurrent()) return;
         setDetailData(res);
       } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         toast.error(`Couldn't load rampage log: ${err.message}`);
       } finally {
-        setDetailLoading(false);
+        if (isCurrent()) setDetailLoading(false);
       }
     },
-    [toast]
+    [toast, detailGuard]
   );
 
   const openRampageDetail = (rampageId) => {
@@ -269,8 +287,10 @@ function GooseEvents({ user }) {
   useEffect(() => {
     if (detailRampageId != null) {
       loadRampageDetail(detailRampageId, detailOffset);
+    } else {
+      detailGuard.abort();
     }
-  }, [detailRampageId, detailOffset, loadRampageDetail]);
+  }, [detailRampageId, detailOffset, loadRampageDetail, detailGuard]);
 
   const handleForceSpawn = async () => {
     try {
@@ -355,32 +375,39 @@ function GooseEvents({ user }) {
       await loadMemberArsenal(q);
       return;
     }
+    const { signal, isCurrent } = searchGuard.begin();
     try {
       setMemberSearching(true);
       const res = await apiFetch(
-        `/api/members/directory?q=${encodeURIComponent(q)}&limit=10`
+        `/api/members/directory?q=${encodeURIComponent(q)}&limit=10`,
+        { signal }
       );
+      if (!isCurrent()) return;
       const hits = res.members || [];
       setMemberHits(hits);
       if (hits.length === 1) {
         await loadMemberArsenal(hits[0].id);
       }
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message);
     } finally {
-      setMemberSearching(false);
+      if (isCurrent()) setMemberSearching(false);
     }
   };
 
   const loadMemberArsenal = async (userId) => {
+    const { signal, isCurrent } = arsenalGuard.begin();
     try {
       setArsenalLoading(true);
-      const res = await apiFetch(`/api/goose/arsenal/${encodeURIComponent(userId)}`);
+      const res = await apiFetch(`/api/goose/arsenal/${encodeURIComponent(userId)}`, { signal });
+      if (!isCurrent()) return;
       setArsenalData(res);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       toast.error(err.message);
     } finally {
-      setArsenalLoading(false);
+      if (isCurrent()) setArsenalLoading(false);
     }
   };
 
@@ -813,10 +840,11 @@ function GooseEvents({ user }) {
             <form onSubmit={handleMemberSearch} className="flex flex-wrap gap-2">
               <input
                 type="text"
+                aria-label="Search display name, username, or Discord user ID"
                 value={memberQuery}
                 onChange={(e) => setMemberQuery(e.target.value)}
                 placeholder="Search display name, @username, or Discord user ID..."
-                className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3.5 py-2 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus:outline-none"
+                className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3.5 py-2 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent"
               />
               <button
                 type="submit"
@@ -979,10 +1007,11 @@ function GooseEvents({ user }) {
             </label>
 
             <div className="md:col-span-2">
-              <label className="block text-xs font-medium text-gray-300 mb-1.5">
+              <label htmlFor={`${fieldId}-channel`} className="block text-xs font-medium text-gray-300 mb-1.5">
                 Goose Chaos &amp; Gazette Channel
               </label>
               <select
+                id={`${fieldId}-channel`}
                 disabled={!isAdmin}
                 value={form.channel_id}
                 onChange={(e) => setForm({ ...form, channel_id: e.target.value })}
@@ -1001,10 +1030,11 @@ function GooseEvents({ user }) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-gray-300 mb-1.5">
+              <label htmlFor={`${fieldId}-spawn-chance`} className="block text-xs font-medium text-gray-300 mb-1.5">
                 Spawn Chance (%) per Tomato / Basil / Caprese Play
               </label>
               <input
+                id={`${fieldId}-spawn-chance`}
                 type="number"
                 step="0.1"
                 min="0"
@@ -1018,10 +1048,11 @@ function GooseEvents({ user }) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-gray-300 mb-1.5">
+              <label htmlFor={`${fieldId}-ammo-expiry`} className="block text-xs font-medium text-gray-300 mb-1.5">
                 Special Ammo Expiry (Hours)
               </label>
               <input
+                id={`${fieldId}-ammo-expiry`}
                 type="number"
                 min="1"
                 max="720"
@@ -1034,10 +1065,11 @@ function GooseEvents({ user }) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-gray-300 mb-1.5">
+              <label htmlFor={`${fieldId}-base-dur`} className="block text-xs font-medium text-gray-300 mb-1.5">
                 Base Rampage Duration (Minutes)
               </label>
               <input
+                id={`${fieldId}-base-dur`}
                 type="number"
                 min="15"
                 max="360"
@@ -1049,10 +1081,11 @@ function GooseEvents({ user }) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-gray-300 mb-1.5">
+              <label htmlFor={`${fieldId}-max-dur`} className="block text-xs font-medium text-gray-300 mb-1.5">
                 Maximum Rampage Cap (Minutes)
               </label>
               <input
+                id={`${fieldId}-max-dur`}
                 type="number"
                 min="15"
                 max="720"
@@ -1064,10 +1097,11 @@ function GooseEvents({ user }) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-gray-300 mb-1.5">
+              <label htmlFor={`${fieldId}-min-int`} className="block text-xs font-medium text-gray-300 mb-1.5">
                 Min Action Interval (Minutes)
               </label>
               <input
+                id={`${fieldId}-min-int`}
                 type="number"
                 min="1"
                 max="60"
@@ -1079,10 +1113,11 @@ function GooseEvents({ user }) {
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-gray-300 mb-1.5">
+              <label htmlFor={`${fieldId}-max-int`} className="block text-xs font-medium text-gray-300 mb-1.5">
                 Max Action Interval (Minutes)
               </label>
               <input
+                id={`${fieldId}-max-int`}
                 type="number"
                 min="1"
                 max="120"
@@ -1094,10 +1129,11 @@ function GooseEvents({ user }) {
             </div>
 
             <div className="md:col-span-2">
-              <label className="block text-xs font-medium text-gray-300 mb-1.5">
+              <label htmlFor={`${fieldId}-feed-cd`} className="block text-xs font-medium text-gray-300 mb-1.5">
                 Per-Member Feed Cooldown (Seconds)
               </label>
               <input
+                id={`${fieldId}-feed-cd`}
                 type="number"
                 min="30"
                 max="3600"
@@ -1275,10 +1311,11 @@ function GooseEvents({ user }) {
         onCancel={() => setSpawnDialogOpen(false)}
       >
         <div>
-          <label className="block text-xs font-medium text-gray-300 mb-1.5">
+          <label htmlFor={`${fieldId}-spawn-ch`} className="block text-xs font-medium text-gray-300 mb-1.5">
             Target Broadcast Channel
           </label>
           <select
+            id={`${fieldId}-spawn-ch`}
             value={spawnChannelOverride}
             onChange={(e) => setSpawnChannelOverride(e.target.value)}
             className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"

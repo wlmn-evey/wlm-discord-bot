@@ -19,7 +19,7 @@ use crate::db::xp_ledger::{
 };
 use crate::state::AppState;
 
-use super::exclusions::is_channel_xp_excluded;
+use super::exclusions::is_channel_xp_excluded_async;
 use super::rewards::{format_with_commas, grant_level_rewards_with_handles};
 
 /// Award passive Reaction XP when a member adds a reaction to someone else's message.
@@ -36,7 +36,8 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     };
     let uid = user_id.get();
 
-    // Skip bots
+    // Skip bots conservatively: fail closed (`true`) when neither reaction.member nor guild cache
+    // knows the reacting user so uncached bots never earn reaction XP.
     let is_bot = reaction
         .member
         .as_ref()
@@ -46,13 +47,19 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
                 .guild(guild_id)
                 .and_then(|g| g.members.get(&user_id).map(|m| m.user.bot()))
         })
-        .unwrap_or(false);
+        .unwrap_or(true);
     if is_bot {
         return;
     }
 
     // Fast-path self-reaction rejection when the gateway includes message_author_id.
     if reaction.message_author_id == Some(user_id) {
+        return;
+    }
+
+    // Fast-path in-memory cooldown BEFORE DB queries.
+    let now_inst = Instant::now();
+    if state.is_xp_reaction_cooldown_active(gid, uid, now_inst) {
         return;
     }
 
@@ -71,13 +78,7 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     if !xp_cfg.reaction_xp_enabled || xp_cfg.reaction_xp_max <= 0 {
         return;
     }
-
-    // Fast-path in-memory cooldown (per-entry expiration, zero cross-guild eviction)
-    let now_inst = Instant::now();
     let cd_dur = Duration::from_secs(xp_cfg.reaction_cooldown_seconds.max(1) as u64);
-    if state.is_xp_reaction_cooldown_active(gid, uid, now_inst) {
-        return;
-    }
 
     // If gateway omitted message_author_id, fetch the message AFTER checking enabled + cooldown
     // and fail CLOSED on error so self-reaction XP farming is impossible.
@@ -125,16 +126,19 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         .await
         .ok()
         .flatten();
-    if is_channel_xp_excluded(
+    if is_channel_xp_excluded_async(
+        &ctx.http,
         &ctx.cache,
         guild_id,
         reaction.channel_id,
         guild_settings.as_ref(),
-    ) {
+    )
+    .await
+    {
         return;
     }
 
-    let member_role_ids: Vec<u64> = reaction
+    let member_role_ids_opt: Option<Vec<u64>> = reaction
         .member
         .as_ref()
         .map(|m| m.roles.iter().map(|r| r.get()).collect())
@@ -144,16 +148,23 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
                     .get(&user_id)
                     .map(|m| m.roles.iter().map(|r| r.get()).collect())
             })
-        })
-        .unwrap_or_default();
+        });
 
     let excluded_roles = xp_cfg.excluded_roles();
-    if member_role_ids
-        .iter()
-        .any(|rid| excluded_roles.contains(rid))
-    {
-        return;
-    }
+    let member_role_ids = match member_role_ids_opt {
+        Some(roles) => {
+            if roles.iter().any(|rid| excluded_roles.contains(rid)) {
+                return;
+            }
+            roles
+        }
+        None => {
+            if !excluded_roles.is_empty() {
+                return;
+            }
+            Vec::new()
+        }
+    };
 
     // Fail-closed GDPR opt-out enforcement
     if state.is_privacy_restricted(gid, uid, "xp_tracking").await {

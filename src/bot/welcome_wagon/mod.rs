@@ -51,6 +51,12 @@ pub async fn on_message(message: &Message, state: &AppState) {
     if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
         return;
     }
+    if state
+        .is_privacy_restricted(gid, message.author.id.get(), "xp_tracking")
+        .await
+    {
+        return;
+    }
 
     if let Err(err) =
         db::activity::increment_message_count(&state.pool, gid, message.author.id.get()).await

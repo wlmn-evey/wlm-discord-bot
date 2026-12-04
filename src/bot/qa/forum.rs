@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::DateTime;
@@ -12,6 +12,7 @@ use serenity::{
     MessageFlags, MessageId, MessageType, ThreadId,
 };
 use sqlx::PgPool;
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::bot::ui::v2_channel_message;
@@ -36,6 +37,20 @@ const MAX_FORUM_HISTORY_PAGES: usize = 10;
 const FORUM_VOTE_SYNC_DEBOUNCE_SECS: u64 = 10;
 
 static FORUM_VOTE_SYNC_DEBOUNCE: OnceLock<DashMap<(u64, i64), Instant>> = OnceLock::new();
+
+/// Module-private per-channel async mutex serializing `PATCH /channels/{id}` (`available_tags`)
+/// inside `ensure_forum_tags_for_question` so concurrent question approvals never clobber tags.
+static FORUM_TAG_PATCH_LOCKS: LazyLock<DashMap<u64, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
+
+pub fn forum_tag_patch_lock(forum_channel_id: u64) -> Arc<Mutex<()>> {
+    if FORUM_TAG_PATCH_LOCKS.len() > 500 {
+        FORUM_TAG_PATCH_LOCKS.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    FORUM_TAG_PATCH_LOCKS
+        .entry(forum_channel_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 #[derive(Debug, Clone)]
 pub enum QaForumSyncError {
@@ -247,6 +262,8 @@ async fn ensure_forum_tags_for_question(
     question: &QaQuestionRow,
     tags: &[QaTagRow],
 ) -> Option<Vec<ForumTagId>> {
+    let lock = forum_tag_patch_lock(forum_channel_id.get());
+    let _guard = lock.lock().await;
     let channel = match forum_channel_id.widen().to_channel(http, None).await {
         Ok(ch) => ch,
         Err(err) => {
@@ -415,6 +432,21 @@ pub async fn sync_question_forum_post_checked(
                 error = %err,
                 "Failed to update Q&A Forum starter message"
             );
+            // Restore locked/archived state if we just unarchived a closed, rejected, or pending thread.
+            if (question.status == "closed" && settings.forum_auto_archive_on_close)
+                || question.status == "rejected"
+            {
+                let _ = EditThread::new()
+                    .locked(true)
+                    .archived(true)
+                    .execute(http, ThreadId::new(tid))
+                    .await;
+            } else if question.status == "closed" || question.status == "pending" {
+                let _ = EditThread::new()
+                    .locked(true)
+                    .execute(http, ThreadId::new(tid))
+                    .await;
+            }
             return Err(QaForumSyncError::Discord(err.to_string()));
         }
 
@@ -923,6 +955,18 @@ pub async fn on_forum_message_update(ctx: &serenity::Context, updated: &Message,
     }
     let channel_id = updated.channel_id.get();
     if is_known_non_thread_channel(&ctx.cache, GuildId::new(gid), channel_id) {
+        return;
+    }
+    let Ok(cfg) = qa::get_settings(&state.pool, gid).await else {
+        return;
+    };
+    if !cfg.enabled || !cfg.forum_sync_enabled {
+        return;
+    }
+    if state
+        .is_privacy_restricted(gid, updated.author.id.get(), "qa_participation")
+        .await
+    {
         return;
     }
 

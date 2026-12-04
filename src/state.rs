@@ -28,6 +28,28 @@ pub const MAX_GUILD_CONFIG_CACHE_ENTRIES: usize = 512;
 const GUILD_CONFIG_CACHE_TTL: Duration = Duration::from_secs(60);
 const RECENT_BOT_NICKNAME_TTL: Duration = Duration::from_secs(10);
 const BOT_NICKNAME_UPDATES_PER_MINUTE: usize = 5;
+const MEMBER_NOT_FOUND_TTL: Duration = Duration::from_secs(60);
+const MAX_MEMBER_NOT_FOUND_CACHE_ENTRIES: usize = 4_096;
+const XP_COOLDOWN_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
+const RECENT_BOT_NICKNAME_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Returns `true` at most once per `min_interval` so cooldown maps never pay an `O(N)` full-map
+/// `retain()` scan on every write once active entries exceed the soft threshold.
+fn should_run_throttled_prune(
+    last_prune: &std::sync::Mutex<Option<Instant>>,
+    now: Instant,
+    min_interval: Duration,
+) -> bool {
+    let Ok(mut guard) = last_prune.try_lock() else {
+        return false;
+    };
+    if guard.is_none_or(|prev| now.saturating_duration_since(prev) >= min_interval) {
+        *guard = Some(now);
+        true
+    } else {
+        false
+    }
+}
 
 /// Resolved bot identity & rename capability inside a specific Discord guild.
 #[derive(Debug, Clone, Serialize)]
@@ -218,14 +240,14 @@ pub struct AppState {
     pub onboarding_in_flight: Arc<DashSet<(u64, u64)>>,
     /// Fast-path in-memory message XP cooldown expirations (`expires_at`) keyed by `(guild_id, user_id)`.
     pub xp_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
+    xp_cooldowns_last_prune: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Fast-path in-memory reaction XP cooldown expirations (`expires_at`) keyed by `(guild_id, user_id)`.
     pub xp_reaction_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
+    xp_reaction_cooldowns_last_prune: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Active eligible voice sessions keyed by `(guild_id, user_id)` for interval-based Voice XP.
     pub voice_xp_sessions: Arc<DashMap<(u64, u64), VoiceXpSession>>,
     /// Per-guild locks serializing voice XP ticks against voice-state & member-leave updates.
     pub voice_xp_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
-    /// Legacy global voice XP lock (prefer `voice_xp_lock_for(guild_id)`).
-    pub voice_xp_tick_lock: Arc<Mutex<()>>,
     pub tomato_msg_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
     /// Prevents overlapping incoming tomatoes aimed at the same `(guild_id, target_id)` simultaneously.
     pub tomato_targets_in_flight: Arc<DashSet<(u64, u64)>>,
@@ -274,12 +296,8 @@ pub struct AppState {
     pub donation_reconcile_lock: Arc<Mutex<()>>,
     /// Per-guild locks serializing 1-minute scheduled announcement delivery sweeps.
     pub scheduled_messages_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
-    /// Legacy global scheduled announcement lock (prefer `scheduled_messages_lock_for(guild_id)`).
-    pub scheduled_messages_lock: Arc<Mutex<()>>,
     /// Per-guild locks serializing daily timezone-aware birthday announcement sweeps.
     pub birthday_announce_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
-    /// Legacy global birthday announcement lock (prefer `birthday_announce_lock_for(guild_id)`).
-    pub birthday_announce_lock: Arc<Mutex<()>>,
     /// Per-(member_id, action) rolling 1-hour rate limits for self-service donation claim requests & verifications.
     pub donation_claim_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
     /// Per-guild cooldown preventing repeated on-demand Givebutter API syncs during claim bursts.
@@ -298,6 +316,13 @@ pub struct AppState {
     /// Short-lived post-REST confirmation cache `(confirmed_at, nick)` to prevent stale-cache
     /// flicker before Discord's `GUILD_MEMBER_UPDATE` gateway event arrives.
     pub recent_bot_nicknames: Arc<DashMap<u64, (Instant, Option<String>)>>,
+    recent_bot_nicknames_last_prune: Arc<std::sync::Mutex<Option<Instant>>>,
+    /// Per-instance debounce cache for Public Q&A question view count increments
+    /// keyed by `(guild_id, question_id, viewer_bucket)`.
+    pub public_qa_view_debounce: Arc<DashMap<(u64, i64, String), Instant>>,
+    /// Short-TTL negative cache for Discord REST `404` guild-member lookups keyed by `(guild_id, user_id)`
+    /// to prevent repeated sequential 404 storms during multi-guild auth listing.
+    member_not_found_cache: Arc<DashMap<(u64, u64), Instant>>,
 }
 
 impl AppState {
@@ -338,10 +363,11 @@ impl AppState {
             qa_forum_reconcile_locks: Arc::new(DashMap::new()),
             onboarding_in_flight: Arc::new(DashSet::new()),
             xp_cooldowns: Arc::new(DashMap::new()),
+            xp_cooldowns_last_prune: Arc::new(std::sync::Mutex::new(None)),
             xp_reaction_cooldowns: Arc::new(DashMap::new()),
+            xp_reaction_cooldowns_last_prune: Arc::new(std::sync::Mutex::new(None)),
             voice_xp_sessions: Arc::new(DashMap::new()),
             voice_xp_locks: Arc::new(DashMap::new()),
-            voice_xp_tick_lock: Arc::new(Mutex::new(())),
             tomato_msg_cooldowns: Arc::new(DashMap::new()),
             tomato_targets_in_flight: Arc::new(DashSet::new()),
             tomato_target_cooldowns: Arc::new(DashMap::new()),
@@ -366,9 +392,7 @@ impl AppState {
             goose_lifecycle_locks: Arc::new(DashMap::new()),
             donation_reconcile_lock: Arc::new(Mutex::new(())),
             scheduled_messages_locks: Arc::new(DashMap::new()),
-            scheduled_messages_lock: Arc::new(Mutex::new(())),
             birthday_announce_locks: Arc::new(DashMap::new()),
-            birthday_announce_lock: Arc::new(Mutex::new(())),
             donation_claim_rate_limits: Arc::new(DashMap::new()),
             donation_live_sync_cooldowns: Arc::new(DashMap::new()),
             oauth_rate_limits: Arc::new(DashMap::new()),
@@ -377,7 +401,45 @@ impl AppState {
             invalid_webhook_signatures: Arc::new(DashMap::new()),
             bot_nickname_rate_limits: Arc::new(DashMap::new()),
             recent_bot_nicknames: Arc::new(DashMap::new()),
+            recent_bot_nicknames_last_prune: Arc::new(std::sync::Mutex::new(None)),
+            public_qa_view_debounce: Arc::new(DashMap::new()),
+            member_not_found_cache: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Returns `true` if a recent Discord REST `404` confirmed `(guild_id, user_id)` is not a member.
+    pub fn is_member_negatively_cached(&self, guild_id: u64, user_id: u64) -> bool {
+        let now = Instant::now();
+        if let Some(ts) = self.member_not_found_cache.get(&(guild_id, user_id)) {
+            if now.saturating_duration_since(*ts) < MEMBER_NOT_FOUND_TTL {
+                return true;
+            }
+            drop(ts);
+            self.member_not_found_cache
+                .remove_if(&(guild_id, user_id), |_, cached| {
+                    now.saturating_duration_since(*cached) >= MEMBER_NOT_FOUND_TTL
+                });
+        }
+        false
+    }
+
+    /// Record a short-TTL negative cache entry after Discord REST `404` for `(guild_id, user_id)`.
+    pub fn record_member_not_found(&self, guild_id: u64, user_id: u64) {
+        let now = Instant::now();
+        let key = (guild_id, user_id);
+        ensure_bounded_instant_capacity(
+            &self.member_not_found_cache,
+            &key,
+            now,
+            MEMBER_NOT_FOUND_TTL,
+            MAX_MEMBER_NOT_FOUND_CACHE_ENTRIES,
+        );
+        self.member_not_found_cache.insert(key, now);
+    }
+
+    /// Remove any stale negative-cache entry when `(guild_id, user_id)` is observed in cache/REST.
+    pub fn clear_member_not_found(&self, guild_id: u64, user_id: u64) {
+        self.member_not_found_cache.remove(&(guild_id, user_id));
     }
 
     /// Enforce per-guild rolling 60-second rate limit for dashboard bot nickname changes.
@@ -395,7 +457,13 @@ impl AppState {
     /// flicker back to pre-update Serenity gateway cache values.
     pub fn record_recent_bot_nickname(&self, guild_id: u64, nickname: Option<String>) {
         let now = Instant::now();
-        if self.recent_bot_nicknames.len() > 256 {
+        if self.recent_bot_nicknames.len() > 256
+            && should_run_throttled_prune(
+                &self.recent_bot_nicknames_last_prune,
+                now,
+                RECENT_BOT_NICKNAME_PRUNE_INTERVAL,
+            )
+        {
             self.recent_bot_nicknames
                 .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < RECENT_BOT_NICKNAME_TTL);
         }
@@ -750,7 +818,7 @@ impl AppState {
     }
 
     /// Record a message XP cooldown expiration (`now + duration`), pruning only expired entries
-    /// across all guilds so short-cooldown servers never evict stricter servers' active cooldowns.
+    /// across all guilds (throttled by timestamp so active servers don't scan O(N) on every write).
     pub fn record_xp_cooldown(
         &self,
         guild_id: u64,
@@ -758,7 +826,13 @@ impl AppState {
         now: Instant,
         duration: Duration,
     ) {
-        if self.xp_cooldowns.len() > 1_000 {
+        if self.xp_cooldowns.len() > 1_000
+            && should_run_throttled_prune(
+                &self.xp_cooldowns_last_prune,
+                now,
+                XP_COOLDOWN_PRUNE_INTERVAL,
+            )
+        {
             self.xp_cooldowns.retain(|_, exp| *exp > now);
         }
         self.xp_cooldowns
@@ -778,7 +852,7 @@ impl AppState {
     }
 
     /// Record a reaction XP cooldown expiration (`now + duration`), pruning only expired entries
-    /// across all guilds so short-cooldown servers never evict stricter servers' active cooldowns.
+    /// across all guilds (throttled by timestamp so active servers don't scan O(N) on every write).
     pub fn record_xp_reaction_cooldown(
         &self,
         guild_id: u64,
@@ -786,7 +860,13 @@ impl AppState {
         now: Instant,
         duration: Duration,
     ) {
-        if self.xp_reaction_cooldowns.len() > 1_000 {
+        if self.xp_reaction_cooldowns.len() > 1_000
+            && should_run_throttled_prune(
+                &self.xp_reaction_cooldowns_last_prune,
+                now,
+                XP_COOLDOWN_PRUNE_INTERVAL,
+            )
+        {
             self.xp_reaction_cooldowns.retain(|_, exp| *exp > now);
         }
         self.xp_reaction_cooldowns
@@ -838,6 +918,23 @@ impl AppState {
         self.invalid_webhook_signatures.remove(&guild_id);
         self.bot_nickname_rate_limits.remove(&guild_id.to_string());
         self.recent_bot_nicknames.remove(&guild_id);
+        self.public_qa_view_debounce
+            .retain(|(g, _, _), _| *g != guild_id);
+        self.member_not_found_cache
+            .retain(|(g, _), _| *g != guild_id);
+    }
+
+    /// Purge channel-keyed in-memory runtime caches and cooldowns belonging to a departed guild
+    /// while preserving existing channel-ID map key types for cross-module callers.
+    pub fn cleanup_guild_channel_runtime_state(&self, channel_ids: &[u64]) {
+        for &channel_id in channel_ids {
+            self.caprese_active_channels.remove(&channel_id);
+            self.caprese_channel_cooldowns.remove(&channel_id);
+            self.channel_activity.remove(&channel_id);
+            self.busy_notice_cooldowns.remove(&channel_id);
+            self.busy_tomato_channel_cooldowns.remove(&channel_id);
+            self.goose_footprint_cooldowns.remove(&channel_id);
+        }
     }
 
     /// Returns `true` if `guild_id` passes `ALLOWED_GUILD_IDS` (or if allowlist is empty).

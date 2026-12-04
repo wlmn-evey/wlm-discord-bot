@@ -8,6 +8,7 @@ use serenity::{
     CreateSelectMenuOption,
 };
 
+use crate::bot::levels::format_with_commas;
 use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, select_row,
     send_v2_deferred, spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component,
@@ -432,9 +433,11 @@ pub async fn lootbox(
             let total_cost = qty * LOOTBOX_COST;
             let box_word = if qty == 1 { "lootbox" } else { "lootboxes" };
             ctx.say(format!(
-                    "Not enough coins! Opening {qty} {box_word} costs **{total_cost} coins**, and you have **{current_balance}**."
-                ))
-                .await?;
+                "Not enough coins! Opening {qty} {box_word} costs **{} coins**, and you have **{}**.",
+                format_with_commas(total_cost),
+                format_with_commas(current_balance)
+            ))
+            .await?;
             return Ok(());
         }
     };
@@ -576,7 +579,9 @@ pub async fn lootbox(
                     ctx.serenity_context().http.clone(),
                     comp,
                     format!(
-                        "Not enough coins! That costs **{need} coins**, and you have **{current_balance}**."
+                        "Not enough coins! That costs **{} coins**, and you have **{}**.",
+                        format_with_commas(need),
+                        format_with_commas(current_balance)
                     ),
                 );
                 let updated = render_lootbox_reveal_card(

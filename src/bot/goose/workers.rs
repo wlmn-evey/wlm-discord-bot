@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use poise::serenity_prelude as serenity;
 use rand::Rng;
 use serenity::{ChannelId, GuildId, UserId};
@@ -16,7 +17,7 @@ use crate::serde_snowflake::from_db_id;
 use crate::state::{AppState, DiscordHandle};
 
 use super::effects::{
-    award_goose_xp_or_coins, cleanup_webhook_best_effort, format_ammo_gift_detail,
+    award_goose_xp_or_coins, cleanup_and_delete_rampage_webhook, format_ammo_gift_detail,
     post_chaos_action, post_degraded_gazette, post_gazette,
 };
 
@@ -25,6 +26,7 @@ pub const JOB_GOOSE_ARSENAL_CLEANUP: &str = "goose_arsenal_cleanup";
 
 const RAMPAGE_TICK_INTERVAL: Duration = Duration::from_secs(60);
 const ARSENAL_CLEANUP_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const GOOSE_TICK_GUILD_CONCURRENCY: usize = 4;
 
 /// Background worker ticking every 60 seconds to execute scheduled Goose chaos actions and
 /// finalize expired rampages (with 5-attempt self-healing recovery).
@@ -45,7 +47,37 @@ pub fn spawn_goose_rampage_task(state: AppState) {
     });
 }
 
-/// Background worker running every 30 minutes to purge expired 72-hour Goose Ammo rows.
+/// Sweep and delete any orphaned temporary Goose webhooks whose parent rampage already ended
+/// (e.g. force-ended while Discord was offline or where Discord webhook deletion transiently failed).
+pub async fn sweep_orphaned_goose_webhooks(state: &AppState) -> usize {
+    let Some(discord) = state.discord_handle().await else {
+        return 0;
+    };
+    let orphans = match db::goose::rampage::list_orphaned_ended_rampage_webhooks(&state.pool).await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            warn!(error = %err, "Failed to query orphaned Goose rampage webhooks");
+            return 0;
+        }
+    };
+    let mut cleaned = 0usize;
+    for wh in orphans {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        if cleanup_and_delete_rampage_webhook(&discord.http, &state.pool, Some(wh)).await {
+            cleaned += 1;
+        }
+    }
+    if cleaned > 0 {
+        info!(cleaned, "Cleaned up orphaned ended-rampage Goose webhooks");
+    }
+    cleaned
+}
+
+/// Background worker running every 30 minutes to purge expired 72-hour Goose Ammo rows and
+/// sweep any orphaned temporary webhooks from ended rampages.
 pub fn spawn_goose_arsenal_cleanup_task(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(ARSENAL_CLEANUP_INTERVAL);
@@ -65,6 +97,7 @@ pub fn spawn_goose_arsenal_cleanup_task(state: AppState) {
                             warn!(error = %err, "Failed to clean up expired Goose arsenal items");
                         }
                     }
+                    sweep_orphaned_goose_webhooks(&state).await;
                     for gid in state.active_guild_ids().await {
                         if state.shutdown.is_cancelled() {
                             break;
@@ -82,12 +115,16 @@ pub async fn run_goose_rampage_tick(state: &AppState) {
         return;
     };
 
-    for guild_id in state.active_guild_ids().await {
-        if state.shutdown.is_cancelled() {
-            break;
-        }
-        run_goose_rampage_tick_for_guild(state, &discord, guild_id).await;
-    }
+    let guild_ids = state.active_guild_ids().await;
+    let discord_ref = &discord;
+    stream::iter(guild_ids)
+        .for_each_concurrent(GOOSE_TICK_GUILD_CONCURRENCY, |guild_id| async move {
+            if state.shutdown.is_cancelled() {
+                return;
+            }
+            run_goose_rampage_tick_for_guild(state, discord_ref, guild_id).await;
+        })
+        .await;
 }
 
 async fn run_goose_rampage_tick_for_guild(
@@ -164,7 +201,7 @@ async fn handle_expired_rampage(
                 settings.ammo_expiry_hours,
             )
             .await;
-            cleanup_webhook_best_effort(&discord.http, webhook).await;
+            cleanup_and_delete_rampage_webhook(&discord.http, &state.pool, webhook).await;
             info!(
                 guild_id,
                 rampage_id = gazette.rampage.id,
@@ -203,7 +240,7 @@ async fn handle_expired_rampage(
                 .ok()
                 .flatten();
 
-                cleanup_webhook_best_effort(&discord.http, webhook).await;
+                cleanup_and_delete_rampage_webhook(&discord.http, &state.pool, webhook).await;
                 let ch_u64 = settings
                     .channel_id
                     .and_then(from_db_id)

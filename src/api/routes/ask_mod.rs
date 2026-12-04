@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -22,8 +22,8 @@ use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 use super::{
-    ActionResultResponse, AllowedChannelKinds, default_true, parse_optional_snowflake,
-    validate_guild_channel_strict, validate_snowflake_vec,
+    ActionResultResponse, AllowedChannelKinds, batch_active_warning_counts, default_true,
+    parse_optional_snowflake, validate_guild_channel_strict, validate_snowflake_vec,
 };
 
 fn map_ask_mod_error(err: AskModError) -> ApiError {
@@ -39,31 +39,6 @@ fn map_ask_mod_error(err: AskModError) -> ApiError {
 
 fn staff_actor_id(staff: &StaffSession) -> u64 {
     staff.user_id.parse::<u64>().unwrap_or(0)
-}
-
-async fn resolve_member_info(state: &AppState, guild_id: u64, user_id: i64) -> (String, bool) {
-    let Some(uid) = from_db_id(user_id) else {
-        return ("Unknown".to_string(), false);
-    };
-    if let Some(handle) = state.discord_handle().await
-        && let Some(guild) = handle.cache.guild(GuildId::new(guild_id))
-        && let Some(member) = guild.members.get(&UserId::new(uid.get()))
-    {
-        return (member.display_name().to_string(), true);
-    }
-    (format!("User {}", uid.get()), false)
-}
-
-async fn resolve_opt_member_name(
-    state: &AppState,
-    guild_id: u64,
-    user_id: Option<i64>,
-) -> Option<String> {
-    let uid = user_id?;
-    if uid == 0 {
-        return Some("Local Dev Staff".to_string());
-    }
-    Some(resolve_member_info(state, guild_id, uid).await.0)
 }
 
 #[derive(Debug, Serialize)]
@@ -185,47 +160,133 @@ async fn to_settings_response(
     }
 }
 
+fn resolve_member_info_from_handle(
+    handle: Option<&crate::state::DiscordHandle>,
+    guild_id: u64,
+    user_id: i64,
+) -> (String, bool) {
+    let Some(uid) = from_db_id(user_id) else {
+        return ("Unknown".to_string(), false);
+    };
+    if let Some(h) = handle
+        && let Some(guild) = h.cache.guild(GuildId::new(guild_id))
+        && let Some(member) = guild.members.get(&UserId::new(uid.get()))
+    {
+        return (member.display_name().to_string(), true);
+    }
+    (format!("User {}", uid.get()), false)
+}
+
+fn resolve_opt_member_name_from_handle(
+    handle: Option<&crate::state::DiscordHandle>,
+    guild_id: u64,
+    user_id: Option<i64>,
+) -> Option<String> {
+    let uid = user_id?;
+    if uid == 0 {
+        return Some("Local Dev Staff".to_string());
+    }
+    Some(resolve_member_info_from_handle(handle, guild_id, uid).0)
+}
+
+async fn enrich_inquiries_batch(
+    state: &AppState,
+    guild_id: u64,
+    rows: Vec<AskModThreadRow>,
+) -> Vec<StaffAskModInquiryDto> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let handle = state.discord_handle().await;
+    let author_uids: Vec<u64> = rows
+        .iter()
+        .filter_map(|r| from_db_id(r.author_id).map(|nz| nz.get()))
+        .collect();
+    let warning_counts = batch_active_warning_counts(&state.pool, guild_id, &author_uids).await;
+
+    let tie_inquiry_ids: Vec<i64> = rows
+        .iter()
+        .filter(|r| {
+            is_active_status(&r.status)
+                && r.last_staff_reply_at.as_deref() == Some(r.last_message_at.as_str())
+        })
+        .map(|r| r.id)
+        .collect();
+    let latest_is_staff_map: HashMap<i64, bool> = if tie_inquiry_ids.is_empty() {
+        HashMap::new()
+    } else {
+        match sqlx::query_as::<_, (i64, bool)>(
+            r#"
+            SELECT DISTINCT ON (inquiry_id) inquiry_id, is_staff
+            FROM ask_mod_messages
+            WHERE guild_id = $1 AND inquiry_id = ANY($2)
+            ORDER BY inquiry_id, id DESC
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(&tie_inquiry_ids)
+        .fetch_all(&state.pool)
+        .await
+        {
+            Ok(pairs) => pairs.into_iter().collect(),
+            Err(err) => {
+                tracing::warn!(guild_id, error = %err, "Failed to batch-load latest ask_mod reply status");
+                HashMap::new()
+            }
+        }
+    };
+
+    rows.into_iter()
+        .map(|row| {
+            let (author_name, author_in_guild) =
+                resolve_member_info_from_handle(handle.as_ref(), guild_id, row.author_id);
+            let author_active_warnings = from_db_id(row.author_id)
+                .and_then(|uid| warning_counts.get(&uid.get()).copied())
+                .unwrap_or(0);
+            let claimed_by_name =
+                resolve_opt_member_name_from_handle(handle.as_ref(), guild_id, row.claimed_by);
+            let closed_by_name =
+                resolve_opt_member_name_from_handle(handle.as_ref(), guild_id, row.closed_by);
+            let url = from_db_id(row.thread_id)
+                .map(|tid| thread_url(guild_id, tid.get()))
+                .unwrap_or_default();
+            let awaiting_staff = if !is_active_status(&row.status) {
+                false
+            } else {
+                match row.last_staff_reply_at.as_deref() {
+                    None => true,
+                    Some(ts) if row.last_message_at.as_str() > ts => true,
+                    Some(ts) if row.last_message_at.as_str() == ts => latest_is_staff_map
+                        .get(&row.id)
+                        .is_none_or(|&is_staff| !is_staff),
+                    Some(_) => false,
+                }
+            };
+
+            StaffAskModInquiryDto {
+                inquiry: row,
+                author_name,
+                author_in_guild,
+                author_active_warnings,
+                claimed_by_name,
+                closed_by_name,
+                thread_url: url,
+                awaiting_staff,
+            }
+        })
+        .collect()
+}
+
 async fn enrich_inquiry(
     state: &AppState,
     guild_id: u64,
     row: AskModThreadRow,
 ) -> StaffAskModInquiryDto {
-    let (author_name, author_in_guild) = resolve_member_info(state, guild_id, row.author_id).await;
-    let author_active_warnings = match from_db_id(row.author_id) {
-        Some(uid) => db::warnings::count_user_warnings(&state.pool, guild_id, uid.get())
-            .await
-            .map(|(_, active)| active)
-            .unwrap_or(0),
-        None => 0,
-    };
-    let claimed_by_name = resolve_opt_member_name(state, guild_id, row.claimed_by).await;
-    let closed_by_name = resolve_opt_member_name(state, guild_id, row.closed_by).await;
-    let url = thread_url(guild_id, row.thread_id as u64);
-    let awaiting_staff = if !is_active_status(&row.status) {
-        false
-    } else {
-        match row.last_staff_reply_at.as_deref() {
-            None => true,
-            Some(ts) if row.last_message_at.as_str() > ts => true,
-            Some(ts) if row.last_message_at.as_str() == ts => {
-                ask_mod::is_latest_message_non_staff(&state.pool, guild_id, row.id)
-                    .await
-                    .unwrap_or(false)
-            }
-            Some(_) => false,
-        }
-    };
-
-    StaffAskModInquiryDto {
-        inquiry: row,
-        author_name,
-        author_in_guild,
-        author_active_warnings,
-        claimed_by_name,
-        closed_by_name,
-        thread_url: url,
-        awaiting_staff,
-    }
+    enrich_inquiries_batch(state, guild_id, vec![row])
+        .await
+        .into_iter()
+        .next()
+        .expect("single inquiry batch always yields one item")
 }
 
 fn to_message_dto(row: AskModMessageRow) -> AskModMessageDto {
@@ -456,10 +517,7 @@ pub async fn list_ask_mod_inquiries(
     .await
     .map_err(map_ask_mod_error)?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(enrich_inquiry(&state, guild_id, row).await);
-    }
+    let out = enrich_inquiries_batch(&state, guild_id, rows).await;
 
     Ok(Json(AskModInquiriesListResponse {
         counts,
@@ -619,8 +677,8 @@ pub async fn close_ask_mod_inquiry(
         } else {
             "ask_mod_closed"
         },
-        Some(closed.author_id as u64),
-        Some(closed.thread_id as u64),
+        from_db_id(closed.author_id).map(|nz| nz.get()),
+        from_db_id(closed.thread_id).map(|nz| nz.get()),
         actor_id,
         closed
             .close_summary
@@ -661,8 +719,8 @@ pub async fn reopen_ask_mod_inquiry(
         &state.pool,
         guild_id,
         "ask_mod_reopened",
-        Some(reopened.author_id as u64),
-        Some(reopened.thread_id as u64),
+        from_db_id(reopened.author_id).map(|nz| nz.get()),
+        from_db_id(reopened.thread_id).map(|nz| nz.get()),
         actor_id,
         &format!("Reopened Ask a Mod #{} via dashboard", reopened.id),
     )

@@ -264,6 +264,45 @@ fn parse_rfc3339_utc(raw: Option<&str>) -> Option<DateTime<Utc>> {
     None
 }
 
+/// Align Member Directory staff classification and badges with Dashboard RBAC (`src/api/auth/discord.rs`):
+/// - Admins include Server Owner, Bot Owners, `ADMINISTRATOR`, and `MANAGE_GUILD` (`caps.is_admin`).
+/// - Moderators include `MODERATE_MEMBERS` and configured `flag_moderator_role_ids`.
+/// - Welcome Wagon includes the configured `welcome_wagon_role_id`.
+/// - Bots are never classified as staff.
+pub fn classify_directory_staff_membership(
+    is_bot: bool,
+    is_owner: bool,
+    caps: crate::api::auth::StaffCapabilities,
+    perms: Permissions,
+    has_flag_moderator_role: bool,
+    has_welcome_wagon_role: bool,
+) -> (bool, bool, bool, Option<String>) {
+    if is_bot {
+        return (false, false, false, None);
+    }
+    let is_admin_member = caps.is_admin;
+    let is_moderator_member =
+        perms.contains(Permissions::MODERATE_MEMBERS) || has_flag_moderator_role;
+    let is_welcome_wagon_member = has_welcome_wagon_role;
+    let staff_tier = if is_owner {
+        Some("owner".to_string())
+    } else if is_admin_member {
+        Some("admin".to_string())
+    } else if is_moderator_member {
+        Some("moderator".to_string())
+    } else if is_welcome_wagon_member {
+        Some("welcome_wagon".to_string())
+    } else {
+        None
+    };
+    (
+        is_admin_member,
+        is_moderator_member,
+        is_welcome_wagon_member,
+        staff_tier,
+    )
+}
+
 async fn load_guild_snapshot(
     state: &AppState,
     guild_id_opt: Option<u64>,
@@ -309,12 +348,18 @@ async fn load_guild_snapshot(
     let tomato = db::tomato::get_all_member_tomato_briefs(&state.pool, &gcfg.tomato_scope_key, gid)
         .await
         .map_err(|err| internal_db_error("get_all_member_tomato_briefs", err))?;
-    let queued_set: HashSet<u64> = db::graduations::list_pending_graduations(&state.pool, gid)
+    let queued_set: HashSet<u64> = match db::graduations::list_pending_graduations(&state.pool, gid)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|q| from_db_id(q.user_id).map(|nz| nz.get()))
-        .collect();
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .filter_map(|q| from_db_id(q.user_id).map(|nz| nz.get()))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(guild_id = gid, error = %err, "Failed to load pending graduations for member directory");
+            HashSet::new()
+        }
+    };
 
     let (warning_counts, note_counts) = if include_moderation_counts {
         let warns = db::warnings::get_user_warning_counts(&state.pool, gid)
@@ -388,30 +433,23 @@ async fn load_guild_snapshot(
             let role_ids: Vec<u64> = sorted_roles.into_iter().map(|(_, id, _)| id).collect();
 
             let perms = g.member_permissions(m);
-            let is_admin_member = !is_bot
-                && (is_owner
-                    || state.config.bot_owner_ids.contains(&uid)
-                    || perms.contains(Permissions::ADMINISTRATOR));
-            let is_moderator_member = !is_bot
-                && m.roles
-                    .iter()
-                    .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get()));
-            let is_welcome_wagon_member =
-                !is_bot && ww_role.is_some_and(|wr| m.roles.contains(&wr));
-
-            let staff_tier = if is_bot {
-                None
-            } else if is_owner {
-                Some("owner".to_string())
-            } else if is_admin_member {
-                Some("admin".to_string())
-            } else if is_moderator_member {
-                Some("moderator".to_string())
-            } else if is_welcome_wagon_member {
-                Some("welcome_wagon".to_string())
-            } else {
-                None
-            };
+            let caps = crate::api::auth::capabilities_from_member_with_guild_config(
+                &g,
+                m,
+                &state.config,
+                &gcfg,
+            );
+            let (is_admin_member, is_moderator_member, is_welcome_wagon_member, staff_tier) =
+                classify_directory_staff_membership(
+                    is_bot,
+                    is_owner,
+                    caps,
+                    perms,
+                    m.roles
+                        .iter()
+                        .any(|r| gcfg.flag_moderator_role_ids.contains(&r.get())),
+                    ww_role.is_some_and(|wr| m.roles.contains(&wr)),
+                );
 
             let profile = profiles.get(&uid);
             let xp = profile.map(|p| p.xp).unwrap_or(0);
@@ -956,7 +994,7 @@ pub(crate) fn compute_member_stats(
 
     // 12-month rolling join timeline ending in the current UTC month
     let current_month_start =
-        NaiveDate::from_ymd_opt(now.year(), now.month(), 1).expect("valid month start");
+        NaiveDate::from_ymd_opt(now.year(), now.month(), 1).unwrap_or_else(|| now.date_naive());
     let mut timeline_keys: Vec<(String, String)> = Vec::with_capacity(12);
     for back in (0..12u32).rev() {
         let month_date = current_month_start

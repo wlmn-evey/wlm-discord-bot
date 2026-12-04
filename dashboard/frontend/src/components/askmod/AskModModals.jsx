@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import {
   ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
@@ -162,6 +162,7 @@ export function AskModDetailModal({
   onReopen,
   onSaveInternalNote,
 }) {
+  const fieldId = useId();
   const [replyText, setReplyText] = useState('');
   const [internalNote, setInternalNote] = useState('');
 
@@ -403,16 +404,17 @@ export function AskModDetailModal({
           {/* Reply box */}
           {isActive ? (
             <form onSubmit={handleReplySubmit} className="space-y-2 pt-2 border-t border-gray-800">
-              <label className="block text-xs font-medium text-gray-300">
+              <label htmlFor={`${fieldId}-reply`} className="block text-xs font-medium text-gray-300">
                 Reply into Private Discord Thread
               </label>
               <textarea
+                id={`${fieldId}-reply`}
                 rows={3}
                 maxLength={2000}
                 value={replyText}
                 onChange={(e) => setReplyText(e.target.value)}
                 placeholder="Write a moderator reply — it posts straight into the private Discord thread under your staff name…"
-                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
               />
               <div className="flex justify-end">
                 <button
@@ -434,10 +436,11 @@ export function AskModDetailModal({
 
           {/* Private Internal Note */}
           <div className="bg-gray-800/40 border border-gray-700/70 rounded-xl p-4 space-y-2.5">
-            <label className="block text-xs font-medium text-gray-300">
+            <label htmlFor={`${fieldId}-internal-note`} className="block text-xs font-medium text-gray-300">
               Staff-Only Internal Note (never posted in Discord or DMs)
             </label>
             <textarea
+              id={`${fieldId}-internal-note`}
               rows={2}
               maxLength={1500}
               value={internalNote}

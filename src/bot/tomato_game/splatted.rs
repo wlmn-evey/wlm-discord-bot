@@ -1,8 +1,11 @@
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
 use serenity::{Color, EditRole, Guild, GuildId, Permissions, Role, RoleId, UserId};
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::bot::busy::send_ephemeral_with_share;
@@ -24,8 +27,36 @@ pub fn is_reserved_splatted_role(guild_id: u64, role_id: u64, gcfg: &ResolvedGui
     role_id == guild_id || gcfg.is_system_role(role_id)
 }
 
+type SplattedUserLockMap = DashMap<(u64, u64), Arc<Mutex<()>>>;
+
+/// Module-private per-`(guild_id, user_id)` async lock serializing `apply_splatted_status`,
+/// `clear_splatted_role_or_queue_retry`, and `sweep_expired_splatted_once` so the background
+/// sweeper can never strip a freshly applied `🍅 Splatted` role via a TOCTOU race.
+static SPLATTED_USER_LOCKS: LazyLock<SplattedUserLockMap> = LazyLock::new(DashMap::new);
+
+pub(crate) fn splatted_user_lock(guild_id: u64, user_id: u64) -> Arc<Mutex<()>> {
+    if SPLATTED_USER_LOCKS.len() > 2_000 {
+        SPLATTED_USER_LOCKS.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    SPLATTED_USER_LOCKS
+        .entry((guild_id, user_id))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+async fn has_active_unexpired_splat(pool: &sqlx::PgPool, guild_id: u64, user_id: u64) -> bool {
+    let now = Utc::now();
+    db::tomato::get_user_splatted_until(pool, guild_id, user_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+        .is_some_and(|dt| dt.with_timezone(&Utc) > now)
+}
+
 async fn guild_supporter_role_id(state: &AppState, guild_id: GuildId) -> Option<u64> {
-    let env_fallback = if state.config.guild_id == Some(guild_id.get()) {
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let env_fallback = if gcfg.is_primary {
         state.config.supporter_role_id
     } else {
         None
@@ -678,6 +709,14 @@ pub(crate) async fn apply_splatted_status(
     user_id: UserId,
 ) -> Result<Option<i64>, sqlx::Error> {
     let gid = guild_id.get();
+    let lock = splatted_user_lock(gid, user_id.get());
+    let _guard = lock.lock().await;
+    if state
+        .is_privacy_restricted(gid, user_id.get(), "game_participation")
+        .await
+    {
+        return Ok(None);
+    }
     let scope_key = state.tomato_scope_key(gid).await;
     let until = Utc::now() + chrono::Duration::seconds(SPLATTED_DURATION_SECS);
     let until_iso = until.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -836,8 +875,9 @@ pub(super) async fn clear_splatted_role(
 }
 
 /// Remove the member's `🍅 Splatted` role after an interactive wipe or opt-out.
-/// If removal hits a transient Discord or cache error, queues an already-expired sentinel in
-/// PostgreSQL so the 60-second background sweeper retries until the role is cleanly removed.
+/// Serialized per `(guild_id, user_id)` and re-verifies DB state before stripping so a concurrent
+/// fresh re-splat is never stripped. If removal hits a transient Discord or cache error, queues
+/// an already-expired sentinel in PostgreSQL so the 60-second background sweeper retries.
 pub(crate) async fn clear_splatted_role_or_queue_retry(
     http: &serenity::Http,
     cache: &serenity::Cache,
@@ -845,6 +885,11 @@ pub(crate) async fn clear_splatted_role_or_queue_retry(
     guild_id: GuildId,
     user_id: UserId,
 ) {
+    let lock = splatted_user_lock(guild_id.get(), user_id.get());
+    let _guard = lock.lock().await;
+    if has_active_unexpired_splat(&state.pool, guild_id.get(), user_id.get()).await {
+        return;
+    }
     if !clear_splatted_role(http, cache, state, guild_id, user_id, false).await
         && let Err(err) =
             db::tomato::mark_splatted_retry_pending(&state.pool, guild_id.get(), user_id.get())
@@ -856,6 +901,81 @@ pub(crate) async fn clear_splatted_role_or_queue_retry(
             error = %err,
             "Failed to queue splatted role removal retry"
         );
+    }
+}
+
+/// Resolve all guild IDs sharing `guild_id`'s `tomato_scope_key` (always including `guild_id`).
+pub async fn resolve_tomato_network_guild_ids(state: &AppState, guild_id: u64) -> Vec<u64> {
+    let gcfg = state.guild_config(guild_id).await;
+    let mut guilds = vec![guild_id];
+    if gcfg.share_tomato_economy
+        && let Some(network_id) = gcfg.network_id
+    {
+        match db::networks::list_network_guild_ids(&state.pool, network_id).await {
+            Ok(net_guilds) => {
+                for peer_gid in net_guilds {
+                    if peer_gid == guild_id {
+                        continue;
+                    }
+                    let peer_cfg = state.guild_config(peer_gid).await;
+                    if peer_cfg.share_tomato_economy
+                        && peer_cfg.tomato_scope_key == gcfg.tomato_scope_key
+                    {
+                        guilds.push(peer_gid);
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    guild_id,
+                    network_id,
+                    error = %err,
+                    "Failed to list peer network guilds for Tomato splatted cleanup"
+                );
+            }
+        }
+    }
+    guilds
+}
+
+/// Clear `tomato_splatted_states` rows across all provided guild IDs for `user_id`.
+pub async fn clear_user_splatted_across_guilds(
+    pool: &sqlx::PgPool,
+    guild_ids: &[u64],
+    user_id: u64,
+) -> usize {
+    let mut cleared = 0usize;
+    for &gid in guild_ids {
+        match db::tomato::clear_user_splatted(pool, gid, user_id).await {
+            Ok(true) => cleared += 1,
+            Ok(false) => {}
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    user_id,
+                    error = %err,
+                    "Failed to clear tomato_splatted_states row during multi-guild opt-out"
+                );
+            }
+        }
+    }
+    cleared
+}
+
+/// Clear `tomato_splatted_states` and remove the Discord `🍅 Splatted` role across ALL
+/// participating guilds sharing `invoking_guild_id`'s Tomato Game network scope.
+pub async fn clear_splatted_across_tomato_network(
+    http: &serenity::Http,
+    cache: &serenity::Cache,
+    state: &AppState,
+    invoking_guild_id: u64,
+    user_id: UserId,
+) {
+    let guild_ids = resolve_tomato_network_guild_ids(state, invoking_guild_id).await;
+    let _ = clear_user_splatted_across_guilds(&state.pool, &guild_ids, user_id.get()).await;
+    for peer_gid in guild_ids {
+        clear_splatted_role_or_queue_retry(http, cache, state, GuildId::new(peer_gid), user_id)
+            .await;
     }
 }
 
@@ -988,6 +1108,8 @@ async fn sweep_expired_splatted_once(state: &AppState) {
             if state.shutdown.is_cancelled() {
                 break;
             }
+            let lock = splatted_user_lock(guild_id_raw, uid);
+            let _guard = lock.lock().await;
             let check_now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
             match db::tomato::has_expired_splat(&state.pool, guild_id_raw, uid, &check_now).await {
                 Ok(true) => {}
@@ -1025,6 +1147,29 @@ async fn sweep_expired_splatted_once(state: &AppState) {
     }
 }
 
+/// Filter out members who have an active GDPR `game_participation` restriction (fail-closed)
+/// so `/splatted` and its Share List card never expose restricted members publicly.
+pub async fn filter_public_splatted_rows(
+    pool: &sqlx::PgPool,
+    privacy_scope_key: &str,
+    rows: Vec<(u64, String)>,
+) -> Vec<(u64, String)> {
+    let mut visible = Vec::with_capacity(rows.len());
+    for (uid, ts) in rows {
+        if !db::privacy::is_restricted_fail_closed(
+            pool,
+            privacy_scope_key,
+            uid,
+            "game_participation",
+        )
+        .await
+        {
+            visible.push((uid, ts));
+        }
+    }
+    visible
+}
+
 /// See who is currently 🍅 SPLATTED and ready to be wiped clean with `/basil`!
 #[poise::command(slash_command, guild_only)]
 pub async fn splatted(ctx: BotContext<'_>) -> Result<(), BotError> {
@@ -1033,9 +1178,12 @@ pub async fn splatted(ctx: BotContext<'_>) -> Result<(), BotError> {
     };
     ctx.defer_ephemeral().await?;
 
+    let state = ctx.data();
+    let gcfg = state.guild_config(gid).await;
     let now = Utc::now();
     let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let rows = db::tomato::list_active_splatted_users(&ctx.data().pool, gid, &now_iso).await?;
+    let raw_rows = db::tomato::list_active_splatted_users(&state.pool, gid, &now_iso).await?;
+    let rows = filter_public_splatted_rows(&state.pool, &gcfg.privacy_scope_key, raw_rows).await;
 
     let member_names = ctx
         .guild_id()

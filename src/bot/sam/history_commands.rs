@@ -7,10 +7,7 @@ use serenity::{
     CreateComponent, CreateContainerComponent, GuildChannel, GuildId,
 };
 
-use crate::bot::moderation::{
-    cached_user_is_staff_moderator, is_staff_moderator, member_is_staff_moderator,
-    resolve_live_member,
-};
+use crate::bot::moderation::{is_staff_moderator, member_is_staff_moderator, resolve_live_member};
 use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, revoked_access_card,
     safe_v2_text, send_v2_deferred, spawn_ephemeral_click_notice, text, unicode_emoji,
@@ -360,7 +357,12 @@ async fn run_channel_toggle_loop(
 
     let exit_gcfg = state.guild_config(guild_id.get()).await;
     let still_mod_on_exit = !revoked
-        && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state, &exit_gcfg);
+        && (state.config.bot_owner_ids.contains(&caller_id.get())
+            || resolve_live_member(ctx, guild_id, caller_id, None)
+                .await
+                .is_some_and(|m| {
+                    member_is_staff_moderator(ctx.cache(), guild_id, &m, &state, &exit_gcfg)
+                }));
 
     if !still_mod_on_exit {
         edit_v2_deferred(
@@ -425,7 +427,10 @@ pub async fn sam_channel(
             match cached {
                 Some(v) => v,
                 None => match ctx.http().get_channel(cur).await.ok() {
-                    Some(serenity::Channel::GuildThread(th)) => {
+                    Some(serenity::Channel::GuildViewable(ch)) if ch.base.guild_id == guild_id => {
+                        (cur, ch.parent_id, ch.base.name.to_string())
+                    }
+                    Some(serenity::Channel::GuildThread(th)) if th.base.guild_id == guild_id => {
                         let pid = th.parent_id;
                         ctx.cache()
                             .guild(guild_id)

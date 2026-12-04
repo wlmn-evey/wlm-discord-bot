@@ -12,7 +12,10 @@ use crate::db::tomato::{
 };
 
 use super::shop::SHOP_UMBRELLA_MAX;
-use super::{TomatoKind, ensure_configured_guild, reject_with_cooldown_refund};
+use super::{
+    TomatoKind, ensure_configured_guild, reject_with_cooldown_refund,
+    target_can_view_current_channel,
+};
 
 async fn autocomplete_gift_items<'a>(
     ctx: BotContext<'a>,
@@ -105,6 +108,7 @@ async fn send_gift_receipt(
     heading: &str,
     line: String,
     recipient_id: serenity::UserId,
+    allow_ping: bool,
 ) -> Result<(), BotError> {
     let state = ctx.data();
     let busy_level = match ctx.guild_id() {
@@ -117,12 +121,12 @@ async fn send_gift_receipt(
         line
     };
     let card = vec![container(accent, vec![text(body)])];
-    let sent = send_v2_deferred(
-        ctx,
-        card,
-        CreateAllowedMentions::new().users(vec![recipient_id]),
-    )
-    .await?;
+    let mentions = if allow_ping {
+        CreateAllowedMentions::new().users(vec![recipient_id])
+    } else {
+        CreateAllowedMentions::new()
+    };
+    let sent = send_v2_deferred(ctx, card, mentions).await?;
     if busy_level == ChannelBusyLevel::VeryBusy {
         spawn_auto_delete(
             ctx.serenity_context().http.clone(),
@@ -194,7 +198,7 @@ pub async fn give(
         return reject_with_cooldown_refund(
             ctx,
             format!(
-                "🛡️ **{}** has opted out of game participation via privacy settings.",
+                "🛡️ **{}** is not participating in the Tomato Game.",
                 recipient.display_name()
             ),
         )
@@ -202,10 +206,8 @@ pub async fn give(
     }
     let gcfg = state.guild_config(gid).await;
     let scope_key = gcfg.tomato_scope_key.as_str();
-    if db::tomato::get_stats(pool, scope_key, ctx.author().id.get())
-        .await?
-        .is_some_and(|s| s.opted_out)
-    {
+    let sender_stats = db::tomato::get_stats(pool, scope_key, ctx.author().id.get()).await?;
+    if sender_stats.as_ref().is_some_and(|s| s.opted_out) {
         return reject_with_cooldown_refund(
             ctx,
             "You're opted out of the Tomato Game. Run `/tomato-optout` first to jump back in!",
@@ -230,10 +232,7 @@ pub async fn give(
     // validation errors stay ephemeral, then defer BEFORE mutating balances/inventory.
     match &asset {
         GiftAsset::Coins => {
-            let sender_balance = db::tomato::get_stats(pool, scope_key, ctx.author().id.get())
-                .await?
-                .map(|s| s.coins)
-                .unwrap_or(0);
+            let sender_balance = sender_stats.as_ref().map(|s| s.coins).unwrap_or(0);
             if sender_balance < amount {
                 let bal_word = if sender_balance == 1 {
                     "Tomato Coin"
@@ -345,6 +344,7 @@ pub async fn give(
         }
     }
 
+    let allow_ping = target_can_view_current_channel(ctx, serenity::GuildId::new(gid), &recipient);
     ctx.defer().await?;
     let sender_name = invoker_display_name(ctx).await;
 
@@ -371,6 +371,7 @@ pub async fn give(
                             recipient.user.id.get()
                         ),
                         recipient.user.id,
+                        allow_ping,
                     )
                     .await?;
                 }
@@ -415,6 +416,7 @@ pub async fn give(
                             recipient.user.id.get()
                         ),
                         recipient.user.id,
+                        allow_ping,
                     )
                     .await?;
                 }
@@ -453,6 +455,7 @@ pub async fn give(
                             recipient.user.id.get()
                         ),
                         recipient.user.id,
+                        allow_ping,
                     )
                     .await?;
                 }
@@ -495,6 +498,7 @@ pub async fn give(
                             recipient.user.id.get()
                         ),
                         recipient.user.id,
+                        allow_ping,
                     )
                     .await?;
                 }

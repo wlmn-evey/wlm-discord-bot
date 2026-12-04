@@ -3,9 +3,12 @@ use serenity::{
     CreateModal, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, InputTextStyle,
 };
 
-use crate::bot::ui::{modal_checkbox, modal_note, modal_select_menu, modal_text_input};
+use crate::bot::ui::{
+    modal_checkbox, modal_note, modal_select_menu, modal_text_input, modal_text_input_with_min,
+};
 use crate::db::suggestions::{
-    BODY_MAX_LEN, STAFF_RESPONSE_MAX_LEN, SUGGESTION_CATEGORIES, TITLE_MAX_LEN,
+    BODY_MAX_LEN, BODY_MIN_LEN, STAFF_RESPONSE_MAX_LEN, SUGGESTION_CATEGORIES, TITLE_MAX_LEN,
+    TITLE_MIN_LEN,
 };
 use crate::serde_snowflake::truncate_chars;
 
@@ -51,7 +54,7 @@ pub fn build_submit_modal<'a>(allow_anonymous: bool, require_approval: bool) -> 
             "What area of the server is this about?",
             cat_menu,
         ),
-        modal_text_input(
+        modal_text_input_with_min(
             "Suggestion title",
             review_hint,
             FIELD_TITLE,
@@ -59,9 +62,10 @@ pub fn build_submit_modal<'a>(allow_anonymous: bool, require_approval: bool) -> 
             Some("e.g. Add a monthly book club event".to_string()),
             None,
             true,
+            TITLE_MIN_LEN as u16,
             TITLE_MAX_LEN as u16,
         ),
-        modal_text_input(
+        modal_text_input_with_min(
             "Details & why it helps",
             "Explain your idea clearly (10–3000 characters).",
             FIELD_BODY,
@@ -69,6 +73,7 @@ pub fn build_submit_modal<'a>(allow_anonymous: bool, require_approval: bool) -> 
             Some("Describe your suggestion and how it would benefit the community...".to_string()),
             None,
             true,
+            BODY_MIN_LEN as u16,
             BODY_MAX_LEN as u16,
         ),
     ];

@@ -1,24 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { DEFAULT_BOT_NAME } from '../utils/format';
 import { GuildMetadataContext } from './GuildMetadataContext';
 
 export function GuildMetadataProvider({ enabled, guildId, botOnline, children }) {
   const [metadata, setMetadata] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const metaGuard = useAbortableRequest();
 
   const refreshMetadata = useCallback(async () => {
     if (!enabled || !guildId) return;
+    const { signal, isCurrent } = metaGuard.begin();
     try {
       setLoading(true);
-      const data = await apiFetch('/api/guild/metadata', { guildId });
+      setError(null);
+      const data = await apiFetch('/api/guild/metadata', { guildId, signal });
+      if (!isCurrent()) return;
       setMetadata(data);
-    } catch {
-      // Non-fatal: pages still fall back gracefully when metadata isn't ready yet
+      setError(null);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
+      setError(err?.message || 'Could not load server channels and roles.');
     } finally {
-      setLoading(false);
+      if (isCurrent()) {
+        setLoading(false);
+      }
     }
-  }, [enabled, guildId]);
+  }, [enabled, guildId, metaGuard]);
 
   const applyBotNicknameUpdate = useCallback((res) => {
     if (!res) return;
@@ -38,9 +48,11 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
     if (enabled && guildId) {
       refreshMetadata();
     } else {
+      metaGuard.abort();
       setMetadata(null);
+      setError(null);
     }
-  }, [enabled, guildId, botOnline, refreshMetadata]);
+  }, [enabled, guildId, botOnline, refreshMetadata, metaGuard]);
 
   const value = useMemo(() => {
     const channels = metadata?.channels || [];
@@ -72,6 +84,7 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
     return {
       metadata,
       loading,
+      error,
       botConnected: Boolean(metadata?.bot_connected),
       botNickname,
       botDisplayName,
@@ -91,7 +104,7 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
       refreshMetadata,
       applyBotNicknameUpdate,
     };
-  }, [metadata, guildId, loading, refreshMetadata, applyBotNicknameUpdate]);
+  }, [metadata, guildId, loading, error, refreshMetadata, applyBotNicknameUpdate]);
 
   return <GuildMetadataContext.Provider value={value}>{children}</GuildMetadataContext.Provider>;
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   ArrowPathIcon,
@@ -21,7 +21,9 @@ import { TEXT_OVERWRITE_PERMS, VOICE_OVERWRITE_PERMS } from '../components/roles
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
-import { apiFetch } from '../api';
+import { apiFetch, isAbortError } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { handleRovingKeyDown } from '../utils/a11y';
 
 const PERM_LABEL_TO_KEY = new Map(
   [...TEXT_OVERWRITE_PERMS, ...VOICE_OVERWRITE_PERMS].map((p) => [p.label.toLowerCase(), p.key])
@@ -100,8 +102,17 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     }
   }, [urlUserId]);
 
+  const matrixGuard = useAbortableRequest();
+  const tabPrefix = useId();
+  const tabRefs = useRef([]);
+  const roleTabIds = useMemo(
+    () => ['matrix', 'conflicts', 'cascade', 'user', 'priorities'],
+    []
+  );
+
   const loadMatrix = useCallback(
     async ({ silent = false } = {}) => {
+      const { signal, isCurrent } = matrixGuard.begin();
       const hasData = Boolean(dataRef.current);
       try {
         if (silent && hasData) setRefreshing(true);
@@ -109,11 +120,13 @@ export default function RolesPermissions({ user, onDirtyChange }) {
           setLoading(true);
           setError(null);
         }
-        const res = await apiFetch('/api/roles/matrix');
+        const res = await apiFetch('/api/roles/matrix', { signal });
+        if (!isCurrent()) return;
         dataRef.current = res;
         setData(res);
         setError(null);
       } catch (e) {
+        if (isAbortError(e) || !isCurrent()) return;
         const msg = e.message || 'Failed to load roles and permissions matrix.';
         if (silent && hasData) {
           toast.error(msg);
@@ -121,11 +134,13 @@ export default function RolesPermissions({ user, onDirtyChange }) {
           setError(msg);
         }
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (isCurrent()) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [toast]
+    [toast, matrixGuard]
   );
 
   useEffect(() => {
@@ -428,9 +443,18 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             aria-label="Roles and permissions views"
           >
             <button
+              id={`${tabPrefix}-tab-matrix`}
+              ref={(el) => {
+                tabRefs.current[0] = el;
+              }}
               type="button"
               role="tab"
               aria-selected={activeTab === 'matrix'}
+              aria-controls={`${tabPrefix}-panel-matrix`}
+              tabIndex={activeTab === 'matrix' ? 0 : -1}
+              onKeyDown={(e) =>
+                handleRovingKeyDown(e, roleTabIds, 0, handleSwitchTab, tabRefs)
+              }
               onClick={() => handleSwitchTab('matrix')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'matrix'
@@ -438,13 +462,22 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                   : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
               }`}
             >
-              <TableCellsIcon className="h-4 w-4" />
+              <TableCellsIcon className="h-4 w-4" aria-hidden="true" />
               Channel Access Matrix
             </button>
             <button
+              id={`${tabPrefix}-tab-conflicts`}
+              ref={(el) => {
+                tabRefs.current[1] = el;
+              }}
               type="button"
               role="tab"
               aria-selected={activeTab === 'conflicts'}
+              aria-controls={`${tabPrefix}-panel-conflicts`}
+              tabIndex={activeTab === 'conflicts' ? 0 : -1}
+              onKeyDown={(e) =>
+                handleRovingKeyDown(e, roleTabIds, 1, handleSwitchTab, tabRefs)
+              }
               onClick={() => handleSwitchTab('conflicts')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'conflicts'
@@ -452,7 +485,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                   : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
               }`}
             >
-              <ShieldExclamationIcon className="h-4 w-4" />
+              <ShieldExclamationIcon className="h-4 w-4" aria-hidden="true" />
               Conflict Check
               {stats.actionableConflicts > 0 ? (
                 <span
@@ -471,9 +504,18 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               )}
             </button>
             <button
+              id={`${tabPrefix}-tab-cascade`}
+              ref={(el) => {
+                tabRefs.current[2] = el;
+              }}
               type="button"
               role="tab"
               aria-selected={activeTab === 'cascade'}
+              aria-controls={`${tabPrefix}-panel-cascade`}
+              tabIndex={activeTab === 'cascade' ? 0 : -1}
+              onKeyDown={(e) =>
+                handleRovingKeyDown(e, roleTabIds, 2, handleSwitchTab, tabRefs)
+              }
               onClick={() => handleSwitchTab('cascade')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'cascade'
@@ -481,13 +523,22 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                   : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
               }`}
             >
-              <ArrowsRightLeftIcon className="h-4 w-4" />
+              <ArrowsRightLeftIcon className="h-4 w-4" aria-hidden="true" />
               Rules Cascade Visualizer
             </button>
             <button
+              id={`${tabPrefix}-tab-user`}
+              ref={(el) => {
+                tabRefs.current[3] = el;
+              }}
               type="button"
               role="tab"
               aria-selected={activeTab === 'user'}
+              aria-controls={`${tabPrefix}-panel-user`}
+              tabIndex={activeTab === 'user' ? 0 : -1}
+              onKeyDown={(e) =>
+                handleRovingKeyDown(e, roleTabIds, 3, handleSwitchTab, tabRefs)
+              }
               onClick={() => handleSwitchTab('user')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'user'
@@ -495,13 +546,22 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                   : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
               }`}
             >
-              <UserCircleIcon className="h-4 w-4" />
+              <UserCircleIcon className="h-4 w-4" aria-hidden="true" />
               User Debugger
             </button>
             <button
+              id={`${tabPrefix}-tab-priorities`}
+              ref={(el) => {
+                tabRefs.current[4] = el;
+              }}
               type="button"
               role="tab"
               aria-selected={activeTab === 'priorities'}
+              aria-controls={`${tabPrefix}-panel-priorities`}
+              tabIndex={activeTab === 'priorities' ? 0 : -1}
+              onKeyDown={(e) =>
+                handleRovingKeyDown(e, roleTabIds, 4, handleSwitchTab, tabRefs)
+              }
               onClick={() => handleSwitchTab('priorities')}
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
                 activeTab === 'priorities'
@@ -509,7 +569,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                   : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
               }`}
             >
-              <BarsArrowUpIcon className="h-4 w-4" />
+              <BarsArrowUpIcon className="h-4 w-4" aria-hidden="true" />
               Role Priority &amp; Hierarchy
               {data.bot_ceiling_compressed ? (
                 <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] bg-red-500/25 text-red-200 border border-red-500/45 font-bold">
@@ -529,6 +589,11 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             </button>
           </div>
 
+          <div
+            id={`${tabPrefix}-panel-${activeTab}`}
+            role="tabpanel"
+            aria-labelledby={`${tabPrefix}-tab-${activeTab}`}
+          >
           {activeTab === 'matrix' && (
             <ChannelAccessMatrix
               roles={roles}
@@ -608,6 +673,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               onDirtyChange={handleDirtyChange}
             />
           )}
+          </div>
         </div>
       )}
 

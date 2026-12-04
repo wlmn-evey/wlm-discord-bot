@@ -10,7 +10,8 @@ import {
   SparklesIcon,
   TrophyIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch, withGuildQuery } from '../api';
+import { apiDownload, apiFetch, isAbortError, withGuildQuery } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useDossier } from '../context/DossierContext';
 import { useGuilds } from '../context/GuildContext';
 import { useToast } from '../context/ToastContext';
@@ -78,9 +79,12 @@ function Community({ user }) {
   const [xpAmount, setXpAmount] = useState('100');
   const [xpReason, setXpReason] = useState('');
   const [xpBusy, setXpBusy] = useState(false);
+  const statsGuard = useAbortableRequest();
+  const publicLbGuard = useAbortableRequest();
 
   const loadStats = useCallback(
     async (isRefresh = false) => {
+      const { signal, isCurrent } = statsGuard.begin();
       const hasData = Boolean(dataRef.current);
       try {
         if (isRefresh && hasData) setRefreshing(true);
@@ -95,7 +99,8 @@ function Community({ user }) {
           tomato_limit: '15',
           tomato_category: tomatoCategory,
         });
-        const res = await apiFetch(`/api/community/stats?${params.toString()}`);
+        const res = await apiFetch(`/api/community/stats?${params.toString()}`, { signal });
+        if (!isCurrent()) return;
         const totalRanked = res.total_ranked_users || 0;
         if (xpOffset > 0 && (totalRanked === 0 || xpOffset >= totalRanked)) {
           const clampedOffset =
@@ -107,14 +112,17 @@ function Community({ user }) {
         setData(res);
         setError(null);
       } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         if (isRefresh && hasData) toast.error(err.message);
         else setError(err.message);
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (isCurrent()) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [xpOffset, xpWindow, tomatoCategory, toast]
+    [xpOffset, xpWindow, tomatoCategory, toast, statsGuard]
   );
 
   useEffect(() => {
@@ -123,13 +131,16 @@ function Community({ user }) {
 
   const loadPublicLbSettings = useCallback(async () => {
     if (!isAdmin) return;
+    const { signal, isCurrent } = publicLbGuard.begin();
     try {
-      const res = await apiFetch('/api/community/public-leaderboard/settings');
+      const res = await apiFetch('/api/community/public-leaderboard/settings', { signal });
+      if (!isCurrent()) return;
       setPublicLbSettings(res);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       // Non-fatal: keep card hidden if unavailable
     }
-  }, [isAdmin]);
+  }, [isAdmin, publicLbGuard]);
 
   useEffect(() => {
     loadPublicLbSettings();

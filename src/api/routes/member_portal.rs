@@ -195,22 +195,204 @@ pub async fn get_member_portal(
         .or_else(|| gcfg.guild_name.clone())
         .unwrap_or_else(|| "Community Server".to_string());
 
-    let lb_settings = db::xp_ledger::get_public_leaderboard_settings(&state.pool, gid)
-        .await
-        .unwrap_or_else(|_| db::xp_ledger::PublicLeaderboardSettingsRow::default_for(gid));
+    let donations_enabled = gcfg.share_givebutter_supporters;
+    let ledger_gid_opt = if donations_enabled {
+        Some(state.primary_guild_id().await.unwrap_or(gid))
+    } else {
+        None
+    };
+
+    // Execute independent portal DB queries concurrently and propagate critical DB errors
+    // (especially privacy restrictions/consents and supporter link status) rather than swallowing them.
+    let (
+        (lb_settings, restrictions, consents, user_xp_row, all_time_rank_opt, rank_7d_opt),
+        (rank_30d_opt, xp_gap_opt, role_multipliers, rewards, stats_opt, inv_map),
+        (splatted_until, goose_rows, qa_settings, qa_q_counts, qa_ans_count, recent_q_rows),
+        (profile_opt, cases_rows, appeal_rows, supporter_links),
+    ) = tokio::try_join!(
+        async {
+            tokio::try_join!(
+                async {
+                    db::xp_ledger::get_public_leaderboard_settings(&state.pool, gid)
+                        .await
+                        .map_err(|err| internal_db_error("get_public_leaderboard_settings", err))
+                },
+                async {
+                    db::privacy::restrictions::list_active_restrictions(
+                        &state.pool,
+                        &gcfg.privacy_scope_key,
+                        uid,
+                    )
+                    .await
+                    .map_err(|err| internal_db_error("list_active_restrictions", err))
+                },
+                async {
+                    db::privacy::consents::list_active_consents(
+                        &state.pool,
+                        &gcfg.privacy_scope_key,
+                        uid,
+                    )
+                    .await
+                    .map_err(|err| internal_db_error("list_active_consents", err))
+                },
+                async {
+                    db::levels::get_user(&state.pool, uid, gid)
+                        .await
+                        .map_err(|err| internal_db_error("get_user", err))
+                },
+                async {
+                    db::xp_ledger::get_user_rank_window(
+                        &state.pool,
+                        uid,
+                        gid,
+                        XpLeaderboardWindow::AllTime,
+                        now,
+                    )
+                    .await
+                    .map_err(|err| internal_db_error("get_user_rank_window_all_time", err))
+                },
+                async {
+                    db::xp_ledger::get_user_rank_window(
+                        &state.pool,
+                        uid,
+                        gid,
+                        XpLeaderboardWindow::Days7,
+                        now,
+                    )
+                    .await
+                    .map_err(|err| internal_db_error("get_user_rank_window_7d", err))
+                },
+            )
+        },
+        async {
+            tokio::try_join!(
+                async {
+                    db::xp_ledger::get_user_rank_window(
+                        &state.pool,
+                        uid,
+                        gid,
+                        XpLeaderboardWindow::Days30,
+                        now,
+                    )
+                    .await
+                    .map_err(|err| internal_db_error("get_user_rank_window_30d", err))
+                },
+                async {
+                    db::levels::get_xp_gap_to_next_rank(&state.pool, uid, gid)
+                        .await
+                        .map_err(|err| internal_db_error("get_xp_gap_to_next_rank", err))
+                },
+                async {
+                    db::xp_ledger::list_role_multipliers(&state.pool, gid)
+                        .await
+                        .map_err(|err| internal_db_error("list_role_multipliers", err))
+                },
+                async {
+                    db::levels::list_level_role_rewards(&state.pool, gid)
+                        .await
+                        .map_err(|err| internal_db_error("list_level_role_rewards", err))
+                },
+                async {
+                    db::tomato::get_stats(&state.pool, &gcfg.tomato_scope_key, uid)
+                        .await
+                        .map_err(|err| internal_db_error("get_tomato_stats", err))
+                },
+                async {
+                    db::tomato::get_inventory(&state.pool, &gcfg.tomato_scope_key, uid)
+                        .await
+                        .map_err(|err| internal_db_error("get_tomato_inventory", err))
+                },
+            )
+        },
+        async {
+            tokio::try_join!(
+                async {
+                    db::tomato::get_user_splatted_until(&state.pool, gid, uid)
+                        .await
+                        .map_err(|err| internal_db_error("get_user_splatted_until", err))
+                },
+                async {
+                    db::goose::list_player_arsenal(&state.pool, gid, uid, now)
+                        .await
+                        .map_err(|err| internal_db_error("list_player_arsenal", err))
+                },
+                async {
+                    db::qa::get_settings(&state.pool, gid)
+                        .await
+                        .map_err(|err| internal_db_error("get_qa_settings", err))
+                },
+                async {
+                    sqlx::query_as::<_, (i64, i64, i64)>(
+                        "SELECT
+                            COUNT(*)::bigint,
+                            COUNT(*) FILTER (WHERE status = 'approved')::bigint,
+                            COUNT(*) FILTER (WHERE status = 'pending')::bigint
+                         FROM qa_questions
+                         WHERE guild_id = $1 AND author_id = $2",
+                    )
+                    .bind(gid as i64)
+                    .bind(uid as i64)
+                    .fetch_one(&state.pool)
+                    .await
+                    .map_err(|err| internal_db_error("portal_qa_question_counts", err))
+                },
+                async {
+                    sqlx::query_as::<_, (i64,)>(
+                        "SELECT COUNT(*)::bigint FROM qa_answers WHERE guild_id = $1 AND author_id = $2",
+                    )
+                    .bind(gid as i64)
+                    .bind(uid as i64)
+                    .fetch_one(&state.pool)
+                    .await
+                    .map_err(|err| internal_db_error("portal_qa_answer_count", err))
+                },
+                async {
+                    sqlx::query_as::<_, (i64, String, String, i64, String)>(
+                        "SELECT id, title, status, answer_count, created_at
+                         FROM qa_questions
+                         WHERE guild_id = $1 AND author_id = $2
+                         ORDER BY created_at DESC, id DESC
+                         LIMIT 5",
+                    )
+                    .bind(gid as i64)
+                    .bind(uid as i64)
+                    .fetch_all(&state.pool)
+                    .await
+                    .map_err(|err| internal_db_error("portal_qa_recent_questions", err))
+                },
+            )
+        },
+        async {
+            tokio::try_join!(
+                async {
+                    db::profiles::get_profile(&state.pool, gid, uid)
+                        .await
+                        .map_err(|err| internal_db_error("get_profile", err))
+                },
+                async {
+                    db::moderation_cases::list_user_appealable_cases(&state.pool, gid, uid)
+                        .await
+                        .map_err(|err| internal_db_error("list_user_appealable_cases", err))
+                },
+                async {
+                    db::moderation_cases::list_user_appeals(&state.pool, gid, uid)
+                        .await
+                        .map_err(|err| internal_db_error("list_user_appeals", err))
+                },
+                async {
+                    if let Some(ledger_gid) = ledger_gid_opt {
+                        db::donations::list_links_for_member(&state.pool, ledger_gid, uid)
+                            .await
+                            .map_err(|err| internal_db_error("list_links_for_member", err))
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+            )
+        },
+    )?;
 
     // 1. Privacy restrictions & consents
-    let restrictions = db::privacy::restrictions::list_active_restrictions(
-        &state.pool,
-        &gcfg.privacy_scope_key,
-        uid,
-    )
-    .await
-    .unwrap_or_default();
-    let consents =
-        db::privacy::consents::list_active_consents(&state.pool, &gcfg.privacy_scope_key, uid)
-            .await
-            .unwrap_or_default();
     let has_restriction = |key: &str| restrictions.iter().any(|r| r.restriction_type == key);
     let xp_opted_out = has_restriction("xp_tracking");
     let game_opted_out = has_restriction("game_participation");
@@ -227,46 +409,12 @@ pub async fn get_member_portal(
         .collect();
 
     // 2. XP & Level summary
-    let user_xp_row = db::levels::get_user(&state.pool, uid, gid)
-        .await
-        .map_err(|err| internal_db_error("get_user", err))?;
     let total_xp = user_xp_row.as_ref().map(|u| u.xp).unwrap_or(0);
     let (level, xp_into_level, xp_for_next_level) = db::levels::level_progress(total_xp);
-    let all_time_rank = db::xp_ledger::get_user_rank_window(
-        &state.pool,
-        uid,
-        gid,
-        XpLeaderboardWindow::AllTime,
-        now,
-    )
-    .await
-    .ok()
-    .flatten()
-    .map(|(r, _)| r);
-    let (rank_7d, xp_7d) =
-        db::xp_ledger::get_user_rank_window(&state.pool, uid, gid, XpLeaderboardWindow::Days7, now)
-            .await
-            .ok()
-            .flatten()
-            .map(|(r, x)| (Some(r), x))
-            .unwrap_or((None, 0));
-    let (rank_30d, xp_30d) = db::xp_ledger::get_user_rank_window(
-        &state.pool,
-        uid,
-        gid,
-        XpLeaderboardWindow::Days30,
-        now,
-    )
-    .await
-    .ok()
-    .flatten()
-    .map(|(r, x)| (Some(r), x))
-    .unwrap_or((None, 0));
-    let xp_to_next_rank = db::levels::get_xp_gap_to_next_rank(&state.pool, uid, gid)
-        .await
-        .ok()
-        .flatten()
-        .map(|(_, gap)| gap);
+    let all_time_rank = all_time_rank_opt.map(|(r, _)| r);
+    let (rank_7d, xp_7d) = rank_7d_opt.map(|(r, x)| (Some(r), x)).unwrap_or((None, 0));
+    let (rank_30d, xp_30d) = rank_30d_opt.map(|(r, x)| (Some(r), x)).unwrap_or((None, 0));
+    let xp_to_next_rank = xp_gap_opt.map(|(_, gap)| gap);
 
     let member_role_ids: Vec<u64> = handle
         .as_ref()
@@ -278,15 +426,9 @@ pub async fn get_member_portal(
             })
         })
         .unwrap_or_default();
-    let role_multipliers = db::xp_ledger::list_role_multipliers(&state.pool, gid)
-        .await
-        .unwrap_or_default();
     let effective_multiplier =
         db::xp_ledger::effective_multiplier_for_roles(&role_multipliers, &member_role_ids);
 
-    let rewards = db::levels::list_level_role_rewards(&state.pool, gid)
-        .await
-        .unwrap_or_default();
     let next_role_reward = rewards.into_iter().find(|r| r.level > level).map(|r| {
         let role_name = from_db_id(r.role_id)
             .and_then(|rid| {
@@ -306,20 +448,6 @@ pub async fn get_member_portal(
     });
 
     // 3. Tomato Game 2.0 + Goose Arsenal summary
-    let stats_opt = db::tomato::get_stats(&state.pool, &gcfg.tomato_scope_key, uid)
-        .await
-        .map_err(|err| internal_db_error("get_tomato_stats", err))?;
-    let inv_map = db::tomato::get_inventory(&state.pool, &gcfg.tomato_scope_key, uid)
-        .await
-        .unwrap_or_default();
-    let splatted_until = db::tomato::get_user_splatted_until(&state.pool, gid, uid)
-        .await
-        .ok()
-        .flatten();
-    let goose_rows = db::goose::list_player_arsenal(&state.pool, gid, uid, now)
-        .await
-        .unwrap_or_default();
-
     let tomato_stats = stats_opt.unwrap_or(TomatoStats {
         user_id: uid as i64,
         tomatoes_thrown: 0,
@@ -381,41 +509,9 @@ pub async fn get_member_portal(
         .collect();
 
     // 4. Community Q&A summary
-    let qa_settings = db::qa::get_settings(&state.pool, gid).await.ok();
-    let qa_enabled = qa_settings.as_ref().is_some_and(|s| s.enabled);
-    let (total_q, approved_q, pending_q): (i64, i64, i64) = sqlx::query_as(
-        "SELECT
-            COUNT(*)::bigint,
-            COUNT(*) FILTER (WHERE status = 'approved')::bigint,
-            COUNT(*) FILTER (WHERE status = 'pending')::bigint
-         FROM qa_questions
-         WHERE guild_id = $1 AND author_id = $2",
-    )
-    .bind(gid as i64)
-    .bind(uid as i64)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or((0, 0, 0));
-    let (total_answers,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint FROM qa_answers WHERE guild_id = $1 AND author_id = $2",
-    )
-    .bind(gid as i64)
-    .bind(uid as i64)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or((0,));
-    let recent_q_rows: Vec<(i64, String, String, i64, String)> = sqlx::query_as(
-        "SELECT id, title, status, answer_count, created_at
-         FROM qa_questions
-         WHERE guild_id = $1 AND author_id = $2
-         ORDER BY created_at DESC, id DESC
-         LIMIT 5",
-    )
-    .bind(gid as i64)
-    .bind(uid as i64)
-    .fetch_all(&state.pool)
-    .await
-    .unwrap_or_default();
+    let qa_enabled = qa_settings.enabled;
+    let (total_q, approved_q, pending_q) = qa_q_counts;
+    let (total_answers,) = qa_ans_count;
     let recent_questions = recent_q_rows
         .into_iter()
         .map(
@@ -430,10 +526,6 @@ pub async fn get_member_portal(
         .collect();
 
     // 5. Community Profile & Birthday summary
-    let profile_opt = db::profiles::get_profile(&state.pool, gid, uid)
-        .await
-        .ok()
-        .flatten();
     let profile = match profile_opt {
         Some(p) => PortalProfileSummaryDto {
             has_profile: true,
@@ -458,12 +550,6 @@ pub async fn get_member_portal(
     };
 
     // 6. Moderation History & Appeals summary (accessible even if kicked/banned!)
-    let cases_rows = db::moderation_cases::list_user_appealable_cases(&state.pool, gid, uid)
-        .await
-        .unwrap_or_default();
-    let appeal_rows = db::moderation_cases::list_user_appeals(&state.pool, gid, uid)
-        .await
-        .unwrap_or_default();
     let active_appeals_count = appeal_rows.iter().filter(|a| a.status == "pending").count();
     let recent_cases = cases_rows
         .iter()
@@ -484,17 +570,8 @@ pub async fn get_member_portal(
         .collect();
 
     // 7. Supporter donation link status
-    let donations_enabled = gcfg.share_givebutter_supporters;
-    let has_supporter_link = if donations_enabled {
-        let ledger_gid = state.primary_guild_id().await.unwrap_or(gid);
-        db::donations::list_links_for_member(&state.pool, ledger_gid, uid)
-            .await
-            .unwrap_or_default()
-            .iter()
-            .any(|l| l.status == "verified")
-    } else {
-        false
-    };
+    let has_supporter_link =
+        donations_enabled && supporter_links.iter().any(|l| l.status == "verified");
 
     Ok(Json(MemberPortalOverviewResponse {
         user_id: member.user_id,

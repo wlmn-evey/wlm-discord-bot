@@ -11,19 +11,23 @@ export default function PublicPrivacyPolicy() {
 
   useEffect(() => {
     document.title = 'Privacy Policy · WLM Community';
-    let cancelled = false;
-    apiFetch('/api/public/privacy/policy', { suppressUnauthorized: true })
+    const controller = new AbortController();
+    apiFetch('/api/public/privacy/policy', {
+      suppressUnauthorized: true,
+      signal: controller.signal,
+    })
       .then((data) => {
-        if (!cancelled) setPolicy(data);
+        if (!controller.signal.aborted) setPolicy(data);
       })
       .catch((err) => {
-        if (!cancelled) setError(err.message || 'Could not load the privacy policy right now.');
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        setError(err.message || 'Could not load the privacy policy right now.');
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, []);
 
@@ -32,15 +36,17 @@ export default function PublicPrivacyPolicy() {
       <div className="max-w-3xl mx-auto space-y-6 wlm-page-enter">
         <MemberPortalHeader activePortal="policy" />
 
-        <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
+        <div className="wlm-surface p-6 sm:p-8 space-y-6">
           <div className="flex items-start gap-4">
-            <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 shrink-0">
-              <ShieldCheckIcon className="h-7 w-7" />
+            <div className="p-3 rounded-xl bg-accent-soft border border-accent-border text-accent-ink shrink-0">
+              <ShieldCheckIcon className="h-7 w-7" aria-hidden="true" />
             </div>
             <div>
-              <h1 className="text-2xl sm:text-3xl font-bold text-white">Privacy Policy</h1>
+              <h1 className="font-display text-2xl sm:text-3xl font-bold text-ink">
+                Privacy Policy
+              </h1>
               {policy && (
-                <p className="text-sm text-gray-400 mt-1">
+                <p className="text-sm text-ink-muted mt-1">
                   {policy.organization} · Version {policy.version} · Effective {policy.effective_date}
                 </p>
               )}
@@ -48,18 +54,21 @@ export default function PublicPrivacyPolicy() {
           </div>
 
           {loading && (
-            <div className="py-12 text-center text-gray-400 text-sm">Loading privacy policy...</div>
+            <div className="py-12 text-center text-ink-muted text-sm">Loading privacy policy...</div>
           )}
 
           {error && (
-            <div className="p-4 rounded-xl bg-red-900/40 border border-red-600/60 text-red-200 text-sm">
+            <div
+              role="alert"
+              className="p-4 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm"
+            >
               {error}
             </div>
           )}
 
           {policy && (
             <>
-              <p className="text-base text-gray-200 leading-relaxed bg-gray-900/60 border border-gray-700/80 rounded-xl p-4">
+              <p className="text-base text-ink-secondary leading-relaxed wlm-inset p-4">
                 {policy.summary}
               </p>
 
@@ -67,34 +76,36 @@ export default function PublicPrivacyPolicy() {
                 {(policy.sections || []).map((section) => (
                   <section
                     key={section.heading}
-                    className="border-t border-gray-700/70 pt-5 first:border-t-0 first:pt-0"
+                    className="border-t border-line pt-5 first:border-t-0 first:pt-0"
                   >
-                    <h2 className="text-lg font-semibold text-white mb-2 flex items-center gap-2">
-                      <DocumentTextIcon className="h-5 w-5 text-indigo-400 shrink-0" />
+                    <h2 className="font-display text-lg font-semibold text-ink mb-2 flex items-center gap-2">
+                      <DocumentTextIcon className="h-5 w-5 text-accent-ink shrink-0" aria-hidden="true" />
                       {section.heading}
                     </h2>
-                    <p className="text-sm sm:text-base text-gray-300 leading-relaxed">{section.body}</p>
+                    <p className="text-sm sm:text-base text-ink-secondary leading-relaxed">
+                      {section.body}
+                    </p>
                   </section>
                 ))}
               </div>
 
               {policy.opt_out_persistence_notice && (
-                <div className="rounded-xl bg-indigo-950/50 border border-indigo-500/40 p-4 text-sm text-indigo-100 flex gap-3">
-                  <LockClosedIcon className="h-5 w-5 text-indigo-300 shrink-0 mt-0.5" />
+                <div className="rounded-xl bg-accent-soft border border-accent-border p-4 text-sm text-accent-ink flex gap-3">
+                  <LockClosedIcon className="h-5 w-5 text-accent-ink shrink-0 mt-0.5" aria-hidden="true" />
                   <p>{policy.opt_out_persistence_notice}</p>
                 </div>
               )}
 
-              <div className="pt-4 border-t border-gray-700/70 flex flex-wrap gap-3">
+              <div className="pt-4 border-t border-line flex flex-wrap gap-3">
                 <Link
                   to="/privacy"
-                  className="inline-flex items-center justify-center rounded-lg bg-indigo-600 hover:bg-indigo-500 px-4 py-2.5 text-sm font-semibold text-white transition"
+                  className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-accent hover:bg-accent-hover px-4 py-2.5 text-sm font-semibold text-on-accent transition-colors"
                 >
                   Open My Privacy Settings
                 </Link>
                 <Link
                   to="/privacy/request"
-                  className="inline-flex items-center justify-center rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2.5 text-sm font-semibold text-gray-100 transition"
+                  className="wlm-pressable inline-flex items-center justify-center rounded-xl bg-inset hover:bg-hover border border-line px-4 py-2.5 text-sm font-semibold text-ink transition-colors"
                 >
                   Submit a Request Without Signing In
                 </Link>

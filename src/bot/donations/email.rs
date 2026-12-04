@@ -11,6 +11,7 @@ pub async fn send_claim_verification_email(
     verification_code: &str,
     ttl_minutes: i64,
 ) -> Result<&'static str, String> {
+    let ttl_minutes = ttl_minutes.clamp(5, 60);
     if let (Some(api_key), Some(from_addr)) = (
         state.config.resend_api_key.as_deref(),
         state.config.donation_email_from.as_deref(),
@@ -122,7 +123,7 @@ async fn send_via_webhook(
     code: &str,
     ttl_minutes: i64,
 ) -> Result<(), String> {
-    let expires_at = (Utc::now() + Duration::minutes(ttl_minutes.clamp(5, 60)))
+    let expires_at = (Utc::now() + Duration::minutes(ttl_minutes))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
 

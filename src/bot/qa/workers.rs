@@ -216,22 +216,28 @@ async fn run_qa_escalation_sweep_for_guild(state: &AppState, guild_id: u64) -> u
             })
             .to_string();
 
+            // Send the Discord alert BEFORE recording the escalation tier so transient send
+            // failures do not permanently burn the tier without notifying staff.
+            let delivered = post_stale_escalation_alert(
+                &handle.http,
+                ChannelId::new(helper_ch.get()),
+                helper_role.map(|r| RoleId::new(r.get())),
+                &q,
+                level,
+                label,
+            )
+            .await;
+            if !delivered {
+                continue;
+            }
+
             match qa::record_escalation(&state.pool, guild_id, q.id, level, action, &detail).await {
                 Ok(true) => {
                     escalated += 1;
-                    post_stale_escalation_alert(
-                        &handle.http,
-                        ChannelId::new(helper_ch.get()),
-                        helper_role.map(|r| RoleId::new(r.get())),
-                        &q,
-                        level,
-                        label,
-                    )
-                    .await;
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    warn!(guild_id, question_id = q.id, level, error = %err, "Failed to record Q&A escalation");
+                    warn!(guild_id, question_id = q.id, level, error = %err, "Failed to record Q&A escalation after alert delivery");
                 }
             }
         }
@@ -250,7 +256,7 @@ async fn post_stale_escalation_alert(
     q: &QaQuestionRow,
     level: i64,
     tier_label: &str,
-) {
+) -> bool {
     let accent = match level {
         3 => Color::RED,
         2 => Color::ORANGE,
@@ -307,17 +313,21 @@ async fn post_stale_escalation_alert(
         ],
     )];
 
-    if let Err(err) = channel_id
+    match channel_id
         .widen()
         .send_message(http, v2_channel_message(card, allowed_mentions))
         .await
     {
-        warn!(
-            question_id = q.id,
-            channel_id = channel_id.get(),
-            error = %err,
-            "Failed to post Q&A stale escalation alert"
-        );
+        Ok(_) => true,
+        Err(err) => {
+            warn!(
+                question_id = q.id,
+                channel_id = channel_id.get(),
+                error = %err,
+                "Failed to post Q&A stale escalation alert"
+            );
+            false
+        }
     }
 }
 

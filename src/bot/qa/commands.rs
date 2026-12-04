@@ -34,6 +34,16 @@ pub async fn ask(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
     let state = ctx.data();
+    if !state.is_guild_allowed(guild_id.get()) {
+        ctx.defer_ephemeral().await?;
+        let card = build_info_card(
+            Color::DARK_GREY,
+            "Q&A Unavailable",
+            "Community Q&A isn't enabled in this server.",
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
     if state
         .is_privacy_restricted(guild_id.get(), ctx.author().id.get(), "qa_participation")
         .await
@@ -97,6 +107,15 @@ pub async fn browse(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
     let state = ctx.data();
+    if !state.is_guild_allowed(guild_id.get()) {
+        let card = build_info_card(
+            Color::DARK_GREY,
+            "Q&A Unavailable",
+            "Community Q&A isn't enabled in this server.",
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
     let cfg = qa::get_settings(&state.pool, guild_id.get()).await?;
     if !cfg.enabled {
         let card = build_info_card(
@@ -141,6 +160,15 @@ pub async fn search(
         return Ok(());
     };
     let state = ctx.data();
+    if !state.is_guild_allowed(guild_id.get()) {
+        let card = build_info_card(
+            Color::DARK_GREY,
+            "Q&A Unavailable",
+            "Community Q&A isn't enabled in this server.",
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
     let cfg = qa::get_settings(&state.pool, guild_id.get()).await?;
     if !cfg.enabled {
         let card = build_info_card(
@@ -186,6 +214,15 @@ pub async fn mine(ctx: BotContext<'_>) -> Result<(), BotError> {
         return Ok(());
     };
     let state = ctx.data();
+    if !state.is_guild_allowed(guild_id.get()) {
+        let card = build_info_card(
+            Color::DARK_GREY,
+            "Q&A Unavailable",
+            "Community Q&A isn't enabled in this server.",
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
     let cfg = qa::get_settings(&state.pool, guild_id.get()).await?;
     if !cfg.enabled {
         let card = build_info_card(
@@ -232,6 +269,16 @@ pub async fn setup_qa_panel(
         return Ok(());
     };
     let state = ctx.data();
+    if !state.is_guild_allowed(guild_id.get()) {
+        ctx.defer_ephemeral().await?;
+        let card = build_info_card(
+            Color::DARK_GREY,
+            "Q&A Unavailable",
+            "Community Q&A isn't enabled in this server.",
+        );
+        send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
     let is_owner = state.config.bot_owner_ids.contains(&ctx.author().id.get());
     let is_admin = is_owner
         || ctx

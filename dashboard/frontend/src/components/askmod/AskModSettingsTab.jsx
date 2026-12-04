@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { PaperAirplaneIcon } from '@heroicons/react/24/outline';
 
 const AUTO_ARCHIVE_OPTIONS = [
@@ -16,6 +16,7 @@ export default function AskModSettingsTab({
   onSaveSettings,
   onPostHubPanel,
 }) {
+  const fieldId = useId();
   const [form, setForm] = useState(null);
   const [panelChannelId, setPanelChannelId] = useState('');
 
@@ -83,9 +84,10 @@ export default function AskModSettingsTab({
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <select
+            aria-label="Channel for permanent Ask a Mod panel"
             value={panelChannelId}
             onChange={(e) => setPanelChannelId(e.target.value)}
-            className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+            className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus-visible:ring-2 focus-visible:ring-accent"
           >
             <option value="">Choose a Discord channel…</option>
             {(textChannels || []).map((ch) => (
@@ -130,10 +132,11 @@ export default function AskModSettingsTab({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-parent-channel`} className="block text-xs font-medium text-gray-300 mb-1">
               Private Thread Host Channel <span className="text-amber-300">(Required)</span>
             </label>
             <select
+              id={`${fieldId}-parent-channel`}
               value={form.parent_channel_id}
               onChange={(e) => update('parent_channel_id', e.target.value)}
               className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -151,10 +154,11 @@ export default function AskModSettingsTab({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-alert-channel`} className="block text-xs font-medium text-gray-300 mb-1">
               Staff Alert Channel (Optional)
             </label>
             <select
+              id={`${fieldId}-alert-channel`}
               value={form.staff_alert_channel_id}
               onChange={(e) => update('staff_alert_channel_id', e.target.value)}
               className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -207,10 +211,11 @@ export default function AskModSettingsTab({
         {/* Limits & Auto-archive */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-gray-700/70">
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-max-open`} className="block text-xs font-medium text-gray-300 mb-1">
               Max Open Threads per Member
             </label>
             <input
+              id={`${fieldId}-max-open`}
               type="number"
               min={1}
               max={10}
@@ -220,10 +225,11 @@ export default function AskModSettingsTab({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-cooldown`} className="block text-xs font-medium text-gray-300 mb-1">
               Cooldown Between Threads (minutes)
             </label>
             <input
+              id={`${fieldId}-cooldown`}
               type="number"
               min={0}
               max={1440}
@@ -233,10 +239,11 @@ export default function AskModSettingsTab({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-auto-archive`} className="block text-xs font-medium text-gray-300 mb-1">
               Discord Auto-Archive Duration
             </label>
             <select
+              id={`${fieldId}-auto-archive`}
               value={form.auto_archive_minutes}
               onChange={(e) => update('auto_archive_minutes', Number(e.target.value))}
               className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
@@ -253,10 +260,11 @@ export default function AskModSettingsTab({
         {/* Welcome message & DM on close */}
         <div className="space-y-3 pt-4 border-t border-gray-700/70">
           <div>
-            <label className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-welcome-message`} className="block text-xs font-medium text-gray-300 mb-1">
               Custom Welcome Note Inside New Threads (Optional)
             </label>
             <textarea
+              id={`${fieldId}-welcome-message`}
               rows={2}
               maxLength={1000}
               value={form.welcome_message}

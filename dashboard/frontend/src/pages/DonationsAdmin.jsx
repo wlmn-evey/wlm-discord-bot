@@ -15,7 +15,8 @@ import {
   XCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch, withGuildQuery } from '../api';
+import { apiFetch, isAbortError, withGuildQuery } from '../api';
+import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useDossier } from '../context/DossierContext';
@@ -177,6 +178,10 @@ export default function DonationsAdmin() {
     max_verify_attempts: 5,
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const overviewGuard = useAbortableRequest();
+  const linksGuard = useAbortableRequest();
+  const syncGuard = useAbortableRequest();
+  const memberSearchGuard = useAbortableRequest();
 
   const applySettingsDto = useCallback((cfg) => {
     setSettingsForm({
@@ -193,11 +198,13 @@ export default function DonationsAdmin() {
   }, []);
 
   const loadOverview = useCallback(async () => {
+    const { signal, isCurrent } = overviewGuard.begin();
     setLoadingOverview(true);
     setSettingsError(null);
     const knownSecondaryOnly = Boolean(activeGuildId && !activeGuildIsPrimary && !isBotOwner);
     try {
-      const cfg = await apiFetch('/api/admin/donations/settings');
+      const cfg = await apiFetch('/api/admin/donations/settings', { signal });
+      if (!isCurrent()) return;
       applySettingsDto(cfg);
 
       if (knownSecondaryOnly) {
@@ -208,10 +215,12 @@ export default function DonationsAdmin() {
       }
 
       try {
-        const ov = await apiFetch('/api/admin/donations/overview');
+        const ov = await apiFetch('/api/admin/donations/overview', { signal });
+        if (!isCurrent()) return;
         setOverview(ov);
         setLedgerRestricted(false);
       } catch (ovErr) {
+        if (isAbortError(ovErr) || !isCurrent()) return;
         if (ovErr.status === 403 && ovErr.code === 'primary_guild_admin_required') {
           setOverview(null);
           setLedgerRestricted(true);
@@ -221,18 +230,20 @@ export default function DonationsAdmin() {
         }
       }
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       setSettingsError(err.message || 'Could not load donation settings right now.');
       toast.error(err.message || 'Could not load donation overview.');
     } finally {
-      setLoadingOverview(false);
+      if (isCurrent()) setLoadingOverview(false);
     }
-  }, [activeGuildId, activeGuildIsPrimary, isBotOwner, applySettingsDto, toast]);
+  }, [activeGuildId, activeGuildIsPrimary, isBotOwner, applySettingsDto, toast, overviewGuard]);
 
   const loadLinks = useCallback(async () => {
     if (ledgerRestricted) {
       setLoadingLinks(false);
       return;
     }
+    const { signal, isCurrent } = linksGuard.begin();
     setLoadingLinks(true);
     try {
       const params = new URLSearchParams({
@@ -241,7 +252,8 @@ export default function DonationsAdmin() {
       });
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (searchApplied.trim()) params.set('search', searchApplied.trim());
-      const res = await apiFetch(`/api/admin/donations/links?${params.toString()}`);
+      const res = await apiFetch(`/api/admin/donations/links?${params.toString()}`, { signal });
+      if (!isCurrent()) return;
       const maxPage = Math.max(1, Math.ceil((res.total || 0) / PAGE_SIZE));
       if (linksPage > maxPage) {
         setLinksPage(maxPage);
@@ -249,6 +261,7 @@ export default function DonationsAdmin() {
       }
       setLinksData(res);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       if (err.status === 403 && err.code === 'primary_guild_admin_required') {
         setLedgerRestricted(true);
         setTab('settings');
@@ -256,24 +269,27 @@ export default function DonationsAdmin() {
         toast.error(err.message || 'Could not load donor links.');
       }
     } finally {
-      setLoadingLinks(false);
+      if (isCurrent()) setLoadingLinks(false);
     }
-  }, [ledgerRestricted, linksPage, statusFilter, searchApplied, toast]);
+  }, [ledgerRestricted, linksPage, statusFilter, searchApplied, toast, linksGuard]);
 
   const loadSyncData = useCallback(async () => {
     if (ledgerRestricted) {
       setLoadingSync(false);
       return;
     }
+    const { signal, isCurrent } = syncGuard.begin();
     setLoadingSync(true);
     try {
       const [wh, rec] = await Promise.all([
-        apiFetch(`/api/admin/donations/webhooks?page=${webhooksPage}&limit=15`),
-        apiFetch(`/api/admin/donations/reconciliation?page=${recordsPage}&limit=15`),
+        apiFetch(`/api/admin/donations/webhooks?page=${webhooksPage}&limit=15`, { signal }),
+        apiFetch(`/api/admin/donations/reconciliation?page=${recordsPage}&limit=15`, { signal }),
       ]);
+      if (!isCurrent()) return;
       setWebhooksData(wh);
       setReconcileData(rec);
     } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       if (err.status === 403 && err.code === 'primary_guild_admin_required') {
         setLedgerRestricted(true);
         setTab('settings');
@@ -281,9 +297,9 @@ export default function DonationsAdmin() {
         toast.error(err.message || 'Could not load sync & webhook history.');
       }
     } finally {
-      setLoadingSync(false);
+      if (isCurrent()) setLoadingSync(false);
     }
-  }, [ledgerRestricted, webhooksPage, recordsPage, toast]);
+  }, [ledgerRestricted, webhooksPage, recordsPage, toast, syncGuard]);
 
   useEffect(() => {
     loadOverview();
@@ -303,7 +319,10 @@ export default function DonationsAdmin() {
 
   // Member search autocomplete inside the Create Donor Link modal
   useEffect(() => {
-    if (!createOpen) return undefined;
+    if (!createOpen) {
+      memberSearchGuard.abort();
+      return undefined;
+    }
     if (skipNextMemberSearchRef.current) {
       skipNextMemberSearchRef.current = false;
       setMemberMatches([]);
@@ -311,19 +330,26 @@ export default function DonationsAdmin() {
     }
     const q = memberQuery.trim();
     if (q.length < 2) {
+      memberSearchGuard.abort();
       setMemberMatches([]);
       return undefined;
     }
     const timer = window.setTimeout(async () => {
+      const { signal, isCurrent } = memberSearchGuard.begin();
       try {
-        const res = await apiFetch(`/api/members?q=${encodeURIComponent(q)}&limit=8`);
+        const res = await apiFetch(`/api/members?q=${encodeURIComponent(q)}&limit=8`, { signal });
+        if (!isCurrent()) return;
         setMemberMatches(res.members || []);
-      } catch {
+      } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
         setMemberMatches([]);
       }
     }, 250);
-    return () => window.clearTimeout(timer);
-  }, [createOpen, memberQuery]);
+    return () => {
+      window.clearTimeout(timer);
+      memberSearchGuard.abort();
+    };
+  }, [createOpen, memberQuery, memberSearchGuard]);
 
   const handleCreateLink = async (e) => {
     e.preventDefault();

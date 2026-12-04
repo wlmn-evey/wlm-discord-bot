@@ -479,8 +479,11 @@ pub async fn moderate_suggestion(
         } else {
             "suggestion_rejected"
         },
-        Some(final_row.author_id as u64),
-        final_row.board_channel_id.map(|v| v as u64),
+        from_db_id(final_row.author_id).map(|nz| nz.get()),
+        final_row
+            .board_channel_id
+            .and_then(from_db_id)
+            .map(|nz| nz.get()),
         actor_id,
         final_row
             .staff_response
@@ -555,8 +558,11 @@ pub async fn update_suggestion_status(
         &state.pool,
         guild_id,
         "suggestion_status_updated",
-        Some(final_row.author_id as u64),
-        final_row.board_channel_id.map(|v| v as u64),
+        from_db_id(final_row.author_id).map(|nz| nz.get()),
+        final_row
+            .board_channel_id
+            .and_then(from_db_id)
+            .map(|nz| nz.get()),
         actor_id,
         &format!(
             "Updated Suggestion #{} status to {}",
@@ -608,8 +614,11 @@ pub async fn delete_suggestion(
         &state.pool,
         guild_id,
         "suggestion_deleted",
-        Some(deleted.author_id as u64),
-        deleted.board_channel_id.map(|v| v as u64),
+        from_db_id(deleted.author_id).map(|nz| nz.get()),
+        deleted
+            .board_channel_id
+            .and_then(from_db_id)
+            .map(|nz| nz.get()),
         staff_actor_id(&staff),
         &format!("Deleted Suggestion #{}: {}", deleted.id, deleted.title),
     )

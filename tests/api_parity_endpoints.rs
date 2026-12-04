@@ -69,6 +69,9 @@ async fn parity_endpoints_enforce_rbac_validation_and_persist_state() {
     db::tomato::record_duel_result(&pool, &scope_key, target_uid, 888_002, 10)
         .await
         .unwrap();
+    db::onboarding::welcome_queue::enqueue_welcome_item(&pool, guild_id, target_uid, None)
+        .await
+        .unwrap();
 
     let state = AppState::new(
         pool.clone(),

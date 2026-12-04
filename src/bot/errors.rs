@@ -28,8 +28,8 @@ async fn send_ephemeral_error(ctx: BotContext<'_>, message: impl Into<String>) {
                     ),
                 )
                 .await;
-            if initial.is_err() {
-                let _ = app_ctx
+            if initial.is_err()
+                && let Err(err) = app_ctx
                     .interaction
                     .create_followup(
                         ctx.http(),
@@ -38,18 +38,31 @@ async fn send_ephemeral_error(ctx: BotContext<'_>, message: impl Into<String>) {
                             .ephemeral(true)
                             .allowed_mentions(CreateAllowedMentions::new()),
                     )
-                    .await;
+                    .await
+            {
+                warn!(
+                    command = %ctx.command().name,
+                    error = %err,
+                    "Failed to deliver ephemeral error followup"
+                );
             }
         }
         poise::Context::Prefix(_) => {
-            let _ = ctx
+            if let Err(err) = ctx
                 .send(
                     poise::CreateReply::default()
                         .content(msg)
                         .ephemeral(true)
                         .allowed_mentions(CreateAllowedMentions::new()),
                 )
-                .await;
+                .await
+            {
+                warn!(
+                    command = %ctx.command().name,
+                    error = %err,
+                    "Failed to deliver prefix error response"
+                );
+            }
         }
     }
 }
@@ -149,6 +162,33 @@ pub(super) async fn handle_framework_error(error: poise::FrameworkError<'_, AppS
                     "Please pick one of the subcommands under `/{}`.",
                     ctx.command().name
                 ),
+            )
+            .await;
+        }
+        poise::FrameworkError::CommandCheckFailed { error, ctx, .. } => {
+            if let Some(err) = error {
+                error!(
+                    command = %ctx.command().name,
+                    error = %err,
+                    "Error evaluating command check"
+                );
+                send_ephemeral_error(
+                    ctx,
+                    "Something went wrong checking access for that command. Please try again.",
+                )
+                .await;
+            }
+            // When `error` is `None`, the `command_check` hook intentionally declined the command
+            // (and already sent its own ephemeral explanation), so do not emit a duplicate error.
+        }
+        poise::FrameworkError::PermissionFetchFailed { ctx, .. } => {
+            warn!(
+                command = %ctx.command().name,
+                "Could not verify command permissions because Discord guild/member cache is still warming"
+            );
+            send_ephemeral_error(
+                ctx,
+                "I'm still warming up server permission cache right now — please try that command again in a few seconds.",
             )
             .await;
         }

@@ -29,12 +29,48 @@ async fn is_admin_or_owner(ctx: BotContext<'_>) -> bool {
             .unwrap_or(false)
 }
 
+async fn role_parent_check(ctx: BotContext<'_>) -> Result<bool, BotError> {
+    let Some(guild_id) = ctx.guild_id() else {
+        return Ok(false);
+    };
+    let is_owner = ctx
+        .data()
+        .config
+        .bot_owner_ids
+        .contains(&ctx.author().id.get());
+    if is_owner {
+        return Ok(true);
+    }
+    let allowed = ctx
+        .author_member()
+        .await
+        .and_then(|m| {
+            ctx.cache().guild(guild_id).map(|g| {
+                let perms = g.member_permissions(&m);
+                g.owner_id == m.user.id
+                    || perms.administrator()
+                    || perms.contains(Permissions::MANAGE_ROLES)
+            })
+        })
+        .unwrap_or(false);
+    if !allowed {
+        let _ = ctx
+            .send(
+                poise::CreateReply::default()
+                    .content("You'll need Discord's **Manage Roles** permission to use `/role`.")
+                    .ephemeral(true),
+            )
+            .await;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Manage member roles and server role hierarchy order (respecting role hierarchy and admin gates).
 #[poise::command(
     slash_command,
     guild_only,
-    required_permissions = "MANAGE_ROLES",
-    required_bot_permissions = "MANAGE_ROLES",
+    check = "role_parent_check",
     default_member_permissions = "MANAGE_ROLES",
     subcommands(
         "role_add",
@@ -110,6 +146,13 @@ async fn apply_single_role_change(
         .cache()
         .guild(guild_id)
         .map(|guild| {
+            let bot_ok = guild.members.get(&bot_id).is_some_and(|bm| {
+                let p = guild.member_permissions(bm);
+                p.administrator() || p.contains(Permissions::MANAGE_ROLES)
+            });
+            if !bot_ok {
+                return Err("I need Discord's Manage Roles permission to update member roles.");
+            }
             evaluate_role_in_guild(
                 &guild,
                 bot_id,
