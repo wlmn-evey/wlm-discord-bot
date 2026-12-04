@@ -84,6 +84,7 @@ pub(super) struct TomatoBoardControls<'a> {
 pub(super) async fn render_tomato_board<'a>(
     pool: &sqlx::PgPool,
     scope_key: &str,
+    privacy_scope_key: &str,
     caller_uid: u64,
     member_names: &HashMap<i64, String>,
     field: TomatoStatField,
@@ -92,17 +93,28 @@ pub(super) async fn render_tomato_board<'a>(
     shared_by: Option<&str>,
     shared_network: Option<&str>,
 ) -> Result<TomatoBoardView<'a>, BotError> {
-    let total = db::tomato::count_leaderboard_players(pool, scope_key, field).await?;
+    let total =
+        db::tomato::count_public_leaderboard_players(pool, scope_key, privacy_scope_key, field)
+            .await?;
     let total_pages = ((total + BOARD_PER_PAGE - 1) / BOARD_PER_PAGE).max(1);
     let current_page = page.clamp(1, total_pages);
     let offset = (current_page - 1) * BOARD_PER_PAGE;
 
-    let board =
-        db::tomato::get_leaderboard_page(pool, scope_key, field, BOARD_PER_PAGE, offset).await?;
-    let caller_rank = db::tomato::get_user_rank(pool, scope_key, caller_uid, field)
-        .await
-        .ok()
-        .flatten();
+    let board = db::tomato::get_public_leaderboard_page(
+        pool,
+        scope_key,
+        privacy_scope_key,
+        field,
+        BOARD_PER_PAGE,
+        offset,
+    )
+    .await?;
+    let caller_rank =
+        db::tomato::get_public_user_rank(pool, scope_key, privacy_scope_key, caller_uid, field)
+            .await
+            .ok()
+            .flatten()
+            .map(|(r, _)| r);
 
     let (cur_key, heading, _) = board_meta(field);
 

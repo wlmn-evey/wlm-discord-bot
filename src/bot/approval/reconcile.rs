@@ -16,7 +16,7 @@ use crate::state::AppState;
 
 use super::events::{OnboardOutcome, onboard_unapproved_member};
 use super::pronouns::{matches_pronoun_policy, resolve_pronoun_config};
-use super::{ApprovalOutcome, approve_member_with_handle};
+use super::{ApprovalOutcome, ApprovalPolicy, approve_member_with_handle_policy};
 
 /// Persistent watermark key in `scheduled_job_runs` tracking the last clean onboarding sweep.
 pub const JOB_ONBOARDING_RECONCILE: &str = "onboarding_reconcile";
@@ -595,7 +595,7 @@ pub async fn reconcile_missed_joins_once(
                 }
             }
             MissedJoinAction::AutoApprove => {
-                match approve_member_with_handle(
+                match approve_member_with_handle_policy(
                     http,
                     cache,
                     guild_id,
@@ -603,6 +603,7 @@ pub async fn reconcile_missed_joins_once(
                     &live_member.roles,
                     None,
                     None,
+                    ApprovalPolicy::AllowOnboardingRoles,
                     state,
                 )
                 .await

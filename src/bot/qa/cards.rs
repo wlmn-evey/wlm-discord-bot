@@ -1274,14 +1274,21 @@ pub fn build_forum_question_card<'a>(
     author_label: &str,
     accepted_preview: Option<(&str, &str)>,
 ) -> Vec<CreateComponent<'a>> {
+    let is_approved = question.status == "approved";
     let is_closed = question.status == "closed";
-    let is_under_review = question.status == "pending" || question.status == "rejected";
-    let interactions_locked = is_closed || is_under_review;
+    let is_pending = question.status == "pending";
+    // Only `"approved"` questions and previously-moderated `"closed"` questions may render
+    // user-authored title/body text publicly on Discord Forums. Pending edits, rejected
+    // questions, and unmoderated closed questions always render a safe redacted placeholder.
+    let is_redacted = !(is_approved || (is_closed && question.moderated_at.is_some()));
+    let interactions_locked = is_closed || is_redacted;
 
     let accent = if is_closed {
         Color::DARK_GREY
-    } else if is_under_review {
+    } else if is_pending {
         Color::GOLD
+    } else if is_redacted {
+        Color::RED
     } else if question.accepted_answer_id.is_some() {
         Color::DARK_GREEN
     } else {
@@ -1290,8 +1297,10 @@ pub fn build_forum_question_card<'a>(
 
     let status_label = if is_closed {
         "🔒 Closed"
-    } else if is_under_review {
+    } else if is_pending {
         "🟡 Under Moderator Review"
+    } else if is_redacted {
+        "❌ Not Published"
     } else if question.accepted_answer_id.is_some() {
         "✅ Answered"
     } else {
@@ -1300,12 +1309,30 @@ pub fn build_forum_question_card<'a>(
 
     let mut remaining_chars = V2_COMBINED_TEXT_BUDGET;
 
-    let title_text = take_v2_budget(
-        &mut remaining_chars,
-        &format!("## {}", truncate_chars(&question.title, 200)),
-        210,
-    );
-    let tag_str = truncate_chars(&format_tags_inline(tags), 120);
+    let title_text = if is_pending {
+        take_v2_budget(
+            &mut remaining_chars,
+            &format!("## Question #{} · Under Moderator Review", question.id),
+            210,
+        )
+    } else if is_redacted {
+        take_v2_budget(
+            &mut remaining_chars,
+            &format!("## Question #{} · Not Published", question.id),
+            210,
+        )
+    } else {
+        take_v2_budget(
+            &mut remaining_chars,
+            &format!("## {}", truncate_chars(&question.title, 200)),
+            210,
+        )
+    };
+    let tag_str = if is_redacted {
+        String::new()
+    } else {
+        truncate_chars(&format_tags_inline(tags), 120)
+    };
     let meta_text = take_v2_budget(
         &mut remaining_chars,
         &format!(
@@ -1336,10 +1363,16 @@ pub fn build_forum_question_card<'a>(
             ),
             335,
         )
-    } else if is_under_review {
+    } else if is_pending {
         take_v2_budget(
             &mut remaining_chars,
             "🟡 **This question was recently edited and is temporarily locked while moderators review the update.**",
+            160,
+        )
+    } else if is_redacted {
+        take_v2_budget(
+            &mut remaining_chars,
+            "❌ **This question is not currently published and interactions are locked.**",
             160,
         )
     } else {
@@ -1350,19 +1383,37 @@ pub fn build_forum_question_card<'a>(
         )
     };
 
-    let accepted_text = accepted_preview.map(|(acc_author, acc_body)| {
+    let accepted_text = if is_redacted {
+        None
+    } else {
+        accepted_preview.map(|(acc_author, acc_body)| {
+            take_v2_budget(
+                &mut remaining_chars,
+                &format!(
+                    "### ✅ Accepted Answer *(by {})*\n{}",
+                    truncate_chars(acc_author, 50),
+                    truncate_chars(acc_body, 480)
+                ),
+                550,
+            )
+        })
+    };
+
+    let body_text = if is_pending {
         take_v2_budget(
             &mut remaining_chars,
-            &format!(
-                "### ✅ Accepted Answer *(by {})*\n{}",
-                truncate_chars(acc_author, 50),
-                truncate_chars(acc_body, 480)
-            ),
-            550,
+            "This question is currently under moderator review.",
+            2_200,
         )
-    });
-
-    let body_text = take_v2_budget(&mut remaining_chars, &question.body, 2_200);
+    } else if is_redacted {
+        take_v2_budget(
+            &mut remaining_chars,
+            "This question is not currently published.",
+            2_200,
+        )
+    } else {
+        take_v2_budget(&mut remaining_chars, &question.body, 2_200)
+    };
 
     let mut children: Vec<CreateContainerComponent<'a>> = vec![
         text(title_text),

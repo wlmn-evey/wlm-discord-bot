@@ -258,6 +258,7 @@ fn guild_top_role_rank(guild: &serenity::Guild, roles: &[RoleId]) -> (i16, std::
 
 /// Check whether `actor` may add or delete staff notes about `target_user_id`.
 /// Blocks self-notes and notes on equal/higher-ranked staff (guild/bot owners exempt).
+/// Fails closed if `target_user_id` is not present in the guild member cache.
 pub(crate) fn can_actor_manage_staff_notes_for(
     cache: &serenity::Cache,
     guild_id: GuildId,
@@ -283,9 +284,13 @@ pub(crate) fn can_actor_manage_staff_notes_for(
     if target_user_id == guild.owner_id {
         return Err("You can't add or delete staff notes on the server owner.");
     }
-    if let Some(target_member) = guild.members.get(&target_user_id)
-        && guild_top_role_rank(&guild, &actor.roles)
-            <= guild_top_role_rank(&guild, &target_member.roles)
+    let Some(target_member) = guild.members.get(&target_user_id) else {
+        return Err(
+            "Couldn't verify that member's server roles right now (they may not be cached or may have left).",
+        );
+    };
+    if guild_top_role_rank(&guild, &actor.roles)
+        <= guild_top_role_rank(&guild, &target_member.roles)
     {
         return Err("You can't add or delete staff notes on someone with an equal or higher role.");
     }
@@ -294,7 +299,7 @@ pub(crate) fn can_actor_manage_staff_notes_for(
 
 /// Check whether `actor` may view staff notes about `target_user_id`.
 /// Owners and Administrators can view all notes; non-admin moderators cannot view notes
-/// about themselves or equal/higher-ranked staff.
+/// about themselves, equal/higher-ranked staff, or uncached members (fail-closed).
 pub(crate) fn can_actor_view_staff_notes_for(
     cache: &serenity::Cache,
     guild_id: GuildId,
@@ -314,11 +319,10 @@ pub(crate) fn can_actor_view_staff_notes_for(
     if target_user_id == actor.user.id || target_user_id == guild.owner_id {
         return false;
     }
-    if let Some(target_member) = guild.members.get(&target_user_id) {
-        return guild_top_role_rank(&guild, &actor.roles)
-            > guild_top_role_rank(&guild, &target_member.roles);
-    }
-    true
+    let Some(target_member) = guild.members.get(&target_user_id) else {
+        return false;
+    };
+    guild_top_role_rank(&guild, &actor.roles) > guild_top_role_rank(&guild, &target_member.roles)
 }
 
 /// Verify hierarchy safety for an explicit live `actor` member against `target`.

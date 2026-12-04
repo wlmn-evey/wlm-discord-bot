@@ -393,6 +393,45 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     }
 }
 
+/// GDPR-filtered XP gap to the next non-restricted member ranked directly ahead of `user_id`.
+pub async fn get_public_xp_gap_to_next_rank(
+    pool: &sqlx::PgPool,
+    user_id: u64,
+    guild_id: u64,
+    privacy_scope_key: &str,
+    public_rank: i64,
+    user_xp: i64,
+) -> sqlx::Result<Option<(i64, i64)>> {
+    if public_rank <= 1 || user_xp <= 0 {
+        return Ok(None);
+    }
+    let ahead: Option<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT u.xp
+        FROM users u
+        WHERE u.guild_id = $1
+          AND u.xp > 0
+          AND (u.xp > $2 OR (u.xp = $2 AND u.user_id < $3))
+          AND NOT EXISTS (
+              SELECT 1 FROM processing_restrictions pr
+              WHERE pr.scope_key = $4
+                AND pr.user_id = u.user_id
+                AND pr.restriction_type = 'xp_tracking'
+                AND pr.lifted_at IS NULL
+          )
+        ORDER BY u.xp ASC, u.user_id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_xp)
+    .bind(user_id as i64)
+    .bind(privacy_scope_key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(ahead.map(|(ahead_xp,)| (public_rank - 1, (ahead_xp - user_xp).max(1))))
+}
+
 /// Shared rank card renderer used by `/rank` and the `✨ Check Rank` user context menu.
 pub(crate) async fn show_rank_for_member(
     ctx: BotContext<'_>,
@@ -430,17 +469,66 @@ pub(crate) async fn show_rank_for_member(
         },
     };
 
-    let pool = &ctx.data().pool;
+    let is_self = target_id == ctx.author().id.get();
+    let xp_opted_out = ctx
+        .data()
+        .is_privacy_restricted(guild_id.get(), target_id, "xp_tracking")
+        .await;
+
+    // Never expose stats, opt-out status, or a Share button when looking up another member
+    // who has an active GDPR `xp_tracking` restriction.
+    if !is_self && xp_opted_out {
+        let card = container(
+            Color::from_rgb(99, 102, 241),
+            vec![text(format!(
+                "## ✨ {display_name}'s Rank\nRank information isn't available for this member."
+            ))],
+        );
+        send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
+        return Ok(());
+    }
+
+    let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let privacy_scope_key = gcfg.privacy_scope_key.as_str();
+    let pool = &state.pool;
+    let now = Utc::now();
     let xp = db::levels::get_user(pool, target_id, guild_id.get())
         .await?
         .map(|p| p.xp)
         .unwrap_or(0);
-    let server_rank = db::levels::get_user_rank(pool, target_id, guild_id.get()).await?;
-    let total_ranked = db::levels::count_ranked_users(pool, guild_id.get()).await?;
-    let next_gap = db::levels::get_xp_gap_to_next_rank(pool, target_id, guild_id.get())
+    let server_rank = db::xp_ledger::get_public_user_rank_window(
+        pool,
+        target_id,
+        guild_id.get(),
+        privacy_scope_key,
+        db::xp_ledger::XpLeaderboardWindow::AllTime,
+        now,
+    )
+    .await?
+    .map(|(r, _)| r);
+    let total_ranked = db::xp_ledger::count_public_ranked_users_window(
+        pool,
+        guild_id.get(),
+        privacy_scope_key,
+        db::xp_ledger::XpLeaderboardWindow::AllTime,
+        now,
+    )
+    .await?;
+    let next_gap = match server_rank {
+        Some(rank) => get_public_xp_gap_to_next_rank(
+            pool,
+            target_id,
+            guild_id.get(),
+            privacy_scope_key,
+            rank,
+            xp,
+        )
         .await
         .ok()
-        .flatten();
+        .flatten(),
+        None => None,
+    };
     let msg_count = db::activity::get_message_count(pool, guild_id.get(), target_id)
         .await
         .unwrap_or(0);
@@ -470,10 +558,6 @@ pub(crate) async fn show_rank_for_member(
     };
 
     let next_reward = rewards.into_iter().find(|r| r.level > level);
-    let xp_opted_out = ctx
-        .data()
-        .is_privacy_restricted(guild_id.get(), target_id, "xp_tracking")
-        .await;
     let xp_cfg = db::xp_ledger::get_xp_settings(pool, guild_id.get())
         .await
         .unwrap_or_else(|_| db::xp_ledger::XpSettingsRow::defaults_for(guild_id.get()));
@@ -590,7 +674,7 @@ pub(crate) async fn show_rank_for_member(
         )
     };
 
-    if ephemeral {
+    if ephemeral && !xp_opted_out {
         send_ephemeral_with_share(ctx, "Share in Chat", |share_btn, shared_by| {
             let mut children = vec![
                 section_thumb(

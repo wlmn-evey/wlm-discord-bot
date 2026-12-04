@@ -244,8 +244,122 @@ pub async fn add_case_comment(
     Ok(row)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReversalEligibility {
+    /// Safe to execute the Discord unban/untimeout. When the case corresponds to an active
+    /// temporary ban row, carries that exact `temp_bans.id` so only it is marked lifted.
+    Allowed { active_temp_ban_id: Option<i64> },
+    /// Must NOT reverse the live Discord penalty; includes a clear explanation for staff/logs.
+    Skip(String),
+}
+
+/// Verify whether `case_id` is still the target user's latest non-voided ban/timeout case
+/// (and, for `tempban`, matches the currently active `temp_bans.case_id`).
+/// Works both immediately before and immediately after `void_case` marks `case_id` voided.
+pub async fn check_case_reversal_eligibility(
+    pool: &PgPool,
+    guild_id: u64,
+    case_id: i64,
+    action: &str,
+    target_user_id: u64,
+) -> ModCaseResult<ReversalEligibility> {
+    let action_family: &[&str] = match action {
+        "ban" | "tempban" => &["ban", "tempban"],
+        "timeout" => &["timeout"],
+        _ => {
+            return Ok(ReversalEligibility::Skip(
+                "No active Discord penalty to reverse".to_string(),
+            ));
+        }
+    };
+
+    let Some(case_row) = get_case(pool, guild_id, case_id).await? else {
+        return Ok(ReversalEligibility::Skip(format!(
+            "Skipped Discord reversal: Case #{case_id} was not found"
+        )));
+    };
+    if case_row.target_user_id != Some(target_user_id as i64) || case_row.action != action {
+        return Ok(ReversalEligibility::Skip(format!(
+            "Skipped Discord reversal: Case #{case_id} does not match this target/action"
+        )));
+    }
+
+    let latest: Option<(i64, String)> = sqlx::query_as(
+        r#"
+        SELECT id, action
+        FROM moderation_logs
+        WHERE guild_id = $1
+          AND target_user_id = $2
+          AND action = ANY($3)
+          AND (voided_at IS NULL OR id = $4)
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(target_user_id as i64)
+    .bind(action_family)
+    .bind(case_id)
+    .fetch_optional(pool)
+    .await?;
+
+    match latest {
+        Some((latest_id, latest_action)) if latest_id != case_id => {
+            return Ok(ReversalEligibility::Skip(format!(
+                "Skipped Discord reversal: superseded by newer active `{latest_action}` Case #{latest_id}"
+            )));
+        }
+        None => {
+            return Ok(ReversalEligibility::Skip(format!(
+                "Skipped Discord reversal: Case #{case_id} is no longer the latest active `{action}`"
+            )));
+        }
+        _ => {}
+    }
+
+    if matches!(action, "ban" | "tempban") {
+        let active_tb = get_active_temp_ban(pool, guild_id, target_user_id).await?;
+        if action == "tempban" {
+            return match active_tb {
+                Some(tb) if tb.case_id == Some(case_id) => Ok(ReversalEligibility::Allowed {
+                    active_temp_ban_id: Some(tb.id),
+                }),
+                Some(tb) => Ok(ReversalEligibility::Skip(format!(
+                    "Skipped Discord unban: active temporary ban #{} belongs to {}",
+                    tb.id,
+                    tb.case_id
+                        .map(|cid| format!("Case #{cid}"))
+                        .unwrap_or_else(|| "a different case".to_string())
+                ))),
+                None => Ok(ReversalEligibility::Skip(format!(
+                    "Skipped Discord unban: temporary ban for Case #{case_id} is no longer active"
+                ))),
+            };
+        }
+        if let Some(tb) = active_tb {
+            if tb.case_id != Some(case_id) {
+                return Ok(ReversalEligibility::Skip(format!(
+                    "Skipped Discord unban: user has an active temporary ban #{} for {}",
+                    tb.id,
+                    tb.case_id
+                        .map(|cid| format!("Case #{cid}"))
+                        .unwrap_or_else(|| "another case".to_string())
+                )));
+            }
+            return Ok(ReversalEligibility::Allowed {
+                active_temp_ban_id: Some(tb.id),
+            });
+        }
+    }
+
+    Ok(ReversalEligibility::Allowed {
+        active_temp_ban_id: None,
+    })
+}
+
 /// Void a disciplinary moderation case while preserving its immutable audit record.
-/// Automatically records an internal `[VOIDED]` comment and a `case_voided` audit log.
+/// Automatically records an internal `[VOIDED]` comment, closes any pending appeal for the case,
+/// and records a `case_voided` audit log.
 pub async fn void_case(
     pool: &PgPool,
     guild_id: u64,
@@ -327,6 +441,47 @@ pub async fn void_case(
     .bind(format!("[VOIDED] {clean_reason}"))
     .execute(&mut *tx)
     .await?;
+
+    // Auto-close any pending appeal for this case inside the same transaction so the
+    // 72h appeal-timeout task never auto-upholds an appeal for an already-voided case.
+    let auto_close_reason = format!("Case #{case_id} was voided by staff: {clean_reason}");
+    let closed_appeal: Option<(i64,)> = sqlx::query_as(
+        r#"
+        UPDATE moderation_appeals
+        SET status = 'overturned',
+            reviewer_id = $3,
+            reviewer_reason = $4,
+            resolved_at = utc_now_iso(),
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND case_id = $2
+          AND status = 'pending'
+        RETURNING id
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(case_id)
+    .bind(actor_id as i64)
+    .bind(&auto_close_reason)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some((appeal_id,)) = closed_appeal {
+        sqlx::query(
+            r#"
+            INSERT INTO moderation_case_comments (guild_id, case_id, author_id, content)
+            VALUES ($1, $2, $3, $4)
+            "#,
+        )
+        .bind(guild_id as i64)
+        .bind(case_id)
+        .bind(actor_id as i64)
+        .bind(format!(
+            "[APPEAL OVERTURNED] Auto-closed Appeal #{appeal_id} because Case #{case_id} was voided: {clean_reason}"
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
 
     tx.commit().await?;
 
@@ -808,17 +963,21 @@ pub async fn expire_overdue_appeals(pool: &PgPool, guild_id: u64) -> ModCaseResu
     );
     let rows: Vec<AppealRow> = sqlx::query_as(
         r#"
-        UPDATE moderation_appeals
+        UPDATE moderation_appeals a
         SET status = 'upheld',
             reviewer_id = 0,
             reviewer_reason = $3,
             resolved_at = utc_now_iso(),
             updated_at = utc_now_iso()
-        WHERE guild_id = $1
-          AND status = 'pending'
-          AND timeout_at <= $2
-        RETURNING id, guild_id, case_id, appellant_id, original_moderator_id, action, reason,
-                  status, reviewer_id, reviewer_reason, timeout_at, resolved_at, created_at, updated_at
+        FROM moderation_logs m
+        WHERE a.guild_id = $1
+          AND a.status = 'pending'
+          AND a.timeout_at <= $2
+          AND m.guild_id = a.guild_id
+          AND m.id = a.case_id
+          AND m.voided_at IS NULL
+        RETURNING a.id, a.guild_id, a.case_id, a.appellant_id, a.original_moderator_id, a.action, a.reason,
+                  a.status, a.reviewer_id, a.reviewer_reason, a.timeout_at, a.resolved_at, a.created_at, a.updated_at
         "#,
     )
     .bind(guild_id as i64)
