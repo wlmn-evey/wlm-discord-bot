@@ -469,3 +469,128 @@ async fn migration_0005_sam_appraisal_history_deltas_and_pruning() {
     assert_eq!(run4.channel_count, 0);
     assert_eq!(run4.triggered_by, "unknown");
 }
+
+#[tokio::test]
+async fn member_channel_flag_daily_cap_and_yellow_dual_message_tracking() {
+    let pool = test_pool().await;
+    let guild_a = 910_000_000_001u64;
+    let guild_b = 910_000_000_002u64;
+    let member_id = 420_000_000_001u64;
+    let other_user = 420_000_000_002u64;
+    let ch_id = 520_000_000_001u64;
+
+    // 1. Yellow channel flag supports BOTH #flag-alerts and #mod-log message tracking.
+    let yellow_id = db::warnings::add_channel_warning(
+        &pool,
+        guild_a,
+        ch_id,
+        member_id,
+        "Feeling uncomfortable with tone in chat",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    db::warnings::set_warning_alert_message(&pool, guild_a, yellow_id, 600_001, 700_001)
+        .await
+        .unwrap();
+    db::warnings::set_warning_log_message(&pool, guild_a, yellow_id, 600_002, 700_002)
+        .await
+        .unwrap();
+
+    let fetched = db::warnings::get_warning_by_id(&pool, guild_a, yellow_id)
+        .await
+        .unwrap()
+        .expect("yellow flag row exists");
+    assert!(fetched.user_id.is_none());
+    assert_eq!(fetched.moderator_id as u64, member_id);
+    assert_eq!(fetched.alert_channel_id, Some(600_001));
+    assert_eq!(fetched.alert_message_id, Some(700_001));
+    assert_eq!(fetched.log_channel_id, Some(600_002));
+    assert_eq!(fetched.log_message_id, Some(700_002));
+
+    // 2. Red channel flag by same member increments rolling 24h count.
+    let red_id = db::warnings::add_channel_warning(
+        &pool,
+        guild_a,
+        ch_id,
+        member_id,
+        "Escalated to urgent",
+        FlagType::Red,
+    )
+    .await
+    .unwrap();
+
+    // 3. Soft-deleted channel flag MUST NOT count toward the daily cap.
+    let deleted_id = db::warnings::add_channel_warning(
+        &pool,
+        guild_a,
+        ch_id,
+        member_id,
+        "Accidental duplicate",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    db::warnings::soft_delete_warning(&pool, guild_a, deleted_id)
+        .await
+        .unwrap();
+
+    // 4. Personal user warnings (user_id IS NOT NULL) and other guilds / users MUST NOT count.
+    db::warnings::add_user_warning(
+        &pool,
+        guild_a,
+        other_user,
+        Some(ch_id),
+        member_id,
+        "Personal warning",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    db::warnings::add_channel_warning(
+        &pool,
+        guild_b,
+        ch_id,
+        member_id,
+        "Flag in another server",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+    db::warnings::add_channel_warning(
+        &pool,
+        guild_a,
+        ch_id,
+        other_user,
+        "Flag by another member",
+        FlagType::Yellow,
+    )
+    .await
+    .unwrap();
+
+    let since_24h = Utc::now() - Duration::hours(24);
+    assert_eq!(
+        db::warnings::count_user_channel_flags_since(&pool, guild_a, member_id, since_24h)
+            .await
+            .unwrap(),
+        2,
+        "only non-deleted channel flags raised by member_id in guild_a within 24h count"
+    );
+
+    // 5. Backdating red_id beyond 24h removes it from the rolling 24h cap window.
+    let old_ts = (Utc::now() - Duration::hours(30))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    sqlx::query("UPDATE warnings SET created_at = $1 WHERE id = $2")
+        .bind(&old_ts)
+        .bind(red_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::warnings::count_user_channel_flags_since(&pool, guild_a, member_id, since_24h)
+            .await
+            .unwrap(),
+        1
+    );
+}

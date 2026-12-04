@@ -20,8 +20,6 @@ const STAFF_MOD_COMMANDS: &[&str] = &[
     "status",
     "waitingroom",
     "locks",
-    "yellow",
-    "red",
     "flags",
     "resolve-flag",
     "reopen-flag",
@@ -268,11 +266,12 @@ fn render_help_hub<'a>(
     let (accent, header, body): (Color, String, String) = match active_cat {
         "core" => (
             Color::from_rgb(88, 101, 242),
-            "## 🧭 Core & Profile".to_string(),
+            "## 🧭 Core & Safety".to_string(),
             "• `/pronouns` · Set or update your server pronouns\n\
              • `/profile view|edit|timezone|clear` · View or update your private community profile and optional birthday\n\
-             • `/suggest submit|browse|mine` · Submit ideas, vote on suggestions, or check your submissions\n\
+             • `/yellow` · `/red` · Anonymously ask chat to pause (`/yellow`) or stop (`/red`) an uncomfortable conversation and alert moderators privately\n\
              • `/ask-a-mod open|mine` · Open a private thread with moderators or view your threads\n\
+             • `/suggest submit|browse|mine` · Submit ideas, vote on suggestions, or check your submissions\n\
              • `/qa ask|browse|search|mine` · Community Q&A questions and answers\n\
              • `/privacy info|opt-out|opt-in|consent|revoke-consent|view-consent` · Manage your data, privacy choices, and opt-outs\n\
              • `/donate` · Support WLMN on Givebutter and optionally claim your Discord Supporter role\n\
@@ -322,8 +321,7 @@ fn render_help_hub<'a>(
                 lines.push("• `/status` · Check bot health, permissions, channels, and live queues");
                 lines.push("• `/dossier @user` · Single-pane member workstation (overview, warnings, notes, logs, actions)");
                 lines.push("• `/waitingroom` · `/approve @member` · Review and quick-approve waiting members");
-                lines.push("• `/yellow` · `/red` · Post a yellow heads-up or urgent red alert");
-                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · View, search, and resolve flags & warnings");
+                lines.push("• `/flags` · `/resolve-flag` · `/reopen-flag` · View, search, and resolve channel flags & warnings");
                 lines.push("• `/warn` · `/warnings` · `/delwarn` · `/note` · `/notes` · `/delnote` · `/modlogs` · `/modundo` · `/raidmode`");
                 lines.push("• `/sam-report` · `/sam-channel` · `/sam-history` · Channel health, categories, and 7d trends");
                 lines.push("• *Right-click shortcuts:* `Staff Dossier`, `Quick Warn`, `Add Staff Note`, and `Warn & Log Message`");
@@ -389,7 +387,7 @@ fn render_help_hub<'a>(
         }
         _ => {
             let mut sections: Vec<String> = vec![
-                "**🧭 Core & Profile:** `/pronouns` · `/profile` · `/suggest` · `/ask-a-mod` · `/qa` · `/privacy` · `/donate` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
+                "**🧭 Core & Safety:** `/yellow` · `/red` · `/ask-a-mod` · `/pronouns` · `/profile` · `/suggest` · `/qa` · `/privacy` · `/donate` · `/appeal` · `/warnings` · `/serverinfo` · `/ping` · `/about` · `/help`".into(),
                 "**✨ Levels & XP:** `/rank` · `/leaderboard`".into(),
                 "**🍅 Tomato & 🪿 Goose Games:** `/claim` · `/daily` · `/inventory` · `/tomato-shop` · `/tomato` · `/basil` · `/caprese` · `/tomato-duel` · `/goose` · `/tomatostats` · `/tomatoleaderboard`".into(),
             ];
@@ -400,7 +398,7 @@ fn render_help_hub<'a>(
             }
             if perms.has_mod_category() {
                 sections.push(
-                    "**🛡️ Moderation & SAM:** `/dossier` · `/flags` · `/warn` · `/yellow` · `/red` · `/modlogs` · `/locks` · `/sam-report` (+ channel & removal tools)".into(),
+                    "**🛡️ Moderation & SAM:** `/dossier` · `/flags` · `/warn` · `/modlogs` · `/locks` · `/sam-report` (+ channel & removal tools)".into(),
                 );
             }
             if perms.has_admin_category() {
@@ -443,7 +441,7 @@ fn render_help_hub<'a>(
         let mut options = vec![
             CreateSelectMenuOption::new("📚 Overview (All Categories)", "overview")
                 .default_selection(active_cat == "overview"),
-            CreateSelectMenuOption::new("🧭 Core & Profile", "core")
+            CreateSelectMenuOption::new("🧭 Core & Safety", "core")
                 .default_selection(active_cat == "core"),
             CreateSelectMenuOption::new("✨ Levels & XP", "levels")
                 .default_selection(active_cat == "levels"),
@@ -653,4 +651,52 @@ pub async fn help(
     let final_card = render_help_hub(&perms, &bot_name, &active_cat, None);
     edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn regular_member_perms() -> CallerPerms {
+        CallerPerms {
+            is_ww: false,
+            is_mod: false,
+            can_manage_roles: false,
+            can_manage_channels: false,
+            can_manage_messages: false,
+            can_moderate_members: false,
+            can_kick: false,
+            can_ban: false,
+            is_admin: false,
+            is_owner: false,
+        }
+    }
+
+    #[test]
+    fn regular_members_can_discover_yellow_and_red_but_not_staff_flag_triage() {
+        let member = regular_member_perms();
+        assert!(can_view_command("yellow", &member));
+        assert!(can_view_command("red", &member));
+        assert!(!can_view_command("flags", &member));
+        assert!(!can_view_command("resolve-flag", &member));
+        assert!(!can_view_command("reopen-flag", &member));
+
+        let overview_json =
+            serde_json::to_string(&render_help_hub(&member, "WLMNOP", "overview", None))
+                .expect("serialize overview help");
+        assert!(overview_json.contains("/yellow"));
+        assert!(overview_json.contains("/red"));
+        assert!(!overview_json.contains("/flags"));
+
+        let core_json = serde_json::to_string(&render_help_hub(&member, "WLMNOP", "core", None))
+            .expect("serialize core help");
+        assert!(core_json.contains("/yellow"));
+        assert!(core_json.contains("/red"));
+
+        let mut mod_perms = regular_member_perms();
+        mod_perms.is_mod = true;
+        assert!(can_view_command("flags", &mod_perms));
+        assert!(can_view_command("resolve-flag", &mod_perms));
+        assert!(can_view_command("reopen-flag", &mod_perms));
+    }
 }
