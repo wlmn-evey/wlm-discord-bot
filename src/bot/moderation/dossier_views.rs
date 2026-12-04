@@ -41,6 +41,19 @@ impl DossierTab {
     }
 }
 
+fn format_dossier_mod_log_reason(
+    action: &str,
+    reason: &str,
+    can_view_notes: bool,
+    max_chars: usize,
+) -> String {
+    if !can_view_notes && matches!(action, "note" | "note_deleted") {
+        "[Private staff note hidden for your role level]".to_string()
+    } else {
+        truncate_chars(reason, max_chars)
+    }
+}
+
 pub(super) async fn build_dossier_tab_body<'a>(
     pool: &sqlx::PgPool,
     guild_id: GuildId,
@@ -160,7 +173,7 @@ pub(super) async fn build_dossier_tab_body<'a>(
                             r.id,
                             r.action,
                             format_discord_timestamp(&r.created_at),
-                            truncate_chars(&r.reason, 85)
+                            format_dossier_mod_log_reason(&r.action, &r.reason, can_view_notes, 85)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -314,7 +327,12 @@ pub(super) async fn build_dossier_tab_body<'a>(
                             r.id,
                             r.action,
                             format_discord_timestamp(&r.created_at),
-                            truncate_chars(&r.reason, 105)
+                            format_dossier_mod_log_reason(
+                                &r.action,
+                                &r.reason,
+                                can_view_notes,
+                                105
+                            )
                         )
                     })
                     .collect::<Vec<_>>()
@@ -508,7 +526,7 @@ pub(crate) async fn save_note_from_modal(
         Some(user.id.get()),
         None,
         live_actor.user.id.get(),
-        &safe_text,
+        &format!("Staff note #{} added", inserted.id),
     )
     .await;
 

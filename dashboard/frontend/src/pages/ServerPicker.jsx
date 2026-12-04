@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
@@ -53,6 +53,10 @@ function roleSummary(caps) {
 
 export default function ServerPicker() {
   const toast = useToast();
+
+  useEffect(() => {
+    document.title = 'Select Server — WLMNOP';
+  }, []);
   const {
     connectedGuilds,
     invitableGuilds,
@@ -101,9 +105,9 @@ export default function ServerPicker() {
               <ServerStackIcon className="h-3.5 w-3.5" aria-hidden="true" />
               Server Directory
             </div>
-            <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-ink mt-2 tracking-tight">
+            <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-ink mt-2 tracking-tight">
               Your Discord Servers
-            </h2>
+            </h1>
             <p className="text-sm text-ink-muted mt-1 max-w-[65ch] leading-relaxed">
               Pick a connected server to open its console, or invite the bot to another Discord server
               where you hold Manage Server or Administrator permission.

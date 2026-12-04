@@ -58,17 +58,6 @@ export default function MolecularField({
       }
     };
 
-    const resize = () => {
-      const rect = canvas.getBoundingClientRect();
-      width = Math.max(1, Math.floor(rect.width));
-      height = Math.max(1, Math.floor(rect.height));
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      syncPositions();
-    };
-
     const palette =
       resolvedTheme === 'dark'
         ? {
@@ -188,6 +177,20 @@ export default function MolecularField({
       }
     };
 
+    const resize = () => {
+      const rect = canvas.getBoundingClientRect();
+      width = Math.max(1, Math.floor(rect.width));
+      height = Math.max(1, Math.floor(rect.height));
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      syncPositions();
+      if (isCalmMotion) {
+        drawFrame(0);
+      }
+    };
+
     resize();
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
@@ -219,9 +222,7 @@ export default function MolecularField({
       host.addEventListener('pointerleave', onLeave, { passive: true });
     }
 
-    if (isCalmMotion) {
-      drawFrame(0);
-    } else {
+    if (!isCalmMotion) {
       const tick = (ts) => {
         if (visible && !document.hidden) {
           drawFrame(ts);

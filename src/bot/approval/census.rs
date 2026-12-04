@@ -20,8 +20,8 @@ use crate::serde_snowflake::truncate_chars;
 use crate::state::AppState;
 
 use super::self_roles::{
-    check_member_self_service_eligible, is_guild_admin, resolve_reserved_extra_roles,
-    validate_self_assignable_role_in_guild,
+    check_member_self_service_eligible, is_guild_admin, parse_discord_emoji,
+    resolve_reserved_extra_roles, validate_self_assignable_role_in_guild,
 };
 
 pub const CENSUS_CUSTOM_ID_PREFIX: &str = "census:";
@@ -94,7 +94,7 @@ pub async fn post_census_panel(
     Ok(())
 }
 
-fn render_member_census_picker<'a>(
+pub fn render_member_census_picker<'a>(
     guild_id: u64,
     guild_name: &str,
     settings: &CensusSettingsRow,
@@ -160,8 +160,8 @@ fn render_member_census_picker<'a>(
                 if !opt.description.is_empty() {
                     item = item.description(truncate_chars(&opt.description, 95));
                 }
-                if let Some(ref em) = opt.emoji {
-                    item = item.emoji(unicode_emoji(em));
+                if let Some(emoji) = opt.emoji.as_deref().and_then(parse_discord_emoji) {
+                    item = item.emoji(emoji);
                 }
                 item
             })
@@ -554,6 +554,40 @@ pub async fn handle_census_interaction(
                 return true;
             }
 
+            let current_settings = match census::get_settings(&state.pool, gid).await {
+                Ok(s) => s,
+                Err(err) => {
+                    warn!(guild_id = gid, error = %err, "Failed loading census settings during census:pick");
+                    edit_comp_v2(
+                        &ctx.http,
+                        comp,
+                        vec![container(
+                            Color::RED,
+                            vec![text(format!(
+                                "### ⚠️ Could Not Save Selection\n{}",
+                                err.user_message()
+                            ))],
+                        )],
+                    )
+                    .await;
+                    return true;
+                }
+            };
+            if !current_settings.enabled {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::GOLD,
+                        vec![text(
+                            "### ⚠️ Census Disabled\nThe onboarding census is not currently enabled for this server.",
+                        )],
+                    )],
+                )
+                .await;
+                return true;
+            }
+
             let Ok(Some(cat_data)) =
                 census::get_category_with_options(&state.pool, gid, category_id).await
             else {
@@ -570,6 +604,20 @@ pub async fn handle_census_interaction(
                 .await;
                 return true;
             };
+            if !cat_data.category.is_enabled {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::GOLD,
+                        vec![text(
+                            "### ⚠️ Category Disabled\nThat census question is currently disabled. Run `/census` to refresh.",
+                        )],
+                    )],
+                )
+                .await;
+                return true;
+            }
 
             let saved = match census::replace_member_category_responses(
                 &state.pool,
@@ -582,12 +630,22 @@ pub async fn handle_census_interaction(
             {
                 Ok(v) => v,
                 Err(err) => {
+                    warn!(
+                        guild_id = gid,
+                        category_id,
+                        user_id = user_id.get(),
+                        error = %err,
+                        "Failed saving census response"
+                    );
                     edit_comp_v2(
                         &ctx.http,
                         comp,
                         vec![container(
                             Color::RED,
-                            vec![text(format!("### ⚠️ Could Not Save Selection\n{err}"))],
+                            vec![text(format!(
+                                "### ⚠️ Could Not Save Selection\n{}",
+                                err.user_message()
+                            ))],
                         )],
                     )
                     .await;

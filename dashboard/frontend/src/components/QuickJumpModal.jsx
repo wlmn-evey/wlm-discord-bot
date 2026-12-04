@@ -15,6 +15,7 @@ import {
 import { NAV_GROUPS } from '../navigation';
 import { usePreferences } from '../context/PreferencesContext';
 import { useModalEscape } from './modalStack';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 const HIGHLIGHT_SPRING = { type: 'spring', stiffness: 520, damping: 36, mass: 0.65 };
 
@@ -43,16 +44,16 @@ export default function QuickJumpModal({
 
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const panelRef = useRef(null);
   const inputRef = useRef(null);
 
+  useFocusTrap(panelRef, open, { initialFocusRef: inputRef });
   useModalEscape(open, onClose, false);
 
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) return;
     setQuery('');
     setSelectedIndex(0);
-    const id = window.requestAnimationFrame(() => inputRef.current?.focus());
-    return () => window.cancelAnimationFrame(id);
   }, [open]);
 
   const caps = activeGuild?.capabilities || user?.capabilities;
@@ -210,11 +211,13 @@ export default function QuickJumpModal({
             aria-hidden="true"
           />
           <motion.div
+            ref={panelRef}
+            tabIndex={-1}
             initial={{ opacity: 0, y: 10, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 6, scale: 0.97 }}
             transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl overflow-hidden"
+            className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl overflow-hidden focus:outline-none"
           >
             <div className="flex items-center gap-3 px-4 py-3.5 border-b border-line">
               <MagnifyingGlassIcon className="h-5 w-5 text-accent-ink shrink-0" aria-hidden="true" />

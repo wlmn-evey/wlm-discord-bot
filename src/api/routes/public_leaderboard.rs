@@ -71,6 +71,54 @@ fn parse_public_tomato_category(
     }
 }
 
+/// Strip any avatar URL that exposes a Discord user snowflake (such as
+/// `cdn.discordapp.com/avatars/<USER_ID>/...` or `.../guilds/.../users/<USER_ID>/...`).
+/// Only snowflake-free URLs (e.g. `cdn.discordapp.com/embed/avatars/<n>.png`) may pass through
+/// to unauthenticated public leaderboard DTOs; `PublicLeaderboard.jsx` renders crisp initial
+/// `AvatarBadge`s whenever `avatar_url` is `None`.
+fn sanitize_public_avatar_url(raw: Option<&str>, user_id: u64) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+
+    let mut digit_run = 0usize;
+    for b in trimmed.bytes() {
+        if b.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run >= 15 {
+                return None;
+            }
+        } else {
+            digit_run = 0;
+        }
+    }
+
+    let uid_str = user_id.to_string();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+
+    let mut prev = "";
+    for &seg in &segments {
+        let lower = seg.to_ascii_lowercase();
+        if lower == "users"
+            || lower == "banners"
+            || (lower == "avatars" && !prev.eq_ignore_ascii_case("embed"))
+        {
+            return None;
+        }
+        if user_id > 0 && seg == uid_str {
+            return None;
+        }
+        prev = seg;
+    }
+
+    Some(trimmed.to_string())
+}
+
 /// Resolve display name and avatar URL for public leaderboard rows WITHOUT EVER leaking a raw
 /// Discord snowflake ID. Falls back strictly to `("Community Member", None)`.
 async fn resolve_public_member_identities(
@@ -90,7 +138,10 @@ async fn resolve_public_member_identities(
                 if let Some(member) = guild.members.get(&UserId::new(uid)) {
                     out.insert(
                         uid,
-                        (member.display_name().to_string(), Some(member.face())),
+                        (
+                            member.display_name().to_string(),
+                            sanitize_public_avatar_url(Some(&member.face()), uid),
+                        ),
                     );
                 }
             }
@@ -108,7 +159,10 @@ async fn resolve_public_member_identities(
                         {
                             out.insert(
                                 uid,
-                                (member.display_name().to_string(), Some(member.face())),
+                                (
+                                    member.display_name().to_string(),
+                                    sanitize_public_avatar_url(Some(&member.face()), uid),
+                                ),
                             );
                         }
                     }
@@ -139,7 +193,8 @@ async fn resolve_public_member_identities(
             if let Some(uid) = from_db_id(uid_raw).map(|n| n.get()) {
                 let trimmed = name.trim();
                 if !trimmed.is_empty() {
-                    out.entry(uid).or_insert((trimmed.to_string(), avatar));
+                    let safe_avatar = sanitize_public_avatar_url(avatar.as_deref(), uid);
+                    out.entry(uid).or_insert((trimmed.to_string(), safe_avatar));
                 }
             }
         }
@@ -347,6 +402,30 @@ pub async fn get_public_leaderboard_meta(
     let settings = db::xp_ledger::get_public_leaderboard_settings(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_public_leaderboard_settings", err))?;
+    let signed_in = member.is_some();
+
+    // When public leaderboards are disabled, return minimal metadata without disclosing
+    // private server name, icon, network membership, or economy-sharing configuration.
+    if !settings.enabled {
+        let payload = PublicLeaderboardMetaResponse {
+            guild_id: gid.to_string(),
+            guild_name: "Community Server".to_string(),
+            icon_url: None,
+            enabled: false,
+            show_xp: false,
+            show_tomato: false,
+            tomato_scope_shared: false,
+            network_name: None,
+            xp_ranked_count: 0,
+            tomato_ranked_count: 0,
+            signed_in,
+        };
+        return Ok(attach_public_cache_headers(
+            Json(payload).into_response(),
+            signed_in,
+        ));
+    }
+
     let gcfg = state.guild_config(gid).await;
     let handle = state.discord_handle().await;
     let (live_name, live_icon) = handle
@@ -362,39 +441,33 @@ pub async fn get_public_leaderboard_meta(
         .unwrap_or_else(|| "Community Server".to_string());
     let icon_url = live_icon.or_else(|| guild_icon_url(gid, gcfg.icon_hash.as_deref()));
 
-    let (xp_ranked_count, tomato_ranked_count) = if settings.enabled {
-        let now = Utc::now();
-        let xp_cnt = if settings.show_xp {
-            db::xp_ledger::count_public_ranked_users_window(
-                &state.pool,
-                gid,
-                &gcfg.privacy_scope_key,
-                XpLeaderboardWindow::AllTime,
-                now,
-            )
-            .await
-            .unwrap_or(0)
-        } else {
-            0
-        };
-        let tom_cnt = if settings.show_tomato {
-            db::tomato::count_public_leaderboard_players(
-                &state.pool,
-                &gcfg.tomato_scope_key,
-                &gcfg.privacy_scope_key,
-                TomatoStatField::TomatoesThrown,
-            )
-            .await
-            .unwrap_or(0)
-        } else {
-            0
-        };
-        (xp_cnt, tom_cnt)
+    let now = Utc::now();
+    let xp_ranked_count = if settings.show_xp {
+        db::xp_ledger::count_public_ranked_users_window(
+            &state.pool,
+            gid,
+            &gcfg.privacy_scope_key,
+            XpLeaderboardWindow::AllTime,
+            now,
+        )
+        .await
+        .unwrap_or(0)
     } else {
-        (0, 0)
+        0
+    };
+    let tomato_ranked_count = if settings.show_tomato {
+        db::tomato::count_public_leaderboard_players(
+            &state.pool,
+            &gcfg.tomato_scope_key,
+            &gcfg.privacy_scope_key,
+            TomatoStatField::TomatoesThrown,
+        )
+        .await
+        .unwrap_or(0)
+    } else {
+        0
     };
 
-    let signed_in = member.is_some();
     let payload = PublicLeaderboardMetaResponse {
         guild_id: gid.to_string(),
         guild_name,
@@ -724,4 +797,48 @@ pub async fn update_public_leaderboard_settings_api(
     .await
     .map_err(|err| internal_db_error("upsert_public_leaderboard_settings", err))?;
     Ok(Json(row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_public_avatar_url;
+
+    #[test]
+    fn sanitize_public_avatar_url_strips_all_discord_user_snowflakes() {
+        let uid = 990_000_000_000_000_001u64;
+        assert_eq!(
+            sanitize_public_avatar_url(
+                Some("https://cdn.discordapp.com/avatars/990000000000000001/abc123.png"),
+                uid
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_public_avatar_url(
+                Some(
+                    "https://cdn.discordapp.com/guilds/111111111111111111/users/990000000000000001/avatars/abc123.webp"
+                ),
+                uid
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_public_avatar_url(
+                Some("https://media.discordapp.net/avatars/42/hash.png"),
+                42
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_public_avatar_url(
+                Some("https://cdn.discordapp.com/banners/990000000000000001/banner.png"),
+                uid
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_public_avatar_url(Some("https://cdn.discordapp.com/embed/avatars/3.png"), uid),
+            Some("https://cdn.discordapp.com/embed/avatars/3.png".to_string())
+        );
+    }
 }

@@ -137,7 +137,53 @@ pub async fn get_moderation_logs(
     let available_actions = db::moderation::list_distinct_actions(&state.pool, gid)
         .await
         .unwrap_or_default();
-    let logs = enrich_mod_log_rows(&state, gid, rows).await;
+    let handle = state.discord_handle().await;
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let mut logs = enrich_mod_log_rows(&state, gid, rows).await;
+    let search_needle = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let mut redacted_search_hits = 0i64;
+    if let Some(ref needle) = search_needle {
+        logs.retain_mut(|entry| {
+            if !super::members::is_private_note_log_action(&entry.action) {
+                return true;
+            }
+            let target_uid = entry
+                .target_user_id
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&id| id > 0);
+            if super::members::should_hide_private_note_for_opt_target(
+                &state,
+                handle.as_ref(),
+                gid,
+                &staff,
+                staff_uid,
+                target_uid,
+            ) {
+                entry.reason = super::members::REDACTED_PRIVATE_NOTE_REASON.to_string();
+                if !entry.action.to_lowercase().contains(needle) {
+                    redacted_search_hits += 1;
+                    return false;
+                }
+            }
+            true
+        });
+    } else {
+        super::members::redact_private_note_mod_logs(
+            &state,
+            handle.as_ref(),
+            gid,
+            &staff,
+            staff_uid,
+            &mut logs,
+        );
+    }
+    let total_count = (total_count - redacted_search_hits).max(0);
 
     Ok(Json(ModerationLogsResponse {
         total_count,

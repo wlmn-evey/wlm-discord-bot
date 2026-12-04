@@ -265,6 +265,16 @@ pub async fn kick_member(
             )
         })?;
 
+    // Revoke active dashboard/member access for THIS guild immediately after kicking the member.
+    let gcfg = state.guild_config(gid).await;
+    let _ = db::sessions::revoke_guild_user_sessions(
+        &state.pool,
+        gid,
+        gcfg.is_primary,
+        target_id.get(),
+    )
+    .await;
+
     let audit_reason = format!("{safe_reason} (Dashboard)");
     let case_id = match reserved_case_id {
         Some(cid) => db::moderation::record_case_with_id(

@@ -10,6 +10,7 @@ import {
   ViewColumnsIcon,
 } from '@heroicons/react/24/outline';
 import { usePreferences } from '../context/PreferencesContext';
+import { useModalEscape } from './modalStack';
 
 const THEME_OPTIONS = [
   { id: 'light', label: 'Light', icon: SunIcon },
@@ -39,6 +40,8 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef(null);
 
+  useModalEscape(open, () => setOpen(false), false);
+
   useEffect(() => {
     if (!open) return undefined;
     const onPointerDown = (e) => {
@@ -46,14 +49,9 @@ export default function ComfortControls({ compact = false, align = 'right' }) {
         setOpen(false);
       }
     };
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
     document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
     };
   }, [open]);
 

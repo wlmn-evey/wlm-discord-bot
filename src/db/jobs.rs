@@ -62,7 +62,7 @@ pub async fn get_last_run(
 
 /// Record that a scheduled background job ran at `Utc::now()` for `guild_id`.
 pub async fn record_run(pool: &PgPool, guild_id: u64, job_name: &str) -> sqlx::Result<()> {
-    let now = Utc::now().to_rfc3339();
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     sqlx::query(
         r#"
         INSERT INTO scheduled_job_runs (guild_id, job_name, last_run_at)

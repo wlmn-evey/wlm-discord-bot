@@ -23,8 +23,8 @@ use super::auth::{
     resolve_live_member,
 };
 use super::flag_resolve_modal::{
-    ResolveSubmitOutcome, build_resolve_flag_modal, can_actor_resolve_warning,
-    execute_resolve_flag_modal,
+    ResolveSubmitOutcome, WarningAction, build_resolve_flag_modal, execute_resolve_flag_modal,
+    verify_actor_warning_action,
 };
 use super::flags_render::{FlagsControls, FlagsQueryContext, FlagsViewFilter, render_flags_card};
 use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2};
@@ -215,11 +215,21 @@ pub async fn flags(
                         );
                         continue;
                     };
-                    if !can_actor_resolve_warning(ctx.cache(), &state, guild_id, caller_id, row) {
+                    if let Err(msg) = verify_actor_warning_action(
+                        ctx.http(),
+                        ctx.cache(),
+                        &state,
+                        guild_id,
+                        &actor,
+                        row,
+                        WarningAction::Resolve,
+                    )
+                    .await
+                    {
                         spawn_ephemeral_click_notice(
                             ctx.serenity_context().http.clone(),
                             comp,
-                            "You can't resolve your own warning. Ask another moderator to review it.",
+                            msg,
                         );
                         continue;
                     }
@@ -262,11 +272,21 @@ pub async fn flags(
                         );
                         continue;
                     };
-                    if !can_actor_resolve_warning(ctx.cache(), &state, guild_id, caller_id, &row) {
+                    if let Err(msg) = verify_actor_warning_action(
+                        ctx.http(),
+                        ctx.cache(),
+                        &state,
+                        guild_id,
+                        &actor,
+                        &row,
+                        WarningAction::Reopen,
+                    )
+                    .await
+                    {
                         spawn_ephemeral_click_notice(
                             ctx.serenity_context().http.clone(),
                             comp,
-                            "You can't reopen your own warning. Ask another moderator to review it.",
+                            msg,
                         );
                         continue;
                     }

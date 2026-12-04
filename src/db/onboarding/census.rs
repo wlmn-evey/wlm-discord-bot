@@ -322,10 +322,16 @@ pub async fn create_category(
     input: &UpsertCensusCategoryInput,
 ) -> OnboardingResult<CensusCategoryRow> {
     let (name, prompt, mode, max_sel) = validate_category_input(input)?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('census_categories'), hashtext($1::text))")
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
     let count: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM onboarding_census_categories WHERE guild_id = $1")
             .bind(guild_id as i64)
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
     if count.0 >= MAX_CENSUS_CATEGORIES_PER_GUILD {
         return Err(OnboardingError::Validation(format!(
@@ -348,9 +354,10 @@ pub async fn create_category(
     .bind(input.sort_order)
     .bind(input.is_enabled)
     .bind(created_by.map(|v| v as i64))
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(row)
 }
 
@@ -409,13 +416,14 @@ pub async fn add_option(
     input: &UpsertCensusOptionInput,
 ) -> OnboardingResult<CensusOptionRow> {
     let (label, description, emoji, role_id) = validate_option_input(input)?;
+    let mut tx = pool.begin().await?;
 
     let exists: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM onboarding_census_categories WHERE guild_id = $1 AND id = $2",
+        "SELECT id FROM onboarding_census_categories WHERE guild_id = $1 AND id = $2 FOR UPDATE",
     )
     .bind(guild_id as i64)
     .bind(category_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     if exists.is_none() {
         return Err(OnboardingError::NotFound(
@@ -428,7 +436,7 @@ pub async fn add_option(
     )
     .bind(guild_id as i64)
     .bind(category_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if count.0 >= MAX_CENSUS_OPTIONS_PER_CATEGORY {
         return Err(OnboardingError::Validation(format!(
@@ -449,9 +457,10 @@ pub async fn add_option(
     .bind(&emoji)
     .bind(role_id)
     .bind(input.sort_order)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(row)
 }
 
@@ -511,8 +520,9 @@ pub async fn get_member_selected_option_ids(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-/// Atomically replace a member's selections for one census category, enforcing selection mode
-/// and verifying every `option_id` belongs to `(guild_id, category_id)`.
+/// Atomically replace a member's selections for one census category inside a single transaction
+/// with per-member advisory locking and parent category `FOR SHARE` locking to eliminate TOCTOU
+/// races against concurrent admin edits or rapid double-clicks.
 pub async fn replace_member_category_responses(
     pool: &PgPool,
     guild_id: u64,
@@ -520,18 +530,53 @@ pub async fn replace_member_category_responses(
     category_id: i64,
     option_ids: &[i64],
 ) -> OnboardingResult<Vec<i64>> {
-    let Some(cat) = get_category_with_options(pool, guild_id, category_id).await? else {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+            hashtext('census_resp:' || $1::text || ':' || $2::text),
+            hashtext($3::text)
+         )",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(category_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let category: Option<CensusCategoryRow> = sqlx::query_as(
+        "SELECT id, guild_id, name, prompt, selection_mode, max_selections, sort_order,
+                is_enabled, created_by, created_at, updated_at
+         FROM onboarding_census_categories
+         WHERE guild_id = $1 AND id = $2
+         FOR SHARE",
+    )
+    .bind(guild_id as i64)
+    .bind(category_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(category) = category else {
         return Err(OnboardingError::NotFound(
             "Census category not found.".into(),
         ));
     };
-    if !cat.category.is_enabled {
+    if !category.is_enabled {
         return Err(OnboardingError::Validation(
             "That census category is currently disabled.".into(),
         ));
     }
 
-    let valid_ids: HashSet<i64> = cat.options.iter().map(|o| o.id).collect();
+    let option_rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT id
+         FROM onboarding_census_options
+         WHERE guild_id = $1 AND category_id = $2",
+    )
+    .bind(guild_id as i64)
+    .bind(category_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let valid_ids: HashSet<i64> = option_rows.into_iter().map(|(id,)| id).collect();
     let mut deduped: Vec<i64> = Vec::new();
     let mut seen = HashSet::new();
     for &oid in option_ids {
@@ -545,10 +590,10 @@ pub async fn replace_member_category_responses(
         }
     }
 
-    let max_allowed = if cat.category.selection_mode == "single" {
+    let max_allowed = if category.selection_mode == "single" {
         1
     } else {
-        cat.category.max_selections.max(1) as usize
+        category.max_selections.max(1) as usize
     };
     if deduped.len() > max_allowed {
         return Err(OnboardingError::Validation(format!(
@@ -556,7 +601,6 @@ pub async fn replace_member_category_responses(
         )));
     }
 
-    let mut tx = pool.begin().await?;
     sqlx::query(
         "DELETE FROM onboarding_census_responses
          WHERE guild_id = $1 AND user_id = $2 AND category_id = $3",

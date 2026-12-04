@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use poise::serenity_prelude as serenity;
 use serenity::{
     ChannelId, ChannelType, Color, CreateAllowedMentions, CreateButton, CreateComponent,
@@ -445,6 +446,13 @@ async fn check_member_can_flag_channel(
     }
 
     match ctx.http().get_channel(target).await {
+        Ok(serenity::Channel::GuildViewable(ch)) if ch.base.guild_id == guild_id => ctx
+            .cache()
+            .guild(guild_id)
+            .map(|g| eval_channel(&g, &ch))
+            .unwrap_or(Err(
+                "Couldn't verify your permissions in that channel right now.",
+            )),
         Ok(serenity::Channel::GuildThread(th)) if th.base.guild_id == guild_id => ctx
             .cache()
             .guild(guild_id)
@@ -601,19 +609,30 @@ async fn resolve_verified_guild_channel(
 }
 
 pub(crate) fn format_yellow_reply(
-    flag_id: i64,
+    flag_id: Option<i64>,
     target_channel_id: u64,
     channel_posted: bool,
     is_staff: bool,
 ) -> String {
     if is_staff {
+        let id_tag = flag_id.map(|id| format!(" **#{id}**")).unwrap_or_default();
+        let db_note = if flag_id.is_none() {
+            " ⚠️ Note: database logging failed — check server logs."
+        } else {
+            ""
+        };
         if channel_posted {
             format!(
-                "🟨 Posted yellow flag **#{flag_id}** in <#{target_channel_id}> and notified staff."
+                "🟨 Posted yellow flag{id_tag} in <#{target_channel_id}> and notified staff.{db_note}"
             )
         } else {
+            let logged_phrase = if flag_id.is_some() {
+                " and logged it"
+            } else {
+                ""
+            };
             format!(
-                "🟨 Posted yellow flag **#{flag_id}** in <#{target_channel_id}> and logged it. ⚠️ Heads up: no Flag Alerts or Mod Log channel could be reached."
+                "🟨 Posted yellow flag{id_tag} in <#{target_channel_id}>{logged_phrase}. ⚠️ Heads up: no Flag Alerts or Mod Log channel could be reached.{db_note}"
             )
         }
     } else if channel_posted {
@@ -629,7 +648,7 @@ pub(crate) fn format_yellow_reply(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn format_red_reply(
-    flag_id: i64,
+    flag_id: Option<i64>,
     target_channel_id: u64,
     notify_total: usize,
     notified: usize,
@@ -649,20 +668,29 @@ pub(crate) fn format_red_reply(
         };
     }
 
+    let id_tag = flag_id.map(|id| format!(" **#{id}**")).unwrap_or_default();
+    let db_note = if flag_id.is_none() {
+        " ⚠️ Note: database logging failed — check server logs."
+    } else {
+        ""
+    };
+    let logged_clause = if flag_id.is_some() { ", logged," } else { "" };
+
     if notify_total == 0 {
         return if channel_posted {
             if role_pinged {
                 format!(
-                    "🚨 Red flag **#{flag_id}** posted in <#{target_channel_id}>, logged, and pinged staff in the alert channel."
+                    "🚨 Red flag{id_tag} posted in <#{target_channel_id}>{logged_clause} and pinged staff in the alert channel.{db_note}"
                 )
             } else {
                 format!(
-                    "🚨 Red flag **#{flag_id}** posted in <#{target_channel_id}> and posted in the staff channel."
+                    "🚨 Red flag{id_tag} posted in <#{target_channel_id}> and posted in the staff channel.{db_note}"
                 )
             }
         } else {
+            let logged_phrase = if flag_id.is_some() { " and logged" } else { "" };
             format!(
-                "🚨 Red flag **#{flag_id}** posted in <#{target_channel_id}> and logged. ⚠️ Heads up: no staff DM recipients or staff alert channels are configured."
+                "🚨 Red flag{id_tag} posted in <#{target_channel_id}>{logged_phrase}. ⚠️ Heads up: no staff DM recipients or staff alert channels are configured.{db_note}"
             )
         };
     }
@@ -685,7 +713,7 @@ pub(crate) fn format_red_reply(
         "staff members"
     };
     format!(
-        "🚨 Red flag **#{flag_id}** posted in <#{target_channel_id}>, logged, and sent to {notified}/{notify_total} {staff_word}.{fallback_note}"
+        "🚨 Red flag{id_tag} posted in <#{target_channel_id}>{logged_clause} and sent to {notified}/{notify_total} {staff_word}.{fallback_note}{db_note}"
     )
 }
 
@@ -722,8 +750,10 @@ async fn execute_yellow_flag(
         }
     };
 
+    // Once the public notice is posted, DB logging failures must NEVER abort staff alert delivery
+    // or strand a false "Moderators have been given a heads-up" notice.
     let safe_reason = normalize_reason(reason, 450);
-    let flag_id = db::warnings::add_channel_warning(
+    let flag_id = match db::warnings::add_channel_warning(
         &ctx.data().pool,
         guild_id.get(),
         target_channel.get(),
@@ -731,9 +761,21 @@ async fn execute_yellow_flag(
         &safe_reason,
         FlagType::Yellow,
     )
-    .await?;
+    .await
+    {
+        Ok(id) => Some(id),
+        Err(err) => {
+            error!(
+                guild_id = guild_id.get(),
+                channel_id = target_channel.get(),
+                error = %err,
+                "Failed to persist yellow flag warning in DB; continuing with staff alert delivery"
+            );
+            None
+        }
+    };
 
-    db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
         "flag_yellow",
@@ -742,7 +784,15 @@ async fn execute_yellow_flag(
         ctx.author().id.get(),
         &safe_reason,
     )
-    .await?;
+    .await
+    {
+        error!(
+            guild_id = guild_id.get(),
+            channel_id = target_channel.get(),
+            error = %err,
+            "Failed to record flag_yellow moderation log entry; continuing with staff alert delivery"
+        );
+    }
 
     let gcfg = ctx.data().guild_config(guild_id.get()).await;
     let alert_channel =
@@ -759,15 +809,18 @@ async fn execute_yellow_flag(
     let jump_url = sent_msg.id.link(target_channel, Some(guild_id)).to_string();
 
     let build_yellow_staff_message = || {
-        let card = ModLogCard::new(
-            format!("🟨 Yellow Flag #{flag_id}"),
-            Color::from_rgb(250, 204, 21),
-        )
-        .field("Channel", format!("<#{}>", target_channel.get()))
-        .field("Raised By", raised_by.clone())
-        .block("Note", &safe_reason)
-        .button(CreateButton::new_link(jump_url.clone()).label("Jump to Message"))
-        .button(resolve_item_button(flag_id, false));
+        let title = match flag_id {
+            Some(id) => format!("🟨 Yellow Flag #{id}"),
+            None => "🟨 Yellow Flag (DB Log Failed)".to_string(),
+        };
+        let mut card = ModLogCard::new(title, Color::from_rgb(250, 204, 21))
+            .field("Channel", format!("<#{}>", target_channel.get()))
+            .field("Raised By", raised_by.clone())
+            .block("Note", &safe_reason)
+            .button(CreateButton::new_link(jump_url.clone()).label("Jump to Message"));
+        if let Some(id) = flag_id {
+            card = card.button(resolve_item_button(id, false));
+        }
         v2_channel_message(card.into_components(), CreateAllowedMentions::new())
     };
 
@@ -815,25 +868,27 @@ async fn execute_yellow_flag(
         }
     }
 
-    if let Some((alert_ch, alert_msg)) = saved_alert_msg {
-        let _ = db::warnings::set_warning_alert_message(
-            &ctx.data().pool,
-            guild_id.get(),
-            flag_id,
-            alert_ch.get(),
-            alert_msg.get(),
-        )
-        .await;
-    }
-    if let Some((log_ch, log_msg)) = saved_log_msg {
-        let _ = db::warnings::set_warning_log_message(
-            &ctx.data().pool,
-            guild_id.get(),
-            flag_id,
-            log_ch.get(),
-            log_msg.get(),
-        )
-        .await;
+    if let Some(id) = flag_id {
+        if let Some((alert_ch, alert_msg)) = saved_alert_msg {
+            let _ = db::warnings::set_warning_alert_message(
+                &ctx.data().pool,
+                guild_id.get(),
+                id,
+                alert_ch.get(),
+                alert_msg.get(),
+            )
+            .await;
+        }
+        if let Some((log_ch, log_msg)) = saved_log_msg {
+            let _ = db::warnings::set_warning_log_message(
+                &ctx.data().pool,
+                guild_id.get(),
+                id,
+                log_ch.get(),
+                log_msg.get(),
+            )
+            .await;
+        }
     }
 
     if !channel_posted {
@@ -886,8 +941,9 @@ async fn execute_red_flag(
         }
     };
 
+    // Once the public stop notice is posted, DB errors must NEVER abort urgent staff alerts.
     let safe_reason = normalize_reason(reason, 450);
-    let flag_id = db::warnings::add_channel_warning(
+    let flag_id = match db::warnings::add_channel_warning(
         &ctx.data().pool,
         guild_id.get(),
         target_channel.get(),
@@ -895,9 +951,21 @@ async fn execute_red_flag(
         &safe_reason,
         FlagType::Red,
     )
-    .await?;
+    .await
+    {
+        Ok(id) => Some(id),
+        Err(err) => {
+            error!(
+                guild_id = guild_id.get(),
+                channel_id = target_channel.get(),
+                error = %err,
+                "Failed to persist red flag warning in DB; continuing with urgent staff alerts"
+            );
+            None
+        }
+    };
 
-    db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
         "flag_red",
@@ -906,7 +974,15 @@ async fn execute_red_flag(
         ctx.author().id.get(),
         &safe_reason,
     )
-    .await?;
+    .await
+    {
+        error!(
+            guild_id = guild_id.get(),
+            channel_id = target_channel.get(),
+            error = %err,
+            "Failed to record flag_red moderation log entry; continuing with urgent staff alerts"
+        );
+    }
 
     let channel_name = ctx
         .cache()
@@ -933,56 +1009,36 @@ async fn execute_red_flag(
     };
 
     let build_alert_container = || {
+        let heading = match flag_id {
+            Some(id) => format!(
+                "### 🚨 Red Flag #{id}\n{invoker_label} flagged <#{}> (`#{channel_name}`).",
+                target_channel.get()
+            ),
+            None => format!(
+                "### 🚨 Red Flag (DB Log Failed)\n{invoker_label} flagged <#{}> (`#{channel_name}`).",
+                target_channel.get()
+            ),
+        };
+        let mut buttons = vec![
+            CreateButton::new_link(sent_msg.id.link(target_channel, Some(guild_id)).to_string())
+                .label("Jump to Message"),
+        ];
+        if let Some(id) = flag_id {
+            buttons.push(resolve_item_button(id, false));
+        }
         container(
             Color::DARK_RED,
             vec![
-                text(format!(
-                    "### 🚨 Red Flag #{flag_id}\n{invoker_label} flagged <#{}> (`#{channel_name}`).",
-                    target_channel.get()
-                )),
+                text(heading),
                 divider(),
                 text(safe_v2_text(&format!("**Note**\n{safe_reason}"), 1_500)),
                 divider(),
-                button_row(vec![
-                    CreateButton::new_link(
-                        sent_msg.id.link(target_channel, Some(guild_id)).to_string(),
-                    )
-                    .label("Jump to Message"),
-                    resolve_item_button(flag_id, false),
-                ]),
+                button_row(buttons),
             ],
         )
     };
 
     let gcfg = ctx.data().guild_config(guild_id.get()).await;
-    let mut notified = 0usize;
-    let notify_ids = gcfg.flag_notify_user_ids.clone();
-    for uid in &notify_ids {
-        match UserId::new(*uid).create_dm_channel(ctx.http()).await {
-            Ok(dm) => {
-                if let Err(err) = dm
-                    .id
-                    .widen()
-                    .send_message(
-                        ctx.http(),
-                        v2_channel_message(
-                            vec![build_alert_container()],
-                            CreateAllowedMentions::new(),
-                        ),
-                    )
-                    .await
-                {
-                    warn!(user_id = uid, error = %err, "Could not DM staff member for red flag");
-                } else {
-                    notified += 1;
-                }
-            }
-            Err(err) => {
-                warn!(user_id = uid, error = %err, "Could not open DM channel with staff member");
-            }
-        }
-    }
-
     let alert_channel =
         resolve_verified_guild_channel(ctx, guild_id, gcfg.flag_alert_channel_id, "flag_alert")
             .await;
@@ -995,8 +1051,6 @@ async fn execute_red_flag(
         .copied()
         .map(RoleId::new)
         .collect();
-    let should_ping_roles = allow_role_ping
-        && (alert_channel.is_some() || notified < notify_ids.len() || notify_ids.is_empty());
 
     let build_alert_message = |with_ping: bool| {
         if with_ping && !mod_roles.is_empty() {
@@ -1005,10 +1059,12 @@ async fn execute_red_flag(
                 .map(|r| format!("<@&{}>", r.get()))
                 .collect::<Vec<_>>()
                 .join(" ");
+            let banner = match flag_id {
+                Some(id) => format!("🚨 Urgent Red Flag **#{id}** needs attention: {mentions}"),
+                None => format!("🚨 Urgent Red Flag needs attention: {mentions}"),
+            };
             let comps = vec![
-                CreateComponent::TextDisplay(CreateTextDisplay::new(format!(
-                    "🚨 Urgent Red Flag **#{flag_id}** needs attention: {mentions}"
-                ))),
+                CreateComponent::TextDisplay(CreateTextDisplay::new(banner)),
                 build_alert_container(),
             ];
             v2_channel_message(comps, CreateAllowedMentions::new().roles(mod_roles.clone()))
@@ -1017,21 +1073,23 @@ async fn execute_red_flag(
         }
     };
 
+    // Deliver urgent staff channel alerts BEFORE DM fan-out so DM rate limits never delay
+    // `#flag-alerts` or `#mod-log` visibility during a live crisis.
     let mut channel_posted = false;
     let mut role_pinged = false;
     let mut posted_to_mod_log = false;
-
     let mut saved_alert_msg: Option<(ChannelId, serenity::MessageId)> = None;
     let mut saved_log_msg: Option<(ChannelId, serenity::MessageId)> = None;
+
     if let Some(ch) = alert_channel {
         match ch
             .widen()
-            .send_message(ctx.http(), build_alert_message(should_ping_roles))
+            .send_message(ctx.http(), build_alert_message(allow_role_ping))
             .await
         {
             Ok(sent_alert) => {
                 channel_posted = true;
-                role_pinged = should_ping_roles && !mod_roles.is_empty();
+                role_pinged = allow_role_ping && !mod_roles.is_empty();
                 if Some(ch) == mod_log_channel {
                     saved_log_msg = Some((ch, sent_alert.id));
                     posted_to_mod_log = true;
@@ -1048,7 +1106,7 @@ async fn execute_red_flag(
     if let Some(ml_ch) = mod_log_channel
         && !posted_to_mod_log
     {
-        let fallback_ping = !channel_posted && should_ping_roles;
+        let fallback_ping = !channel_posted && allow_role_ping;
         match ml_ch
             .widen()
             .send_message(ctx.http(), build_alert_message(fallback_ping))
@@ -1067,26 +1125,54 @@ async fn execute_red_flag(
         }
     }
 
-    if let Some((alert_ch, alert_msg)) = saved_alert_msg {
-        let _ = db::warnings::set_warning_alert_message(
-            &ctx.data().pool,
-            guild_id.get(),
-            flag_id,
-            alert_ch.get(),
-            alert_msg.get(),
-        )
-        .await;
+    if let Some(id) = flag_id {
+        if let Some((alert_ch, alert_msg)) = saved_alert_msg {
+            let _ = db::warnings::set_warning_alert_message(
+                &ctx.data().pool,
+                guild_id.get(),
+                id,
+                alert_ch.get(),
+                alert_msg.get(),
+            )
+            .await;
+        }
+        if let Some((log_ch, log_msg)) = saved_log_msg {
+            let _ = db::warnings::set_warning_log_message(
+                &ctx.data().pool,
+                guild_id.get(),
+                id,
+                log_ch.get(),
+                log_msg.get(),
+            )
+            .await;
+        }
     }
-    if let Some((log_ch, log_msg)) = saved_log_msg {
-        let _ = db::warnings::set_warning_log_message(
-            &ctx.data().pool,
-            guild_id.get(),
-            flag_id,
-            log_ch.get(),
-            log_msg.get(),
-        )
+
+    let notify_ids = gcfg.flag_notify_user_ids.clone();
+    let http = ctx.http();
+    let notified: usize = stream::iter(notify_ids.iter().copied())
+        .map(|uid| {
+            let payload =
+                v2_channel_message(vec![build_alert_container()], CreateAllowedMentions::new());
+            async move {
+                match UserId::new(uid).create_dm_channel(http).await {
+                    Ok(dm) => match dm.id.widen().send_message(http, payload).await {
+                        Ok(_) => 1usize,
+                        Err(err) => {
+                            warn!(user_id = uid, error = %err, "Could not DM staff member for red flag");
+                            0usize
+                        }
+                    },
+                    Err(err) => {
+                        warn!(user_id = uid, error = %err, "Could not open DM channel with staff member");
+                        0usize
+                    }
+                }
+            }
+        })
+        .buffer_unordered(4)
+        .fold(0usize, |acc, n| async move { acc + n })
         .await;
-    }
 
     if !channel_posted && notified == 0 {
         let honest_card = vec![container(Color::RED, vec![text(PUBLIC_RED_UNNOTIFIED)])];
@@ -1153,15 +1239,15 @@ async fn execute_flag_with_safeguards(
                 allow_role_ping,
                 is_staff,
             )
-            .await?
+            .await
         }
         FlagType::Yellow => {
-            execute_yellow_flag(ctx, guild_id, target_channel, reason, is_staff).await?
+            execute_yellow_flag(ctx, guild_id, target_channel, reason, is_staff).await
         }
     };
 
     match outcome {
-        FlagExecution::Posted(reply) => {
+        Ok(FlagExecution::Posted(reply)) => {
             if is_staff {
                 record_staff_channel_flag(
                     &state,
@@ -1173,11 +1259,17 @@ async fn execute_flag_with_safeguards(
             }
             Ok(reply)
         }
-        FlagExecution::SendFailed(reply) => {
+        Ok(FlagExecution::SendFailed(reply)) => {
             if let Some(c) = claim {
                 c.rollback(&state);
             }
             Ok(reply)
+        }
+        Err(err) => {
+            if let Some(c) = claim {
+                c.rollback(&state);
+            }
+            Err(err)
         }
     }
 }
@@ -1497,28 +1589,38 @@ mod tests {
     #[test]
     fn replies_protect_member_privacy_and_report_delivery_honestly() {
         // Member yellow: reassuring, no internal flag ID/counts, honest when undelivered.
-        let m_yellow_ok = format_yellow_reply(42, 1234, true, false);
+        let m_yellow_ok = format_yellow_reply(Some(42), 1234, true, false);
         assert!(m_yellow_ok.contains("moderators have been notified privately"));
         assert!(!m_yellow_ok.contains("#42"));
 
-        let m_yellow_fail = format_yellow_reply(42, 1234, false, false);
+        let m_yellow_fail = format_yellow_reply(Some(42), 1234, false, false);
         assert!(m_yellow_fail.contains("couldn't reach a moderator alert channel"));
         assert!(m_yellow_fail.contains("/ask-a-mod open"));
 
         // Member red: does not leak staff DM recipient counts, honest on total delivery failure.
-        let m_red_ok = format_red_reply(99, 1234, 3, 2, true, true, false);
+        let m_red_ok = format_red_reply(Some(99), 1234, 3, 2, true, true, false);
         assert!(m_red_ok.contains("moderators have been alerted right away"));
         assert!(!m_red_ok.contains("2/3"));
         assert!(!m_red_ok.contains("#99"));
 
-        let m_red_fail = format_red_reply(99, 1234, 2, 0, false, false, false);
+        let m_red_fail = format_red_reply(Some(99), 1234, 2, 0, false, false, false);
         assert!(m_red_fail.contains("couldn't reach a moderator alert channel or staff DMs"));
         assert!(m_red_fail.contains("/ask-a-mod open"));
 
-        // Staff red: retains operational counts and flag ID.
-        let s_red = format_red_reply(99, 1234, 3, 2, true, true, true);
+        // Staff red: retains operational counts and flag ID; notes DB failure when flag_id is None.
+        let s_red = format_red_reply(Some(99), 1234, 3, 2, true, true, true);
         assert!(s_red.contains("#99"));
         assert!(s_red.contains("2/3 staff members"));
+
+        let s_red_nodb = format_red_reply(None, 1234, 3, 2, true, true, true);
+        assert!(s_red_nodb.contains("<#1234>"));
+        assert!(!s_red_nodb.contains("**#"));
+        assert!(s_red_nodb.contains("database logging failed"));
+
+        let s_yellow_nodb = format_yellow_reply(None, 1234, true, true);
+        assert!(s_yellow_nodb.contains("<#1234>"));
+        assert!(!s_yellow_nodb.contains("**#"));
+        assert!(s_yellow_nodb.contains("database logging failed"));
     }
 
     #[tokio::test]

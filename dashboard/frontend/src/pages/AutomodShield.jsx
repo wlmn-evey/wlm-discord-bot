@@ -779,7 +779,7 @@ export default function AutomodShield() {
                           disabled={busy}
                           onClick={() => setPromoteTarget(r)}
                           title={`Promote from ${r.tier} to ${r.tier === 'shadow' ? 'soft' : 'enforce'}`}
-                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600/80 hover:bg-amber-600 px-2.5 py-1.5 text-xs font-semibold text-white"
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 hover:bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-on-accent"
                         >
                           <ArrowTrendingUpIcon className="h-3.5 w-3.5" />
                           Promote

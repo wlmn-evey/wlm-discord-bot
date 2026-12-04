@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Bars3Icon,
@@ -10,7 +10,8 @@ import {
 } from '@heroicons/react/24/outline';
 import { BrandBadge } from './BrandLogo';
 import ComfortControls from './ComfortControls';
-import MySessionsModal from './MySessionsModal';
+
+const MySessionsModal = lazy(() => import('./MySessionsModal'));
 
 function primaryRoleBadge(capabilities, isBotOwner) {
   if (isBotOwner) {
@@ -51,8 +52,10 @@ function Header({
   onSignedOutEverywhere,
   onOpenMenu,
   onOpenQuickJump,
+  onOpenSessions,
 }) {
-  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [localSessionsOpen, setLocalSessionsOpen] = useState(false);
+  const handleOpenSessions = onOpenSessions || (() => setLocalSessionsOpen(true));
   const isOnline = Boolean(status?.logged_in);
   const badge = primaryRoleBadge(
     activeGuild?.capabilities || user?.capabilities,
@@ -171,7 +174,7 @@ function Header({
                 <>
                   <button
                     type="button"
-                    onClick={() => setSessionsOpen(true)}
+                    onClick={handleOpenSessions}
                     className="wlm-pressable hidden sm:inline-flex items-center gap-1 text-xs rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium"
                     title="Manage your signed-in browsers"
                     aria-label="Manage your signed-in browsers"
@@ -193,11 +196,15 @@ function Header({
         </div>
       </header>
 
-      <MySessionsModal
-        open={sessionsOpen}
-        onClose={() => setSessionsOpen(false)}
-        onSignedOutEverywhere={onSignedOutEverywhere}
-      />
+      {!onOpenSessions && (
+        <Suspense fallback={null}>
+          <MySessionsModal
+            open={localSessionsOpen}
+            onClose={() => setLocalSessionsOpen(false)}
+            onSignedOutEverywhere={onSignedOutEverywhere}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

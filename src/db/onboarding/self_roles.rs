@@ -210,9 +210,15 @@ pub async fn create_group(
     input: &UpsertSelfRoleGroupInput,
 ) -> OnboardingResult<SelfRoleGroupRow> {
     let (name, description, mode, max_sel) = validate_group_input(input)?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('self_role_groups'), hashtext($1::text))")
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
     let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM self_role_groups WHERE guild_id = $1")
         .bind(guild_id as i64)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
     if count.0 >= MAX_SELF_ROLE_GROUPS_PER_GUILD {
         return Err(OnboardingError::Validation(format!(
@@ -235,9 +241,10 @@ pub async fn create_group(
     .bind(input.sort_order)
     .bind(input.is_enabled)
     .bind(created_by.map(|v| v as i64))
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(row)
 }
 
@@ -291,13 +298,15 @@ pub async fn add_option(
     input: &UpsertSelfRoleOptionInput,
 ) -> OnboardingResult<SelfRoleOptionRow> {
     let (role_id, label, description, emoji) = validate_option_input(input)?;
+    let mut tx = pool.begin().await?;
 
-    let exists: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM self_role_groups WHERE guild_id = $1 AND id = $2")
-            .bind(guild_id as i64)
-            .bind(group_id)
-            .fetch_optional(pool)
-            .await?;
+    let exists: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM self_role_groups WHERE guild_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(guild_id as i64)
+    .bind(group_id)
+    .fetch_optional(&mut *tx)
+    .await?;
     if exists.is_none() {
         return Err(OnboardingError::NotFound(
             "Self-role group not found.".into(),
@@ -309,7 +318,7 @@ pub async fn add_option(
     )
     .bind(guild_id as i64)
     .bind(group_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
     if count.0 >= MAX_SELF_ROLE_OPTIONS_PER_GROUP {
         return Err(OnboardingError::Validation(format!(
@@ -330,9 +339,10 @@ pub async fn add_option(
     .bind(&description)
     .bind(&emoji)
     .bind(input.sort_order)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(row)
 }
 

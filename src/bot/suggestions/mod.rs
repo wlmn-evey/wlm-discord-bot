@@ -4,7 +4,9 @@ pub mod interactions;
 pub mod modals;
 
 use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
+use dashmap::DashMap;
 use poise::serenity_prelude as serenity;
 use serde::Serialize;
 use serenity::{
@@ -12,7 +14,8 @@ use serenity::{
     EditMessage, EditThread, EmojiId, ForumEmoji, ForumTag, ForumTagId, GuildId, MessageFlags,
     MessageId, ThreadId, UserId,
 };
-use tracing::{info, warn};
+use tokio::sync::Mutex;
+use tracing::{error, info, warn};
 
 use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
 use crate::db::suggestions::{
@@ -92,12 +95,65 @@ pub fn resolve_staff_author_label(
     format!("<@{}>", uid.get())
 }
 
+const MANAGED_STATUS_KEYS: &[&str] = &[
+    "pending",
+    "open",
+    "under_review",
+    "planned",
+    "implemented",
+    "declined",
+    "rejected",
+];
+
+type SuggestionSyncLockMap = DashMap<(u64, i64), Arc<Mutex<()>>>;
+
+static SUGGESTION_SYNC_LOCKS: OnceLock<SuggestionSyncLockMap> = OnceLock::new();
+
+fn suggestion_sync_lock_for(guild_id: u64, suggestion_id: i64) -> Arc<Mutex<()>> {
+    let map = SUGGESTION_SYNC_LOCKS.get_or_init(DashMap::new);
+    if map.len() > 1_024 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry((guild_id, suggestion_id))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+struct ForumStatusTagResolution {
+    target_tag: Option<ForumTagId>,
+    managed_status_tag_ids: HashSet<ForumTagId>,
+}
+
+/// Merge a newly resolved Suggestion Box status tag into a Forum thread's existing `applied_tags`
+/// without wiping non-status category or staff tags, while enforcing Discord's 5-tag thread cap.
+pub fn merge_forum_status_tags(
+    existing_tags: &[ForumTagId],
+    managed_status_tag_ids: &HashSet<ForumTagId>,
+    target_status_tag: Option<ForumTagId>,
+) -> Vec<ForumTagId> {
+    let mut non_status: Vec<ForumTagId> = Vec::new();
+    for &tag in existing_tags {
+        if !managed_status_tag_ids.contains(&tag) && !non_status.contains(&tag) {
+            non_status.push(tag);
+        }
+    }
+    if let Some(status_tag) = target_status_tag {
+        non_status.truncate(4);
+        if !non_status.contains(&status_tag) {
+            non_status.push(status_tag);
+        }
+    } else {
+        non_status.truncate(5);
+    }
+    non_status
+}
+
 async fn ensure_forum_status_tag(
     http: &serenity::Http,
     guild_id: u64,
     forum_cid: ChannelId,
     status: &str,
-) -> Option<Vec<ForumTagId>> {
+) -> Option<ForumStatusTagResolution> {
     let channel = forum_cid.widen().to_channel(http, None).await.ok()?;
     let guild_ch = channel.guild()?;
     if guild_ch.base.guild_id.get() != guild_id {
@@ -167,18 +223,31 @@ async fn ensure_forum_status_tag(
         }
     }
 
-    let matched: Vec<ForumTagId> = available
+    let managed_names: HashSet<String> = MANAGED_STATUS_KEYS
+        .iter()
+        .map(|k| status_label(k).to_ascii_lowercase())
+        .collect();
+    let managed_status_tag_ids: HashSet<ForumTagId> = available
+        .iter()
+        .filter(|t| managed_names.contains(&t.name.trim().to_ascii_lowercase()))
+        .map(|t| t.id)
+        .collect();
+    let target_tag = available
         .iter()
         .find(|t| t.name.trim().to_ascii_lowercase() == target_lower)
-        .map(|t| vec![t.id])
-        .unwrap_or_default();
-    Some(matched)
+        .map(|t| t.id);
+
+    Some(ForumStatusTagResolution {
+        target_tag,
+        managed_status_tag_ids,
+    })
 }
 
 /// Publish a public suggestion to `board_channel_id` (supporting both Text/Announcement channels
 /// and Discord Forum channels) OR edit its existing board card in-place.
+/// Serialized per `(guild_id, suggestion_id)` to prevent duplicate concurrent publishes.
 /// Returns `(Option<SuggestionRow>, bool)` where the `bool` indicates whether the Discord board
-/// post was successfully created or updated.
+/// post was successfully created/persisted or updated.
 pub async fn sync_suggestion_board_post_with_status(
     http: &serenity::Http,
     cache: Option<&serenity::Cache>,
@@ -186,6 +255,9 @@ pub async fn sync_suggestion_board_post_with_status(
     guild_id: u64,
     suggestion_id: i64,
 ) -> (Option<SuggestionRow>, bool) {
+    let sync_lock = suggestion_sync_lock_for(guild_id, suggestion_id);
+    let _guard = sync_lock.lock().await;
+
     let Some(suggestion) = suggestions::get_suggestion(&state.pool, guild_id, suggestion_id)
         .await
         .ok()
@@ -238,11 +310,27 @@ pub async fn sync_suggestion_board_post_with_status(
                 return (Some(suggestion), false);
             }
             let tid = ThreadId::new(msg_nz.get());
-            let _ = EditThread::new()
+            let mut existing_applied_tags: Option<Vec<ForumTagId>> = EditThread::new()
                 .archived(false)
                 .locked(false)
                 .execute(http, tid)
-                .await;
+                .await
+                .ok()
+                .map(|th| th.applied_tags.to_vec());
+
+            if existing_applied_tags.is_none() {
+                existing_applied_tags = match tid.widen().to_channel(http, None).await {
+                    Ok(serenity::Channel::GuildThread(th)) => Some(th.applied_tags.to_vec()),
+                    _ => cache.and_then(|c| {
+                        c.guild(GuildId::new(guild_id)).and_then(|g| {
+                            g.threads
+                                .iter()
+                                .find(|t| t.id == tid)
+                                .map(|t| t.applied_tags.to_vec())
+                        })
+                    }),
+                };
+            }
 
             if let Err(err) = ChannelId::new(msg_nz.get())
                 .widen()
@@ -266,20 +354,31 @@ pub async fn sync_suggestion_board_post_with_status(
             }
 
             let mut edit_thread = EditThread::new();
-            if let Some(tags) = ensure_forum_status_tag(
+            let mut has_thread_changes = false;
+            if let Some(tag_res) = ensure_forum_status_tag(
                 http,
                 guild_id,
                 ChannelId::new(ch_nz.get()),
                 &suggestion.status,
             )
             .await
+                && let Some(existing_tags) = existing_applied_tags.as_deref()
             {
-                edit_thread = edit_thread.applied_tags(tags);
+                let merged = merge_forum_status_tags(
+                    existing_tags,
+                    &tag_res.managed_status_tag_ids,
+                    tag_res.target_tag,
+                );
+                edit_thread = edit_thread.applied_tags(merged);
+                has_thread_changes = true;
             }
             if !is_votable_status(&suggestion.status) {
                 edit_thread = edit_thread.locked(true).archived(true);
+                has_thread_changes = true;
             }
-            let _ = edit_thread.execute(http, tid).await;
+            if has_thread_changes {
+                let _ = edit_thread.execute(http, tid).await;
+            }
         } else {
             if let Err(err) = ChannelId::new(ch_nz.get())
                 .widen()
@@ -366,9 +465,12 @@ pub async fn sync_suggestion_board_post_with_status(
 
     let mut published = false;
     if is_forum {
-        let tags = ensure_forum_status_tag(http, guild_id, board_cid, &suggestion.status)
-            .await
-            .unwrap_or_default();
+        let tags: Vec<ForumTagId> =
+            ensure_forum_status_tag(http, guild_id, board_cid, &suggestion.status)
+                .await
+                .and_then(|res| res.target_tag)
+                .into_iter()
+                .collect();
         let raw_name = format!("#{} — {}", suggestion.id, suggestion.title.trim());
         let post_name = truncate_chars(&raw_name, 100);
         let starter_msg = v2_channel_message(components, CreateAllowedMentions::new());
@@ -380,7 +482,7 @@ pub async fn sync_suggestion_board_post_with_status(
         match create_post.execute(http, board_cid).await {
             Ok(thread) => {
                 let tid = thread.id.get();
-                let _ = suggestions::set_board_post(
+                match suggestions::set_board_post(
                     &state.pool,
                     guild_id,
                     suggestion.id,
@@ -388,22 +490,37 @@ pub async fn sync_suggestion_board_post_with_status(
                     tid,
                     Some(tid),
                 )
-                .await;
-                if !is_votable_status(&suggestion.status) {
-                    let _ = EditThread::new()
-                        .locked(true)
-                        .archived(true)
-                        .execute(http, thread.id)
-                        .await;
+                .await
+                {
+                    Ok(()) => {
+                        if !is_votable_status(&suggestion.status) {
+                            let _ = EditThread::new()
+                                .locked(true)
+                                .archived(true)
+                                .execute(http, thread.id)
+                                .await;
+                        }
+                        published = true;
+                        info!(
+                            guild_id,
+                            suggestion_id = suggestion.id,
+                            forum_channel_id = board_cid.get(),
+                            thread_id = tid,
+                            "Published suggestion to Discord Forum"
+                        );
+                    }
+                    Err(err) => {
+                        error!(
+                            guild_id,
+                            suggestion_id = suggestion.id,
+                            forum_channel_id = board_cid.get(),
+                            thread_id = tid,
+                            error = %err,
+                            "Failed to persist Suggestion Box Forum post in DB; cleaning up unlinked Discord thread"
+                        );
+                        let _ = ChannelId::new(tid).widen().delete(http, None).await;
+                    }
                 }
-                published = true;
-                info!(
-                    guild_id,
-                    suggestion_id = suggestion.id,
-                    forum_channel_id = board_cid.get(),
-                    thread_id = tid,
-                    "Published suggestion to Discord Forum"
-                );
             }
             Err(err) => {
                 warn!(
@@ -439,7 +556,7 @@ pub async fn sync_suggestion_board_post_with_status(
                         }
                     }
                 }
-                let _ = suggestions::set_board_post(
+                match suggestions::set_board_post(
                     &state.pool,
                     guild_id,
                     suggestion.id,
@@ -447,15 +564,33 @@ pub async fn sync_suggestion_board_post_with_status(
                     sent.id.get(),
                     thread_id,
                 )
-                .await;
-                published = true;
-                info!(
-                    guild_id,
-                    suggestion_id = suggestion.id,
-                    channel_id = board_cid.get(),
-                    message_id = sent.id.get(),
-                    "Published suggestion to board channel"
-                );
+                .await
+                {
+                    Ok(()) => {
+                        published = true;
+                        info!(
+                            guild_id,
+                            suggestion_id = suggestion.id,
+                            channel_id = board_cid.get(),
+                            message_id = sent.id.get(),
+                            "Published suggestion to board channel"
+                        );
+                    }
+                    Err(err) => {
+                        error!(
+                            guild_id,
+                            suggestion_id = suggestion.id,
+                            channel_id = board_cid.get(),
+                            message_id = sent.id.get(),
+                            error = %err,
+                            "Failed to persist Suggestion Box board post in DB; cleaning up unlinked Discord message"
+                        );
+                        let _ = board_cid.widen().delete_message(http, sent.id, None).await;
+                        if let Some(tid) = thread_id {
+                            let _ = ChannelId::new(tid).widen().delete(http, None).await;
+                        }
+                    }
+                }
             }
             Err(err) => {
                 warn!(

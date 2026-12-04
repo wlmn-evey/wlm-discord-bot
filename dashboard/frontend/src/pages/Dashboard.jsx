@@ -282,9 +282,9 @@ function Dashboard({ user, activeGuild = null }) {
                   </span>
                 )}
               </div>
-              <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-ink tracking-tight">
+              <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-ink tracking-tight">
                 {overview?.guild_name || activeGuild?.name || 'Server Overview'}
-              </h2>
+              </h1>
               <p className="text-sm text-ink-muted max-w-[62ch] leading-relaxed">
                 Start with what needs your attention now, then review community health and recent activity.
               </p>
@@ -713,7 +713,12 @@ function Dashboard({ user, activeGuild = null }) {
                 aria-hidden="true"
               />
             </button>
-            <div className="wlm-accordion" data-open={shortcutsOpen ? 'true' : 'false'}>
+            <div
+              className="wlm-accordion"
+              data-open={shortcutsOpen ? 'true' : 'false'}
+              aria-hidden={!shortcutsOpen}
+              inert={!shortcutsOpen}
+            >
               <div>
                 <div className="px-6 pb-5 pt-2.5 border-t border-line grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {roleShortcuts.map((item) => (

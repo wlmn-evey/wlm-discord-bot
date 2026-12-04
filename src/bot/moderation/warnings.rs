@@ -263,15 +263,23 @@ pub async fn delwarn(
             .await?;
         return Ok(());
     };
-    if !super::flag_resolve_modal::can_actor_resolve_warning(
+    let Some(actor) = resolve_live_member(ctx, guild_id, ctx.author().id, None).await else {
+        ctx.say("Couldn't verify your server roles right now.")
+            .await?;
+        return Ok(());
+    };
+    if let Err(msg) = super::flag_resolve_modal::verify_actor_warning_action(
+        ctx.http(),
         ctx.cache(),
         &ctx.data(),
         guild_id,
-        ctx.author().id,
+        &actor,
         &existing,
-    ) {
-        ctx.say("You can't delete your own warning. Ask another moderator or admin to review it.")
-            .await?;
+        super::flag_resolve_modal::WarningAction::Delete,
+    )
+    .await
+    {
+        ctx.say(msg).await?;
         return Ok(());
     }
 

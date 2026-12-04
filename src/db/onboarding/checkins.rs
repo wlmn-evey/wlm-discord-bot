@@ -282,6 +282,51 @@ pub async fn schedule_member_checkins(
     Ok(inserted)
 }
 
+/// Reclaim stale `pending` check-in rows whose worker crashed or timed out after claiming them
+/// (`claimed_at < stale_before_iso`) so they can be retried cleanly on the next tick.
+pub async fn reap_stale_claimed_checkins(
+    pool: &PgPool,
+    guild_id: u64,
+    stale_before_iso: &str,
+) -> OnboardingResult<u64> {
+    let res = sqlx::query(
+        "UPDATE onboarding_checkin_dms
+         SET claimed_at = NULL
+         WHERE guild_id = $1
+           AND status = 'pending'
+           AND claimed_at IS NOT NULL
+           AND claimed_at < $2",
+    )
+    .bind(guild_id as i64)
+    .bind(stale_before_iso)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Release a claimed `pending` check-in row back to the queue with a deferred `scheduled_for`
+/// timestamp after a transient Discord/network error (HTTP 429/5xx).
+pub async fn release_checkin_for_retry(
+    pool: &PgPool,
+    id: i64,
+    retry_scheduled_for: &str,
+    error_detail: Option<&str>,
+) -> OnboardingResult<()> {
+    sqlx::query(
+        "UPDATE onboarding_checkin_dms
+         SET claimed_at = NULL,
+             scheduled_for = $2,
+             error_detail = $3
+         WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(retry_scheduled_for)
+    .bind(error_detail)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Atomically claim due pending check-in DMs (guarantees at-most-once delivery even across crashes).
 pub async fn claim_due_checkins(
     pool: &PgPool,
@@ -379,7 +424,7 @@ pub async fn record_checkin_response(
         "UPDATE onboarding_checkin_dms
          SET member_response = $4,
              responded_at = utc_now_iso()
-         WHERE guild_id = $1 AND id = $2 AND user_id = $3
+         WHERE guild_id = $1 AND id = $2 AND user_id = $3 AND member_response IS NULL
          RETURNING id, guild_id, user_id, step_index, scheduled_for, status, claimed_at,
                    sent_at, member_response, responded_at, error_detail, created_at",
     )

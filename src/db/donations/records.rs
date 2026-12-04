@@ -116,6 +116,26 @@ struct UpsertedDonationRecordRow {
     was_inserted: bool,
 }
 
+/// Age threshold after which an abandoned `'processing'` webhook row (`processed_at IS NULL`)
+/// may be reclaimed by a retry delivery with the same `idempotency_key`.
+pub const STALE_WEBHOOK_PROCESSING_MINUTES: i64 = 10;
+
+/// Acquire a transaction-scoped advisory lock on `("donor_email", guild_id, email_hash)` shared
+/// by both `upsert_donation_record` and `revoke_links_for_refunded_email` so concurrent new
+/// donations and refund revocations for the same donor email serialize cleanly.
+pub(super) async fn lock_donor_email_xact(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: u64,
+    email_hash: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('donor_email:' || $1::text), hashtext($2))")
+        .bind(guild_id as i64)
+        .bind(email_hash)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub async fn upsert_donation_record(
     pool: &PgPool,
     input: &UpsertDonationRecordInput,
@@ -130,6 +150,11 @@ pub async fn upsert_donation_record(
         .execute(&mut *tx)
         .await?;
 
+    // Align with `revoke_links_for_refunded_email` on a shared per-donor-email advisory lock.
+    if let Some(ref email_hash) = input.donor_email_hash {
+        lock_donor_email_xact(&mut tx, input.guild_id, email_hash).await?;
+    }
+
     let existing: Option<(String, i64, i64, Option<String>)> = sqlx::query_as(
         r#"
         SELECT status, amount_cents, refunded_cents, donor_email_hash
@@ -143,6 +168,12 @@ pub async fn upsert_donation_record(
     .bind(&input.external_transaction_id)
     .fetch_optional(&mut *tx)
     .await?;
+
+    if input.donor_email_hash.is_none()
+        && let Some((_, _, _, Some(ref existing_hash))) = existing
+    {
+        lock_donor_email_xact(&mut tx, input.guild_id, existing_hash).await?;
+    }
 
     let was_refunded = existing
         .as_ref()
@@ -320,8 +351,10 @@ pub async fn list_recent_donation_records(
 }
 
 /// Atomically claim an idempotency key for an incoming webhook event.
-/// Returns `Ok(Some(row))` if inserted (first time seen) or reclaimed from a prior `'failed'`
-/// attempt, or `Ok(None)` if already processing/processed/ignored.
+/// Returns `Ok(Some(row))` if inserted (first time seen), reclaimed from a prior `'failed'`
+/// attempt, or reclaimed from a stale crashed `'processing'` attempt (`processed_at IS NULL`
+/// older than `STALE_WEBHOOK_PROCESSING_MINUTES`), or `Ok(None)` if actively processing /
+/// already processed / ignored.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_webhook_event_if_new(
     pool: &PgPool,
@@ -333,6 +366,11 @@ pub async fn record_webhook_event_if_new(
     status: &str,
     detail_json: &str,
 ) -> DonationResult<Option<DonationWebhookEventRow>> {
+    let stale_cutoff = (chrono::Utc::now()
+        - chrono::Duration::minutes(STALE_WEBHOOK_PROCESSING_MINUTES))
+    .format("%Y-%m-%dT%H:%M:%SZ")
+    .to_string();
+
     let row: Option<DonationWebhookEventRow> = sqlx::query_as(
         r#"
         INSERT INTO donation_webhook_events (
@@ -351,6 +389,11 @@ pub async fn record_webhook_event_if_new(
             received_at             = utc_now_iso(),
             processed_at            = CASE WHEN EXCLUDED.status = 'processing' THEN NULL ELSE utc_now_iso() END
         WHERE donation_webhook_events.status = 'failed'
+           OR (
+               donation_webhook_events.status = 'processing'
+               AND donation_webhook_events.processed_at IS NULL
+               AND donation_webhook_events.received_at < $8
+           )
         RETURNING id, guild_id, provider, idempotency_key, event_type, external_transaction_id,
                   status, detail_json, received_at, processed_at
         "#,
@@ -362,6 +405,7 @@ pub async fn record_webhook_event_if_new(
     .bind(external_transaction_id)
     .bind(status)
     .bind(detail_json)
+    .bind(&stale_cutoff)
     .fetch_optional(pool)
     .await?;
 

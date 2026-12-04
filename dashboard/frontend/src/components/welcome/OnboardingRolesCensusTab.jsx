@@ -11,6 +11,7 @@ import { apiFetch } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
+import ConfirmDialog from '../ConfirmDialog';
 
 export default function OnboardingRolesCensusTab({ isAdmin }) {
   const toast = useToast();
@@ -41,6 +42,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
   const [censusOptionDrafts, setCensusOptionDrafts] = useState({}); // { [catId]: { label, description, emoji, role_id } }
 
   const [busyKey, setBusyKey] = useState(null);
+  const [confirmDelete, setConfirmDelete] = useState(null);
 
   const safeRoles = useMemo(
     () => (roles || []).filter((r) => !r.managed && r.cosmetic_eligible !== false),
@@ -339,6 +341,21 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
     }
   };
 
+  const handleConfirmedDelete = async () => {
+    if (!confirmDelete) return;
+    const { kind, target } = confirmDelete;
+    if (kind === 'group') {
+      await handleDeleteGroup(target);
+    } else if (kind === 'roleOption') {
+      await handleDeleteRoleOption(target.id);
+    } else if (kind === 'category') {
+      await handleDeleteCategory(target);
+    } else if (kind === 'censusOption') {
+      await handleDeleteCensusOption(target.id);
+    }
+    setConfirmDelete(null);
+  };
+
   if (loading && !censusData) {
     return <div className="text-sm text-ink-muted py-6">Loading self-roles &amp; census configuration...</div>;
   }
@@ -391,12 +408,12 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                     value={newGroupName}
                     onChange={(e) => setNewGroupName(e.target.value)}
                     placeholder="Group name (e.g. Ping Roles)"
-                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                   />
                   <select
                     value={newGroupMode}
                     onChange={(e) => setNewGroupMode(e.target.value)}
-                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                   >
                     <option value="multi">Multi-select (pick any)</option>
                     <option value="single">Single-select (pick 1)</option>
@@ -408,7 +425,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   value={newGroupDesc}
                   onChange={(e) => setNewGroupDesc(e.target.value)}
                   placeholder="Optional short description shown in Discord..."
-                  className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                  className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                 />
                 <div className="flex items-center justify-between gap-2">
                   {newGroupMode === 'multi' ? (
@@ -450,7 +467,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   <select
                     value={rolesPanelChannel}
                     onChange={(e) => setRolesPanelChannel(e.target.value)}
-                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink focus:outline-none focus:border-accent"
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                   >
                     <option value="">Choose channel...</option>
                     {textChannels.map((ch) => (
@@ -465,7 +482,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                     value={rolesPanelTitle}
                     onChange={(e) => setRolesPanelTitle(e.target.value)}
                     placeholder="Optional panel heading..."
-                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                    className="rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                   />
                 </div>
                 <div className="flex justify-end">
@@ -535,7 +552,16 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                           <button
                             type="button"
                             disabled={busyKey === `del-group-${group.id}`}
-                            onClick={() => handleDeleteGroup(group)}
+                            onClick={() =>
+                              setConfirmDelete({
+                                kind: 'group',
+                                target: group,
+                                title: `Delete self-role group "${group.name}"?`,
+                                description:
+                                  'This removes the group and all of its role options from /roles and persistent panels. Existing Discord roles on members are not removed.',
+                                confirmLabel: 'Delete Group',
+                              })
+                            }
                             className="p-1.5 rounded-lg text-clay-ink hover:bg-clay-bg transition-colors"
                             aria-label={`Delete group ${group.name}`}
                           >
@@ -567,7 +593,16 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                               <button
                                 type="button"
                                 disabled={busyKey === `del-opt-${opt.id}`}
-                                onClick={() => handleDeleteRoleOption(opt.id)}
+                                onClick={() =>
+                                  setConfirmDelete({
+                                    kind: 'roleOption',
+                                    target: opt,
+                                    title: `Remove role option "${opt.label}"?`,
+                                    description:
+                                      'Members will no longer see this role in the /roles picker. Existing Discord roles on members are not removed.',
+                                    confirmLabel: 'Remove Option',
+                                  })
+                                }
                                 className="text-ink-muted hover:text-clay-ink p-1"
                                 aria-label={`Remove ${opt.label}`}
                               >
@@ -757,7 +792,7 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                   value={censusIntro}
                   onChange={(e) => setCensusIntro(e.target.value)}
                   placeholder="Optional friendly intro copy shown above the census dropdowns..."
-                  className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                  className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                 />
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -872,7 +907,16 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                     <button
                       type="button"
                       disabled={busyKey === `del-cat-${category.id}`}
-                      onClick={() => handleDeleteCategory(category)}
+                      onClick={() =>
+                        setConfirmDelete({
+                          kind: 'category',
+                          target: category,
+                          title: `Delete Census category "${category.name}"?`,
+                          description:
+                            'This permanently deletes the category, its choices, and its saved responses from the Onboarding Census.',
+                          confirmLabel: 'Delete Category',
+                        })
+                      }
                       className="p-1.5 rounded-lg text-clay-ink hover:bg-clay-bg"
                       aria-label={`Delete category ${category.name}`}
                     >
@@ -903,7 +947,16 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
                           <button
                             type="button"
                             disabled={busyKey === `del-copt-${opt.id}`}
-                            onClick={() => handleDeleteCensusOption(opt.id)}
+                            onClick={() =>
+                              setConfirmDelete({
+                                kind: 'censusOption',
+                                target: opt,
+                                title: `Remove Census choice "${opt.label}"?`,
+                                description:
+                                  'This removes this choice and its response counts from the Onboarding Census.',
+                                confirmLabel: 'Remove Choice',
+                              })
+                            }
                             className="text-ink-muted hover:text-clay-ink p-1"
                             aria-label={`Remove ${opt.label}`}
                           >
@@ -993,6 +1046,17 @@ export default function OnboardingRolesCensusTab({ isAdmin }) {
           })}
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(confirmDelete)}
+        variant="danger"
+        title={confirmDelete?.title || 'Confirm deletion'}
+        description={confirmDelete?.description || ''}
+        confirmLabel={confirmDelete?.confirmLabel || 'Delete'}
+        busy={Boolean(busyKey && busyKey.startsWith('del-'))}
+        onConfirm={handleConfirmedDelete}
+        onCancel={() => setConfirmDelete(null)}
+      />
     </div>
   );
 }

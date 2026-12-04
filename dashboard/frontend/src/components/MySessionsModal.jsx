@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ComputerDesktopIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { apiFetch } from '../api';
@@ -7,6 +7,7 @@ import TimeDisplay from './TimeDisplay';
 import ConfirmDialog from './ConfirmDialog';
 import { SkeletonLine } from './Skeleton';
 import { useModalEscape } from './modalStack';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 const MODAL_SPRING = { type: 'spring', stiffness: 480, damping: 35, mass: 0.75 };
 
@@ -16,6 +17,7 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState(null);
   const [confirmAll, setConfirmAll] = useState(false);
+  const panelRef = useRef(null);
 
   const isBusy = Boolean(busyId);
 
@@ -35,6 +37,7 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
     if (open) loadSessions();
   }, [open, loadSessions]);
 
+  useFocusTrap(panelRef, open);
   useModalEscape(open, onClose, isBusy);
 
   const handleRevoke = async (publicId) => {
@@ -87,11 +90,13 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
               aria-hidden="true"
             />
             <motion.div
+              ref={panelRef}
+              tabIndex={-1}
               initial={{ opacity: 0, scale: 0.96, y: 8 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.97, y: 6 }}
               transition={MODAL_SPRING}
-              className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl overflow-hidden"
+              className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl overflow-hidden focus:outline-none"
             >
               <div className="flex items-center justify-between px-5 py-4 border-b border-line">
                 <div className="flex items-center gap-2.5">

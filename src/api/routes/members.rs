@@ -493,7 +493,15 @@ pub async fn get_member_dossier(
     )
     .await
     .map_err(|err| internal_db_error("list_user_mod_logs", err))?;
-    let recent_mod_logs = enrich_mod_log_rows(&state, gid, log_rows).await;
+    let mut recent_mod_logs = enrich_mod_log_rows(&state, gid, log_rows).await;
+    redact_private_note_mod_logs(
+        &state,
+        handle.as_ref(),
+        gid,
+        &staff,
+        staff_uid,
+        &mut recent_mod_logs,
+    );
 
     let (xp, level, db_approved, legacy_notes) = match profile {
         Some(p) => (
@@ -559,10 +567,19 @@ pub async fn get_member_dossier(
     }))
 }
 
+pub(super) const REDACTED_PRIVATE_NOTE_REASON: &str =
+    "[Private staff note hidden for your role level]";
+
+pub(super) fn is_private_note_log_action(action: &str) -> bool {
+    matches!(action, "note" | "note_deleted")
+}
+
 /// Determine whether private staff notes on `target_uid` should be hidden from `staff`:
 /// non-admin moderators may not view private staff notes written about themselves or
-/// equal/higher-ranked staff members.
-fn should_hide_dossier_notes(
+/// equal/higher-ranked staff members. Fails closed (`true`) when the bot is offline (in any
+/// configured bot deployment), guild cache misses, or the target member is uncached.
+/// Admins and Guild/Bot Owners remain allowed.
+pub(super) fn should_hide_dossier_notes(
     state: &AppState,
     handle: Option<&crate::state::DiscordHandle>,
     gid: u64,
@@ -580,16 +597,21 @@ fn should_hide_dossier_notes(
         return true;
     }
     let Some(h) = handle else {
-        return false;
+        // Fail closed in any real deployment (DISCORD_BOT_TOKEN configured) when the bot is offline.
+        // Only headless API-only test harnesses without a bot token skip cache lookup.
+        return state.config.discord_bot_token.is_some();
     };
     let Some(guild) = h.cache.guild(GuildId::new(gid)) else {
-        return false;
+        return true;
     };
     if guild.owner_id.get() == staff_uid {
         return false;
     }
+    if target_uid == guild.owner_id.get() {
+        return true;
+    }
     let Some(target_member) = guild.members.get(&UserId::new(target_uid)) else {
-        return false;
+        return true;
     };
     if target_member.user.bot() {
         return false;
@@ -601,6 +623,57 @@ fn should_hide_dossier_notes(
         &state.config.bot_owner_ids,
     )
     .is_err()
+}
+
+pub(super) fn should_hide_private_note_for_opt_target(
+    state: &AppState,
+    handle: Option<&crate::state::DiscordHandle>,
+    gid: u64,
+    staff: &StaffSession,
+    staff_uid: u64,
+    target_uid: Option<u64>,
+) -> bool {
+    match target_uid {
+        Some(tid) => should_hide_dossier_notes(state, handle, gid, staff, staff_uid, tid),
+        None => {
+            if staff_uid == 0
+                || staff.capabilities.is_admin
+                || state.config.bot_owner_ids.contains(&staff_uid)
+            {
+                return false;
+            }
+            let is_guild_owner = handle.is_some_and(|h| {
+                h.cache
+                    .guild(GuildId::new(gid))
+                    .is_some_and(|g| g.owner_id.get() == staff_uid)
+            });
+            !is_guild_owner
+        }
+    }
+}
+
+pub(super) fn redact_private_note_mod_logs(
+    state: &AppState,
+    handle: Option<&crate::state::DiscordHandle>,
+    gid: u64,
+    staff: &StaffSession,
+    staff_uid: u64,
+    logs: &mut [ModerationLogDto],
+) {
+    for entry in logs.iter_mut() {
+        if !is_private_note_log_action(&entry.action) {
+            continue;
+        }
+        let target_uid = entry
+            .target_user_id
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&id| id > 0);
+        if should_hide_private_note_for_opt_target(state, handle, gid, staff, staff_uid, target_uid)
+        {
+            entry.reason = REDACTED_PRIVATE_NOTE_REASON.to_string();
+        }
+    }
 }
 
 /// Block self-note and equal/higher-hierarchy staff note mutations (except guild/bot owners).
@@ -720,7 +793,7 @@ pub async fn add_member_note(
         Some(uid_nz.get()),
         None,
         staff_uid,
-        &safe_text,
+        &format!("Staff note #{} added", row.id),
     )
     .await;
 
@@ -759,7 +832,7 @@ pub async fn delete_member_note(
         Some(uid_nz.get()),
         None,
         staff_uid,
-        &format!("Deleted staff note #{note_id} via dashboard (by {author_label}): {preserved}"),
+        &format!("Staff note #{note_id} deleted"),
     )
     .await;
 

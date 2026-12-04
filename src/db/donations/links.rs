@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 
 use super::crypto::{constant_time_eq_bytes, hash_donor_email, mask_email, normalize_email};
-use super::records::email_hash_has_qualifying_donation_exec;
+use super::records::{email_hash_has_qualifying_donation_exec, lock_donor_email_xact};
 use super::{DonationError, DonationResult};
 
 fn map_sqlx_unique_conflict(err: sqlx::Error, conflict_msg: &str) -> DonationError {
@@ -723,14 +723,9 @@ pub async fn revoke_links_for_refunded_email(
 ) -> DonationResult<Vec<(DonorMemberLinkRow, bool)>> {
     let mut tx = pool.begin().await?;
 
-    // Serialize concurrent refund/new-donation revocations for the same (guild_id, email_hash).
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtext('donor_refund:' || $1::text), hashtext($2))",
-    )
-    .bind(guild_id as i64)
-    .bind(donor_email_hash)
-    .execute(&mut *tx)
-    .await?;
+    // Serialize concurrent refund/new-donation operations for the same (guild_id, email_hash)
+    // using the exact same advisory lock key as `upsert_donation_record`.
+    lock_donor_email_xact(&mut tx, guild_id, donor_email_hash).await?;
 
     if email_hash_has_qualifying_donation_exec(&mut *tx, guild_id, donor_email_hash).await? {
         tx.commit().await?;

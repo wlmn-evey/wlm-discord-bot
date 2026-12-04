@@ -5,7 +5,7 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     Color, ComponentInteractionCollector, ComponentInteractionDataKind, CreateAllowedMentions,
     CreateComponent, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption,
-    GenericChannelId, GuildId, User,
+    GenericChannelId, GuildId, Member, User, UserId,
 };
 use tracing::warn;
 
@@ -17,11 +17,12 @@ use crate::bot::ui::{
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::db::moderation::ModerationLogFilter;
-use crate::serde_snowflake::{format_discord_timestamp, truncate_chars};
+use crate::serde_snowflake::{format_discord_timestamp, from_db_id, truncate_chars};
+use crate::state::AppState;
 
 use super::auth::{
-    cached_user_is_staff_moderator, is_staff_moderator, member_is_staff_moderator,
-    resolve_live_member,
+    cached_user_is_staff_moderator, can_actor_view_staff_notes_for, is_staff_moderator,
+    member_is_staff_moderator, resolve_live_member,
 };
 
 async fn autocomplete_modlog_actions<'a>(
@@ -111,19 +112,57 @@ struct ModLogsControls<'a> {
     next_id: &'a str,
 }
 
-async fn render_modlogs_card<'a>(
-    pool: &sqlx::PgPool,
+const REDACTED_MODLOG_NOTE_REASON: &str = "[Private staff note hidden for your role level]";
+
+fn can_actor_view_note_modlog(
+    cache: &serenity::Cache,
     guild_id: GuildId,
+    actor: Option<&Member>,
+    target_user_id: Option<i64>,
+    state: &AppState,
+) -> bool {
+    let Some(actor_member) = actor else {
+        return false;
+    };
+    if let Some(tid) = target_user_id.and_then(from_db_id) {
+        return can_actor_view_staff_notes_for(
+            cache,
+            guild_id,
+            actor_member,
+            UserId::new(tid.get()),
+            state,
+        );
+    }
+    if state
+        .config
+        .bot_owner_ids
+        .contains(&actor_member.user.id.get())
+    {
+        return true;
+    }
+    cache.guild(guild_id).is_some_and(|guild| {
+        guild.owner_id == actor_member.user.id
+            || guild.member_permissions(actor_member).administrator()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_modlogs_card<'a>(
+    cache: &serenity::Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    actor: Option<&Member>,
     q: &ModLogsQueryCtx,
     category: ModLogCategory,
     page: i64,
     controls: Option<ModLogsControls<'_>>,
 ) -> Result<(Vec<CreateComponent<'a>>, i64, i64), BotError> {
+    let pool = &state.pool;
     let per_page = 12i64;
     let disciplinary_only = matches!(category, ModLogCategory::Disciplinary);
     let db_cat = category.db_category();
 
-    let (_, total) = db::moderation::list_actions_filtered(
+    let (_, mut total) = db::moderation::list_actions_filtered(
         pool,
         guild_id.get(),
         &ModerationLogFilter {
@@ -162,34 +201,48 @@ async fn render_modlogs_card<'a>(
     )
     .await?;
 
-    let body = if rows.is_empty() {
+    let search_needle = q.search.as_deref().map(str::to_lowercase);
+    let mut rendered_lines = Vec::with_capacity(rows.len());
+    let mut hidden_search_hits = 0i64;
+    for r in &rows {
+        let is_note = matches!(r.action.as_str(), "note" | "note_deleted");
+        let hide_note =
+            is_note && !can_actor_view_note_modlog(cache, guild_id, actor, r.target_user_id, state);
+        if hide_note
+            && let Some(ref needle) = search_needle
+            && !r.action.to_lowercase().contains(needle)
+        {
+            hidden_search_hits += 1;
+            continue;
+        }
+        let ts = format_discord_timestamp(&r.created_at);
+        let target = match (r.target_user_id, r.channel_id) {
+            (Some(uid), _) => format!(" <@{uid}>"),
+            (None, Some(cid)) => format!(" <#{cid}>"),
+            _ => String::new(),
+        };
+        let mod_actor = super::auth::format_moderator_mention(r.moderator_id);
+        let void_badge = if r.voided_at.is_some() {
+            " `[VOIDED]`"
+        } else {
+            ""
+        };
+        let reason_display = if hide_note {
+            REDACTED_MODLOG_NOTE_REASON.to_string()
+        } else {
+            truncate_chars(&r.reason, 115)
+        };
+        rendered_lines.push(format!(
+            "**#{}** **`{}`**{void_badge}{target} · by {mod_actor} ({ts}): {reason_display}",
+            r.id, r.action,
+        ));
+    }
+    total = (total - hidden_search_hits).max(0);
+
+    let body = if rendered_lines.is_empty() {
         "No matching moderation logs found.".to_string()
     } else {
-        let joined = rows
-            .iter()
-            .map(|r| {
-                let ts = format_discord_timestamp(&r.created_at);
-                let target = match (r.target_user_id, r.channel_id) {
-                    (Some(uid), _) => format!(" <@{uid}>"),
-                    (None, Some(cid)) => format!(" <#{cid}>"),
-                    _ => String::new(),
-                };
-                let actor = super::auth::format_moderator_mention(r.moderator_id);
-                let void_badge = if r.voided_at.is_some() {
-                    " `[VOIDED]`"
-                } else {
-                    ""
-                };
-                format!(
-                    "**#{}** **`{}`**{void_badge}{target} · by {actor} ({ts}): {}",
-                    r.id,
-                    r.action,
-                    truncate_chars(&r.reason, 115)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        safe_v2_text(&joined, 3_300)
+        safe_v2_text(&rendered_lines.join("\n"), 3_300)
     };
 
     let mut chips = Vec::new();
@@ -353,9 +406,13 @@ pub async fn modlogs(
     };
 
     let state = ctx.data();
+    let caller_id = ctx.author().id;
+    let initial_actor = resolve_live_member(ctx, guild_id, caller_id, None).await;
     let (components, mut current_page, mut total_pages) = render_modlogs_card(
-        &state.pool,
+        ctx.cache(),
+        &state,
         guild_id,
+        initial_actor.as_ref(),
         &q,
         category,
         page.unwrap_or(1).clamp(1, 100),
@@ -365,7 +422,6 @@ pub async fn modlogs(
 
     send_v2_deferred(ctx, components, CreateAllowedMentions::new()).await?;
 
-    let caller_id = ctx.author().id;
     let ids = [cat_id.clone(), prev_id.clone(), next_id.clone()];
     let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
         .filter(move |i| ids.iter().any(|id| id == i.data.custom_id.as_str()))
@@ -391,13 +447,12 @@ pub async fn modlogs(
             continue;
         }
         let gcfg = state.guild_config(guild_id.get()).await;
-        let still_mod = comp.guild_id == Some(guild_id)
-            && resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref())
-                .await
-                .is_some_and(|m| {
-                    member_is_staff_moderator(ctx.cache(), guild_id, &m, &state, &gcfg)
-                });
-        if !still_mod {
+        let live_actor =
+            resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
+        let Some(actor) = live_actor
+            .filter(|_| comp.guild_id == Some(guild_id))
+            .filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
+        else {
             spawn_ephemeral_click_notice(
                 ctx.serenity_context().http.clone(),
                 comp,
@@ -405,7 +460,7 @@ pub async fn modlogs(
             );
             revoked = true;
             break;
-        }
+        };
         let cid = comp.data.custom_id.as_str();
         if cid == cat_id {
             if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
@@ -422,8 +477,10 @@ pub async fn modlogs(
             current_page = (current_page + 1).min(total_pages);
         }
         match render_modlogs_card(
-            &state.pool,
+            ctx.cache(),
+            &state,
             guild_id,
+            Some(&actor),
             &q,
             category,
             current_page,
@@ -453,6 +510,10 @@ pub async fn modlogs(
     let still_mod_on_exit = !revoked
         && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state, &exit_gcfg);
 
+    let exit_actor = ctx
+        .cache()
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&caller_id).cloned());
     if !still_mod_on_exit {
         edit_v2_deferred(
             ctx,
@@ -460,8 +521,17 @@ pub async fn modlogs(
             CreateAllowedMentions::new(),
         )
         .await;
-    } else if let Ok((final_card, _, _)) =
-        render_modlogs_card(&state.pool, guild_id, &q, category, current_page, None).await
+    } else if let Ok((final_card, _, _)) = render_modlogs_card(
+        ctx.cache(),
+        &state,
+        guild_id,
+        exit_actor.as_ref(),
+        &q,
+        category,
+        current_page,
+        None,
+    )
+    .await
     {
         edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     }

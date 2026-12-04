@@ -89,7 +89,7 @@ function MemberFilterBar({
             onChange={(e) => onSearchChange(e.target.value)}
             aria-label="Search server members"
             placeholder="Search by display name, @username, nickname, ID, or role..."
-            className="w-full pl-9 pr-8 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500"
+            className="w-full pl-9 pr-8 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
           />
           {search && (
             <button
@@ -176,7 +176,7 @@ function MemberFilterBar({
               onClick={() => onStatusChange(chip.id)}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition ${
                 active
-                  ? 'bg-indigo-600 text-white border-indigo-500 shadow-xs'
+                  ? 'bg-indigo-600 text-on-accent border-indigo-500 shadow-xs'
                   : 'bg-gray-900/80 text-gray-300 border-gray-700 hover:border-gray-500 hover:text-white'
               }`}
             >
@@ -184,7 +184,7 @@ function MemberFilterBar({
               {chip.count !== undefined && chip.count !== null && (
                 <span
                   className={`px-1.5 py-0.2 rounded-full text-[10px] tabular-nums ${
-                    active ? 'bg-indigo-500/80 text-white' : 'bg-gray-800 text-gray-400'
+                    active ? 'bg-indigo-500/80 text-on-accent' : 'bg-gray-800 text-gray-400'
                   }`}
                 >
                   {formatNumber(chip.count)}

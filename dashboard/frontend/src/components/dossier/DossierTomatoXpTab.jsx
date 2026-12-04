@@ -190,7 +190,6 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
       setXpReason('');
       setConfirmResetXp(false);
       onSuccess?.();
-      loadXpDetail();
     } catch (err) {
       toast.error(err.message);
     } finally {

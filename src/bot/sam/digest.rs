@@ -20,6 +20,8 @@ use crate::state::AppState;
 use super::is_admin_or_owner;
 
 const JOB_WEEKLY_SAM_DIGEST: &str = "weekly_sam_digest";
+/// 7 days (168h) minus 6h slack so daily SAM runs triggered slightly earlier never cause 8-day drift.
+pub const WEEKLY_SAM_DIGEST_INTERVAL_HOURS: i64 = 162;
 
 #[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
 pub enum SamDigestCadence {
@@ -224,9 +226,17 @@ pub(super) async fn maybe_post_scheduled_sam_digest(
     if reports.is_empty() {
         return;
     }
-    let Ok(Some(settings)) = db::settings::get_guild_settings(&state.pool, guild_id.get()).await
-    else {
-        return;
+    let settings = match db::settings::get_guild_settings(&state.pool, guild_id.get()).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return,
+        Err(err) => {
+            warn!(
+                guild_id = guild_id.get(),
+                error = %err,
+                "Failed to load guild settings for scheduled SAM digest; skipping"
+            );
+            return;
+        }
     };
     let cadence = settings.sam_digest_cadence_str();
     if cadence == "off" {
@@ -261,7 +271,7 @@ pub(super) async fn maybe_post_scheduled_sam_digest(
             &state.pool,
             guild_id.get(),
             JOB_WEEKLY_SAM_DIGEST,
-            ChronoDuration::days(7),
+            ChronoDuration::hours(WEEKLY_SAM_DIGEST_INTERVAL_HOURS),
         )
         .await
         .unwrap_or(false)
@@ -472,4 +482,14 @@ pub async fn sam_digest(
     let card = vec![container(Color::TEAL, children)];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weekly_digest_interval_uses_162h_slack_to_prevent_8_day_drift() {
+        assert_eq!(WEEKLY_SAM_DIGEST_INTERVAL_HOURS, 162);
+    }
 }

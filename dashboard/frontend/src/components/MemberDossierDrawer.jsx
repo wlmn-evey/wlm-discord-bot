@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
@@ -17,6 +17,7 @@ import TimeDisplay from './TimeDisplay';
 import ConfirmDialog from './ConfirmDialog';
 import { SkeletonLine } from './Skeleton';
 import { useModalEscape } from './modalStack';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { DossierRolesTab } from './dossier/DossierRolesTab';
 import { DossierTomatoXpTab } from './dossier/DossierTomatoXpTab';
 import { DossierModerationTab } from './dossier/DossierModerationTab';
@@ -46,6 +47,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
   const [deleteNoteTarget, setDeleteNoteTarget] = useState(null);
   const [deletingNote, setDeletingNote] = useState(false);
   const [resolvingWarnId, setResolvingWarnId] = useState(null);
+  const drawerRef = useRef(null);
 
   const canModerate = Boolean(
     user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
@@ -96,6 +98,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
   }, [target?.userId, canModerate, loadDossier]);
 
   const isOpen = Boolean(target && canModerate);
+  useFocusTrap(drawerRef, isOpen);
   useModalEscape(isOpen, closeDossier, false);
 
   const displayName =
@@ -185,11 +188,13 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
               aria-hidden="true"
             />
             <motion.div
+              ref={drawerRef}
+              tabIndex={-1}
               initial={{ x: '100%' }}
               animate={{ x: 0 }}
               exit={{ x: '100%' }}
               transition={DRAWER_SPRING}
-              className="relative z-10 w-full max-w-xl bg-card border-l border-line shadow-2xl h-full flex flex-col overflow-hidden"
+              className="relative z-10 w-full max-w-xl bg-card border-l border-line shadow-2xl h-full flex flex-col overflow-hidden focus:outline-none"
             >
               {/* Header */}
               <div className="px-6 pt-4 pb-3.5 bg-rail border-b border-line space-y-3.5">

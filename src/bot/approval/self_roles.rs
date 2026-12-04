@@ -1,12 +1,14 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
+use ::serenity::small_fixed_array::FixedString;
 use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, ChannelId, ChannelType, Color, ComponentInteraction, ComponentInteractionDataKind,
     CreateAllowedMentions, CreateButton, CreateComponent, CreateSelectMenu, CreateSelectMenuKind,
-    CreateSelectMenuOption, EditInteractionResponse, Guild, GuildChannel, GuildId,
-    GuildMemberFlags, Interaction, Member, MessageFlags, Permissions, Role, RoleId, UserId,
+    CreateSelectMenuOption, EditInteractionResponse, EmojiId, Guild, GuildChannel, GuildId,
+    GuildMemberFlags, Interaction, Member, MessageFlags, Permissions, ReactionType, Role, RoleId,
+    UserId,
 };
 use tracing::{info, warn};
 
@@ -277,8 +279,29 @@ pub async fn post_roles_panel(
     Ok(())
 }
 
+/// Parse a stored emoji string into a valid Discord `ReactionType`, supporting both standard
+/// Unicode emojis and Discord custom emojis (`<:name:id>` / `<a:name:id>`). Returns `None` for
+/// invalid text/shortcodes so select menu payloads never trigger Discord HTTP 400 (`50035`).
+pub fn parse_discord_emoji(raw: &str) -> Option<ReactionType> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((animated, name, id)) = crate::db::onboarding::parse_custom_emoji_parts(trimmed) {
+        return Some(ReactionType::Custom {
+            animated,
+            id: EmojiId::new(id),
+            name: Some(FixedString::from_str_trunc(name)),
+        });
+    }
+    if crate::db::onboarding::is_valid_unicode_emoji(trimmed) {
+        return Some(unicode_emoji(trimmed));
+    }
+    None
+}
+
 /// Build the personalized ephemeral self-role picker for a specific member.
-fn render_member_roles_picker<'a>(
+pub fn render_member_roles_picker<'a>(
     guild_id: u64,
     guild_name: &str,
     groups: &[SelfRoleGroupWithOptions],
@@ -345,8 +368,8 @@ fn render_member_roles_picker<'a>(
                 if !opt.description.is_empty() {
                     item = item.description(truncate_chars(&opt.description, 95));
                 }
-                if let Some(ref em) = opt.emoji {
-                    item = item.emoji(unicode_emoji(em));
+                if let Some(emoji) = opt.emoji.as_deref().and_then(parse_discord_emoji) {
+                    item = item.emoji(emoji);
                 }
                 item
             })
@@ -729,6 +752,18 @@ pub async fn handle_self_roles_interaction(
                 .await;
                 return true;
             };
+            if !group_data.group.is_enabled {
+                edit_comp_v2(
+                    &ctx.http,
+                    comp,
+                    vec![container(
+                        Color::GOLD,
+                        vec![text("### ⚠️ Role Group Disabled\nThat role group is currently disabled. Run `/roles` to see active role groups.")],
+                    )],
+                )
+                .await;
+                return true;
+            }
 
             let (supporter_role_id, splatted_role_id) =
                 resolve_reserved_extra_roles(state, gid).await;

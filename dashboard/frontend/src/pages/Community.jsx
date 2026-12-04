@@ -299,7 +299,7 @@ function Community({ user }) {
           <button
             type="button"
             onClick={() => loadStats(false)}
-            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
           >
             Try Again
           </button>

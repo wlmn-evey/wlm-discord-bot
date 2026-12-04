@@ -37,6 +37,10 @@ impl From<sqlx::Error> for NetworkError {
     fn from(err: sqlx::Error) -> Self {
         if let sqlx::Error::Database(ref db_err) = err
             && db_err.code().as_deref() == Some("23505")
+            && db_err.constraint().is_some_and(|c| {
+                c == "community_networks_slug_key"
+                    || (c.contains("community_networks") && c.contains("slug"))
+            })
         {
             return Self::Conflict(
                 "A Community Network with that slug already exists.".to_string(),
@@ -90,6 +94,10 @@ pub struct UpdateNetworkInput {
     /// disabling `share_tomato_economy`. Defaults to the network's primary guild (or lowest active guild).
     #[serde(default)]
     pub tomato_destination_guild_id: Option<String>,
+    /// When enabling `share_tomato_economy` (`false -> true`), atomically merge each attached
+    /// guild's standalone Tomato economy into `net:<id>`. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub merge_guild_tomato_economies: bool,
 }
 
 fn default_true() -> bool {
@@ -451,12 +459,19 @@ pub async fn update_network(
         clear_active_privacy_preferences_in_tx(&mut tx, &net_scope).await?;
     }
 
-    // Move shared Tomato economy into a destination guild when turning off `share_tomato_economy`.
+    // Synchronize Tomato economy across `share_tomato_economy` transitions.
     if existing.share_tomato_economy
         && !input.share_tomato_economy
         && let Some(dest_gid) = pick_tomato_destination_guild(&network_guilds, explicit_dest)?
     {
         merge_tomato_scopes_in_tx(&mut tx, &net_scope, &guild_scope_key(dest_gid)).await?;
+    } else if !existing.share_tomato_economy
+        && input.share_tomato_economy
+        && input.merge_guild_tomato_economies
+    {
+        for &gid in &network_guilds {
+            merge_tomato_scopes_in_tx(&mut tx, &guild_scope_key(gid), &net_scope).await?;
+        }
     }
 
     let row: CommunityNetworkRow = sqlx::query_as(

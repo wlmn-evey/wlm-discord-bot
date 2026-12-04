@@ -27,21 +27,10 @@ async fn query_json_array_with_bind(
     bind: ExportBind<'_>,
     section_name: &str,
     warnings: &mut Vec<String>,
-) -> serde_json::Value {
-    if let Err(err) = sqlx::query("SAVEPOINT sp_privacy_export")
+) -> PrivacyResult<serde_json::Value> {
+    sqlx::query("SAVEPOINT sp_privacy_export")
         .execute(&mut **tx)
-        .await
-    {
-        error!(
-            section = section_name,
-            error = %err,
-            "Failed to create savepoint for privacy export section"
-        );
-        warnings.push(format!(
-            "Section `{section_name}` could not be read due to a temporary server error."
-        ));
-        return serde_json::Value::Array(vec![]);
-    }
+        .await?;
 
     let res = match bind {
         ExportBind::GuildIds(gids) => {
@@ -68,11 +57,11 @@ async fn query_json_array_with_bind(
 
     match res {
         Ok(raw) => {
-            let _ = sqlx::query("RELEASE SAVEPOINT sp_privacy_export")
+            sqlx::query("RELEASE SAVEPOINT sp_privacy_export")
                 .execute(&mut **tx)
-                .await;
+                .await?;
             match serde_json::from_str(&raw) {
-                Ok(val) => val,
+                Ok(val) => Ok(val),
                 Err(err) => {
                     error!(
                         section = section_name,
@@ -82,17 +71,17 @@ async fn query_json_array_with_bind(
                     warnings.push(format!(
                         "Section `{section_name}` could not be formatted due to an internal error."
                     ));
-                    serde_json::Value::Array(vec![])
+                    Ok(serde_json::Value::Array(vec![]))
                 }
             }
         }
         Err(err) => {
-            let _ = sqlx::query("ROLLBACK TO SAVEPOINT sp_privacy_export")
+            sqlx::query("ROLLBACK TO SAVEPOINT sp_privacy_export")
                 .execute(&mut **tx)
-                .await;
-            let _ = sqlx::query("RELEASE SAVEPOINT sp_privacy_export")
+                .await?;
+            sqlx::query("RELEASE SAVEPOINT sp_privacy_export")
                 .execute(&mut **tx)
-                .await;
+                .await?;
             error!(
                 section = section_name,
                 error = %err,
@@ -101,7 +90,7 @@ async fn query_json_array_with_bind(
             warnings.push(format!(
                 "Section `{section_name}` could not be read due to a temporary server error."
             ));
-            serde_json::Value::Array(vec![])
+            Ok(serde_json::Value::Array(vec![]))
         }
     }
 }
@@ -553,7 +542,8 @@ pub async fn export_member_data_scoped(
             Some(gids) => (sql_guilds, ExportBind::GuildIds(gids)),
             None => (sql_all, ExportBind::None),
         };
-        let value = query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await;
+        let value =
+            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
         sections.insert(name.to_string(), value);
     }
 
@@ -571,6 +561,42 @@ pub async fn export_member_data_scoped(
                 SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
                        linked_at, verified_at, revoked_at, revocation_reason, updated_at
                 FROM donor_member_links WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY updated_at DESC
+            ) t",
+        ),
+        (
+            "donation_records",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT d.id, d.guild_id::text AS guild_id, d.provider, d.external_transaction_id,
+                       d.masked_email, d.amount_cents, d.refunded_cents, d.currency, d.status,
+                       d.is_recurring, d.campaign_code, d.donated_at, d.refunded_at, d.source,
+                       d.created_at, d.updated_at
+                FROM donation_records d
+                WHERE d.donor_email_hash IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM donor_member_links l
+                      WHERE l.member_id = $1
+                        AND l.guild_id = d.guild_id
+                        AND l.donor_email_hash = d.donor_email_hash
+                        AND l.status = 'verified'
+                  )
+                ORDER BY d.donated_at DESC, d.id DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT d.id, d.guild_id::text AS guild_id, d.provider, d.external_transaction_id,
+                       d.masked_email, d.amount_cents, d.refunded_cents, d.currency, d.status,
+                       d.is_recurring, d.campaign_code, d.donated_at, d.refunded_at, d.source,
+                       d.created_at, d.updated_at
+                FROM donation_records d
+                WHERE d.guild_id = ANY($2)
+                  AND d.donor_email_hash IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM donor_member_links l
+                      WHERE l.member_id = $1
+                        AND l.guild_id = d.guild_id
+                        AND l.donor_email_hash = d.donor_email_hash
+                        AND l.status = 'verified'
+                  )
+                ORDER BY d.donated_at DESC, d.id DESC
             ) t",
         ),
         (
@@ -604,7 +630,8 @@ pub async fn export_member_data_scoped(
             Some(gids) => (sql_guilds, ExportBind::GuildIds(gids)),
             None => (sql_all, ExportBind::None),
         };
-        let value = query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await;
+        let value =
+            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
         sections.insert(name.to_string(), value);
     }
 
@@ -667,7 +694,8 @@ pub async fn export_member_data_scoped(
             Some(keys) => (sql_scoped, ExportBind::ScopeKeys(keys)),
             None => (sql_all, ExportBind::None),
         };
-        let value = query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await;
+        let value =
+            query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await?;
         sections.insert(name.to_string(), value);
     }
 

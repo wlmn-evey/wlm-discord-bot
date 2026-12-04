@@ -67,6 +67,8 @@ function ToastItem({ item, onDismiss }) {
     return () => window.clearTimeout(timerRef.current);
   }, [startTimer]);
 
+  const isError = item.type === 'error';
+
   return (
     <motion.div
       layout
@@ -74,7 +76,9 @@ function ToastItem({ item, onDismiss }) {
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, x: 24, scale: 0.96 }}
       transition={TOAST_SPRING}
-      role="status"
+      role={isError ? 'alert' : 'status'}
+      aria-live={isError ? 'assertive' : 'polite'}
+      aria-atomic="true"
       onMouseEnter={pauseTimer}
       onMouseLeave={startTimer}
       onFocus={pauseTimer}
@@ -148,8 +152,8 @@ export function ToastProvider({ children }) {
     <ToastContext.Provider value={value}>
       {children}
       <div
-        aria-live="polite"
-        aria-atomic="false"
+        role="region"
+        aria-label="Notifications"
         className="fixed bottom-4 right-4 z-[70] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
       >
         <AnimatePresence mode="popLayout" initial={false}>

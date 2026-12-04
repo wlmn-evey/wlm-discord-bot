@@ -1,7 +1,8 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useId, useRef } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ExclamationTriangleIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { useModalEscape } from './modalStack';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 const MODAL_SPRING = { type: 'spring', stiffness: 480, damping: 35, mass: 0.75 };
 
@@ -21,17 +22,7 @@ function ConfirmDialog({
   const dialogRef = useRef(null);
   const titleId = useId();
 
-  useEffect(() => {
-    if (!open) return undefined;
-    const prevFocus = document.activeElement;
-    dialogRef.current?.focus();
-    return () => {
-      if (prevFocus && typeof prevFocus.focus === 'function') {
-        prevFocus.focus();
-      }
-    };
-  }, [open]);
-
+  useFocusTrap(dialogRef, open);
   useModalEscape(open, onCancel, busy);
 
   const confirmClasses =

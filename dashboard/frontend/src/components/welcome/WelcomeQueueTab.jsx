@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowUturnLeftIcon,
   CheckCircleIcon,
@@ -13,6 +13,7 @@ import { useGuilds } from '../../context/GuildContext';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
 import { useModalEscape } from '../modalStack';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
 import TimeDisplay from '../TimeDisplay';
 
 const STATUS_BADGE = {
@@ -56,6 +57,7 @@ export default function WelcomeQueueTab({
   const [noteDraft, setNoteDraft] = useState('');
   const [escalateTarget, setEscalateTarget] = useState(null);
   const [escalateReason, setEscalateReason] = useState('');
+  const escalateModalRef = useRef(null);
 
   const escalateBusy = Boolean(escalateTarget && busyUserId === escalateTarget.user_id);
   const closeEscalateModal = () => {
@@ -63,6 +65,7 @@ export default function WelcomeQueueTab({
     setEscalateTarget(null);
     setEscalateReason('');
   };
+  useFocusTrap(escalateModalRef, Boolean(escalateTarget));
   useModalEscape(Boolean(escalateTarget), closeEscalateModal, escalateBusy);
 
   const myUserId = user?.user_id || '';
@@ -452,7 +455,7 @@ export default function WelcomeQueueTab({
                       value={noteDraft}
                       onChange={(e) => setNoteDraft(e.target.value)}
                       placeholder="e.g. Welcomed in #introductions, interested in astronomy and cooking..."
-                      className="w-full rounded-xl bg-card border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                      className="w-full rounded-xl bg-card border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
                     />
                     <div className="flex items-center justify-end gap-2">
                       <button
@@ -492,8 +495,10 @@ export default function WelcomeQueueTab({
           }}
         >
           <form
+            ref={escalateModalRef}
+            tabIndex={-1}
             onSubmit={handleConfirmEscalate}
-            className="wlm-popover w-full max-w-md rounded-2xl p-6 space-y-4"
+            className="wlm-popover w-full max-w-md rounded-2xl p-6 space-y-4 focus:outline-none"
           >
             <div>
               <h3 id="escalate-modal-title" className="font-display text-base font-bold text-ink">
@@ -516,7 +521,7 @@ export default function WelcomeQueueTab({
                 value={escalateReason}
                 onChange={(e) => setEscalateReason(e.target.value)}
                 placeholder="Describe what happened or what support this newcomer needs..."
-                className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent"
+                className="w-full rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
               />
             </div>
             <div className="flex items-center justify-end gap-2">

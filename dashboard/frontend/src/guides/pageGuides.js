@@ -237,7 +237,7 @@ export const PAGE_GUIDES = {
       'Switch the Server XP Leaderboard between All Time, Last 7 Days, and Last 30 Days, or export the current view as a formula-safe CSV spreadsheet.',
       'Audit every Message, Voice, Reaction, Admin, and System XP change in the append-only XP Audit Ledger (and inside every Member Dossier).',
       'Admins can configure Message, Voice, and Reaction XP rates, per-source UTC daily caps, excluded roles, per-role XP multipliers (highest matching role wins), and two-step seasonal guild resets.',
-      'Switch between all 8 Tomato Game leaderboards, including Coins, Perfect Catches, Hit Streaks, and Duel Wins.',
+      'Switch between all 11 Tomato Game leaderboards, including Coins, Perfect Catches, Hit Streaks, and Duel Wins.',
     ],
     safetyNotes: [
       'The XP ledger is append-only at the database level; only GDPR erasure and 90+ day retention sweeps can purge historical rows.',
@@ -312,7 +312,7 @@ export const PAGE_GUIDES = {
     ],
     discordCommands: [
       { cmd: '/privacy info', desc: 'Shows members what data is stored, their choices, and their rights' },
-      { cmd: '/privacy opt-out | opt-in', desc: 'Lets members pause or resume XP, Tomato Game, or Q&A collection' },
+      { cmd: '/privacy opt-out | opt-in', desc: 'Lets members pause or resume XP, Tomato Game, Q&A, birthday_announcements, or checkin_dms opt-outs' },
       { cmd: '/privacy consent | revoke-consent', desc: 'Lets members manage optional feature consents' },
     ],
   },

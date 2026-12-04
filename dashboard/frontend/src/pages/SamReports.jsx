@@ -79,8 +79,15 @@ function SamReports({ user }) {
   // and fresh results appear without requiring a manual page refresh.
   useEffect(() => {
     if (!data?.appraisal_in_progress) return undefined;
-    const timer = window.setInterval(() => {
-      loadReports(true, true);
+    let inFlight = false;
+    const timer = window.setInterval(async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      try {
+        await loadReports(true, true);
+      } finally {
+        inFlight = false;
+      }
     }, 5_000);
     return () => window.clearInterval(timer);
   }, [data?.appraisal_in_progress, loadReports]);
@@ -195,7 +202,7 @@ function SamReports({ user }) {
           <button
             type="button"
             onClick={() => loadReports(false)}
-            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
           >
             Try Again
           </button>
@@ -306,7 +313,18 @@ function SamReports({ user }) {
                         className="hover:bg-gray-700/40 cursor-pointer transition"
                       >
                         <td className="py-3 px-4">
-                          <p className="font-semibold text-white">#{r.channel_name}</p>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedReport(r);
+                            }}
+                            className="text-left group"
+                          >
+                            <span className="block font-semibold text-white group-hover:text-teal-300 group-hover:underline">
+                              #{r.channel_name}
+                            </span>
+                          </button>
                           <p className="text-xs text-gray-400">{r.category_name || 'Uncategorized'}</p>
                         </td>
                         <td className="py-3 px-4 whitespace-nowrap">
@@ -345,6 +363,7 @@ function SamReports({ user }) {
                         <td className="py-3 px-4 text-right">
                           <button
                             type="button"
+                            aria-label={`Inspect channel #${r.channel_name}`}
                             onClick={(e) => {
                               e.stopPropagation();
                               setSelectedReport(r);

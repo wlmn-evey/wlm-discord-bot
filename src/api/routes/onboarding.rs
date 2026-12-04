@@ -90,26 +90,34 @@ async fn validate_role_for_self_assignment(
         ));
     }
 
-    if let Some(handle) = state.discord_handle().await {
-        let bot_id = handle.cache.current_user().id;
-        if let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) {
-            let Some(role) = guild.roles.get(&RoleId::new(role_id)) else {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "That Discord role does not exist in this server.",
-                ));
-            };
-            validate_self_assignable_role_in_guild(
-                &guild,
-                bot_id,
-                role,
-                &gcfg,
-                supporter_role_id,
-                splatted_role_id,
-            )
-            .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
-        }
-    }
+    let Some(handle) = state.discord_handle().await else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Discord bot is currently offline; reconnect the bot before validating self-assignable roles.",
+        ));
+    };
+    let bot_id = handle.cache.current_user().id;
+    let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server role cache is not ready yet. Try again in a moment.",
+        ));
+    };
+    let Some(role) = guild.roles.get(&RoleId::new(role_id)) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "That Discord role does not exist in this server.",
+        ));
+    };
+    validate_self_assignable_role_in_guild(
+        &guild,
+        bot_id,
+        role,
+        &gcfg,
+        supporter_role_id,
+        splatted_role_id,
+    )
+    .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
     Ok(())
 }
 
@@ -971,6 +979,7 @@ pub async fn get_welcome_queue_api(
             "mine" | "claimed_by_me" => {
                 viewer_uid.is_some()
                     && item.claimed_by.as_deref() == viewer_uid.map(|u| u.to_string()).as_deref()
+                    && matches!(item.status.as_str(), "claimed" | "escalated")
             }
             "engaged" => item.status == "engaged",
             "escalated" => item.status == "escalated",
@@ -1279,7 +1288,7 @@ pub async fn update_checkin_settings_api(
             "Falling-Off report channel",
             AllowedChannelKinds::TextOrNews,
             false,
-            false,
+            true,
         )
         .await?;
     }

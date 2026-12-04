@@ -283,6 +283,24 @@ pub async fn update_xp_settings_api(
 
     let clean_excluded_roles =
         validate_snowflake_vec(&payload.excluded_role_ids, "excluded_role_ids")?;
+    let prev_excluded: HashSet<u64> = db::xp_ledger::get_xp_settings(&state.pool, gid)
+        .await
+        .map(|s| s.excluded_roles())
+        .unwrap_or_default();
+    for raw_id in &clean_excluded_roles {
+        if let Ok(rid) = raw_id.parse::<u64>() {
+            if rid == gid {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "XP excluded roles cannot include the @everyone role.",
+                ));
+            }
+            if !prev_excluded.contains(&rid) {
+                super::config::validate_guild_role_strict(&state, gid, rid, "XP excluded role")
+                    .await?;
+            }
+        }
+    }
 
     let input = UpdateXpSettingsInput {
         message_xp_enabled: payload.message_xp_enabled,
@@ -358,6 +376,8 @@ pub async fn upsert_xp_multiplier_api(
             "Cannot set an XP multiplier on the @everyone role.",
         ));
     }
+    super::config::validate_guild_role_strict(&state, gid, role_nz.get(), "XP multiplier role")
+        .await?;
 
     let saved =
         db::xp_ledger::upsert_role_multiplier(&state.pool, gid, role_nz.get(), payload.multiplier)
