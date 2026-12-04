@@ -152,8 +152,8 @@ export function ToastProvider({ children }) {
     <ToastContext.Provider value={value}>
       {children}
       <div
-        aria-live="polite"
-        aria-atomic="false"
+        role="region"
+        aria-label="Notifications"
         className="fixed bottom-4 right-4 z-[70] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
       >
         <AnimatePresence mode="popLayout" initial={false}>
