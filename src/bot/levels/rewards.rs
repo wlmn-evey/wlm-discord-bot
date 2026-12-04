@@ -1,15 +1,131 @@
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, GuildId, Role, RoleId, UserId};
+use serenity::{Color, CreateAllowedMentions, Guild, GuildId, Permissions, Role, RoleId, UserId};
 use tracing::{info, warn};
 
 use crate::bot::moderation::{ModLogCard, invoker_display_name, send_mod_log_v2};
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
 use crate::bot::{BotContext, BotError};
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 use super::admin::is_admin_or_owner;
+
+/// Discord permissions that must never be granted automatically via XP level milestone rewards.
+fn dangerous_level_reward_permissions() -> Permissions {
+    Permissions::ADMINISTRATOR
+        | Permissions::MANAGE_GUILD
+        | Permissions::MANAGE_ROLES
+        | Permissions::MANAGE_CHANNELS
+        | Permissions::KICK_MEMBERS
+        | Permissions::BAN_MEMBERS
+        | Permissions::MODERATE_MEMBERS
+        | Permissions::MANAGE_WEBHOOKS
+        | Permissions::MANAGE_MESSAGES
+        | Permissions::MENTION_EVERYONE
+}
+
+async fn resolve_guild_supporter_role_id(
+    state: &AppState,
+    guild_id: u64,
+    gcfg: &ResolvedGuildConfig,
+) -> Option<u64> {
+    let fallback = gcfg
+        .is_primary
+        .then_some(state.config.supporter_role_id)
+        .flatten();
+    db::donations::get_settings(
+        &state.pool,
+        guild_id,
+        &state.config.givebutter_donation_url,
+        fallback,
+    )
+    .await
+    .ok()
+    .and_then(|s| s.supporter_role_id)
+    .and_then(from_db_id)
+    .map(|nz| nz.get())
+    .or(fallback)
+}
+
+/// Pure, unit-testable validator for candidate XP level reward roles.
+/// Rejects `@everyone`, managed/integration roles, configured staff/onboarding system roles,
+/// the Supporter role, the Tomato Splatted role, any role carrying dangerous permissions, and
+/// any role at or above the bot's highest role.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_level_reward_role_attrs(
+    guild_id: u64,
+    role_id: u64,
+    managed: bool,
+    permissions: Permissions,
+    role_position: i16,
+    bot_top_rank: Option<(i16, std::cmp::Reverse<u64>)>,
+    gcfg: &ResolvedGuildConfig,
+    supporter_role_id: Option<u64>,
+) -> Result<(), &'static str> {
+    if role_id == guild_id || managed {
+        return Err("Pick a regular server role (not `@everyone` or an integration role).");
+    }
+    if gcfg.is_system_role(role_id) {
+        return Err(
+            "Staff and onboarding system roles cannot be configured as automatic XP level rewards.",
+        );
+    }
+    if supporter_role_id == Some(role_id) {
+        return Err(
+            "The Givebutter Supporter role cannot be configured as an automatic XP level reward.",
+        );
+    }
+    if gcfg.tomato_splatted_role_id == Some(role_id) {
+        return Err(
+            "The cosmetic Tomato Splatted role cannot be configured as an automatic XP level reward.",
+        );
+    }
+    if permissions.intersects(dangerous_level_reward_permissions()) {
+        return Err(
+            "For safety, XP level reward roles cannot have administrative, moderation, or server/channel/message management permissions.",
+        );
+    }
+    let Some(bot_top) = bot_top_rank else {
+        return Err("My highest role needs to sit above that role so I can assign it.");
+    };
+    let target_rank = (role_position, std::cmp::Reverse(role_id));
+    if bot_top <= target_rank {
+        return Err("My highest role needs to sit above that role so I can assign it.");
+    }
+    Ok(())
+}
+
+fn validate_level_reward_role_in_guild(
+    guild: &Guild,
+    bot_id: UserId,
+    role: &Role,
+    gcfg: &ResolvedGuildConfig,
+    supporter_role_id: Option<u64>,
+) -> Result<(), &'static str> {
+    let bot_top_rank = guild.members.get(&bot_id).and_then(|bm| {
+        bm.roles
+            .iter()
+            .filter_map(|r| {
+                guild
+                    .roles
+                    .get(r)
+                    .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
+            })
+            .max()
+    });
+    validate_level_reward_role_attrs(
+        guild.id.get(),
+        role.id.get(),
+        role.managed(),
+        role.permissions,
+        role.position,
+        bot_top_rank,
+        gcfg,
+        supporter_role_id,
+    )
+}
 
 /// Format an integer with ASCII thousand separators (e.g., `12450` -> `"12,450"`).
 pub fn format_with_commas(n: i64) -> String {
@@ -129,6 +245,8 @@ pub(crate) async fn grant_level_rewards_with_handles(
     };
 
     let bot_id = cache.current_user().id;
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let supporter_role_id = resolve_guild_supporter_role_id(state, guild_id.get(), &gcfg).await;
     let game_restricted = state
         .is_privacy_restricted(guild_id.get(), user_id.get(), "game_participation")
         .await;
@@ -143,32 +261,24 @@ pub(crate) async fn grant_level_rewards_with_handles(
         let mut parts = Vec::new();
         if let Some(role_nz) = from_db_id(reward.role_id) {
             let role_id = RoleId::new(role_nz.get());
-            let role_assignable = cache.guild(guild_id).is_some_and(|guild| {
-                let Some(role) = guild.roles.get(&role_id) else {
-                    return false;
-                };
-                if role.id.get() == guild_id.get() || role.managed() {
-                    return false;
-                }
-                let Some(bm) = guild.members.get(&bot_id) else {
-                    return false;
-                };
-                let bot_top = bm
-                    .roles
-                    .iter()
-                    .filter_map(|r| {
-                        guild
-                            .roles
-                            .get(r)
-                            .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
-                    })
-                    .max()
-                    .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
-                let target_rank = (role.position, std::cmp::Reverse(role.id.get()));
-                bot_top > target_rank
-            });
+            let role_check: Result<(), &'static str> = cache
+                .guild(guild_id)
+                .ok_or("Guild cache unavailable")
+                .and_then(|guild| {
+                    let role = guild
+                        .roles
+                        .get(&role_id)
+                        .ok_or("Reward role was not found in this server")?;
+                    validate_level_reward_role_in_guild(
+                        &guild,
+                        bot_id,
+                        role,
+                        &gcfg,
+                        supporter_role_id,
+                    )
+                });
 
-            if role_assignable {
+            if role_check.is_ok() {
                 let audit = format!("Reached Level {} milestone reward", reward.level);
                 match http
                     .add_member_role(guild_id, user_id, role_id, Some(&audit))
@@ -196,7 +306,8 @@ pub(crate) async fn grant_level_rewards_with_handles(
                 warn!(
                     role_id = role_id.get(),
                     level = reward.level,
-                    "Skipping unassignable level milestone role (missing, managed, or above bot)"
+                    reason = role_check.unwrap_err(),
+                    "Skipping unsafe or unassignable level milestone role"
                 );
             }
         }
@@ -269,6 +380,9 @@ pub async fn xp_rewards(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
     let rows = db::levels::list_level_role_rewards(&ctx.data().pool, guild_id.get()).await?;
+    let gcfg = ctx.data().guild_config(guild_id.get()).await;
+    let supporter_role_id =
+        resolve_guild_supporter_role_id(&ctx.data(), guild_id.get(), &gcfg).await;
     let bot_id = ctx.framework().bot_id();
     let role_status = |raw_role_id: i64| -> &'static str {
         let Some(role_nz) = from_db_id(raw_role_id) else {
@@ -284,21 +398,24 @@ pub async fn xp_rewards(ctx: BotContext<'_>) -> Result<(), BotError> {
                 if role.id.get() == guild_id.get() || role.managed() {
                     return " *(⚠️ unassignable role)*";
                 }
-                let Some(bm) = guild.members.get(&bot_id) else {
-                    return "";
-                };
-                let bot_top = bm
-                    .roles
-                    .iter()
-                    .filter_map(|r| {
-                        guild
-                            .roles
-                            .get(r)
-                            .map(|rl| (rl.position, std::cmp::Reverse(rl.id.get())))
-                    })
-                    .max()
-                    .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
-                if bot_top <= (role.position, std::cmp::Reverse(role.id.get())) {
+                if gcfg.is_system_role(role.id.get())
+                    || supporter_role_id == Some(role.id.get())
+                    || gcfg.tomato_splatted_role_id == Some(role.id.get())
+                    || role
+                        .permissions
+                        .intersects(dangerous_level_reward_permissions())
+                {
+                    return " *(⚠️ unsafe/reserved role — skipped on level-up)*";
+                }
+                if validate_level_reward_role_in_guild(
+                    &guild,
+                    bot_id,
+                    role,
+                    &gcfg,
+                    supporter_role_id,
+                )
+                .is_err()
+                {
                     " *(⚠️ above bot's highest role)*"
                 } else {
                     ""
@@ -385,16 +502,18 @@ pub async fn xp_reward_add(
 
     let bot_id = ctx.framework().bot_id();
     let actor = ctx.author_member().await;
-    let is_bot_owner = ctx
-        .data()
-        .config
-        .bot_owner_ids
-        .contains(&ctx.author().id.get());
+    let state = ctx.data();
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let supporter_role_id = resolve_guild_supporter_role_id(&state, guild_id.get(), &gcfg).await;
+    let is_bot_owner = state.config.bot_owner_ids.contains(&ctx.author().id.get());
 
     let hierarchy_check: Result<(), &'static str> = ctx
         .cache()
         .guild(guild_id)
         .map(|guild| {
+            let live_role = guild.roles.get(&role.id).unwrap_or(&role);
+            validate_level_reward_role_in_guild(&guild, bot_id, live_role, &gcfg, supporter_role_id)?;
+
             let top_rank = |roles: &[RoleId]| {
                 roles
                     .iter()
@@ -407,15 +526,7 @@ pub async fn xp_reward_add(
                     .max()
                     .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)))
             };
-            let target_rank = (role.position, std::cmp::Reverse(role.id.get()));
-            let bot_top = guild
-                .members
-                .get(&bot_id)
-                .map(|bm| top_rank(&bm.roles))
-                .unwrap_or((i16::MIN, std::cmp::Reverse(u64::MAX)));
-            if bot_top <= target_rank {
-                return Err("My highest role needs to sit above that role so I can assign it.");
-            }
+            let target_rank = (live_role.position, std::cmp::Reverse(live_role.id.get()));
             if !is_bot_owner {
                 let Some(actor_member) = actor.as_ref() else {
                     return Err(
@@ -566,4 +677,190 @@ pub async fn xp_reward_remove(
     ))
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Reverse;
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn test_guild_config() -> ResolvedGuildConfig {
+        ResolvedGuildConfig {
+            guild_id: 1000,
+            guild_name: None,
+            icon_hash: None,
+            is_active: true,
+            is_primary: true,
+            setup_completed_at: None,
+            network_id: None,
+            network_slug: None,
+            network_name: None,
+            tomato_scope_key: "guild:1000".to_string(),
+            privacy_scope_key: "guild:1000".to_string(),
+            share_tomato_economy: false,
+            share_privacy_preferences: false,
+            share_givebutter_supporters: true,
+            bot_nickname: None,
+            approval_enabled: true,
+            approval_waiting_room_channel_id: None,
+            approval_unapproved_role_id: Some(2001),
+            approval_member_role_id: Some(2002),
+            pronoun_regex: crate::config::DEFAULT_PRONOUN_REGEX.to_string(),
+            pronoun_format_hint: None,
+            welcome_wagon_enabled: true,
+            welcome_wagon_role_id: Some(2003),
+            welcome_new_in_town_role_id: Some(2004),
+            welcome_wagon_report_channel_id: None,
+            welcome_celebration_channel_id: None,
+            welcome_graduation_threshold: 50,
+            flag_moderator_role_ids: HashSet::from([2005]),
+            flag_notify_user_ids: Vec::new(),
+            mod_log_channel_id: None,
+            flag_alert_channel_id: None,
+            level_up_channel_id: None,
+            level_up_announcements: true,
+            level_up_overflow_only: false,
+            sam_excluded_channel_ids: HashSet::new(),
+            sam_excluded_category_ids: HashSet::new(),
+            sam_report_channel_id: None,
+            sam_digest_cadence: "off".to_string(),
+            xp_excluded_channel_ids: HashSet::new(),
+            xp_excluded_category_ids: HashSet::new(),
+            tomato_splatted_role_id: Some(2007),
+            tomato_splatted_role_disabled: false,
+            tomato_splatted_role_enabled: true,
+            tomato_chat_drops_enabled: true,
+            busy_mode: "balanced".to_string(),
+            busy_exempt_channel_ids: HashSet::new(),
+            busy_exempt_category_ids: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn level_reward_validator_rejects_everyone_managed_system_supporter_splatted_and_dangerous_perms()
+     {
+        let gcfg = test_guild_config();
+        let supporter_role = Some(2006u64);
+        let bot_top = Some((20i16, Reverse(10u64)));
+
+        // Safe cosmetic role strictly below the bot succeeds.
+        assert!(
+            validate_level_reward_role_attrs(
+                1000,
+                3000,
+                false,
+                Permissions::empty(),
+                5,
+                bot_top,
+                &gcfg,
+                supporter_role,
+            )
+            .is_ok()
+        );
+
+        // Rejects @everyone and managed/integration roles.
+        assert!(
+            validate_level_reward_role_attrs(
+                1000,
+                1000,
+                false,
+                Permissions::empty(),
+                0,
+                bot_top,
+                &gcfg,
+                supporter_role,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_level_reward_role_attrs(
+                1000,
+                3001,
+                true,
+                Permissions::empty(),
+                5,
+                bot_top,
+                &gcfg,
+                supporter_role,
+            )
+            .is_err()
+        );
+
+        // Rejects every system role, Supporter role, and Tomato Splatted role.
+        for reserved_id in [2001u64, 2002, 2003, 2004, 2005, 2006, 2007] {
+            assert!(
+                validate_level_reward_role_attrs(
+                    1000,
+                    reserved_id,
+                    false,
+                    Permissions::empty(),
+                    5,
+                    bot_top,
+                    &gcfg,
+                    supporter_role,
+                )
+                .is_err(),
+                "reserved role {reserved_id} must be rejected"
+            );
+        }
+
+        // Rejects every dangerous permission bit.
+        for perm in [
+            Permissions::ADMINISTRATOR,
+            Permissions::MANAGE_GUILD,
+            Permissions::MANAGE_ROLES,
+            Permissions::MANAGE_CHANNELS,
+            Permissions::KICK_MEMBERS,
+            Permissions::BAN_MEMBERS,
+            Permissions::MODERATE_MEMBERS,
+            Permissions::MANAGE_WEBHOOKS,
+            Permissions::MANAGE_MESSAGES,
+            Permissions::MENTION_EVERYONE,
+        ] {
+            assert!(
+                validate_level_reward_role_attrs(
+                    1000,
+                    3002,
+                    false,
+                    perm,
+                    5,
+                    bot_top,
+                    &gcfg,
+                    supporter_role,
+                )
+                .is_err(),
+                "dangerous perm {perm:?} must be rejected"
+            );
+        }
+
+        // Rejects roles at or above the bot's top role (including equal-position older ID tie).
+        assert!(
+            validate_level_reward_role_attrs(
+                1000,
+                5,
+                false,
+                Permissions::empty(),
+                20,
+                bot_top,
+                &gcfg,
+                supporter_role,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_level_reward_role_attrs(
+                1000,
+                3003,
+                false,
+                Permissions::empty(),
+                5,
+                None,
+                &gcfg,
+                supporter_role,
+            )
+            .is_err()
+        );
+    }
 }

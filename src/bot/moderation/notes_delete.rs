@@ -113,7 +113,7 @@ pub(super) async fn delete_note_and_log(
         target_uid,
         None,
         actor_id,
-        &format!("Deleted staff note #{note_id} (by {author_label}): {preserved}"),
+        &format!("Staff note #{note_id} deleted"),
     )
     .await?;
 

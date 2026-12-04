@@ -113,8 +113,7 @@ async fn verify_case_action_authority(
                 "Discord bot is offline; cannot verify reversal permissions or lift the Discord penalty right now.",
             ));
         }
-        if state.config.discord_bot_token.is_some() && !is_bot_owner && !staff.capabilities.is_admin
-        {
+        if state.config.discord_bot_token.is_some() && !is_bot_owner {
             return Err(ApiError::with_code(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "bot_offline",
@@ -126,6 +125,9 @@ async fn verify_case_action_authority(
 
     let actor_id = UserId::new(staff_uid);
     let bot_id = handle.cache.current_user().id;
+
+    let cached_guild_owner_id = handle.cache.guild(guild_id).map(|g| g.owner_id);
+    let is_owner_precheck = is_bot_owner || cached_guild_owner_id == Some(actor_id);
 
     // Fetch live target member state if a target user is associated with this case.
     let target_member = if let Some(tid) = target_uid {
@@ -142,6 +144,42 @@ async fn verify_case_action_authority(
                     "discord_unavailable",
                     "Could not verify target member role hierarchy with Discord right now; please try again.",
                 ));
+            }
+        }
+    } else {
+        None
+    };
+
+    // Resolve the issuing moderator (cache first, REST fallback on cache miss) so non-owners
+    // cannot bypass rank checks when the issuing moderator is uncached or has left the guild.
+    let orig_mod_member = if check_original_mod_hierarchy
+        && !is_owner_precheck
+        && original_moderator_id > 0
+        && original_moderator_id != staff_uid as i64
+        && let Some(orig_mod_uid) = from_db_id(original_moderator_id)
+    {
+        let orig_uid = UserId::new(orig_mod_uid.get());
+        let cached_orig = handle
+            .cache
+            .guild(guild_id)
+            .and_then(|g| g.members.get(&orig_uid).cloned());
+        if let Some(m) = cached_orig {
+            Some(m)
+        } else {
+            match guild_id.member(&handle.http, orig_uid).await {
+                Ok(m) => Some(m),
+                Err(serenity::Error::Http(ref e))
+                    if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                {
+                    None
+                }
+                Err(_) => {
+                    return Err(ApiError::with_code(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "discord_unavailable",
+                        "Could not verify issuing moderator role hierarchy with Discord right now; please try again.",
+                    ));
+                }
             }
         }
     } else {
@@ -220,34 +258,46 @@ async fn verify_case_action_authority(
                     "Only the server owner can void or overturn a moderation action issued by the server owner.",
                 ));
             }
-            if let Some(orig_mod_uid) = from_db_id(original_moderator_id)
-                && let Some(orig_mod_member) = guild.members.get(&UserId::new(orig_mod_uid.get()))
+            if from_db_id(original_moderator_id)
+                .is_some_and(|uid| state.config.bot_owner_ids.contains(&uid.get()))
             {
-                let orig_is_admin = guild.member_permissions(orig_mod_member).administrator();
-                if orig_is_admin && !actor_is_live_admin {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Only the server owner or a bot owner can void or overturn a moderation action issued by a bot owner.",
+                ));
+            }
+            let Some(ref orig_mod_member) = orig_mod_member else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Only the server owner can void or overturn a case when the issuing moderator is no longer in the server or cannot be verified.",
+                ));
+            };
+            let orig_is_admin = guild.member_permissions(orig_mod_member).administrator();
+            if orig_is_admin && !actor_is_live_admin {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Server Administrator permissions are required to void or overturn an Administrator's case.",
+                ));
+            }
+            if !actor_is_live_admin {
+                let Some(actor_m) = actor_member else {
                     return Err((
                         StatusCode::FORBIDDEN,
                         "forbidden",
-                        "Server Administrator permissions are required to void or overturn an Administrator's case.",
+                        "Could not verify your live server roles right now.",
                     ));
-                }
-                if !actor_is_live_admin {
-                    let Some(actor_m) = actor_member else {
-                        return Err((
-                            StatusCode::FORBIDDEN,
-                            "forbidden",
-                            "Could not verify your live server roles right now.",
-                        ));
-                    };
-                    let actor_rank = top_role_rank(&guild, &actor_m.roles);
-                    let orig_rank = top_role_rank(&guild, &orig_mod_member.roles);
-                    if actor_rank <= orig_rank {
-                        return Err((
-                            StatusCode::FORBIDDEN,
-                            "forbidden",
-                            "Only a server Administrator or a staff member with a higher role than the issuing moderator can void or overturn this case.",
-                        ));
-                    }
+                };
+                let actor_rank = top_role_rank(&guild, &actor_m.roles);
+                let orig_rank = top_role_rank(&guild, &orig_mod_member.roles);
+                if actor_rank <= orig_rank {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        "Only a server Administrator or a staff member with a higher role than the issuing moderator can void or overturn this case.",
+                    ));
                 }
             }
         }
@@ -532,13 +582,33 @@ pub async fn get_moderation_case_detail(
                 format!("Moderation case #{case_id} not found."),
             )
         })?;
-    let mut enriched_cases = enrich_mod_log_rows(&state, gid, vec![row]).await;
-    let case_dto = enriched_cases.remove(0);
+    let handle = state.discord_handle().await;
+    let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
+    let target_uid = row.target_user_id.and_then(from_db_id).map(|n| n.get());
+    let hide_private_note = super::members::is_private_note_log_action(&row.action)
+        && super::members::should_hide_private_note_for_opt_target(
+            &state,
+            handle.as_ref(),
+            gid,
+            &staff,
+            staff_uid,
+            target_uid,
+        );
 
-    let comment_rows = moderation_cases::list_case_comments(&state.pool, gid, case_id)
-        .await
-        .map_err(map_case_error)?;
-    let comments = enrich_comments(&state, gid, comment_rows).await;
+    let mut enriched_cases = enrich_mod_log_rows(&state, gid, vec![row]).await;
+    let mut case_dto = enriched_cases.remove(0);
+    if hide_private_note {
+        case_dto.reason = super::members::REDACTED_PRIVATE_NOTE_REASON.to_string();
+    }
+
+    let comments = if hide_private_note {
+        vec![]
+    } else {
+        let comment_rows = moderation_cases::list_case_comments(&state.pool, gid, case_id)
+            .await
+            .map_err(map_case_error)?;
+        enrich_comments(&state, gid, comment_rows).await
+    };
 
     let appeal = match moderation_cases::get_appeal_by_case(&state.pool, gid, case_id)
         .await

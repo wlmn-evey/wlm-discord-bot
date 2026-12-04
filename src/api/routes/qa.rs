@@ -256,6 +256,7 @@ pub struct CreateCategoryRequest {
 #[derive(Debug, Deserialize)]
 pub struct UpdateCategoryRequest {
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub description: Option<Option<String>>,
     pub display_order: Option<i64>,
     pub enabled: Option<bool>,
@@ -423,10 +424,24 @@ pub async fn update_qa_settings(
         .and_then(from_db_id)
         .map(|n| n.get());
     let prev_helper = prev.helper_channel_id.and_then(from_db_id).map(|n| n.get());
+    let prev_helper_role = prev.helper_role_id.and_then(from_db_id).map(|n| n.get());
     let prev_forum = prev
         .default_forum_channel_id
         .and_then(from_db_id)
         .map(|n| n.get());
+
+    if let Some(rid) = helper_role_id {
+        if rid == guild_id {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Q&A helper role cannot be the @everyone role.",
+            ));
+        }
+        if helper_role_id != prev_helper_role {
+            super::config::validate_guild_role_strict(&state, guild_id, rid, "Q&A helper role")
+                .await?;
+        }
+    }
 
     if let Some(cid) = mod_alert_channel_id
         && mod_alert_channel_id != prev_mod_alert

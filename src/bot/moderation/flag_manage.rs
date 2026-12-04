@@ -6,7 +6,8 @@ use crate::db;
 use crate::db::warnings::WarningFilter;
 use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
 
-use super::auth::is_staff_moderator;
+use super::auth::{is_staff_moderator, resolve_live_member};
+use super::flag_resolve_modal::{WarningAction, verify_actor_warning_action};
 use super::mod_log::{ModLogCard, resolve_item_button, send_mod_log_v2};
 
 async fn autocomplete_flags_by_state<'a>(
@@ -133,15 +134,23 @@ pub async fn resolve_flag(
     } else {
         ("Flag", "flag")
     };
-    if !super::flag_resolve_modal::can_actor_resolve_warning(
+    let Some(actor) = resolve_live_member(ctx, guild_id, ctx.author().id, None).await else {
+        ctx.say("Couldn't verify your server roles right now.")
+            .await?;
+        return Ok(());
+    };
+    if let Err(msg) = verify_actor_warning_action(
+        ctx.http(),
         ctx.cache(),
         &ctx.data(),
         guild_id,
-        ctx.author().id,
+        &actor,
         &existing,
-    ) {
-        ctx.say("You can't resolve your own warning. Ask another moderator to review it.")
-            .await?;
+        WarningAction::Resolve,
+    )
+    .await
+    {
+        ctx.say(msg).await?;
         return Ok(());
     }
     if !existing.is_active {
@@ -254,15 +263,23 @@ pub async fn reopen_flag(
     } else {
         ("Flag", "flag")
     };
-    if !super::flag_resolve_modal::can_actor_resolve_warning(
+    let Some(actor) = resolve_live_member(ctx, guild_id, ctx.author().id, None).await else {
+        ctx.say("Couldn't verify your server roles right now.")
+            .await?;
+        return Ok(());
+    };
+    if let Err(msg) = verify_actor_warning_action(
+        ctx.http(),
         ctx.cache(),
         &ctx.data(),
         guild_id,
-        ctx.author().id,
+        &actor,
         &existing,
-    ) {
-        ctx.say("You can't reopen your own warning. Ask another moderator to review it.")
-            .await?;
+        WarningAction::Reopen,
+    )
+    .await
+    {
+        ctx.say(msg).await?;
         return Ok(());
     }
     if existing.is_active {

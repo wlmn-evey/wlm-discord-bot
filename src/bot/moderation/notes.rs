@@ -108,7 +108,7 @@ pub async fn note(
             Some(user.id.get()),
             None,
             ctx.author().id.get(),
-            &safe_text,
+            &format!("Staff note #{} added", inserted.id),
         )
         .await?;
 

@@ -32,6 +32,57 @@ fn sorted_id_strings(ids: impl IntoIterator<Item = u64>) -> Vec<String> {
     v
 }
 
+/// Strictly validate that `role_id` is NOT `@everyone` (`role_id != guild_id`) unconditionally,
+/// and verify guild membership against live Discord guild cache:
+/// - Always rejects `@everyone` (`400 Bad Request`), online or offline.
+/// - When connected to Discord: fails closed (`503` if guild cache misses; `400` if the role does
+///   not belong to `guild_id`).
+/// - When disconnected AND `DISCORD_BOT_TOKEN` is configured: fails closed (`503`) to prevent
+///   offline foreign-guild role injection.
+/// - Only when `discord_handle` is `None` AND `discord_bot_token` is `None` (headless API-only
+///   test harness that can never connect to Discord) does validation allow non-`@everyone` role IDs.
+pub(crate) async fn validate_guild_role_strict(
+    state: &AppState,
+    guild_id: u64,
+    role_id: u64,
+    label: &str,
+) -> Result<(), ApiError> {
+    if role_id == guild_id {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{label} cannot be the @everyone role."),
+        ));
+    }
+
+    let Some(handle) = state.discord_handle().await else {
+        if state.config.discord_bot_token.is_some() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "Discord bot is currently offline; reconnect the bot before validating {label}."
+                ),
+            ));
+        }
+        return Ok(());
+    };
+
+    let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server role cache is temporarily unavailable. Try again in a moment.",
+        ));
+    };
+
+    if !guild.roles.contains_key(&RoleId::new(role_id)) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{label} (`{role_id}`) was not found in this Discord server."),
+        ));
+    }
+
+    Ok(())
+}
+
 pub async fn get_config(
     AdminAuth(staff): AdminAuth,
     State(state): State<AppState>,
@@ -476,6 +527,58 @@ pub async fn update_config(
         }
     }
 
+    // Unconditionally reject @everyone (online or offline) and fail closed on newly modified
+    // role IDs when the bot or guild role cache is unavailable.
+    for (label, next_id, prev_id) in [
+        (
+            "Waiting Room role",
+            approval_unapproved_role_id,
+            current_gcfg.approval_unapproved_role_id,
+        ),
+        (
+            "Approved Member role",
+            approval_member_role_id,
+            current_gcfg.approval_member_role_id,
+        ),
+        (
+            "Welcome Wagon role",
+            welcome_wagon_role_id,
+            current_gcfg.welcome_wagon_role_id,
+        ),
+        (
+            "New In Town role",
+            welcome_new_in_town_role_id,
+            current_gcfg.welcome_new_in_town_role_id,
+        ),
+    ] {
+        if let Some(rid) = next_id {
+            if rid == gid {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("{label} cannot be the @everyone role."),
+                ));
+            }
+            if next_id != prev_id {
+                validate_guild_role_strict(&state, gid, rid, label).await?;
+            }
+        }
+    }
+    if let Some(ref mod_roles) = flag_moderator_role_ids {
+        for raw_id in mod_roles {
+            if let Ok(rid) = raw_id.parse::<u64>() {
+                if rid == gid {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "Flag moderator roles cannot include @everyone.",
+                    ));
+                }
+                if !current_gcfg.flag_moderator_role_ids.contains(&rid) {
+                    validate_guild_role_strict(&state, gid, rid, "Moderator role").await?;
+                }
+            }
+        }
+    }
+
     // Validate submitted roles against live guild cache when connected.
     let handle = state.discord_handle().await;
     let mut validated_splatted_role = false;
@@ -488,38 +591,24 @@ pub async fn update_config(
             ("Welcome Wagon role", welcome_wagon_role_id),
             ("New In Town role", welcome_new_in_town_role_id),
         ] {
-            if let Some(rid) = opt_rid {
-                if rid == gid {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        format!("{label} cannot be the @everyone role."),
-                    ));
-                }
-                if !guild.roles.contains_key(&RoleId::new(rid)) {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        format!("{label} (`{rid}`) was not found in this Discord server."),
-                    ));
-                }
+            if let Some(rid) = opt_rid
+                && !guild.roles.contains_key(&RoleId::new(rid))
+            {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("{label} (`{rid}`) was not found in this Discord server."),
+                ));
             }
         }
         if let Some(ref mod_roles) = flag_moderator_role_ids {
             for raw_id in mod_roles {
-                if let Ok(rid) = raw_id.parse::<u64>() {
-                    if rid == gid {
-                        return Err(ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            "Flag moderator roles cannot include @everyone.",
-                        ));
-                    }
-                    if !guild.roles.contains_key(&RoleId::new(rid)) {
-                        return Err(ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            format!(
-                                "Moderator role (`{rid}`) was not found in this Discord server."
-                            ),
-                        ));
-                    }
+                if let Ok(rid) = raw_id.parse::<u64>()
+                    && !guild.roles.contains_key(&RoleId::new(rid))
+                {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        format!("Moderator role (`{rid}`) was not found in this Discord server."),
+                    ));
                 }
             }
         }

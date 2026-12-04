@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -21,7 +23,7 @@ use crate::state::AppState;
 
 use super::{
     ActionResultResponse, AllowedChannelKinds, default_true, parse_optional_snowflake,
-    validate_guild_channel_strict,
+    validate_guild_channel_strict, validate_snowflake_vec,
 };
 
 fn map_ask_mod_error(err: AskModError) -> ApiError {
@@ -297,11 +299,33 @@ pub async fn update_ask_mod_settings(
         .await?;
     }
 
+    let clean_ping_roles = validate_snowflake_vec(&payload.ping_role_ids, "ping_role_ids")?;
+    let prev_ping_roles: HashSet<u64> = prev.parsed_ping_role_ids().into_iter().collect();
+    for raw_id in &clean_ping_roles {
+        if let Ok(rid) = raw_id.parse::<u64>() {
+            if rid == guild_id {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Ask a Mod ping roles cannot include the @everyone role.",
+                ));
+            }
+            if !prev_ping_roles.contains(&rid) {
+                super::config::validate_guild_role_strict(
+                    &state,
+                    guild_id,
+                    rid,
+                    "Ask a Mod ping role",
+                )
+                .await?;
+            }
+        }
+    }
+
     let update = AskModSettingsUpdate {
         enabled: payload.enabled,
         parent_channel_id,
         staff_alert_channel_id,
-        ping_role_ids: payload.ping_role_ids,
+        ping_role_ids: clean_ping_roles,
         max_open_per_user: payload.max_open_per_user,
         cooldown_minutes: payload.cooldown_minutes,
         auto_archive_minutes: payload.auto_archive_minutes,
