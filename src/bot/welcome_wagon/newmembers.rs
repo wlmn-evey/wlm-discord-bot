@@ -17,10 +17,13 @@ use crate::bot::{BotContext, BotError};
 
 use super::newmembers_actions::{execute_quick_graduate_batch, load_new_member_entries};
 use super::newmembers_render::{
-    FIELD_GRAD_ANNOUNCE, FIELD_GRAD_DM, FIELD_GRAD_NOTE, FIELD_GRAD_USERS, NewMemberSort,
-    NewMembersControls, build_quick_graduate_modal, render_newmembers_card,
+    FIELD_GRAD_ANNOUNCE, FIELD_GRAD_DM, FIELD_GRAD_NOTE, FIELD_GRAD_USERS, FIELD_QUEUE_ACTION,
+    FIELD_QUEUE_NOTE, FIELD_QUEUE_USER, NewMemberSort, NewMembersControls,
+    build_quick_graduate_modal, build_welcome_queue_action_modal, render_newmembers_card,
 };
 use super::{has_welcome_wagon_permission, member_has_welcome_wagon_permission_with_config};
+use crate::db::onboarding::OnboardingError;
+use crate::db::onboarding::welcome_queue;
 
 const NEW_MEMBERS_IDLE_SECS: u64 = 120;
 const GRAD_MODAL_WAIT_SECS: u64 = 120;
@@ -89,6 +92,7 @@ pub async fn newmembers(
     let sort_id = format!("newm_sort_{inv_id}");
     let toggle_id = format!("newm_toggle_{inv_id}");
     let grad_id = format!("newm_grad_{inv_id}");
+    let queue_id = format!("newm_queue_{inv_id}");
     let prev_id = format!("newm_prev_{inv_id}");
     let ind_id = format!("newm_ind_{inv_id}");
     let next_id = format!("newm_next_{inv_id}");
@@ -96,6 +100,7 @@ pub async fn newmembers(
         sort_id: &sort_id,
         toggle_id: &toggle_id,
         grad_id: &grad_id,
+        queue_id: &queue_id,
         prev_id: &prev_id,
         ind_id: &ind_id,
         next_id: &next_id,
@@ -112,6 +117,7 @@ pub async fn newmembers(
         sort_id.clone(),
         toggle_id.clone(),
         grad_id.clone(),
+        queue_id.clone(),
         prev_id.clone(),
         next_id.clone(),
     ];
@@ -208,6 +214,25 @@ pub async fn newmembers(
                     continue;
                 }
 
+                if cid == queue_id {
+                    if page_items.is_empty() {
+                        notice(comp, "No members left on this page.");
+                        continue;
+                    }
+                    seq = seq.wrapping_add(1);
+                    let modal_id = format!("newm_queue_modal_{inv_id}_{seq}");
+                    pending_modal = PendingModal::open(
+                        ctx,
+                        &comp,
+                        &modal_id,
+                        build_welcome_queue_action_modal(&modal_id, &page_items),
+                        (),
+                        GRAD_MODAL_WAIT_SECS,
+                    )
+                    .await;
+                    continue;
+                }
+
                 if cid == sort_id {
                     if let ComponentInteractionDataKind::StringSelect { values } = &comp.data.kind
                         && let Some(val) = values.first()
@@ -274,32 +299,138 @@ pub async fn newmembers(
                     tokio::time::Instant::now() + Duration::from_secs(NEW_MEMBERS_IDLE_SECS);
 
                 let vals = ModalValues::extract(&modal_sub.data.components);
-                let announce = vals.checkbox(FIELD_GRAD_ANNOUNCE).unwrap_or(false);
-                let send_dm = vals.checkbox(FIELD_GRAD_DM).unwrap_or(false);
-                let note = vals.text(FIELD_GRAD_NOTE);
-                let selected_ids: Vec<u64> = vals
-                    .select_values(FIELD_GRAD_USERS)
-                    .iter()
-                    .filter_map(|s| s.parse::<u64>().ok())
-                    .collect();
+                let is_queue_modal = modal_sub.data.custom_id.starts_with("newm_queue_modal_");
+                if is_queue_modal {
+                    let target_uid = vals
+                        .select_values(FIELD_QUEUE_USER)
+                        .first()
+                        .and_then(|s| s.parse::<u64>().ok());
+                    let queue_action = vals
+                        .select_values(FIELD_QUEUE_ACTION)
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("claim");
+                    let note_text = vals.text(FIELD_QUEUE_NOTE).map(str::trim).unwrap_or("");
+                    let actor_is_admin = state.config.bot_owner_ids.contains(&actor.user.id.get())
+                        || ctx.cache().guild(guild_id).is_some_and(|g| {
+                            g.owner_id == actor.user.id
+                                || g.member_permissions(&actor).administrator()
+                        });
 
-                let (removed_uids, reply) = execute_quick_graduate_batch(
-                    ctx.http(),
-                    ctx.cache(),
-                    &state,
-                    guild_id,
-                    role_id,
-                    ctx.channel_id(),
-                    &actor,
-                    &selected_ids,
-                    announce,
-                    send_dm,
-                    note,
-                    "Graduated via /newmembers Quick Graduate",
-                )
-                .await;
-                enriched.retain(|e| !removed_uids.contains(&e.uid));
-                reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
+                    let reply_msg = match target_uid {
+                        None => "Please choose a newcomer first.".to_string(),
+                        Some(target_id) => {
+                            let res = match queue_action {
+                                "claim" => {
+                                    let claimed = welcome_queue::claim_welcome_item(
+                                        &state.pool,
+                                        guild_id.get(),
+                                        target_id,
+                                        actor.user.id.get(),
+                                        false,
+                                    )
+                                    .await;
+                                    if claimed.is_ok() && !note_text.is_empty() {
+                                        let _ = welcome_queue::update_welcome_notes(
+                                            &state.pool,
+                                            guild_id.get(),
+                                            target_id,
+                                            note_text,
+                                        )
+                                        .await;
+                                    }
+                                    claimed.map(|_| format!("🙋 Claimed <@{target_id}> for welcoming!"))
+                                }
+                                "unclaim" => welcome_queue::unclaim_welcome_item(
+                                    &state.pool,
+                                    guild_id.get(),
+                                    target_id,
+                                    actor.user.id.get(),
+                                    actor_is_admin,
+                                )
+                                .await
+                                .map(|_| format!("↩️ Released claim on <@{target_id}>.")),
+                                "engage" => {
+                                    let engaged = welcome_queue::mark_welcome_engaged(
+                                        &state.pool,
+                                        guild_id.get(),
+                                        target_id,
+                                        Some(actor.user.id.get()),
+                                    )
+                                    .await;
+                                    if engaged.is_ok() && !note_text.is_empty() {
+                                        let _ = welcome_queue::update_welcome_notes(
+                                            &state.pool,
+                                            guild_id.get(),
+                                            target_id,
+                                            note_text,
+                                        )
+                                        .await;
+                                    }
+                                    engaged.map(|_| format!("💚 Marked <@{target_id}> as engaged!"))
+                                }
+                                "revert" => welcome_queue::revert_welcome_engaged(
+                                    &state.pool,
+                                    guild_id.get(),
+                                    target_id,
+                                )
+                                .await
+                                .map(|_| format!("🔄 Reverted <@{target_id}> from engaged back to active queue.")),
+                                "note" => welcome_queue::update_welcome_notes(
+                                    &state.pool,
+                                    guild_id.get(),
+                                    target_id,
+                                    note_text,
+                                )
+                                .await
+                                .map(|_| format!("📝 Updated volunteer handoff note for <@{target_id}>.")),
+                                _ => Err(OnboardingError::Validation("Unknown queue action.".into())),
+                            };
+                            match res {
+                                Ok(msg) => msg,
+                                Err(OnboardingError::AlreadyClaimedBy(other)) => {
+                                    format!("⚠️ <@{target_id}> is already claimed by <@{other}>.")
+                                }
+                                Err(err) => format!("⚠️ Could not update queue: {err}"),
+                            }
+                        }
+                    };
+
+                    if let Ok(reloaded) =
+                        load_new_member_entries(&state.pool, ctx.cache(), guild_id, role_id).await
+                    {
+                        enriched = reloaded;
+                        sort.sort_entries(&mut enriched);
+                    }
+                    reply_modal_ephemeral(ctx.http(), &modal_sub, reply_msg).await;
+                } else {
+                    let announce = vals.checkbox(FIELD_GRAD_ANNOUNCE).unwrap_or(false);
+                    let send_dm = vals.checkbox(FIELD_GRAD_DM).unwrap_or(false);
+                    let note = vals.text(FIELD_GRAD_NOTE);
+                    let selected_ids: Vec<u64> = vals
+                        .select_values(FIELD_GRAD_USERS)
+                        .iter()
+                        .filter_map(|s| s.parse::<u64>().ok())
+                        .collect();
+
+                    let (removed_uids, reply) = execute_quick_graduate_batch(
+                        ctx.http(),
+                        ctx.cache(),
+                        &state,
+                        guild_id,
+                        role_id,
+                        ctx.channel_id(),
+                        &actor,
+                        &selected_ids,
+                        announce,
+                        send_dm,
+                        note,
+                        "Graduated via /newmembers Quick Graduate",
+                    )
+                    .await;
+                    enriched.retain(|e| !removed_uids.contains(&e.uid));
+                    reply_modal_ephemeral(ctx.http(), &modal_sub, reply).await;
+                }
 
                 let (updated, p, tp, items) = render_newmembers_card(
                     &enriched,

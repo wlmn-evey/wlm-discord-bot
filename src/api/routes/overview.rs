@@ -247,6 +247,8 @@ pub async fn get_overview(
     let known_jobs = [
         ("enforce_pronouns", "Hourly Pronoun Check"),
         ("suggest_graduates", "Daily Graduation Suggestions"),
+        ("onboarding_checkin_dms", "Onboarding Check-In DMs (5m)"),
+        ("falling_off_detection", "Daily Falling-Off Newcomer Sweep"),
         ("daily_sam_appraisal", "Daily Channel Health Check"),
         ("privacy_retention_cleanup", "Daily Privacy Retention Sweep"),
         ("goose_rampage", "Goose Rampage Tick (1m)"),

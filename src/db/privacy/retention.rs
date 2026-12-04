@@ -21,6 +21,8 @@ pub struct RetentionRunReport {
     pub scheduled_messages_pruned: i64,
     pub birthday_logs_pruned: i64,
     pub xp_ledger_pruned: i64,
+    pub checkin_dms_pruned: i64,
+    pub welcome_queue_pruned: i64,
 }
 
 /// Daily GDPR data-retention sweep:
@@ -410,6 +412,38 @@ pub async fn run_retention_cleanup(
     .bind(&now_iso)
     .execute(pool)
     .await;
+
+    // 10. Prune terminal onboarding check-in DMs and graduated/departed welcome queue entries
+    let onboarding_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(30)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    report.checkin_dms_pruned = sqlx::query(
+        r#"
+        DELETE FROM onboarding_checkin_dms
+        WHERE guild_id = $1
+          AND status <> 'pending'
+          AND COALESCE(responded_at, sent_at, scheduled_for) < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&onboarding_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
+
+    report.welcome_queue_pruned = sqlx::query(
+        r#"
+        DELETE FROM welcome_queue_items
+        WHERE guild_id = $1
+          AND status IN ('graduated', 'departed')
+          AND updated_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&onboarding_cutoff)
+    .execute(pool)
+    .await?
+    .rows_affected() as i64;
 
     Ok(report)
 }

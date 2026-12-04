@@ -256,6 +256,19 @@ pub async fn graduate(
         member.user.id.get() as i64,
     )
     .await;
+    let _ = db::onboarding::welcome_queue::mark_welcome_graduated(
+        &ctx.data().pool,
+        member.guild_id.get(),
+        member.user.id.get(),
+    )
+    .await;
+    let _ = db::onboarding::checkins::cancel_pending_checkins_for_user(
+        &ctx.data().pool,
+        member.guild_id.get(),
+        member.user.id.get(),
+        "cancelled",
+    )
+    .await;
     let _ = db::moderation::record_action(
         &ctx.data().pool,
         member.guild_id.get(),
@@ -448,6 +461,12 @@ pub async fn ungraduate(
         return Ok(());
     }
 
+    let _ = db::onboarding::welcome_queue::mark_welcome_ungraduated(
+        &ctx.data().pool,
+        member.guild_id.get(),
+        member.user.id.get(),
+    )
+    .await;
     let _ = db::moderation::record_action(
         &ctx.data().pool,
         member.guild_id.get(),

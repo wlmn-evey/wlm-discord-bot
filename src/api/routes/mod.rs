@@ -19,6 +19,7 @@ mod member_tomato;
 mod members;
 mod moderation;
 mod moderation_extended;
+mod onboarding;
 mod overview;
 mod owner;
 mod privacy;
@@ -162,6 +163,24 @@ pub use moderation_extended::{
     get_moderation_case_detail, lift_temp_ban_early, list_active_temp_bans_api,
     list_moderation_templates, list_my_appeals, list_staff_appeals, resolve_staff_appeal,
     submit_my_appeal, update_moderation_template, void_moderation_case,
+};
+pub use onboarding::{
+    CensusOverviewResponse, CheckinDeliveryDto, CheckinOverviewResponse, ClaimWelcomeItemRequest,
+    EscalateWelcomeItemRequest, FallingOffRunResponse, ResolveEscalationRequest,
+    SelfRolesListResponse, SetupCensusPanelRequest, SetupRolesPanelRequest,
+    UpdateCensusSettingsRequest, UpdateCheckinSettingsRequest, UpdateWelcomeNoteRequest,
+    UpsertCensusCategoryRequest, UpsertCensusOptionRequest, UpsertSelfRoleGroupRequest,
+    UpsertSelfRoleOptionRequest, WelcomeQueueCountsDto, WelcomeQueueEntryDto, WelcomeQueueQuery,
+    WelcomeQueueResponse, action_setup_census_panel, action_setup_roles_panel,
+    add_census_option_api, add_self_role_option_api, claim_welcome_queue_item_api,
+    create_census_category_api, create_self_role_group_api, delete_census_category_api,
+    delete_census_option_api, delete_self_role_group_api, delete_self_role_option_api,
+    engage_welcome_queue_item_api, escalate_welcome_queue_item_api, get_census_overview_api,
+    get_checkin_overview_api, get_welcome_queue_api, list_self_roles_api,
+    resolve_welcome_escalation_api, revert_welcome_queue_item_api, run_falling_off_sweep_api,
+    unclaim_welcome_queue_item_api, update_census_category_api, update_census_option_api,
+    update_census_settings_api, update_checkin_settings_api, update_self_role_group_api,
+    update_self_role_option_api, update_welcome_queue_note_api,
 };
 pub use overview::{
     GuildChannelMeta, GuildMetadataResponse, GuildRoleMeta, OverviewResponse,

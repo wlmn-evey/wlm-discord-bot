@@ -15,6 +15,7 @@ pub const ACTIVE_RESTRICTION_TYPES: &[(&str, &str)] = &[
     ("game_participation", "Game participation (Tomato & Goose)"),
     ("qa_participation", "Q&A participation"),
     ("birthday_announcements", "Birthday announcements"),
+    ("checkin_dms", "Onboarding check-in DMs"),
 ];
 
 /// Full schema allowlist (retains legacy keys so historical restrictions can still be lifted/labeled).
@@ -23,6 +24,7 @@ pub const RESTRICTION_TYPES: &[(&str, &str)] = &[
     ("game_participation", "Game participation (Tomato & Goose)"),
     ("qa_participation", "Q&A participation"),
     ("birthday_announcements", "Birthday announcements"),
+    ("checkin_dms", "Onboarding check-in DMs"),
     ("profile_analytics", "Profile analytics"),
 ];
 
@@ -33,6 +35,7 @@ pub const ACTIVE_CONSENT_TYPES: &[(&str, &str)] = &[
     ("game_participation", "Community game participation"),
     ("qa_participation", "Community Q&A participation"),
     ("profile_data", "Profile details"),
+    ("census_data", "Community census responses"),
 ];
 
 /// Full schema allowlist (retains legacy keys so historical consents can still be revoked/labeled).

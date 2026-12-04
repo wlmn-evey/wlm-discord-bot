@@ -1,3 +1,4 @@
+pub mod checkins;
 mod commands;
 mod newmembers;
 mod newmembers_actions;
@@ -13,6 +14,11 @@ use crate::db;
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::state::AppState;
 
+pub use checkins::{
+    FallingOffSweepResult, JOB_CHECKIN_DMS, JOB_FALLING_OFF, handle_checkin_interaction,
+    post_welcome_escalation_card, run_falling_off_sweep_once, spawn_checkin_dm_task,
+    spawn_falling_off_task,
+};
 pub use commands::{
     build_batch_graduation_celebration_v2, build_graduation_celebration_v2, graduate, ungraduate,
 };

@@ -15,6 +15,9 @@ pub(super) const FIELD_GRAD_USERS: &str = "ww_grad_users";
 pub(super) const FIELD_GRAD_ANNOUNCE: &str = "ww_grad_announce";
 pub(super) const FIELD_GRAD_DM: &str = "ww_grad_dm";
 pub(super) const FIELD_GRAD_NOTE: &str = "ww_grad_note";
+pub(super) const FIELD_QUEUE_USER: &str = "ww_queue_user";
+pub(super) const FIELD_QUEUE_ACTION: &str = "ww_queue_action";
+pub(super) const FIELD_QUEUE_NOTE: &str = "ww_queue_note";
 
 #[derive(Clone)]
 pub(super) struct NewMemberEntry {
@@ -23,6 +26,9 @@ pub(super) struct NewMemberEntry {
     pub msg_count: i64,
     pub joined: Option<i64>,
     pub last_active: Option<i64>,
+    pub queue_status: String,
+    pub claimed_by: Option<u64>,
+    pub falling_off: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +92,7 @@ pub(super) struct NewMembersControls<'a> {
     pub sort_id: &'a str,
     pub toggle_id: &'a str,
     pub grad_id: &'a str,
+    pub queue_id: &'a str,
     pub prev_id: &'a str,
     pub ind_id: &'a str,
     pub next_id: &'a str,
@@ -152,6 +159,16 @@ pub(super) fn render_newmembers_card<'a>(
             .iter()
             .map(|m| {
                 let badge = if m.msg_count >= threshold { "✅ " } else { "" };
+                let queue_tag = match m.queue_status.as_str() {
+                    "escalated" => " · 🚨 Escalated".to_string(),
+                    "engaged" => " · 💚 Engaged".to_string(),
+                    "claimed" => match m.claimed_by {
+                        Some(cid) => format!(" · 🙋 Claimed by <@{cid}>"),
+                        None => " · 🙋 Claimed".to_string(),
+                    },
+                    _ => String::new(),
+                };
+                let quiet_tag = if m.falling_off { " · 🧭 Falling Off" } else { "" };
                 let joined_str = m
                     .joined
                     .map(|ts| format!(" · joined <t:{ts}:R>"))
@@ -161,7 +178,7 @@ pub(super) fn render_newmembers_card<'a>(
                     .map(|ts| format!(" · last active <t:{ts}:R>"))
                     .unwrap_or_default();
                 format!(
-                    "{badge}**{}** (<@{}>) · **{}/{threshold}** msgs{joined_str}{active_str}",
+                    "{badge}**{}** (<@{}>) · **{}/{threshold}** msgs{queue_tag}{quiet_tag}{joined_str}{active_str}",
                     m.name, m.uid, m.msg_count
                 )
             })
@@ -219,6 +236,12 @@ pub(super) fn render_newmembers_card<'a>(
                     .label("Quick Graduate")
                     .emoji(unicode_emoji("🎓"))
                     .style(ButtonStyle::Success),
+            );
+            row.push(
+                CreateButton::new(ctrl.queue_id.to_string())
+                    .label("Queue Action")
+                    .emoji(unicode_emoji("📋"))
+                    .style(ButtonStyle::Primary),
             );
         }
         children.push(button_row(row));
@@ -317,6 +340,80 @@ pub(super) fn build_quick_graduate_modal<'a>(
             None,
             false,
             250,
+        ),
+    ])
+}
+
+pub(super) fn build_welcome_queue_action_modal<'a>(
+    modal_id: &'a str,
+    candidates: &[NewMemberEntry],
+) -> CreateModal<'a> {
+    let user_options: Vec<CreateSelectMenuOption<'a>> = candidates
+        .iter()
+        .take(25)
+        .map(|m| {
+            let status_desc = match m.queue_status.as_str() {
+                "claimed" => "Claimed",
+                "engaged" => "Engaged",
+                "escalated" => "Escalated",
+                _ => "Unclaimed",
+            };
+            CreateSelectMenuOption::new(truncate_chars(&m.name, 95), m.uid.to_string())
+                .description(format!("{status_desc} · {} msgs", m.msg_count))
+        })
+        .collect();
+
+    let action_options = vec![
+        CreateSelectMenuOption::new("🙋 Claim for Welcoming", "claim")
+            .description("Reserve this newcomer so volunteers don't double-welcome")
+            .default_selection(true),
+        CreateSelectMenuOption::new("↩️ Release Claim (Unclaim)", "unclaim")
+            .description("Put this newcomer back into the unclaimed queue"),
+        CreateSelectMenuOption::new("💚 Mark Engaged", "engage")
+            .description("Record that this newcomer is settled and chatting"),
+        CreateSelectMenuOption::new("🔄 Revert Engaged", "revert")
+            .description("Undo Engaged status back to Claimed/Pending"),
+        CreateSelectMenuOption::new("📝 Save Volunteer Note", "note")
+            .description("Update handoff notes without changing queue status"),
+    ];
+
+    CreateModal::new(modal_id, "Welcome Queue Action").components(vec![
+        modal_select_menu(
+            "Select Newcomer",
+            "Choose which newcomer from this page to update.",
+            CreateSelectMenu::new(
+                FIELD_QUEUE_USER,
+                CreateSelectMenuKind::String {
+                    options: user_options.into(),
+                },
+            )
+            .placeholder("Choose a member...")
+            .min_values(1)
+            .max_values(1)
+            .required(true),
+        ),
+        modal_select_menu(
+            "Queue Action",
+            "Pick what Welcome Queue update to apply.",
+            CreateSelectMenu::new(
+                FIELD_QUEUE_ACTION,
+                CreateSelectMenuKind::String {
+                    options: action_options.into(),
+                },
+            )
+            .min_values(1)
+            .max_values(1)
+            .required(true),
+        ),
+        modal_text_input(
+            "Volunteer Note (optional)",
+            "Optional handoff note for other Welcome Wagon volunteers.",
+            FIELD_QUEUE_NOTE,
+            InputTextStyle::Paragraph,
+            Some("e.g. Sent a warm hello in #introductions, interested in astronomy".into()),
+            None,
+            false,
+            500,
         ),
     ])
 }

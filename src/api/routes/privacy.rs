@@ -175,7 +175,7 @@ pub async fn get_public_privacy_policy() -> Json<PublicPrivacyPolicyResponse> {
         sections: vec![
             PublicPrivacyPolicySection {
                 heading: "What Data We Store",
-                body: "We store your Discord user ID alongside server participation data you create or trigger: onboarding approval status, Welcome Wagon message counts, XP and level totals, Tomato Game stats and bag inventory, Community Q&A questions/answers/votes, Suggestions, Ask a Mod thread transcripts, and moderation safety records.",
+                body: "We store your Discord user ID alongside server participation data you create or trigger: onboarding approval status, optional onboarding census selections, Welcome Wagon check-in and message counts, XP and level totals, Tomato Game stats and bag inventory, Community Q&A questions/answers/votes, Suggestions, Ask a Mod thread transcripts, and moderation safety records.",
             },
             PublicPrivacyPolicySection {
                 heading: "How We Protect Your Identity",
@@ -183,7 +183,7 @@ pub async fn get_public_privacy_policy() -> Json<PublicPrivacyPolicyResponse> {
             },
             PublicPrivacyPolicySection {
                 heading: "Your Choices & Controls",
-                body: "You can pause future collection for XP tracking, games, or Q&A at any time using /privacy opt-out in Discord or Privacy Settings on the web. You can also download a full copy of your data in JSON or CSV format, or request deletion of your personal data.",
+                body: "You can pause future collection for XP tracking, games, Q&A, birthday posts, or onboarding check-in DMs at any time using /privacy opt-out in Discord or Privacy Settings on the web. You can also download a full copy of your data in JSON or CSV format, or request deletion of your personal data.",
             },
             PublicPrivacyPolicySection {
                 heading: "How Deletion Works",

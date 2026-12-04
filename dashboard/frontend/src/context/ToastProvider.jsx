@@ -83,7 +83,21 @@ function ToastItem({ item, onDismiss }) {
     >
       <div className="flex items-start gap-2.5 px-3.5 py-3">
         <Icon className={`h-5 w-5 shrink-0 mt-0.5 ${cfg.iconColor}`} aria-hidden="true" />
-        <p className="flex-1 leading-snug">{item.message}</p>
+        <div className="flex-1 min-w-0 space-y-1.5">
+          <p className="leading-snug">{item.message}</p>
+          {item.action?.label && typeof item.action?.onClick === 'function' && (
+            <button
+              type="button"
+              onClick={() => {
+                onDismiss(item.id);
+                item.action.onClick();
+              }}
+              className="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-semibold bg-card/90 hover:bg-card border border-line text-accent-ink transition-colors"
+            >
+              {item.action.label}
+            </button>
+          )}
+        </div>
         <button
           type="button"
           onClick={() => onDismiss(item.id)}
@@ -112,19 +126,19 @@ export function ToastProvider({ children }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const addToast = useCallback((message, type = 'info', durationMs = 5500) => {
+  const addToast = useCallback((message, type = 'info', durationMs = 5500, action = null) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, message, type, durationMs }]);
+    setToasts((prev) => [...prev.slice(-3), { id, message, type, durationMs, action }]);
     return id;
   }, []);
 
   const value = useMemo(
     () => ({
       toast: addToast,
-      success: (msg, ms = 5000) => addToast(msg, 'success', ms),
-      error: (msg, ms = 7500) => addToast(msg, 'error', ms),
-      warning: (msg, ms = 6500) => addToast(msg, 'warning', ms),
-      info: (msg, ms = 5500) => addToast(msg, 'info', ms),
+      success: (msg, ms = 5000, action = null) => addToast(msg, 'success', ms, action),
+      error: (msg, ms = 7500, action = null) => addToast(msg, 'error', ms, action),
+      warning: (msg, ms = 6500, action = null) => addToast(msg, 'warning', ms, action),
+      info: (msg, ms = 5500, action = null) => addToast(msg, 'info', ms, action),
       dismissToast,
     }),
     [addToast, dismissToast]

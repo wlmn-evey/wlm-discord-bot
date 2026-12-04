@@ -469,6 +469,19 @@ async fn process_graduation_queue_once(
             Ok(()) => {
                 let _ = db::graduations::remove_from_queue(&state.pool, guild_id_raw, item.user_id)
                     .await;
+                let _ = db::onboarding::welcome_queue::mark_welcome_graduated(
+                    &state.pool,
+                    guild_id_raw,
+                    uid,
+                )
+                .await;
+                let _ = db::onboarding::checkins::cancel_pending_checkins_for_user(
+                    &state.pool,
+                    guild_id_raw,
+                    uid,
+                    "cancelled",
+                )
+                .await;
                 let mod_id = item
                     .requested_by
                     .and_then(from_db_id)
