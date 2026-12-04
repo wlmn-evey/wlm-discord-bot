@@ -1,41 +1,48 @@
 import React from 'react';
-import { ExclamationTriangleIcon } from '@heroicons/react/24/solid';
+import { ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import BrandLogo from './BrandLogo';
+import ComfortControls from './ComfortControls';
 
 function ConfigError({ missingKeys, onRetry }) {
   return (
-    <div className="min-h-screen bg-gray-900 flex flex-col items-center justify-center text-white p-4">
-      <div className="bg-gray-800 border border-red-500/80 rounded-xl shadow-xl p-8 max-w-2xl w-full">
-        <BrandLogo className="h-14 w-auto mb-5" />
-        <div className="flex items-center mb-5">
-          <ExclamationTriangleIcon className="h-11 w-11 text-red-400 mr-4 shrink-0" />
+    <div className="min-h-screen bg-canvas text-ink flex flex-col items-center justify-center p-4 relative">
+      <div className="fixed top-4 right-4 z-30">
+        <ComfortControls />
+      </div>
+      <div className="wlm-surface wlm-dialog-enter p-7 sm:p-8 max-w-2xl w-full space-y-5">
+        <BrandLogo className="h-12 w-auto" />
+        <div className="flex items-start gap-3.5">
+          <div className="p-2.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink shrink-0">
+            <ExclamationTriangleIcon className="h-6 w-6" aria-hidden="true" />
+          </div>
           <div>
-            <h1 className="text-2xl font-bold text-red-400">Bot Startup Configuration Missing</h1>
-            <p className="text-sm text-gray-400 mt-0.5">
-              Set the core bot credential in your environment before connecting to Discord. Per-server channels and roles are configured right inside the dashboard once the bot is online.
+            <h1 className="text-xl font-bold text-ink">Bot Startup Configuration Missing</h1>
+            <p className="text-sm text-ink-muted mt-1 leading-relaxed">
+              Add the core bot credentials to your server environment before connecting to Discord.
+              Per-server channels and roles are configured inside the dashboard once the bot is online.
             </p>
           </div>
         </div>
-        <p className="text-sm text-gray-200 mb-4 leading-relaxed">
-          Add the missing key(s) to your server <code className="text-yellow-200">.env</code> file (see{' '}
-          <code className="text-yellow-200">.env.example</code> for examples), then restart the bot:
+        <p className="text-sm text-ink-secondary leading-relaxed">
+          Add the missing keys to your <code className="px-1.5 py-0.5 rounded bg-inset text-ochre-ink">.env</code> file (see{' '}
+          <code className="px-1.5 py-0.5 rounded bg-inset text-ochre-ink">.env.example</code>), then restart the bot:
         </p>
-        <ul className="list-disc list-inside bg-gray-900 border border-gray-700 p-4 rounded-lg space-y-1.5">
+        <ul className="list-disc list-inside wlm-inset p-4 space-y-1.5">
           {missingKeys.map((key) => (
-            <li key={key} className="font-mono text-sm text-yellow-300">
+            <li key={key} className="font-mono text-sm text-ochre-ink">
               {key}
             </li>
           ))}
         </ul>
-        <div className="mt-6 flex items-center justify-between gap-4">
-          <p className="text-xs text-gray-400">
-            Once the bot restarts, click Check Again to open the dashboard.
+        <div className="pt-2 flex flex-wrap items-center justify-between gap-4 border-t border-line">
+          <p className="text-xs text-ink-muted">
+            Once the bot restarts, select Check Again to open the dashboard.
           </p>
           {onRetry && (
             <button
               type="button"
               onClick={onRetry}
-              className="shrink-0 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold px-4 py-2 rounded-lg transition"
+              className="wlm-pressable shrink-0 bg-accent hover:bg-accent-hover text-on-accent text-sm font-semibold px-4 py-2 rounded-xl"
             >
               Check Again
             </button>

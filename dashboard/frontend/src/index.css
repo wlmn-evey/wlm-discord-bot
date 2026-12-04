@@ -1,6 +1,576 @@
 @import "tailwindcss";
 
+/*
+ * Quiet Study Hall Design System
+ * Dual-theme OKLCH tokens calibrated separately for Warm Paper Light and Calm Charcoal Dark.
+ * Zero pure #000 or #fff surfaces; restrained Study Teal primary accent; smooth non-bouncy motion.
+ */
+
+@theme inline {
+  --font-sans: "Atkinson Hyperlegible Next", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-canvas: var(--surface-canvas);
+  --color-rail: var(--surface-rail);
+  --color-card: var(--surface-card);
+  --color-elevated: var(--surface-elevated);
+  --color-inset: var(--surface-inset);
+  --color-hover: var(--surface-hover);
+
+  --color-line: var(--border-subtle);
+  --color-line-strong: var(--border-strong);
+
+  --color-ink: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+  --color-on-accent: var(--ink-on-accent);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-soft-hover: var(--accent-soft-hover);
+  --color-accent-border: var(--accent-border);
+  --color-accent-ink: var(--accent-ink);
+
+  --color-sage-bg: var(--success-bg);
+  --color-sage-border: var(--success-border);
+  --color-sage-ink: var(--success-ink);
+  --color-sage-fill: var(--success-fill);
+
+  --color-ochre-bg: var(--warning-bg);
+  --color-ochre-border: var(--warning-border);
+  --color-ochre-ink: var(--warning-ink);
+  --color-ochre-fill: var(--warning-fill);
+
+  --color-clay-bg: var(--danger-bg);
+  --color-clay-border: var(--danger-border);
+  --color-clay-ink: var(--danger-ink);
+  --color-clay-fill: var(--danger-fill);
+
+  --color-sky-bg: var(--info-bg);
+  --color-sky-border: var(--info-border);
+  --color-sky-ink: var(--info-ink);
+}
+
+:root {
+  /* Motion curves: smooth exponential deceleration, never bounce or elastic */
+  --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+
+  --dur-instant: 110ms;
+  --dur-fast: 170ms;
+  --dur-normal: 230ms;
+  --dur-slow: 300ms;
+
+  /* Comfortable spacing scale (default) */
+  --wlm-page-pad: 1.5rem;
+  --wlm-section-gap: 1.5rem;
+  --wlm-card-pad: 1.25rem;
+  --wlm-control-py: 0.5625rem;
+  --wlm-nav-py: 0.5625rem;
+  --wlm-row-py: 0.875rem;
+}
+
+[data-density="compact"] {
+  --wlm-page-pad: 1rem;
+  --wlm-section-gap: 1rem;
+  --wlm-card-pad: 0.9375rem;
+  --wlm-control-py: 0.4375rem;
+  --wlm-nav-py: 0.4375rem;
+  --wlm-row-py: 0.625rem;
+}
+
+/* ============================================================================
+ * CALM CHARCOAL DARK MODE (Default & [data-theme="dark"])
+ * 3-step tonal surface elevation, soft warm chalk ink, Study Teal primary
+ * ============================================================================ */
+:root,
+[data-theme="dark"] {
+  --surface-rail: oklch(0.155 0.010 205);
+  --surface-canvas: oklch(0.178 0.010 205);
+  --surface-inset: oklch(0.195 0.010 205);
+  --surface-card: oklch(0.218 0.011 205);
+  --surface-elevated: oklch(0.245 0.012 205);
+  --surface-hover: oklch(0.265 0.012 205);
+
+  --border-subtle: oklch(0.305 0.012 205);
+  --border-strong: oklch(0.385 0.013 205);
+  --border-focus: oklch(0.74 0.090 196);
+
+  --ink-primary: oklch(0.935 0.007 85);
+  --ink-secondary: oklch(0.79 0.008 85);
+  --ink-muted: oklch(0.665 0.008 85);
+  --ink-on-accent: oklch(0.98 0.005 85);
+
+  --accent: oklch(0.54 0.088 196);
+  --accent-hover: oklch(0.60 0.092 196);
+  --accent-soft: oklch(0.265 0.032 196);
+  --accent-soft-hover: oklch(0.305 0.038 196);
+  --accent-border: oklch(0.46 0.068 196);
+  --accent-ink: oklch(0.81 0.075 196);
+
+  --success-bg: oklch(0.24 0.035 155);
+  --success-border: oklch(0.42 0.065 155);
+  --success-ink: oklch(0.82 0.080 155);
+  --success-fill: oklch(0.50 0.095 155);
+  --success-fill-hover: oklch(0.56 0.10 155);
+
+  --warning-bg: oklch(0.26 0.042 78);
+  --warning-border: oklch(0.48 0.085 78);
+  --warning-ink: oklch(0.84 0.092 80);
+  --warning-fill: oklch(0.58 0.115 72);
+  --warning-fill-hover: oklch(0.64 0.12 72);
+
+  --danger-bg: oklch(0.24 0.045 22);
+  --danger-border: oklch(0.46 0.095 22);
+  --danger-ink: oklch(0.80 0.095 22);
+  --danger-fill: oklch(0.52 0.145 24);
+  --danger-fill-hover: oklch(0.58 0.15 24);
+
+  --info-bg: oklch(0.24 0.035 232);
+  --info-border: oklch(0.44 0.068 232);
+  --info-ink: oklch(0.81 0.078 232);
+
+  --shadow-card: 0 1px 2px oklch(0.08 0.01 205 / 0.35);
+  --shadow-popover: 0 12px 32px oklch(0.06 0.01 205 / 0.52), 0 2px 6px oklch(0.06 0.01 205 / 0.3);
+  --shadow-dialog: 0 24px 56px oklch(0.05 0.01 205 / 0.62);
+  --scrim: oklch(0.08 0.01 205 / 0.66);
+
+  /* Remap Tailwind default grays & indigo onto Calm Charcoal + Study Teal so every page matches */
+  --color-gray-950: oklch(0.145 0.010 205);
+  --color-gray-900: oklch(0.178 0.010 205);
+  --color-gray-800: oklch(0.218 0.011 205);
+  --color-gray-700: oklch(0.285 0.012 205);
+  --color-gray-600: oklch(0.365 0.013 205);
+  --color-gray-500: oklch(0.61 0.008 85);
+  --color-gray-400: oklch(0.69 0.008 85);
+  --color-gray-300: oklch(0.81 0.008 85);
+  --color-gray-200: oklch(0.89 0.007 85);
+  --color-gray-100: oklch(0.94 0.006 85);
+  --color-gray-50: oklch(0.97 0.005 85);
+
+  --color-slate-950: oklch(0.145 0.010 205);
+  --color-slate-900: oklch(0.178 0.010 205);
+  --color-slate-800: oklch(0.218 0.011 205);
+  --color-slate-700: oklch(0.285 0.012 205);
+  --color-slate-600: oklch(0.365 0.013 205);
+  --color-slate-400: oklch(0.69 0.008 85);
+  --color-slate-300: oklch(0.81 0.008 85);
+
+  --color-indigo-950: oklch(0.235 0.032 196);
+  --color-indigo-900: oklch(0.275 0.038 196);
+  --color-indigo-800: oklch(0.33 0.050 196);
+  --color-indigo-700: oklch(0.45 0.075 196);
+  --color-indigo-600: oklch(0.53 0.088 196);
+  --color-indigo-500: oklch(0.60 0.092 196);
+  --color-indigo-400: oklch(0.74 0.085 196);
+  --color-indigo-300: oklch(0.82 0.075 196);
+  --color-indigo-200: oklch(0.88 0.055 196);
+  --color-indigo-100: oklch(0.93 0.035 196);
+
+  --color-emerald-950: oklch(0.22 0.034 155);
+  --color-emerald-900: oklch(0.26 0.042 155);
+  --color-emerald-700: oklch(0.42 0.070 155);
+  --color-emerald-600: oklch(0.50 0.095 155);
+  --color-emerald-500: oklch(0.58 0.100 155);
+  --color-emerald-400: oklch(0.74 0.090 155);
+  --color-emerald-300: oklch(0.82 0.080 155);
+  --color-emerald-200: oklch(0.88 0.060 155);
+  --color-emerald-100: oklch(0.93 0.035 155);
+
+  --color-amber-950: oklch(0.24 0.038 78);
+  --color-amber-900: oklch(0.28 0.048 78);
+  --color-amber-700: oklch(0.47 0.088 76);
+  --color-amber-600: oklch(0.56 0.112 72);
+  --color-amber-500: oklch(0.64 0.118 74);
+  --color-amber-400: oklch(0.77 0.105 78);
+  --color-amber-300: oklch(0.84 0.092 80);
+  --color-amber-200: oklch(0.89 0.072 82);
+  --color-amber-100: oklch(0.94 0.045 84);
+
+  --color-red-950: oklch(0.23 0.042 22);
+  --color-red-900: oklch(0.27 0.054 22);
+  --color-red-700: oklch(0.47 0.125 22);
+  --color-red-600: oklch(0.52 0.145 24);
+  --color-red-500: oklch(0.60 0.145 24);
+  --color-red-400: oklch(0.74 0.115 22);
+  --color-red-300: oklch(0.81 0.095 22);
+  --color-red-200: oklch(0.87 0.070 22);
+  --color-red-100: oklch(0.93 0.042 22);
+
+  --color-rose-950: oklch(0.23 0.042 12);
+  --color-rose-900: oklch(0.27 0.054 12);
+  --color-rose-600: oklch(0.53 0.140 14);
+  --color-rose-500: oklch(0.61 0.140 14);
+  --color-rose-400: oklch(0.75 0.110 14);
+  --color-rose-300: oklch(0.82 0.090 14);
+  --color-rose-200: oklch(0.88 0.065 14);
+
+  --color-sky-950: oklch(0.23 0.032 232);
+  --color-sky-900: oklch(0.27 0.042 232);
+  --color-sky-600: oklch(0.52 0.095 232);
+  --color-sky-500: oklch(0.60 0.100 232);
+  --color-sky-400: oklch(0.75 0.088 232);
+  --color-sky-300: oklch(0.82 0.075 232);
+  --color-sky-200: oklch(0.88 0.055 232);
+}
+
+/* ============================================================================
+ * WARM PAPER LIGHT MODE ([data-theme="light"])
+ * Soft parchment paper surfaces, calm deep teal-slate accent, zero white glare
+ * ============================================================================ */
+[data-theme="light"] {
+  --surface-rail: oklch(0.938 0.010 85);
+  --surface-canvas: oklch(0.964 0.008 85);
+  --surface-inset: oklch(0.924 0.010 85);
+  --surface-card: oklch(0.988 0.005 85);
+  --surface-elevated: oklch(0.992 0.004 85);
+  --surface-hover: oklch(0.912 0.011 85);
+
+  --border-subtle: oklch(0.862 0.011 85);
+  --border-strong: oklch(0.778 0.013 85);
+  --border-focus: oklch(0.45 0.090 196);
+
+  --ink-primary: oklch(0.215 0.012 196);
+  --ink-secondary: oklch(0.365 0.012 196);
+  --ink-muted: oklch(0.485 0.010 196);
+  --ink-on-accent: oklch(0.988 0.005 85);
+
+  --accent: oklch(0.44 0.088 196);
+  --accent-hover: oklch(0.38 0.092 196);
+  --accent-soft: oklch(0.928 0.024 196);
+  --accent-soft-hover: oklch(0.892 0.032 196);
+  --accent-border: oklch(0.73 0.055 196);
+  --accent-ink: oklch(0.36 0.085 196);
+
+  --success-bg: oklch(0.938 0.026 155);
+  --success-border: oklch(0.74 0.062 155);
+  --success-ink: oklch(0.36 0.088 155);
+  --success-fill: oklch(0.44 0.098 155);
+  --success-fill-hover: oklch(0.38 0.102 155);
+
+  --warning-bg: oklch(0.946 0.034 84);
+  --warning-border: oklch(0.77 0.085 78);
+  --warning-ink: oklch(0.42 0.102 68);
+  --warning-fill: oklch(0.50 0.115 68);
+  --warning-fill-hover: oklch(0.44 0.118 68);
+
+  --danger-bg: oklch(0.942 0.028 22);
+  --danger-border: oklch(0.75 0.082 22);
+  --danger-ink: oklch(0.43 0.128 24);
+  --danger-fill: oklch(0.48 0.148 24);
+  --danger-fill-hover: oklch(0.42 0.152 24);
+
+  --info-bg: oklch(0.938 0.022 232);
+  --info-border: oklch(0.74 0.058 232);
+  --info-ink: oklch(0.38 0.082 232);
+
+  --shadow-card: 0 1px 2px oklch(0.25 0.015 85 / 0.06), 0 1px 1px oklch(0.25 0.015 85 / 0.04);
+  --shadow-popover: 0 12px 28px oklch(0.25 0.015 85 / 0.12), 0 2px 6px oklch(0.25 0.015 85 / 0.06);
+  --shadow-dialog: 0 20px 48px oklch(0.22 0.015 85 / 0.18), 0 4px 12px oklch(0.22 0.015 85 / 0.08);
+  --scrim: oklch(0.20 0.012 205 / 0.42);
+
+  /* Calibrated Light Mode mapping for legacy Tailwind dark-only utility classes across all pages */
+  --color-gray-950: oklch(0.910 0.011 85);
+  --color-gray-900: oklch(0.948 0.009 85);
+  --color-gray-800: oklch(0.988 0.005 85);
+  --color-gray-700: oklch(0.902 0.011 85);
+  --color-gray-600: oklch(0.848 0.012 85);
+  --color-gray-500: oklch(0.495 0.010 196);
+  --color-gray-400: oklch(0.435 0.011 196);
+  --color-gray-300: oklch(0.325 0.012 196);
+  --color-gray-200: oklch(0.245 0.012 196);
+  --color-gray-100: oklch(0.205 0.012 196);
+  --color-gray-50: oklch(0.18 0.012 196);
+
+  --color-slate-950: oklch(0.910 0.011 85);
+  --color-slate-900: oklch(0.948 0.009 85);
+  --color-slate-800: oklch(0.988 0.005 85);
+  --color-slate-700: oklch(0.902 0.011 85);
+  --color-slate-600: oklch(0.848 0.012 85);
+  --color-slate-400: oklch(0.435 0.011 196);
+  --color-slate-300: oklch(0.325 0.012 196);
+  --color-slate-200: oklch(0.245 0.012 196);
+
+  /* Study Teal ramp for Light Mode: 950/900 = soft pastel tint, 600/500 = solid button fill, 400..100 = deep readable ink */
+  --color-indigo-950: oklch(0.935 0.022 196);
+  --color-indigo-900: oklch(0.918 0.028 196);
+  --color-indigo-800: oklch(0.875 0.038 196);
+  --color-indigo-700: oklch(0.55 0.070 196);
+  --color-indigo-600: oklch(0.44 0.088 196);
+  --color-indigo-500: oklch(0.39 0.092 196);
+  --color-indigo-400: oklch(0.42 0.088 196);
+  --color-indigo-300: oklch(0.37 0.085 196);
+  --color-indigo-200: oklch(0.32 0.080 196);
+  --color-indigo-100: oklch(0.27 0.072 196);
+
+  /* Botanical Sage */
+  --color-emerald-950: oklch(0.942 0.024 155);
+  --color-emerald-900: oklch(0.925 0.030 155);
+  --color-emerald-800: oklch(0.88 0.042 155);
+  --color-emerald-700: oklch(0.68 0.072 155);
+  --color-emerald-600: oklch(0.44 0.098 155);
+  --color-emerald-500: oklch(0.39 0.102 155);
+  --color-emerald-400: oklch(0.41 0.092 155);
+  --color-emerald-300: oklch(0.36 0.088 155);
+  --color-emerald-200: oklch(0.32 0.082 155);
+  --color-emerald-100: oklch(0.28 0.072 155);
+
+  --color-green-950: oklch(0.942 0.024 155);
+  --color-green-900: oklch(0.925 0.030 155);
+  --color-green-700: oklch(0.68 0.072 155);
+  --color-green-600: oklch(0.44 0.098 155);
+  --color-green-500: oklch(0.39 0.102 155);
+  --color-green-400: oklch(0.41 0.092 155);
+  --color-green-300: oklch(0.36 0.088 155);
+  --color-green-200: oklch(0.32 0.082 155);
+
+  /* Warm Ochre */
+  --color-amber-950: oklch(0.950 0.032 84);
+  --color-amber-900: oklch(0.935 0.040 82);
+  --color-amber-800: oklch(0.89 0.055 80);
+  --color-amber-700: oklch(0.72 0.090 76);
+  --color-amber-600: oklch(0.50 0.115 68);
+  --color-amber-500: oklch(0.45 0.118 66);
+  --color-amber-400: oklch(0.47 0.112 68);
+  --color-amber-300: oklch(0.42 0.105 66);
+  --color-amber-200: oklch(0.37 0.098 64);
+  --color-amber-100: oklch(0.32 0.088 62);
+
+  --color-yellow-950: oklch(0.955 0.032 90);
+  --color-yellow-900: oklch(0.940 0.042 88);
+  --color-yellow-700: oklch(0.72 0.090 80);
+  --color-yellow-600: oklch(0.50 0.115 72);
+  --color-yellow-500: oklch(0.46 0.118 70);
+  --color-yellow-400: oklch(0.47 0.110 70);
+  --color-yellow-300: oklch(0.42 0.102 68);
+  --color-yellow-200: oklch(0.38 0.095 66);
+
+  /* Terracotta Crimson / Rose */
+  --color-red-950: oklch(0.946 0.025 22);
+  --color-red-900: oklch(0.928 0.034 22);
+  --color-red-800: oklch(0.885 0.048 22);
+  --color-red-700: oklch(0.50 0.145 24);
+  --color-red-600: oklch(0.47 0.148 24);
+  --color-red-500: oklch(0.43 0.148 24);
+  --color-red-400: oklch(0.46 0.135 24);
+  --color-red-300: oklch(0.42 0.130 24);
+  --color-red-200: oklch(0.37 0.120 24);
+  --color-red-100: oklch(0.33 0.105 24);
+
+  --color-rose-950: oklch(0.946 0.025 14);
+  --color-rose-900: oklch(0.928 0.034 14);
+  --color-rose-700: oklch(0.50 0.140 14);
+  --color-rose-600: oklch(0.47 0.145 14);
+  --color-rose-500: oklch(0.43 0.145 14);
+  --color-rose-400: oklch(0.46 0.130 14);
+  --color-rose-300: oklch(0.42 0.125 14);
+  --color-rose-200: oklch(0.37 0.115 14);
+
+  /* Slate Sky / Teal / Purple / Blue / Orange */
+  --color-sky-950: oklch(0.942 0.022 232);
+  --color-sky-900: oklch(0.925 0.028 232);
+  --color-sky-700: oklch(0.66 0.072 232);
+  --color-sky-600: oklch(0.44 0.095 232);
+  --color-sky-500: oklch(0.40 0.098 232);
+  --color-sky-400: oklch(0.42 0.090 232);
+  --color-sky-300: oklch(0.37 0.085 232);
+  --color-sky-200: oklch(0.33 0.078 232);
+
+  --color-teal-950: oklch(0.938 0.024 185);
+  --color-teal-900: oklch(0.920 0.030 185);
+  --color-teal-700: oklch(0.66 0.070 185);
+  --color-teal-600: oklch(0.44 0.090 185);
+  --color-teal-500: oklch(0.40 0.092 185);
+  --color-teal-400: oklch(0.41 0.088 185);
+  --color-teal-300: oklch(0.36 0.084 185);
+  --color-teal-200: oklch(0.32 0.078 185);
+
+  --color-cyan-950: oklch(0.940 0.022 205);
+  --color-cyan-900: oklch(0.922 0.028 205);
+  --color-cyan-400: oklch(0.42 0.088 205);
+  --color-cyan-300: oklch(0.37 0.084 205);
+  --color-cyan-200: oklch(0.33 0.078 205);
+
+  --color-blue-950: oklch(0.940 0.022 248);
+  --color-blue-900: oklch(0.922 0.028 248);
+  --color-blue-600: oklch(0.45 0.115 248);
+  --color-blue-500: oklch(0.41 0.118 248);
+  --color-blue-400: oklch(0.43 0.110 248);
+  --color-blue-300: oklch(0.38 0.105 248);
+  --color-blue-200: oklch(0.34 0.098 248);
+
+  --color-purple-950: oklch(0.944 0.022 300);
+  --color-purple-900: oklch(0.926 0.030 300);
+  --color-purple-600: oklch(0.45 0.125 300);
+  --color-purple-500: oklch(0.41 0.128 300);
+  --color-purple-400: oklch(0.44 0.118 300);
+  --color-purple-300: oklch(0.39 0.112 300);
+  --color-purple-200: oklch(0.35 0.102 300);
+
+  --color-violet-950: oklch(0.944 0.022 290);
+  --color-violet-900: oklch(0.926 0.030 290);
+  --color-violet-600: oklch(0.45 0.125 290);
+  --color-violet-400: oklch(0.44 0.118 290);
+  --color-violet-300: oklch(0.39 0.112 290);
+  --color-violet-200: oklch(0.35 0.102 290);
+
+  --color-orange-950: oklch(0.948 0.030 52);
+  --color-orange-900: oklch(0.930 0.038 52);
+  --color-orange-600: oklch(0.50 0.135 46);
+  --color-orange-400: oklch(0.46 0.125 46);
+  --color-orange-300: oklch(0.42 0.118 46);
+  --color-orange-200: oklch(0.37 0.108 46);
+
+  --color-pink-950: oklch(0.948 0.025 352);
+  --color-pink-900: oklch(0.930 0.034 352);
+  --color-pink-600: oklch(0.47 0.135 352);
+  --color-pink-500: oklch(0.44 0.135 352);
+  --color-pink-400: oklch(0.45 0.125 352);
+  --color-pink-300: oklch(0.41 0.120 352);
+  --color-pink-200: oklch(0.36 0.110 352);
+
+  --color-fuchsia-950: oklch(0.948 0.025 326);
+  --color-fuchsia-900: oklch(0.930 0.034 326);
+  --color-fuchsia-600: oklch(0.46 0.135 326);
+  --color-fuchsia-500: oklch(0.43 0.135 326);
+  --color-fuchsia-400: oklch(0.44 0.125 326);
+  --color-fuchsia-300: oklch(0.40 0.120 326);
+  --color-fuchsia-200: oklch(0.35 0.110 326);
+}
+
+/* ============================================================================
+ * LIGHT MODE STRUCTURAL CONTRAST GUARDRAILS FOR LEGACY UTILITY CLASSES
+ * ============================================================================ */
+[data-theme="light"] .text-white {
+  color: var(--ink-primary);
+}
+
+[data-theme="light"] .hover\:text-white:hover {
+  color: var(--ink-primary);
+}
+
+/* Preserve crisp warm off-white text on solid filled accent/status buttons */
+[data-theme="light"] .bg-accent,
+[data-theme="light"] .bg-accent.text-white,
+[data-theme="light"] .bg-indigo-600.text-white,
+[data-theme="light"] .bg-indigo-500.text-white,
+[data-theme="light"] .bg-indigo-700.text-white,
+[data-theme="light"] .bg-emerald-600.text-white,
+[data-theme="light"] .bg-emerald-500.text-white,
+[data-theme="light"] .bg-green-600.text-white,
+[data-theme="light"] .bg-red-600.text-white,
+[data-theme="light"] .bg-red-700.text-white,
+[data-theme="light"] .bg-red-500.text-white,
+[data-theme="light"] .bg-rose-600.text-white,
+[data-theme="light"] .bg-amber-600.text-white,
+[data-theme="light"] .bg-amber-500.text-white,
+[data-theme="light"] .bg-sky-600.text-white,
+[data-theme="light"] .bg-teal-600.text-white,
+[data-theme="light"] .bg-blue-600.text-white,
+[data-theme="light"] .bg-purple-600.text-white,
+[data-theme="light"] .bg-orange-600.text-white,
+[data-theme="light"] .hover\:bg-red-700.hover\:text-white:hover,
+[data-theme="light"] .hover\:bg-red-600.hover\:text-white:hover,
+[data-theme="light"] .hover\:bg-indigo-600.hover\:text-white:hover,
+[data-theme="light"] .hover\:bg-emerald-600.hover\:text-white:hover {
+  color: var(--ink-on-accent);
+}
+
+[data-theme="light"] .bg-indigo-600 .text-white,
+[data-theme="light"] .bg-emerald-600 .text-white,
+[data-theme="light"] .bg-red-600 .text-white,
+[data-theme="light"] .bg-red-700 .text-white,
+[data-theme="light"] .bg-amber-600 .text-white {
+  color: var(--ink-on-accent);
+}
+
+/* Crisp structural borders in Warm Paper Light Mode (prevents pale-on-pale gray-800/700 borders) */
+[data-theme="light"] .border-gray-800,
+[data-theme="light"] .border-gray-700,
+[data-theme="light"] .border-gray-700\/80,
+[data-theme="light"] .border-gray-700\/70,
+[data-theme="light"] .border-slate-800,
+[data-theme="light"] .border-slate-700 {
+  border-color: var(--border-subtle);
+}
+
+[data-theme="light"] .border-gray-600,
+[data-theme="light"] .hover\:border-gray-600:hover {
+  border-color: var(--border-strong);
+}
+
+[data-theme="light"] .divide-gray-800 > :not(:last-child),
+[data-theme="light"] .divide-gray-700 > :not(:last-child),
+[data-theme="light"] .divide-gray-700\/70 > :not(:last-child) {
+  border-color: var(--border-subtle);
+}
+
+/* Soft card shadows in Light Mode where depth comes from gentle elevation */
+[data-theme="light"] .bg-gray-800.border,
+[data-theme="light"] .wlm-surface {
+  box-shadow: var(--shadow-card);
+}
+
+/* Ensure form controls have crisp borders and readable background in both themes */
+[data-theme="light"] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+[data-theme="light"] select,
+[data-theme="light"] textarea {
+  border-color: var(--border-strong);
+}
+
+/* ============================================================================
+ * BASE LAYER: TYPOGRAPHY, READING COMFORT, ACCESSIBILITY
+ * ============================================================================ */
 @layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-kerning: normal;
+  }
+
+  [data-theme="dark"] body {
+    letter-spacing: 0.008em;
+    line-height: 1.55;
+  }
+
+  [data-theme="light"] body {
+    letter-spacing: 0;
+    line-height: 1.55;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+    transition:
+      background-color var(--dur-normal) var(--ease-out-quart),
+      color var(--dur-normal) var(--ease-out-quart);
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  table,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-ligatures: none;
+  }
+
   button:not(:disabled),
   [role="button"] {
     cursor: pointer;
@@ -10,8 +580,279 @@
   button:focus-visible,
   input:focus-visible,
   select:focus-visible,
-  textarea:focus-visible {
-    outline: 2px solid #818cf8;
+  textarea:focus-visible,
+  [tabindex]:focus-visible {
+    outline: 2.5px solid var(--border-focus);
     outline-offset: 2px;
+    border-radius: 6px;
+  }
+
+  ::selection {
+    background-color: var(--accent-soft);
+    color: var(--ink-primary);
+  }
+}
+
+/* ============================================================================
+ * PURPOSEFUL MOTION & MICRO-INTERACTION PRIMITIVES
+ * ============================================================================ */
+@keyframes wlm-fade-lift {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes wlm-fade-only {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes wlm-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes wlm-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes wlm-slide-right {
+  from {
+    opacity: 0.4;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes wlm-slide-left {
+  from {
+    opacity: 0.4;
+    transform: translateX(-28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes wlm-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes wlm-toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes wlm-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.wlm-page-enter {
+  animation: wlm-fade-lift var(--dur-normal) var(--ease-out-quart) both;
+}
+
+.wlm-popover-enter {
+  animation: wlm-popover-in var(--dur-fast) var(--ease-out-quart) both;
+  transform-origin: top center;
+}
+
+.wlm-dialog-enter {
+  animation: wlm-dialog-in var(--dur-normal) var(--ease-out-quint) both;
+}
+
+.wlm-scrim-enter {
+  animation: wlm-fade-only var(--dur-fast) var(--ease-out-quart) both;
+}
+
+.wlm-drawer-right {
+  animation: wlm-slide-right var(--dur-slow) var(--ease-out-expo) both;
+}
+
+.wlm-drawer-left {
+  animation: wlm-slide-left var(--dur-slow) var(--ease-out-expo) both;
+}
+
+.wlm-toast-enter {
+  animation: wlm-toast-in var(--dur-normal) var(--ease-out-quint) both;
+}
+
+.wlm-toast-bar {
+  transform-origin: left center;
+  animation: wlm-toast-countdown var(--toast-duration, 5000ms) linear forwards;
+}
+
+.wlm-toast-item:hover .wlm-toast-bar,
+.wlm-toast-item:focus-within .wlm-toast-bar {
+  animation-play-state: paused;
+}
+
+/* Smooth CSS Grid accordion (no layout-property height jank) */
+.wlm-accordion {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--dur-normal) var(--ease-out-quart),
+    opacity var(--dur-fast) var(--ease-out-quart);
+}
+
+.wlm-accordion[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.wlm-accordion > div {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Calm tactile button response */
+.wlm-pressable {
+  transition:
+    background-color var(--dur-fast) var(--ease-out-quart),
+    border-color var(--dur-fast) var(--ease-out-quart),
+    color var(--dur-fast) var(--ease-out-quart),
+    transform var(--dur-instant) var(--ease-out-quart),
+    box-shadow var(--dur-fast) var(--ease-out-quart);
+}
+
+.wlm-pressable:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* Gentle interactive card hover (lift only 1px, crisp border shift) */
+.wlm-card-interactive {
+  transition:
+    background-color var(--dur-fast) var(--ease-out-quart),
+    border-color var(--dur-fast) var(--ease-out-quart),
+    transform var(--dur-fast) var(--ease-out-quart),
+    box-shadow var(--dur-fast) var(--ease-out-quart);
+}
+
+.wlm-card-interactive:hover {
+  border-color: var(--accent-border);
+  transform: translateY(-1px);
+}
+
+/* Calm loading skeleton */
+.wlm-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--surface-inset) 0%,
+    var(--surface-hover) 50%,
+    var(--surface-inset) 100%
+  );
+  background-size: 200% 100%;
+  animation: wlm-shimmer 2.1s linear infinite;
+  border-radius: 8px;
+}
+
+/* Theme & spacing helper surfaces */
+.wlm-surface {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+}
+
+.wlm-inset {
+  background-color: var(--surface-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+
+.wlm-popover {
+  background-color: var(--surface-elevated);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-popover);
+}
+
+/* ============================================================================
+ * CALM MOTION & OS REDUCED MOTION SUPPORT
+ * Preserves clear focus states and instant feedback while removing spatial motion
+ * ============================================================================ */
+[data-motion="calm"] .wlm-page-enter,
+[data-motion="calm"] .wlm-popover-enter,
+[data-motion="calm"] .wlm-dialog-enter,
+[data-motion="calm"] .wlm-drawer-right,
+[data-motion="calm"] .wlm-drawer-left,
+[data-motion="calm"] .wlm-toast-enter {
+  animation: wlm-fade-only 100ms ease-out both;
+}
+
+[data-motion="calm"] .wlm-card-interactive:hover,
+[data-motion="calm"] .wlm-pressable:active:not(:disabled) {
+  transform: none;
+}
+
+[data-motion="calm"] .wlm-accordion {
+  transition: opacity 100ms ease-out;
+}
+
+[data-motion="calm"] .wlm-skeleton {
+  animation: none;
+  background: var(--surface-inset);
+}
+
+[data-motion="calm"] *,
+[data-motion="calm"] *::before,
+[data-motion="calm"] *::after {
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) .wlm-page-enter,
+  :root:not([data-motion="full"]) .wlm-popover-enter,
+  :root:not([data-motion="full"]) .wlm-dialog-enter,
+  :root:not([data-motion="full"]) .wlm-drawer-right,
+  :root:not([data-motion="full"]) .wlm-drawer-left,
+  :root:not([data-motion="full"]) .wlm-toast-enter {
+    animation: wlm-fade-only 90ms ease-out both;
+  }
+
+  :root:not([data-motion="full"]) .wlm-skeleton {
+    animation: none;
+    background: var(--surface-inset);
   }
 }

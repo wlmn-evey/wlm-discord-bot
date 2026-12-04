@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark" data-motion="full" data-density="comfortable">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#111827" />
+    <meta name="theme-color" content="#161b1d" />
     <meta name="description" content="Wanna Learn More Network Discord Bot Staff Dashboard and Member Portals" />
     <meta property="og:title" content="WLM Staff Dashboard" />
     <meta property="og:description" content="Wanna Learn More Network community dashboard and member portals." />
@@ -13,9 +13,53 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192x192.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:ital,wght@0,400..700;1,400..700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
     <title>WLM Staff Dashboard</title>
+    <script>
+      (function () {
+        try {
+          var root = document.documentElement;
+          var storedTheme = localStorage.getItem('wlm_theme') || 'system';
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolvedTheme =
+            storedTheme === 'light' || storedTheme === 'dark'
+              ? storedTheme
+              : prefersDark
+                ? 'dark'
+                : 'light';
+          root.dataset.theme = resolvedTheme;
+          root.style.colorScheme = resolvedTheme;
+
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute('content', resolvedTheme === 'light' ? '#f6f4ef' : '#161b1d');
+          }
+
+          var storedMotion = localStorage.getItem('wlm_motion') || 'system';
+          var prefersReduce =
+            window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          var resolvedMotion =
+            storedMotion === 'calm' || storedMotion === 'full'
+              ? storedMotion
+              : prefersReduce
+                ? 'calm'
+                : 'full';
+          root.dataset.motion = resolvedMotion;
+
+          var storedDensity = localStorage.getItem('wlm_density') || 'comfortable';
+          root.dataset.density = storedDensity === 'compact' ? 'compact' : 'comfortable';
+        } catch (e) {
+          // Ignore storage errors in restricted browsing contexts
+        }
+      })();
+    </script>
   </head>
-  <body class="bg-gray-900 text-white">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

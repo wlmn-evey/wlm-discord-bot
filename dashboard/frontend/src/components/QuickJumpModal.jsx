@@ -1,0 +1,284 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  GlobeAltIcon,
+  MagnifyingGlassIcon,
+  MoonIcon,
+  PauseCircleIcon,
+  ServerStackIcon,
+  SparklesIcon,
+  SunIcon,
+  ViewColumnsIcon,
+  XMarkIcon,
+} from '@heroicons/react/24/outline';
+import { NAV_GROUPS } from '../navigation';
+import { usePreferences } from '../context/PreferencesContext';
+import { useModalEscape } from './modalStack';
+
+/**
+ * Calm Quick Jump dialog (Cmd+K / Ctrl+K) for jumping straight to any page,
+ * switching servers, or adjusting sensory comfort without hunting through menus.
+ */
+export default function QuickJumpModal({
+  open,
+  onClose,
+  guildId,
+  activeGuild,
+  user,
+  connectedGuilds = [],
+  isBotOwner = false,
+  onBeforeNavigate,
+}) {
+  const navigate = useNavigate();
+  const {
+    resolvedTheme,
+    setThemePreference,
+    isCalmMotion,
+    toggleCalmMotion,
+    density,
+    toggleDensity,
+  } = usePreferences();
+
+  const [query, setQuery] = useState('');
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const inputRef = useRef(null);
+
+  useModalEscape(open, onClose, false);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    setQuery('');
+    setSelectedIndex(0);
+    const id = window.requestAnimationFrame(() => inputRef.current?.focus());
+    return () => window.cancelAnimationFrame(id);
+  }, [open]);
+
+  const caps = activeGuild?.capabilities || user?.capabilities;
+  const basePrefix = guildId ? `/g/${guildId}` : '';
+
+  const allEntries = useMemo(() => {
+    const entries = [];
+
+    if (guildId) {
+      for (const group of NAV_GROUPS) {
+        for (const item of group.items) {
+          if (!item.allowed(caps, activeGuild)) continue;
+          entries.push({
+            id: `nav:${item.href || 'overview'}`,
+            group: group.label,
+            label: item.name,
+            hint: group.label,
+            keywords: `${item.name} ${group.label} ${item.keywords || ''}`.toLowerCase(),
+            icon: item.icon,
+            href: `${basePrefix}${item.href || ''}`,
+          });
+        }
+      }
+    }
+
+    entries.push({
+      id: 'platform:servers',
+      group: 'Servers',
+      label: 'All Servers & Add Bot',
+      hint: 'Server Directory',
+      keywords: 'servers directory invite add bot switch',
+      icon: ServerStackIcon,
+      href: '/servers',
+    });
+
+    if (isBotOwner) {
+      entries.push({
+        id: 'platform:networks',
+        group: 'Servers',
+        label: 'Community Networks Console',
+        hint: 'Owner',
+        keywords: 'owner networks linked sister servers',
+        icon: GlobeAltIcon,
+        href: '/owner/networks',
+      });
+    }
+
+    for (const g of connectedGuilds) {
+      if (g.guild_id === guildId) continue;
+      entries.push({
+        id: `guild:${g.guild_id}`,
+        group: 'Switch Server',
+        label: g.name,
+        hint: g.network_name || (g.is_primary ? 'Primary' : 'Standalone'),
+        keywords: `switch server guild ${g.name} ${g.network_name || ''}`.toLowerCase(),
+        icon: ServerStackIcon,
+        href: `/g/${g.guild_id}`,
+      });
+    }
+
+    entries.push(
+      {
+        id: 'pref:theme',
+        group: 'Display & Comfort',
+        label:
+          resolvedTheme === 'dark'
+            ? 'Switch to Warm Light mode'
+            : 'Switch to Calm Dark mode',
+        hint: 'Appearance',
+        keywords: 'theme dark light paper glare color mode',
+        icon: resolvedTheme === 'dark' ? SunIcon : MoonIcon,
+        action: () => setThemePreference(resolvedTheme === 'dark' ? 'light' : 'dark'),
+      },
+      {
+        id: 'pref:motion',
+        group: 'Display & Comfort',
+        label: isCalmMotion ? 'Use Standard Motion' : 'Turn on Calm Motion (reduced movement)',
+        hint: isCalmMotion ? 'Currently Calm' : 'Currently Standard',
+        keywords: 'calm reduced motion animation stillness sensory',
+        icon: isCalmMotion ? SparklesIcon : PauseCircleIcon,
+        action: () => toggleCalmMotion(),
+      },
+      {
+        id: 'pref:density',
+        group: 'Display & Comfort',
+        label:
+          density === 'comfortable'
+            ? 'Switch to Compact spacing'
+            : 'Switch to Comfortable spacing',
+        hint: density === 'comfortable' ? 'Currently Comfortable' : 'Currently Compact',
+        keywords: 'spacing density compact comfortable breathing room',
+        icon: ViewColumnsIcon,
+        action: () => toggleDensity(),
+      }
+    );
+
+    return entries;
+  }, [
+    guildId,
+    caps,
+    activeGuild,
+    basePrefix,
+    isBotOwner,
+    connectedGuilds,
+    resolvedTheme,
+    setThemePreference,
+    isCalmMotion,
+    toggleCalmMotion,
+    density,
+    toggleDensity,
+  ]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return allEntries.slice(0, 12);
+    return allEntries.filter((entry) => entry.keywords.includes(q));
+  }, [allEntries, query]);
+
+  const clampedIndex = filtered.length > 0 ? Math.min(selectedIndex, filtered.length - 1) : 0;
+
+  const activate = (entry) => {
+    if (!entry) return;
+    if (entry.action) {
+      entry.action();
+      onClose();
+      return;
+    }
+    if (entry.href) {
+      if (onBeforeNavigate && !onBeforeNavigate(entry.href)) {
+        onClose();
+        return;
+      }
+      onClose();
+      navigate(entry.href);
+    }
+  };
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-[65] flex items-start justify-center px-4 pt-[12vh]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Quick Jump"
+    >
+      <div
+        className="wlm-scrim-enter fixed inset-0"
+        style={{ backgroundColor: 'var(--scrim)' }}
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <div className="wlm-dialog-enter wlm-popover relative z-10 w-full max-w-lg rounded-2xl overflow-hidden">
+        <div className="flex items-center gap-3 px-4 py-3 border-b border-line">
+          <MagnifyingGlassIcon className="h-5 w-5 text-ink-muted shrink-0" aria-hidden="true" />
+          <input
+            ref={inputRef}
+            type="text"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelectedIndex(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSelectedIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSelectedIndex((i) =>
+                  filtered.length ? (i - 1 + filtered.length) % filtered.length : 0
+                );
+              } else if (e.key === 'Enter' && filtered[clampedIndex]) {
+                e.preventDefault();
+                activate(filtered[clampedIndex]);
+              }
+            }}
+            placeholder="Jump to a page, switch server, or adjust comfort..."
+            aria-label="Search pages and settings"
+            className="flex-1 bg-transparent border-0 text-sm text-ink placeholder:text-ink-muted focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover transition-colors"
+            aria-label="Close quick jump"
+          >
+            <XMarkIcon className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="max-h-80 overflow-y-auto p-2 space-y-0.5">
+          {filtered.length === 0 ? (
+            <div className="px-4 py-8 text-center text-sm text-ink-muted">
+              No matching pages or controls for &ldquo;{query}&rdquo;.
+            </div>
+          ) : (
+            filtered.map((entry, idx) => {
+              const Icon = entry.icon;
+              const active = idx === clampedIndex;
+              return (
+                <button
+                  key={entry.id}
+                  type="button"
+                  onMouseEnter={() => setSelectedIndex(idx)}
+                  onClick={() => activate(entry)}
+                  className={`w-full flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${
+                    active
+                      ? 'bg-accent-soft text-accent-ink'
+                      : 'text-ink-secondary hover:bg-hover hover:text-ink'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span className="font-medium truncate">{entry.label}</span>
+                  </span>
+                  <span className="text-[11px] text-ink-muted shrink-0">{entry.hint}</span>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        <div className="px-4 py-2.5 border-t border-line bg-inset flex items-center justify-between text-[11px] text-ink-muted">
+          <span>Use ↑ ↓ and Enter to jump</span>
+          <span>Esc to close</span>
+        </div>
+      </div>
+    </div>
+  );
+}

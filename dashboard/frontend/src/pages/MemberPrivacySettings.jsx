@@ -11,8 +11,8 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiDownload, apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
-import { BrandBadge } from '../components/BrandLogo';
 import ConfirmDialog from '../components/ConfirmDialog';
+import MemberPortalHeader from '../components/MemberPortalHeader';
 import MemberServerPicker from '../components/MemberServerPicker';
 
 const AUTH_ERROR_MESSAGES = {
@@ -305,39 +305,9 @@ export default function MemberPrivacySettings() {
     : 0;
 
   return (
-    <div className="min-h-screen bg-gray-900 text-gray-100 py-10 px-4 sm:px-6">
-      <div className="max-w-3xl mx-auto space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-1 border-b border-gray-800">
-          <Link
-            to="/"
-            className="inline-flex items-center gap-2.5 text-white hover:text-indigo-200 transition"
-          >
-            <BrandBadge size="sm" />
-            <span className="text-sm font-semibold tracking-tight">Wanna Learn More Network</span>
-          </Link>
-          <Link to="/" className="text-sm text-gray-400 hover:text-gray-200">
-            Staff Dashboard
-          </Link>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
-          <div className="flex items-center gap-4">
-            <Link
-              to={withGuildQuery('/profile', selectedGuildId)}
-              className="text-indigo-300 hover:text-indigo-200"
-            >
-              My Profile
-            </Link>
-            <Link to="/legal/privacy" className="text-indigo-300 hover:text-indigo-200">
-              Privacy Policy
-            </Link>
-            <Link
-              to={withGuildQuery('/privacy/request', selectedGuildId)}
-              className="text-indigo-300 hover:text-indigo-200"
-            >
-              No-Login Request Form
-            </Link>
-          </div>
-        </div>
+    <div className="min-h-screen bg-canvas text-ink py-8 sm:py-10 px-4 sm:px-6">
+      <div className="max-w-3xl mx-auto space-y-6 wlm-page-enter">
+        <MemberPortalHeader activePortal="privacy" selectedGuildId={selectedGuildId} />
 
         <MemberServerPicker
           enabled={Boolean(member)}
