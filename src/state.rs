@@ -24,6 +24,7 @@ use crate::db::guilds::ResolvedGuildConfig;
 const MAX_RATE_LIMIT_KEYS: usize = 4_096;
 const MAX_AUTOMOD_SPAM_KEYS: usize = 8_192;
 const MAX_INVALID_WEBHOOK_SIG_EVENTS_PER_GUILD: usize = 10_000;
+pub const MAX_GUILD_CONFIG_CACHE_ENTRIES: usize = 512;
 const GUILD_CONFIG_CACHE_TTL: Duration = Duration::from_secs(60);
 const RECENT_BOT_NICKNAME_TTL: Duration = Duration::from_secs(10);
 const BOT_NICKNAME_UPDATES_PER_MINUTE: usize = 5;
@@ -113,6 +114,38 @@ fn ensure_bounded_instant_capacity<K>(
         .map(|entry| (*entry.value(), entry.key().clone()))
         .collect();
     candidates.sort_by_key(|(ts, _)| *ts);
+    for (_, key) in candidates.into_iter().take(to_evict) {
+        map.remove(&key);
+    }
+}
+
+/// Enforce a hard upper bound on `guild_config_cache`: drops TTL-expired entries first, then
+/// evicts the oldest 25% of entries if still at capacity so memory stays bounded under load.
+fn ensure_bounded_guild_config_capacity(
+    map: &DashMap<u64, (Instant, Arc<ResolvedGuildConfig>)>,
+    incoming_key: u64,
+    now: Instant,
+    ttl: Duration,
+    max_entries: usize,
+) {
+    if map.contains_key(&incoming_key) || map.len() < max_entries {
+        return;
+    }
+
+    map.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < ttl);
+
+    if map.len() < max_entries {
+        return;
+    }
+
+    let target_len = (max_entries * 3) / 4;
+    let to_evict = map.len().saturating_sub(target_len).max(1);
+    let mut candidates: Vec<(Instant, u64)> = map
+        .iter()
+        .map(|entry| (entry.value().0, *entry.key()))
+        .collect();
+    candidates.sort_by_key(|(ts, _)| *ts);
+
     for (_, key) in candidates.into_iter().take(to_evict) {
         map.remove(&key);
     }
@@ -812,20 +845,62 @@ impl AppState {
         self.config.is_guild_allowed(guild_id)
     }
 
+    /// Returns `true` when `guild_id` corresponds to a known server on this instance:
+    /// either the configured env primary guild (`AppConfig.guild_id`), currently present in the
+    /// live Discord gateway cache, or registered in PostgreSQL `guilds`.
+    pub async fn is_known_guild(&self, guild_id: u64) -> sqlx::Result<bool> {
+        if self.config.guild_id == Some(guild_id) {
+            return Ok(true);
+        }
+        if self
+            .discord_handle()
+            .await
+            .is_some_and(|h| h.cache.guild(GuildId::new(guild_id)).is_some())
+        {
+            return Ok(true);
+        }
+        db::guilds::guild_exists(&self.pool, guild_id).await
+    }
+
     /// Resolve per-guild configuration from cache or PostgreSQL (never bleeds `.env` IDs into non-primary servers).
+    /// Unknown/nonexistent guilds are resolved safely on demand without being inserted into `guild_config_cache`.
     pub async fn guild_config(&self, guild_id: u64) -> Arc<ResolvedGuildConfig> {
         let now = Instant::now();
-        if let Some(entry) = self.guild_config_cache.get(&guild_id)
-            && now.saturating_duration_since(entry.0) < GUILD_CONFIG_CACHE_TTL
-        {
-            return Arc::clone(&entry.1);
+        if let Some(entry) = self.guild_config_cache.get(&guild_id) {
+            if now.saturating_duration_since(entry.0) < GUILD_CONFIG_CACHE_TTL {
+                return Arc::clone(&entry.1);
+            }
+            drop(entry);
+            self.guild_config_cache.remove_if(&guild_id, |_, (ts, _)| {
+                now.saturating_duration_since(*ts) >= GUILD_CONFIG_CACHE_TTL
+            });
         }
 
-        match db::guilds::load_resolved_guild_config(&self.pool, &self.config, guild_id).await {
-            Ok(resolved) => {
+        match db::guilds::load_resolved_guild_config_with_existence(
+            &self.pool,
+            &self.config,
+            guild_id,
+        )
+        .await
+        {
+            Ok((resolved, exists_in_db_or_env)) => {
                 let arc = Arc::new(resolved);
-                self.guild_config_cache
-                    .insert(guild_id, (now, Arc::clone(&arc)));
+                let is_known = exists_in_db_or_env
+                    || self
+                        .discord_handle()
+                        .await
+                        .is_some_and(|h| h.cache.guild(GuildId::new(guild_id)).is_some());
+                if is_known {
+                    ensure_bounded_guild_config_capacity(
+                        &self.guild_config_cache,
+                        guild_id,
+                        now,
+                        GUILD_CONFIG_CACHE_TTL,
+                        MAX_GUILD_CONFIG_CACHE_ENTRIES,
+                    );
+                    self.guild_config_cache
+                        .insert(guild_id, (now, Arc::clone(&arc)));
+                }
                 arc
             }
             Err(err) => {
@@ -989,7 +1064,9 @@ impl AppState {
         {
             return Some(gid);
         }
-        if let Some(gid) = self.config.guild_id {
+        if let Some(gid) = self.config.guild_id
+            && self.is_guild_allowed(gid)
+        {
             return Some(gid);
         }
         self.active_guild_ids().await.into_iter().next()
@@ -1162,5 +1239,94 @@ mod tests {
 
         // The actively rate-limited offender was NOT evicted by spoofed probes.
         assert!(map.contains_key("offender"));
+    }
+
+    #[test]
+    fn bounded_guild_config_cache_evicts_expired_then_oldest_entries() {
+        let map: DashMap<u64, (Instant, Arc<ResolvedGuildConfig>)> = DashMap::new();
+        let base = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let max_entries = 8;
+
+        let make_cfg = |gid: u64| {
+            Arc::new(ResolvedGuildConfig {
+                guild_id: gid,
+                guild_name: None,
+                icon_hash: None,
+                is_active: true,
+                is_primary: false,
+                setup_completed_at: None,
+                network_id: None,
+                network_slug: None,
+                network_name: None,
+                tomato_scope_key: format!("guild:{gid}"),
+                privacy_scope_key: format!("guild:{gid}"),
+                share_tomato_economy: false,
+                share_privacy_preferences: false,
+                share_givebutter_supporters: false,
+                bot_nickname: None,
+                approval_enabled: false,
+                approval_waiting_room_channel_id: None,
+                approval_unapproved_role_id: None,
+                approval_member_role_id: None,
+                pronoun_regex: crate::config::DEFAULT_PRONOUN_REGEX.to_string(),
+                pronoun_format_hint: None,
+                welcome_wagon_enabled: false,
+                welcome_wagon_role_id: None,
+                welcome_new_in_town_role_id: None,
+                welcome_wagon_report_channel_id: None,
+                welcome_celebration_channel_id: None,
+                welcome_graduation_threshold: 50,
+                flag_moderator_role_ids: std::collections::HashSet::new(),
+                flag_notify_user_ids: Vec::new(),
+                mod_log_channel_id: None,
+                flag_alert_channel_id: None,
+                level_up_channel_id: None,
+                level_up_announcements: false,
+                level_up_overflow_only: false,
+                sam_excluded_channel_ids: std::collections::HashSet::new(),
+                sam_excluded_category_ids: std::collections::HashSet::new(),
+                sam_report_channel_id: None,
+                sam_digest_cadence: "off".to_string(),
+                xp_excluded_channel_ids: std::collections::HashSet::new(),
+                xp_excluded_category_ids: std::collections::HashSet::new(),
+                tomato_splatted_role_id: None,
+                tomato_splatted_role_enabled: false,
+                tomato_splatted_role_disabled: true,
+                tomato_chat_drops_enabled: false,
+                busy_mode: "balanced".to_string(),
+                busy_exempt_channel_ids: std::collections::HashSet::new(),
+                busy_exempt_category_ids: std::collections::HashSet::new(),
+            })
+        };
+
+        // 1. Fill to capacity: 4 old entries at `base` and 4 fresh entries at `base + 50s`.
+        for gid in 1..=4 {
+            map.insert(gid, (base, make_cfg(gid)));
+        }
+        for gid in 5..=8 {
+            map.insert(gid, (base + Duration::from_secs(50), make_cfg(gid)));
+        }
+
+        // At `base + 70s`, entries 1..=4 are TTL-expired while 5..=8 are still valid.
+        let t_expire = base + Duration::from_secs(70);
+        ensure_bounded_guild_config_capacity(&map, 9, t_expire, ttl, max_entries);
+        map.insert(9, (t_expire, make_cfg(9)));
+        for expired_gid in 1..=4 {
+            assert!(!map.contains_key(&expired_gid));
+        }
+        for fresh_gid in 5..=9 {
+            assert!(map.contains_key(&fresh_gid));
+        }
+
+        // 2. Flood beyond capacity with all fresh entries: must evict oldest and stay <= max_entries.
+        for offset in 10..=30u64 {
+            let ts = t_expire + Duration::from_millis(offset);
+            ensure_bounded_guild_config_capacity(&map, offset, ts, ttl, max_entries);
+            map.insert(offset, (ts, make_cfg(offset)));
+            assert!(map.len() <= max_entries);
+        }
+        assert!(map.contains_key(&30));
+        assert!(!map.contains_key(&5));
     }
 }

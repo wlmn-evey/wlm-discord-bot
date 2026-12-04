@@ -50,7 +50,7 @@ impl IpNetwork {
     }
 
     pub fn contains(&self, candidate: IpAddr) -> bool {
-        match (self.network, candidate) {
+        match (self.network, candidate.to_canonical()) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
                 if self.prefix_len == 0 {
                     return true;
@@ -65,7 +65,29 @@ impl IpNetwork {
                 let mask = u128::MAX << (128 - self.prefix_len);
                 (u128::from(net) & mask) == (u128::from(ip) & mask)
             }
-            _ => false,
+            (IpAddr::V6(net), IpAddr::V4(ip)) => {
+                // Handle broader IPv6 ranges (e.g. `::/0`) or explicit IPv4-mapped IPv6 CIDRs
+                // (e.g. `::ffff:10.0.0.0/104`) against both IPv4-mapped IPv6 and plain IPv4 peers.
+                if let IpAddr::V6(orig_v6) = candidate {
+                    if self.prefix_len == 0 {
+                        return true;
+                    }
+                    let mask = u128::MAX << (128 - self.prefix_len);
+                    return (u128::from(net) & mask) == (u128::from(orig_v6) & mask);
+                }
+                if self.prefix_len >= 96
+                    && let Some(net_v4) = net.to_ipv4_mapped()
+                {
+                    let v4_prefix = self.prefix_len - 96;
+                    if v4_prefix == 0 {
+                        return true;
+                    }
+                    let mask = u32::MAX << (32 - v4_prefix);
+                    return (u32::from(net_v4) & mask) == (u32::from(ip) & mask);
+                }
+                false
+            }
+            (IpAddr::V4(_), IpAddr::V6(_)) => false,
         }
     }
 }
@@ -78,8 +100,12 @@ pub struct AppConfig {
     /// Used as the default target for public portals / legacy single-guild `.env` seeding.
     pub guild_id: Option<u64>,
     /// Optional allowlist of Discord guild IDs (`ALLOWED_GUILD_IDS`).
-    /// When empty, any server the bot is invited to is allowed.
+    /// When unset/empty, any server the bot is invited to is allowed.
+    /// If `ALLOWED_GUILD_IDS` is set to a non-empty value with invalid tokens or zero valid IDs,
+    /// `validate()` reports an error and `is_guild_allowed()` fails closed rather than allowing all.
     pub allowed_guild_ids: HashSet<u64>,
+    pub allowed_guild_ids_configured: bool,
+    pub invalid_allowed_guild_ids: Vec<String>,
     pub bot_owner_ids: HashSet<u64>,
 
     // Member Approval
@@ -145,6 +171,11 @@ impl fmt::Debug for AppConfig {
             )
             .field("guild_id", &self.guild_id)
             .field("allowed_guild_ids", &self.allowed_guild_ids)
+            .field(
+                "allowed_guild_ids_configured",
+                &self.allowed_guild_ids_configured,
+            )
+            .field("invalid_allowed_guild_ids", &self.invalid_allowed_guild_ids)
             .field("bot_owner_ids", &self.bot_owner_ids)
             .field("api_bind_addr", &self.api_bind_addr)
             .field("dashboard_origin", &self.dashboard_origin)
@@ -230,9 +261,26 @@ impl AppConfig {
                 .or_else(|| get("GUILD_ID"))
                 .as_deref(),
         );
-        let allowed_guild_ids: HashSet<u64> = parse_id_list(get("ALLOWED_GUILD_IDS").as_deref())
-            .into_iter()
-            .collect();
+        let raw_allowed_guild_ids = get("ALLOWED_GUILD_IDS");
+        let allowed_guild_ids_configured = raw_allowed_guild_ids.is_some();
+        let mut allowed_guild_ids = HashSet::new();
+        let mut invalid_allowed_guild_ids = Vec::new();
+        if let Some(raw) = raw_allowed_guild_ids.as_deref() {
+            for part in raw.split(',') {
+                let token = part.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                match crate::serde_snowflake::parse_snowflake(token) {
+                    Ok(nz) => {
+                        allowed_guild_ids.insert(nz.get());
+                    }
+                    Err(_) => {
+                        invalid_allowed_guild_ids.push(token.to_string());
+                    }
+                }
+            }
+        }
         let bot_owner_ids: HashSet<u64> = parse_id_list(get("BOT_OWNER_IDS").as_deref())
             .into_iter()
             .collect();
@@ -322,6 +370,8 @@ impl AppConfig {
             discord_bot_token,
             guild_id,
             allowed_guild_ids,
+            allowed_guild_ids_configured,
+            invalid_allowed_guild_ids,
             bot_owner_ids,
             approval_waiting_room_channel_id,
             approval_unapproved_role_id,
@@ -377,15 +427,36 @@ impl AppConfig {
         if Regex::new(&self.pronoun_regex).is_err() {
             missing.push("PRONOUN_REGEX (invalid regex)".to_string());
         }
+        if !self.invalid_allowed_guild_ids.is_empty() {
+            let sample: Vec<String> = self
+                .invalid_allowed_guild_ids
+                .iter()
+                .take(5)
+                .map(|t| crate::serde_snowflake::truncate_chars(t, 40))
+                .collect();
+            missing.push(format!(
+                "ALLOWED_GUILD_IDS (invalid guild ID token(s): {})",
+                sample.join(", ")
+            ));
+        } else if self.allowed_guild_ids_configured && self.allowed_guild_ids.is_empty() {
+            missing.push(
+                "ALLOWED_GUILD_IDS (set to non-empty value with no valid guild IDs)".to_string(),
+            );
+        }
 
         missing
     }
 
     /// Returns `true` when `guild_id` is permitted to run on this bot instance.
     /// When `ALLOWED_GUILD_IDS` is unset/empty, any invited server is allowed.
+    /// When `ALLOWED_GUILD_IDS` was set to a non-empty value that contains invalid tokens or
+    /// parses to empty, this fails closed (`false`) instead of silently allowing every server.
     pub fn is_guild_allowed(&self, guild_id: u64) -> bool {
-        if self.allowed_guild_ids.is_empty() {
+        if !self.allowed_guild_ids_configured && self.allowed_guild_ids.is_empty() {
             return true;
+        }
+        if !self.invalid_allowed_guild_ids.is_empty() || self.allowed_guild_ids.is_empty() {
+            return false;
         }
         self.allowed_guild_ids.contains(&guild_id) || self.guild_id == Some(guild_id)
     }
@@ -616,5 +687,63 @@ mod tests {
             cfg.validate()
                 .contains(&"PRONOUN_REGEX (invalid regex)".to_string())
         );
+    }
+
+    #[test]
+    fn invalid_or_empty_parsed_allowed_guild_ids_fails_closed() {
+        for raw in [
+            "not-a-snowflake",
+            "1234567890",
+            "0",
+            ",,,",
+            "222222222222222222,bad-token",
+        ] {
+            let mut map = HashMap::new();
+            map.insert("DISCORD_BOT_TOKEN".into(), "valid-token".into());
+            map.insert("PRIMARY_GUILD_ID".into(), "111111111111111111".into());
+            map.insert("ALLOWED_GUILD_IDS".into(), raw.into());
+            let cfg = AppConfig::from_map(&map);
+            let errors = cfg.validate();
+            assert!(
+                errors.iter().any(|e| e.starts_with("ALLOWED_GUILD_IDS")),
+                "expected ALLOWED_GUILD_IDS validation error for {raw:?}, got {errors:?}"
+            );
+            assert!(
+                !cfg.is_guild_allowed(111_111_111_111_111_111),
+                "primary guild must fail closed when ALLOWED_GUILD_IDS={raw:?} is invalid"
+            );
+            assert!(
+                !cfg.is_guild_allowed(222_222_222_222_222_222),
+                "listed guild must fail closed when ALLOWED_GUILD_IDS={raw:?} is invalid"
+            );
+            assert!(
+                !cfg.is_guild_allowed(999_999_999_999_999_999),
+                "arbitrary guild must fail closed when ALLOWED_GUILD_IDS={raw:?} is invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn ip_network_canonicalizes_ipv4_mapped_ipv6_addresses() {
+        let net_v4 = IpNetwork::parse("10.0.0.0/8").unwrap();
+        let host_v4 = IpNetwork::parse("127.0.0.1").unwrap();
+        let net_mapped_v6 = IpNetwork::parse("::ffff:10.0.0.0/104").unwrap();
+        let any_v6 = IpNetwork::parse("::/0").unwrap();
+
+        let mapped_in: IpAddr = "::ffff:10.42.0.7".parse().unwrap();
+        let mapped_out: IpAddr = "::ffff:192.168.1.5".parse().unwrap();
+        let mapped_lo: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let native_lo6: IpAddr = "::1".parse().unwrap();
+        let plain_in: IpAddr = "10.42.0.7".parse().unwrap();
+
+        assert!(net_v4.contains(mapped_in));
+        assert!(!net_v4.contains(mapped_out));
+        assert!(host_v4.contains(mapped_lo));
+        assert!(!host_v4.contains(native_lo6));
+        assert!(net_mapped_v6.contains(mapped_in));
+        assert!(net_mapped_v6.contains(plain_in));
+        assert!(!net_mapped_v6.contains(mapped_out));
+        assert!(any_v6.contains(mapped_in));
+        assert!(!any_v6.contains(plain_in));
     }
 }

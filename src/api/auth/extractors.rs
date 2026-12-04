@@ -68,7 +68,8 @@ pub struct BotOwnerAuth(pub StaffSession);
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedGuild(pub Option<u64>);
 
-/// Strict version of [`ResolvedGuild`] returning `400 guild_required` when no server exists yet.
+/// Strict version of [`ResolvedGuild`] returning `400 guild_required` when no server exists yet
+/// and `404 guild_not_found` when the resolved guild does not exist on this bot instance.
 #[derive(Debug, Clone, Copy)]
 pub struct RequiredGuild(pub u64);
 
@@ -850,6 +851,24 @@ impl FromRequestParts<AppState> for BotOwnerAuth {
     }
 }
 
+pub(crate) async fn ensure_known_guild(state: &AppState, gid: u64) -> Result<(), ApiError> {
+    match state.is_known_guild(gid).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "guild_not_found",
+            "Discord server not found.",
+        )),
+        Err(err) => {
+            error!(guild_id = gid, error = %err, "Failed to verify guild existence");
+            Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to verify Discord server.",
+            ))
+        }
+    }
+}
+
 impl FromRequestParts<AppState> for ResolvedGuild {
     type Rejection = ApiError;
 
@@ -858,6 +877,9 @@ impl FromRequestParts<AppState> for ResolvedGuild {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let gid = resolve_requested_guild_id(parts, state).await?;
+        if let Some(id) = gid {
+            ensure_known_guild(state, id).await?;
+        }
         Ok(ResolvedGuild(gid))
     }
 }
@@ -878,6 +900,7 @@ impl FromRequestParts<AppState> for RequiredGuild {
                     "No Discord server is configured or selected for this request.",
                 )
             })?;
+        ensure_known_guild(state, gid).await?;
         Ok(RequiredGuild(gid))
     }
 }
