@@ -103,6 +103,16 @@ pub(super) async fn run_dossier_action_loop(
     let mut pending_modal: Option<PendingModal<'_, PendingModalKind>> = None;
     let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(DOSSIER_IDLE_SECS);
     let mut revoked = false;
+    // Retain a REST-resolved snapshot of the target member when absent from Serenity's cache so
+    // Warn / Timeout / Untimeout buttons still work without false "isn't in the server anymore" errors.
+    let mut resolved_member: Option<Member> = match ctx
+        .cache()
+        .guild(guild_id)
+        .and_then(|g| g.members.get(&user.id).cloned())
+    {
+        Some(m) => Some(m),
+        None => guild_id.member(ctx.http(), user.id).await.ok(),
+    };
 
     loop {
         let event = match pending_modal.as_mut() {
@@ -268,11 +278,12 @@ pub(super) async fn run_dossier_action_loop(
                         );
                         continue;
                     }
-                    let cached_target = ctx
+                    let target_member = ctx
                         .cache()
                         .guild(guild_id)
-                        .and_then(|g| g.members.get(&user.id).cloned());
-                    let Some(target_member) = cached_target else {
+                        .and_then(|g| g.members.get(&user.id).cloned())
+                        .or_else(|| resolved_member.clone());
+                    let Some(target_member) = target_member else {
                         spawn_ephemeral_click_notice(
                             ctx.serenity_context().http.clone(),
                             comp,
@@ -322,11 +333,12 @@ pub(super) async fn run_dossier_action_loop(
                         );
                         continue;
                     }
-                    let cached_target = ctx
+                    let target_member = ctx
                         .cache()
                         .guild(guild_id)
-                        .and_then(|g| g.members.get(&user.id).cloned());
-                    let Some(target_member) = cached_target else {
+                        .and_then(|g| g.members.get(&user.id).cloned())
+                        .or_else(|| resolved_member.clone());
+                    let Some(target_member) = target_member else {
                         spawn_ephemeral_click_notice(
                             ctx.serenity_context().http.clone(),
                             comp,
@@ -368,11 +380,12 @@ pub(super) async fn run_dossier_action_loop(
                         );
                         continue;
                     }
-                    let cached_target = ctx
+                    let target_member = ctx
                         .cache()
                         .guild(guild_id)
-                        .and_then(|g| g.members.get(&user.id).cloned());
-                    let Some(target_member) = cached_target else {
+                        .and_then(|g| g.members.get(&user.id).cloned())
+                        .or_else(|| resolved_member.clone());
+                    let Some(target_member) = target_member else {
                         spawn_ephemeral_click_notice(
                             ctx.serenity_context().http.clone(),
                             comp,
@@ -547,8 +560,11 @@ pub(super) async fn run_dossier_action_loop(
                     }
                 };
 
-                if let ModalActionOutcome::Refreshed(fresh_member) = outcome
-                    && let Ok((updated, warns)) = build_dossier_card(
+                if let ModalActionOutcome::Refreshed(fresh_member) = outcome {
+                    if let Some(ref fm) = fresh_member {
+                        resolved_member = Some((**fm).clone());
+                    }
+                    if let Ok((updated, warns)) = build_dossier_card(
                         ctx,
                         guild_id,
                         user,
@@ -557,9 +573,10 @@ pub(super) async fn run_dossier_action_loop(
                         fresh_member.map(|m| *m),
                     )
                     .await
-                {
-                    active_warns = warns;
-                    edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+                    {
+                        active_warns = warns;
+                        edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
+                    }
                 }
             }
         }

@@ -1,11 +1,25 @@
-use poise::serenity_prelude as serenity;
-use serenity::{Color, GuildId, Member, UserId};
+use std::time::Duration;
 
+use futures_util::StreamExt;
+use poise::serenity_prelude as serenity;
+use serenity::{
+    ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
+    GuildId, Member, UserId,
+};
+use tracing::warn;
+
+use crate::bot::ui::{
+    button_row, container, divider, edit_v2_deferred, safe_v2_text, send_v2_deferred,
+    spawn_ephemeral_click_notice, text, update_v2_component,
+};
 use crate::bot::{BotContext, BotError};
 use crate::db;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 
-use super::auth::{can_actor_manage_staff_notes_for, is_staff_moderator, resolve_live_member};
+use super::auth::{
+    can_actor_manage_staff_notes_for, is_staff_moderator, member_is_staff_moderator,
+    resolve_live_member,
+};
 use super::mod_log::{ModLogCard, send_mod_log_v2};
 
 pub(super) enum NoteDeleteOutcome {
@@ -106,7 +120,7 @@ pub(super) async fn delete_note_and_log(
     let author_label = from_db_id(deleted.author_id)
         .map(|id| format!("<@{}>", id.get()))
         .unwrap_or_else(|| deleted.author_name.clone());
-    db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
         "note_deleted",
@@ -115,7 +129,15 @@ pub(super) async fn delete_note_and_log(
         actor_id,
         &format!("Staff note #{note_id} deleted"),
     )
-    .await?;
+    .await
+    {
+        warn!(
+            guild_id = guild_id.get(),
+            note_id,
+            error = %err,
+            "Failed to record note_deleted audit action after deleting staff note"
+        );
+    }
 
     let mut log_card = ModLogCard::new(
         format!("🗑️ Staff Note #{note_id} Deleted"),
@@ -131,7 +153,7 @@ pub(super) async fn delete_note_and_log(
     Ok(NoteDeleteOutcome::Deleted)
 }
 
-/// Delete a staff note by its ID (with search autocomplete).
+/// Delete a staff note by its ID (with search autocomplete and confirmation).
 #[poise::command(slash_command, guild_only)]
 pub async fn delnote(
     ctx: BotContext<'_>,
@@ -140,36 +162,166 @@ pub async fn delnote(
     #[autocomplete = "autocomplete_guild_notes"]
     id: i64,
 ) -> Result<(), BotError> {
-    if !is_staff_moderator(ctx).await {
-        ctx.send(
-            poise::CreateReply::default()
-                .content("Only moderators can delete staff notes.")
-                .ephemeral(true),
-        )
-        .await?;
-        return Ok(());
-    }
     let Some(guild_id) = ctx.guild_id() else {
         return Ok(());
     };
-
     ctx.defer_ephemeral().await?;
+
+    if !is_staff_moderator(ctx).await {
+        ctx.say("Only moderators can delete staff notes.").await?;
+        return Ok(());
+    }
     let Some(actor) = resolve_live_member(ctx, guild_id, ctx.author().id, None).await else {
         ctx.say("Couldn't verify your server roles right now.")
             .await?;
         return Ok(());
     };
-    match delete_note_and_log(ctx, guild_id, &actor, id, None).await? {
-        NoteDeleteOutcome::Deleted => {
-            ctx.say(format!("🗑️ Deleted staff note **#{id}**.")).await?;
-        }
-        NoteDeleteOutcome::NotFound => {
-            ctx.say(format!("Couldn't find a staff note with ID `#{id}`."))
-                .await?;
-        }
-        NoteDeleteOutcome::Forbidden(msg) => {
-            ctx.say(msg).await?;
-        }
+
+    let state = ctx.data();
+    let Some(existing) = db::notes::get_note_by_id(&state.pool, guild_id.get(), id).await? else {
+        ctx.say(format!("Couldn't find a staff note with ID `#{id}`."))
+            .await?;
+        return Ok(());
+    };
+    if let Some(target_uid) = from_db_id(existing.user_id)
+        && let Err(msg) = can_actor_manage_staff_notes_for(
+            ctx.cache(),
+            guild_id,
+            &actor,
+            UserId::new(target_uid.get()),
+            &state,
+        )
+    {
+        ctx.say(msg).await?;
+        return Ok(());
     }
+
+    let inv_id = ctx.id();
+    let confirm_id = format!("delnote_confirm_{inv_id}");
+    let cancel_id = format!("delnote_cancel_{inv_id}");
+    let target_line = from_db_id(existing.user_id)
+        .map(|uid| format!("<@{}>", uid.get()))
+        .unwrap_or_else(|| "Unknown member".to_string());
+    let author_line = from_db_id(existing.author_id)
+        .map(|uid| format!("<@{}>", uid.get()))
+        .unwrap_or_else(|| existing.author_name.clone());
+    let preview = truncate_chars(&existing.content, 300);
+
+    let confirm_card = vec![container(
+        Color::RED,
+        vec![
+            text(format!("### ⚠️ Confirm Deleting Staff Note #{id}")),
+            divider(),
+            text(safe_v2_text(
+                &format!(
+                    "**Member:** {target_line} · **Author:** {author_line}\n\n> {preview}\n\n\
+                     This permanently deletes the note and records the deletion in `#mod-log`.\n\
+                     -# Confirmation expires in 30 seconds."
+                ),
+                1_200,
+            )),
+            divider(),
+            button_row(vec![
+                CreateButton::new(confirm_id.clone())
+                    .label(format!("Delete Note #{id}"))
+                    .style(ButtonStyle::Danger),
+                CreateButton::new(cancel_id.clone())
+                    .label("Cancel")
+                    .style(ButtonStyle::Secondary),
+            ]),
+        ],
+    )];
+    send_v2_deferred(ctx, confirm_card, CreateAllowedMentions::new()).await?;
+
+    let caller_id = ctx.author().id;
+    let c_id = confirm_id.clone();
+    let x_id = cancel_id.clone();
+    let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .filter(move |i| {
+            let cid = i.data.custom_id.as_str();
+            cid == c_id || cid == x_id
+        })
+        .timeout(Duration::from_secs(30))
+        .stream();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+    let confirmed_comp = loop {
+        let click = tokio::select! {
+            _ = state.shutdown.cancelled() => None,
+            res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+        };
+        let Some(comp) = click else {
+            break None;
+        };
+        if comp.user.id != caller_id {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "Only the moderator who ran `/delnote` can confirm this.",
+            );
+            continue;
+        }
+        if comp.guild_id != Some(guild_id) {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "This confirmation only works in the server where you ran `/delnote`.",
+            );
+            continue;
+        }
+        if comp.data.custom_id.as_str() == cancel_id {
+            let cancelled = vec![container(
+                Color::DARK_GREY,
+                vec![text(format!(
+                    "✅ Deletion cancelled — staff note **#{id}** was kept."
+                ))],
+            )];
+            let _ = update_v2_component(ctx.http(), &comp, cancelled, CreateAllowedMentions::new())
+                .await;
+            return Ok(());
+        }
+        break Some(comp);
+    };
+
+    let Some(comp) = confirmed_comp else {
+        let expired = vec![container(
+            Color::DARK_GREY,
+            vec![text(format!(
+                "⏱️ Confirmation timed out — staff note **#{id}** was kept."
+            ))],
+        )];
+        edit_v2_deferred(ctx, expired, CreateAllowedMentions::new()).await;
+        return Ok(());
+    };
+
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let live_actor = resolve_live_member(ctx, guild_id, caller_id, comp.member.as_deref()).await;
+    let Some(live_actor) =
+        live_actor.filter(|m| member_is_staff_moderator(ctx.cache(), guild_id, m, &state, &gcfg))
+    else {
+        let revoked = vec![container(
+            Color::ORANGE,
+            vec![text(
+                "Your moderator permissions changed, so nothing was deleted.",
+            )],
+        )];
+        let _ = update_v2_component(ctx.http(), &comp, revoked, CreateAllowedMentions::new()).await;
+        return Ok(());
+    };
+
+    let (color, result_text) =
+        match delete_note_and_log(ctx, guild_id, &live_actor, id, None).await? {
+            NoteDeleteOutcome::Deleted => (
+                Color::DARK_GREEN,
+                format!("🗑️ Deleted staff note **#{id}** and logged it to `#mod-log`."),
+            ),
+            NoteDeleteOutcome::NotFound => (
+                Color::BLURPLE,
+                format!("ℹ️ Staff note **#{id}** was already deleted."),
+            ),
+            NoteDeleteOutcome::Forbidden(msg) => (Color::ORANGE, msg.to_string()),
+        };
+    let done_card = vec![container(color, vec![text(result_text)])];
+    let _ = update_v2_component(ctx.http(), &comp, done_card, CreateAllowedMentions::new()).await;
     Ok(())
 }

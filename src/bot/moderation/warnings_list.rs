@@ -74,11 +74,15 @@ pub async fn warnings(
 
     let target_user = user.unwrap_or_else(|| ctx.author().clone());
     let viewing_other = target_user.id != ctx.author().id;
-    let cached_target_member = ctx
+    let resolved_target_member = match ctx
         .cache()
         .guild(guild_id)
-        .and_then(|g| g.members.get(&target_user.id).cloned());
-    let (display_name, avatar_url) = cached_target_member
+        .and_then(|g| g.members.get(&target_user.id).cloned())
+    {
+        Some(m) => Some(m),
+        None => guild_id.member(ctx.http(), target_user.id).await.ok(),
+    };
+    let (display_name, avatar_url) = resolved_target_member
         .as_ref()
         .map(|m| (m.display_name().to_string(), m.face()))
         .unwrap_or_else(|| (target_user.display_name().to_string(), target_user.face()));
@@ -98,7 +102,7 @@ pub async fn warnings(
     let can_warn = is_mod
         && !target_user.bot()
         && viewing_other
-        && cached_target_member.as_ref().is_some_and(|tm| {
+        && resolved_target_member.as_ref().is_some_and(|tm| {
             author_member.as_deref().is_some_and(|am| {
                 check_hierarchy_for_actor(ctx.cache(), ctx.framework().bot_id(), guild_id, am, tm)
                     .is_ok()
@@ -244,7 +248,8 @@ pub async fn warnings(
                     let target_member = ctx
                         .cache()
                         .guild(guild_id)
-                        .and_then(|g| g.members.get(&target_user.id).cloned());
+                        .and_then(|g| g.members.get(&target_user.id).cloned())
+                        .or_else(|| resolved_target_member.clone());
                     match (live_actor_member.as_ref(), target_member.as_ref()) {
                         (Some(actor), Some(tm)) => {
                             if let Err(err_msg) = check_hierarchy_for_actor(

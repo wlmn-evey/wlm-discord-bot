@@ -23,7 +23,7 @@ where
     }
 }
 
-/// Strictly parse a Discord snowflake string into a `NonZeroU64` safe for SQLite `INTEGER` (`<= i64::MAX`)
+/// Strictly parse a Discord snowflake string into a `NonZeroU64` safe for PostgreSQL `BIGINT` (`<= i64::MAX`)
 /// and guaranteed non-zero / non-placeholder (preventing `serenity::model::id::*::new(0)` panics).
 pub fn parse_snowflake(raw: &str) -> Result<NonZeroU64, &'static str> {
     let trimmed = raw.trim();
@@ -42,7 +42,7 @@ pub fn parse_snowflake(raw: &str) -> Result<NonZeroU64, &'static str> {
     NonZeroU64::new(parsed).ok_or("Discord snowflake ID cannot be 0")
 }
 
-/// Safely convert a stored SQLite `i64` back into a `NonZeroU64` (returns `None` for `<= 0`).
+/// Safely convert a stored PostgreSQL `BIGINT` (`i64`) back into a `NonZeroU64` (returns `None` for `<= 0`).
 pub fn from_db_id(raw: i64) -> Option<NonZeroU64> {
     if raw <= 0 {
         None
@@ -69,7 +69,11 @@ pub fn tail_chars(input: &str, max_chars: usize) -> String {
     if total <= max_chars {
         return input.to_string();
     }
-    let keep = max_chars.saturating_sub(4);
+    if max_chars <= 4 {
+        let skip = total.saturating_sub(max_chars);
+        return input.chars().skip(skip).collect();
+    }
+    let keep = max_chars - 4;
     let skip = total.saturating_sub(keep);
     let suffix: String = input.chars().skip(skip).collect();
     format!("...\n{suffix}")
@@ -77,11 +81,11 @@ pub fn tail_chars(input: &str, max_chars: usize) -> String {
 
 /// Safely normalize a moderation reason or note: trims whitespace, falls back to
 /// `"No reason provided"` if empty (preventing Discord HTTP 400 on empty embed fields),
-/// and truncates cleanly on a UTF-8 char boundary.
+/// and truncates cleanly on a UTF-8 char boundary (clamping fallback strictly to `max_chars`).
 pub fn normalize_reason(input: &str, max_chars: usize) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        "No reason provided".to_string()
+        truncate_chars("No reason provided", max_chars)
     } else {
         truncate_chars(trimmed, max_chars)
     }
@@ -152,5 +156,32 @@ mod tests {
         let tail = tail_chars(&emojis, 20);
         assert!(tail.chars().count() <= 20);
         assert!(tail.starts_with("...\n"));
+    }
+
+    #[test]
+    fn tail_chars_and_normalize_reason_strictly_respect_small_max_chars() {
+        for max in 0..=8 {
+            let tail = tail_chars("abcdefghijklmno", max);
+            assert!(
+                tail.chars().count() <= max,
+                "tail_chars exceeded max={max}: got {tail:?}"
+            );
+            let emoji_tail = tail_chars("🍅✨🔥🎉🌟💫", max);
+            assert!(
+                emoji_tail.chars().count() <= max,
+                "emoji tail_chars exceeded max={max}: got {emoji_tail:?}"
+            );
+            let blank_reason = normalize_reason("   \t\n ", max);
+            assert!(
+                blank_reason.chars().count() <= max,
+                "normalize_reason fallback exceeded max={max}: got {blank_reason:?}"
+            );
+        }
+        assert_eq!(tail_chars("abcdef", 0), "");
+        assert_eq!(tail_chars("abcdef", 3), "def");
+        assert_eq!(tail_chars("abcdef", 4), "cdef");
+        assert_eq!(tail_chars("abcdef", 5), "...\nf");
+        assert_eq!(normalize_reason("", 10).chars().count(), 10);
+        assert_eq!(normalize_reason("", 50), "No reason provided");
     }
 }

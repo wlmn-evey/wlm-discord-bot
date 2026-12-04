@@ -464,7 +464,7 @@ pub async fn callback(
 
     let hashed_sid = db::sessions::hash_session_token(&session_id);
     for grant in &verification.grants {
-        let _ = db::sessions::upsert_session_guild_access(
+        if let Err(err) = db::sessions::upsert_session_guild_access(
             &state.pool,
             &hashed_sid,
             grant.guild_id,
@@ -473,18 +473,59 @@ pub async fn callback(
             grant.capabilities.is_welcome_wagon,
             grant.is_guild_member,
         )
-        .await;
+        .await
+        {
+            error!(
+                user_id = user_id_u64,
+                guild_id = grant.guild_id,
+                error = %err,
+                "Failed to persist per-guild session access; rolling back session"
+            );
+            if let Err(rev_err) = db::sessions::revoke_session(&state.pool, &session_id).await {
+                warn!(
+                    user_id = user_id_u64,
+                    error = %rev_err,
+                    "Failed to revoke partially-initialized dashboard session"
+                );
+            }
+            return Ok((
+                plain_jar,
+                signed_jar,
+                Redirect::temporary(&verified_error_redirect("oauth_failed")),
+            ));
+        }
     }
 
-    if !verification.manageable_guilds.is_empty()
-        && let Ok(json) = serde_json::to_string(&verification.manageable_guilds)
-    {
-        let _ =
-            db::sessions::set_session_manageable_guilds_json(&state.pool, &session_id, Some(&json))
-                .await;
+    if !verification.manageable_guilds.is_empty() {
+        match serde_json::to_string(&verification.manageable_guilds) {
+            Ok(json) => {
+                if let Err(err) = db::sessions::set_session_manageable_guilds_json(
+                    &state.pool,
+                    &session_id,
+                    Some(&json),
+                )
+                .await
+                {
+                    warn!(
+                        user_id = user_id_u64,
+                        error = %err,
+                        "Failed to persist manageable_guilds_json for session"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(
+                    user_id = user_id_u64,
+                    error = %err,
+                    "Failed to serialize manageable_guilds_json for session"
+                );
+            }
+        }
     }
 
-    let _ = db::sessions::prune_stale_sessions(&state.pool).await;
+    if let Err(err) = db::sessions::prune_stale_sessions(&state.pool).await {
+        warn!(error = %err, "Failed to prune stale sessions during OAuth login");
+    }
 
     let mut session_cookie = Cookie::new(SESSION_COOKIE_NAME, session_id);
     session_cookie.set_http_only(true);

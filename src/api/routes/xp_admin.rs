@@ -415,7 +415,12 @@ pub async fn upsert_xp_multiplier_api(
     let dto = enrich_multipliers(vec![saved], &role_meta)
         .into_iter()
         .next()
-        .expect("single multiplier row");
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to build XP role multiplier response.",
+            )
+        })?;
 
     Ok(Json(dto))
 }
@@ -709,9 +714,21 @@ pub async fn export_xp_leaderboard_csv_api(
     let window = XpLeaderboardWindow::from_raw(query.window.as_deref());
     let now = Utc::now();
 
-    let rows = db::xp_ledger::get_leaderboard_window(&state.pool, gid, window, 500, 0, now)
-        .await
-        .map_err(|err| map_xp_error("export_xp_csv", err))?;
+    const XP_CSV_MAX_ROWS: i64 = 500;
+    let mut rows = db::xp_ledger::get_leaderboard_window(
+        &state.pool,
+        gid,
+        window,
+        XP_CSV_MAX_ROWS + 1,
+        0,
+        now,
+    )
+    .await
+    .map_err(|err| map_xp_error("export_xp_csv", err))?;
+    let truncated = rows.len() > XP_CSV_MAX_ROWS as usize;
+    if truncated {
+        rows.truncate(XP_CSV_MAX_ROWS as usize);
+    }
 
     let needed_ids: HashSet<u64> = rows
         .iter()
@@ -720,7 +737,9 @@ pub async fn export_xp_leaderboard_csv_api(
         .collect();
     let entities = resolve_guild_entities(&state, gid, &needed_ids, &HashSet::new()).await;
 
-    let mut csv = String::from("rank,user_id,display_name,level,total_xp,period_xp,window\r\n");
+    // Prepend UTF-8 BOM so Excel/Sheets reliably decode non-ASCII display names.
+    let mut csv =
+        String::from("\u{FEFF}rank,user_id,display_name,level,total_xp,period_xp,window\r\n");
     for (idx, row) in rows.iter().enumerate() {
         let rank = idx + 1;
         let line = [
@@ -742,6 +761,10 @@ pub async fn export_xp_leaderboard_csv_api(
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-wlm-truncated"),
+        HeaderValue::from_static(if truncated { "true" } else { "false" }),
     );
     if let Ok(disposition) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
     {

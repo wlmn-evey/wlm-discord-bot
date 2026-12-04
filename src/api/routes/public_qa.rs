@@ -1,13 +1,11 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serenity::model::id::GuildId;
 
@@ -17,7 +15,6 @@ use crate::bot::qa::{
     notify_author_answer_accepted, post_answer_mod_alert, post_question_mod_alert,
     resolve_public_author_label, sync_question_forum_post, sync_question_forum_post_debounced,
 };
-use crate::config::AppConfig;
 use crate::db::qa::{
     self, PublicQuestionSort, QaAnswerRow, QaCategoryRow, QaError, QaQuestionRow, QaSettingsRow,
     QaTagRow, QuestionFilter, VoteTarget,
@@ -104,17 +101,15 @@ fn require_active_member(actor: &PublicQaActor) -> Result<u64, ApiError> {
 const PUBLIC_QA_VIEW_DEBOUNCE_SECS: u64 = 60;
 const PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES: usize = 4_000;
 
-static PUBLIC_QA_VIEW_DEBOUNCE: OnceLock<DashMap<(u64, i64, String), Instant>> = OnceLock::new();
-
 fn should_increment_public_view(
+    state: &AppState,
     guild_id: u64,
     question_id: i64,
     viewer_id: Option<u64>,
     headers: &HeaderMap,
     peer_addr: Option<SocketAddr>,
-    config: &AppConfig,
 ) -> bool {
-    let map = PUBLIC_QA_VIEW_DEBOUNCE.get_or_init(DashMap::new);
+    let map = &state.public_qa_view_debounce;
     let now = Instant::now();
     let window = Duration::from_secs(PUBLIC_QA_VIEW_DEBOUNCE_SECS);
     if map.len() >= PUBLIC_QA_VIEW_CACHE_MAX_ENTRIES {
@@ -130,7 +125,7 @@ fn should_increment_public_view(
     } else {
         // Key anonymous hits using TRUSTED_PROXY_IPS-verified client IP (never trust raw XFF
         // from untrusted peers, preventing header-spoofing view inflation / DB write amplification).
-        let ip_bucket = extract_client_rate_limit_key(headers, peer_addr, config);
+        let ip_bucket = extract_client_rate_limit_key(headers, peer_addr, &state.config);
         format!("a:{ip_bucket}")
     };
 
@@ -742,12 +737,12 @@ pub async fn get_public_qa_question_detail(
     let viewer_id_for_view = actor.as_ref().map(|a| a.user_id);
     if query.count_view.unwrap_or(true)
         && should_increment_public_view(
+            &state,
             guild_id,
             question_id,
             viewer_id_for_view,
             &headers,
             peer_addr,
-            &state.config,
         )
         && qa::increment_view_count_if_approved(&state.pool, guild_id, question_id)
             .await

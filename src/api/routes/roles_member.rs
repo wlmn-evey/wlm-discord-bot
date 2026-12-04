@@ -766,48 +766,58 @@ pub fn evaluate_and_audit_member(ctx: &MemberAuditContext<'_>) -> MemberAuditRep
             });
         }
 
-        // 2b. Role-vs-Role Allow-Beats-Deny clash on THIS user in THIS channel!
+        // 2b. Role-vs-Role Allow-Beats-Deny clashes on THIS user in THIS channel!
+        // Pair each denying role with each allowing role that actually intersects on the SAME
+        // overridden permission bits rather than blaming `first()` vs `first()`.
         let overridden = res.role_cascade.overridden_denies;
         if !res.owner_or_admin_bypass && !overridden.is_empty() {
-            let perm_names = member_perm_labels(overridden);
-            if !perm_names.is_empty() {
-                clash_channels += 1;
-                let deny_roles: Vec<(&str, &str)> = ch
-                    .member_role_ows
-                    .iter()
-                    .filter(|(_, _, d)| d.intersects(overridden))
-                    .map(|(rid, _, _)| {
-                        let name = ctx
-                            .roles_by_id
-                            .get(rid)
-                            .map(|r| r.name.as_str())
-                            .unwrap_or("role");
-                        (rid.as_str(), name)
-                    })
-                    .collect();
-                let allow_roles: Vec<(&str, &str, Permissions, Permissions)> = ch
-                    .member_role_ows
-                    .iter()
-                    .filter(|(_, a, _)| a.intersects(overridden))
-                    .map(|(rid, a, d)| {
-                        let name = ctx
-                            .roles_by_id
-                            .get(rid)
-                            .map(|r| r.name.as_str())
-                            .unwrap_or("role");
-                        (rid.as_str(), name, *a, *d)
-                    })
-                    .collect();
+            let deny_roles: Vec<(&str, &str, Permissions)> = ch
+                .member_role_ows
+                .iter()
+                .filter(|(_, _, d)| d.intersects(overridden))
+                .map(|(rid, _, d)| {
+                    let name = ctx
+                        .roles_by_id
+                        .get(rid)
+                        .map(|r| r.name.as_str())
+                        .unwrap_or("role");
+                    (rid.as_str(), name, *d)
+                })
+                .collect();
+            let allow_roles: Vec<(&str, &str, Permissions, Permissions)> = ch
+                .member_role_ows
+                .iter()
+                .filter(|(_, a, _)| a.intersects(overridden))
+                .map(|(rid, a, d)| {
+                    let name = ctx
+                        .roles_by_id
+                        .get(rid)
+                        .map(|r| r.name.as_str())
+                        .unwrap_or("role");
+                    (rid.as_str(), name, *a, *d)
+                })
+                .collect();
 
-                if let (
-                    Some(&(deny_rid, deny_name)),
-                    Some(&(allow_rid, allow_name, allow_a, allow_d)),
-                ) = (deny_roles.first(), allow_roles.first())
-                {
+            let mut channel_had_clash = false;
+            for &(deny_rid, deny_name, deny_d) in &deny_roles {
+                for &(allow_rid, allow_name, allow_a, allow_d) in &allow_roles {
+                    if deny_rid == allow_rid {
+                        continue;
+                    }
+                    let pair_clash = (deny_d & allow_a) & overridden;
+                    if pair_clash.is_empty() {
+                        continue;
+                    }
+                    let pair_perm_names = member_perm_labels(pair_clash);
+                    if pair_perm_names.is_empty() {
+                        continue;
+                    }
+
+                    channel_had_clash = true;
                     let sev = "error";
                     ch_issue_count += 1;
                     update_max_severity(&mut ch_max_sev, sev);
-                    let fixed_allow = allow_a - overridden;
+                    let fixed_allow = allow_a - pair_clash;
                     issues.push(PermissionConflictDto {
                         id: format!("member:role_clash:{}:{}:{}", ch.id, deny_rid, allow_rid),
                         severity: sev.to_string(),
@@ -815,13 +825,18 @@ pub fn evaluate_and_audit_member(ctx: &MemberAuditContext<'_>) -> MemberAuditRep
                         title: format!(
                             "Conflicting roles in #{}: @{allow_name} Allow overrides @{deny_name} Deny ({})",
                             ch.name,
-                            perm_names.iter().take(2).cloned().collect::<Vec<_>>().join(", ")
+                            pair_perm_names
+                                .iter()
+                                .take(2)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         ),
                         summary: format!(
                             "{} holds both @{deny_name} (DENY {}) and @{allow_name} (ALLOW {}) in #{}. Discord lets @{allow_name}'s Allow win over @{deny_name}'s Deny.",
                             p.display_name,
-                            perm_names.join(", "),
-                            perm_names.join(", "),
+                            pair_perm_names.join(", "),
+                            pair_perm_names.join(", "),
                             ch.name
                         ),
                         why_discord_does_this: "Discord applies ALL role Denies at Stage 3, then ALL role Allows at Stage 4 — so an explicit Allow on any role a user wears cancels out an explicit Deny on another role.".to_string(),
@@ -829,11 +844,14 @@ pub fn evaluate_and_audit_member(ctx: &MemberAuditContext<'_>) -> MemberAuditRep
                         channel_name: Some(ch.name.clone()),
                         role_ids: vec![deny_rid.to_string(), allow_rid.to_string()],
                         affected_member_count: Some(1),
-                        permission_names: perm_names,
+                        permission_names: pair_perm_names,
                         fixes: vec![
                             ConflictFixDto {
                                 label: format!("Inspect #{} cascade", ch.name),
-                                detail: format!("See Stage 3 vs Stage 4 for {} in #{}.", p.display_name, ch.name),
+                                detail: format!(
+                                    "See Stage 3 vs Stage 4 for {} in #{}.",
+                                    p.display_name, ch.name
+                                ),
                                 action_kind: "inspect_user_channel".to_string(),
                                 channel_id: Some(ch.id.clone()),
                                 role_id: None,
@@ -855,6 +873,9 @@ pub fn evaluate_and_audit_member(ctx: &MemberAuditContext<'_>) -> MemberAuditRep
                         ],
                     });
                 }
+            }
+            if channel_had_clash {
+                clash_channels += 1;
             }
         }
 
@@ -1003,69 +1024,104 @@ pub async fn search_roles_members(
     let include_bots = query.include_bots.unwrap_or(false);
     let now_unix = chrono::Utc::now().timestamp();
 
-    let members: Vec<RoleMemberLookupDto> = handle
+    // Copy lightweight matching member snapshots out of Serenity's guild DashMap read guard
+    // BEFORE sorting so gateway cache writes are never stalled behind string lowercasing/sorting.
+    struct MemberSearchSnapshot {
+        id: u64,
+        username: String,
+        display_name: String,
+        avatar_url: String,
+        is_bot: bool,
+        is_owner: bool,
+        timeout_iso: Option<String>,
+        role_ids: Vec<u64>,
+    }
+
+    let (role_meta, raw_members): (HashMap<u64, (i16, u32)>, Vec<MemberSearchSnapshot>) = handle
         .cache
         .guild(GuildId::new(gid))
         .map(|g| {
-            let mut list: Vec<RoleMemberLookupDto> = g
+            let role_meta: HashMap<u64, (i16, u32)> = g
+                .roles
+                .iter()
+                .map(|r| (r.id.get(), (r.position, r.colour.0)))
+                .collect();
+            let list: Vec<MemberSearchSnapshot> = g
                 .members
                 .iter()
                 .filter(|m| include_bots || !m.user.bot())
-                .filter(|m| match &needle {
-                    None => true,
-                    Some(q) => {
-                        m.display_name().to_lowercase().contains(q)
-                            || m.user.name.to_lowercase().contains(q)
-                            || m.user.id.get().to_string().contains(q)
-                    }
-                })
                 .map(|m| {
-                    let mut role_pairs: Vec<(i16, Reverse<u64>, u64, u32)> = m
-                        .roles
-                        .iter()
-                        .filter_map(|rid| {
-                            g.roles
-                                .get(rid)
-                                .map(|r| (r.position, Reverse(r.id.get()), r.id.get(), r.colour.0))
-                        })
-                        .collect();
-                    role_pairs.sort_by_key(|&(pos, rev, _, _)| Reverse((pos, rev)));
-                    let top_role_color = role_pairs
-                        .iter()
-                        .find(|&&(_, _, _, color)| color != 0)
-                        .map(|&(_, _, _, color)| color)
-                        .unwrap_or(0);
                     let timeout_iso = m
                         .communication_disabled_until
                         .filter(|ts| ts.unix_timestamp() > now_unix)
                         .map(|ts| ts.to_rfc3339());
-                    RoleMemberLookupDto {
-                        id: m.user.id.get().to_string(),
+                    MemberSearchSnapshot {
+                        id: m.user.id.get(),
                         username: m.user.name.to_string(),
                         display_name: m.display_name().to_string(),
                         avatar_url: m.face(),
                         is_bot: m.user.bot(),
                         is_owner: m.user.id == g.owner_id,
-                        is_timed_out: timeout_iso.is_some(),
-                        communication_disabled_until: timeout_iso,
-                        role_ids: role_pairs
-                            .iter()
-                            .map(|&(_, _, id, _)| id.to_string())
-                            .collect(),
-                        top_role_color,
+                        timeout_iso,
+                        role_ids: m.roles.iter().map(|r| r.get()).collect(),
                     }
                 })
                 .collect();
-
-            list.sort_by(|a, b| {
-                a.display_name
-                    .to_lowercase()
-                    .cmp(&b.display_name.to_lowercase())
-            });
-            list.truncate(limit);
-            list
+            (role_meta, list)
         })
         .unwrap_or_default();
+
+    let mut matched: Vec<(String, RoleMemberLookupDto)> = raw_members
+        .into_iter()
+        .filter_map(|m| {
+            let display_lower = m.display_name.to_lowercase();
+            if let Some(q) = &needle {
+                let matches = display_lower.contains(q)
+                    || m.username.to_lowercase().contains(q)
+                    || m.id.to_string().contains(q);
+                if !matches {
+                    return None;
+                }
+            }
+            let mut role_pairs: Vec<(i16, Reverse<u64>, u64, u32)> = m
+                .role_ids
+                .iter()
+                .filter_map(|rid| {
+                    role_meta
+                        .get(rid)
+                        .map(|&(pos, color)| (pos, Reverse(*rid), *rid, color))
+                })
+                .collect();
+            role_pairs.sort_by_key(|&(pos, rev, _, _)| Reverse((pos, rev)));
+            let top_role_color = role_pairs
+                .iter()
+                .find(|&&(_, _, _, color)| color != 0)
+                .map(|&(_, _, _, color)| color)
+                .unwrap_or(0);
+            Some((
+                display_lower,
+                RoleMemberLookupDto {
+                    id: m.id.to_string(),
+                    username: m.username,
+                    display_name: m.display_name,
+                    avatar_url: m.avatar_url,
+                    is_bot: m.is_bot,
+                    is_owner: m.is_owner,
+                    is_timed_out: m.timeout_iso.is_some(),
+                    communication_disabled_until: m.timeout_iso,
+                    role_ids: role_pairs
+                        .iter()
+                        .map(|&(_, _, id, _)| id.to_string())
+                        .collect(),
+                    top_role_color,
+                },
+            ))
+        })
+        .collect();
+
+    matched.sort_by(|(a_key, _), (b_key, _)| a_key.cmp(b_key));
+    matched.truncate(limit);
+    let members: Vec<RoleMemberLookupDto> = matched.into_iter().map(|(_, dto)| dto).collect();
 
     Ok(Json(RoleMemberSearchResponse { members }))
 }
@@ -1118,7 +1174,26 @@ pub async fn get_member_permissions(
     let live_bot_member = live_bot_member_res.ok();
     let live_target_member = live_target_member_res.ok();
 
-    let result = handle
+    // Snapshot lightweight guild data out of Serenity's DashMap read guard BEFORE sorting
+    // channels, evaluating cascades, and running `evaluate_and_audit_member`.
+    struct ChannelSnapshot {
+        id: ChannelId,
+        name: String,
+        kind: ChannelType,
+        position: u16,
+        parent_id: Option<ChannelId>,
+        overwrites: Vec<serenity::model::channel::PermissionOverwrite>,
+    }
+
+    struct GuildMemberPermSnapshot {
+        guild_owner_id: UserId,
+        member: serenity::model::guild::Member,
+        roles_map: HashMap<RoleId, serenity::model::guild::Role>,
+        bot_role_ids: Vec<RoleId>,
+        channels: Vec<ChannelSnapshot>,
+    }
+
+    let snapshot = handle
         .cache
         .guild(guild_id)
         .ok_or_else(|| {
@@ -1128,37 +1203,19 @@ pub async fn get_member_permissions(
             )
         })
         .and_then(|guild| {
-            let member = match live_target_member.as_ref() {
+            let member = match live_target_member {
                 Some(m) => m,
-                None => guild.members.get(&target_uid).ok_or_else(|| {
+                None => guild.members.get(&target_uid).cloned().ok_or_else(|| {
                     ApiError::new(
                         StatusCode::NOT_FOUND,
                         "Member not found in this Discord server.",
                     )
                 })?,
             };
-
             let roles_map: HashMap<RoleId, serenity::model::guild::Role> = match live_roles_map {
                 Some(map) => map,
                 None => guild.roles.iter().map(|r| (r.id, r.clone())).collect(),
             };
-            let everyone_role_id = RoleId::new(gid);
-            let everyone_perms = roles_map
-                .get(&everyone_role_id)
-                .map(|r| r.permissions)
-                .unwrap_or_else(Permissions::empty);
-
-            let top_rank_of = |role_ids: &[RoleId]| -> Option<(i16, Reverse<u64>, RoleId)> {
-                role_ids
-                    .iter()
-                    .filter_map(|rid| {
-                        roles_map
-                            .get(rid)
-                            .map(|r| (r.position, Reverse(r.id.get()), r.id))
-                    })
-                    .max_by_key(|&(pos, rev, _)| (pos, rev))
-            };
-
             let bot_role_ids: Vec<RoleId> = match &live_bot_member {
                 Some(bm) => bm.roles.iter().copied().collect(),
                 None => guild
@@ -1167,241 +1224,282 @@ pub async fn get_member_permissions(
                     .map(|bm| bm.roles.iter().copied().collect())
                     .unwrap_or_default(),
             };
-            let mut bot_perms = everyone_perms;
-            for rid in &bot_role_ids {
-                if let Some(r) = roles_map.get(rid) {
-                    bot_perms |= r.permissions;
-                }
-            }
-            if bot_uid == guild.owner_id || bot_perms.administrator() {
-                bot_perms = Permissions::all();
-            }
-            let bot_can_manage_roles =
-                bot_perms.administrator() || bot_perms.contains(Permissions::MANAGE_ROLES);
-            let bot_top_rank = top_rank_of(&bot_role_ids).map(|(pos, rev, _)| (pos, rev));
-
-            let is_guild_owner = member.user.id == guild.owner_id;
-            let mut member_roles: Vec<_> = member
-                .roles
-                .iter()
-                .filter(|rid| **rid != everyone_role_id)
-                .filter_map(|rid| roles_map.get(rid))
-                .collect();
-            member_roles.sort_by_key(|r| Reverse((r.position, Reverse(r.id.get()))));
-
-            let mut base_perms = everyone_perms;
-            for r in &member_roles {
-                base_perms |= r.permissions;
-            }
-            let is_administrator = is_guild_owner || base_perms.administrator();
-
-            let top_role = member_roles.first().copied();
-            let member_top_rank = top_role.map(|r| (r.position, Reverse(r.id.get())));
-            let bot_can_manage_member = !is_guild_owner
-                && bot_can_manage_roles
-                && bot_top_rank.is_some_and(|b| member_top_rank.is_none_or(|m| b > m));
-
-            let unmanageable_role_ids: Vec<String> = member_roles
-                .iter()
-                .filter(|r| {
-                    !bot_can_manage_roles
-                        || bot_top_rank.is_none_or(|b| b <= (r.position, Reverse(r.id.get())))
-                })
-                .map(|r| r.id.get().to_string())
-                .collect();
-
-            let colored_ids: Vec<String> = member_roles
-                .iter()
-                .filter(|r| r.colour.0 != 0)
-                .map(|r| r.id.get().to_string())
-                .collect();
-            let color_winner_role_id = colored_ids.first().cloned();
-            let shadowed_colored_role_ids = if colored_ids.len() > 1 {
-                colored_ids[1..].to_vec()
-            } else {
-                vec![]
-            };
-            let hoist_winner_role_id = member_roles
-                .iter()
-                .find(|r| r.hoist())
-                .map(|r| r.id.get().to_string());
-
-            let timeout_iso = member
-                .communication_disabled_until
-                .filter(|ts| ts.unix_timestamp() > now_unix)
-                .map(|ts| ts.to_rfc3339());
-
-            let profile = MemberPermissionsProfileDto {
-                id: member.user.id.get().to_string(),
-                username: member.user.name.to_string(),
-                display_name: member.display_name().to_string(),
-                avatar_url: member.face(),
-                is_bot: member.user.bot(),
-                is_guild_owner,
-                is_administrator,
-                joined_at: member.joined_at.map(|ts| ts.to_rfc3339()),
-                is_timed_out: timeout_iso.is_some(),
-                communication_disabled_until: timeout_iso,
-                role_ids: member_roles
-                    .iter()
-                    .map(|r| r.id.get().to_string())
-                    .collect(),
-                top_role_id: top_role.map(|r| r.id.get().to_string()),
-                top_role_position: top_role.map(|r| r.position).unwrap_or(0),
-                color_winner_role_id,
-                shadowed_colored_role_ids,
-                hoist_winner_role_id,
-                bot_can_manage_member,
-                unmanageable_role_ids,
-                base_permissions: base_perms.bits().to_string(),
-                permission_tags: summarize_member_base_tags(base_perms, is_guild_owner),
-            };
-
-            let mut pos_counts: HashMap<i16, usize> = HashMap::new();
-            for r in roles_map.values() {
-                if r.id != everyone_role_id {
-                    *pos_counts.entry(r.position).or_insert(0) += 1;
-                }
-            }
-            let roles_by_id: HashMap<String, MatrixRoleDto> = roles_map
-                .values()
-                .map(|r| {
-                    let rid = r.id.get();
-                    (
-                        rid.to_string(),
-                        MatrixRoleDto {
-                            id: rid.to_string(),
-                            name: r.name.to_string(),
-                            color: r.colour.0,
-                            position: r.position,
-                            managed: r.managed(),
-                            hoist: r.hoist(),
-                            mentionable: r.mentionable(),
-                            is_everyone: r.id == everyone_role_id,
-                            is_bot_top_role: false,
-                            member_count: 0,
-                            permissions: r.permissions.bits().to_string(),
-                            permission_tags: vec![],
-                            role_kind: String::new(),
-                            bot_badges: vec![],
-                            can_reorder: false,
-                            reorder_blocked_reason: None,
-                            is_position_tied: r.id != everyone_role_id
-                                && pos_counts.get(&r.position).copied().unwrap_or(0) >= 2,
-                            viewable_channels_count: 0,
-                            writable_channels_count: 0,
-                        },
-                    )
-                })
-                .collect();
-
-            // Order non-category channels by category & Discord position
-            let mut category_pos: HashMap<ChannelId, (u16, u64)> = HashMap::new();
-            for ch in guild.viewable_channels.iter() {
-                if ch.base.kind == ChannelType::Category {
-                    category_pos.insert(ch.id, (ch.position, ch.id.get()));
-                }
-            }
-            let mut sorted_channels: Vec<_> = guild
+            let channels: Vec<ChannelSnapshot> = guild
                 .viewable_channels
                 .iter()
-                .filter(|ch| ch.base.kind != ChannelType::Category)
-                .collect();
-            sorted_channels.sort_by_key(|ch| {
-                let cat_key = if let Some(pid) = ch.parent_id {
-                    let (p_pos, p_id) = category_pos
-                        .get(&pid)
-                        .copied()
-                        .unwrap_or((u16::MAX, pid.get()));
-                    (1u8, p_pos, p_id)
-                } else {
-                    (0u8, 0u16, 0u64)
-                };
-                (
-                    cat_key,
-                    channel_kind_sort_group(ch.base.kind),
-                    ch.position,
-                    ch.id.get(),
-                )
-            });
-
-            let member_role_id_set: HashSet<RoleId> = member_roles.iter().map(|r| r.id).collect();
-            let mut channel_inputs = Vec::with_capacity(sorted_channels.len());
-            for ch in sorted_channels {
-                let parent_ch = ch
-                    .parent_id
-                    .and_then(|pid| guild.viewable_channels.get(&pid));
-                let parent_name = parent_ch.map(|p| p.base.name.to_string());
-                let synced_with_parent = parent_ch.map(|p| {
-                    ch.permission_overwrites.len() == p.permission_overwrites.len()
-                        && ch
-                            .permission_overwrites
-                            .iter()
-                            .all(|ow| p.permission_overwrites.contains(ow))
-                });
-
-                let mut everyone_ow = None;
-                let mut member_role_ows = Vec::new();
-                let mut member_ow = None;
-                for ow in &ch.permission_overwrites {
-                    match ow.kind {
-                        PermissionOverwriteType::Role(rid) if rid == everyone_role_id => {
-                            everyone_ow = Some((ow.allow, ow.deny));
-                        }
-                        PermissionOverwriteType::Role(rid) if member_role_id_set.contains(&rid) => {
-                            member_role_ows.push((rid.get().to_string(), ow.allow, ow.deny));
-                        }
-                        PermissionOverwriteType::Member(mid) if mid == target_uid => {
-                            member_ow = Some((ow.allow, ow.deny));
-                        }
-                        _ => {}
-                    }
-                }
-
-                channel_inputs.push(MemberChannelAuditInput {
-                    id: ch.id.get().to_string(),
+                .map(|ch| ChannelSnapshot {
+                    id: ch.id,
                     name: ch.base.name.to_string(),
-                    kind: channel_kind_label(ch.base.kind).to_string(),
-                    parent_id: ch.parent_id.map(|p| p.get().to_string()),
-                    parent_name,
-                    synced_with_parent,
-                    everyone_ow,
-                    member_role_ows,
-                    member_ow,
-                });
-            }
-
-            let wr_role_str = gcfg.approval_unapproved_role_id.map(|id| id.to_string());
-            let wr_ch_str = gcfg
-                .approval_waiting_room_channel_id
-                .map(|id| id.to_string());
-            let mem_role_str = gcfg.approval_member_role_id.map(|id| id.to_string());
-
-            let audit_ctx = MemberAuditContext {
-                profile: &profile,
-                everyone_base: everyone_perms,
-                roles_by_id: &roles_by_id,
-                channels: &channel_inputs,
-                waiting_room_role_id: wr_role_str.as_deref(),
-                waiting_room_channel_id: wr_ch_str.as_deref(),
-                member_role_id: mem_role_str.as_deref(),
-                splatted_role_id: splatted_role_id_str.as_deref(),
-            };
-            let report = evaluate_and_audit_member(&audit_ctx);
-
-            Ok(MemberPermissionsResponse {
-                bot_connected: true,
-                member: Some(profile),
-                viewable_channels_count: report.viewable_channels_count,
-                writable_channels_count: report.writable_channels_count,
-                read_only_channels_count: report.read_only_channels_count,
-                hidden_channels_count: report.hidden_channels_count,
-                member_overwrite_channel_count: report.member_overwrite_channel_count,
-                clash_channel_count: report.clash_channel_count,
-                issues: report.issues,
-                channels: report.channels,
+                    kind: ch.base.kind,
+                    position: ch.position,
+                    parent_id: ch.parent_id,
+                    overwrites: ch.permission_overwrites.to_vec(),
+                })
+                .collect();
+            Ok(GuildMemberPermSnapshot {
+                guild_owner_id: guild.owner_id,
+                member,
+                roles_map,
+                bot_role_ids,
+                channels,
             })
         })?;
 
-    Ok(Json(result))
+    let GuildMemberPermSnapshot {
+        guild_owner_id,
+        member,
+        roles_map,
+        bot_role_ids,
+        channels,
+    } = snapshot;
+
+    let everyone_role_id = RoleId::new(gid);
+    let everyone_perms = roles_map
+        .get(&everyone_role_id)
+        .map(|r| r.permissions)
+        .unwrap_or_else(Permissions::empty);
+
+    let top_rank_of = |role_ids: &[RoleId]| -> Option<(i16, Reverse<u64>, RoleId)> {
+        role_ids
+            .iter()
+            .filter_map(|rid| {
+                roles_map
+                    .get(rid)
+                    .map(|r| (r.position, Reverse(r.id.get()), r.id))
+            })
+            .max_by_key(|&(pos, rev, _)| (pos, rev))
+    };
+
+    let mut bot_perms = everyone_perms;
+    for rid in &bot_role_ids {
+        if let Some(r) = roles_map.get(rid) {
+            bot_perms |= r.permissions;
+        }
+    }
+    if bot_uid == guild_owner_id || bot_perms.administrator() {
+        bot_perms = Permissions::all();
+    }
+    let bot_can_manage_roles =
+        bot_perms.administrator() || bot_perms.contains(Permissions::MANAGE_ROLES);
+    let bot_top_rank = top_rank_of(&bot_role_ids).map(|(pos, rev, _)| (pos, rev));
+
+    let is_guild_owner = member.user.id == guild_owner_id;
+    let mut member_roles: Vec<_> = member
+        .roles
+        .iter()
+        .filter(|rid| **rid != everyone_role_id)
+        .filter_map(|rid| roles_map.get(rid))
+        .collect();
+    member_roles.sort_by_key(|r| Reverse((r.position, Reverse(r.id.get()))));
+
+    let mut base_perms = everyone_perms;
+    for r in &member_roles {
+        base_perms |= r.permissions;
+    }
+    let is_administrator = is_guild_owner || base_perms.administrator();
+
+    let top_role = member_roles.first().copied();
+    let member_top_rank = top_role.map(|r| (r.position, Reverse(r.id.get())));
+    let bot_can_manage_member = !is_guild_owner
+        && bot_can_manage_roles
+        && bot_top_rank.is_some_and(|b| member_top_rank.is_none_or(|m| b > m));
+
+    let unmanageable_role_ids: Vec<String> = member_roles
+        .iter()
+        .filter(|r| {
+            !bot_can_manage_roles
+                || bot_top_rank.is_none_or(|b| b <= (r.position, Reverse(r.id.get())))
+        })
+        .map(|r| r.id.get().to_string())
+        .collect();
+
+    let colored_ids: Vec<String> = member_roles
+        .iter()
+        .filter(|r| r.colour.0 != 0)
+        .map(|r| r.id.get().to_string())
+        .collect();
+    let color_winner_role_id = colored_ids.first().cloned();
+    let shadowed_colored_role_ids = if colored_ids.len() > 1 {
+        colored_ids[1..].to_vec()
+    } else {
+        vec![]
+    };
+    let hoist_winner_role_id = member_roles
+        .iter()
+        .find(|r| r.hoist())
+        .map(|r| r.id.get().to_string());
+
+    let timeout_iso = member
+        .communication_disabled_until
+        .filter(|ts| ts.unix_timestamp() > now_unix)
+        .map(|ts| ts.to_rfc3339());
+
+    let profile = MemberPermissionsProfileDto {
+        id: member.user.id.get().to_string(),
+        username: member.user.name.to_string(),
+        display_name: member.display_name().to_string(),
+        avatar_url: member.face(),
+        is_bot: member.user.bot(),
+        is_guild_owner,
+        is_administrator,
+        joined_at: member.joined_at.map(|ts| ts.to_rfc3339()),
+        is_timed_out: timeout_iso.is_some(),
+        communication_disabled_until: timeout_iso,
+        role_ids: member_roles
+            .iter()
+            .map(|r| r.id.get().to_string())
+            .collect(),
+        top_role_id: top_role.map(|r| r.id.get().to_string()),
+        top_role_position: top_role.map(|r| r.position).unwrap_or(0),
+        color_winner_role_id,
+        shadowed_colored_role_ids,
+        hoist_winner_role_id,
+        bot_can_manage_member,
+        unmanageable_role_ids,
+        base_permissions: base_perms.bits().to_string(),
+        permission_tags: summarize_member_base_tags(base_perms, is_guild_owner),
+    };
+
+    let mut pos_counts: HashMap<i16, usize> = HashMap::new();
+    for r in roles_map.values() {
+        if r.id != everyone_role_id {
+            *pos_counts.entry(r.position).or_insert(0) += 1;
+        }
+    }
+    let roles_by_id: HashMap<String, MatrixRoleDto> = roles_map
+        .values()
+        .map(|r| {
+            let rid = r.id.get();
+            (
+                rid.to_string(),
+                MatrixRoleDto {
+                    id: rid.to_string(),
+                    name: r.name.to_string(),
+                    color: r.colour.0,
+                    position: r.position,
+                    managed: r.managed(),
+                    hoist: r.hoist(),
+                    mentionable: r.mentionable(),
+                    is_everyone: r.id == everyone_role_id,
+                    is_bot_top_role: false,
+                    member_count: 0,
+                    permissions: r.permissions.bits().to_string(),
+                    permission_tags: vec![],
+                    role_kind: String::new(),
+                    bot_badges: vec![],
+                    can_reorder: false,
+                    reorder_blocked_reason: None,
+                    is_position_tied: r.id != everyone_role_id
+                        && pos_counts.get(&r.position).copied().unwrap_or(0) >= 2,
+                    viewable_channels_count: 0,
+                    writable_channels_count: 0,
+                },
+            )
+        })
+        .collect();
+
+    // Order non-category channels by category & Discord position
+    let channels_by_id: HashMap<ChannelId, &ChannelSnapshot> =
+        channels.iter().map(|ch| (ch.id, ch)).collect();
+    let mut category_pos: HashMap<ChannelId, (u16, u64)> = HashMap::new();
+    for ch in &channels {
+        if ch.kind == ChannelType::Category {
+            category_pos.insert(ch.id, (ch.position, ch.id.get()));
+        }
+    }
+    let mut sorted_channels: Vec<&ChannelSnapshot> = channels
+        .iter()
+        .filter(|ch| ch.kind != ChannelType::Category)
+        .collect();
+    sorted_channels.sort_by_key(|ch| {
+        let cat_key = if let Some(pid) = ch.parent_id {
+            let (p_pos, p_id) = category_pos
+                .get(&pid)
+                .copied()
+                .unwrap_or((u16::MAX, pid.get()));
+            (1u8, p_pos, p_id)
+        } else {
+            (0u8, 0u16, 0u64)
+        };
+        (
+            cat_key,
+            channel_kind_sort_group(ch.kind),
+            ch.position,
+            ch.id.get(),
+        )
+    });
+
+    let member_role_id_set: HashSet<RoleId> = member_roles.iter().map(|r| r.id).collect();
+    let mut channel_inputs = Vec::with_capacity(sorted_channels.len());
+    for ch in sorted_channels {
+        let parent_ch = ch
+            .parent_id
+            .and_then(|pid| channels_by_id.get(&pid).copied());
+        let parent_name = parent_ch.map(|p| p.name.clone());
+        let synced_with_parent = parent_ch.map(|p| {
+            ch.overwrites.len() == p.overwrites.len()
+                && ch.overwrites.iter().all(|ow| p.overwrites.contains(ow))
+        });
+
+        let mut everyone_ow = None;
+        let mut member_role_ows = Vec::new();
+        let mut member_ow = None;
+        for ow in &ch.overwrites {
+            match ow.kind {
+                PermissionOverwriteType::Role(rid) if rid == everyone_role_id => {
+                    everyone_ow = Some((ow.allow, ow.deny));
+                }
+                PermissionOverwriteType::Role(rid) if member_role_id_set.contains(&rid) => {
+                    member_role_ows.push((rid.get().to_string(), ow.allow, ow.deny));
+                }
+                PermissionOverwriteType::Member(mid) if mid == target_uid => {
+                    member_ow = Some((ow.allow, ow.deny));
+                }
+                _ => {}
+            }
+        }
+
+        channel_inputs.push(MemberChannelAuditInput {
+            id: ch.id.get().to_string(),
+            name: ch.name.clone(),
+            kind: channel_kind_label(ch.kind).to_string(),
+            parent_id: ch.parent_id.map(|p| p.get().to_string()),
+            parent_name,
+            synced_with_parent,
+            everyone_ow,
+            member_role_ows,
+            member_ow,
+        });
+    }
+
+    let wr_role_str = gcfg.approval_unapproved_role_id.map(|id| id.to_string());
+    let wr_ch_str = gcfg
+        .approval_waiting_room_channel_id
+        .map(|id| id.to_string());
+    let mem_role_str = gcfg.approval_member_role_id.map(|id| id.to_string());
+
+    let audit_ctx = MemberAuditContext {
+        profile: &profile,
+        everyone_base: everyone_perms,
+        roles_by_id: &roles_by_id,
+        channels: &channel_inputs,
+        waiting_room_role_id: wr_role_str.as_deref(),
+        waiting_room_channel_id: wr_ch_str.as_deref(),
+        member_role_id: mem_role_str.as_deref(),
+        splatted_role_id: splatted_role_id_str.as_deref(),
+    };
+    let report = evaluate_and_audit_member(&audit_ctx);
+
+    Ok(Json(MemberPermissionsResponse {
+        bot_connected: true,
+        member: Some(profile),
+        viewable_channels_count: report.viewable_channels_count,
+        writable_channels_count: report.writable_channels_count,
+        read_only_channels_count: report.read_only_channels_count,
+        hidden_channels_count: report.hidden_channels_count,
+        member_overwrite_channel_count: report.member_overwrite_channel_count,
+        clash_channel_count: report.clash_channel_count,
+        issues: report.issues,
+        channels: report.channels,
+    }))
 }

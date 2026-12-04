@@ -446,8 +446,18 @@ pub async fn promote_member(
     let gid = staff.require_guild_id()?;
     let gcfg = state.guild_config(gid).await;
 
+    const MAX_EXTRA_REMOVE_ROLES: usize = 10;
+    if payload.remove_role_ids.len() > MAX_EXTRA_REMOVE_ROLES {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "You can remove at most {MAX_EXTRA_REMOVE_ROLES} additional roles in a single request."
+            ),
+        ));
+    }
+
     let mut extra_remove_ids: Vec<u64> = Vec::new();
-    for raw in payload.remove_role_ids.iter().take(10) {
+    for raw in &payload.remove_role_ids {
         let nz = parse_snowflake(raw).map_err(|msg| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,

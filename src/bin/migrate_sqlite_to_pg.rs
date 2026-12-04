@@ -1,8 +1,14 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
+use tracing_subscriber::EnvFilter;
 use wlm_discord_bot::db;
 use wlm_discord_bot::db::import_sqlite::import_sqlite_into_postgres;
+
+const USAGE: &str = "Usage: migrate_sqlite_to_pg <path/to/bot.db> [postgres_url]\n\
+                     If postgres_url is omitted, DATABASE_URL from the environment is used.\n\
+                     Options:\n\
+                       -h, --help    Show this help message and exit";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -10,12 +16,25 @@ async fn main() -> anyhow::Result<()> {
 
     let mut args = std::env::args().skip(1);
     let Some(sqlite_arg) = args.next() else {
-        bail!(
-            "Usage: migrate_sqlite_to_pg <path/to/bot.db> [postgres_url]\n\
-             If postgres_url is omitted, DATABASE_URL from the environment is used."
-        );
+        bail!("{USAGE}");
     };
-    let pg_url = match args.next() {
+    if matches!(sqlite_arg.as_str(), "-h" | "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let pg_arg = args.next();
+    if matches!(pg_arg.as_deref(), Some("-h" | "--help")) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let pg_url = match pg_arg {
         Some(url) => url,
         None => std::env::var("DATABASE_URL")
             .context("DATABASE_URL is not set and no PostgreSQL URL argument was provided")?,

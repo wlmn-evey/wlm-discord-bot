@@ -137,15 +137,24 @@ pub fn spawn_native_ban_audit_log(
         } else {
             format!("Unbanned natively in Discord: {safe_reason}")
         };
-        let _ = db::moderation_cases::mark_temp_ban_lifted(
+        if let Err(err) = db::moderation_cases::mark_temp_ban_lifted(
             &state.pool,
             guild_id.get(),
             target_user.id.get(),
             &lifted_note,
         )
-        .await;
+        .await
+        {
+            tracing::error!(
+                guild_id = guild_id.get(),
+                user_id = target_user.id.get(),
+                is_ban,
+                error = %err,
+                "Failed to supersede/lift temp_bans row on native Discord ban/unban event"
+            );
+        }
 
-        let _ = db::moderation::record_action(
+        if let Err(err) = db::moderation::record_action(
             &state.pool,
             guild_id.get(),
             action_name,
@@ -154,7 +163,16 @@ pub fn spawn_native_ban_audit_log(
             audit_actor,
             &db_reason,
         )
-        .await;
+        .await
+        {
+            tracing::warn!(
+                guild_id = guild_id.get(),
+                user_id = target_user.id.get(),
+                action = action_name,
+                error = %err,
+                "Failed to record native Discord ban/unban audit log"
+            );
+        }
 
         let actor_field = actor_id
             .map(|id| format!("<@{}>", id.get()))

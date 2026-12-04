@@ -195,7 +195,6 @@ async fn send_privacy_guild_required(ctx: BotContext<'_>) -> Result<(), BotError
 /// Manage your personal data, opt-outs, consents, and privacy rights.
 #[poise::command(
     slash_command,
-    guild_only,
     subcommands(
         "info",
         "opt_out",
@@ -211,7 +210,7 @@ pub async fn privacy(_ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 /// View your current privacy status, what data we store, and how to export or delete your data.
-#[poise::command(slash_command, guild_only)]
+#[poise::command(slash_command)]
 pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
@@ -268,11 +267,11 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
         divider(),
         text(safe_v2_text(
             &format!("**Your active opt-outs**\n{restrictions_line}"),
-            1_500,
+            900,
         )),
         text(safe_v2_text(
             &format!("**Your active consents**\n{consents_line}"),
-            1_500,
+            900,
         )),
     ];
     if let Some(net_note) = shared_privacy_network_note(&gcfg) {
@@ -289,7 +288,7 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
                 text("### ⚡ Quick Privacy Actions"),
                 divider(),
                 text(
-                    "• `/privacy opt-out` — Pause future tracking for XP, games, or Q&A\n\
+                    "• `/privacy opt-out` — Pause XP tracking, Tomato & Goose games, Q&A, birthday announcements, or onboarding check-in DMs\n\
                      • `/privacy opt-in` — Resume a feature you previously opted out of\n\
                      • `/privacy consent` / `/privacy revoke-consent` — Manage your consents\n\
                      • `/privacy view-consent` — Review active consents and timestamps",
@@ -303,8 +302,9 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
                 text("### 📦 Data We Store"),
                 divider(),
                 text(
-                    "• **Onboarding & Activity:** Approval status, server message counts for Welcome Wagon graduation\n\
-                     • **Levels & Games:** XP, level, Tomato Game stats and bag inventory\n\
+                    "• **Onboarding, Census & Activity:** Approval status, Onboarding Census responses, welcome check-in history, and message counts\n\
+                     • **Profile & Supporters:** Optional `/profile` details (bio, pronouns, timezone, birthday) and linked Givebutter Supporter claims\n\
+                     • **Levels & Games:** XP, level, Tomato Game & Goose Chaos stats and bag inventory\n\
                      • **Community Contributions:** Q&A questions/answers/votes, Suggestions, and Ask a Mod threads\n\
                      • **Safety Records:** Moderation logs and safety flags (kept for community safety)",
                 ),
@@ -319,7 +319,7 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
                 text(
                     "• **Get a copy:** Download everything we hold about you in JSON or CSV\n\
                      • **Delete your data:** Erase your personal data and redact/anonymize your submissions\n\
-                     • **Pause tracking:** Opt out of XP, games, or Q&A at any time\n\
+                     • **Pause tracking:** Opt out of XP, games, Q&A, birthday announcements, or check-in DMs anytime\n\
                      • **Correct or object:** Ask staff to fix inaccurate records or stop a specific use\n\
                      -# We respond to all formal requests within 30 days.",
                 ),
@@ -530,7 +530,7 @@ pub async fn revoke_consent(
             format!("### ✅ Consent Revoked — {label}"),
             format!(
                 "Your recorded consent for **{label}** has been revoked.\n\n\
-                 -# Note: consent records are kept for transparency and accountability. To immediately pause XP tracking, Tomato/Goose games, or Community Q&A collection, run `/privacy opt-out`."
+                 -# Note: consent records are kept for transparency and accountability. To immediately pause XP tracking, Tomato/Goose games, Community Q&A, birthday announcements, or onboarding check-in DMs, run `/privacy opt-out`."
             ),
         )
     } else {

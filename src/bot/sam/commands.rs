@@ -5,19 +5,15 @@ use poise::serenity_prelude as serenity;
 use serenity::{
     ButtonStyle, Color, ComponentInteractionCollector, ComponentInteractionDataKind,
     CreateAllowedMentions, CreateButton, CreateComponent, CreateInteractionResponse,
-    CreateInteractionResponseFollowup, CreateSelectMenu, CreateSelectMenuKind,
-    CreateSelectMenuOption, GuildId,
+    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, GuildId,
 };
 use tracing::warn;
 
-use crate::bot::moderation::{
-    cached_user_is_staff_moderator, is_staff_moderator, member_is_staff_moderator,
-    resolve_live_member,
-};
+use crate::bot::moderation::{is_staff_moderator, member_is_staff_moderator, resolve_live_member};
 use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, button_row, container, divider, edit_v2_deferred, pagination_row,
-    revoked_access_card, safe_v2_text, select_row, send_v2_deferred, spawn_ephemeral_click_notice,
-    text, unicode_emoji, update_v2_component,
+    revoked_access_card, safe_v2_text, select_row, send_text_followup, send_v2_deferred,
+    spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component,
 };
 use crate::bot::{BotContext, BotError};
 use crate::db;
@@ -606,21 +602,25 @@ pub async fn sam_report(ctx: BotContext<'_>) -> Result<(), BotError> {
         }
 
         if let Some(msg) = exclude_feedback {
-            let _ = comp
-                .create_followup(
-                    ctx.http(),
-                    CreateInteractionResponseFollowup::new()
-                        .content(msg)
-                        .ephemeral(true)
-                        .allowed_mentions(CreateAllowedMentions::new()),
-                )
-                .await;
+            let _ = send_text_followup(
+                ctx.http(),
+                &comp.token,
+                &msg,
+                CreateAllowedMentions::new(),
+                true,
+            )
+            .await;
         }
     }
 
     let exit_gcfg = state.guild_config(guild_id.get()).await;
     let still_mod_on_exit = !revoked
-        && cached_user_is_staff_moderator(ctx.cache(), guild_id, caller_id, &state, &exit_gcfg);
+        && (state.config.bot_owner_ids.contains(&caller_id.get())
+            || resolve_live_member(ctx, guild_id, caller_id, None)
+                .await
+                .is_some_and(|m| {
+                    member_is_staff_moderator(ctx.cache(), guild_id, &m, &state, &exit_gcfg)
+                }));
 
     if !still_mod_on_exit {
         edit_v2_deferred(

@@ -99,6 +99,7 @@ pub(super) struct OAuthGuildVerification {
     pub primary_nick: Option<String>,
 }
 
+#[derive(Debug)]
 pub(super) enum VerifyStaffError {
     DiscordApiUnavailable,
 }
@@ -182,6 +183,22 @@ pub async fn lookup_live_member_status(
     guild_id_raw: u64,
     user_id: u64,
 ) -> Option<(StaffCapabilities, bool)> {
+    lookup_live_member_status_for_listing(state, guild_id_raw, user_id, true).await
+}
+
+/// Like `lookup_live_member_status`, with an explicit `has_session_grant` flag used by multi-guild
+/// auth listing endpoints:
+/// - Cache hits immediately return live capabilities and clear any negative-cache entry.
+/// - When the guild's member cache is already populated (non-empty) and the user has no
+///   `session_guild_access` grant for `guild_id_raw`, skips Discord REST `get_member` entirely
+///   to avoid sequential multi-guild 404 storms.
+/// - Otherwise consults `AppState`'s short-TTL negative cache before issuing Discord REST `get_member`.
+pub(super) async fn lookup_live_member_status_for_listing(
+    state: &AppState,
+    guild_id_raw: u64,
+    user_id: u64,
+    has_session_grant: bool,
+) -> Option<(StaffCapabilities, bool)> {
     if !state.is_guild_allowed(guild_id_raw) {
         return Some((StaffCapabilities::default(), false));
     }
@@ -202,19 +219,40 @@ pub async fn lookup_live_member_status(
     let guild_id = GuildId::new(guild_id_raw);
     let gcfg = state.guild_config(guild_id_raw).await;
 
-    let cached = handle.cache.guild(guild_id).and_then(|guild| {
-        let member = guild.members.get(&uid)?;
-        Some((
-            capabilities_from_member_with_guild_config(&guild, member, &state.config, &gcfg),
-            true,
-        ))
-    });
-    if cached.is_some() {
-        return cached;
+    let (cached, guild_cache_populated) = match handle.cache.guild(guild_id) {
+        Some(guild) => {
+            let populated = !guild.members.is_empty();
+            let hit = guild.members.get(&uid).map(|member| {
+                (
+                    capabilities_from_member_with_guild_config(
+                        &guild,
+                        member,
+                        &state.config,
+                        &gcfg,
+                    ),
+                    true,
+                )
+            });
+            (hit, populated)
+        }
+        None => (None, false),
+    };
+    if let Some(hit) = cached {
+        state.clear_member_not_found(guild_id_raw, user_id);
+        return Some(hit);
+    }
+
+    if guild_cache_populated && !has_session_grant {
+        return Some((StaffCapabilities::default(), false));
+    }
+
+    if state.is_member_negatively_cached(guild_id_raw, user_id) {
+        return Some((StaffCapabilities::default(), false));
     }
 
     match handle.http.get_member(guild_id, uid).await {
         Ok(member) => {
+            state.clear_member_not_found(guild_id_raw, user_id);
             let cached_caps = handle.cache.guild(guild_id).map(|guild| {
                 capabilities_from_member_with_guild_config(&guild, &member, &state.config, &gcfg)
             });
@@ -270,6 +308,7 @@ pub async fn lookup_live_member_status(
         Err(serenity::Error::Http(http_err))
             if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
         {
+            state.record_member_not_found(guild_id_raw, user_id);
             Some((StaffCapabilities::default(), false))
         }
         Err(err) => {
@@ -292,8 +331,43 @@ pub(super) async fn verify_user_across_guilds(
     user_id: u64,
     oauth_access_token: &str,
 ) -> Result<OAuthGuildVerification, VerifyStaffError> {
+    verify_user_across_guilds_with_api_base(
+        state,
+        user_id,
+        oauth_access_token,
+        "https://discord.com/api/v10",
+    )
+    .await
+}
+
+pub(crate) async fn verify_user_across_guilds_with_api_base(
+    state: &AppState,
+    user_id: u64,
+    oauth_access_token: &str,
+    api_base: &str,
+) -> Result<OAuthGuildVerification, VerifyStaffError> {
     let active_guilds = state.active_guild_ids().await;
     let primary_gid = state.primary_guild_id().await;
+    verify_user_across_guilds_inner(
+        state,
+        user_id,
+        oauth_access_token,
+        api_base,
+        active_guilds,
+        primary_gid,
+    )
+    .await
+}
+
+async fn verify_user_across_guilds_inner(
+    state: &AppState,
+    user_id: u64,
+    oauth_access_token: &str,
+    api_base: &str,
+    active_guilds: Vec<u64>,
+    primary_gid: Option<u64>,
+) -> Result<OAuthGuildVerification, VerifyStaffError> {
+    let api_base = api_base.trim_end_matches('/');
     let is_owner = state.config.is_bot_owner(user_id);
 
     // Fetch `/v10/users/@me/guilds` from OAuth2 to discover mutual and invitable servers.
@@ -301,7 +375,7 @@ pub(super) async fn verify_user_across_guilds(
     // instead of blocking sign-in for already-connected servers.
     let (oauth_guilds, oauth_guilds_ok): (Vec<CachedOAuthGuild>, bool) = match state
         .http_client
-        .get("https://discord.com/api/v10/users/@me/guilds")
+        .get(format!("{api_base}/users/@me/guilds"))
         .bearer_auth(oauth_access_token)
         .send()
         .await
@@ -354,6 +428,7 @@ pub(super) async fn verify_user_across_guilds(
     let uid_nz = std::num::NonZeroU64::new(user_id).map(|nz| UserId::new(nz.get()));
     let mut grants = Vec::new();
     let mut primary_nick = None;
+    let mut transient_member_errors: usize = 0;
 
     for gid in active_guilds {
         if is_owner {
@@ -425,45 +500,65 @@ pub(super) async fn verify_user_across_guilds(
         if !is_admin
             && (!gcfg.flag_moderator_role_ids.is_empty() || gcfg.welcome_wagon_role_id.is_some())
         {
-            let member_url = format!("https://discord.com/api/v10/users/@me/guilds/{gid}/member");
-            let member_resp = state
+            let member_url = format!("{api_base}/users/@me/guilds/{gid}/member");
+            let member_resp = match state
                 .http_client
                 .get(&member_url)
                 .bearer_auth(oauth_access_token)
                 .send()
                 .await
-                .map_err(|err| {
+            {
+                Ok(resp) => resp,
+                Err(err) => {
                     warn!(
                         user_id,
                         guild_id = gid,
                         error = %err,
-                        "Failed to contact Discord /v10/users/@me/guilds/{gid}/member"
+                        "Failed to contact Discord /v10/users/@me/guilds/{gid}/member; degrading per-guild"
                     );
-                    VerifyStaffError::DiscordApiUnavailable
-                })?;
+                    transient_member_errors += 1;
+                    continue;
+                }
+            };
 
             if member_resp.status().is_success() {
-                if let Ok(member) = member_resp.json::<DiscordGuildMember>().await {
-                    nick = member.nick;
-                    for role_str in &member.roles {
-                        if let Ok(role_id) = role_str.parse::<u64>() {
-                            if gcfg.flag_moderator_role_ids.contains(&role_id) {
-                                is_moderator = true;
-                            }
-                            if gcfg.welcome_wagon_role_id == Some(role_id) {
-                                is_welcome_wagon = true;
+                match member_resp.json::<DiscordGuildMember>().await {
+                    Ok(member) => {
+                        nick = member.nick;
+                        for role_str in &member.roles {
+                            if let Ok(role_id) = role_str.parse::<u64>() {
+                                if gcfg.flag_moderator_role_ids.contains(&role_id) {
+                                    is_moderator = true;
+                                }
+                                if gcfg.welcome_wagon_role_id == Some(role_id) {
+                                    is_welcome_wagon = true;
+                                }
                             }
                         }
                     }
+                    Err(err) => {
+                        warn!(
+                            user_id,
+                            guild_id = gid,
+                            error = %err,
+                            "Failed to decode Discord /v10/users/@me/guilds/{gid}/member response; degrading per-guild"
+                        );
+                        transient_member_errors += 1;
+                        continue;
+                    }
                 }
-            } else if member_resp.status() != reqwest::StatusCode::NOT_FOUND {
+            } else if member_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                // User is no longer a member of this guild (left/kicked mid-login) — never grant membership.
+                continue;
+            } else {
                 warn!(
                     user_id,
                     guild_id = gid,
                     status = %member_resp.status(),
-                    "Discord /v10/users/@me/guilds/{gid}/member returned non-success status"
+                    "Discord /v10/users/@me/guilds/{gid}/member returned non-success status; degrading per-guild"
                 );
-                return Err(VerifyStaffError::DiscordApiUnavailable);
+                transient_member_errors += 1;
+                continue;
             }
         }
 
@@ -482,7 +577,7 @@ pub(super) async fn verify_user_across_guilds(
         });
     }
 
-    if !oauth_guilds_ok && grants.is_empty() && !is_owner {
+    if !is_owner && grants.is_empty() && (!oauth_guilds_ok || transient_member_errors > 0) {
         return Err(VerifyStaffError::DiscordApiUnavailable);
     }
 
@@ -543,5 +638,232 @@ mod tests {
         let serialized = serde_json::to_string(&guilds).unwrap();
         let round_tripped: Vec<CachedOAuthGuild> = serde_json::from_str(&serialized).unwrap();
         assert_eq!(round_tripped, guilds);
+    }
+
+    fn mock_oauth_state(guilds: &[(u64, Vec<u64>)]) -> AppState {
+        use crate::config::AppConfig;
+
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "SESSION_SECRET".into(),
+            "oauth-unit-test-secret-with-more-than-32-chars".into(),
+        );
+        if let Some((first_gid, _)) = guilds.first() {
+            env.insert("GUILD_ID".into(), first_gid.to_string());
+        }
+        let config = AppConfig::from_map(&env);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let mut state = AppState::new(
+            pool,
+            config.clone(),
+            vec![],
+            tokio_util::sync::CancellationToken::new(),
+        );
+        // Connect directly to the in-process loopback mock Discord API regardless of HTTP_PROXY env vars.
+        state.http_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("loopback test reqwest client");
+        let now = std::time::Instant::now();
+        for (gid, mod_roles) in guilds {
+            let resolved = ResolvedGuildConfig {
+                guild_id: *gid,
+                guild_name: None,
+                icon_hash: None,
+                is_active: true,
+                is_primary: config.guild_id == Some(*gid),
+                setup_completed_at: None,
+                network_id: None,
+                network_slug: None,
+                network_name: None,
+                tomato_scope_key: crate::db::networks::guild_scope_key(*gid),
+                privacy_scope_key: crate::db::networks::guild_scope_key(*gid),
+                share_tomato_economy: false,
+                share_privacy_preferences: false,
+                share_givebutter_supporters: false,
+                bot_nickname: None,
+                approval_enabled: false,
+                approval_waiting_room_channel_id: None,
+                approval_unapproved_role_id: None,
+                approval_member_role_id: None,
+                pronoun_regex: crate::config::DEFAULT_PRONOUN_REGEX.to_string(),
+                pronoun_format_hint: None,
+                welcome_wagon_enabled: false,
+                welcome_wagon_role_id: None,
+                welcome_new_in_town_role_id: None,
+                welcome_wagon_report_channel_id: None,
+                welcome_celebration_channel_id: None,
+                welcome_graduation_threshold: 50,
+                flag_moderator_role_ids: mod_roles.iter().copied().collect(),
+                flag_notify_user_ids: Vec::new(),
+                mod_log_channel_id: None,
+                flag_alert_channel_id: None,
+                level_up_channel_id: None,
+                level_up_announcements: false,
+                level_up_overflow_only: false,
+                sam_excluded_channel_ids: std::collections::HashSet::new(),
+                sam_excluded_category_ids: std::collections::HashSet::new(),
+                sam_report_channel_id: None,
+                sam_digest_cadence: "off".to_string(),
+                xp_excluded_channel_ids: std::collections::HashSet::new(),
+                xp_excluded_category_ids: std::collections::HashSet::new(),
+                tomato_splatted_role_id: None,
+                tomato_splatted_role_enabled: false,
+                tomato_splatted_role_disabled: true,
+                tomato_chat_drops_enabled: false,
+                busy_mode: "balanced".to_string(),
+                busy_exempt_channel_ids: std::collections::HashSet::new(),
+                busy_exempt_category_ids: std::collections::HashSet::new(),
+            };
+            state
+                .guild_config_cache
+                .insert(*gid, (now, std::sync::Arc::new(resolved)));
+        }
+        state
+    }
+
+    async fn spawn_mock_discord_api(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn verify_user_across_guilds_skips_404_and_degrades_on_secondary_5xx_or_429() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        const G1: u64 = 1_382_491_029_384_756_001;
+        const G2: u64 = 1_382_491_029_384_756_002;
+        const G3: u64 = 1_382_491_029_384_756_003;
+        const MOD_ROLE: u64 = 888_000_000_000_000_001;
+        const UID: u64 = 777_000_000_000_000_042;
+
+        // Scenario 1: G1 succeeds (200 with mod role), G2 returns 404 (left mid-login), G3 returns 429
+        let router = Router::new()
+            .route(
+                "/users/@me/guilds",
+                get(|| async {
+                    Json(serde_json::json!([
+                        { "id": G1.to_string(), "name": "Guild One", "owner": false, "permissions": "0" },
+                        { "id": G2.to_string(), "name": "Guild Two", "owner": false, "permissions": "0" },
+                        { "id": G3.to_string(), "name": "Guild Three", "owner": false, "permissions": "0" }
+                    ]))
+                }),
+            )
+            .route(
+                &format!("/users/@me/guilds/{G1}/member"),
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "roles": [MOD_ROLE.to_string()],
+                            "nick": "PrimaryNick"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                &format!("/users/@me/guilds/{G2}/member"),
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                &format!("/users/@me/guilds/{G3}/member"),
+                get(|| async { StatusCode::TOO_MANY_REQUESTS }),
+            );
+
+        let api_base = spawn_mock_discord_api(router).await;
+        let state = mock_oauth_state(&[
+            (G1, vec![MOD_ROLE]),
+            (G2, vec![MOD_ROLE]),
+            (G3, vec![MOD_ROLE]),
+        ]);
+
+        let result = verify_user_across_guilds_inner(
+            &state,
+            UID,
+            "fake-token",
+            &api_base,
+            vec![G1, G2, G3],
+            Some(G1),
+        )
+        .await
+        .expect("secondary 404 and 429 must not fail login when primary guild succeeds");
+
+        assert_eq!(result.grants.len(), 1, "only G1 should be granted");
+        assert_eq!(result.grants[0].guild_id, G1);
+        assert!(result.grants[0].is_guild_member);
+        assert!(result.grants[0].capabilities.is_moderator);
+        assert_eq!(result.primary_nick.as_deref(), Some("PrimaryNick"));
+
+        // Scenario 2: Every candidate guild returns 404 -> Ok with 0 grants (never phantom membership)
+        let router_all_404 = Router::new()
+            .route(
+                "/users/@me/guilds",
+                get(|| async {
+                    Json(serde_json::json!([
+                        { "id": G1.to_string(), "name": "Guild One", "owner": false, "permissions": "0" }
+                    ]))
+                }),
+            )
+            .route(
+                &format!("/users/@me/guilds/{G1}/member"),
+                get(|| async { StatusCode::NOT_FOUND }),
+            );
+        let api_base_404 = spawn_mock_discord_api(router_all_404).await;
+        let res_404 = verify_user_across_guilds_inner(
+            &state,
+            UID,
+            "fake-token",
+            &api_base_404,
+            vec![G1],
+            Some(G1),
+        )
+        .await
+        .expect("404 member check is not an API outage");
+        assert!(
+            res_404.grants.is_empty(),
+            "404 guild must never produce is_guild_member: true"
+        );
+
+        // Scenario 3: ALL candidate guilds fail transiently (429 + 503) -> Err(DiscordApiUnavailable)
+        let router_all_transient = Router::new()
+            .route(
+                "/users/@me/guilds",
+                get(|| async {
+                    Json(serde_json::json!([
+                        { "id": G1.to_string(), "name": "Guild One", "owner": false, "permissions": "0" },
+                        { "id": G2.to_string(), "name": "Guild Two", "owner": false, "permissions": "0" }
+                    ]))
+                }),
+            )
+            .route(
+                &format!("/users/@me/guilds/{G1}/member"),
+                get(|| async { StatusCode::TOO_MANY_REQUESTS }),
+            )
+            .route(
+                &format!("/users/@me/guilds/{G2}/member"),
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            );
+        let api_base_err = spawn_mock_discord_api(router_all_transient).await;
+        let err = verify_user_across_guilds_inner(
+            &state,
+            UID,
+            "fake-token",
+            &api_base_err,
+            vec![G1, G2],
+            Some(G1),
+        )
+        .await
+        .expect_err("all candidate guilds failing transiently must return DiscordApiUnavailable");
+        assert!(matches!(err, VerifyStaffError::DiscordApiUnavailable));
     }
 }

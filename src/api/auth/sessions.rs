@@ -4,14 +4,15 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum_extra::extract::{CookieJar, SignedCookieJar};
+use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
 use serenity::model::id::GuildId;
-use tracing::error;
+use tracing::{error, warn};
 
+use super::discord::lookup_live_member_status_for_listing;
 use super::{
     AdminAuth, AnyStaffSessionAuth, ApiError, BotOwnerAuth, CachedOAuthGuild, MemberAuth,
-    MemberSession, SESSION_COOKIE_NAME, StaffCapabilities, StaffSession, lookup_live_member_status,
-    removal_cookie,
+    MemberSession, SESSION_COOKIE_NAME, StaffCapabilities, StaffSession, removal_cookie,
 };
 use crate::db;
 use crate::db::sessions::PublicSessionDto;
@@ -122,99 +123,136 @@ fn build_bot_invite_url(client_id: Option<&str>, guild_id: u64) -> Option<String
     ))
 }
 
+/// Maximum number of concurrent Discord REST guild-member probes when resolving accessible guilds.
+const GUILD_LISTING_CONCURRENCY: usize = 4;
+
 async fn resolve_accessible_guilds_for_staff(
     state: &AppState,
     session: &StaffSession,
 ) -> Vec<AccessibleGuildSummary> {
     let active_ids = state.active_guild_ids().await;
-    let uid = session.user_id.parse::<u64>().unwrap_or(0);
+    let is_local_bypass =
+        session.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
+    let uid = session.user_id.parse::<u64>().ok().filter(|&id| id > 0);
     let handle = state.discord_handle().await;
 
-    let session_grants: HashMap<u64, db::sessions::SessionGuildAccessRow> =
-        match session.session_id.as_deref() {
-            Some(sid) => db::sessions::list_session_guild_access(&state.pool, sid)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| (r.guild_id as u64, r))
-                .collect(),
-            None => HashMap::new(),
-        };
+    let (session_grants, revoked_guilds): (
+        HashMap<u64, db::sessions::SessionGuildAccessRow>,
+        HashSet<u64>,
+    ) = match session.session_id.as_deref() {
+        Some(sid) => {
+            let grants = match db::sessions::list_session_guild_access(&state.pool, sid).await {
+                Ok(rows) => rows.into_iter().map(|r| (r.guild_id as u64, r)).collect(),
+                Err(err) => {
+                    warn!(error = %err, "Failed to load per-guild session access grants");
+                    HashMap::new()
+                }
+            };
+            let revoked =
+                match db::sessions::list_revoked_guilds_for_session(&state.pool, sid, &active_ids)
+                    .await
+                {
+                    Ok(set) => set,
+                    Err(err) => {
+                        error!(
+                            error = %err,
+                            "Failed to load guild revocations for session; failing closed"
+                        );
+                        return Vec::new();
+                    }
+                };
+            (grants, revoked)
+        }
+        None => (HashMap::new(), HashSet::new()),
+    };
     let has_explicit_grants = !session_grants.is_empty();
     let primary_gid = state.primary_guild_id().await;
 
-    let mut out = Vec::new();
-    for gid in active_ids {
-        if let Some(sid) = session.session_id.as_deref()
-            && db::sessions::is_session_revoked_for_guild(&state.pool, sid, gid)
-                .await
-                .unwrap_or(true)
-        {
-            continue;
-        }
-        let caps = if session.is_bot_owner || uid == 0 {
-            StaffCapabilities {
-                is_admin: true,
-                is_moderator: true,
-                is_welcome_wagon: true,
-            }
-        } else if let Some((live_caps, _)) = lookup_live_member_status(state, gid, uid).await {
-            live_caps
-        } else if let Some(row) = session_grants.get(&gid) {
-            StaffCapabilities {
-                is_admin: row.is_admin,
-                is_moderator: row.is_moderator,
-                is_welcome_wagon: row.is_welcome_wagon,
-            }
-        } else if !has_explicit_grants && primary_gid == Some(gid) {
-            session.capabilities
-        } else {
-            StaffCapabilities::default()
-        };
+    let candidate_ids: Vec<u64> = active_ids
+        .into_iter()
+        .filter(|gid| !revoked_guilds.contains(gid))
+        .collect();
 
-        if !caps.has_any_staff_access() {
-            continue;
-        }
+    let session_grants_ref = &session_grants;
+    let handle_ref = &handle;
 
-        let gcfg = state.guild_config(gid).await;
-        let bot_identity = state.resolve_bot_guild_identity(gid).await;
-        let (live_name, live_icon) = handle
-            .as_ref()
-            .and_then(|h| {
-                h.cache
-                    .guild(GuildId::new(gid))
-                    .map(|g| (Some(g.name.to_string()), g.icon_url()))
+    stream::iter(candidate_ids)
+        .map(|gid| async move {
+            let has_grant_for_guild = session_grants_ref.contains_key(&gid)
+                || (!has_explicit_grants && primary_gid == Some(gid));
+
+            let caps = if session.is_bot_owner || is_local_bypass {
+                StaffCapabilities {
+                    is_admin: true,
+                    is_moderator: true,
+                    is_welcome_wagon: true,
+                }
+            } else if let Some(uid_val) = uid {
+                if let Some((live_caps, _)) =
+                    lookup_live_member_status_for_listing(state, gid, uid_val, has_grant_for_guild)
+                        .await
+                {
+                    live_caps
+                } else if let Some(row) = session_grants_ref.get(&gid) {
+                    StaffCapabilities {
+                        is_admin: row.is_admin,
+                        is_moderator: row.is_moderator,
+                        is_welcome_wagon: row.is_welcome_wagon,
+                    }
+                } else if !has_explicit_grants && primary_gid == Some(gid) {
+                    session.capabilities
+                } else {
+                    StaffCapabilities::default()
+                }
+            } else {
+                StaffCapabilities::default()
+            };
+
+            if !caps.has_any_staff_access() {
+                return None;
+            }
+
+            let gcfg = state.guild_config(gid).await;
+            let bot_identity = state.resolve_bot_guild_identity(gid).await;
+            let (live_name, live_icon) = handle_ref
+                .as_ref()
+                .and_then(|h| {
+                    h.cache
+                        .guild(GuildId::new(gid))
+                        .map(|g| (Some(g.name.to_string()), g.icon_url()))
+                })
+                .unwrap_or((None, None));
+
+            let name = live_name
+                .or_else(|| gcfg.guild_name.clone())
+                .unwrap_or_else(|| format!("Server {gid}"));
+            let icon_url = live_icon.or_else(|| guild_icon_url(gid, gcfg.icon_hash.as_deref()));
+
+            Some(AccessibleGuildSummary {
+                guild_id: gid.to_string(),
+                name,
+                bot_nickname: bot_identity.bot_nickname,
+                icon_url,
+                is_primary: gcfg.is_primary || primary_gid == Some(gid),
+                is_active: gcfg.is_active,
+                setup_completed: gcfg.setup_completed_at.is_some()
+                    || gcfg.approval_ready()
+                    || gcfg.welcome_wagon_ready()
+                    || gcfg.mod_log_channel_id.is_some(),
+                approval_enabled: gcfg.approval_enabled,
+                welcome_wagon_enabled: gcfg.welcome_wagon_enabled,
+                network_id: gcfg.network_id,
+                network_name: gcfg.network_name.clone(),
+                share_tomato_economy: gcfg.share_tomato_economy,
+                share_privacy_preferences: gcfg.share_privacy_preferences,
+                share_givebutter_supporters: gcfg.share_givebutter_supporters,
+                capabilities: caps,
             })
-            .unwrap_or((None, None));
-
-        let name = live_name
-            .or_else(|| gcfg.guild_name.clone())
-            .unwrap_or_else(|| format!("Server {gid}"));
-        let icon_url = live_icon.or_else(|| guild_icon_url(gid, gcfg.icon_hash.as_deref()));
-
-        out.push(AccessibleGuildSummary {
-            guild_id: gid.to_string(),
-            name,
-            bot_nickname: bot_identity.bot_nickname,
-            icon_url,
-            is_primary: gcfg.is_primary || primary_gid == Some(gid),
-            is_active: gcfg.is_active,
-            setup_completed: gcfg.setup_completed_at.is_some()
-                || gcfg.approval_ready()
-                || gcfg.welcome_wagon_ready()
-                || gcfg.mod_log_channel_id.is_some(),
-            approval_enabled: gcfg.approval_enabled,
-            welcome_wagon_enabled: gcfg.welcome_wagon_enabled,
-            network_id: gcfg.network_id,
-            network_name: gcfg.network_name.clone(),
-            share_tomato_economy: gcfg.share_tomato_economy,
-            share_privacy_preferences: gcfg.share_privacy_preferences,
-            share_givebutter_supporters: gcfg.share_givebutter_supporters,
-            capabilities: caps,
-        });
-    }
-
-    out
+        })
+        .buffered(GUILD_LISTING_CONCURRENCY)
+        .filter_map(|item| async move { item })
+        .collect()
+        .await
 }
 
 /// Return the currently signed-in staff session, Bot Owner flag, and accessible Discord servers.
@@ -298,69 +336,120 @@ pub async fn list_member_guilds(
     State(state): State<AppState>,
 ) -> Json<MemberGuildsResponse> {
     let active_ids = state.active_guild_ids().await;
-    let uid = member.user_id.parse::<u64>().unwrap_or(0);
+    let is_local_bypass =
+        member.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
+    let uid = member.user_id.parse::<u64>().ok().filter(|&id| id > 0);
     let primary_gid = state.primary_guild_id().await;
     let handle = state.discord_handle().await;
 
-    let session_grants: HashSet<u64> = match member.session_id.as_deref() {
-        Some(sid) => db::sessions::list_session_guild_access(&state.pool, sid)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| r.is_guild_member)
-            .map(|r| r.guild_id as u64)
-            .collect(),
-        None => HashSet::new(),
+    let (session_grants, revoked_guilds): (HashSet<u64>, HashSet<u64>) = match member
+        .session_id
+        .as_deref()
+    {
+        Some(sid) => {
+            let grants = match db::sessions::list_session_guild_access(&state.pool, sid).await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|r| r.is_guild_member)
+                    .map(|r| r.guild_id as u64)
+                    .collect(),
+                Err(err) => {
+                    warn!(error = %err, "Failed to load per-guild member session grants");
+                    HashSet::new()
+                }
+            };
+            let revoked =
+                match db::sessions::list_revoked_guilds_for_session(&state.pool, sid, &active_ids)
+                    .await
+                {
+                    Ok(set) => set,
+                    Err(err) => {
+                        error!(
+                            error = %err,
+                            "Failed to load guild revocations for member session; failing closed"
+                        );
+                        return Json(MemberGuildsResponse {
+                            guilds: Vec::new(),
+                            primary_guild_id: primary_gid.map(|g| g.to_string()),
+                        });
+                    }
+                };
+            (grants, revoked)
+        }
+        None => (HashSet::new(), HashSet::new()),
     };
 
-    let mut guilds = Vec::new();
-    for gid in active_ids {
-        if let Some(sid) = member.session_id.as_deref()
-            && db::sessions::is_session_revoked_for_guild(&state.pool, sid, gid)
+    let candidate_ids: Vec<u64> = active_ids
+        .into_iter()
+        .filter(|gid| !revoked_guilds.contains(gid))
+        .collect();
+
+    let state_ref = &state;
+    let session_grants_ref = &session_grants;
+    let handle_ref = &handle;
+    let member_ref = &member;
+
+    let guilds: Vec<MemberGuildSummary> = stream::iter(candidate_ids)
+        .map(|gid| async move {
+            let has_grant_for_guild = session_grants_ref.contains(&gid)
+                || (session_grants_ref.is_empty()
+                    && primary_gid == Some(gid)
+                    && member_ref.is_guild_member);
+
+            let is_member = if member_ref.is_bot_owner || is_local_bypass {
+                true
+            } else if let Some(uid_val) = uid {
+                if let Some((_, in_guild)) = lookup_live_member_status_for_listing(
+                    state_ref,
+                    gid,
+                    uid_val,
+                    has_grant_for_guild,
+                )
                 .await
-                .unwrap_or(true)
-        {
-            continue;
-        }
-        let is_member = if member.is_bot_owner || uid == 0 {
-            true
-        } else if let Some((_, in_guild)) = lookup_live_member_status(&state, gid, uid).await {
-            in_guild
-        } else if !session_grants.is_empty() {
-            session_grants.contains(&gid)
-        } else {
-            primary_gid == Some(gid) && member.is_guild_member
-        };
+                {
+                    in_guild
+                } else if !session_grants_ref.is_empty() {
+                    session_grants_ref.contains(&gid)
+                } else {
+                    primary_gid == Some(gid) && member_ref.is_guild_member
+                }
+            } else {
+                false
+            };
 
-        if !is_member {
-            continue;
-        }
+            if !is_member {
+                return None;
+            }
 
-        let gcfg = state.guild_config(gid).await;
-        let (live_name, live_icon) = handle
-            .as_ref()
-            .and_then(|h| {
-                h.cache
-                    .guild(GuildId::new(gid))
-                    .map(|g| (Some(g.name.to_string()), g.icon_url()))
+            let gcfg = state_ref.guild_config(gid).await;
+            let (live_name, live_icon) = handle_ref
+                .as_ref()
+                .and_then(|h| {
+                    h.cache
+                        .guild(GuildId::new(gid))
+                        .map(|g| (Some(g.name.to_string()), g.icon_url()))
+                })
+                .unwrap_or((None, None));
+            let name = live_name
+                .or_else(|| gcfg.guild_name.clone())
+                .unwrap_or_else(|| format!("Server {gid}"));
+            let icon_url = live_icon.or_else(|| guild_icon_url(gid, gcfg.icon_hash.as_deref()));
+
+            Some(MemberGuildSummary {
+                guild_id: gid.to_string(),
+                name,
+                icon_url,
+                is_primary: gcfg.is_primary || primary_gid == Some(gid),
+                network_name: gcfg.network_name.clone(),
+                share_tomato_economy: gcfg.share_tomato_economy,
+                share_privacy_preferences: gcfg.share_privacy_preferences,
+                share_givebutter_supporters: gcfg.share_givebutter_supporters,
             })
-            .unwrap_or((None, None));
-        let name = live_name
-            .or_else(|| gcfg.guild_name.clone())
-            .unwrap_or_else(|| format!("Server {gid}"));
-        let icon_url = live_icon.or_else(|| guild_icon_url(gid, gcfg.icon_hash.as_deref()));
-
-        guilds.push(MemberGuildSummary {
-            guild_id: gid.to_string(),
-            name,
-            icon_url,
-            is_primary: gcfg.is_primary || primary_gid == Some(gid),
-            network_name: gcfg.network_name.clone(),
-            share_tomato_economy: gcfg.share_tomato_economy,
-            share_privacy_preferences: gcfg.share_privacy_preferences,
-            share_givebutter_supporters: gcfg.share_givebutter_supporters,
-        });
-    }
+        })
+        .buffered(GUILD_LISTING_CONCURRENCY)
+        .filter_map(|item| async move { item })
+        .collect()
+        .await;
 
     Json(MemberGuildsResponse {
         guilds,

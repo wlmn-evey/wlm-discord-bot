@@ -67,6 +67,13 @@ pub async fn bulk_update_member_roles(
     let role_nz = parse_snowflake(&payload.role_id)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid role_id: {msg}")))?;
 
+    if payload.user_ids.len() > MAX_BULK_ROLE_MEMBERS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("You can update at most {MAX_BULK_ROLE_MEMBERS} members in a single batch."),
+        ));
+    }
+
     let mut target_ids: Vec<u64> = Vec::new();
     let mut seen: HashSet<u64> = HashSet::new();
     for raw in &payload.user_ids {
@@ -89,12 +96,6 @@ pub async fn bulk_update_member_roles(
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "Select at least one member first.",
-        ));
-    }
-    if target_ids.len() > MAX_BULK_ROLE_MEMBERS {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!("You can update at most {MAX_BULK_ROLE_MEMBERS} members in a single batch."),
         ));
     }
 

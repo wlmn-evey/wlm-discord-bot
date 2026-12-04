@@ -291,7 +291,8 @@ fn render_help_hub<'a>(
             Color::from_rgb(99, 102, 241),
             "## ✨ Levels & XP".to_string(),
             "• `/rank [member]` · Check your (or someone else's) level, rank, active role multiplier, and XP progress\n\
-             • `/leaderboard [window] [page]` · Browse the All Time, Last 7 Days, or Last 30 Days server XP leaderboard\n\n\
+             • `/leaderboard [window] [page]` · Browse the All Time, Last 7 Days, or Last 30 Days server XP leaderboard\n\
+             • *Right-click shortcut:* `✨ Check Rank` on any member\n\n\
              *Earn XP from chatting (and Voice / Reactions when enabled by admins), with optional role multipliers and daily anti-farming caps.*"
                 .to_string(),
         ),
@@ -308,14 +309,15 @@ fn render_help_hub<'a>(
              • `/tomato-duel @member [wager]` · Challenge someone to a High-Noon Quick-Draw\n\
              • `/tomato-optout` · Switch between Full Game, Cozy Basil-Only mode, or Opted Out\n\
              • `/goose status|feed|use|arsenal|me|history|info` · Wild Goose Chaos Events, collaborative feeding & 72h special ammo!\n\
-             • Also: `/lootbox` · `/tomatostats` · `/tomatoleaderboard` · `/balance` · `/give` · `/tomato-info`"
+             • Also: `/lootbox` · `/tomatostats` · `/tomatoleaderboard` · `/balance` · `/give` · `/tomato-info`\n\
+             • *Right-click shortcut:* `🍅 Toss Tomato` on any member"
                 .to_string(),
         ),
         "welcome" => (
             Color::DARK_GREEN,
             "## 👋 Welcome Wagon (Staff)".to_string(),
             "• `/newmembers [ready_only]` · Browse New In Town members, claim/engage in the Welcome Queue, and graduate them right from the list\n\
-             • `/graduate @member [announce]` · Graduate a member from New In Town\n\
+             • `/graduate @member [announce] [channel] [note] [dm_member]` · Graduate a member from New In Town\n\
              • `/ungraduate @member` · Give New In Town back if someone graduated by mistake"
                 .to_string(),
         ),
@@ -369,7 +371,7 @@ fn render_help_hub<'a>(
             }
             if perms.is_admin {
                 lines.push("• `/promote @member @role` · Promote a member to a staff or community role");
-                lines.push("• `/tomato-admin` · Manage Tomato Game coins, items, and player settings");
+                lines.push("• `/tomato-admin give|coins|lootbox|splat` · Manage Tomato Game coins, items, lootboxes, and splatted status");
                 lines.push("• `/setup-qa-panel [channel]` · Post the permanent Community Q&A Hub panel");
                 lines.push("• `/setup-suggestion-panel [channel]` · Post the permanent Suggestion Box panel");
                 lines.push("• `/setup-ask-mod-panel [channel]` · Post the permanent Ask a Mod panel");
@@ -451,7 +453,7 @@ fn render_help_hub<'a>(
                 .default_selection(active_cat == "core"),
             CreateSelectMenuOption::new("✨ Levels & XP", "levels")
                 .default_selection(active_cat == "levels"),
-            CreateSelectMenuOption::new("🍅 Tomato Game", "tomato")
+            CreateSelectMenuOption::new("🍅 Tomato Game & 🪿 Goose Chaos", "tomato")
                 .default_selection(active_cat == "tomato"),
         ];
         if perms.is_ww {
@@ -492,6 +494,23 @@ fn render_help_hub<'a>(
     vec![container(accent, children)]
 }
 
+fn find_visible_slash_command<'a, U, E>(
+    commands: &'a [poise::Command<U, E>],
+    needle: &str,
+    perms: &CallerPerms,
+) -> Option<&'a poise::Command<U, E>> {
+    commands
+        .iter()
+        .filter(|c| c.slash_action.is_some())
+        .find(|c| {
+            c.name.to_lowercase() == needle
+                || c.subcommands
+                    .iter()
+                    .any(|s| format!("{} {}", c.name, s.name).to_lowercase() == needle)
+        })
+        .filter(|c| can_view_command(&c.name, perms))
+}
+
 /// Browse bot commands or look up details for a specific one
 #[poise::command(slash_command)]
 pub async fn help(
@@ -506,14 +525,9 @@ pub async fn help(
 
     if let Some(cmd_name) = command {
         let needle = cmd_name.trim().trim_start_matches('/').to_lowercase();
-        let found = ctx.framework().options().commands.iter().find(|c| {
-            c.name.to_lowercase() == needle
-                || c.subcommands
-                    .iter()
-                    .any(|s| format!("{} {}", c.name, s.name).to_lowercase() == needle)
-        });
-
-        let Some(cmd) = found.filter(|c| can_view_command(&c.name, &perms)) else {
+        let Some(cmd) =
+            find_visible_slash_command(&ctx.framework().options().commands, &needle, &perms)
+        else {
             ctx.say(format!(
                 "Couldn't find a command matching `/{needle}`. Run `/help` to see what's available."
             ))
@@ -704,5 +718,71 @@ mod tests {
         assert!(can_view_command("flags", &mod_perms));
         assert!(can_view_command("resolve-flag", &mod_perms));
         assert!(can_view_command("reopen-flag", &mod_perms));
+    }
+
+    fn full_owner_perms() -> CallerPerms {
+        CallerPerms {
+            is_ww: true,
+            is_mod: true,
+            can_manage_roles: true,
+            can_manage_channels: true,
+            can_manage_messages: true,
+            can_moderate_members: true,
+            can_kick: true,
+            can_ban: true,
+            is_admin: true,
+            is_owner: true,
+        }
+    }
+
+    #[test]
+    fn help_documents_every_registered_slash_command_and_hides_context_menus() {
+        let commands = crate::bot::all_commands();
+        let member = regular_member_perms();
+        let owner = full_owner_perms();
+
+        // 1. Context menus (slash_action.is_none()) MUST NOT be discoverable via `/help command:<name>`
+        //    so regular members cannot inspect staff context menus like `📋 Staff Dossier`.
+        for cmd in commands.iter().filter(|c| c.slash_action.is_none()) {
+            let needle = cmd.name.to_lowercase();
+            assert!(
+                find_visible_slash_command(&commands, &needle, &member).is_none(),
+                "context menu `{}` leaked to regular member via /help command lookup",
+                cmd.name
+            );
+            assert!(
+                find_visible_slash_command(&commands, &needle, &owner).is_none(),
+                "context menu `{}` should be excluded from slash-only /help command lookup",
+                cmd.name
+            );
+        }
+
+        // 2. Every registered slash command MUST appear in at least one /help category page.
+        let mut all_pages = String::new();
+        for cat in ["core", "levels", "tomato", "welcome", "mod", "admin"] {
+            let rendered = serde_json::to_string(&render_help_hub(
+                &owner,
+                "WLMNOP",
+                cat,
+                Some("help_cat_test"),
+            ))
+            .expect("serialize help category");
+            all_pages.push_str(&rendered);
+            all_pages.push('\n');
+        }
+        for cmd in commands.iter().filter(|c| c.slash_action.is_some()) {
+            let token = format!("/{}", cmd.name);
+            assert!(
+                all_pages.contains(&token),
+                "registered slash command `{token}` is missing from /help category pages"
+            );
+        }
+
+        // 3. Verify synced copy details (Goose label, /graduate params, /tomato-admin, member shortcuts)
+        assert!(all_pages.contains("🍅 Tomato Game & 🪿 Goose Chaos"));
+        assert!(all_pages.contains("/graduate @member [announce] [channel] [note] [dm_member]"));
+        assert!(!all_pages.contains("player settings"));
+        assert!(all_pages.contains("🍅 Toss Tomato"));
+        assert!(all_pages.contains("✨ Check Rank"));
     }
 }

@@ -116,16 +116,6 @@ pub async fn update_bot_nickname(
     let validated = validate_bot_nickname(payload.nickname.as_deref())
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?;
 
-    if let Err(retry_after) = state.check_bot_nickname_rate_limit(gid) {
-        return Err(ApiError::with_code(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            format!(
-                "Too many bot nickname changes in this server. Please wait {retry_after} seconds and try again."
-            ),
-        ));
-    }
-
     let Some(handle) = state.discord_handle().await else {
         return Err(ApiError::with_code(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -158,6 +148,17 @@ pub async fn update_bot_nickname(
             "missing_change_nickname_permission",
             format!(
                 "{DEFAULT_BOT_NAME} needs the Change Nickname permission in this server. Enable it under Discord Server Settings → Roles."
+            ),
+        ));
+    }
+
+    // Consume a rate-limit slot only after verifying the bot is online and holds CHANGE_NICKNAME.
+    if let Err(retry_after) = state.check_bot_nickname_rate_limit(gid) {
+        return Err(ApiError::with_code(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!(
+                "Too many bot nickname changes in this server. Please wait {retry_after} seconds and try again."
             ),
         ));
     }
@@ -195,7 +196,7 @@ pub async fn update_bot_nickname(
         None => format!("Reset server bot nickname to default ({DEFAULT_BOT_NAME})"),
     };
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);
-    let _ = db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &state.pool,
         gid,
         "bot_nickname_updated",
@@ -204,7 +205,10 @@ pub async fn update_bot_nickname(
         staff_uid,
         &audit_detail,
     )
-    .await;
+    .await
+    {
+        warn!(guild_id = gid, error = %err, "Failed to record bot_nickname_updated audit log");
+    }
 
     info!(
         by = %staff.username,

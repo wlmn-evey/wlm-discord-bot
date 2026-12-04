@@ -148,7 +148,8 @@ pub async fn timeout(
             return Ok(());
         }
 
-        let case_id = db::moderation::record_action(
+        let duration_minutes = ((total_seconds + 59) / 60).max(1);
+        let case_id = match db::moderation::record_case(
             &ctx.data().pool,
             guild_id.get(),
             "timeout",
@@ -156,8 +157,23 @@ pub async fn timeout(
             Some(ctx.channel_id().get()),
             ctx.author().id.get(),
             &format!("{human_dur}: {safe_reason}"),
+            "conduct",
+            db::moderation::default_severity_weight("timeout"),
+            Some(duration_minutes),
         )
-        .await?;
+        .await
+        {
+            Ok(id) => Some(id),
+            Err(err) => {
+                error!(
+                    guild_id = guild_id.get(),
+                    user_id = member.user.id.get(),
+                    error = %err,
+                    "Failed to record timeout case in moderation_logs"
+                );
+                None
+            }
+        };
 
         let guild_name = ctx
             .cache()
@@ -177,7 +193,7 @@ pub async fn timeout(
                 until_unix,
                 &safe_reason,
                 privacy_url.as_deref(),
-                Some(case_id),
+                case_id,
             )
             .await
             {
@@ -187,8 +203,11 @@ pub async fn timeout(
             }
         };
 
-        let log_card = ModLogCard::new("🔇 Member Timed Out", Color::ORANGE)
-            .field("Case ID", format!("#{case_id}"))
+        let mut log_card = ModLogCard::new("🔇 Member Timed Out", Color::ORANGE);
+        if let Some(cid) = case_id {
+            log_card = log_card.field("Case ID", format!("#{cid}"));
+        }
+        let log_card = log_card
             .field("Member", format!("<@{}>", member.user.id.get()))
             .field("Duration", format!("{human_dur} (ends <t:{until_unix}:R>)"))
             .field("Moderator", format!("<@{}>", ctx.author().id.get()))
@@ -302,7 +321,7 @@ pub async fn untimeout(
         return Ok(());
     }
 
-    db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &ctx.data().pool,
         guild_id.get(),
         "untimeout",
@@ -311,7 +330,15 @@ pub async fn untimeout(
         ctx.author().id.get(),
         &safe_reason,
     )
-    .await?;
+    .await
+    {
+        error!(
+            guild_id = guild_id.get(),
+            user_id = member.user.id.get(),
+            error = %err,
+            "Failed to record untimeout audit action after lifting timeout"
+        );
+    }
 
     let log_card = ModLogCard::new("🔊 Member Timeout Lifted", Color::DARK_GREEN)
         .field("Member", format!("<@{}>", member.user.id.get()))

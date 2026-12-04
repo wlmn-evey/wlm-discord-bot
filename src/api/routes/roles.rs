@@ -508,10 +508,11 @@ pub async fn get_roles_matrix(
     }
 
     let bot_uid = handle.cache.current_user().id;
+    let is_local_bypass =
+        staff.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
     let actor_uid = parse_actor_uid(&staff);
-    let actor_is_bot_owner = actor_uid
-        .map(|uid| state.config.bot_owner_ids.contains(&uid))
-        .unwrap_or(true);
+    let actor_is_bot_owner =
+        is_local_bypass || actor_uid.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
 
     // Fetch live roles and bot member from Discord REST API (falling back to cache on error)
     // so recent role position drags or newly granted bot/Admin roles are never stale.
@@ -525,458 +526,543 @@ pub async fn get_roles_matrix(
         .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
     let live_bot_member = live_bot_member_res.ok();
 
-    let response = handle.cache.guild(guild_id).map(|guild| {
+    // Copy lightweight snapshots out of Serenity's guild DashMap read guard BEFORE running
+    // O(M * R^2) pairwise overlap counts, sorting, or `audit_roles_and_permissions`.
+    struct MatrixChannelSnapshot {
+        id: ChannelId,
+        name: String,
+        kind: ChannelType,
+        position: u16,
+        parent_id: Option<ChannelId>,
+        nsfw: bool,
+        overwrites: Vec<PermissionOverwrite>,
+    }
+
+    struct MatrixGuildSnapshot {
+        guild_name: String,
+        guild_owner_id: UserId,
+        hidden_channel_count: usize,
+        roles_map: HashMap<RoleId, serenity::model::guild::Role>,
+        has_cached_bot_member: bool,
+        cached_bot_role_ids: Vec<RoleId>,
+        actor_role_ids: Option<Vec<RoleId>>,
+        total_cached_members: usize,
+        member_roles: Vec<(bool, Vec<RoleId>)>,
+        channels: Vec<MatrixChannelSnapshot>,
+    }
+
+    let snapshot = handle.cache.guild(guild_id).map(|guild| {
         let roles_map: HashMap<RoleId, serenity::model::guild::Role> = match live_roles_map {
             Some(map) => map,
             None => guild.roles.iter().map(|r| (r.id, r.clone())).collect(),
         };
-        let everyone_role_id = RoleId::new(gid);
-        let everyone_perms = roles_map
-            .get(&everyone_role_id)
-            .map(|r| r.permissions)
-            .unwrap_or_else(Permissions::empty);
-
-        let top_rank_of = |role_ids: &[RoleId]| -> Option<(i16, Reverse<u64>, RoleId)> {
-            role_ids
-                .iter()
-                .filter_map(|rid| {
-                    roles_map
-                        .get(rid)
-                        .map(|r| (r.position, Reverse(r.id.get()), r.id))
-                })
-                .max_by_key(|&(pos, rev, _)| (pos, rev))
-        };
-
         let cached_bot_member = guild.members.get(&bot_uid);
-        let bot_role_ids: Vec<RoleId> = match &live_bot_member {
-            Some(bm) => bm.roles.iter().copied().collect(),
-            None => cached_bot_member
-                .map(|bm| bm.roles.iter().copied().collect())
-                .unwrap_or_default(),
-        };
-        let mut bot_perms = everyone_perms;
-        for rid in &bot_role_ids {
-            if let Some(r) = roles_map.get(rid) {
-                bot_perms |= r.permissions;
-            }
-        }
-        if bot_uid == guild.owner_id || bot_perms.administrator() {
-            bot_perms = Permissions::all();
-        }
-        let bot_is_admin = bot_perms.administrator();
-        let bot_can_manage_roles = bot_is_admin || bot_perms.contains(Permissions::MANAGE_ROLES);
-        let bot_can_manage_channels =
-            bot_is_admin || bot_perms.contains(Permissions::MANAGE_CHANNELS);
-        let bot_top = top_rank_of(&bot_role_ids);
-        let bot_top_role_id = bot_top.map(|(_, _, rid)| rid);
-        let bot_top_rank = bot_top.map(|(pos, rev, _)| (pos, rev));
-        let bot_role_set: HashSet<RoleId> = bot_role_ids.iter().copied().collect();
-
-        let actor_unrestricted =
-            actor_is_bot_owner || actor_uid.is_some_and(|uid| UserId::new(uid) == guild.owner_id);
-        let actor_top_rank = if actor_unrestricted {
-            None
-        } else {
-            actor_uid
-                .and_then(|uid| guild.members.get(&UserId::new(uid)))
-                .and_then(|m| top_rank_of(&m.roles))
-                .map(|(pos, rev, _)| (pos, rev))
-        };
-
-        // Count cached members per role, pairwise overlaps, and real multi-role stacks.
-        let mut role_member_counts: HashMap<RoleId, usize> = HashMap::new();
-        let mut role_pair_counts: HashMap<(String, String), usize> = HashMap::new();
-        let mut member_role_sets: Vec<Vec<String>> = Vec::new();
+        let has_cached_bot_member = cached_bot_member.is_some();
+        let cached_bot_role_ids: Vec<RoleId> = cached_bot_member
+            .map(|bm| bm.roles.iter().copied().collect())
+            .unwrap_or_default();
+        let actor_role_ids = actor_uid
+            .and_then(|uid| guild.members.get(&UserId::new(uid)))
+            .map(|m| m.roles.iter().copied().collect());
         let total_cached_members = guild.members.len();
-        for member in guild.members.iter() {
-            for rid in &member.roles {
-                *role_member_counts.entry(*rid).or_insert(0) += 1;
-            }
-            if !member.user.bot() && member.roles.len() >= 2 {
-                let mut ids: Vec<String> = member
-                    .roles
-                    .iter()
-                    .filter(|rid| **rid != everyone_role_id)
-                    .map(|rid| rid.get().to_string())
-                    .collect();
-                ids.sort();
-                ids.dedup();
-                if ids.len() >= 2 {
-                    for i in 0..ids.len() {
-                        for j in (i + 1)..ids.len() {
-                            *role_pair_counts
-                                .entry((ids[i].clone(), ids[j].clone()))
-                                .or_insert(0) += 1;
-                        }
-                    }
-                    member_role_sets.push(ids);
-                }
-            }
-        }
-
-        // Order roles from highest priority down to @everyone.
-        let mut sorted_roles: Vec<_> = roles_map.values().collect();
-        sorted_roles.sort_by_key(|r| Reverse((r.position, Reverse(r.id.get()))));
-
-        // Order channels by category & Discord position.
-        let mut category_pos: HashMap<ChannelId, (u16, u64)> = HashMap::new();
-        for ch in guild.viewable_channels.iter() {
-            if ch.base.kind == ChannelType::Category {
-                category_pos.insert(ch.id, (ch.position, ch.id.get()));
-            }
-        }
-        let mut sorted_channels: Vec<_> = guild.viewable_channels.iter().collect();
-        sorted_channels.sort_by_key(|ch| {
-            let is_category = ch.base.kind == ChannelType::Category;
-            let cat_key = if is_category {
-                (1u8, ch.position, ch.id.get())
-            } else if let Some(pid) = ch.parent_id {
-                let (p_pos, p_id) = category_pos
-                    .get(&pid)
-                    .copied()
-                    .unwrap_or((u16::MAX, pid.get()));
-                (1u8, p_pos, p_id)
-            } else {
-                // Uncategorized channels sit at the top in Discord.
-                (0u8, 0u16, 0u64)
-            };
-            (
-                cat_key,
-                u8::from(!is_category),
-                channel_kind_sort_group(ch.base.kind),
-                ch.position,
-                ch.id.get(),
-            )
-        });
-
-        let mut viewable_counts: HashMap<RoleId, usize> = HashMap::new();
-        let mut writable_counts: HashMap<RoleId, usize> = HashMap::new();
-
-        let mut channels_out = Vec::with_capacity(sorted_channels.len());
-        for ch in &sorted_channels {
-            let is_voice_like = matches!(ch.base.kind, ChannelType::Voice | ChannelType::Stage);
-            let parent_ch = ch
-                .parent_id
-                .and_then(|pid| guild.viewable_channels.get(&pid));
-            let parent_name = parent_ch.map(|p| p.base.name.to_string());
-            let synced_with_parent = parent_ch
-                .map(|p| overwrites_match(&ch.permission_overwrites, &p.permission_overwrites));
-
-            let has_bot_member = live_bot_member.is_some() || cached_bot_member.is_some();
-            let bot_can_manage = bot_is_admin
-                || (has_bot_member && {
-                    let perms = compute_live_member_channel_permissions(
-                        guild.owner_id,
-                        everyone_role_id,
-                        everyone_perms,
-                        &roles_map,
-                        bot_uid,
-                        &bot_role_ids,
-                        &ch.permission_overwrites,
-                    );
-                    perms.administrator()
-                        || (perms.contains(Permissions::VIEW_CHANNEL)
-                            && perms.contains(Permissions::MANAGE_ROLES))
-                });
-
-            let mut role_overwrites: HashMap<RoleId, (Permissions, Permissions)> = HashMap::new();
-            let mut member_overwrite_count = 0usize;
-            for ow in &ch.permission_overwrites {
-                match ow.kind {
-                    PermissionOverwriteType::Role(rid) => {
-                        role_overwrites.insert(rid, (ow.allow, ow.deny));
-                    }
-                    PermissionOverwriteType::Member(_) => {
-                        member_overwrite_count += 1;
-                    }
-                    _ => {}
-                }
-            }
-            let everyone_ow = role_overwrites.get(&everyone_role_id).copied();
-
-            let mut access_map = HashMap::with_capacity(sorted_roles.len());
-            for role in &sorted_roles {
-                let is_everyone = role.id == everyone_role_id;
-                let role_ow = role_overwrites.get(&role.id).copied();
-                let cell = compute_role_channel_access(
-                    is_everyone,
-                    role.permissions,
-                    everyone_perms,
-                    everyone_ow,
-                    role_ow,
-                    is_voice_like,
-                );
-                if ch.base.kind != ChannelType::Category {
-                    if cell.can_view {
-                        *viewable_counts.entry(role.id).or_insert(0) += 1;
-                    }
-                    if cell.level == "admin" || cell.level == "read_write" {
-                        *writable_counts.entry(role.id).or_insert(0) += 1;
-                    }
-                }
-                access_map.insert(role.id.get().to_string(), cell);
-            }
-
-            channels_out.push(MatrixChannelDto {
-                id: ch.id.get().to_string(),
+        let member_roles: Vec<(bool, Vec<RoleId>)> = guild
+            .members
+            .iter()
+            .map(|m| (m.user.bot(), m.roles.iter().copied().collect()))
+            .collect();
+        let channels: Vec<MatrixChannelSnapshot> = guild
+            .viewable_channels
+            .iter()
+            .map(|ch| MatrixChannelSnapshot {
+                id: ch.id,
                 name: ch.base.name.to_string(),
-                kind: channel_kind_label(ch.base.kind).to_string(),
+                kind: ch.base.kind,
                 position: ch.position,
-                parent_id: ch.parent_id.map(|p| p.get().to_string()),
-                parent_name,
+                parent_id: ch.parent_id,
                 nsfw: ch.nsfw,
-                bot_can_manage,
-                synced_with_parent,
-                member_overwrite_count,
-                access: access_map,
-            });
-        }
-
-        let staff_perms = staff_hierarchy_permissions();
-        let rank_infos: Vec<GuildRoleRankInfo> = sorted_roles
-            .iter()
-            .map(|r| GuildRoleRankInfo {
-                id: r.id.get(),
-                position: r.position,
-                permissions: r.permissions,
-                color: r.colour.0,
-            })
-            .collect();
-        let recommended_splatted_position = splatted_role_id_u64.and_then(|sid| {
-            compute_target_splatted_role_position(
-                gid,
-                sid,
-                bot_top.map(|(pos, _, _)| pos),
-                &rank_infos,
-                &gcfg,
-                true,
-            )
-        });
-
-        let order_infos: Vec<RoleOrderInfo> = sorted_roles
-            .iter()
-            .map(|role| {
-                let rid = role.id.get();
-                let is_everyone = role.id == everyone_role_id;
-                let is_bot_top = bot_top_role_id == Some(role.id);
-                let is_staff = role.permissions.intersects(staff_perms)
-                    || gcfg.flag_moderator_role_ids.contains(&rid)
-                    || gcfg.welcome_wagon_role_id == Some(rid);
-                let is_onboarding = gcfg.approval_member_role_id == Some(rid)
-                    || gcfg.approval_unapproved_role_id == Some(rid)
-                    || gcfg.welcome_new_in_town_role_id == Some(rid);
-                let role_kind = if is_everyone {
-                    "everyone"
-                } else if splatted_role_id_u64 == Some(rid) {
-                    "splatted"
-                } else if is_bot_top || bot_role_set.contains(&role.id) {
-                    "bot"
-                } else if is_staff {
-                    "staff"
-                } else if is_onboarding {
-                    "onboarding"
-                } else if reward_levels_by_role.contains_key(&rid) {
-                    "reward"
-                } else if supporter_role_id_u64 == Some(rid) {
-                    "booster"
-                } else if role.managed() {
-                    if role.colour.0 != 0 { "booster" } else { "bot" }
-                } else {
-                    "cosmetic"
-                };
-                RoleOrderInfo {
-                    id: rid,
-                    name: role.name.to_string(),
-                    position: role.position,
-                    color: role.colour.0,
-                    permissions: role.permissions,
-                    managed: role.managed(),
-                    hoist: role.hoist(),
-                    is_everyone,
-                    role_kind: role_kind.to_string(),
-                    max_reward_level: reward_levels_by_role
-                        .get(&rid)
-                        .and_then(|lvls| lvls.iter().copied().max()),
-                }
+                overwrites: ch.permission_overwrites.to_vec(),
             })
             .collect();
 
-        let bot_capacity = analyze_role_order_capacity(gid, &order_infos, bot_top_rank, None);
-        let actor_capacity =
-            analyze_role_order_capacity(gid, &order_infos, bot_top_rank, actor_top_rank);
-        let effective_ceiling_pos = actor_capacity.ceiling_pos;
-        let manageable_infos: Vec<RoleOrderInfo> = order_infos
-            .iter()
-            .filter(|r| actor_capacity.manageable_role_ids.contains(&r.id))
-            .cloned()
-            .collect();
-        let recommended_role_order: Vec<String> = compute_recommended_manageable_order(
-            &manageable_infos,
-            &gcfg,
-            splatted_role_id_u64,
-            supporter_role_id_u64,
-        )
-        .into_iter()
-        .map(|id| id.to_string())
-        .collect();
-        let bot_top_name_for_msg = bot_top_role_id
-            .and_then(|rid| roles_map.get(&rid))
-            .map(|r| format!("@{}", r.name))
-            .unwrap_or_else(|| "the bot's top role".to_string());
-
-        let roles_out: Vec<MatrixRoleDto> = sorted_roles
-            .iter()
-            .zip(order_infos.iter())
-            .map(|(role, info)| {
-                let rid = role.id.get();
-                let is_everyone = info.is_everyone;
-                let is_bot_top = bot_top_role_id == Some(role.id);
-                let mut badges = Vec::new();
-                if is_bot_top {
-                    badges.push("Bot Top Role".to_string());
-                } else if bot_role_set.contains(&role.id) {
-                    badges.push("Bot Role".to_string());
-                }
-                if splatted_role_id_u64 == Some(rid) {
-                    badges.push("🍅 Splatted".to_string());
-                }
-                if supporter_role_id_u64 == Some(rid) {
-                    badges.push("💖 Supporter".to_string());
-                }
-                if gcfg.flag_moderator_role_ids.contains(&rid) {
-                    badges.push("Flag Mod".to_string());
-                }
-                if gcfg.welcome_wagon_role_id == Some(rid) {
-                    badges.push("Welcome Wagon".to_string());
-                }
-                if gcfg.approval_member_role_id == Some(rid) {
-                    badges.push("Member Role".to_string());
-                }
-                if gcfg.approval_unapproved_role_id == Some(rid) {
-                    badges.push("Waiting Room".to_string());
-                }
-                if gcfg.welcome_new_in_town_role_id == Some(rid) {
-                    badges.push("New In Town".to_string());
-                }
-                if let Some(levels) = reward_levels_by_role.get(&rid) {
-                    for lvl in levels {
-                        badges.push(format!("Level {lvl} Reward"));
-                    }
-                }
-
-                let role_rank = (role.position, Reverse(rid));
-                let reorder_blocked_reason = if is_everyone {
-                    Some("@everyone always stays at the bottom".to_string())
-                } else if !actor_can_edit {
-                    Some("Admin permissions required to reorder roles".to_string())
-                } else if !bot_can_manage_roles {
-                    Some("Grant Manage Roles to the bot in Discord first".to_string())
-                } else if bot_top_rank.is_none_or(|b| b <= role_rank) {
-                    Some("At or above the bot's highest role".to_string())
-                } else if !actor_unrestricted && actor_top_rank.is_none_or(|a| a <= role_rank) {
-                    Some("At or above your highest Discord role".to_string())
-                } else if effective_ceiling_pos.is_none_or(|p| p <= 1) {
-                    Some(format!(
-                        "{bot_top_name_for_msg} is tied at position #1 — drag it above managed roles once in Discord Server Settings → Roles to unlock reordering"
-                    ))
-                } else {
-                    None
-                };
-
-                MatrixRoleDto {
-                    id: rid.to_string(),
-                    name: role.name.to_string(),
-                    color: role.colour.0,
-                    position: role.position,
-                    managed: role.managed(),
-                    hoist: role.hoist(),
-                    mentionable: role.mentionable(),
-                    is_everyone,
-                    is_bot_top_role: is_bot_top,
-                    member_count: if is_everyone {
-                        total_cached_members
-                    } else {
-                        role_member_counts.get(&role.id).copied().unwrap_or(0)
-                    },
-                    permissions: role.permissions.bits().to_string(),
-                    permission_tags: summarize_permission_tags(role.permissions),
-                    role_kind: info.role_kind.clone(),
-                    bot_badges: badges,
-                    can_reorder: reorder_blocked_reason.is_none(),
-                    reorder_blocked_reason,
-                    is_position_tied: bot_capacity.tied_role_ids.contains(&rid),
-                    viewable_channels_count: viewable_counts.get(&role.id).copied().unwrap_or(0),
-                    writable_channels_count: writable_counts.get(&role.id).copied().unwrap_or(0),
-                }
-            })
-            .collect();
-
-        let bot_top_role_id_str = bot_top_role_id.map(|r| r.get().to_string());
-        let bot_top_pos_opt = bot_top.map(|(pos, _, _)| pos);
-        let splatted_role_id_str = splatted_role_id_u64.map(|id| id.to_string());
-        let waiting_room_role_id_str = gcfg.approval_unapproved_role_id.map(|id| id.to_string());
-        let waiting_room_channel_id_str = gcfg
-            .approval_waiting_room_channel_id
-            .map(|id| id.to_string());
-        let member_role_id_str = gcfg.approval_member_role_id.map(|id| id.to_string());
-
-        let mut sensitive_channel_ids = Vec::new();
-        if let Some(cid) = gcfg.mod_log_channel_id {
-            sensitive_channel_ids.push((cid.to_string(), "Mod Log channel".to_string()));
-        }
-        if let Some(cid) = gcfg.flag_alert_channel_id {
-            sensitive_channel_ids.push((cid.to_string(), "Flag Alert channel".to_string()));
-        }
-        if let Some(cid) = gcfg.welcome_wagon_report_channel_id {
-            sensitive_channel_ids
-                .push((cid.to_string(), "Welcome Wagon Report channel".to_string()));
-        }
-
-        let audit_ctx = AuditContext {
-            roles: &roles_out,
-            channels: &channels_out,
-            bot_top_role_id: bot_top_role_id_str.as_deref(),
-            bot_top_position: bot_top_pos_opt,
-            bot_is_admin,
-            bot_can_manage_roles,
-            splatted_role_id: splatted_role_id_str.as_deref(),
-            recommended_splatted_position,
-            waiting_room_role_id: waiting_room_role_id_str.as_deref(),
-            waiting_room_channel_id: waiting_room_channel_id_str.as_deref(),
-            member_role_id: member_role_id_str.as_deref(),
-            sensitive_channel_ids,
-            role_pair_counts: &role_pair_counts,
-        };
-        let conflicts = audit_roles_and_permissions(&audit_ctx);
-        let role_combos = summarize_member_role_combos(&member_role_sets, 10);
-
-        RoleMatrixResponse {
-            bot_connected: true,
-            guild_id: Some(gid.to_string()),
-            guild_name: Some(guild.name.to_string()),
-            bot_top_role_id: bot_top_role_id_str,
-            bot_top_position: bot_top_pos_opt,
-            bot_is_admin,
-            bot_can_manage_roles,
-            bot_can_manage_channels,
-            actor_can_edit,
-            actor_top_position: actor_top_rank.map(|(pos, _)| pos),
-            splatted_role_id: splatted_role_id_str,
-            recommended_splatted_position,
-            has_tied_positions: !bot_capacity.tied_position_groups.is_empty(),
-            bot_ceiling_compressed: bot_capacity.bot_ceiling_compressed,
-            available_manageable_slots: actor_capacity.available_slot_count,
-            manageable_role_count: actor_capacity.manageable_role_ids.len(),
-            recommended_role_order,
+        MatrixGuildSnapshot {
+            guild_name: guild.name.to_string(),
+            guild_owner_id: guild.owner_id,
             hidden_channel_count: guild.obfuscated_channels.len(),
-            roles: roles_out,
-            channels: channels_out,
-            conflicts,
-            role_combos,
+            roles_map,
+            has_cached_bot_member,
+            cached_bot_role_ids,
+            actor_role_ids,
+            total_cached_members,
+            member_roles,
+            channels,
         }
     });
 
-    Json(response.unwrap_or_else(|| offline_matrix_response(Some(gid), actor_can_edit)))
+    let Some(snapshot) = snapshot else {
+        return Json(offline_matrix_response(Some(gid), actor_can_edit));
+    };
+
+    let MatrixGuildSnapshot {
+        guild_name,
+        guild_owner_id,
+        hidden_channel_count,
+        roles_map,
+        has_cached_bot_member,
+        cached_bot_role_ids,
+        actor_role_ids,
+        total_cached_members,
+        member_roles,
+        channels,
+    } = snapshot;
+
+    let everyone_role_id = RoleId::new(gid);
+    let everyone_perms = roles_map
+        .get(&everyone_role_id)
+        .map(|r| r.permissions)
+        .unwrap_or_else(Permissions::empty);
+
+    let top_rank_of = |role_ids: &[RoleId]| -> Option<(i16, Reverse<u64>, RoleId)> {
+        role_ids
+            .iter()
+            .filter_map(|rid| {
+                roles_map
+                    .get(rid)
+                    .map(|r| (r.position, Reverse(r.id.get()), r.id))
+            })
+            .max_by_key(|&(pos, rev, _)| (pos, rev))
+    };
+
+    let bot_role_ids: Vec<RoleId> = match &live_bot_member {
+        Some(bm) => bm.roles.iter().copied().collect(),
+        None => cached_bot_role_ids,
+    };
+    let mut bot_perms = everyone_perms;
+    for rid in &bot_role_ids {
+        if let Some(r) = roles_map.get(rid) {
+            bot_perms |= r.permissions;
+        }
+    }
+    if bot_uid == guild_owner_id || bot_perms.administrator() {
+        bot_perms = Permissions::all();
+    }
+    let bot_is_admin = bot_perms.administrator();
+    let bot_can_manage_roles = bot_is_admin || bot_perms.contains(Permissions::MANAGE_ROLES);
+    let bot_can_manage_channels = bot_is_admin || bot_perms.contains(Permissions::MANAGE_CHANNELS);
+    let bot_top = top_rank_of(&bot_role_ids);
+    let bot_top_role_id = bot_top.map(|(_, _, rid)| rid);
+    let bot_top_rank = bot_top.map(|(pos, rev, _)| (pos, rev));
+    let bot_role_set: HashSet<RoleId> = bot_role_ids.iter().copied().collect();
+
+    let actor_unrestricted =
+        actor_is_bot_owner || actor_uid.is_some_and(|uid| UserId::new(uid) == guild_owner_id);
+    let actor_top_rank = if actor_unrestricted {
+        None
+    } else {
+        actor_role_ids
+            .as_deref()
+            .and_then(top_rank_of)
+            .map(|(pos, rev, _)| (pos, rev))
+    };
+
+    // Count cached members per role, pairwise overlaps (using u64 keys first to avoid O(M*R^2)
+    // String clones), and real multi-role stacks completely outside the Serenity cache guard.
+    let mut role_member_counts: HashMap<RoleId, usize> = HashMap::new();
+    let mut role_pair_counts_u64: HashMap<(u64, u64), usize> = HashMap::new();
+    let mut member_role_sets: Vec<Vec<String>> = Vec::new();
+    for (is_bot, roles) in &member_roles {
+        for rid in roles {
+            *role_member_counts.entry(*rid).or_insert(0) += 1;
+        }
+        if !*is_bot && roles.len() >= 2 {
+            let mut ids: Vec<u64> = roles
+                .iter()
+                .filter(|rid| **rid != everyone_role_id)
+                .map(|rid| rid.get())
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len() >= 2 {
+                for i in 0..ids.len() {
+                    for j in (i + 1)..ids.len() {
+                        *role_pair_counts_u64.entry((ids[i], ids[j])).or_insert(0) += 1;
+                    }
+                }
+                let mut str_ids: Vec<String> = ids.into_iter().map(|id| id.to_string()).collect();
+                str_ids.sort();
+                member_role_sets.push(str_ids);
+            }
+        }
+    }
+    let role_pair_counts: HashMap<(String, String), usize> = role_pair_counts_u64
+        .into_iter()
+        .map(|((a, b), count)| {
+            let sa = a.to_string();
+            let sb = b.to_string();
+            let pair = if sa <= sb { (sa, sb) } else { (sb, sa) };
+            (pair, count)
+        })
+        .collect();
+
+    // Order roles from highest priority down to @everyone.
+    let mut sorted_roles: Vec<_> = roles_map.values().collect();
+    sorted_roles.sort_by_key(|r| Reverse((r.position, Reverse(r.id.get()))));
+
+    // Order channels by category & Discord position.
+    let channels_by_id: HashMap<ChannelId, &MatrixChannelSnapshot> =
+        channels.iter().map(|ch| (ch.id, ch)).collect();
+    let mut category_pos: HashMap<ChannelId, (u16, u64)> = HashMap::new();
+    for ch in &channels {
+        if ch.kind == ChannelType::Category {
+            category_pos.insert(ch.id, (ch.position, ch.id.get()));
+        }
+    }
+    let mut sorted_channels: Vec<&MatrixChannelSnapshot> = channels.iter().collect();
+    sorted_channels.sort_by_key(|ch| {
+        let is_category = ch.kind == ChannelType::Category;
+        let cat_key = if is_category {
+            (1u8, ch.position, ch.id.get())
+        } else if let Some(pid) = ch.parent_id {
+            let (p_pos, p_id) = category_pos
+                .get(&pid)
+                .copied()
+                .unwrap_or((u16::MAX, pid.get()));
+            (1u8, p_pos, p_id)
+        } else {
+            // Uncategorized channels sit at the top in Discord.
+            (0u8, 0u16, 0u64)
+        };
+        (
+            cat_key,
+            u8::from(!is_category),
+            channel_kind_sort_group(ch.kind),
+            ch.position,
+            ch.id.get(),
+        )
+    });
+
+    let mut viewable_counts: HashMap<RoleId, usize> = HashMap::new();
+    let mut writable_counts: HashMap<RoleId, usize> = HashMap::new();
+
+    let mut channels_out = Vec::with_capacity(sorted_channels.len());
+    for ch in &sorted_channels {
+        let is_voice_like = matches!(ch.kind, ChannelType::Voice | ChannelType::Stage);
+        let parent_ch = ch
+            .parent_id
+            .and_then(|pid| channels_by_id.get(&pid).copied());
+        let parent_name = parent_ch.map(|p| p.name.clone());
+        let synced_with_parent = parent_ch.map(|p| overwrites_match(&ch.overwrites, &p.overwrites));
+
+        let has_bot_member = live_bot_member.is_some() || has_cached_bot_member;
+        let bot_can_manage = bot_is_admin
+            || (has_bot_member && {
+                let perms = compute_live_member_channel_permissions(
+                    guild_owner_id,
+                    everyone_role_id,
+                    everyone_perms,
+                    &roles_map,
+                    bot_uid,
+                    &bot_role_ids,
+                    &ch.overwrites,
+                );
+                perms.administrator()
+                    || (perms.contains(Permissions::VIEW_CHANNEL)
+                        && perms.contains(Permissions::MANAGE_ROLES))
+            });
+
+        let mut role_overwrites: HashMap<RoleId, (Permissions, Permissions)> = HashMap::new();
+        let mut member_overwrite_count = 0usize;
+        for ow in &ch.overwrites {
+            match ow.kind {
+                PermissionOverwriteType::Role(rid) => {
+                    role_overwrites.insert(rid, (ow.allow, ow.deny));
+                }
+                PermissionOverwriteType::Member(_) => {
+                    member_overwrite_count += 1;
+                }
+                _ => {}
+            }
+        }
+        let everyone_ow = role_overwrites.get(&everyone_role_id).copied();
+
+        let mut access_map = HashMap::with_capacity(sorted_roles.len());
+        for role in &sorted_roles {
+            let is_everyone = role.id == everyone_role_id;
+            let role_ow = role_overwrites.get(&role.id).copied();
+            let cell = compute_role_channel_access(
+                is_everyone,
+                role.permissions,
+                everyone_perms,
+                everyone_ow,
+                role_ow,
+                is_voice_like,
+            );
+            if ch.kind != ChannelType::Category {
+                if cell.can_view {
+                    *viewable_counts.entry(role.id).or_insert(0) += 1;
+                }
+                if cell.level == "admin" || cell.level == "read_write" {
+                    *writable_counts.entry(role.id).or_insert(0) += 1;
+                }
+            }
+            access_map.insert(role.id.get().to_string(), cell);
+        }
+
+        channels_out.push(MatrixChannelDto {
+            id: ch.id.get().to_string(),
+            name: ch.name.clone(),
+            kind: channel_kind_label(ch.kind).to_string(),
+            position: ch.position,
+            parent_id: ch.parent_id.map(|p| p.get().to_string()),
+            parent_name,
+            nsfw: ch.nsfw,
+            bot_can_manage,
+            synced_with_parent,
+            member_overwrite_count,
+            access: access_map,
+        });
+    }
+
+    let staff_perms = staff_hierarchy_permissions();
+    let rank_infos: Vec<GuildRoleRankInfo> = sorted_roles
+        .iter()
+        .map(|r| GuildRoleRankInfo {
+            id: r.id.get(),
+            position: r.position,
+            permissions: r.permissions,
+            color: r.colour.0,
+        })
+        .collect();
+    let recommended_splatted_position = splatted_role_id_u64.and_then(|sid| {
+        compute_target_splatted_role_position(
+            gid,
+            sid,
+            bot_top.map(|(pos, _, _)| pos),
+            &rank_infos,
+            &gcfg,
+            true,
+        )
+    });
+
+    let order_infos: Vec<RoleOrderInfo> = sorted_roles
+        .iter()
+        .map(|role| {
+            let rid = role.id.get();
+            let is_everyone = role.id == everyone_role_id;
+            let is_bot_top = bot_top_role_id == Some(role.id);
+            let is_staff = role.permissions.intersects(staff_perms)
+                || gcfg.flag_moderator_role_ids.contains(&rid)
+                || gcfg.welcome_wagon_role_id == Some(rid);
+            let is_onboarding = gcfg.approval_member_role_id == Some(rid)
+                || gcfg.approval_unapproved_role_id == Some(rid)
+                || gcfg.welcome_new_in_town_role_id == Some(rid);
+            let role_kind = if is_everyone {
+                "everyone"
+            } else if splatted_role_id_u64 == Some(rid) {
+                "splatted"
+            } else if is_bot_top || bot_role_set.contains(&role.id) {
+                "bot"
+            } else if is_staff {
+                "staff"
+            } else if is_onboarding {
+                "onboarding"
+            } else if reward_levels_by_role.contains_key(&rid) {
+                "reward"
+            } else if supporter_role_id_u64 == Some(rid) {
+                "booster"
+            } else if role.managed() {
+                if role.colour.0 != 0 { "booster" } else { "bot" }
+            } else {
+                "cosmetic"
+            };
+            RoleOrderInfo {
+                id: rid,
+                name: role.name.to_string(),
+                position: role.position,
+                color: role.colour.0,
+                permissions: role.permissions,
+                managed: role.managed(),
+                hoist: role.hoist(),
+                is_everyone,
+                role_kind: role_kind.to_string(),
+                max_reward_level: reward_levels_by_role
+                    .get(&rid)
+                    .and_then(|lvls| lvls.iter().copied().max()),
+            }
+        })
+        .collect();
+
+    let bot_capacity = analyze_role_order_capacity(gid, &order_infos, bot_top_rank, None);
+    let actor_capacity =
+        analyze_role_order_capacity(gid, &order_infos, bot_top_rank, actor_top_rank);
+    let effective_ceiling_pos = actor_capacity.ceiling_pos;
+    let manageable_infos: Vec<RoleOrderInfo> = order_infos
+        .iter()
+        .filter(|r| actor_capacity.manageable_role_ids.contains(&r.id))
+        .cloned()
+        .collect();
+    let recommended_role_order: Vec<String> = compute_recommended_manageable_order(
+        &manageable_infos,
+        &gcfg,
+        splatted_role_id_u64,
+        supporter_role_id_u64,
+    )
+    .into_iter()
+    .map(|id| id.to_string())
+    .collect();
+    let bot_top_name_for_msg = bot_top_role_id
+        .and_then(|rid| roles_map.get(&rid))
+        .map(|r| format!("@{}", r.name))
+        .unwrap_or_else(|| "the bot's top role".to_string());
+
+    let roles_out: Vec<MatrixRoleDto> = sorted_roles
+        .iter()
+        .zip(order_infos.iter())
+        .map(|(role, info)| {
+            let rid = role.id.get();
+            let is_everyone = info.is_everyone;
+            let is_bot_top = bot_top_role_id == Some(role.id);
+            let mut badges = Vec::new();
+            if is_bot_top {
+                badges.push("Bot Top Role".to_string());
+            } else if bot_role_set.contains(&role.id) {
+                badges.push("Bot Role".to_string());
+            }
+            if splatted_role_id_u64 == Some(rid) {
+                badges.push("🍅 Splatted".to_string());
+            }
+            if supporter_role_id_u64 == Some(rid) {
+                badges.push("💖 Supporter".to_string());
+            }
+            if gcfg.flag_moderator_role_ids.contains(&rid) {
+                badges.push("Flag Mod".to_string());
+            }
+            if gcfg.welcome_wagon_role_id == Some(rid) {
+                badges.push("Welcome Wagon".to_string());
+            }
+            if gcfg.approval_member_role_id == Some(rid) {
+                badges.push("Member Role".to_string());
+            }
+            if gcfg.approval_unapproved_role_id == Some(rid) {
+                badges.push("Waiting Room".to_string());
+            }
+            if gcfg.welcome_new_in_town_role_id == Some(rid) {
+                badges.push("New In Town".to_string());
+            }
+            if let Some(levels) = reward_levels_by_role.get(&rid) {
+                for lvl in levels {
+                    badges.push(format!("Level {lvl} Reward"));
+                }
+            }
+
+            let role_rank = (role.position, Reverse(rid));
+            let reorder_blocked_reason = if is_everyone {
+                Some("@everyone always stays at the bottom".to_string())
+            } else if !actor_can_edit {
+                Some("Admin permissions required to reorder roles".to_string())
+            } else if !bot_can_manage_roles {
+                Some("Grant Manage Roles to the bot in Discord first".to_string())
+            } else if bot_top_rank.is_none_or(|b| b <= role_rank) {
+                Some("At or above the bot's highest role".to_string())
+            } else if !actor_unrestricted && actor_top_rank.is_none_or(|a| a <= role_rank) {
+                Some("At or above your highest Discord role".to_string())
+            } else if effective_ceiling_pos.is_none_or(|p| p <= 1) {
+                Some(format!(
+                    "{bot_top_name_for_msg} is tied at position #1 — drag it above managed roles once in Discord Server Settings → Roles to unlock reordering"
+                ))
+            } else {
+                None
+            };
+
+            MatrixRoleDto {
+                id: rid.to_string(),
+                name: role.name.to_string(),
+                color: role.colour.0,
+                position: role.position,
+                managed: role.managed(),
+                hoist: role.hoist(),
+                mentionable: role.mentionable(),
+                is_everyone,
+                is_bot_top_role: is_bot_top,
+                member_count: if is_everyone {
+                    total_cached_members
+                } else {
+                    role_member_counts.get(&role.id).copied().unwrap_or(0)
+                },
+                permissions: role.permissions.bits().to_string(),
+                permission_tags: summarize_permission_tags(role.permissions),
+                role_kind: info.role_kind.clone(),
+                bot_badges: badges,
+                can_reorder: reorder_blocked_reason.is_none(),
+                reorder_blocked_reason,
+                is_position_tied: bot_capacity.tied_role_ids.contains(&rid),
+                viewable_channels_count: viewable_counts.get(&role.id).copied().unwrap_or(0),
+                writable_channels_count: writable_counts.get(&role.id).copied().unwrap_or(0),
+            }
+        })
+        .collect();
+
+    let bot_top_role_id_str = bot_top_role_id.map(|r| r.get().to_string());
+    let bot_top_pos_opt = bot_top.map(|(pos, _, _)| pos);
+    let splatted_role_id_str = splatted_role_id_u64.map(|id| id.to_string());
+    let waiting_room_role_id_str = gcfg.approval_unapproved_role_id.map(|id| id.to_string());
+    let waiting_room_channel_id_str = gcfg
+        .approval_waiting_room_channel_id
+        .map(|id| id.to_string());
+    let member_role_id_str = gcfg.approval_member_role_id.map(|id| id.to_string());
+
+    let mut sensitive_channel_ids = Vec::new();
+    if let Some(cid) = gcfg.mod_log_channel_id {
+        sensitive_channel_ids.push((cid.to_string(), "Mod Log channel".to_string()));
+    }
+    if let Some(cid) = gcfg.flag_alert_channel_id {
+        sensitive_channel_ids.push((cid.to_string(), "Flag Alert channel".to_string()));
+    }
+    if let Some(cid) = gcfg.welcome_wagon_report_channel_id {
+        sensitive_channel_ids.push((cid.to_string(), "Welcome Wagon Report channel".to_string()));
+    }
+
+    let audit_ctx = AuditContext {
+        roles: &roles_out,
+        channels: &channels_out,
+        bot_top_role_id: bot_top_role_id_str.as_deref(),
+        bot_top_position: bot_top_pos_opt,
+        bot_is_admin,
+        bot_can_manage_roles,
+        splatted_role_id: splatted_role_id_str.as_deref(),
+        recommended_splatted_position,
+        waiting_room_role_id: waiting_room_role_id_str.as_deref(),
+        waiting_room_channel_id: waiting_room_channel_id_str.as_deref(),
+        member_role_id: member_role_id_str.as_deref(),
+        sensitive_channel_ids,
+        role_pair_counts: &role_pair_counts,
+    };
+    let conflicts = audit_roles_and_permissions(&audit_ctx);
+    let role_combos = summarize_member_role_combos(&member_role_sets, 10);
+
+    Json(RoleMatrixResponse {
+        bot_connected: true,
+        guild_id: Some(gid.to_string()),
+        guild_name: Some(guild_name),
+        bot_top_role_id: bot_top_role_id_str,
+        bot_top_position: bot_top_pos_opt,
+        bot_is_admin,
+        bot_can_manage_roles,
+        bot_can_manage_channels,
+        actor_can_edit,
+        actor_top_position: actor_top_rank.map(|(pos, _)| pos),
+        splatted_role_id: splatted_role_id_str,
+        recommended_splatted_position,
+        has_tied_positions: !bot_capacity.tied_position_groups.is_empty(),
+        bot_ceiling_compressed: bot_capacity.bot_ceiling_compressed,
+        available_manageable_slots: actor_capacity.available_slot_count,
+        manageable_role_count: actor_capacity.manageable_role_ids.len(),
+        recommended_role_order,
+        hidden_channel_count,
+        roles: roles_out,
+        channels: channels_out,
+        conflicts,
+        role_combos,
+    })
 }
 
 fn offline_matrix_response(guild_id: Option<u64>, actor_can_edit: bool) -> RoleMatrixResponse {
@@ -1034,10 +1120,11 @@ pub async fn update_role_positions(
     })?;
     let guild_id = GuildId::new(gid);
     let bot_uid = handle.cache.current_user().id;
+    let is_local_bypass =
+        actor.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
     let actor_uid = parse_actor_uid(&actor);
-    let actor_is_bot_owner = actor_uid
-        .map(|uid| state.config.bot_owner_ids.contains(&uid))
-        .unwrap_or(true);
+    let actor_is_bot_owner =
+        is_local_bypass || actor_uid.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
 
     let (live_roles_res, live_bot_member_res) = tokio::join!(
         guild_id.roles(&handle.http),
@@ -1190,7 +1277,7 @@ pub async fn update_role_positions(
     } else {
         format!("Reordered {updated_count} role(s): {summary}")
     };
-    let _ = db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &state.pool,
         gid,
         "role_priority_updated",
@@ -1199,7 +1286,10 @@ pub async fn update_role_positions(
         audit_actor_uid(&actor),
         &detail,
     )
-    .await;
+    .await
+    {
+        warn!(guild_id = gid, error = %err, "Failed to record role_priority_updated audit log");
+    }
     info!(
         guild_id = gid,
         actor = %actor.username,
@@ -1299,7 +1389,7 @@ pub async fn update_channel_role_overwrite(
             deny.bits()
         )
     };
-    let _ = db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &state.pool,
         gid,
         "channel_permissions_updated",
@@ -1308,7 +1398,15 @@ pub async fn update_channel_role_overwrite(
         audit_actor_uid(&actor),
         &detail,
     )
-    .await;
+    .await
+    {
+        warn!(
+            guild_id = gid,
+            channel_id = channel_id.get(),
+            error = %err,
+            "Failed to record channel_permissions_updated audit log"
+        );
+    }
     info!(
         guild_id = gid,
         actor = %actor.username,
@@ -1379,7 +1477,7 @@ pub async fn delete_channel_role_overwrite(
         })?;
 
     let detail = format!("Reset overwrite for @{role_name} in #{channel_name} to Inherit");
-    let _ = db::moderation::record_action(
+    if let Err(err) = db::moderation::record_action(
         &state.pool,
         gid,
         "channel_permissions_updated",
@@ -1388,7 +1486,15 @@ pub async fn delete_channel_role_overwrite(
         audit_actor_uid(&actor),
         &detail,
     )
-    .await;
+    .await
+    {
+        warn!(
+            guild_id = gid,
+            channel_id = channel_id.get(),
+            error = %err,
+            "Failed to record channel_permissions_updated audit log"
+        );
+    }
 
     Ok(Json(UpdateChannelOverwriteResponse {
         ok: true,
@@ -1465,7 +1571,8 @@ async fn verify_channel_overwrite_access(
     })?;
     let guild_id = GuildId::new(gid);
     let bot_uid = handle.cache.current_user().id;
-    let is_local_bypass = actor.session_id.is_none();
+    let is_local_bypass =
+        actor.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
     let actor_uid = parse_actor_uid(actor);
     let actor_is_bot_owner = actor_uid.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
 

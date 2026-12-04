@@ -129,8 +129,8 @@ pub use member_bulk::{
 pub use member_directory::{
     EngagementBreakdownDto, MemberDirectoryEntryDto, MemberDirectoryQuery, MemberDirectoryResponse,
     MemberModerationStatsDto, MemberStatsResponse, OnboardingBreakdownDto, PresenceBreakdownDto,
-    StaffBreakdownDto, StatBucketDto, TopRoleStatDto, export_member_directory_csv,
-    get_member_directory, get_member_stats,
+    StaffBreakdownDto, StatBucketDto, TopRoleStatDto, classify_directory_staff_membership,
+    export_member_directory_csv, get_member_directory, get_member_stats,
 };
 pub use member_portal::{
     MemberPortalOverviewResponse, PortalAppealCaseBriefDto, PortalAppealsSummaryDto,
@@ -327,8 +327,15 @@ pub(super) fn validate_snowflake_vec(
     list: &[String],
     label: &str,
 ) -> Result<Vec<String>, ApiError> {
-    let mut out = Vec::with_capacity(list.len().min(200));
-    for raw in list.iter().take(200) {
+    const MAX_SNOWFLAKE_VEC_ITEMS: usize = 200;
+    if list.len() > MAX_SNOWFLAKE_VEC_ITEMS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{label}: at most {MAX_SNOWFLAKE_VEC_ITEMS} IDs are allowed"),
+        ));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for raw in list {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -338,6 +345,48 @@ pub(super) fn validate_snowflake_vec(
         out.push(nz.get().to_string());
     }
     Ok(out)
+}
+
+/// Batch-load active (non-deleted) warning counts for a set of users in `guild_id`
+/// using a single `ANY($2)` PostgreSQL query (avoids per-row N+1 queries on list endpoints).
+pub(super) async fn batch_active_warning_counts(
+    pool: &sqlx::PgPool,
+    guild_id: u64,
+    user_ids: &[u64],
+) -> std::collections::HashMap<u64, i64> {
+    if user_ids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let mut ids: Vec<i64> = user_ids.iter().map(|&u| u as i64).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    match sqlx::query_as::<_, (i64, i64)>(
+        r#"
+        SELECT user_id, COUNT(*)::bigint
+        FROM warnings
+        WHERE guild_id = $1
+          AND user_id = ANY($2)
+          AND is_active = TRUE
+          AND deleted_at IS NULL
+        GROUP BY user_id
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .filter_map(|(uid, count)| {
+                crate::serde_snowflake::from_db_id(uid).map(|nz| (nz.get(), count))
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(guild_id, error = %err, "Failed to batch-load active warning counts");
+            std::collections::HashMap::new()
+        }
+    }
 }
 
 pub(super) async fn resolve_graduation_threshold(state: &AppState, guild_id: u64) -> i64 {

@@ -1,10 +1,18 @@
+use std::time::Duration;
+
 use chrono::Utc;
+use futures_util::StreamExt;
 use poise::serenity_prelude as serenity;
-use serenity::{Color, CreateAllowedMentions, GuildId, OnlineStatus};
+use serenity::{
+    ButtonStyle, Color, ComponentInteractionCollector, CreateAllowedMentions, CreateButton,
+    GuildId, OnlineStatus,
+};
+use tracing::warn;
 
 use crate::bot::busy::send_ephemeral_with_share;
 use crate::bot::ui::{
-    button_row, container, divider, safe_v2_text, section_thumb, send_v2_deferred, text,
+    button_row, container, divider, edit_v2_deferred, safe_v2_text, section_thumb,
+    send_v2_deferred, spawn_ephemeral_click_notice, text, update_v2_component,
 };
 use crate::bot::{BotContext, BotError};
 
@@ -34,37 +42,84 @@ pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
     {
         clear_ids.push(env_gid);
     }
+    let mut cleared_ok = 0usize;
+    let mut clear_failed = Vec::new();
     for gid in clear_ids {
-        let _ = GuildId::new(gid).set_commands(ctx.http(), &[]).await;
+        match GuildId::new(gid).set_commands(ctx.http(), &[]).await {
+            Ok(_) => cleared_ok += 1,
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    error = %err,
+                    "Failed to clear stale guild-scoped slash commands during /sync"
+                );
+                clear_failed.push(gid);
+            }
+        }
     }
 
     if let Some(guild_id) = ctx.guild_id() {
         let gid = guild_id.get();
-        let _ = crate::db::moderation::record_action(
+        let detail = if clear_failed.is_empty() {
+            format!(
+                "Synced {} global commands via /sync (cleared guild duplicates on {cleared_ok} server(s))",
+                commands.len()
+            )
+        } else {
+            format!(
+                "Synced {} global commands via /sync (cleared {cleared_ok} server(s); {} guild clear(s) failed)",
+                commands.len(),
+                clear_failed.len()
+            )
+        };
+        if let Err(err) = crate::db::moderation::record_action(
             &ctx.data().pool,
             gid,
             "config_updated",
             None,
             Some(ctx.channel_id().get()),
             ctx.author().id.get(),
-            &format!("Synced {} global commands via /sync", commands.len()),
+            &detail,
         )
-        .await;
+        .await
+        {
+            warn!(guild_id = gid, error = %err, "Failed to record /sync audit action");
+        }
+        let scope_summary = if clear_failed.is_empty() {
+            format!("Global (cleared stale duplicates on {cleared_ok} server(s))")
+        } else {
+            format!(
+                "Global (cleared {cleared_ok} server(s); {} guild clear(s) failed — check logs)",
+                clear_failed.len()
+            )
+        };
         let card = crate::bot::moderation::ModLogCard::new(
             "🔄 Commands Synced",
-            Color::from_rgb(59, 130, 246),
+            if clear_failed.is_empty() {
+                Color::from_rgb(59, 130, 246)
+            } else {
+                Color::ORANGE
+            },
         )
         .field("Owner", format!("<@{}>", ctx.author().id.get()))
-        .field("Scope", "Global (stale server duplicates cleared)")
+        .field("Scope", scope_summary)
         .field("Commands", commands.len().to_string());
         crate::bot::moderation::send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
     }
 
-    ctx.say(format!(
-        "✅ Synced **{}** global commands across all servers and cleared any stale guild duplicates.",
-        commands.len()
-    ))
-    .await?;
+    let reply = if clear_failed.is_empty() {
+        format!(
+            "✅ Synced **{}** global commands across all servers and cleared stale guild duplicates on **{cleared_ok}** server(s).",
+            commands.len()
+        )
+    } else {
+        format!(
+            "⚠️ Synced **{}** global commands, cleared guild duplicates on **{cleared_ok}** server(s), but clearing stale guild commands failed on **{}** server(s) (see bot logs for details).",
+            commands.len(),
+            clear_failed.len()
+        )
+    };
+    ctx.say(reply).await?;
     Ok(())
 }
 
@@ -340,35 +395,117 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
 )]
 pub async fn shutdown(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
+    let state = ctx.data();
+    let caller_id = ctx.author().id;
+    let inv_id = ctx.id();
+    let confirm_id = format!("shutdown_confirm_{inv_id}");
+    let cancel_id = format!("shutdown_cancel_{inv_id}");
+
+    let prompt_card = vec![container(
+        Color::RED,
+        vec![
+            text("### ⚠️ Confirm Bot & Dashboard Shutdown"),
+            divider(),
+            text(
+                "This will **immediately stop the Discord bot and Staff Dashboard** across all connected servers until the process is restarted.\n\n\
+                 -# Confirmation expires in 30 seconds.",
+            ),
+            divider(),
+            button_row(vec![
+                CreateButton::new(confirm_id.clone())
+                    .label("Confirm Shutdown")
+                    .style(ButtonStyle::Danger),
+                CreateButton::new(cancel_id.clone())
+                    .label("Cancel")
+                    .style(ButtonStyle::Secondary),
+            ]),
+        ],
+    )];
+    send_v2_deferred(ctx, prompt_card, CreateAllowedMentions::new()).await?;
+
+    let c_id = confirm_id.clone();
+    let x_id = cancel_id.clone();
+    let mut stream = ComponentInteractionCollector::new(ctx.serenity_context())
+        .filter(move |i| {
+            let id = i.data.custom_id.as_str();
+            id == c_id || id == x_id
+        })
+        .timeout(Duration::from_secs(30))
+        .stream();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let confirmed_comp = loop {
+        let click = tokio::select! {
+            _ = state.shutdown.cancelled() => None,
+            res = tokio::time::timeout_at(deadline, stream.next()) => res.ok().flatten(),
+        };
+        let Some(comp) = click else {
+            break None;
+        };
+        if comp.user.id != caller_id || !state.config.is_bot_owner(comp.user.id.get()) {
+            spawn_ephemeral_click_notice(
+                ctx.serenity_context().http.clone(),
+                comp,
+                "Only the bot owner who ran `/shutdown` can confirm this.",
+            );
+            continue;
+        }
+        if comp.data.custom_id.as_str() == cancel_id {
+            let cancelled = vec![container(
+                Color::DARK_GREY,
+                vec![text(
+                    "✅ Shutdown cancelled — bot and dashboard remain running.",
+                )],
+            )];
+            let _ = update_v2_component(ctx.http(), &comp, cancelled, CreateAllowedMentions::new())
+                .await;
+            return Ok(());
+        }
+        break Some(comp);
+    };
+
+    let Some(comp) = confirmed_comp else {
+        let expired = vec![container(
+            Color::DARK_GREY,
+            vec![text(
+                "⏱️ Shutdown confirmation timed out — bot and dashboard remain running.",
+            )],
+        )];
+        edit_v2_deferred(ctx, expired, CreateAllowedMentions::new()).await;
+        return Ok(());
+    };
+
+    let stopping = vec![container(
+        Color::DARK_GREY,
+        vec![text("👋 Shutting down bot and dashboard cleanly...")],
+    )];
+    let _ = update_v2_component(ctx.http(), &comp, stopping, CreateAllowedMentions::new()).await;
+
     let audit_guild_id = match ctx.guild_id() {
         Some(g) => Some(g.get()),
-        None => ctx.data().primary_guild_id().await,
+        None => state.primary_guild_id().await,
     };
     if let Some(guild_id) = audit_guild_id {
-        let _ = crate::db::moderation::record_action(
-            &ctx.data().pool,
+        if let Err(err) = crate::db::moderation::record_action(
+            &state.pool,
             guild_id,
             "config_updated",
             None,
             Some(ctx.channel_id().get()),
-            ctx.author().id.get(),
+            caller_id.get(),
             "Initiated clean bot and dashboard shutdown via /shutdown",
         )
-        .await;
+        .await
+        {
+            warn!(guild_id, error = %err, "Failed to record /shutdown audit action");
+        }
         let card = crate::bot::moderation::ModLogCard::new("🛑 Bot Shutdown", Color::DARK_GREY)
-            .field("Initiated By", format!("<@{}>", ctx.author().id.get()))
-            .block("Details", "Clean shutdown requested via /shutdown.");
-        crate::bot::moderation::send_mod_log_v2(
-            ctx.http(),
-            &ctx.data(),
-            GuildId::new(guild_id),
-            card,
-        )
-        .await;
+            .field("Initiated By", format!("<@{}>", caller_id.get()))
+            .block("Details", "Clean shutdown confirmed via /shutdown.");
+        crate::bot::moderation::send_mod_log_v2(ctx.http(), &state, GuildId::new(guild_id), card)
+            .await;
     }
-    ctx.say("👋 Shutting down bot and dashboard cleanly...")
-        .await?;
-    ctx.data().shutdown.cancel();
+    state.shutdown.cancel();
     Ok(())
 }
 

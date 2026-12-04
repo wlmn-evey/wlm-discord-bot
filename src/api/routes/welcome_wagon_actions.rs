@@ -282,19 +282,17 @@ async fn verify_offline_graduation_candidate(
         ));
     }
 
-    let tomato_scope = state.tomato_scope_key(guild_id_raw).await;
     let known: bool = sqlx::query_scalar(
         r#"
         SELECT (
             EXISTS (SELECT 1 FROM users WHERE guild_id = $1 AND user_id = $2)
             OR EXISTS (SELECT 1 FROM activity WHERE guild_id = $1 AND user_id = $2)
-            OR EXISTS (SELECT 1 FROM tomato_stats WHERE scope_key = $3 AND user_id = $2)
+            OR EXISTS (SELECT 1 FROM welcome_queue_items WHERE guild_id = $1 AND user_id = $2)
         )
         "#,
     )
     .bind(guild_id_raw as i64)
     .bind(user_id as i64)
-    .bind(&tomato_scope)
     .fetch_one(&state.pool)
     .await
     .map_err(|err| internal_db_error("verify_offline_graduation_candidate", err))?;

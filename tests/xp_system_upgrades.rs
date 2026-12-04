@@ -803,6 +803,13 @@ async fn xp_admin_endpoints_cap_429_guild_reset_csv_and_rbac() {
             .and_then(|v| v.to_str().ok()),
         Some("text/csv; charset=utf-8")
     );
+    assert_eq!(
+        csv_resp
+            .headers()
+            .get("x-wlm-truncated")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
     let csv_body = String::from_utf8(
         csv_resp
             .into_body()
@@ -813,7 +820,9 @@ async fn xp_admin_endpoints_cap_429_guild_reset_csv_and_rbac() {
             .to_vec(),
     )
     .unwrap();
-    assert!(csv_body.starts_with("rank,user_id,display_name,level,total_xp,period_xp,window"));
+    assert!(
+        csv_body.starts_with("\u{FEFF}rank,user_id,display_name,level,total_xp,period_xp,window")
+    );
     assert!(csv_body.contains(&format!("\"'{target_uid}\"")));
 
     // 6. Two-step guild-wide XP reset

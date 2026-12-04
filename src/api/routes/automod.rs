@@ -54,8 +54,11 @@ async fn verify_automod_enforce_authority(
     let Some((needed_perm, err_msg)) = required_perm_for_automod_action(action) else {
         return Ok(());
     };
+    let is_local_bypass =
+        staff.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
     if staff.capabilities.is_admin
-        || staff_uid == 0
+        || is_local_bypass
+        || staff.is_bot_owner
         || state.config.bot_owner_ids.contains(&staff_uid)
     {
         return Ok(());
@@ -322,11 +325,17 @@ pub async fn update_automod_rule(
 
     let req_tier = input.tier.trim().to_ascii_lowercase();
     let req_action = input.action.trim().to_ascii_lowercase();
-    if !staff.capabilities.is_admin && existing.tier == "shadow" && req_tier == "enforce" {
+    let is_local_bypass =
+        staff.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
+    let is_admin_or_owner = staff.capabilities.is_admin
+        || is_local_bypass
+        || staff.is_bot_owner
+        || state.config.is_bot_owner(staff_uid);
+    if !is_admin_or_owner && existing.tier != "enforce" && req_tier == "enforce" {
         return Err(ApiError::with_code(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "Non-administrator moderators cannot jump directly from `shadow` to `enforce`. Use staged promotion instead.",
+            "Only server Administrators can transition an automod rule into `enforce` mode.",
         ));
     }
     if req_tier == "enforce" {
@@ -424,7 +433,20 @@ pub async fn promote_automod_rule(
                 format!("Automod rule #{rule_id} was not found."),
             )
         })?;
+    let is_local_bypass =
+        staff.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
+    let is_admin_or_owner = staff.capabilities.is_admin
+        || is_local_bypass
+        || staff.is_bot_owner
+        || state.config.is_bot_owner(staff_uid);
     if existing.tier == "soft" {
+        if !is_admin_or_owner {
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Only server Administrators can promote an automod rule from `soft` to `enforce`.",
+            ));
+        }
         verify_automod_enforce_authority(&state, gid, &staff, staff_uid, &existing.action).await?;
     }
 

@@ -693,6 +693,31 @@ pub async fn is_session_revoked_for_guild(
     Ok(found.is_some())
 }
 
+/// Batch-check which guilds from `guild_ids` have durable per-guild revocations for a session
+/// (by stored hashed `session_id`), replacing per-guild N+1 SQL lookups.
+pub async fn list_revoked_guilds_for_session(
+    pool: &PgPool,
+    hashed_session_id: &str,
+    guild_ids: &[u64],
+) -> sqlx::Result<std::collections::HashSet<u64>> {
+    if guild_ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let guild_ids_i64: Vec<i64> = guild_ids.iter().map(|&g| g as i64).collect();
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT guild_id
+        FROM session_guild_revocations
+        WHERE session_id = $1 AND guild_id = ANY($2)
+        "#,
+    )
+    .bind(hashed_session_id)
+    .bind(&guild_ids_i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(gid,)| gid as u64).collect())
+}
+
 /// Durably record a per-guild revocation for a single session (by stored hashed `session_id`)
 /// and delete its `session_guild_access` row for `guild_id`.
 pub async fn record_session_guild_revocation(

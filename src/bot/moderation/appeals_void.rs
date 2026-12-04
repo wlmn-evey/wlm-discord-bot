@@ -49,6 +49,46 @@ fn parse_audit_reason_id(prefix: &str, audit_reason: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
+/// Clamp a Discord `X-Audit-Log-Reason` header string so its URL percent-encoded byte length
+/// never exceeds Discord's hard 512-byte limit (preventing HTTP 400 rejections).
+pub(crate) fn clamp_audit_log_reason(raw: &str) -> String {
+    const MAX_ENCODED_BYTES: usize = 512;
+    let mut out = String::new();
+    let mut encoded_len = 0usize;
+    let mut prev_space = false;
+
+    for ch in raw.trim().chars() {
+        let normalized = if ch.is_control() { ' ' } else { ch };
+        if normalized == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        let mut buf = [0u8; 4];
+        let bytes = normalized.encode_utf8(&mut buf).as_bytes();
+        let char_encoded_len: usize = bytes
+            .iter()
+            .map(|&b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    1
+                } else {
+                    3
+                }
+            })
+            .sum();
+        if encoded_len + char_encoded_len > MAX_ENCODED_BYTES {
+            break;
+        }
+        out.push(normalized);
+        encoded_len += char_encoded_len;
+    }
+
+    out.trim_end().to_string()
+}
+
 /// Best-effort reversal of an active Discord penalty (`ban`/`tempban` -> unban, `timeout` -> enable communication)
 /// for a voided case or overturned appeal. Verifies active-case eligibility so voiding an older
 /// case never unbans or untimeouts a newer active penalty.
@@ -136,20 +176,32 @@ pub async fn reverse_case_discord_action_for_case(
         }
     };
 
+    let safe_audit_reason = clamp_audit_log_reason(audit_reason);
     let target = UserId::new(target_user_id);
     match action {
         "ban" | "tempban" => {
             mark_bot_ban_event(state, guild_id.get(), target_user_id, false);
-            match http.remove_ban(guild_id, target, Some(audit_reason)).await {
+            match http
+                .remove_ban(guild_id, target, Some(safe_audit_reason.as_str()))
+                .await
+            {
                 Ok(()) => {
-                    if let Some(tb_id) = active_temp_ban_id {
-                        let _ = moderation_cases::mark_temp_ban_lifted_by_id(
+                    if let Some(tb_id) = active_temp_ban_id
+                        && let Err(err) = moderation_cases::mark_temp_ban_lifted_by_id(
                             &state.pool,
                             guild_id.get(),
                             tb_id,
-                            audit_reason,
+                            &safe_audit_reason,
                         )
-                        .await;
+                        .await
+                    {
+                        warn!(
+                            guild_id = guild_id.get(),
+                            temp_ban_id = tb_id,
+                            user_id = target_user_id,
+                            error = %err,
+                            "Failed to mark temp ban lifted after Discord unban reversal"
+                        );
                     }
                     "Unbanned in Discord".to_string()
                 }
@@ -157,14 +209,22 @@ pub async fn reverse_case_discord_action_for_case(
                     if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
                 {
                     clear_bot_ban_event(state, guild_id.get(), target_user_id, false);
-                    if let Some(tb_id) = active_temp_ban_id {
-                        let _ = moderation_cases::mark_temp_ban_lifted_by_id(
+                    if let Some(tb_id) = active_temp_ban_id
+                        && let Err(err) = moderation_cases::mark_temp_ban_lifted_by_id(
                             &state.pool,
                             guild_id.get(),
                             tb_id,
-                            audit_reason,
+                            &safe_audit_reason,
                         )
-                        .await;
+                        .await
+                    {
+                        warn!(
+                            guild_id = guild_id.get(),
+                            temp_ban_id = tb_id,
+                            user_id = target_user_id,
+                            error = %err,
+                            "Failed to mark already-unbanned temp ban lifted"
+                        );
                     }
                     "User was already unbanned in Discord".to_string()
                 }
@@ -181,7 +241,7 @@ pub async fn reverse_case_discord_action_for_case(
                 target,
                 EditMember::new()
                     .enable_communication()
-                    .audit_log_reason(audit_reason),
+                    .audit_log_reason(&safe_audit_reason),
             )
             .await
         {
@@ -732,6 +792,9 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                     };
                     let active_guilds = state.active_guild_ids().await;
                     for gid in active_guilds {
+                        if state.shutdown.is_cancelled() {
+                            break;
+                        }
                         let due = match moderation_cases::list_due_temp_bans(&state.pool, gid).await {
                             Ok(rows) => rows,
                             Err(err) => {
@@ -745,6 +808,9 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                         }
                         let guild_id = GuildId::new(gid);
                         for tb in due {
+                            if state.shutdown.is_cancelled() {
+                                break;
+                            }
                             let Some(uid_nz) = from_db_id(tb.user_id) else {
                                 continue;
                             };
@@ -756,14 +822,26 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                                 .await
                             {
                                 Ok(()) => {
-                                    let marked = moderation_cases::mark_temp_ban_lifted_by_id(
+                                    let marked = match moderation_cases::mark_temp_ban_lifted_by_id(
                                         &state.pool,
                                         gid,
                                         tb.id,
                                         "Temporary ban expired automatically",
                                     )
                                     .await
-                                    .unwrap_or(false);
+                                    {
+                                        Ok(flag) => flag,
+                                        Err(err) => {
+                                            warn!(
+                                                guild_id = gid,
+                                                user_id = uid.get(),
+                                                temp_ban_id = tb.id,
+                                                error = %err,
+                                                "Failed to mark expired temp ban lifted in DB"
+                                            );
+                                            false
+                                        }
+                                    };
                                     if marked {
                                         let _ = db::moderation::record_action(
                                             &state.pool,
@@ -787,14 +865,26 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                                     if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
                                 {
                                     clear_bot_ban_event(&state, gid, uid.get(), false);
-                                    let marked = moderation_cases::mark_temp_ban_lifted_by_id(
+                                    let marked = match moderation_cases::mark_temp_ban_lifted_by_id(
                                         &state.pool,
                                         gid,
                                         tb.id,
                                         "Temporary ban expired (already unbanned in Discord)",
                                     )
                                     .await
-                                    .unwrap_or(false);
+                                    {
+                                        Ok(flag) => flag,
+                                        Err(err) => {
+                                            warn!(
+                                                guild_id = gid,
+                                                user_id = uid.get(),
+                                                temp_ban_id = tb.id,
+                                                error = %err,
+                                                "Failed to mark already-unbanned temp ban lifted in DB"
+                                            );
+                                            false
+                                        }
+                                    };
                                     if marked {
                                         let _ = db::moderation::record_action(
                                             &state.pool,
@@ -817,26 +907,37 @@ pub fn spawn_temp_ban_expiry_task(state: AppState) {
                                 Err(err) => {
                                     clear_bot_ban_event(&state, gid, uid.get(), false);
                                     warn!(guild_id = gid, user_id = uid.get(), temp_ban_id = tb.id, error = %err, "Failed to auto-unban expired temp ban; scheduling retry");
-                                    let attempts = moderation_cases::record_temp_ban_retry_failure(
+                                    match moderation_cases::record_temp_ban_retry_failure(
                                         &state.pool,
                                         gid,
                                         tb.id,
                                     )
                                     .await
-                                    .unwrap_or(1);
-                                    // Alert staff on first failure (and every 5th retry) in RED without logging a false "unban".
-                                    if attempts == 1 || attempts % 5 == 0 {
-                                        let card = ModLogCard::new(
-                                            "⚠️ Temporary Ban Auto-Unban Failed (Will Retry)",
-                                            Color::RED,
-                                        )
-                                        .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
-                                        .field(
-                                            "Status",
-                                            format!("Discord API error (attempt #{attempts}); scheduled automatic retry with backoff"),
-                                        )
-                                        .block("Original Ban Reason", &tb.reason);
-                                        send_mod_log_v2(&handle.http, &state, guild_id, card).await;
+                                    {
+                                        Ok(attempts) if attempts == 1 || attempts % 5 == 0 => {
+                                            // Alert staff on first failure (and every 5th retry) in RED without logging a false "unban".
+                                            let card = ModLogCard::new(
+                                                "⚠️ Temporary Ban Auto-Unban Failed (Will Retry)",
+                                                Color::RED,
+                                            )
+                                            .field("User", format!("<@{}> (`{}`)", uid.get(), uid.get()))
+                                            .field(
+                                                "Status",
+                                                format!("Discord API error (attempt #{attempts}); scheduled automatic retry with backoff"),
+                                            )
+                                            .block("Original Ban Reason", &tb.reason);
+                                            send_mod_log_v2(&handle.http, &state, guild_id, card).await;
+                                        }
+                                        Ok(_) => {}
+                                        Err(db_err) => {
+                                            warn!(
+                                                guild_id = gid,
+                                                user_id = uid.get(),
+                                                temp_ban_id = tb.id,
+                                                error = %db_err,
+                                                "Failed to record temp-ban retry failure in DB; skipping RED #mod-log alert to avoid alert storms"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -913,4 +1014,54 @@ pub fn spawn_appeal_timeout_task(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_audit_log_reason;
+
+    fn encoded_len(s: &str) -> usize {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    1
+                } else {
+                    3
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn clamp_audit_log_reason_enforces_discord_512_encoded_byte_limit() {
+        let short = clamp_audit_log_reason("Case #42 voided by staff");
+        assert_eq!(short, "Case #42 voided by staff");
+        assert!(encoded_len(&short) <= 512);
+
+        // Long ASCII with spaces (each space encodes to 3 bytes `%20`)
+        let spaced = "word ".repeat(120);
+        let clamped_spaced = clamp_audit_log_reason(&spaced);
+        assert!(!clamped_spaced.is_empty());
+        assert!(clamped_spaced.len() < spaced.len());
+        assert!(
+            encoded_len(&clamped_spaced) <= 512,
+            "encoded length {} exceeded 512",
+            encoded_len(&clamped_spaced)
+        );
+
+        // Multibyte emoji string (each 4-byte emoji encodes to 12 bytes)
+        let emojis = "🍅".repeat(100);
+        let clamped_emoji = clamp_audit_log_reason(&emojis);
+        assert!(!clamped_emoji.is_empty());
+        assert!(clamped_emoji.len() < emojis.len());
+        assert!(
+            encoded_len(&clamped_emoji) <= 512,
+            "emoji encoded length {} exceeded 512",
+            encoded_len(&clamped_emoji)
+        );
+
+        // Control characters / newlines stripped to single spaces
+        let control = clamp_audit_log_reason("line1\r\nline2\t\x07line3");
+        assert_eq!(control, "line1 line2 line3");
+    }
 }

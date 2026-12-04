@@ -788,9 +788,9 @@ async fn per_guild_bot_nickname_defaults_isolation_validation_rbac_and_rate_limi
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
     }
 
-    // 5. Offline bot fails closed with 503 (`bot_offline`) without mutating persisted nickname,
-    //    and enforces per-guild rate limit (5 / 60s) isolated between Guild A and Guild B.
-    for _ in 0..5 {
+    // 5. Offline bot fails closed with 503 (`bot_offline`) without mutating persisted nickname
+    //    AND without burning rate-limit slots before online preconditions pass.
+    for _ in 0..6 {
         let offline_resp = router
             .clone()
             .oneshot(
@@ -814,27 +814,12 @@ async fn per_guild_bot_nickname_defaults_isolation_validation_rbac_and_rate_limi
         assert_eq!(body["code"], "bot_offline");
     }
 
-    let rate_limited = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(format!("/api/guilds/{guild_a}/config/bot-nickname"))
-                .header(header::COOKIE, &admin_cookie)
-                .header("x-requested-with", "fetch")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::json!({ "nickname": "NewName" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
-    let rl_body: serde_json::Value =
-        serde_json::from_slice(&rate_limited.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
-    assert_eq!(rl_body["code"], "rate_limited");
+    // Per-guild rate limiter (5 / 60s) is isolated between Guild A and Guild B once preconditions pass.
+    for _ in 0..5 {
+        assert!(state.check_bot_nickname_rate_limit(guild_a).is_ok());
+    }
+    assert!(state.check_bot_nickname_rate_limit(guild_a).is_err());
+    assert!(state.check_bot_nickname_rate_limit(guild_b).is_ok());
 
     // Guild B still gets 503 (not rate-limited by Guild A), and Guild A's saved nickname is untouched.
     let guild_b_resp = router
