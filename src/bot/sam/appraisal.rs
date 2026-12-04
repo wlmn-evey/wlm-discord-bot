@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::stream::{self, StreamExt};
 use poise::serenity_prelude as serenity;
 use serenity::{
     Cache, ChannelId, ChannelType, GetMessages, GuildId, Http, MessageType, Permissions, RoleId,
@@ -354,45 +355,57 @@ pub fn spawn_daily_appraisal_task(state: AppState) {
 
         loop {
             if let Some(handle) = state.discord_handle().await {
-                for gid in state.active_guild_ids().await {
-                    if state.shutdown.is_cancelled() {
-                        break;
-                    }
-                    if !db::jobs::is_due(&state.pool, gid, JOB_DAILY_SAM, ChronoDuration::hours(24))
-                        .await
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    let guild_id = GuildId::new(gid);
-                    match run_sam_appraisal(
-                        &handle.http,
-                        &handle.cache,
-                        &state,
-                        guild_id,
-                        "scheduled",
-                    )
-                    .await
-                    {
-                        Ok(outcome) => {
-                            super::digest::maybe_post_scheduled_sam_digest(
+                let gids = state.active_guild_ids().await;
+                stream::iter(gids)
+                    .for_each_concurrent(4, |gid| {
+                        let handle = handle.clone();
+                        let state = state.clone();
+                        async move {
+                            if state.shutdown.is_cancelled() {
+                                return;
+                            }
+                            if !db::jobs::is_due(
+                                &state.pool,
+                                gid,
+                                JOB_DAILY_SAM,
+                                ChronoDuration::hours(24),
+                            )
+                            .await
+                            .unwrap_or(false)
+                            {
+                                return;
+                            }
+                            let guild_id = GuildId::new(gid);
+                            match run_sam_appraisal(
                                 &handle.http,
+                                &handle.cache,
                                 &state,
                                 guild_id,
-                                &outcome.reports,
+                                "scheduled",
                             )
-                            .await;
+                            .await
+                            {
+                                Ok(outcome) => {
+                                    super::digest::maybe_post_scheduled_sam_digest(
+                                        &handle.http,
+                                        &state,
+                                        guild_id,
+                                        &outcome.reports,
+                                    )
+                                    .await;
+                                }
+                                Err(SamError::AlreadyRunning) => {}
+                                Err(err) => {
+                                    error!(
+                                        guild_id = gid,
+                                        error = %err,
+                                        "Scheduled daily SAM appraisal failed"
+                                    );
+                                }
+                            }
                         }
-                        Err(SamError::AlreadyRunning) => {}
-                        Err(err) => {
-                            error!(
-                                guild_id = gid,
-                                error = %err,
-                                "Scheduled daily SAM appraisal failed"
-                            );
-                        }
-                    }
-                }
+                    })
+                    .await;
             }
 
             tokio::select! {

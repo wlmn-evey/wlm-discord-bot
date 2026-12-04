@@ -176,7 +176,7 @@ function ServerSwitcher({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-haspopup="listbox"
+        aria-haspopup="true"
         className="w-full flex items-center justify-between gap-2 rounded-xl bg-gray-800/90 hover:bg-gray-800 border border-gray-700 hover:border-gray-600 px-2.5 py-2 text-left transition"
       >
         <div className="flex items-center gap-2.5 min-w-0">
@@ -195,50 +195,48 @@ function ServerSwitcher({
       </button>
 
       {open && (
-        <div
-          role="listbox"
-          aria-label="Switch Discord server"
-          className="absolute left-0 right-0 mt-1.5 z-50 rounded-xl bg-gray-900 border border-gray-700 shadow-2xl py-1.5 max-h-80 overflow-y-auto"
-        >
+        <div className="absolute left-0 right-0 mt-1.5 z-50 rounded-xl bg-gray-900 border border-gray-700 shadow-2xl py-1.5 max-h-80 overflow-y-auto">
           {connectedGuilds.length > 0 && (
             <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-500">
               Your Servers
             </div>
           )}
-          {connectedGuilds.map((g) => {
-            const isSelected = g.guild_id === guildId;
-            return (
-              <button
-                key={g.guild_id}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                onClick={() => goTo(`/g/${g.guild_id}`)}
-                className={classNames(
-                  isSelected
-                    ? 'bg-indigo-600/20 text-white'
-                    : 'text-gray-300 hover:bg-gray-800 hover:text-white',
-                  'w-full flex items-center justify-between gap-2 px-2.5 py-2 text-left transition'
-                )}
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <GuildAvatar guild={g} size="sm" />
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold truncate">{g.name}</p>
-                    <p className="text-[10px] text-gray-400 truncate">
-                      {g.network_name
-                        ? g.network_name
-                        : g.is_primary
-                          ? 'Primary'
-                          : 'Standalone'}
-                      {!g.setup_completed ? ' · Needs setup' : ''}
-                    </p>
+          <div role="listbox" aria-label="Switch Discord server">
+            {connectedGuilds.map((g) => {
+              const isSelected = g.guild_id === guildId;
+              return (
+                <button
+                  key={g.guild_id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  onClick={() => goTo(`/g/${g.guild_id}`)}
+                  className={classNames(
+                    isSelected
+                      ? 'bg-indigo-600/20 text-white'
+                      : 'text-gray-300 hover:bg-gray-800 hover:text-white',
+                    'w-full flex items-center justify-between gap-2 px-2.5 py-2 text-left transition'
+                  )}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <GuildAvatar guild={g} size="sm" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold truncate">{g.name}</p>
+                      <p className="text-[10px] text-gray-400 truncate">
+                        {g.network_name
+                          ? g.network_name
+                          : g.is_primary
+                            ? 'Primary'
+                            : 'Standalone'}
+                        {!g.setup_completed ? ' · Needs setup' : ''}
+                      </p>
+                    </div>
                   </div>
-                </div>
-                {isSelected && <CheckIcon className="h-4 w-4 text-indigo-400 shrink-0" />}
-              </button>
-            );
-          })}
+                  {isSelected && <CheckIcon className="h-4 w-4 text-indigo-400 shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
 
           <div className="my-1.5 border-t border-gray-800" />
           <button
@@ -288,7 +286,7 @@ function SidebarContent({
           <BrandBadge size="md" />
           <div className="min-w-0">
             <p className="text-base font-bold text-white tracking-tight truncate">WLM Staff</p>
-            <p className="text-[11px] text-gray-400 truncate">Multi-Server Console</p>
+            <p className="text-[11px] text-gray-400 truncate">WLMNOP Console</p>
           </div>
         </div>
         {onNavigate && (

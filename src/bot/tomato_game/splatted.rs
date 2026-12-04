@@ -469,6 +469,10 @@ async fn resolve_or_create_splatted_role(
     guild_id: GuildId,
 ) -> Option<RoleId> {
     let gid = guild_id.get();
+    let gcfg = state.guild_config(gid).await;
+    if !gcfg.tomato_splatted_role_enabled || gcfg.tomato_splatted_role_disabled {
+        return None;
+    }
     let settings = match db::settings::get_guild_settings(&state.pool, gid).await {
         Ok(s) => s,
         Err(err) => {
@@ -476,10 +480,11 @@ async fn resolve_or_create_splatted_role(
             return None;
         }
     };
-    let gcfg = state.guild_config(gid).await;
     let supporter_rid = guild_supporter_role_id(state, guild_id).await;
     if let Some(ref s) = settings {
-        if s.is_field_cleared("tomato_splatted_role_id") {
+        if s.is_field_cleared("tomato_splatted_role_id")
+            || (!s.tomato_splatted_role_enabled && s.tomato_splatted_role_id.is_none())
+        {
             return None;
         }
         if let Some(raw) = s.tomato_splatted_role_id.and_then(from_db_id) {
@@ -521,7 +526,11 @@ async fn resolve_or_create_splatted_role(
     let lock = state.splatted_role_lock_for(gid);
     let _guard = lock.lock().await;
 
-    // Re-check DB under lock in case another task just created and saved it.
+    // Re-check DB under lock in case another task just created/saved or disabled it.
+    let fresh_gcfg = state.guild_config(gid).await;
+    if !fresh_gcfg.tomato_splatted_role_enabled || fresh_gcfg.tomato_splatted_role_disabled {
+        return None;
+    }
     let fresh_settings = match db::settings::get_guild_settings(&state.pool, gid).await {
         Ok(s) => s,
         Err(err) => {
@@ -530,7 +539,9 @@ async fn resolve_or_create_splatted_role(
         }
     };
     if let Some(s) = fresh_settings {
-        if s.is_field_cleared("tomato_splatted_role_id") {
+        if s.is_field_cleared("tomato_splatted_role_id")
+            || (!s.tomato_splatted_role_enabled && s.tomato_splatted_role_id.is_none())
+        {
             return None;
         }
         if let Some(raw) = s.tomato_splatted_role_id.and_then(from_db_id) {
@@ -913,6 +924,10 @@ async fn ensure_configured_splatted_role_priority_once(state: &AppState) {
     for guild_id_raw in state.active_guild_ids().await {
         if state.shutdown.is_cancelled() {
             break;
+        }
+        let gcfg = state.guild_config(guild_id_raw).await;
+        if !gcfg.tomato_splatted_role_enabled || gcfg.tomato_splatted_role_disabled {
+            continue;
         }
         let Ok(Some(settings)) = db::settings::get_guild_settings(&state.pool, guild_id_raw).await
         else {

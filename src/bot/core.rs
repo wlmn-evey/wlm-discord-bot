@@ -10,26 +10,36 @@ use crate::bot::{BotContext, BotError};
 
 pub use crate::bot::help::help;
 
-/// Refresh slash commands right now (Owner only)
+/// Refresh global slash commands and clear stale guild-scoped duplicates (Owner only)
 #[poise::command(
     slash_command,
     owners_only,
     default_member_permissions = "ADMINISTRATOR"
 )]
-pub async fn sync(
-    ctx: BotContext<'_>,
-    #[description = "Sync globally (default) or only to this server"]
-    #[choices("global", "guild")]
-    scope: Option<&'static str>,
-) -> Result<(), BotError> {
+pub async fn sync(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let commands = &ctx.framework().options().commands;
-    let target_scope = scope.unwrap_or("global");
-    let label = if target_scope == "guild"
-        && let Some(guild_id) = ctx.guild_id()
+    poise::builtins::register_globally(ctx.http(), commands).await?;
+
+    // Clear any legacy/stale guild-scoped commands across all active guilds so Discord never shows
+    // duplicate slash commands alongside global registrations.
+    let mut clear_ids = ctx.data().active_guild_ids().await;
+    if let Some(g) = ctx.guild_id()
+        && !clear_ids.contains(&g.get())
     {
+        clear_ids.push(g.get());
+    }
+    if let Some(env_gid) = ctx.data().config.guild_id
+        && !clear_ids.contains(&env_gid)
+    {
+        clear_ids.push(env_gid);
+    }
+    for gid in clear_ids {
+        let _ = GuildId::new(gid).set_commands(ctx.http(), &[]).await;
+    }
+
+    if let Some(guild_id) = ctx.guild_id() {
         let gid = guild_id.get();
-        poise::builtins::register_in_guild(ctx.http(), commands, guild_id).await?;
         let _ = crate::db::moderation::record_action(
             &ctx.data().pool,
             gid,
@@ -37,7 +47,7 @@ pub async fn sync(
             None,
             Some(ctx.channel_id().get()),
             ctx.author().id.get(),
-            &format!("Synced {} commands to server via /sync", commands.len()),
+            &format!("Synced {} global commands via /sync", commands.len()),
         )
         .await;
         let card = crate::bot::moderation::ModLogCard::new(
@@ -45,30 +55,13 @@ pub async fn sync(
             Color::from_rgb(59, 130, 246),
         )
         .field("Owner", format!("<@{}>", ctx.author().id.get()))
-        .field("Scope", "This server")
+        .field("Scope", "Global (stale server duplicates cleared)")
         .field("Commands", commands.len().to_string());
         crate::bot::moderation::send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, card).await;
-        "to this server"
-    } else {
-        poise::builtins::register_globally(ctx.http(), commands).await?;
-        if let Some(guild_id) = ctx.guild_id() {
-            let _ = guild_id.set_commands(ctx.http(), &[]).await;
-            let gid = guild_id.get();
-            let _ = crate::db::moderation::record_action(
-                &ctx.data().pool,
-                gid,
-                "config_updated",
-                None,
-                Some(ctx.channel_id().get()),
-                ctx.author().id.get(),
-                &format!("Synced {} global commands via /sync", commands.len()),
-            )
-            .await;
-        }
-        "globally across all servers"
-    };
+    }
+
     ctx.say(format!(
-        "✅ Synced **{}** commands {label}.",
+        "✅ Synced **{}** global commands across all servers and cleared any stale guild duplicates.",
         commands.len()
     ))
     .await?;
@@ -106,15 +99,38 @@ pub async fn about(ctx: BotContext<'_>) -> Result<(), BotError> {
     } else {
         format!("{days}d {hours}h {minutes}m")
     };
-    let bot_avatar = ctx.cache().current_user().face();
+    let gid_opt = ctx.guild_id().map(|g| g.get());
+    let (bot_name, bot_avatar) = match gid_opt {
+        Some(gid) => {
+            let ident = state.resolve_bot_guild_identity(gid).await;
+            (
+                ident.bot_display_name,
+                ident
+                    .bot_avatar_url
+                    .unwrap_or_else(|| ctx.cache().current_user().face()),
+            )
+        }
+        None => (
+            crate::config::DEFAULT_BOT_NAME.to_string(),
+            ctx.cache().current_user().face(),
+        ),
+    };
+    let subtitle = if bot_name == crate::config::DEFAULT_BOT_NAME {
+        "Community bot for the Wanna Learn More Network.".to_string()
+    } else {
+        format!(
+            "Powered by {} · Community bot for the Wanna Learn More Network.",
+            crate::config::DEFAULT_BOT_NAME
+        )
+    };
 
     let card = vec![container(
         Color::BLUE,
         vec![
             section_thumb(
                 vec![
-                    "## 🤖 WLM Network Bot".to_string(),
-                    "Community bot for the Wanna Learn More Network.".to_string(),
+                    format!("## 🤖 {bot_name}"),
+                    subtitle,
                     format!(
                         "**Version:** `{}` · **Uptime:** `{uptime_str}`",
                         env!("CARGO_PKG_VERSION")
@@ -324,11 +340,11 @@ pub async fn serverinfo(ctx: BotContext<'_>) -> Result<(), BotError> {
 )]
 pub async fn shutdown(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
-    if let Some(guild_id) = ctx
-        .guild_id()
-        .map(|g| g.get())
-        .or(ctx.data().config.guild_id)
-    {
+    let audit_guild_id = match ctx.guild_id() {
+        Some(g) => Some(g.get()),
+        None => ctx.data().primary_guild_id().await,
+    };
+    if let Some(guild_id) = audit_guild_id {
         let _ = crate::db::moderation::record_action(
             &ctx.data().pool,
             guild_id,

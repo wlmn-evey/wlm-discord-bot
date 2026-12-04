@@ -1,11 +1,11 @@
+mod bot_nickname;
 mod types;
 
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use regex::RegexBuilder;
-use serenity::model::channel::ChannelType;
-use serenity::model::id::{ChannelId, GuildId, RoleId};
+use serenity::model::id::{GuildId, RoleId};
 use tracing::info;
 
 use crate::api::auth::{AdminAuth, ApiError};
@@ -17,7 +17,13 @@ use crate::db::settings::UpdateGuildSettings;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 use crate::state::AppState;
 
-use super::{internal_db_error, parse_optional_snowflake, validate_snowflake_vec};
+use super::{
+    AllowedChannelKinds, internal_db_error, parse_optional_snowflake,
+    validate_guild_channel_strict, validate_snowflake_vec,
+};
+pub use bot_nickname::{
+    BotNicknameResponse, UpdateBotNicknameRequest, update_bot_nickname, validate_bot_nickname,
+};
 pub use types::{ConfigResponse, ConfigUpdateRequest, PatchField};
 
 fn sorted_id_strings(ids: impl IntoIterator<Item = u64>) -> Vec<String> {
@@ -32,6 +38,7 @@ pub async fn get_config(
 ) -> Result<Json<ConfigResponse>, ApiError> {
     let gid = staff.require_guild_id()?;
     let gcfg = state.guild_config(gid).await;
+    let bot_identity = state.resolve_bot_guild_identity(gid).await;
     let updated_at = db::settings::get_guild_settings(&state.pool, gid)
         .await
         .map_err(|err| internal_db_error("get_guild_settings", err))?
@@ -39,6 +46,10 @@ pub async fn get_config(
 
     Ok(Json(ConfigResponse {
         guild_id: Some(gid.to_string()),
+        bot_nickname: bot_identity.bot_nickname,
+        bot_display_name: bot_identity.bot_display_name,
+        bot_global_name: bot_identity.bot_global_name,
+        bot_can_change_nickname: bot_identity.bot_can_change_nickname,
         network_name: gcfg.network_name.clone(),
         share_tomato_economy: gcfg.share_tomato_economy,
         share_privacy_preferences: gcfg.share_privacy_preferences,
@@ -69,6 +80,8 @@ pub async fn get_config(
         xp_excluded_category_ids: sorted_id_strings(gcfg.xp_excluded_category_ids.iter().copied()),
         tomato_splatted_role_id: gcfg.tomato_splatted_role_id.map(|id| id.to_string()),
         tomato_splatted_role_disabled: gcfg.tomato_splatted_role_disabled,
+        tomato_splatted_role_enabled: gcfg.tomato_splatted_role_enabled,
+        tomato_chat_drops_enabled: gcfg.tomato_chat_drops_enabled,
         busy_mode: gcfg.busy_mode.clone(),
         busy_exempt_channel_ids: sorted_id_strings(gcfg.busy_exempt_channel_ids.iter().copied()),
         busy_exempt_category_ids: sorted_id_strings(gcfg.busy_exempt_category_ids.iter().copied()),
@@ -132,6 +145,23 @@ pub async fn update_config(
         .as_ref()
         .map(|s| s.cleared_field_set())
         .unwrap_or_default();
+
+    // Persist explicit false toggles in `cleared_fields` so primary-guild `.env` IDs cannot
+    // override an admin disabling Member Approval or Welcome Wagon.
+    if let Some(enabled) = payload.approval_enabled {
+        if enabled {
+            cleared_set.remove("approval_enabled");
+        } else {
+            cleared_set.insert("approval_enabled".to_string());
+        }
+    }
+    if let Some(enabled) = payload.welcome_wagon_enabled {
+        if enabled {
+            cleared_set.remove("welcome_wagon_enabled");
+        } else {
+            cleared_set.insert("welcome_wagon_enabled".to_string());
+        }
+    }
 
     let mut resolve_snowflake_patch = |field: &PatchField<String>,
                                        key: &str,
@@ -310,24 +340,29 @@ pub async fn update_config(
         PatchField::Value(raw)
             if !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("auto")
     );
-    let tomato_splatted_role_id = match &payload.tomato_splatted_role_id {
-        PatchField::Missing => prev_splatted_role_id,
+    let (tomato_splatted_role_id, tomato_splatted_role_enabled_from_patch) = match &payload
+        .tomato_splatted_role_id
+    {
+        PatchField::Missing => (prev_splatted_role_id, None),
         PatchField::Null => {
             cleared_set.insert("tomato_splatted_role_id".to_string());
-            None
+            (None, Some(false))
         }
         PatchField::Value(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
                 cleared_set.remove("tomato_splatted_role_id");
-                None
+                (None, Some(true))
             } else {
                 let parsed = parse_optional_snowflake(Some(trimmed), "Tomato Splatted role ID")?;
                 cleared_set.remove("tomato_splatted_role_id");
-                parsed
+                (parsed, Some(true))
             }
         }
     };
+    let tomato_splatted_role_enabled = payload
+        .tomato_splatted_role_enabled
+        .or(tomato_splatted_role_enabled_from_patch);
     let fallback_supporter_role = current_gcfg
         .is_primary
         .then_some(state.config.supporter_role_id)
@@ -387,44 +422,66 @@ pub async fn update_config(
         }
     };
 
-    // Validate submitted text channels and roles against live guild cache when connected.
+    // Fail-closed cross-guild validation for every newly assigned or changed channel ID.
+    for (label, next_id, prev_id) in [
+        (
+            "Waiting Room channel",
+            approval_waiting_room_channel_id,
+            current_gcfg.approval_waiting_room_channel_id,
+        ),
+        (
+            "Welcome Wagon report channel",
+            report_channel_id,
+            current_gcfg.welcome_wagon_report_channel_id,
+        ),
+        (
+            "Welcome celebration channel",
+            celebration_channel_id,
+            current_gcfg.welcome_celebration_channel_id,
+        ),
+        (
+            "Moderation log channel",
+            mod_log_channel_id,
+            current_gcfg.mod_log_channel_id,
+        ),
+        (
+            "Flag alert channel",
+            flag_alert_channel_id,
+            current_gcfg.flag_alert_channel_id,
+        ),
+        (
+            "Level-up channel",
+            level_up_channel_id,
+            current_gcfg.level_up_channel_id,
+        ),
+        (
+            "SAM digest channel",
+            sam_report_channel_id,
+            current_gcfg.sam_report_channel_id,
+        ),
+    ] {
+        if let Some(cid) = next_id
+            && next_id != prev_id
+        {
+            validate_guild_channel_strict(
+                &state,
+                gid,
+                cid,
+                label,
+                AllowedChannelKinds::TextOrNews,
+                false,
+                false,
+            )
+            .await?;
+        }
+    }
+
+    // Validate submitted roles against live guild cache when connected.
     let handle = state.discord_handle().await;
     let mut validated_splatted_role = false;
     if let Some(handle) = handle
         && let Some(guild) = handle.cache.guild(GuildId::new(gid))
     {
-        for (label, opt_id) in [
-            ("Waiting Room channel", approval_waiting_room_channel_id),
-            ("Welcome Wagon report channel", report_channel_id),
-            ("Welcome celebration channel", celebration_channel_id),
-            ("Moderation log channel", mod_log_channel_id),
-            ("Flag alert channel", flag_alert_channel_id),
-            ("Level-up channel", level_up_channel_id),
-            ("SAM digest channel", sam_report_channel_id),
-        ] {
-            if let Some(cid) = opt_id {
-                let ch_id = ChannelId::new(cid);
-                let Some(ch) = guild.viewable_channels.get(&ch_id) else {
-                    let msg = if guild.obfuscated_channels.contains_key(&ch_id) {
-                        format!(
-                            "The bot cannot view {label} (`{cid}`). Grant View Channel permission to the bot first."
-                        )
-                    } else {
-                        format!("{label} (`{cid}`) was not found in this Discord server.")
-                    };
-                    return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
-                };
-                if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "{label} (`#{}`) must be a Text or Announcement channel.",
-                            ch.base.name
-                        ),
-                    ));
-                }
-            }
-        }
         for (label, opt_rid) in [
             ("Waiting Room role", approval_unapproved_role_id),
             ("Approved Member role", approval_member_role_id),
@@ -566,6 +623,8 @@ pub async fn update_config(
             xp_excluded_channel_ids,
             xp_excluded_category_ids,
             tomato_splatted_role_id,
+            tomato_chat_drops_enabled: payload.tomato_chat_drops_enabled,
+            tomato_splatted_role_enabled,
             busy_mode,
             busy_exempt_channel_ids,
             busy_exempt_category_ids,

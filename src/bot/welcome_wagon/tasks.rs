@@ -144,6 +144,16 @@ pub async fn run_suggest_graduates_once(
             "Welcome Wagon report channel is not configured.".into(),
         ));
     };
+    if !crate::bot::channel_belongs_to_guild(cache, guild_id, report_channel.get()) {
+        warn!(
+            guild_id,
+            channel_id = report_channel.get(),
+            "Skipping daily graduation suggestions: report channel does not belong to guild"
+        );
+        return Err(SuggestReportError::Misconfigured(
+            "Welcome Wagon report channel does not belong to this server.".into(),
+        ));
+    }
 
     let role_id = RoleId::new(new_in_town_raw);
     let Some(new_members): Option<Vec<(u64, String, Option<i64>)>> =

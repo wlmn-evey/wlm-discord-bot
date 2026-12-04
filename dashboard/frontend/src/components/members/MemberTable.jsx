@@ -7,6 +7,8 @@ import {
   ShieldCheckIcon,
   UserCircleIcon,
 } from '@heroicons/react/24/outline';
+import { guildPath } from '../../api';
+import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { formatNumber, roleColorHex } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
 
@@ -70,6 +72,7 @@ function MemberTable({
   canModerate,
   canManageWelcomeWagon,
 }) {
+  const { guildId } = useGuildMetadata();
   const members = data?.members || [];
   const canBulkSelect = canModerate || canManageWelcomeWagon;
   const isRowSelectable = (m) => {
@@ -443,7 +446,7 @@ function MemberTable({
                           </button>
                         )}
                         <Link
-                          to={`/roles-permissions?user=${encodeURIComponent(m.id)}`}
+                          to={guildPath(guildId, `/roles-permissions?user=${encodeURIComponent(m.id)}`)}
                           title="Inspect effective channel permissions"
                           aria-label={`Inspect permissions for ${m.display_name}`}
                           className="p-1.5 rounded-lg text-gray-400 hover:text-indigo-300 hover:bg-gray-700/70 transition"

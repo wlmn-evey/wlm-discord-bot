@@ -758,6 +758,16 @@ export default function PrivacyAdmin() {
                         <strong>Exempt Safety Records ({erasurePreview.total_exempt}):</strong>{' '}
                         {formatSteps(erasurePreview.steps, ['exempt'])}
                       </p>
+                      {(erasurePreview.steps || []).some(
+                        (s) => s.action === 'retained_shared_network' && s.row_count > 0
+                      ) && (
+                        <p className="text-indigo-200">
+                          <strong>Retained (Shared Community Network):</strong>{' '}
+                          {formatSteps(erasurePreview.steps, ['retained_shared_network'])} — use the
+                          Bot Owner Network Erasure tool or member all-servers deletion to erase
+                          shared network records.
+                        </p>
+                      )}
                       <button
                         type="button"
                         disabled={busy}

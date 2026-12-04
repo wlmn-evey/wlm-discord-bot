@@ -306,6 +306,23 @@ pub async fn import_sqlite_into_postgres(
         summary.total_rows += inserted_for_table;
     }
 
+    if legacy_guild_id > 0 {
+        sqlx::query(
+            r#"
+            INSERT INTO tomato_splatted_states (guild_id, user_id, splatted_until)
+            SELECT $1, user_id, splatted_until
+            FROM tomato_stats
+            WHERE scope_key = $2 AND splatted_until IS NOT NULL
+            ON CONFLICT (guild_id, user_id) DO NOTHING
+            "#,
+        )
+        .bind(legacy_guild_id)
+        .bind(&legacy_scope_key)
+        .execute(&mut *pg_tx)
+        .await
+        .context("failed backfilling tomato_splatted_states from imported tomato_stats")?;
+    }
+
     pg_tx.commit().await?;
     sqlite_pool.close().await;
     Ok(summary)

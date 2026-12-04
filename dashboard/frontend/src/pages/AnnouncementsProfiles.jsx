@@ -102,9 +102,38 @@ function statusLabel(status) {
   }
 }
 
+function ProfileAvatar({ src, name, size = 'sm' }) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  const dim = size === 'lg' ? 'h-12 w-12 text-base' : 'h-8 w-8 text-xs';
+  if (src && !failed) {
+    return (
+      <img
+        src={src}
+        alt={name}
+        onError={() => setFailed(true)}
+        className={`${dim} rounded-full border border-gray-600 object-cover shrink-0`}
+      />
+    );
+  }
+  const initial = (name || '?').trim().charAt(0).toUpperCase() || '?';
+  return (
+    <span
+      aria-hidden="true"
+      className={`${dim} rounded-full bg-indigo-600/25 border border-indigo-500/40 text-indigo-200 font-semibold inline-flex items-center justify-center shrink-0`}
+    >
+      {initial}
+    </span>
+  );
+}
+
 export default function AnnouncementsProfiles({ user }) {
   const toast = useToast();
-  const { channels } = useGuildMetadata();
+  const { channels, botConnected } = useGuildMetadata();
   const { openDossier } = useDossier();
   const isAdmin = Boolean(user?.capabilities?.is_admin);
 
@@ -155,6 +184,23 @@ export default function AnnouncementsProfiles({ user }) {
   const postableChannels = useMemo(
     () => (channels || []).filter((c) => c.kind === 'text' || c.kind === 'news'),
     [channels]
+  );
+
+  const postableChannelIds = useMemo(
+    () => new Set(postableChannels.map((c) => c.id)),
+    [postableChannels]
+  );
+
+  const bdayChannelMissing = Boolean(
+    formBdayChannelId && !postableChannelIds.has(formBdayChannelId)
+  );
+  const compChannelMissing = Boolean(
+    compChannelId && !postableChannelIds.has(compChannelId)
+  );
+  const compChannelInvalid = Boolean(compChannelMissing && botConnected);
+  const savedBdayReady = Boolean(
+    settingsMeta?.settings?.birthday_announcements_enabled &&
+      settingsMeta?.settings?.birthday_channel_id
   );
 
   const loadScheduled = useCallback(async () => {
@@ -256,6 +302,10 @@ export default function AnnouncementsProfiles({ user }) {
 
   const handleSaveScheduled = async (e) => {
     e.preventDefault();
+    if (compChannelInvalid) {
+      toast.error('Please pick an active Discord channel before saving.');
+      return;
+    }
     const parsedDate = new Date(compWhenLocal);
     if (Number.isNaN(parsedDate.getTime())) {
       toast.error('Please pick a valid future date and time.');
@@ -333,6 +383,7 @@ export default function AnnouncementsProfiles({ user }) {
   };
 
   const handleRunBirthdaysNow = async () => {
+    if (!savedBdayReady) return;
     try {
       setBdayRunBusy(true);
       const res = await apiFetch('/api/announcements/birthdays/run', { method: 'POST' });
@@ -345,7 +396,22 @@ export default function AnnouncementsProfiles({ user }) {
       } else {
         toast.info(`No unannounced birthdays found for ${res.local_date} (${res.timezone}).`);
       }
-      await loadSettings();
+      try {
+        const refreshed = await apiFetch('/api/announcements/settings');
+        setSettingsMeta((prev) =>
+          prev
+            ? {
+                ...prev,
+                last_birthday_sweep: refreshed.last_birthday_sweep,
+                last_scheduled_sweep: refreshed.last_scheduled_sweep,
+                total_profiles: refreshed.total_profiles,
+                profiles_with_birthday: refreshed.profiles_with_birthday,
+              }
+            : refreshed
+        );
+      } catch {
+        // Non-fatal: toast already reported the run result
+      }
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -687,7 +753,12 @@ export default function AnnouncementsProfiles({ user }) {
                 </div>
                 <button
                   type="button"
-                  disabled={bdayRunBusy || !formBdayEnabled}
+                  disabled={bdayRunBusy || !savedBdayReady}
+                  title={
+                    !savedBdayReady
+                      ? 'Enable daily birthday announcements, choose a channel, and save settings first.'
+                      : undefined
+                  }
                   onClick={handleRunBirthdaysNow}
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-amber-600/20 hover:bg-amber-600/30 text-amber-200 border border-amber-500/50 disabled:opacity-40"
                 >
@@ -752,6 +823,13 @@ export default function AnnouncementsProfiles({ user }) {
                         className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
                       >
                         <option value="">Not configured</option>
+                        {bdayChannelMissing && (
+                          <option value={formBdayChannelId}>
+                            {botConnected
+                              ? `Deleted / unavailable channel (${formBdayChannelId})`
+                              : `Channel ${formBdayChannelId}`}
+                          </option>
+                        )}
                         {postableChannels.map((ch) => (
                           <option key={ch.id} value={ch.id}>
                             #{ch.name}
@@ -759,6 +837,11 @@ export default function AnnouncementsProfiles({ user }) {
                           </option>
                         ))}
                       </select>
+                      {bdayChannelMissing && botConnected && (
+                        <p className="text-[11px] text-amber-300 mt-1">
+                          Saved channel is no longer available in Discord. Pick an active channel before saving.
+                        </p>
+                      )}
                     </div>
 
                     <div>
@@ -853,8 +936,11 @@ export default function AnnouncementsProfiles({ user }) {
                   list for privacy and only shown when you inspect a specific member.
                 </p>
               </div>
-              <form onSubmit={handleSearchSubmit} className="flex items-center gap-2">
-                <div className="relative">
+              <form
+                onSubmit={handleSearchSubmit}
+                className="flex flex-wrap items-center gap-2 w-full sm:w-auto"
+              >
+                <div className="relative flex-1 sm:flex-initial">
                   <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-2.5" />
                   <input
                     type="text"
@@ -863,7 +949,7 @@ export default function AnnouncementsProfiles({ user }) {
                     value={profileSearchInput}
                     onChange={(e) => setProfileSearchInput(e.target.value)}
                     placeholder="Search by name or ID..."
-                    className="rounded-lg bg-gray-900 border border-gray-700 pl-9 pr-3 py-1.5 text-sm text-white placeholder-gray-500 w-60"
+                    className="rounded-lg bg-gray-900 border border-gray-700 pl-9 pr-3 py-1.5 text-sm text-white placeholder-gray-500 w-full sm:w-60"
                   />
                 </div>
                 <button
@@ -929,13 +1015,11 @@ export default function AnnouncementsProfiles({ user }) {
                         <tr key={row.user_id} className="hover:bg-gray-700/40">
                           <td className="py-3 px-4">
                             <div className="flex items-center gap-2.5">
-                              {row.avatar_url && (
-                                <img
-                                  src={row.avatar_url}
-                                  alt={row.display_name}
-                                  className="h-8 w-8 rounded-full border border-gray-600 object-cover shrink-0"
-                                />
-                              )}
+                              <ProfileAvatar
+                                src={row.avatar_url}
+                                name={row.display_name}
+                                size="sm"
+                              />
                               <div>
                                 <p className="font-medium text-white">{row.display_name}</p>
                                 <p className="text-[11px] text-gray-500 font-mono">{row.user_id}</p>
@@ -1053,6 +1137,13 @@ export default function AnnouncementsProfiles({ user }) {
                   className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
                 >
                   <option value="">Choose a channel...</option>
+                  {compChannelMissing && (
+                    <option value={compChannelId} disabled={botConnected}>
+                      {botConnected
+                        ? `Deleted / unavailable channel (#${editingMsg?.channel_name || compChannelId})`
+                        : `#${editingMsg?.channel_name || compChannelId}`}
+                    </option>
+                  )}
                   {postableChannels.map((ch) => (
                     <option key={ch.id} value={ch.id}>
                       #{ch.name}
@@ -1060,6 +1151,11 @@ export default function AnnouncementsProfiles({ user }) {
                     </option>
                   ))}
                 </select>
+                {compChannelInvalid && (
+                  <p className="text-[11px] text-amber-300 mt-1">
+                    Original channel is missing or inaccessible. Select a valid channel before rescheduling.
+                  </p>
+                )}
               </div>
               <div>
                 <label
@@ -1134,7 +1230,7 @@ export default function AnnouncementsProfiles({ user }) {
               </button>
               <button
                 type="submit"
-                disabled={compSaving || !compChannelId || !compContent.trim()}
+                disabled={compSaving || !compChannelId || compChannelInvalid || !compContent.trim()}
                 className="px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
               >
                 {compSaving
@@ -1164,13 +1260,11 @@ export default function AnnouncementsProfiles({ user }) {
           <div className="relative z-10 w-full max-w-lg rounded-2xl bg-gray-800 border border-gray-700 shadow-2xl p-6 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
-                {selectedProfile.profile.avatar_url && (
-                  <img
-                    src={selectedProfile.profile.avatar_url}
-                    alt={selectedProfile.profile.display_name}
-                    className="h-12 w-12 rounded-full border border-gray-600 object-cover"
-                  />
-                )}
+                <ProfileAvatar
+                  src={selectedProfile.profile.avatar_url}
+                  name={selectedProfile.profile.display_name}
+                  size="lg"
+                />
                 <div>
                   <h3 className="text-lg font-bold text-white">
                     {selectedProfile.profile.display_name}

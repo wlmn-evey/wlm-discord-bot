@@ -133,7 +133,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const [hasUnsavedConfig, setHasUnsavedConfig] = useState(false);
   const [hasUnsavedRoles, setHasUnsavedRoles] = useState(false);
   const [pendingHref, setPendingHref] = useState(null);
-  const { guildName } = useGuildMetadata();
+  const { guildName, botDisplayName, botNickname } = useGuildMetadata();
   const { connectedGuilds, isBotOwner } = useGuilds();
   const location = useLocation();
   const navigate = useNavigate();
@@ -217,6 +217,8 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
           status={status}
           user={effectiveUser}
           activeGuild={activeGuild}
+          botDisplayName={botDisplayName}
+          botNickname={botNickname}
           onLogout={onLogout}
           onSignedOutEverywhere={onSignedOutEverywhere}
           onOpenMenu={() => setMobileMenuOpen(true)}
@@ -329,7 +331,11 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
               path="/configuration"
               element={
                 isAdmin ? (
-                  <Configuration user={effectiveUser} onDirtyChange={setHasUnsavedConfig} />
+                  <Configuration
+                    user={effectiveUser}
+                    onDirtyChange={setHasUnsavedConfig}
+                    onBeforeNavigate={handleGuardedNavigate}
+                  />
                 ) : (
                   <Navigate to={guildHome} replace />
                 )
@@ -339,7 +345,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
           </Routes>
         </main>
       </div>
-      <MemberDossierDrawer user={effectiveUser} />
+      <MemberDossierDrawer user={effectiveUser} activeGuild={activeGuild} />
       <ConfirmDialog
         open={Boolean(pendingHref)}
         variant="warning"
@@ -386,7 +392,7 @@ function GuildScopedRoute({ status, user, onLogout, onSignedOutEverywhere }) {
   }
 
   const activeGuild = connectedGuilds.find((g) => g.guild_id === guildId) || null;
-  if (loadedOnce && connectedGuilds.length > 0 && !activeGuild) {
+  if (loadedOnce && !activeGuild) {
     return <Navigate to="/servers" replace />;
   }
 
@@ -490,6 +496,7 @@ function AuthenticatedApp({ status, user, onLogout, onSignedOutEverywhere }) {
 
 function AppInner() {
   const toast = useToast();
+  const location = useLocation();
   const [status, setStatus] = useState(null);
   const [user, setUser] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -615,6 +622,23 @@ function AppInner() {
     toast.success('Signed out of all active browsers.');
   };
 
+  const staffLoginHref = useMemo(() => {
+    const params = new URLSearchParams(location.search);
+    params.delete('auth_error');
+    const qs = params.toString();
+    const returnTo = `${location.pathname}${qs ? `?${qs}` : ''}`;
+    if (
+      returnTo &&
+      returnTo !== '/' &&
+      returnTo.startsWith('/') &&
+      !returnTo.startsWith('//') &&
+      returnTo.length <= 256
+    ) {
+      return apiUrl(`/api/auth/login?return_to=${encodeURIComponent(returnTo)}`);
+    }
+    return apiUrl('/api/auth/login');
+  }, [location.pathname, location.search]);
+
   if (loading) {
     return (
       <div className="bg-gray-900 text-white h-screen flex flex-col items-center justify-center gap-4 p-6">
@@ -718,7 +742,7 @@ function AppInner() {
 
           {status.oauth_configured ? (
             <a
-              href={apiUrl('/api/auth/login')}
+              href={staffLoginHref}
               className="inline-block w-full bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-3 px-4 rounded-lg transition"
             >
               Sign in with Discord

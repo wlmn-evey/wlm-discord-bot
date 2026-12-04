@@ -65,7 +65,11 @@ async fn autocomplete_timezone<'a>(
     serenity::CreateAutocompleteResponse::new().set_choices(choices)
 }
 
-fn web_profile_url(state: &crate::state::AppState) -> Option<String> {
+fn web_profile_url(
+    state: &crate::state::AppState,
+    guild_id: u64,
+    is_primary: bool,
+) -> Option<String> {
     let base = state
         .config
         .dashboard_origin
@@ -73,7 +77,16 @@ fn web_profile_url(state: &crate::state::AppState) -> Option<String> {
         .next()
         .map(str::trim)
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))?;
-    Some(format!("{}/profile", base.trim_end_matches('/')))
+    let mut parsed = url::Url::parse(base).ok()?;
+    parsed.set_path("/profile");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    if !is_primary {
+        parsed
+            .query_pairs_mut()
+            .append_pair("guild_id", &guild_id.to_string());
+    }
+    Some(parsed.to_string())
 }
 
 /// View or manage your private community profile and optional birthday.
@@ -101,7 +114,8 @@ pub async fn view(ctx: BotContext<'_>) -> Result<(), BotError> {
     let bday_opted_out = state
         .is_privacy_restricted(guild_id.get(), uid, "birthday_announcements")
         .await;
-    let web_url = web_profile_url(&state);
+    let gcfg = state.guild_config(guild_id.get()).await;
+    let web_url = web_profile_url(&state, guild_id.get(), gcfg.is_primary);
 
     let Some(prof) = existing else {
         let mut children = vec![

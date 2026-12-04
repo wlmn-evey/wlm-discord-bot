@@ -6,6 +6,8 @@ use regex::Regex;
 
 pub const PLACEHOLDER_ID: u64 = 1_234_567_890;
 pub const DEFAULT_PRONOUN_REGEX: &str = r"\([^()]*\/[^()]*\)";
+pub const DEFAULT_BOT_NAME: &str = "WLMNOP";
+pub const MAX_BOT_NICKNAME_LEN: usize = 32;
 
 /// IPv4 or IPv6 address / CIDR block for `TRUSTED_PROXY_IPS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

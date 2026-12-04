@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { GlobeAltIcon } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { formatNumber } from '../../utils/format';
@@ -12,11 +13,13 @@ const PLAY_MODE_LABELS = {
   opted_out: { label: '🛡️ Opted Out', classes: 'bg-gray-700 text-gray-300 border-gray-600' },
 };
 
-export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) {
+export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild = null, onSuccess }) {
   const toast = useToast();
   const perms = dossier.actor_permissions || {};
   const tomato = dossier.tomato;
   const inventory = tomato?.inventory || [];
+  const tomatoShared = Boolean(activeGuild?.share_tomato_economy);
+  const tomatoNetworkName = activeGuild?.network_name || 'Community Network';
 
   const [busy, setBusy] = useState(false);
 
@@ -201,6 +204,16 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
       setConfirmResetXp(true);
       return;
     }
+    const parsedXp = Number(xpAmount);
+    if (
+      xpAmount === '' ||
+      !Number.isInteger(parsedXp) ||
+      (xpAction === 'add' && parsedXp === 0) ||
+      (xpAction === 'set' && parsedXp < 0)
+    ) {
+      toast.error('Please enter a valid whole number XP amount.');
+      return;
+    }
     executeSaveXp();
   };
 
@@ -210,14 +223,29 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
     <div className="space-y-5">
       {/* Tomato Snapshot */}
       <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
             Tomato Game Profile &amp; Bag
           </h3>
-          <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${modeBadge.classes}`}>
-            {modeBadge.label}
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {tomatoShared && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border bg-indigo-900/50 text-indigo-200 border-indigo-600/60">
+                <GlobeAltIcon className="h-3 w-3" />
+                Shared across {tomatoNetworkName}
+              </span>
+            )}
+            <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${modeBadge.classes}`}>
+              {modeBadge.label}
+            </span>
+          </div>
         </div>
+
+        {tomatoShared && (
+          <p className="text-[11px] text-indigo-200/80 bg-indigo-950/35 border border-indigo-700/40 rounded-lg px-2.5 py-1.5">
+            Tomato coins, inventory items, and play mode are shared across all linked servers in{' '}
+            <strong className="text-indigo-100">{tomatoNetworkName}</strong>. Server XP below remains isolated to this server.
+          </p>
+        )}
 
         <div className="grid grid-cols-3 gap-2.5 text-xs">
           <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2.5">
@@ -317,6 +345,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
               <input
                 type="number"
                 required
+                step="1"
                 min={itemMode === 'set' ? 0 : 1}
                 max={10000}
                 value={itemQty}
@@ -395,6 +424,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
                 <input
                   type="number"
                   required
+                  step="1"
                   min={coinMode === 'set' ? 0 : undefined}
                   value={coinAmount}
                   onChange={(e) => setCoinAmount(e.target.value)}
@@ -448,6 +478,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
               <input
                 type="number"
                 required
+                step="1"
                 min={1}
                 max={25}
                 value={boxCount}
@@ -552,6 +583,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
             <form onSubmit={handleResetDaily} className="flex gap-2">
               <input
                 type="number"
+                step="1"
                 min={0}
                 max={3650}
                 value={restoreStreak}
@@ -777,6 +809,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
             <input
               type="number"
               required
+              step="1"
               min={xpAction === 'set' ? 0 : undefined}
               aria-label="XP amount"
               value={xpAmount}
@@ -800,6 +833,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, onSuccess }) 
               busy ||
               (xpAction !== 'reset' &&
                 (xpAmount === '' ||
+                  !Number.isInteger(Number(xpAmount)) ||
                   (xpAction === 'add' && Number(xpAmount) === 0) ||
                   (xpAction === 'set' && Number(xpAmount) < 0)))
             }

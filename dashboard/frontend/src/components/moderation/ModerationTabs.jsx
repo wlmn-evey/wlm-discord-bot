@@ -1,6 +1,8 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
 import { LockOpenIcon, MagnifyingGlassIcon } from '@heroicons/react/24/outline';
+import { guildPath } from '../../api';
+import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { actionBadgeClasses, formatNumber, humanizeAction } from '../../utils/format';
 import TimeDisplay from '../TimeDisplay';
 
@@ -13,6 +15,7 @@ export function MemberLookupTab({
   members,
   onOpenDossier,
 }) {
+  const { guildId } = useGuildMetadata();
   return (
     <div className="space-y-4">
       <div className="rounded-xl bg-indigo-950/40 border border-indigo-500/35 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -20,7 +23,7 @@ export function MemberLookupTab({
           Looking for full server search, community statistics, bulk role actions, or CSV exports?
         </p>
         <Link
-          to="/members"
+          to={guildPath(guildId, '/members')}
           className="font-semibold text-indigo-300 hover:text-indigo-200 hover:underline shrink-0"
         >
           Open Member Directory →

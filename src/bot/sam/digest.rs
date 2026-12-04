@@ -239,6 +239,22 @@ pub(super) async fn maybe_post_scheduled_sam_digest(
     else {
         return;
     };
+    let cache = state.discord_handle().await.map(|h| h.cache);
+    if !crate::bot::verify_channel_belongs_to_guild(
+        http,
+        cache.as_deref(),
+        guild_id.get(),
+        ch_id.get(),
+    )
+    .await
+    {
+        warn!(
+            guild_id = guild_id.get(),
+            channel_id = ch_id.get(),
+            "Skipping automated SAM digest: configured report channel does not belong to guild"
+        );
+        return;
+    }
 
     if cadence == "weekly"
         && !db::jobs::is_due(
@@ -370,6 +386,25 @@ pub async fn sam_digest(
                 .await?;
             return Ok(());
         };
+        if !crate::bot::verify_channel_belongs_to_guild(
+            ctx.http(),
+            Some(ctx.cache()),
+            guild_id.get(),
+            cid,
+        )
+        .await
+        {
+            warn!(
+                guild_id = guild_id.get(),
+                channel_id = cid,
+                "Refusing to post test SAM digest to channel outside guild"
+            );
+            ctx.say(
+                "The configured SAM digest channel does not belong to this server. Please pick a text channel in this server.",
+            )
+            .await?;
+            return Ok(());
+        }
         let reports = db::sam::list_reports(pool, guild_id.get()).await?;
         if reports.is_empty() {
             ctx.say("No SAM reports exist yet. Run `/sam-update` first, then send a digest.")

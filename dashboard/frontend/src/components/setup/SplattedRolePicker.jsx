@@ -1,9 +1,11 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
+import { guildPath } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 
-export default function SplattedRolePicker({ value, onChange, onFocus }) {
-  const { roles, botConnected } = useGuildMetadata();
+export default function SplattedRolePicker({ value, onChange, onFocus, onBeforeNavigate }) {
+  const { roles, botConnected, guildId } = useGuildMetadata();
+  const rolesPermTarget = guildPath(guildId, '/roles-permissions');
   const safeRoles = roles.filter((r) =>
     typeof r.cosmetic_eligible === 'boolean' ? r.cosmetic_eligible : !r.managed
   );
@@ -88,7 +90,15 @@ export default function SplattedRolePicker({ value, onChange, onFocus }) {
           @{savedRoleEligibleMeta.name} currently sits below {higherColoredCosmeticRoles.length}{' '}
           higher colored cosmetic {higherColoredCosmeticRoles.length === 1 ? 'role' : 'roles'}{' '}
           (e.g. @{higherColoredCosmeticRoles[0].name}). Move it higher in{' '}
-          <Link to="/roles-permissions" className="underline text-amber-200 hover:text-white">
+          <Link
+            to={rolesPermTarget}
+            onClick={(e) => {
+              if (onBeforeNavigate && !onBeforeNavigate(rolesPermTarget)) {
+                e.preventDefault();
+              }
+            }}
+            className="underline text-amber-200 hover:text-white"
+          >
             Roles &amp; Permissions
           </Link>{' '}
           (still below the bot &amp; staff) if you want its color to briefly override them.

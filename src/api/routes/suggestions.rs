@@ -19,7 +19,10 @@ use crate::db::suggestions::{
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
-use super::{ActionResultResponse, default_true, parse_optional_snowflake};
+use super::{
+    ActionResultResponse, AllowedChannelKinds, default_true, parse_optional_snowflake,
+    validate_guild_channel_strict,
+};
 
 fn map_suggestion_error(err: SuggestionError) -> ApiError {
     match err {
@@ -191,6 +194,44 @@ pub async fn update_suggestion_settings(
         payload.mod_alert_channel_id.as_deref(),
         "mod_alert_channel_id",
     )?;
+
+    let prev = suggestions::get_settings(&state.pool, guild_id)
+        .await
+        .map_err(map_suggestion_error)?;
+    let prev_board = prev.board_channel_id.and_then(from_db_id).map(|n| n.get());
+    let prev_alert = prev
+        .mod_alert_channel_id
+        .and_then(from_db_id)
+        .map(|n| n.get());
+
+    if let Some(cid) = board_channel_id
+        && board_channel_id != prev_board
+    {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Suggestion board channel",
+            AllowedChannelKinds::TextNewsOrForum,
+            false,
+            false,
+        )
+        .await?;
+    }
+    if let Some(cid) = mod_alert_channel_id
+        && mod_alert_channel_id != prev_alert
+    {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Suggestion moderation alert channel",
+            AllowedChannelKinds::TextOrNews,
+            false,
+            false,
+        )
+        .await?;
+    }
 
     let update = SuggestionSettingsUpdate {
         enabled: payload.enabled,

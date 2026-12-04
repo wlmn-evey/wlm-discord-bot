@@ -35,6 +35,9 @@ mod welcome_wagon_actions;
 mod xp_admin;
 
 use axum::http::StatusCode;
+use serenity::model::Permissions;
+use serenity::model::channel::ChannelType;
+use serenity::model::id::{ChannelId, GuildId};
 use tracing::error;
 
 use crate::api::auth::ApiError;
@@ -77,7 +80,10 @@ pub use community::{
     AdjustXpRequest, AdjustXpResponse, CommunityQuery, CommunityStatsResponse, LevelLeaderDto,
     TomatoLeaderDto, adjust_member_xp, get_community_stats,
 };
-pub use config::{ConfigResponse, ConfigUpdateRequest, PatchField, get_config, update_config};
+pub use config::{
+    BotNicknameResponse, ConfigResponse, ConfigUpdateRequest, PatchField, UpdateBotNicknameRequest,
+    get_config, update_bot_nickname, update_config, validate_bot_nickname,
+};
 pub use config_regex::{
     SampleRegexCheck, TestPronounRegexRequest, TestPronounRegexResponse, test_pronoun_regex,
 };
@@ -162,11 +168,12 @@ pub use overview::{
     ScheduledJobStatusDto, get_guild_metadata, get_overview,
 };
 pub use owner::{
-    DeleteNetworkResponse, OwnerGuildDto, OwnerGuildsResponse, OwnerNetworkDto,
+    DeleteNetworkQuery, DeleteNetworkResponse, NetworkPrivacyEraseQuery,
+    NetworkPrivacyEraseResponse, OwnerGuildDto, OwnerGuildsResponse, OwnerNetworkDto,
     OwnerNetworksResponse, SetGuildNetworkRequest, SetGuildNetworkResponse,
     SetPrimaryGuildResponse, action_owner_sync_commands, create_owner_network,
-    delete_owner_network, list_owner_guilds, list_owner_networks, set_owner_guild_network,
-    set_owner_primary_guild, update_owner_network,
+    delete_owner_network, execute_owner_network_privacy_erasure, list_owner_guilds,
+    list_owner_networks, set_owner_guild_network, set_owner_primary_guild, update_owner_network,
 };
 pub use privacy::{
     AdminDsrArchiveResponse, AdminDsrDetailResponse, AdminDsrListItemDto, AdminDsrListQuery,
@@ -302,4 +309,121 @@ pub(super) async fn resolve_graduation_threshold(state: &AppState, guild_id: u64
         .guild_config(guild_id)
         .await
         .welcome_graduation_threshold
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AllowedChannelKinds {
+    TextOrNews,
+    TextNewsOrForum,
+    ForumOnly,
+}
+
+impl AllowedChannelKinds {
+    fn matches(self, kind: ChannelType) -> bool {
+        match self {
+            Self::TextOrNews => matches!(kind, ChannelType::Text | ChannelType::News),
+            Self::TextNewsOrForum => {
+                matches!(
+                    kind,
+                    ChannelType::Text | ChannelType::News | ChannelType::Forum
+                )
+            }
+            Self::ForumOnly => matches!(kind, ChannelType::Forum),
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::TextOrNews => "a Text or Announcement channel",
+            Self::TextNewsOrForum => "a Text, Announcement, or Forum channel",
+            Self::ForumOnly => "a Forum channel",
+        }
+    }
+}
+
+/// Strictly verify that `channel_id` belongs to `guild_id`, is viewable by the bot, matches
+/// `allowed_kinds`, and (when `require_send_permissions` is `true`) that the bot holds
+/// `VIEW_CHANNEL | SEND_MESSAGES`.
+///
+/// - When `require_live_cache` is `true` (all live Discord action endpoints), ALWAYS fails closed
+///   with `503 Service Unavailable` if the bot is offline or the guild cache is not ready.
+/// - When `require_live_cache` is `false` (settings / scheduled announcement mutations):
+///   - If the Discord client is connected, ALWAYS fails closed (`503` if guild cache misses; `400`
+///     if the channel does not belong to `guild_id`, is unviewable, or has the wrong type).
+///   - If the Discord client is disconnected AND `DISCORD_BOT_TOKEN` is configured (any real bot
+///     deployment), ALWAYS fails closed with `503 Service Unavailable` to block offline cross-guild
+///     channel injection.
+///   - Only when `discord_handle` is `None` AND `discord_bot_token` is `None` (headless API-only
+///     test harness that can never connect to Discord) does validation return `Ok(None)`.
+pub(super) async fn validate_guild_channel_strict(
+    state: &AppState,
+    guild_id: u64,
+    channel_id: u64,
+    label: &str,
+    allowed_kinds: AllowedChannelKinds,
+    require_send_permissions: bool,
+    require_live_cache: bool,
+) -> Result<Option<(String, String)>, ApiError> {
+    let handle = state.discord_handle().await;
+    let Some(handle) = handle else {
+        if require_live_cache || state.config.discord_bot_token.is_some() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "Discord bot is currently offline; reconnect the bot before validating {label}."
+                ),
+            ));
+        }
+        return Ok(None);
+    };
+
+    let bot_id = handle.cache.current_user().id;
+    let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server channel cache is not ready yet. Try again in a moment.",
+        ));
+    };
+
+    let cid = ChannelId::new(channel_id);
+    let Some(ch) = guild.viewable_channels.get(&cid) else {
+        let msg = if guild.obfuscated_channels.contains_key(&cid) {
+            format!(
+                "The bot cannot view {label} (`{channel_id}`). Grant View Channel permission first."
+            )
+        } else {
+            format!("{label} (`{channel_id}`) was not found in this Discord server.")
+        };
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
+    };
+
+    if !allowed_kinds.matches(ch.base.kind) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{label} (`#{}`) must be {}.",
+                ch.base.name,
+                allowed_kinds.description()
+            ),
+        ));
+    }
+
+    if require_send_permissions {
+        let can_send = guild.members.get(&bot_id).is_some_and(|bot_member| {
+            guild
+                .user_permissions_in(ch, bot_member)
+                .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
+        });
+        if !can_send {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "The bot needs View Channel and Send Messages in `#{}` before posting there.",
+                    ch.base.name
+                ),
+            ));
+        }
+    }
+
+    Ok(Some((guild.name.to_string(), format!("#{}", ch.base.name))))
 }

@@ -32,7 +32,7 @@ impl GooseSettingsRow {
     pub fn default_for_guild(guild_id: u64) -> Self {
         Self {
             guild_id: guild_id as i64,
-            enabled: true,
+            enabled: false,
             channel_id: None,
             spawn_chance: DEFAULT_SPAWN_CHANCE,
             base_duration_minutes: DEFAULT_BASE_DURATION_MINUTES,

@@ -209,7 +209,15 @@ async fn handle_expired_rampage(
                     .and_then(from_db_id)
                     .or_else(|| active.channel_id.and_then(from_db_id))
                     .map(|n| n.get());
-                if let Some(cid) = ch_u64 {
+                if let Some(cid) = ch_u64
+                    && crate::bot::verify_channel_belongs_to_guild(
+                        &discord.http,
+                        Some(&discord.cache),
+                        guild_id,
+                        cid,
+                    )
+                    .await
+                {
                     post_degraded_gazette(
                         &discord.http,
                         ChannelId::new(cid),

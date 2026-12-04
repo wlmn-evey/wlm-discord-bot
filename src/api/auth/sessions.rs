@@ -42,6 +42,7 @@ pub struct RevokeUserSessionsResponse {
 pub struct AccessibleGuildSummary {
     pub guild_id: String,
     pub name: String,
+    pub bot_nickname: Option<String>,
     pub icon_url: Option<String>,
     pub is_primary: bool,
     pub is_active: bool,
@@ -143,6 +144,13 @@ async fn resolve_accessible_guilds_for_staff(
 
     let mut out = Vec::new();
     for gid in active_ids {
+        if let Some(sid) = session.session_id.as_deref()
+            && db::sessions::is_session_revoked_for_guild(&state.pool, sid, gid)
+                .await
+                .unwrap_or(true)
+        {
+            continue;
+        }
         let caps = if session.is_bot_owner || uid == 0 {
             StaffCapabilities {
                 is_admin: true,
@@ -168,6 +176,7 @@ async fn resolve_accessible_guilds_for_staff(
         }
 
         let gcfg = state.guild_config(gid).await;
+        let bot_identity = state.resolve_bot_guild_identity(gid).await;
         let (live_name, live_icon) = handle
             .as_ref()
             .and_then(|h| {
@@ -185,6 +194,7 @@ async fn resolve_accessible_guilds_for_staff(
         out.push(AccessibleGuildSummary {
             guild_id: gid.to_string(),
             name,
+            bot_nickname: bot_identity.bot_nickname,
             icon_url,
             is_primary: gcfg.is_primary || primary_gid == Some(gid),
             is_active: gcfg.is_active,
@@ -304,6 +314,13 @@ pub async fn list_member_guilds(
 
     let mut guilds = Vec::new();
     for gid in active_ids {
+        if let Some(sid) = member.session_id.as_deref()
+            && db::sessions::is_session_revoked_for_guild(&state.pool, sid, gid)
+                .await
+                .unwrap_or(true)
+        {
+            continue;
+        }
         let is_member = if member.is_bot_owner || uid == 0 {
             true
         } else if let Some((_, in_guild)) = lookup_live_member_status(&state, gid, uid).await {

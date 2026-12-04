@@ -152,6 +152,17 @@ pub async fn award_message_xp(
     }
 
     let new_xp = current_xp.saturating_add(xp_gain).clamp(0, MAX_USER_XP);
+    let effective_gain = new_xp - current_xp;
+    if effective_gain <= 0 {
+        tx.commit().await?;
+        return Ok(XpAwardOutcome {
+            awarded: false,
+            xp_gained: 0,
+            total_xp: current_xp,
+            old_level: current_level,
+            new_level: current_level,
+        });
+    }
     let new_level = level_for_total_xp(new_xp);
     let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
@@ -159,7 +170,7 @@ pub async fn award_message_xp(
         &mut tx,
         guild_id,
         user_id,
-        xp_gain,
+        effective_gain,
         crate::db::xp_ledger::XpSource::Message,
         "Chat message XP",
         None,
@@ -189,7 +200,7 @@ pub async fn award_message_xp(
     tx.commit().await?;
     Ok(XpAwardOutcome {
         awarded: true,
-        xp_gained: xp_gain,
+        xp_gained: effective_gain,
         total_xp: new_xp,
         old_level: current_level,
         new_level,
@@ -630,7 +641,7 @@ pub async fn claim_level_bonus_coins(
         return Ok(false);
     }
 
-    let scope_key = crate::db::networks::resolve_tomato_scope_key(pool, guild_id).await?;
+    let scope_key = crate::db::networks::resolve_tomato_scope_key_in_tx(&mut tx, guild_id).await?;
     sqlx::query(
         "INSERT INTO tomato_stats (scope_key, user_id) VALUES ($1, $2) ON CONFLICT (scope_key, user_id) DO NOTHING",
     )

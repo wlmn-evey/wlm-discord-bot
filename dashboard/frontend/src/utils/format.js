@@ -1,3 +1,5 @@
+export const DEFAULT_BOT_NAME = 'WLMNOP';
+
 const ACTION_LABELS = {
   warn_yellow: 'Yellow Warning',
   warn_red: 'Red Warning',
@@ -10,6 +12,7 @@ const ACTION_LABELS = {
   flag_reopened: 'Flag Reopened',
   flag_deleted: 'Flag Deleted',
   config_updated: 'Settings Updated',
+  bot_nickname_updated: 'Bot Nickname Updated',
   graduate: 'Graduated',
   ungraduate: 'Returned to New In Town',
   approve: 'Member Approved',

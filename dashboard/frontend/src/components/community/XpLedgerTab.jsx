@@ -15,6 +15,7 @@ const SOURCE_FILTERS = [
   { id: 'reaction', label: '✨ Reaction' },
   { id: 'admin_award', label: '🛡️ Admin' },
   { id: 'system', label: '⚙️ System' },
+  { id: 'reset', label: '🔄 Reset' },
 ];
 
 export default function XpLedgerTab({ canModerate, refreshKey }) {

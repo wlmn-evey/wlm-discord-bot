@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowTopRightOnSquareIcon,
@@ -54,17 +54,6 @@ export default function MemberDonateClaim() {
   const [notEnabledForGuild, setNotEnabledForGuild] = useState(false);
   const [error, setError] = useState(null);
 
-  const handleSelectGuild = useCallback(
-    (gid, _guild, opts = {}) => {
-      const next = new URLSearchParams(searchParams);
-      if (gid) next.set('guild_id', gid);
-      else next.delete('guild_id');
-      setSearchParams(next, { replace: Boolean(opts.replace) });
-      setNotEnabledForGuild(false);
-    },
-    [searchParams, setSearchParams]
-  );
-
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
   const [step, setStep] = useState('email'); // 'email' | 'code'
@@ -76,6 +65,26 @@ export default function MemberDonateClaim() {
   const [unlinking, setUnlinking] = useState(false);
   const [authErrorParam] = useState(() =>
     new URLSearchParams(window.location.search).get('auth_error')
+  );
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef(null);
+
+  const handleSelectGuild = useCallback(
+    (gid, _guild, opts = {}) => {
+      const next = new URLSearchParams(searchParams);
+      if (gid) next.set('guild_id', gid);
+      else next.delete('guild_id');
+      setSearchParams(next, { replace: Boolean(opts.replace) });
+      setNotEnabledForGuild(false);
+      setStep('email');
+      setEmail('');
+      setCode('');
+      setRequestNotice('');
+      setVerifiedBanner('');
+      setUnlinkTarget(null);
+      setError(null);
+    },
+    [searchParams, setSearchParams]
   );
 
   useEffect(() => {
@@ -94,6 +103,7 @@ export default function MemberDonateClaim() {
   const resetSessionState = useCallback(() => {
     setMember(null);
     setStatusData(null);
+    setNotEnabledForGuild(false);
     setEmail('');
     setCode('');
     setStep('email');
@@ -104,35 +114,58 @@ export default function MemberDonateClaim() {
   }, []);
 
   const loadAll = useCallback(async ({ silent = false } = {}) => {
+    const seq = ++requestSeqRef.current;
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     if (!silent) {
       setLoading(true);
       setError(null);
     }
+
+    let meResolved = false;
     try {
       const me = await apiFetch('/api/member/me', {
         suppressUnauthorized: true,
-        guildId: selectedGuildId,
+        signal: controller.signal,
       });
+      if (seq !== requestSeqRef.current) return;
+      meResolved = true;
       setMember(me);
+
       try {
         const data = await apiFetch('/api/member/donations/status', {
           suppressUnauthorized: true,
           guildId: selectedGuildId,
+          signal: controller.signal,
         });
+        if (seq !== requestSeqRef.current) return;
         setStatusData(data);
         setNotEnabledForGuild(false);
         setError(null);
       } catch (donErr) {
+        if (donErr?.name === 'AbortError' || seq !== requestSeqRef.current) return;
         if (donErr.status === 403 && donErr.code === 'donations_not_enabled_for_guild') {
           setStatusData(null);
           setNotEnabledForGuild(true);
           setError(null);
+        } else if (donErr.status === 403) {
+          setStatusData(null);
+          setNotEnabledForGuild(false);
+          const msg =
+            donErr.message || 'You do not have access to supporter claiming on this server.';
+          if (!silent) setError(msg);
+          else toast.error(msg);
         } else {
           throw donErr;
         }
       }
     } catch (err) {
-      if (err.status === 401 || err.status === 403) {
+      if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
+      if (err.status === 401 || (!meResolved && err.status === 403)) {
         resetSessionState();
       } else if (!silent) {
         setError(err.message || 'Could not load your supporter claim status right now.');
@@ -140,13 +173,18 @@ export default function MemberDonateClaim() {
         toast.error(err.message || 'Could not refresh your supporter status.');
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && seq === requestSeqRef.current) setLoading(false);
     }
   }, [selectedGuildId, resetSessionState, toast]);
 
   useEffect(() => {
     document.title = 'Support WLMN & Claim Supporter Role · WLM Community';
     loadAll();
+    return () => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+      }
+    };
   }, [loadAll]);
 
   const handleRequestCode = async (e) => {

@@ -365,3 +365,20 @@ pub async fn cleanup_expired_arsenal(pool: &PgPool, now: DateTime<Utc>) -> Goose
         .await?;
     Ok(res.rows_affected())
 }
+
+/// Delete expired or zero-quantity arsenal entries strictly within a single guild.
+pub async fn cleanup_expired_arsenal_for_guild(
+    pool: &PgPool,
+    guild_id: u64,
+    now: DateTime<Utc>,
+) -> GooseResult<u64> {
+    let now_iso = format_utc_iso(now);
+    let res = sqlx::query(
+        "DELETE FROM goose_arsenal WHERE guild_id = $1 AND (expires_at <= $2 OR quantity <= 0)",
+    )
+    .bind(guild_id as i64)
+    .bind(&now_iso)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   CakeIcon,
@@ -55,6 +55,29 @@ const COMMON_TIMEZONES = [
   'Pacific/Auckland',
 ];
 
+const AUTH_ERROR_MESSAGES = {
+  cancelled: 'Discord sign-in was cancelled.',
+  oauth_failed: 'Discord sign-in failed or timed out. Please try again.',
+  discord_unavailable:
+    'Discord was temporarily unavailable while verifying your account. Please try again.',
+  unauthorized: 'Could not verify your Discord account. Please try signing in again.',
+};
+
+const ALLOWED_AVATAR_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
+
+function isAllowedDiscordCdnUrl(raw) {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    return ALLOWED_AVATAR_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export default function MemberProfile() {
   const toast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -67,6 +90,24 @@ export default function MemberProfile() {
   const [optOutBusy, setOptOutBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [authErrorParam] = useState(() =>
+    new URLSearchParams(window.location.search).get('auth_error')
+  );
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef(null);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('auth_error')) {
+      params.delete('auth_error');
+      const next = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`
+      );
+    }
+  }, []);
 
   const handleSelectGuild = useCallback(
     (gid, _guild, opts = {}) => {
@@ -74,6 +115,8 @@ export default function MemberProfile() {
       if (gid) next.set('guild_id', gid);
       else next.delete('guild_id');
       setSearchParams(next, { replace: Boolean(opts.replace) });
+      setConfirmDelete(false);
+      setError(null);
     },
     [searchParams, setSearchParams]
   );
@@ -99,36 +142,66 @@ export default function MemberProfile() {
     setAvatarUrl(profile?.avatar_url || '');
   }, []);
 
+  const resetSessionState = useCallback(() => {
+    setMember(null);
+    setMeta(null);
+    setError(null);
+    setConfirmDelete(false);
+    hydrateForm(null, null);
+  }, [hydrateForm]);
+
   const loadProfile = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError(null);
+    let meResolved = false;
     try {
       const me = await apiFetch('/api/member/me', {
         suppressUnauthorized: true,
-        guildId: selectedGuildId,
+        signal: controller.signal,
       });
+      if (seq !== requestSeqRef.current) return;
+      meResolved = true;
       setMember(me);
+
       const data = await apiFetch('/api/member/profile', {
         suppressUnauthorized: true,
         guildId: selectedGuildId,
+        signal: controller.signal,
       });
+      if (seq !== requestSeqRef.current) return;
       setMeta(data);
       hydrateForm(data.profile, me);
+      setError(null);
     } catch (err) {
-      if (err.status === 401 || err.status === 403) {
-        setMember(null);
+      if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
+      if (err.status === 401 || (!meResolved && err.status === 403)) {
+        resetSessionState();
+      } else if (err.status === 403) {
         setMeta(null);
+        setError(err.message || 'You do not have access to your profile on this server.');
       } else {
         setError(err.message || 'Could not load your community profile right now.');
       }
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) setLoading(false);
     }
-  }, [selectedGuildId, hydrateForm]);
+  }, [selectedGuildId, hydrateForm, resetSessionState]);
 
   useEffect(() => {
     document.title = 'My Community Profile · WLM Community';
     loadProfile();
+    return () => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+      }
+    };
   }, [loadProfile]);
 
   const maxDayForMonth =
@@ -136,6 +209,17 @@ export default function MemberProfile() {
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (birthdayMonth && !birthdayDay) {
+      toast.error('Please pick both a birthday month and day, or clear the month.');
+      return;
+    }
+    const trimmedAvatar = avatarUrl.trim();
+    if (trimmedAvatar && !isAllowedDiscordCdnUrl(trimmedAvatar)) {
+      toast.error(
+        'Custom avatar URL must be an HTTPS link from cdn.discordapp.com or media.discordapp.net.'
+      );
+      return;
+    }
     try {
       setSaving(true);
       const res = await apiFetch('/api/member/profile', {
@@ -150,14 +234,19 @@ export default function MemberProfile() {
           timezone: timezone || null,
           birthday_month: birthdayMonth ? Number(birthdayMonth) : null,
           birthday_day: birthdayDay ? Number(birthdayDay) : null,
-          avatar_url: avatarUrl || null,
+          avatar_url: trimmedAvatar || null,
         }),
       });
       setMeta(res);
       hydrateForm(res.profile, member);
       toast.success('Saved your community profile!');
     } catch (err) {
-      toast.error(err.message);
+      if (err.status === 401) {
+        resetSessionState();
+        toast.warning('Your session expired. Please sign in with Discord again.');
+      } else {
+        toast.error(err.message || 'Could not save your profile.');
+      }
     } finally {
       setSaving(false);
     }
@@ -185,7 +274,12 @@ export default function MemberProfile() {
       }
       await loadProfile();
     } catch (err) {
-      toast.error(err.message);
+      if (err.status === 401) {
+        resetSessionState();
+        toast.warning('Your session expired. Please sign in with Discord again.');
+      } else {
+        toast.error(err.message || 'Could not update birthday preference.');
+      }
     } finally {
       setOptOutBusy(false);
     }
@@ -203,9 +297,23 @@ export default function MemberProfile() {
       setConfirmDelete(false);
       await loadProfile();
     } catch (err) {
-      toast.error(err.message);
+      if (err.status === 401) {
+        resetSessionState();
+        toast.warning('Your session expired. Please sign in with Discord again.');
+      } else {
+        toast.error(err.message || 'Could not delete your profile.');
+      }
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST', suppressUnauthorized: true });
+      resetSessionState();
+    } catch (err) {
+      toast.error(err.message || 'Could not sign out.');
     }
   };
 
@@ -254,18 +362,41 @@ export default function MemberProfile() {
         />
 
         <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
-          <div className="flex items-center gap-3.5">
-            <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
-              <IdentificationIcon className="h-7 w-7" />
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <div className="p-3 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                <IdentificationIcon className="h-7 w-7" />
+              </div>
+              <div>
+                <h1 className="text-2xl font-bold text-white">My Community Profile</h1>
+                <p className="text-sm text-gray-400">
+                  Customize how you want to be known and optionally add your birthday (month &amp; day
+                  only).
+                </p>
+              </div>
             </div>
-            <div>
-              <h1 className="text-2xl font-bold text-white">My Community Profile</h1>
-              <p className="text-sm text-gray-400">
-                Customize how you want to be known and optionally add your birthday (month &amp; day
-                only).
-              </p>
-            </div>
+            {member && (
+              <div className="flex items-center gap-3">
+                <span className="text-sm text-gray-300">
+                  Signed in as <strong className="text-white">{member.display_name || member.username}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-1.5 text-xs font-semibold text-gray-100"
+                >
+                  Sign Out
+                </button>
+              </div>
+            )}
           </div>
+
+          {authErrorParam && !member && (
+            <div className="p-3.5 rounded-xl bg-amber-900/40 border border-amber-600/60 text-amber-200 text-sm">
+              {AUTH_ERROR_MESSAGES[authErrorParam] ||
+                'Discord sign-in could not be completed. Please try again.'}
+            </div>
+          )}
 
           {loading ? (
             <div className="py-10 text-center text-sm text-gray-400">
@@ -442,6 +573,7 @@ export default function MemberProfile() {
                   <select
                     aria-label="Birthday day"
                     disabled={!birthdayMonth}
+                    required={Boolean(birthdayMonth)}
                     value={birthdayDay}
                     onChange={(e) => setBirthdayDay(e.target.value)}
                     className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white disabled:opacity-40"
@@ -484,7 +616,7 @@ export default function MemberProfile() {
                   htmlFor="prof-avatar"
                   className="block text-xs font-medium text-gray-300 mb-1.5"
                 >
-                  Custom Avatar URL (HTTPS only, optional)
+                  Custom Avatar URL (Discord CDN HTTPS only, optional)
                 </label>
                 <input
                   id="prof-avatar"
@@ -492,9 +624,13 @@ export default function MemberProfile() {
                   maxLength={500}
                   value={avatarUrl}
                   onChange={(e) => setAvatarUrl(e.target.value)}
-                  placeholder="https://..."
+                  placeholder="https://cdn.discordapp.com/avatars/..."
                   className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
                 />
+                <p className="text-[11px] text-gray-400 mt-1">
+                  Only HTTPS links hosted on <code className="text-gray-300">cdn.discordapp.com</code> or{' '}
+                  <code className="text-gray-300">media.discordapp.net</code> are accepted.
+                </p>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-700">

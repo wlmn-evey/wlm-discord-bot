@@ -4,9 +4,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use chrono::Utc;
-use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
-use serenity::{ChannelId, ChannelType, GuildId, Permissions};
 use tracing::info;
 
 use crate::api::auth::{AdminAuth, ApiError, MemberAuth, ModeratorAuth};
@@ -26,7 +24,9 @@ use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
 
 use super::entities::resolve_guild_entities;
-use super::{internal_db_error, parse_optional_snowflake};
+use super::{
+    AllowedChannelKinds, internal_db_error, parse_optional_snowflake, validate_guild_channel_strict,
+};
 
 fn map_announcement_err(context: &str, err: AnnouncementError) -> ApiError {
     match err {
@@ -51,45 +51,16 @@ async fn validate_guild_text_channel(
     channel_id: u64,
     label: &str,
 ) -> Result<(), ApiError> {
-    let Some(handle) = state.discord_handle().await else {
-        return Ok(());
-    };
-    let bot_id = handle.cache.current_user().id;
-    let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) else {
-        return Ok(());
-    };
-    let cid = ChannelId::new(channel_id);
-    let Some(ch) = guild.viewable_channels.get(&cid) else {
-        let msg = if guild.obfuscated_channels.contains_key(&cid) {
-            format!(
-                "The bot cannot view {label} (`{channel_id}`). Grant View Channel permission first."
-            )
-        } else {
-            format!("{label} (`{channel_id}`) was not found in this Discord server.")
-        };
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
-    };
-    if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "{label} (`#{}`) must be a Text or Announcement channel.",
-                ch.base.name
-            ),
-        ));
-    }
-    if let Some(bm) = guild.members.get(&bot_id) {
-        let perms = guild.user_permissions_in(ch, bm);
-        if !perms.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "The bot needs View Channel and Send Messages in `#{}` before posting there.",
-                    ch.base.name
-                ),
-            ));
-        }
-    }
+    validate_guild_channel_strict(
+        state,
+        guild_id,
+        channel_id,
+        label,
+        AllowedChannelKinds::TextOrNews,
+        true,
+        false,
+    )
+    .await?;
     Ok(())
 }
 
@@ -262,7 +233,16 @@ pub async fn update_announcement_settings(
         payload.birthday_channel_id.as_deref(),
         "Birthday announcement channel ID",
     )?;
-    if let Some(cid) = birthday_channel_id {
+    let prev = db::announcements::get_settings(&state.pool, gid)
+        .await
+        .map_err(|e| map_announcement_err("get_announcement_settings", e))?;
+    let prev_birthday_cid = prev
+        .birthday_channel_id
+        .and_then(from_db_id)
+        .map(|n| n.get());
+    if let Some(cid) = birthday_channel_id
+        && birthday_channel_id != prev_birthday_cid
+    {
         validate_guild_text_channel(&state, gid, cid, "Birthday announcement channel").await?;
     }
 
@@ -554,7 +534,7 @@ pub async fn get_my_profile(
     let birthday_opted_out =
         db::privacy::is_restricted(&state.pool, &privacy_scope, uid, "birthday_announcements")
             .await
-            .unwrap_or(false);
+            .map_err(|e| internal_db_error("check_birthday_privacy_restriction", e))?;
     let settings = db::announcements::get_settings(&state.pool, gid)
         .await
         .unwrap_or_else(|_| ProfileBirthdaySettingsRow::defaults_for(gid));
@@ -573,6 +553,13 @@ pub async fn upsert_my_profile(
     Json(payload): Json<UpsertMemberProfileRequest>,
 ) -> Result<Json<MemberProfileSelfResponse>, ApiError> {
     let gid = member.require_guild_id()?;
+    if !member.is_guild_member {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "guild_membership_required",
+            "You must be a current member of this Discord server to create or update a community profile.",
+        ));
+    }
     let uid = parse_snowflake(&member.user_id)
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?
         .get();
@@ -599,7 +586,7 @@ pub async fn upsert_my_profile(
     let birthday_opted_out =
         db::privacy::is_restricted(&state.pool, &privacy_scope, uid, "birthday_announcements")
             .await
-            .unwrap_or(false);
+            .map_err(|e| internal_db_error("check_birthday_privacy_restriction", e))?;
     let settings = db::announcements::get_settings(&state.pool, gid)
         .await
         .unwrap_or_else(|_| ProfileBirthdaySettingsRow::defaults_for(gid));
@@ -701,7 +688,7 @@ pub async fn get_admin_member_profile_detail(
     let birthday_opted_out =
         db::privacy::is_restricted(&state.pool, &privacy_scope, uid, "birthday_announcements")
             .await
-            .unwrap_or(false);
+            .map_err(|e| internal_db_error("check_birthday_privacy_restriction", e))?;
 
     Ok(Json(AdminProfileDetailResponse {
         profile,

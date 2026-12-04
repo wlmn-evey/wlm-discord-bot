@@ -173,6 +173,21 @@ async fn run_qa_escalation_sweep_for_guild(state: &AppState, guild_id: u64) -> u
     let Some(helper_ch) = cfg.helper_channel_id.and_then(from_db_id) else {
         return 0;
     };
+    if !crate::bot::verify_channel_belongs_to_guild(
+        &handle.http,
+        Some(&handle.cache),
+        guild_id,
+        helper_ch.get(),
+    )
+    .await
+    {
+        warn!(
+            guild_id,
+            channel_id = helper_ch.get(),
+            "Skipping Q&A stale escalation sweep: configured helper channel does not belong to guild"
+        );
+        return 0;
+    }
     let helper_role = cfg.helper_role_id.and_then(from_db_id);
 
     let mut escalated = 0usize;

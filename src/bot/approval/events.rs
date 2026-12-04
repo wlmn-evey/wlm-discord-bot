@@ -132,6 +132,15 @@ pub(super) async fn onboard_unapproved_member(
         );
         return OnboardOutcome::Applied;
     };
+    if !crate::bot::channel_belongs_to_guild(cache, gid, waiting_room_id) {
+        warn!(
+            guild_id = gid,
+            channel_id = waiting_room_id,
+            user_id = uid,
+            "Assigned unapproved role, but configured waiting room channel does not belong to guild"
+        );
+        return OnboardOutcome::Applied;
+    }
 
     let guild_name = cache
         .guild(member.guild_id)

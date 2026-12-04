@@ -7,10 +7,10 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
-import { pluralize } from '../../utils/format';
+import { DEFAULT_BOT_NAME, pluralize } from '../../utils/format';
 import { SETUP_STEPS, evaluateStepReadiness } from './setupSteps';
 
-function DiscordFrame({ channelName, accentColor = '#5865f2', children }) {
+function DiscordFrame({ channelName, botName = DEFAULT_BOT_NAME, botAvatarUrl = null, accentColor = '#5865f2', children }) {
   return (
     <div className="rounded-xl bg-[#313338] border border-[#1e1f22] shadow-inner overflow-hidden">
       <div className="px-3.5 py-2 bg-[#2b2d31] border-b border-[#1e1f22] flex items-center justify-between text-xs">
@@ -23,12 +23,24 @@ function DiscordFrame({ channelName, accentColor = '#5865f2', children }) {
         </span>
       </div>
       <div className="p-3.5 flex gap-3">
-        <div className="h-9 w-9 rounded-full bg-indigo-600 flex items-center justify-center text-xs font-bold text-white shrink-0">
-          WLM
-        </div>
+        {botAvatarUrl ? (
+          <img
+            src={botAvatarUrl}
+            alt={botName}
+            className="h-9 w-9 rounded-full object-cover shrink-0 border border-[#3f4147]"
+          />
+        ) : (
+          <div className="h-9 w-9 rounded-full bg-indigo-600 flex items-center justify-center shrink-0 overflow-hidden p-1.5">
+            <img
+              src="/wlmn-mark-white.png"
+              alt={botName}
+              className="h-full w-full object-contain"
+            />
+          </div>
+        )}
         <div className="flex-1 min-w-0 space-y-2">
           <div className="flex items-center gap-1.5">
-            <span className="text-sm font-semibold text-white">WLM Bot</span>
+            <span className="text-sm font-semibold text-white truncate">{botName}</span>
             <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-[#5865f2] text-white">
               APP
             </span>
@@ -46,8 +58,17 @@ function DiscordFrame({ channelName, accentColor = '#5865f2', children }) {
   );
 }
 
-function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (she/her)' }) {
+function DiscordPreviewCard({
+  activeStepId,
+  form,
+  config,
+  sampleNick = 'Alex (she/her)',
+  botName = '',
+}) {
   const guildMeta = useGuildMetadata();
+  const resolvedBotName =
+    (botName || '').trim() || guildMeta.botDisplayName || config?.bot_display_name || DEFAULT_BOT_NAME;
+  const botAvatarUrl = guildMeta.botAvatarUrl || null;
   const step = SETUP_STEPS.find((s) => s.id === activeStepId) || SETUP_STEPS[0];
   const readiness = evaluateStepReadiness(step.id, form, config, guildMeta);
 
@@ -138,9 +159,11 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
           {step.id === 'onboarding' && (
             <DiscordFrame
               channelName={channelLabel(
-                form.approval_waiting_room_channel_id || config?.approval_waiting_room_channel_id,
+                form.approval_waiting_room_channel_id ?? '',
                 'waiting-room'
               )}
+              botName={resolvedBotName}
+              botAvatarUrl={botAvatarUrl}
               accentColor="#5865f2"
             >
               <p className="text-sm font-bold text-white">
@@ -186,6 +209,8 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
           {step.id === 'welcome' && (
             <DiscordFrame
               channelName={channelLabel(form.welcome_wagon_report_channel_id, 'welcome-wagon')}
+              botName={resolvedBotName}
+              botAvatarUrl={botAvatarUrl}
               accentColor="#f59e0b"
             >
               <p className="text-sm font-bold text-white">🎓 Daily Graduation Suggestions</p>
@@ -211,6 +236,8 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
           {step.id === 'moderation' && (
             <DiscordFrame
               channelName={channelLabel(form.mod_log_channel_id, 'mod-log')}
+              botName={resolvedBotName}
+              botAvatarUrl={botAvatarUrl}
               accentColor="#f59e0b"
             >
               <p className="text-sm font-bold text-white">⚠️ Member Warned (#42)</p>
@@ -249,6 +276,8 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
                       : 'general (when calm)'
                     : 'announcements paused'
                 }
+                botName={resolvedBotName}
+                botAvatarUrl={botAvatarUrl}
                 accentColor={form.level_up_announcements ? '#6366f1' : '#6b7280'}
               >
                 {form.level_up_announcements ? (
@@ -300,6 +329,8 @@ function DiscordPreviewCard({ activeStepId, form, config, sampleNick = 'Alex (sh
                   ? channelLabel(form.sam_report_channel_id, 'channel-health-digest')
                   : 'digest-channel-not-set'
               }
+              botName={resolvedBotName}
+              botAvatarUrl={botAvatarUrl}
               accentColor="#10b981"
             >
               <p className="text-sm font-bold text-white">🛡️ Channel Health Summary</p>

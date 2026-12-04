@@ -10,6 +10,8 @@ export function xpSourceBadge(source) {
       return { label: 'Admin', classes: 'bg-purple-900/50 text-purple-200 border-purple-700/70' };
     case 'system':
       return { label: 'System', classes: 'bg-sky-900/50 text-sky-200 border-sky-700/70' };
+    case 'reset':
+      return { label: 'Reset', classes: 'bg-rose-900/50 text-rose-200 border-rose-700/70' };
     default:
       return { label: source || 'Unknown', classes: 'bg-gray-800 text-gray-300 border-gray-700' };
   }

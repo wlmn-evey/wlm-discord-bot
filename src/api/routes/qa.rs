@@ -28,7 +28,10 @@ use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
 use crate::state::AppState;
 
 use super::flags::format_staff_actor;
-use super::{ActionResultResponse, parse_optional_snowflake};
+use super::{
+    ActionResultResponse, AllowedChannelKinds, parse_optional_snowflake,
+    validate_guild_channel_strict,
+};
 
 fn map_qa_error(err: QaError) -> ApiError {
     match err {
@@ -411,6 +414,62 @@ pub async fn update_qa_settings(
         payload.default_forum_channel_id.as_deref(),
         "default_forum_channel_id",
     )?;
+
+    let prev = qa::get_settings(&state.pool, guild_id)
+        .await
+        .map_err(map_qa_error)?;
+    let prev_mod_alert = prev
+        .mod_alert_channel_id
+        .and_then(from_db_id)
+        .map(|n| n.get());
+    let prev_helper = prev.helper_channel_id.and_then(from_db_id).map(|n| n.get());
+    let prev_forum = prev
+        .default_forum_channel_id
+        .and_then(from_db_id)
+        .map(|n| n.get());
+
+    if let Some(cid) = mod_alert_channel_id
+        && mod_alert_channel_id != prev_mod_alert
+    {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Q&A moderation alert channel",
+            AllowedChannelKinds::TextOrNews,
+            false,
+            false,
+        )
+        .await?;
+    }
+    if let Some(cid) = helper_channel_id
+        && helper_channel_id != prev_helper
+    {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Q&A helper channel",
+            AllowedChannelKinds::TextOrNews,
+            false,
+            false,
+        )
+        .await?;
+    }
+    if let Some(cid) = default_forum_channel_id
+        && default_forum_channel_id != prev_forum
+    {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Default Q&A forum channel",
+            AllowedChannelKinds::ForumOnly,
+            false,
+            false,
+        )
+        .await?;
+    }
 
     let update = QaSettingsUpdate {
         enabled: payload.enabled,
@@ -1349,6 +1408,18 @@ pub async fn create_qa_category(
     let guild_id = staff.require_guild_id()?;
     let forum_channel_id =
         parse_optional_snowflake(payload.forum_channel_id.as_deref(), "forum_channel_id")?;
+    if let Some(cid) = forum_channel_id {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Category forum channel",
+            AllowedChannelKinds::ForumOnly,
+            false,
+            false,
+        )
+        .await?;
+    }
     let created = qa::create_category(
         &state.pool,
         guild_id,
@@ -1390,6 +1461,26 @@ pub async fn update_qa_category(
             "forum_channel_id",
         )?),
     };
+    if let Some(Some(cid)) = forum_channel_patch {
+        let prev_cid = qa::get_category(&state.pool, guild_id, category_id)
+            .await
+            .map_err(map_qa_error)?
+            .and_then(|c| c.forum_channel_id)
+            .and_then(from_db_id)
+            .map(|n| n.get());
+        if prev_cid != Some(cid) {
+            validate_guild_channel_strict(
+                &state,
+                guild_id,
+                cid,
+                "Category forum channel",
+                AllowedChannelKinds::ForumOnly,
+                false,
+                false,
+            )
+            .await?;
+        }
+    }
     let updated = qa::update_category(
         &state.pool,
         guild_id,

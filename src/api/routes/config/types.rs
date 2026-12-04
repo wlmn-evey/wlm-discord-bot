@@ -5,6 +5,10 @@ use super::super::default_true;
 #[derive(Debug, Serialize)]
 pub struct ConfigResponse {
     pub guild_id: Option<String>,
+    pub bot_nickname: Option<String>,
+    pub bot_display_name: String,
+    pub bot_global_name: String,
+    pub bot_can_change_nickname: bool,
     pub network_name: Option<String>,
     pub share_tomato_economy: bool,
     pub share_privacy_preferences: bool,
@@ -29,6 +33,8 @@ pub struct ConfigResponse {
     pub xp_excluded_category_ids: Vec<String>,
     pub tomato_splatted_role_id: Option<String>,
     pub tomato_splatted_role_disabled: bool,
+    pub tomato_splatted_role_enabled: bool,
+    pub tomato_chat_drops_enabled: bool,
     pub busy_mode: String,
     pub busy_exempt_channel_ids: Vec<String>,
     pub busy_exempt_category_ids: Vec<String>,
@@ -115,6 +121,10 @@ pub struct ConfigUpdateRequest {
     pub xp_excluded_category_ids: Option<Vec<String>>,
     #[serde(default)]
     pub tomato_splatted_role_id: PatchField<String>,
+    #[serde(default)]
+    pub tomato_chat_drops_enabled: Option<bool>,
+    #[serde(default)]
+    pub tomato_splatted_role_enabled: Option<bool>,
     #[serde(default)]
     pub busy_mode: Option<String>,
     #[serde(default)]

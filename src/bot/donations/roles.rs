@@ -374,22 +374,19 @@ pub async fn grant_supporter_role_across_participating_guilds(
         return 0;
     };
 
-    let guild_ids = match db::guilds::list_givebutter_participating_guild_ids(
-        &state.pool,
-        state.config.guild_id,
-    )
-    .await
-    {
-        Ok(ids) => ids,
-        Err(err) => {
-            warn!(
-                member_id,
-                error = %err,
-                "Failed to list Givebutter-participating guilds for Supporter role grant"
-            );
-            return 0;
-        }
-    };
+    let primary_gid = state.primary_guild_id().await;
+    let guild_ids =
+        match db::guilds::list_givebutter_participating_guild_ids(&state.pool, primary_gid).await {
+            Ok(ids) => ids,
+            Err(err) => {
+                warn!(
+                    member_id,
+                    error = %err,
+                    "Failed to list Givebutter-participating guilds for Supporter role grant"
+                );
+                return 0;
+            }
+        };
 
     let uid = UserId::new(member_id);
     let mut granted = 0usize;
@@ -487,22 +484,19 @@ pub async fn revoke_supporter_role_across_participating_guilds(
         return 0;
     };
 
-    let guild_ids = match db::guilds::list_givebutter_participating_guild_ids(
-        &state.pool,
-        state.config.guild_id,
-    )
-    .await
-    {
-        Ok(ids) => ids,
-        Err(err) => {
-            warn!(
-                member_id,
-                error = %err,
-                "Failed to list Givebutter-participating guilds for Supporter role revocation"
-            );
-            return 0;
-        }
-    };
+    let primary_gid = state.primary_guild_id().await;
+    let guild_ids =
+        match db::guilds::list_givebutter_participating_guild_ids(&state.pool, primary_gid).await {
+            Ok(ids) => ids,
+            Err(err) => {
+                warn!(
+                    member_id,
+                    error = %err,
+                    "Failed to list Givebutter-participating guilds for Supporter role revocation"
+                );
+                return 0;
+            }
+        };
 
     let uid = UserId::new(member_id);
     let mut revoked = 0usize;
@@ -791,6 +785,7 @@ mod tests {
             share_tomato_economy: false,
             share_privacy_preferences: false,
             share_givebutter_supporters: true,
+            bot_nickname: None,
             approval_enabled: false,
             approval_waiting_room_channel_id: None,
             approval_unapproved_role_id: None,
@@ -818,6 +813,8 @@ mod tests {
             xp_excluded_category_ids: HashSet::new(),
             tomato_splatted_role_id: None,
             tomato_splatted_role_disabled: false,
+            tomato_splatted_role_enabled: true,
+            tomato_chat_drops_enabled: true,
             busy_mode: "balanced".to_string(),
             busy_exempt_channel_ids: HashSet::new(),
             busy_exempt_category_ids: HashSet::new(),

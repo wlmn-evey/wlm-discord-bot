@@ -560,6 +560,7 @@ pub fn build_router(state: AppState) -> Router {
             "/config",
             get(routes::get_config).put(routes::update_config),
         )
+        .route("/config/bot-nickname", put(routes::update_bot_nickname))
         .route(
             "/config/test-pronoun-regex",
             post(routes::test_pronoun_regex),
@@ -700,6 +701,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/owner/networks/{id}",
             put(routes::update_owner_network).delete(routes::delete_owner_network),
+        )
+        .route(
+            "/owner/networks/{network_id}/privacy/erase/{user_id}",
+            post(routes::execute_owner_network_privacy_erasure),
         )
         .route(
             "/owner/sync-commands",
@@ -1035,7 +1040,7 @@ async fn security_headers_middleware(
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'",
+            "default-src 'self'; img-src 'self' https://cdn.discordapp.com https://media.discordapp.net data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'",
         ),
     );
     if https_mode {

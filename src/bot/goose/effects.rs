@@ -482,8 +482,17 @@ pub async fn post_chaos_action(
         vec![text(safe_v2_text(&full_text, 2_000))],
     )];
     let payload = v2_channel_message(card, mentions);
+    let rampage_guild_id = rampage.guild_id as u64;
+    let cache_opt = state.discord_handle().await.map(|h| h.cache);
 
     if let Some(tid) = watch_tid
+        && crate::bot::verify_channel_belongs_to_guild(
+            http,
+            cache_opt.as_deref(),
+            rampage_guild_id,
+            tid.get(),
+        )
+        .await
         && tid
             .widen()
             .send_message(http, payload.clone())
@@ -493,6 +502,13 @@ pub async fn post_chaos_action(
         return;
     }
     if let Some(cid) = parent_cid
+        && crate::bot::verify_channel_belongs_to_guild(
+            http,
+            cache_opt.as_deref(),
+            rampage_guild_id,
+            cid.get(),
+        )
+        .await
         && let Err(err) = cid.widen().send_message(http, payload).await
     {
         warn!(
@@ -556,6 +572,24 @@ pub async fn post_gazette(
         );
         return;
     };
+    let rampage_guild_id = data.rampage.guild_id as u64;
+    let cache_opt = state.discord_handle().await.map(|h| h.cache);
+    if !crate::bot::verify_channel_belongs_to_guild(
+        http,
+        cache_opt.as_deref(),
+        rampage_guild_id,
+        cid_u64,
+    )
+    .await
+    {
+        warn!(
+            guild_id = rampage_guild_id,
+            rampage_id = data.rampage.id,
+            channel_id = cid_u64,
+            "Refusing to post Goose Gazette to channel outside guild"
+        );
+        return;
+    }
 
     let expiry = ammo_expiry_hours.max(1);
     let body = render_goose_gazette_markdown_with_expiry(data, expiry);
@@ -597,7 +631,15 @@ pub async fn post_gazette(
         }
     }
 
-    if let Some(tid_nz) = data.rampage.watch_thread_id.and_then(from_db_id) {
+    if let Some(tid_nz) = data.rampage.watch_thread_id.and_then(from_db_id)
+        && crate::bot::verify_channel_belongs_to_guild(
+            http,
+            cache_opt.as_deref(),
+            rampage_guild_id,
+            tid_nz.get(),
+        )
+        .await
+    {
         let closing = format!(
             "📰 **{}** has waddled off into the sunset! Check <#{cid_u64}> for **The Goose Gazette**.",
             data.rampage.goose_name

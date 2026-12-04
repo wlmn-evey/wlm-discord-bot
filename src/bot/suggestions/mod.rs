@@ -94,11 +94,21 @@ pub fn resolve_staff_author_label(
 
 async fn ensure_forum_status_tag(
     http: &serenity::Http,
+    guild_id: u64,
     forum_cid: ChannelId,
     status: &str,
 ) -> Option<Vec<ForumTagId>> {
     let channel = forum_cid.widen().to_channel(http, None).await.ok()?;
     let guild_ch = channel.guild()?;
+    if guild_ch.base.guild_id.get() != guild_id {
+        warn!(
+            guild_id,
+            channel_guild_id = guild_ch.base.guild_id.get(),
+            channel_id = forum_cid.get(),
+            "Configured Suggestion Box Forum channel belongs to a different guild"
+        );
+        return None;
+    }
     if guild_ch.base.kind != ChannelType::Forum {
         return None;
     }
@@ -200,6 +210,15 @@ pub async fn sync_suggestion_board_post_with_status(
         suggestion.board_channel_id.and_then(from_db_id),
         suggestion.board_message_id.and_then(from_db_id),
     ) {
+        if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_nz.get()).await {
+            warn!(
+                guild_id,
+                suggestion_id = suggestion.id,
+                channel_id = ch_nz.get(),
+                "Refusing to sync Suggestion Box board post in channel outside guild"
+            );
+            return (Some(suggestion), false);
+        }
         let is_forum_post = suggestion
             .board_thread_id
             .and_then(from_db_id)
@@ -207,6 +226,17 @@ pub async fn sync_suggestion_board_post_with_status(
 
         let mut synced = true;
         if is_forum_post {
+            if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, msg_nz.get())
+                .await
+            {
+                warn!(
+                    guild_id,
+                    suggestion_id = suggestion.id,
+                    thread_id = msg_nz.get(),
+                    "Refusing to sync Suggestion Box Forum thread outside guild"
+                );
+                return (Some(suggestion), false);
+            }
             let tid = ThreadId::new(msg_nz.get());
             let _ = EditThread::new()
                 .archived(false)
@@ -236,8 +266,13 @@ pub async fn sync_suggestion_board_post_with_status(
             }
 
             let mut edit_thread = EditThread::new();
-            if let Some(tags) =
-                ensure_forum_status_tag(http, ChannelId::new(ch_nz.get()), &suggestion.status).await
+            if let Some(tags) = ensure_forum_status_tag(
+                http,
+                guild_id,
+                ChannelId::new(ch_nz.get()),
+                &suggestion.status,
+            )
+            .await
             {
                 edit_thread = edit_thread.applied_tags(tags);
             }
@@ -300,6 +335,15 @@ pub async fn sync_suggestion_board_post_with_status(
     else {
         return (Some(suggestion), false);
     };
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, board_cid.get()).await {
+        warn!(
+            guild_id,
+            suggestion_id = suggestion.id,
+            channel_id = board_cid.get(),
+            "Refusing to publish suggestion to board channel outside guild"
+        );
+        return (Some(suggestion), false);
+    }
 
     let is_forum = match cache.and_then(|c| {
         c.guild(GuildId::new(guild_id)).and_then(|g| {
@@ -315,12 +359,14 @@ pub async fn sync_suggestion_board_post_with_status(
             .await
             .ok()
             .and_then(|ch| ch.guild())
-            .is_some_and(|g| g.base.kind == ChannelType::Forum),
+            .is_some_and(|g| {
+                g.base.guild_id.get() == guild_id && g.base.kind == ChannelType::Forum
+            }),
     };
 
     let mut published = false;
     if is_forum {
-        let tags = ensure_forum_status_tag(http, board_cid, &suggestion.status)
+        let tags = ensure_forum_status_tag(http, guild_id, board_cid, &suggestion.status)
             .await
             .unwrap_or_default();
         let raw_name = format!("#{} — {}", suggestion.id, suggestion.title.trim());
@@ -497,6 +543,15 @@ pub async fn post_suggestion_mod_alert(
     let Some(ch_raw) = cfg.mod_alert_channel_id.and_then(from_db_id) else {
         return;
     };
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_raw.get()).await {
+        warn!(
+            guild_id,
+            suggestion_id = suggestion.id,
+            channel_id = ch_raw.get(),
+            "Refusing to post Suggestion Box mod alert to channel outside guild"
+        );
+        return;
+    }
 
     let author_label = resolve_staff_author_label(cache, guild_id, suggestion.author_id);
     let components = cards::build_mod_alert_card(suggestion, &author_label);
@@ -541,6 +596,15 @@ pub async fn sync_suggestion_mod_alert(
     ) else {
         return;
     };
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_raw.get()).await {
+        warn!(
+            guild_id,
+            suggestion_id = suggestion.id,
+            channel_id = ch_raw.get(),
+            "Refusing to sync Suggestion Box mod alert in channel outside guild"
+        );
+        return;
+    }
     let author_label = resolve_staff_author_label(cache, guild_id, suggestion.author_id);
     let board_url = suggestion_board_url(guild_id, suggestion);
     let components = cards::build_mod_alert_resolved_card(

@@ -371,14 +371,58 @@ async fn execute_red_flag(
         }
     }
 
-    let alert_channel = gcfg
+    let alert_channel = match gcfg
         .flag_alert_channel_id
         .and_then(std::num::NonZeroU64::new)
-        .map(|nz| ChannelId::new(nz.get()));
-    let mod_log_channel = gcfg
+        .map(|nz| ChannelId::new(nz.get()))
+    {
+        Some(ch)
+            if crate::bot::verify_channel_belongs_to_guild(
+                ctx.http(),
+                Some(ctx.cache()),
+                guild_id.get(),
+                ch.get(),
+            )
+            .await =>
+        {
+            Some(ch)
+        }
+        Some(ch) => {
+            warn!(
+                guild_id = guild_id.get(),
+                channel_id = ch.get(),
+                "Ignoring flag alert channel outside guild"
+            );
+            None
+        }
+        None => None,
+    };
+    let mod_log_channel = match gcfg
         .mod_log_channel_id
         .and_then(std::num::NonZeroU64::new)
-        .map(|nz| ChannelId::new(nz.get()));
+        .map(|nz| ChannelId::new(nz.get()))
+    {
+        Some(ch)
+            if crate::bot::verify_channel_belongs_to_guild(
+                ctx.http(),
+                Some(ctx.cache()),
+                guild_id.get(),
+                ch.get(),
+            )
+            .await =>
+        {
+            Some(ch)
+        }
+        Some(ch) => {
+            warn!(
+                guild_id = guild_id.get(),
+                channel_id = ch.get(),
+                "Ignoring mod-log channel outside guild for red flag alert"
+            );
+            None
+        }
+        None => None,
+    };
 
     let mod_roles: Vec<RoleId> = gcfg
         .flag_moderator_role_ids

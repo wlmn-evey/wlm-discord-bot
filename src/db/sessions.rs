@@ -438,6 +438,70 @@ pub async fn prune_stale_sessions(pool: &PgPool) -> sqlx::Result<u64> {
     Ok(res.rows_affected())
 }
 
+/// Guild-scoped stale session cleanup for Guild Admin retention runs: removes expired/revoked
+/// `session_guild_access` and `session_guild_revocations` rows for `guild_id`, then deletes any
+/// orphaned stale `sessions` rows from that batch without returning cross-guild telemetry counts.
+pub async fn prune_stale_sessions_for_guild(pool: &PgPool, guild_id: u64) -> sqlx::Result<u64> {
+    let now_str = format_utc_iso(Utc::now());
+    let mut tx = pool.begin().await?;
+
+    let removed_access: Vec<(String,)> = sqlx::query_as(
+        r#"
+        DELETE FROM session_guild_access g
+        USING sessions s
+        WHERE g.session_id = s.id
+          AND g.guild_id = $1
+          AND (s.revoked_at IS NOT NULL OR s.expires_at <= $2)
+        RETURNING g.session_id
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&now_str)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let removed_revs: Vec<(String,)> = sqlx::query_as(
+        r#"
+        DELETE FROM session_guild_revocations r
+        USING sessions s
+        WHERE r.session_id = s.id
+          AND r.guild_id = $1
+          AND (s.revoked_at IS NOT NULL OR s.expires_at <= $2)
+        RETURNING r.session_id
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&now_str)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut candidate_ids: Vec<String> = removed_access
+        .iter()
+        .chain(removed_revs.iter())
+        .map(|(id,)| id.clone())
+        .collect();
+    candidate_ids.sort();
+    candidate_ids.dedup();
+
+    if !candidate_ids.is_empty() {
+        sqlx::query(
+            r#"
+            DELETE FROM sessions s
+            WHERE s.id = ANY($1)
+              AND (s.revoked_at IS NOT NULL OR s.expires_at <= $2)
+              AND NOT EXISTS (SELECT 1 FROM session_guild_access g WHERE g.session_id = s.id)
+            "#,
+        )
+        .bind(&candidate_ids)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(candidate_ids.len() as u64)
+}
+
 /// Persist the lightweight snapshot of guilds the user can manage/invite the bot into (from OAuth login).
 pub async fn set_session_manageable_guilds_json(
     pool: &PgPool,
@@ -606,6 +670,60 @@ pub async fn list_session_guild_access(
     .await
 }
 
+/// Check whether a specific session (by stored hashed `session_id`) has been durably force-revoked
+/// for `guild_id`. Callers must check this BEFORE hydrating live Discord roles so stolen or
+/// admin-revoked cookies cannot silently re-acquire capabilities for that guild.
+pub async fn is_session_revoked_for_guild(
+    pool: &PgPool,
+    hashed_session_id: &str,
+    guild_id: u64,
+) -> sqlx::Result<bool> {
+    let found: Option<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT 1::bigint
+        FROM session_guild_revocations
+        WHERE session_id = $1 AND guild_id = $2
+        LIMIT 1
+        "#,
+    )
+    .bind(hashed_session_id)
+    .bind(guild_id as i64)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Durably record a per-guild revocation for a single session (by stored hashed `session_id`)
+/// and delete its `session_guild_access` row for `guild_id`.
+pub async fn record_session_guild_revocation(
+    pool: &PgPool,
+    hashed_session_id: &str,
+    guild_id: u64,
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT INTO session_guild_revocations (session_id, guild_id, revoked_at)
+        VALUES ($1, $2, utc_now_iso())
+        ON CONFLICT (session_id, guild_id) DO UPDATE SET
+            revoked_at = utc_now_iso()
+        "#,
+    )
+    .bind(hashed_session_id)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM session_guild_access WHERE session_id = $1 AND guild_id = $2")
+        .bind(hashed_session_id)
+        .bind(guild_id as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
 /// List active staff sessions that have access to a specific guild (for Guild Admin session management).
 pub async fn list_guild_active_sessions(
     pool: &PgPool,
@@ -639,6 +757,10 @@ pub async fn list_guild_active_sessions(
             ON g.session_id = s.id AND g.guild_id = $1
         WHERE s.revoked_at IS NULL
           AND s.expires_at > $2
+          AND NOT EXISTS (
+              SELECT 1 FROM session_guild_revocations r
+              WHERE r.session_id = s.id AND r.guild_id = $1
+          )
           AND (
               (g.session_id IS NOT NULL AND (g.is_admin OR g.is_moderator OR g.is_welcome_wagon))
               OR (
@@ -682,8 +804,13 @@ pub async fn list_guild_active_sessions(
     Ok(out)
 }
 
-/// Revoke a user's staff access to `guild_id`; also revokes their session row entirely if
-/// they have no remaining staff access on any other guild.
+/// Durably revoke a user's access to `guild_id` across all currently active sessions:
+/// - Writes rows to `session_guild_revocations` so live Discord role checks cannot re-hydrate
+///   `guild_id` capabilities on an existing cookie (forcing fresh login).
+/// - Deletes `session_guild_access` rows for `guild_id`.
+/// - Revokes the underlying `sessions` row ONLY if it was a staff session with zero remaining
+///   staff grants on any other guild (or a legacy primary-guild staff session with no guild grants),
+///   never killing unrelated member sessions or other guilds' sessions.
 pub async fn revoke_guild_user_sessions(
     pool: &PgPool,
     guild_id: u64,
@@ -691,6 +818,23 @@ pub async fn revoke_guild_user_sessions(
     user_id: u64,
 ) -> sqlx::Result<u64> {
     let mut tx = pool.begin().await?;
+
+    let recorded_revocations = sqlx::query(
+        r#"
+        INSERT INTO session_guild_revocations (session_id, guild_id, revoked_at)
+        SELECT s.id, $1, utc_now_iso()
+        FROM sessions s
+        WHERE s.user_id = $2
+          AND s.revoked_at IS NULL
+        ON CONFLICT (session_id, guild_id) DO UPDATE SET
+            revoked_at = utc_now_iso()
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
 
     let removed_access = sqlx::query(
         r#"
@@ -705,27 +849,29 @@ pub async fn revoke_guild_user_sessions(
     .await?
     .rows_affected();
 
-    // Revoke any legacy sessions (no session_guild_access rows) if this is the primary guild,
-    // or any staff session that now has zero remaining guild staff grants.
+    // Revoke underlying `sessions` rows ONLY for:
+    //  - Legacy primary-guild staff sessions (no `session_guild_access` rows AND elevated staff flags)
+    //  - Staff sessions that just lost `guild_id` access and have zero remaining staff grants elsewhere.
     let revoked_sessions = sqlx::query(
         r#"
         UPDATE sessions s
         SET revoked_at = utc_now_iso()
         WHERE s.user_id = $1
           AND s.revoked_at IS NULL
+          AND s.session_scope = 'staff'
           AND (
               (
                   $2 = TRUE
+                  AND (s.is_admin OR s.is_moderator OR s.is_welcome_wagon)
                   AND NOT EXISTS (SELECT 1 FROM session_guild_access g WHERE g.session_id = s.id)
               )
               OR (
-                  s.session_scope = 'staff'
+                  $3 > 0
                   AND NOT EXISTS (
                       SELECT 1 FROM session_guild_access g
                       WHERE g.session_id = s.id
                         AND (g.is_admin OR g.is_moderator OR g.is_welcome_wagon)
                   )
-                  AND $3 > 0
               )
           )
         "#,
@@ -738,5 +884,7 @@ pub async fn revoke_guild_user_sessions(
     .rows_affected();
 
     tx.commit().await?;
-    Ok(removed_access.max(revoked_sessions))
+    Ok(removed_access
+        .max(revoked_sessions)
+        .max(recorded_revocations))
 }

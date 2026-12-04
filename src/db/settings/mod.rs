@@ -8,14 +8,16 @@ use sqlx::PgPool;
 use crate::serde_snowflake;
 
 pub use mutations::{
-    SamExclusionMutation, SamExclusionTarget, mutate_sam_exclusion, mutate_xp_exclusion,
-    set_tomato_splatted_role_id, update_level_up_settings, update_sam_digest_settings,
+    SamExclusionMutation, SamExclusionTarget, list_bot_nicknames, mutate_sam_exclusion,
+    mutate_xp_exclusion, set_bot_nickname, set_tomato_splatted_role_id, update_level_up_settings,
+    update_sam_digest_settings,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow)]
 pub struct GuildSettingsRow {
     #[serde(serialize_with = "serde_snowflake::serialize_i64")]
     pub guild_id: i64,
+    pub bot_nickname: Option<String>,
     pub approval_enabled: bool,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub approval_waiting_room_channel_id: Option<i64>,
@@ -54,6 +56,8 @@ pub struct GuildSettingsRow {
     pub xp_excluded_category_ids: Option<String>,
     #[serde(serialize_with = "serde_snowflake::serialize_opt_i64")]
     pub tomato_splatted_role_id: Option<i64>,
+    pub tomato_chat_drops_enabled: bool,
+    pub tomato_splatted_role_enabled: bool,
     pub busy_mode: String,
     pub busy_exempt_channel_ids: Option<String>,
     pub busy_exempt_category_ids: Option<String>,
@@ -177,6 +181,8 @@ pub struct UpdateGuildSettings {
     pub xp_excluded_channel_ids: Option<Vec<String>>,
     pub xp_excluded_category_ids: Option<Vec<String>>,
     pub tomato_splatted_role_id: Option<u64>,
+    pub tomato_chat_drops_enabled: Option<bool>,
+    pub tomato_splatted_role_enabled: Option<bool>,
     pub busy_mode: Option<String>,
     pub busy_exempt_channel_ids: Option<Vec<String>>,
     pub busy_exempt_category_ids: Option<Vec<String>>,
@@ -209,6 +215,7 @@ pub async fn get_guild_settings(
         r#"
         SELECT
             guild_id,
+            bot_nickname,
             COALESCE(approval_enabled, FALSE) AS approval_enabled,
             approval_waiting_room_channel_id,
             approval_unapproved_role_id,
@@ -235,6 +242,8 @@ pub async fn get_guild_settings(
             xp_excluded_channel_ids,
             xp_excluded_category_ids,
             tomato_splatted_role_id,
+            COALESCE(tomato_chat_drops_enabled, FALSE) AS tomato_chat_drops_enabled,
+            COALESCE(tomato_splatted_role_enabled, FALSE) AS tomato_splatted_role_enabled,
             COALESCE(busy_mode, 'balanced') AS busy_mode,
             busy_exempt_channel_ids,
             busy_exempt_category_ids,
@@ -295,12 +304,25 @@ pub async fn upsert_guild_settings(
         .as_deref()
         .map(|s| normalize_busy_mode(Some(s)));
     let cleared_json = serde_json::to_string(&update.cleared_fields).ok();
+    let splatted_role_enabled_patch = update.tomato_splatted_role_enabled.or_else(|| {
+        if update
+            .cleared_fields
+            .iter()
+            .any(|f| f == "tomato_splatted_role_id")
+        {
+            Some(false)
+        } else if update.tomato_splatted_role_id.is_some() {
+            Some(true)
+        } else {
+            None
+        }
+    });
 
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
-        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
-        VALUES ($1, TRUE, utc_now_iso())
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
         ON CONFLICT (guild_id) DO NOTHING
         "#,
     )
@@ -345,6 +367,8 @@ pub async fn upsert_guild_settings(
             xp_excluded_channel_ids = COALESCE($16, guild_settings.xp_excluded_channel_ids),
             xp_excluded_category_ids = COALESCE($17, guild_settings.xp_excluded_category_ids),
             tomato_splatted_role_id = $18,
+            tomato_chat_drops_enabled = COALESCE($32, guild_settings.tomato_chat_drops_enabled),
+            tomato_splatted_role_enabled = COALESCE($33, guild_settings.tomato_splatted_role_enabled),
             busy_mode = COALESCE($19, guild_settings.busy_mode),
             busy_exempt_channel_ids = COALESCE($20, guild_settings.busy_exempt_channel_ids),
             busy_exempt_category_ids = COALESCE($21, guild_settings.busy_exempt_category_ids),
@@ -384,6 +408,8 @@ pub async fn upsert_guild_settings(
     .bind(update.welcome_new_in_town_role_id.map(|id| id as i64))
     .bind(&flag_mod_roles)
     .bind(&flag_notify_users)
+    .bind(update.tomato_chat_drops_enabled)
+    .bind(splatted_role_enabled_patch)
     .execute(&mut *tx)
     .await?;
 

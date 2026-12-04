@@ -125,6 +125,22 @@ pub async fn send_mod_log_v2(
     card: ModLogCard,
 ) -> Option<(ChannelId, MessageId)> {
     let ch_id = resolve_mod_log_channel(state, guild_id).await?;
+    let cache = state.discord_handle().await.map(|h| h.cache);
+    if !crate::bot::verify_channel_belongs_to_guild(
+        http,
+        cache.as_deref(),
+        guild_id.get(),
+        ch_id.get(),
+    )
+    .await
+    {
+        warn!(
+            guild_id = guild_id.get(),
+            channel_id = ch_id.get(),
+            "Refusing to post V2 mod log card to channel outside guild"
+        );
+        return None;
+    }
     let msg = v2_channel_message(card.into_components(), CreateAllowedMentions::new());
     match ch_id.widen().send_message(http, msg).await {
         Ok(sent) => Some((ch_id, sent.id)),

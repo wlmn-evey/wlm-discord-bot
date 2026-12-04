@@ -18,9 +18,34 @@ function roleHexColor(intColor) {
   return `#${Number(intColor).toString(16).padStart(6, '0')}`;
 }
 
+const XP_INTEGER_FIELDS = [
+  { key: 'message_xp_min', label: 'Message Min XP', min: 0, max: 1000 },
+  { key: 'message_xp_max', label: 'Message Max XP', min: 0, max: 1000 },
+  { key: 'message_cooldown_seconds', label: 'Message Cooldown (sec)', min: 5, max: 3600 },
+  { key: 'message_min_length', label: 'Message Min Chars', min: 0, max: 500 },
+  { key: 'message_daily_cap', label: 'Message Daily Cap', min: 0, max: 100000 },
+  { key: 'voice_xp_per_interval', label: 'Voice XP / Interval', min: 0, max: 1000 },
+  { key: 'voice_interval_minutes', label: 'Voice Interval (min)', min: 1, max: 60 },
+  { key: 'voice_daily_cap', label: 'Voice Daily Cap', min: 0, max: 100000 },
+  { key: 'voice_min_channel_members', label: 'Min Non-Bot Members in Voice', min: 1, max: 50 },
+  { key: 'reaction_xp_min', label: 'Reaction Min XP', min: 0, max: 500 },
+  { key: 'reaction_xp_max', label: 'Reaction Max XP', min: 0, max: 500 },
+  { key: 'reaction_cooldown_seconds', label: 'Reaction Cooldown (sec)', min: 5, max: 3600 },
+  { key: 'reaction_daily_cap', label: 'Reaction Daily Cap', min: 0, max: 100000 },
+  { key: 'admin_daily_award_cap', label: 'Admin Daily Award Cap', min: 100, max: 1000000 },
+];
+
+function arraysEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   const toast = useToast();
-  const { roles } = useGuildMetadata();
+  const { roles, channels, categories, getChannel, botConnected } = useGuildMetadata();
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -31,6 +56,13 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   const [excludedRoles, setExcludedRoles] = useState([]);
   const [roleToExclude, setRoleToExclude] = useState('');
   const [multipliers, setMultipliers] = useState([]);
+
+  // Channel & category XP exclusions (backed by GET/PUT /api/config)
+  const [configSnapshot, setConfigSnapshot] = useState(null);
+  const [xpExcludedChannels, setXpExcludedChannels] = useState([]);
+  const [xpExcludedCategories, setXpExcludedCategories] = useState([]);
+  const [channelToExclude, setChannelToExclude] = useState('');
+  const [categoryToExclude, setCategoryToExclude] = useState('');
 
   // Multiplier form state
   const [multRoleId, setMultRoleId] = useState('');
@@ -48,10 +80,16 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiFetch('/api/xp/settings');
+      const [res, cfg] = await Promise.all([
+        apiFetch('/api/xp/settings'),
+        apiFetch('/api/config'),
+      ]);
       setForm(res.settings);
       setExcludedRoles(res.excluded_role_ids || []);
       setMultipliers(res.multipliers || []);
+      setConfigSnapshot(cfg);
+      setXpExcludedChannels(cfg.xp_excluded_channel_ids || []);
+      setXpExcludedCategories(cfg.xp_excluded_category_ids || []);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -76,6 +114,11 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
     [roles]
   );
 
+  const selectableChannels = useMemo(
+    () => (channels || []).filter((c) => c.kind !== 'category'),
+    [channels]
+  );
+
   const updateField = (key, val) => {
     setForm((prev) => ({ ...prev, [key]: val }));
   };
@@ -83,26 +126,53 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   const handleSaveSettings = async (e) => {
     e.preventDefault();
     if (!form) return;
+
+    const parsed = {};
+    for (const field of XP_INTEGER_FIELDS) {
+      const raw = form[field.key];
+      if (raw === '' || raw === null || raw === undefined || String(raw).trim() === '') {
+        toast.error(`${field.label} cannot be blank.`);
+        return;
+      }
+      const num = Number(raw);
+      if (!Number.isInteger(num) || num < field.min || num > field.max) {
+        toast.error(
+          `${field.label} must be a whole number between ${formatNumber(field.min)} and ${formatNumber(field.max)}.`
+        );
+        return;
+      }
+      parsed[field.key] = num;
+    }
+
+    if (parsed.message_xp_min > parsed.message_xp_max) {
+      toast.error('Message Min XP cannot be greater than Message Max XP.');
+      return;
+    }
+    if (parsed.reaction_xp_min > parsed.reaction_xp_max) {
+      toast.error('Reaction Min XP cannot be greater than Reaction Max XP.');
+      return;
+    }
+
     try {
       setSaving(true);
       const payload = {
         message_xp_enabled: Boolean(form.message_xp_enabled),
-        message_xp_min: Number(form.message_xp_min),
-        message_xp_max: Number(form.message_xp_max),
-        message_cooldown_seconds: Number(form.message_cooldown_seconds),
-        message_min_length: Number(form.message_min_length),
-        message_daily_cap: Number(form.message_daily_cap),
+        message_xp_min: parsed.message_xp_min,
+        message_xp_max: parsed.message_xp_max,
+        message_cooldown_seconds: parsed.message_cooldown_seconds,
+        message_min_length: parsed.message_min_length,
+        message_daily_cap: parsed.message_daily_cap,
         voice_xp_enabled: Boolean(form.voice_xp_enabled),
-        voice_xp_per_interval: Number(form.voice_xp_per_interval),
-        voice_interval_minutes: Number(form.voice_interval_minutes),
-        voice_daily_cap: Number(form.voice_daily_cap),
-        voice_min_channel_members: Number(form.voice_min_channel_members),
+        voice_xp_per_interval: parsed.voice_xp_per_interval,
+        voice_interval_minutes: parsed.voice_interval_minutes,
+        voice_daily_cap: parsed.voice_daily_cap,
+        voice_min_channel_members: parsed.voice_min_channel_members,
         reaction_xp_enabled: Boolean(form.reaction_xp_enabled),
-        reaction_xp_min: Number(form.reaction_xp_min),
-        reaction_xp_max: Number(form.reaction_xp_max),
-        reaction_cooldown_seconds: Number(form.reaction_cooldown_seconds),
-        reaction_daily_cap: Number(form.reaction_daily_cap),
-        admin_daily_award_cap: Number(form.admin_daily_award_cap),
+        reaction_xp_min: parsed.reaction_xp_min,
+        reaction_xp_max: parsed.reaction_xp_max,
+        reaction_cooldown_seconds: parsed.reaction_cooldown_seconds,
+        reaction_daily_cap: parsed.reaction_daily_cap,
+        admin_daily_award_cap: parsed.admin_daily_award_cap,
         excluded_role_ids: excludedRoles,
       };
       const res = await apiFetch('/api/xp/settings', {
@@ -112,6 +182,29 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
       setForm(res.settings);
       setExcludedRoles(res.excluded_role_ids || []);
       setMultipliers(res.multipliers || []);
+
+      const prevCh = configSnapshot?.xp_excluded_channel_ids || [];
+      const prevCat = configSnapshot?.xp_excluded_category_ids || [];
+      const exclusionsChanged =
+        !arraysEqual(xpExcludedChannels, prevCh) ||
+        !arraysEqual(xpExcludedCategories, prevCat);
+
+      if (exclusionsChanged && configSnapshot) {
+        const updatedCfg = await apiFetch('/api/config', {
+          method: 'PUT',
+          body: JSON.stringify({
+            welcome_graduation_threshold: Number(configSnapshot.welcome_graduation_threshold ?? 50),
+            pronoun_regex: configSnapshot.pronoun_regex ?? '',
+            level_up_announcements: Boolean(configSnapshot.level_up_announcements),
+            xp_excluded_channel_ids: xpExcludedChannels,
+            xp_excluded_category_ids: xpExcludedCategories,
+          }),
+        });
+        setConfigSnapshot(updatedCfg);
+        setXpExcludedChannels(updatedCfg.xp_excluded_channel_ids || []);
+        setXpExcludedCategories(updatedCfg.xp_excluded_category_ids || []);
+      }
+
       toast.success('XP engine settings saved.');
     } catch (err) {
       toast.error(err.message);
@@ -130,19 +223,52 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
     setExcludedRoles((prev) => prev.filter((id) => id !== rid));
   };
 
+  const handleAddExcludedChannel = () => {
+    if (!channelToExclude || xpExcludedChannels.includes(channelToExclude)) return;
+    setXpExcludedChannels((prev) => [...prev, channelToExclude]);
+    setChannelToExclude('');
+  };
+
+  const handleRemoveExcludedChannel = (cid) => {
+    setXpExcludedChannels((prev) => prev.filter((id) => id !== cid));
+  };
+
+  const handleAddExcludedCategory = () => {
+    if (!categoryToExclude || xpExcludedCategories.includes(categoryToExclude)) return;
+    setXpExcludedCategories((prev) => [...prev, categoryToExclude]);
+    setCategoryToExclude('');
+  };
+
+  const handleRemoveExcludedCategory = (cid) => {
+    setXpExcludedCategories((prev) => prev.filter((id) => id !== cid));
+  };
+
   const handleUpsertMultiplier = async (e) => {
     e.preventDefault();
     if (!multRoleId) return;
+    const multNum = Number(multValue);
+    if (multValue === '' || !Number.isFinite(multNum) || multNum < 0.1 || multNum > 10.0) {
+      toast.error('Multiplier must be a number between 0.1 and 10.0.');
+      return;
+    }
     try {
       setMultBusy(true);
-      await apiFetch(`/api/xp/multipliers/${encodeURIComponent(multRoleId)}`, {
+      const saved = await apiFetch(`/api/xp/multipliers/${encodeURIComponent(multRoleId)}`, {
         method: 'PUT',
-        body: JSON.stringify({ multiplier: Number(multValue) }),
+        body: JSON.stringify({ multiplier: multNum }),
+      });
+      setMultipliers((prev) => {
+        const idx = prev.findIndex((m) => m.role_id === saved.role_id);
+        const next = idx >= 0 ? prev.map((m, i) => (i === idx ? saved : m)) : [...prev, saved];
+        return next.sort(
+          (a, b) =>
+            Number(b.multiplier) - Number(a.multiplier) ||
+            String(a.role_name || '').localeCompare(String(b.role_name || ''))
+        );
       });
       toast.success('Role XP multiplier saved.');
       setMultRoleId('');
       setMultValue('1.5');
-      await loadSettings();
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -156,8 +282,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
       await apiFetch(`/api/xp/multipliers/${encodeURIComponent(rid)}`, {
         method: 'DELETE',
       });
+      setMultipliers((prev) => prev.filter((m) => m.role_id !== rid));
       toast.success(`Removed XP multiplier for ${roleName}.`);
-      await loadSettings();
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -251,6 +377,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">Min XP</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={0}
                   max={1000}
                   value={form.message_xp_min}
@@ -262,6 +390,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">Max XP</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={0}
                   max={1000}
                   value={form.message_xp_max}
@@ -273,6 +403,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">Cooldown (sec)</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={5}
                   max={3600}
                   value={form.message_cooldown_seconds}
@@ -284,6 +416,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">Min Chars</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={0}
                   max={500}
                   value={form.message_min_length}
@@ -295,6 +429,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">UTC Daily Cap (0 = unlimited)</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={0}
                   max={100000}
                   value={form.message_daily_cap}
@@ -324,6 +460,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">XP / Interval</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={0}
                   max={1000}
                   value={form.voice_xp_per_interval}
@@ -335,6 +473,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">Interval (min)</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={1}
                   max={60}
                   value={form.voice_interval_minutes}
@@ -346,6 +486,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">Min Non-Bot Members in Channel</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={1}
                   max={50}
                   value={form.voice_min_channel_members}
@@ -357,6 +499,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">UTC Daily Cap (0 = unlimited)</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={0}
                   max={100000}
                   value={form.voice_daily_cap}
@@ -389,6 +533,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">Min XP</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={0}
                   max={500}
                   value={form.reaction_xp_min}
@@ -400,6 +546,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">Max XP</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={0}
                   max={500}
                   value={form.reaction_xp_max}
@@ -411,6 +559,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">Cooldown (sec)</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={5}
                   max={3600}
                   value={form.reaction_cooldown_seconds}
@@ -422,6 +572,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-400">UTC Daily Cap (0 = unlimited)</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={0}
                   max={100000}
                   value={form.reaction_daily_cap}
@@ -436,8 +588,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
           </section>
         </div>
 
-        {/* Admin Safety Cap & Excluded Roles */}
-        <section className="rounded-xl bg-gray-800 border border-gray-700 p-5 space-y-4">
+        {/* Admin Safety Cap & Passive XP Exclusions */}
+        <section className="rounded-xl bg-gray-800 border border-gray-700 p-5 space-y-5">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             <div className="space-y-2">
               <h3 className="text-sm font-semibold text-white">🛡️ Admin Daily Award Guardrail</h3>
@@ -448,6 +600,8 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 <span className="text-gray-300">Max Admin Award XP / Member / UTC Day</span>
                 <input
                   type="number"
+                  required
+                  step="1"
                   min={100}
                   max={1000000}
                   value={form.admin_daily_award_cap}
@@ -513,9 +667,138 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
             </div>
           </div>
 
-          <div className="pt-2 border-t border-gray-700 flex items-center justify-between gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-4 border-t border-gray-700/80">
+            <div className="space-y-2">
+              <h3 className="text-sm font-semibold text-white">🔇 Excluded Channels (No Passive XP)</h3>
+              <p className="text-xs text-gray-400">
+                Messages, voice sessions, and reactions in these channels will not grant XP.
+              </p>
+              <div className="flex gap-2">
+                <select
+                  value={channelToExclude}
+                  onChange={(e) => setChannelToExclude(e.target.value)}
+                  aria-label="Select channel to exclude from passive XP"
+                  className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-xs text-white"
+                >
+                  <option value="">Choose a channel to exclude...</option>
+                  {selectableChannels
+                    .filter((c) => !xpExcludedChannels.includes(c.id))
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.kind === 'voice' || c.kind === 'stage' ? `🔊 ${c.name}` : `#${c.name}`}
+                        {c.parent_name ? ` (${c.parent_name})` : ''}
+                      </option>
+                    ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!channelToExclude}
+                  onClick={handleAddExcludedChannel}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-40"
+                >
+                  Add
+                </button>
+              </div>
+              {xpExcludedChannels.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {xpExcludedChannels.map((cid) => {
+                    const ch = getChannel(cid);
+                    const label = ch
+                      ? ch.kind === 'voice' || ch.kind === 'stage'
+                        ? `🔊 ${ch.name}`
+                        : `#${ch.name}`
+                      : botConnected
+                        ? `Removed channel (${cid})`
+                        : `Channel ${cid}`;
+                    return (
+                      <span
+                        key={cid}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
+                      >
+                        {label}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveExcludedChannel(cid)}
+                          aria-label={`Remove excluded channel ${label}`}
+                          className="text-gray-400 hover:text-red-300"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-[11px] text-gray-500">No individual channels excluded.</p>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <h3 className="text-sm font-semibold text-white">📁 Excluded Categories (No Passive XP)</h3>
+              <p className="text-xs text-gray-400">
+                Every text, forum, and voice channel inside these categories will be excluded from passive XP.
+              </p>
+              <div className="flex gap-2">
+                <select
+                  value={categoryToExclude}
+                  onChange={(e) => setCategoryToExclude(e.target.value)}
+                  aria-label="Select category to exclude from passive XP"
+                  className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-xs text-white"
+                >
+                  <option value="">Choose a category to exclude...</option>
+                  {(categories || [])
+                    .filter((cat) => !xpExcludedCategories.includes(cat.id))
+                    .map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        {cat.name}
+                      </option>
+                    ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!categoryToExclude}
+                  onClick={handleAddExcludedCategory}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-40"
+                >
+                  Add
+                </button>
+              </div>
+              {xpExcludedCategories.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {xpExcludedCategories.map((cid) => {
+                    const cat = getChannel(cid);
+                    const label = cat
+                      ? cat.name
+                      : botConnected
+                        ? `Removed category (${cid})`
+                        : `Category ${cid}`;
+                    return (
+                      <span
+                        key={cid}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
+                      >
+                        {label}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveExcludedCategory(cid)}
+                          aria-label={`Remove excluded category ${label}`}
+                          className="text-gray-400 hover:text-red-300"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-[11px] text-gray-500">No categories excluded.</p>
+              )}
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-gray-700 flex flex-wrap items-center justify-between gap-3">
             <span className="text-xs text-gray-400">
-              Channel &amp; category exclusions are managed in Setup or via <code>/xp exclude</code>.
+              Channel &amp; category exclusions save with XP settings and stay synced with <code>/xp exclude</code>.
             </span>
             <button
               type="submit"
@@ -560,6 +843,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
             <span className="text-gray-400">Multiplier (0.1–10.0)</span>
             <input
               type="number"
+              required
               step="0.05"
               min={0.1}
               max={10.0}

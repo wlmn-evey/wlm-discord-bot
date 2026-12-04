@@ -602,3 +602,257 @@ async fn splatted_role_config_api_handles_auto_disable_preserve_reserved_and_off
     assert_eq!(keep_json["tomato_splatted_role_disabled"], false);
     assert_eq!(keep_json["welcome_graduation_threshold"], 65);
 }
+
+#[tokio::test]
+async fn per_guild_bot_nickname_defaults_isolation_validation_rbac_and_rate_limit() {
+    let pool = test_pool().await;
+    let guild_a: u64 = 1_382_491_029_384_756_289;
+    let guild_b: u64 = 1_382_491_029_384_756_290;
+
+    db::guilds::upsert_guild(&pool, guild_a, "Guild Alpha", None, true)
+        .await
+        .unwrap();
+    db::guilds::upsert_guild(&pool, guild_b, "Guild Beta", None, true)
+        .await
+        .unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("PRIMARY_GUILD_ID".into(), guild_a.to_string());
+    env.insert(
+        "SESSION_SECRET".into(),
+        "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
+    );
+
+    let state = AppState::new(
+        pool.clone(),
+        AppConfig::from_map(&env),
+        vec![],
+        CancellationToken::new(),
+    );
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-botnick-admin", 4001, true, true, true).await;
+    let mod_cookie =
+        create_signed_session_cookie(&state, "sess-botnick-mod", 4002, false, true, false).await;
+
+    // Grant per-guild session access explicitly on both guilds.
+    db::sessions::upsert_user_guild_access(&pool, 4001, guild_a, true, true, true, true)
+        .await
+        .unwrap();
+    db::sessions::upsert_user_guild_access(&pool, 4001, guild_b, true, true, true, true)
+        .await
+        .unwrap();
+    db::sessions::upsert_user_guild_access(&pool, 4002, guild_a, false, true, false, true)
+        .await
+        .unwrap();
+
+    let router = api::build_router(state.clone());
+
+    // 1. Default config & metadata report `WLMNOP` with no custom nickname.
+    let init_cfg = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/guilds/{guild_a}/config"))
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_cfg.status(), StatusCode::OK);
+    let init_cfg_json: serde_json::Value =
+        serde_json::from_slice(&init_cfg.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(init_cfg_json["bot_nickname"].is_null());
+    assert_eq!(init_cfg_json["bot_display_name"], "WLMNOP");
+    assert_eq!(init_cfg_json["bot_global_name"], "WLMNOP");
+    assert_eq!(init_cfg_json["bot_can_change_nickname"], false);
+
+    let init_meta = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/guilds/{guild_a}/guild/metadata"))
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_meta.status(), StatusCode::OK);
+    let init_meta_json: serde_json::Value =
+        serde_json::from_slice(&init_meta.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(init_meta_json["bot_nickname"].is_null());
+    assert_eq!(init_meta_json["bot_display_name"], "WLMNOP");
+    assert_eq!(state.bot_display_name(None).await, "WLMNOP");
+
+    // 2. Per-guild persistence is isolated and survives unrelated PUT /api/config saves.
+    db::settings::set_bot_nickname(&pool, guild_a, Some("StudyBuddy"))
+        .await
+        .unwrap();
+    state.invalidate_guild_config(guild_a);
+
+    assert_eq!(state.bot_display_name(Some(guild_a)).await, "StudyBuddy");
+    assert_eq!(state.bot_display_name(Some(guild_b)).await, "WLMNOP");
+    let nick_map = db::settings::list_bot_nicknames(&pool).await.unwrap();
+    assert_eq!(
+        nick_map.get(&guild_a).map(String::as_str),
+        Some("StudyBuddy")
+    );
+    assert!(!nick_map.contains_key(&guild_b));
+
+    let save_other = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/guilds/{guild_a}/config"))
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "welcome_graduation_threshold": 42,
+                        "pronoun_regex": r"\([^()]*\/[^()]*\)"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_other.status(), StatusCode::OK);
+    let save_other_json: serde_json::Value =
+        serde_json::from_slice(&save_other.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(save_other_json["bot_nickname"], "StudyBuddy");
+    assert_eq!(save_other_json["bot_display_name"], "StudyBuddy");
+
+    // 3. CSRF and Admin RBAC checks on PUT /api/config/bot-nickname.
+    let no_csrf = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/guilds/{guild_a}/config/bot-nickname"))
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "nickname": "Helper" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    let mod_denied = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/guilds/{guild_a}/config/bot-nickname"))
+                .header(header::COOKIE, &mod_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "nickname": "Helper" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mod_denied.status(), StatusCode::FORBIDDEN);
+
+    // 4. Input validation rejects >32 chars, control chars, and @everyone/@here before touching Discord.
+    for bad_nick in [
+        "x".repeat(33),
+        "Line\nBreak".into(),
+        "Ping @everyone".into(),
+    ] {
+        let bad_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/guilds/{guild_a}/config/bot-nickname"))
+                    .header(header::COOKIE, &admin_cookie)
+                    .header("x-requested-with", "fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "nickname": bad_nick }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 5. Offline bot fails closed with 503 (`bot_offline`) without mutating persisted nickname,
+    //    and enforces per-guild rate limit (5 / 60s) isolated between Guild A and Guild B.
+    for _ in 0..5 {
+        let offline_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/guilds/{guild_a}/config/bot-nickname"))
+                    .header(header::COOKIE, &admin_cookie)
+                    .header("x-requested-with", "fetch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "nickname": "NewName" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(offline_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value =
+            serde_json::from_slice(&offline_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["code"], "bot_offline");
+    }
+
+    let rate_limited = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/guilds/{guild_a}/config/bot-nickname"))
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "nickname": "NewName" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let rl_body: serde_json::Value =
+        serde_json::from_slice(&rate_limited.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(rl_body["code"], "rate_limited");
+
+    // Guild B still gets 503 (not rate-limited by Guild A), and Guild A's saved nickname is untouched.
+    let guild_b_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/guilds/{guild_b}/config/bot-nickname"))
+                .header(header::COOKIE, &admin_cookie)
+                .header("x-requested-with", "fetch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "nickname": "BetaBot" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(guild_b_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(state.bot_display_name(Some(guild_a)).await, "StudyBuddy");
+}

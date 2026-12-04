@@ -261,6 +261,15 @@ async fn ensure_forum_tags_for_question(
     };
 
     let guild_ch = channel.guild()?;
+    if guild_ch.base.guild_id.get() != question.guild_id as u64 {
+        warn!(
+            guild_id = question.guild_id,
+            channel_guild_id = guild_ch.base.guild_id.get(),
+            channel_id = forum_channel_id.get(),
+            "Configured Q&A Forum channel belongs to a different guild"
+        );
+        return None;
+    }
     if guild_ch.base.kind != ChannelType::Forum {
         warn!(
             channel_id = forum_channel_id.get(),
@@ -365,6 +374,17 @@ pub async fn sync_question_forum_post_checked(
     // with Discord `50083 Thread is archived`, then re-lock/re-archive according to status.
     if let Some(tid_nz) = question.forum_thread_id.and_then(from_db_id) {
         let tid = tid_nz.get();
+        if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, tid).await {
+            warn!(
+                guild_id,
+                question_id = question.id,
+                thread_id = tid,
+                "Refusing to sync Q&A Forum thread outside guild"
+            );
+            return Err(QaForumSyncError::Discord(
+                "Configured Q&A Forum thread does not belong to this server.".to_string(),
+            ));
+        }
         let starter_mid = question
             .forum_starter_message_id
             .and_then(from_db_id)
@@ -455,6 +475,15 @@ pub async fn sync_question_forum_post_checked(
     let forum_cid = resolve_target_forum_channel(pool, guild_id, question.category_id)
         .await
         .ok_or(QaForumSyncError::NotConfigured)?;
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, forum_cid.get()).await {
+        warn!(
+            guild_id,
+            question_id = question.id,
+            forum_channel_id = forum_cid.get(),
+            "Refusing to publish Q&A question to Forum channel outside guild"
+        );
+        return Err(QaForumSyncError::NotConfigured);
+    }
     let applied_tags = ensure_forum_tags_for_question(http, forum_cid, &question, &tags)
         .await
         .unwrap_or_default();
@@ -550,7 +579,18 @@ pub async fn sync_answer_forum_message(
 
     // Ensure the parent question has a Forum thread first (if Forum sync is enabled).
     let thread_id = match question.forum_thread_id.and_then(from_db_id) {
-        Some(nz) => nz.get(),
+        Some(nz) => {
+            if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, nz.get()).await {
+                warn!(
+                    guild_id,
+                    answer_id = answer.id,
+                    thread_id = nz.get(),
+                    "Refusing to sync Q&A answer to Forum thread outside guild"
+                );
+                return None;
+            }
+            nz.get()
+        }
         None => sync_question_forum_post(http, cache, pool, guild_id, question.id).await?,
     };
 

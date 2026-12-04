@@ -317,10 +317,61 @@ pub fn all_commands() -> Vec<poise::Command<AppState, BotError>> {
     ]
 }
 
+/// Fast cache-backed check verifying that `channel_id` belongs to `guild_id`
+/// (either as a viewable guild channel or an active thread in that guild).
+/// Fails closed (`false`) if the guild is not cached or the channel does not belong to it.
+pub(crate) fn channel_belongs_to_guild(
+    cache: &serenity::Cache,
+    guild_id: u64,
+    channel_id: u64,
+) -> bool {
+    let cid = serenity::ChannelId::new(channel_id);
+    cache.guild(GuildId::new(guild_id)).is_some_and(|g| {
+        g.viewable_channels.contains_key(&cid) || g.threads.iter().any(|t| t.id.get() == channel_id)
+    })
+}
+
+/// Defense-in-depth check verifying that `channel_id` belongs to `guild_id`.
+/// Uses the Discord cache first (also immediately rejecting channels known to belong to another
+/// cached guild), then falls back to fetching the channel metadata from Discord REST (for archived
+/// threads or uncached channels). Fails closed (`false`) on error or DM/other channel types.
+pub(crate) async fn verify_channel_belongs_to_guild(
+    http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    guild_id: u64,
+    channel_id: u64,
+) -> bool {
+    if let Some(c) = cache {
+        if channel_belongs_to_guild(c, guild_id, channel_id) {
+            return true;
+        }
+        let cid = serenity::ChannelId::new(channel_id);
+        for other_gid in c.guilds() {
+            if other_gid.get() != guild_id
+                && c.guild(other_gid).is_some_and(|g| {
+                    g.viewable_channels.contains_key(&cid)
+                        || g.threads.iter().any(|t| t.id.get() == channel_id)
+                })
+            {
+                return false;
+            }
+        }
+    }
+    match serenity::ChannelId::new(channel_id)
+        .widen()
+        .to_channel(http, None)
+        .await
+    {
+        Ok(serenity::Channel::GuildViewable(ch)) => ch.base.guild_id.get() == guild_id,
+        Ok(serenity::Channel::GuildThread(th)) => th.base.guild_id.get() == guild_id,
+        Ok(_) | Err(_) => false,
+    }
+}
+
 async fn register_commands_with_retry(
     http: Arc<serenity::Http>,
-    legacy_guild_id: Option<u64>,
-    shutdown: tokio_util::sync::CancellationToken,
+    state: AppState,
+    connected_gids: Vec<u64>,
     commands_registered: Arc<AtomicBool>,
 ) {
     let commands = all_commands();
@@ -331,15 +382,23 @@ async fn register_commands_with_retry(
         match poise::builtins::register_globally(&http, &commands).await {
             Ok(()) => {
                 info!(commands = count, "Registered global slash commands");
-                // Clear legacy guild-scoped commands from the primary guild so users never see duplicates.
-                if let Some(gid) = legacy_guild_id
-                    && let Err(err) = GuildId::new(gid).set_commands(&http, &[]).await
-                {
-                    warn!(
-                        guild_id = gid,
-                        error = %err,
-                        "Failed to clear legacy guild-scoped slash commands (duplicate commands may appear until /sync runs)"
-                    );
+                // Clear guild-scoped commands across all active/connected guilds (plus legacy
+                // primary guild) so no server retains duplicate slash commands alongside globals.
+                let mut clear_gids: HashSet<u64> = connected_gids.iter().copied().collect();
+                for gid in state.active_guild_ids().await {
+                    clear_gids.insert(gid);
+                }
+                if let Some(gid) = state.config.guild_id {
+                    clear_gids.insert(gid);
+                }
+                for gid in clear_gids {
+                    if let Err(err) = GuildId::new(gid).set_commands(&http, &[]).await {
+                        warn!(
+                            guild_id = gid,
+                            error = %err,
+                            "Failed to clear guild-scoped slash commands (duplicate commands may appear until /sync runs)"
+                        );
+                    }
                 }
                 return;
             }
@@ -355,7 +414,7 @@ async fn register_commands_with_retry(
                     return;
                 }
                 tokio::select! {
-                    _ = shutdown.cancelled() => {
+                    _ = state.shutdown.cancelled() => {
                         commands_registered.store(false, Ordering::SeqCst);
                         return;
                     }
@@ -395,6 +454,31 @@ async fn handle_event(
                 )
                 .await;
 
+            let connected_gids: Vec<u64> = data_about_bot
+                .guilds
+                .iter()
+                .map(|g| g.id.get())
+                .filter(|&gid| state.is_guild_allowed(gid))
+                .collect();
+            match crate::db::guilds::reconcile_active_guilds(&state.pool, &connected_gids).await {
+                Ok(deactivated) => {
+                    for gid in deactivated {
+                        info!(
+                            guild_id = gid,
+                            "Guild absent from Ready payload; marked inactive and cleared runtime state"
+                        );
+                        state.cleanup_guild_runtime_state(gid);
+                        automod::cleanup_guild_state(gid);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Failed to reconcile active guilds on Ready"
+                    );
+                }
+            }
+
             if spawn_background.swap(false, Ordering::SeqCst) {
                 approval::spawn_onboarding_reconcile_task(state.clone());
                 approval::spawn_enforce_pronouns_task(state.clone());
@@ -432,11 +516,10 @@ async fn handle_event(
 
             if !commands_registered.swap(true, Ordering::SeqCst) {
                 let http = ctx.http.clone();
-                let legacy_guild_id = state.config.guild_id;
-                let shutdown = state.shutdown.clone();
+                let st = state.clone();
                 let flag = Arc::clone(commands_registered);
                 tokio::spawn(async move {
-                    register_commands_with_retry(http, legacy_guild_id, shutdown, flag).await;
+                    register_commands_with_retry(http, st, connected_gids, flag).await;
                 });
             }
         }
@@ -464,6 +547,21 @@ async fn handle_event(
             .await
             {
                 warn!(guild_id = gid, error = %err, "Failed to upsert guild registry row on GuildCreate");
+            }
+            let bot_uid = ctx.cache.current_user().id;
+            if let Some(bm) = guild.members.get(&bot_uid) {
+                let live_nick = bm.nick.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let saved_nick = crate::db::settings::get_guild_settings(&state.pool, gid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.bot_nickname);
+                if saved_nick.as_deref() != live_nick
+                    && let Err(err) =
+                        crate::db::settings::set_bot_nickname(&state.pool, gid, live_nick).await
+                {
+                    warn!(guild_id = gid, error = %err, "Failed to sync bot nickname on GuildCreate");
+                }
             }
             state.invalidate_guild_config(gid);
             info!(
@@ -509,8 +607,8 @@ async fn handle_event(
                 let gid = incomplete.id.get();
                 info!(guild_id = gid, "Bot removed from guild; marking inactive");
                 let _ = crate::db::guilds::mark_guild_inactive(&state.pool, gid).await;
-                state.invalidate_guild_config(gid);
-                state.voice_xp_sessions.retain(|(g, _), _| *g != gid);
+                state.cleanup_guild_runtime_state(gid);
+                automod::cleanup_guild_state(gid);
             }
         }
         FullEvent::GuildMembersChunk { chunk, .. } => {
@@ -573,7 +671,7 @@ async fn handle_event(
             let gid = guild_id.get();
             if state.is_guild_allowed(gid) {
                 let uid = user.id.get();
-                levels::clear_voice_session(state, gid, uid);
+                levels::clear_voice_session(state, gid, uid).await;
                 let _ =
                     crate::db::sessions::revoke_user_guild_membership(&state.pool, uid, gid).await;
                 let _ =
@@ -591,7 +689,7 @@ async fn handle_event(
             let gid = guild_id.get();
             if state.is_guild_allowed(gid) {
                 let uid = banned_user.id.get();
-                levels::clear_voice_session(state, gid, uid);
+                levels::clear_voice_session(state, gid, uid).await;
                 let _ =
                     crate::db::sessions::revoke_user_guild_membership(&state.pool, uid, gid).await;
                 let _ =
@@ -635,6 +733,23 @@ async fn handle_event(
                 return Ok(());
             }
             let gcfg = state.guild_config(gid).await;
+            if after.user.id == ctx.cache.current_user().id {
+                state.clear_recent_bot_nickname(gid);
+                let live_nick = after
+                    .nick
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if gcfg.bot_nickname.as_deref() != live_nick {
+                    if let Err(err) =
+                        crate::db::settings::set_bot_nickname(&state.pool, gid, live_nick).await
+                    {
+                        warn!(guild_id = gid, error = %err, "Failed to sync bot nickname on GuildMemberUpdate");
+                    } else {
+                        state.invalidate_guild_config(gid);
+                    }
+                }
+            }
             let updated_caps = ctx.cache.guild(after.guild_id).map(|guild| {
                 crate::api::auth::capabilities_from_member_with_guild_config(
                     &guild,
@@ -728,7 +843,10 @@ async fn handle_event(
             if automod::on_message(ctx, new_message, state).await {
                 return Ok(());
             }
-            busy::record_human_message(state, new_message);
+            if let Some(gid) = new_message.guild_id {
+                let gcfg = state.guild_config(gid.get()).await;
+                busy::record_human_message(state, new_message, &gcfg);
+            }
             welcome_wagon::on_message(new_message, state).await;
             levels::on_message(ctx, new_message, state).await;
             tomato_game::on_message(ctx, new_message, state).await;
@@ -817,7 +935,10 @@ async fn handle_event(
             levels::on_reaction_add(ctx, add_reaction, state).await;
         }
         FullEvent::VoiceStateUpdate { old, new, .. } => {
-            if let Some(gid) = new.guild_id
+            let gid_opt = new
+                .guild_id
+                .or_else(|| old.as_ref().and_then(|o| o.guild_id));
+            if let Some(gid) = gid_opt
                 && !state.is_guild_allowed(gid.get())
             {
                 return Ok(());
@@ -858,4 +979,43 @@ async fn is_ask_mod_private_thread(
         crate::db::ask_mod::get_inquiry_by_thread(&state.pool, gid, msg.channel_id.get()).await,
         Ok(Some(_))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_commands_stay_within_discord_hard_limits() {
+        let commands = all_commands();
+        let mut slash_count = 0usize;
+        let mut user_ctx_count = 0usize;
+        let mut msg_ctx_count = 0usize;
+
+        for cmd in &commands {
+            if cmd.slash_action.is_some() {
+                slash_count += 1;
+            }
+            if let Some(action) = cmd.context_menu_action {
+                match action {
+                    poise::ContextMenuCommandAction::User(_) => user_ctx_count += 1,
+                    poise::ContextMenuCommandAction::Message(_) => msg_ctx_count += 1,
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(
+            slash_count <= 100,
+            "Discord global slash command limit is 100 (got {slash_count})"
+        );
+        assert!(
+            user_ctx_count <= 5,
+            "Discord global user context menu limit is 5 (got {user_ctx_count})"
+        );
+        assert!(
+            msg_ctx_count <= 5,
+            "Discord global message context menu limit is 5 (got {msg_ctx_count})"
+        );
+    }
 }

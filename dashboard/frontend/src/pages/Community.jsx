@@ -4,6 +4,7 @@ import {
   ArrowPathIcon,
   ClipboardDocumentListIcon,
   Cog6ToothIcon,
+  GlobeAltIcon,
   SparklesIcon,
   TrophyIcon,
 } from '@heroicons/react/24/outline';
@@ -129,6 +130,18 @@ function Community({ user }) {
 
   const handleSaveXp = async () => {
     if (!xpTarget) return;
+    if (xpAction !== 'reset') {
+      const parsedXp = Number(xpAmount);
+      if (
+        xpAmount === '' ||
+        !Number.isInteger(parsedXp) ||
+        (xpAction === 'add' && parsedXp === 0) ||
+        (xpAction === 'set' && parsedXp < 0)
+      ) {
+        toast.error('Please enter a valid whole number XP amount.');
+        return;
+      }
+    }
     try {
       setXpBusy(true);
       const body = {
@@ -239,32 +252,45 @@ function Community({ user }) {
         <div className="space-y-6">
           {/* Tomato Economy KPI Strip */}
           {economy && (
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
-                <p className="text-[11px] text-gray-400">Tomato Players</p>
-                <p className="text-xl font-bold text-white mt-1">{formatNumber(economy.total_players)}</p>
-              </div>
-              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
-                <p className="text-[11px] text-gray-400">Coins in Circulation</p>
-                <p className="text-xl font-bold text-amber-300 mt-1">{formatNumber(economy.total_coins)}</p>
-              </div>
-              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
-                <p className="text-[11px] text-gray-400">Tomatoes Thrown</p>
-                <p className="text-xl font-bold text-red-300 mt-1">{formatNumber(economy.total_thrown)}</p>
-              </div>
-              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
-                <p className="text-[11px] text-gray-400">Perfect Catches</p>
-                <p className="text-xl font-bold text-emerald-300 mt-1">
-                  {formatNumber(economy.total_perfect_catches)}
-                </p>
-              </div>
-              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
-                <p className="text-[11px] text-gray-400">Ranked Duels</p>
-                <p className="text-xl font-bold text-indigo-300 mt-1">{formatNumber(economy.total_duels)}</p>
-              </div>
-              <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
-                <p className="text-[11px] text-gray-400">Opted Out</p>
-                <p className="text-xl font-bold text-gray-300 mt-1">{formatNumber(economy.opted_out_count)}</p>
+            <div className="space-y-2.5">
+              {data.tomato_scope_shared && (
+                <div className="rounded-xl bg-indigo-950/40 border border-indigo-600/50 px-4 py-2.5 text-xs text-indigo-200 flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-100">
+                    <GlobeAltIcon className="h-4 w-4 text-indigo-300 shrink-0" />
+                    Shared across {data.tomato_network_name || 'Community Network'}
+                  </span>
+                  <span className="text-indigo-200/80">
+                    Tomato coins, inventories, and Tomato Game rankings are shared across linked servers (Server XP remains per-server).
+                  </span>
+                </div>
+              )}
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+                <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                  <p className="text-[11px] text-gray-400">Tomato Players</p>
+                  <p className="text-xl font-bold text-white mt-1">{formatNumber(economy.total_players)}</p>
+                </div>
+                <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                  <p className="text-[11px] text-gray-400">Coins in Circulation</p>
+                  <p className="text-xl font-bold text-amber-300 mt-1">{formatNumber(economy.total_coins)}</p>
+                </div>
+                <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                  <p className="text-[11px] text-gray-400">Tomatoes Thrown</p>
+                  <p className="text-xl font-bold text-red-300 mt-1">{formatNumber(economy.total_thrown)}</p>
+                </div>
+                <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                  <p className="text-[11px] text-gray-400">Perfect Catches</p>
+                  <p className="text-xl font-bold text-emerald-300 mt-1">
+                    {formatNumber(economy.total_perfect_catches)}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                  <p className="text-[11px] text-gray-400">Ranked Duels</p>
+                  <p className="text-xl font-bold text-indigo-300 mt-1">{formatNumber(economy.total_duels)}</p>
+                </div>
+                <div className="rounded-xl bg-gray-800 border border-gray-700 p-3.5">
+                  <p className="text-[11px] text-gray-400">Opted Out</p>
+                  <p className="text-xl font-bold text-gray-300 mt-1">{formatNumber(economy.opted_out_count)}</p>
+                </div>
               </div>
             </div>
           )}
@@ -446,14 +472,24 @@ function Community({ user }) {
           {/* Tomato Game All-Categories Leaderboard */}
           <section className="rounded-xl bg-gray-800 border border-gray-700 overflow-hidden">
             <div className="px-5 py-4 border-b border-gray-700 space-y-3">
-              <div className="flex items-center gap-2">
-                <TrophyIcon className="h-5 w-5 text-amber-400" />
-                <div>
-                  <h3 className="text-base font-semibold text-white">Tomato Game Leaderboards</h3>
-                  <p className="text-xs text-gray-400">
-                    Pick any category below to see who leads the food fight.
-                  </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <TrophyIcon className="h-5 w-5 text-amber-400" />
+                  <div>
+                    <h3 className="text-base font-semibold text-white">Tomato Game Leaderboards</h3>
+                    <p className="text-xs text-gray-400">
+                      {data.tomato_scope_shared
+                        ? `Showing shared rankings across ${data.tomato_network_name || 'your Community Network'}.`
+                        : 'Pick any category below to see who leads the food fight.'}
+                    </p>
+                  </div>
                 </div>
+                {data.tomato_scope_shared && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-900/60 text-indigo-200 border border-indigo-600/60">
+                    <GlobeAltIcon className="h-3.5 w-3.5" />
+                    Shared across {data.tomato_network_name || 'Community Network'}
+                  </span>
+                )}
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {TOMATO_CATEGORIES.map((cat) => (
@@ -547,7 +583,7 @@ function Community({ user }) {
         confirmDisabled={
           xpAction !== 'reset' &&
           (xpAmount === '' ||
-            Number.isNaN(Number(xpAmount)) ||
+            !Number.isInteger(Number(xpAmount)) ||
             (xpAction === 'add' && Number(xpAmount) === 0) ||
             (xpAction === 'set' && Number(xpAmount) < 0))
         }
@@ -579,6 +615,7 @@ function Community({ user }) {
           {xpAction !== 'reset' && (
             <input
               type="number"
+              step="1"
               min={xpAction === 'set' ? 0 : undefined}
               aria-label="XP amount"
               value={xpAmount}

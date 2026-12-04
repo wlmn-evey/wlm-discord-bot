@@ -207,7 +207,30 @@ pub async fn maybe_trigger_natural_spawn(
         return None;
     }
 
-    let target_channel_id = match settings.channel_id.and_then(from_db_id).map(|n| n.get()) {
+    let cache_opt = state.discord_handle().await.map(|h| h.cache);
+    let configured_channel = match settings.channel_id.and_then(from_db_id).map(|n| n.get()) {
+        Some(configured) => {
+            if crate::bot::verify_channel_belongs_to_guild(
+                http,
+                cache_opt.as_deref(),
+                guild_id,
+                configured,
+            )
+            .await
+            {
+                Some(configured)
+            } else {
+                warn!(
+                    guild_id,
+                    channel_id = configured,
+                    "Ignoring configured Goose channel outside guild during spontaneous spawn"
+                );
+                None
+            }
+        }
+        None => None,
+    };
+    let target_channel_id = match configured_channel {
         Some(configured) => configured,
         None => resolve_public_spawn_channel(state, guild_id, trigger_channel_id).await?,
     };
@@ -283,6 +306,21 @@ pub async fn force_spawn_rampage(
     let target_channel_id =
         channel_override.or_else(|| settings.channel_id.and_then(from_db_id).map(|n| n.get()));
 
+    let handle = state.discord_handle().await;
+    if let (Some(cid), Some(h)) = (target_channel_id, handle.as_ref())
+        && !crate::bot::verify_channel_belongs_to_guild(&h.http, Some(&h.cache), guild_id, cid)
+            .await
+    {
+        warn!(
+            guild_id,
+            channel_id = cid,
+            "Refusing to force-spawn Goose into channel outside guild"
+        );
+        return Err(GooseError::Validation(
+            "Configured Goose channel does not belong to this server.".to_string(),
+        ));
+    }
+
     let goose_name = generate_goose_name();
     let interval_roll: f64 = {
         let mut rng = rand::rng();
@@ -302,7 +340,7 @@ pub async fn force_spawn_rampage(
     )
     .await?;
 
-    if let (Some(cid), Some(handle)) = (target_channel_id, state.discord_handle().await) {
+    if let (Some(cid), Some(handle)) = (target_channel_id, handle) {
         announce_spawn_and_setup_thread(
             &handle.http,
             state,

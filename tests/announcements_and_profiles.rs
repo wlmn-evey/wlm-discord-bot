@@ -451,10 +451,14 @@ async fn member_profiles_pii_protection_birthdays_leap_year_and_gdpr_lifecycle()
 
     // 5. Birthday matching on non-leap Feb 28 (2026) includes Alice (Feb 29) & Carol (Feb 28), excludes Bob (opted out)
     let feb_28_2026 = NaiveDate::from_ymd_opt(2026, 2, 28).unwrap();
-    let due_birthdays =
-        db::profiles::find_unannounced_birthdays_for_date(&pool, TEST_GUILD_ID, feb_28_2026)
-            .await
-            .unwrap();
+    let due_birthdays = db::profiles::find_unannounced_birthdays_for_date(
+        &pool,
+        TEST_GUILD_ID,
+        &scope_key,
+        feb_28_2026,
+    )
+    .await
+    .unwrap();
     let due_uids: Vec<u64> = due_birthdays.iter().map(|r| r.user_id as u64).collect();
     assert_eq!(due_uids, vec![alice_uid, carol_uid]);
 
@@ -468,27 +472,39 @@ async fn member_profiles_pii_protection_birthdays_leap_year_and_gdpr_lifecycle()
     .await
     .unwrap();
     assert_eq!(recorded, 2);
-    let after_announce =
-        db::profiles::find_unannounced_birthdays_for_date(&pool, TEST_GUILD_ID, feb_28_2026)
-            .await
-            .unwrap();
+    let after_announce = db::profiles::find_unannounced_birthdays_for_date(
+        &pool,
+        TEST_GUILD_ID,
+        &scope_key,
+        feb_28_2026,
+    )
+    .await
+    .unwrap();
     assert!(after_announce.is_empty());
 
     // In leap year 2028, Feb 28 matches ONLY Carol (not Alice's Feb 29), and Feb 29 matches Alice
     let feb_28_2028 = NaiveDate::from_ymd_opt(2028, 2, 28).unwrap();
     let feb_29_2028 = NaiveDate::from_ymd_opt(2028, 2, 29).unwrap();
-    let leap_28 =
-        db::profiles::find_unannounced_birthdays_for_date(&pool, TEST_GUILD_ID, feb_28_2028)
-            .await
-            .unwrap();
+    let leap_28 = db::profiles::find_unannounced_birthdays_for_date(
+        &pool,
+        TEST_GUILD_ID,
+        &scope_key,
+        feb_28_2028,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         leap_28.iter().map(|r| r.user_id as u64).collect::<Vec<_>>(),
         vec![carol_uid]
     );
-    let leap_29 =
-        db::profiles::find_unannounced_birthdays_for_date(&pool, TEST_GUILD_ID, feb_29_2028)
-            .await
-            .unwrap();
+    let leap_29 = db::profiles::find_unannounced_birthdays_for_date(
+        &pool,
+        TEST_GUILD_ID,
+        &scope_key,
+        feb_29_2028,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         leap_29.iter().map(|r| r.user_id as u64).collect::<Vec<_>>(),
         vec![alice_uid]

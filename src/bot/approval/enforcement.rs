@@ -260,7 +260,10 @@ async fn run_pronoun_enforcement_once(
         };
 
         // Fallback to waiting-room ping if member has DMs disabled so they aren't silently locked out.
-        if !dm_sent && let Some(wr_id) = gcfg.approval_waiting_room_channel_id {
+        if !dm_sent
+            && let Some(wr_id) = gcfg.approval_waiting_room_channel_id
+            && crate::bot::channel_belongs_to_guild(cache, gid, wr_id)
+        {
             let card = container(
                 Color::ORANGE,
                 vec![
