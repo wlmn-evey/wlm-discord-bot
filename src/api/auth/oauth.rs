@@ -257,7 +257,7 @@ pub async fn callback(
 
     let token_resp = match state
         .http_client
-        .post("https://discord.com/api/oauth2/token")
+        .post("https://discord.com/api/v10/oauth2/token")
         .form(&[
             ("client_id", client_id),
             ("client_secret", client_secret),
@@ -297,13 +297,22 @@ pub async fn callback(
 
     let user_resp = match state
         .http_client
-        .get("https://discord.com/api/users/@me")
+        .get("https://discord.com/api/v10/users/@me")
         .bearer_auth(&token_data.access_token)
         .send()
         .await
     {
         Ok(r) if r.status().is_success() => r,
-        _ => {
+        Ok(r) => {
+            warn!(status = %r.status(), "Discord OAuth2 /v10/users/@me returned non-success status");
+            return Ok((
+                plain_jar,
+                signed_jar,
+                Redirect::temporary(&verified_error_redirect("discord_unavailable")),
+            ));
+        }
+        Err(err) => {
+            error!(error = %err, "Failed to contact Discord OAuth2 /v10/users/@me endpoint");
             return Ok((
                 plain_jar,
                 signed_jar,

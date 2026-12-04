@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serenity::model::id::{GuildId, RoleId, UserId};
 use serenity::model::permissions::Permissions;
 use tracing::warn;
@@ -19,7 +19,60 @@ struct DiscordGuildMember {
     roles: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Accept Discord's `permissions` field whether serialized as a v10 decimal string,
+/// a legacy integer bitfield, or null/missing.
+fn deserialize_permissions_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PermsValue {
+        String(String),
+        Unsigned(u64),
+        Signed(i64),
+        Null,
+    }
+
+    match Option::<PermsValue>::deserialize(deserializer)? {
+        Some(PermsValue::String(s)) => Ok(s),
+        Some(PermsValue::Unsigned(n)) => Ok(n.to_string()),
+        Some(PermsValue::Signed(n)) if n >= 0 => Ok(n.to_string()),
+        Some(PermsValue::Signed(_)) | Some(PermsValue::Null) | None => Ok(String::new()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOAuthGuild {
+    id: String,
+    name: String,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    owner: bool,
+    #[serde(default, deserialize_with = "deserialize_permissions_string")]
+    permissions: String,
+    #[serde(default)]
+    permissions_new: Option<String>,
+}
+
+impl From<RawOAuthGuild> for CachedOAuthGuild {
+    fn from(raw: RawOAuthGuild) -> Self {
+        let permissions = raw
+            .permissions_new
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw.permissions);
+        Self {
+            id: raw.id,
+            name: raw.name,
+            icon: raw.icon,
+            owner: raw.owner,
+            permissions,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CachedOAuthGuild {
     pub id: String,
     pub name: String,
@@ -27,7 +80,7 @@ pub struct CachedOAuthGuild {
     pub icon: Option<String>,
     #[serde(default)]
     pub owner: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_permissions_string")]
     pub permissions: String,
 }
 
@@ -243,24 +296,42 @@ pub(super) async fn verify_user_across_guilds(
     let primary_gid = state.primary_guild_id().await;
     let is_owner = state.config.is_bot_owner(user_id);
 
-    // Fetch `/users/@me/guilds` from OAuth2 so we can discover both mutual and invitable servers.
-    let oauth_guilds: Vec<CachedOAuthGuild> = match state
+    // Fetch `/v10/users/@me/guilds` from OAuth2 to discover mutual and invitable servers.
+    // If this call fails transiently, fall back to Bot Owner status and live Serenity cache
+    // instead of blocking sign-in for already-connected servers.
+    let (oauth_guilds, oauth_guilds_ok): (Vec<CachedOAuthGuild>, bool) = match state
         .http_client
-        .get("https://discord.com/api/users/@me/guilds")
+        .get("https://discord.com/api/v10/users/@me/guilds")
         .bearer_auth(oauth_access_token)
         .send()
         .await
     {
-        Ok(r) if r.status().is_success() => r
-            .json::<Vec<CachedOAuthGuild>>()
-            .await
-            .map_err(|_| VerifyStaffError::DiscordApiUnavailable)?,
-        Ok(_) | Err(_) => {
-            if is_owner {
-                Vec::new()
-            } else {
-                return Err(VerifyStaffError::DiscordApiUnavailable);
+        Ok(r) if r.status().is_success() => match r.json::<Vec<RawOAuthGuild>>().await {
+            Ok(raw) => (raw.into_iter().map(CachedOAuthGuild::from).collect(), true),
+            Err(err) => {
+                warn!(
+                    user_id,
+                    error = %err,
+                    "Failed to deserialize Discord /v10/users/@me/guilds response; falling back to cache"
+                );
+                (Vec::new(), false)
             }
+        },
+        Ok(r) => {
+            warn!(
+                user_id,
+                status = %r.status(),
+                "Discord /v10/users/@me/guilds returned non-success status; falling back to cache"
+            );
+            (Vec::new(), false)
+        }
+        Err(err) => {
+            warn!(
+                user_id,
+                error = %err,
+                "Failed to contact Discord /v10/users/@me/guilds; falling back to cache"
+            );
+            (Vec::new(), false)
         }
     };
 
@@ -354,14 +425,22 @@ pub(super) async fn verify_user_across_guilds(
         if !is_admin
             && (!gcfg.flag_moderator_role_ids.is_empty() || gcfg.welcome_wagon_role_id.is_some())
         {
-            let member_url = format!("https://discord.com/api/users/@me/guilds/{gid}/member");
+            let member_url = format!("https://discord.com/api/v10/users/@me/guilds/{gid}/member");
             let member_resp = state
                 .http_client
                 .get(&member_url)
                 .bearer_auth(oauth_access_token)
                 .send()
                 .await
-                .map_err(|_| VerifyStaffError::DiscordApiUnavailable)?;
+                .map_err(|err| {
+                    warn!(
+                        user_id,
+                        guild_id = gid,
+                        error = %err,
+                        "Failed to contact Discord /v10/users/@me/guilds/{gid}/member"
+                    );
+                    VerifyStaffError::DiscordApiUnavailable
+                })?;
 
             if member_resp.status().is_success() {
                 if let Ok(member) = member_resp.json::<DiscordGuildMember>().await {
@@ -378,6 +457,12 @@ pub(super) async fn verify_user_across_guilds(
                     }
                 }
             } else if member_resp.status() != reqwest::StatusCode::NOT_FOUND {
+                warn!(
+                    user_id,
+                    guild_id = gid,
+                    status = %member_resp.status(),
+                    "Discord /v10/users/@me/guilds/{gid}/member returned non-success status"
+                );
                 return Err(VerifyStaffError::DiscordApiUnavailable);
             }
         }
@@ -397,9 +482,66 @@ pub(super) async fn verify_user_across_guilds(
         });
     }
 
+    if !oauth_guilds_ok && grants.is_empty() && !is_owner {
+        return Err(VerifyStaffError::DiscordApiUnavailable);
+    }
+
     Ok(OAuthGuildVerification {
         grants,
         manageable_guilds,
         primary_nick,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_guild_deserializes_v10_string_and_legacy_integer_permissions() {
+        let payload = r#"[
+            {
+                "id": "123456789012345678",
+                "name": "Modern V10 Guild",
+                "icon": "abc123",
+                "owner": true,
+                "permissions": "2251799813685247"
+            },
+            {
+                "id": "223456789012345678",
+                "name": "Legacy Integer Guild",
+                "icon": null,
+                "owner": false,
+                "permissions": 2147483647,
+                "permissions_new": "562949953421311"
+            },
+            {
+                "id": "323456789012345678",
+                "name": "Legacy Integer Only Guild",
+                "owner": false,
+                "permissions": 32
+            },
+            {
+                "id": "423456789012345678",
+                "name": "Null Permissions Guild",
+                "permissions": null
+            }
+        ]"#;
+
+        let raw: Vec<RawOAuthGuild> = serde_json::from_str(payload).unwrap();
+        let guilds: Vec<CachedOAuthGuild> = raw.into_iter().map(CachedOAuthGuild::from).collect();
+
+        assert_eq!(guilds.len(), 4);
+        assert_eq!(guilds[0].permissions, "2251799813685247");
+        assert!(guilds[0].owner);
+        // Prefers 64-bit `permissions_new` when present alongside legacy integer `permissions`
+        assert_eq!(guilds[1].permissions, "562949953421311");
+        assert_eq!(guilds[2].permissions, "32");
+        assert_eq!(guilds[3].permissions, "");
+
+        // Round-trip through CachedOAuthGuild JSON storage in sessions.manageable_guilds_json
+        let serialized = serde_json::to_string(&guilds).unwrap();
+        let round_tripped: Vec<CachedOAuthGuild> = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_tripped, guilds);
+    }
 }

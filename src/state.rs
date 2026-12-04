@@ -276,6 +276,11 @@ impl AppState {
     ) -> Self {
         let cookie_key = derive_cookie_key(config.session_secret.as_deref());
         let http_client = reqwest::Client::builder()
+            .user_agent(concat!(
+                "WLMNBot/",
+                env!("CARGO_PKG_VERSION"),
+                " (+https://bot.wlmn.org)"
+            ))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
