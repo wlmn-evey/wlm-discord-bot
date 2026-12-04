@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   PlusIcon,
   ShieldCheckIcon,
@@ -26,6 +27,9 @@ const DOSSIER_TABS = [
   { id: 'tomato', label: 'Tomato & XP' },
   { id: 'moderation', label: 'Moderation' },
 ];
+
+const DRAWER_SPRING = { type: 'spring', stiffness: 420, damping: 38, mass: 0.85 };
+const TAB_SPRING = { type: 'spring', stiffness: 520, damping: 38, mass: 0.7 };
 
 function MemberDossierDrawer({ user, activeGuild = null }) {
   const { target, closeDossier, notifyMutation } = useDossier();
@@ -91,21 +95,17 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
     };
   }, [target?.userId, canModerate, loadDossier]);
 
-  useModalEscape(Boolean(target && canModerate), closeDossier, false);
-
-  if (!target || !canModerate) return null;
+  const isOpen = Boolean(target && canModerate);
+  useModalEscape(isOpen, closeDossier, false);
 
   const displayName =
-    dossier?.member?.display_name || target.fallbackName || `Member ${target.userId}`;
+    dossier?.member?.display_name || target?.fallbackName || (target ? `Member ${target.userId}` : 'Member');
   const isTimedOut = Boolean(dossier?.member?.communication_disabled_until);
   const isBanned = Boolean(dossier?.ban_info?.banned);
   const isSplatted = Boolean(dossier?.tomato?.splatted_until);
-  const activeTabIdx = Math.max(
-    0,
-    DOSSIER_TABS.findIndex((t) => t.id === activeTab)
-  );
 
   const refreshAfterAction = () => {
+    if (!target?.userId) return;
     loadDossier(target.userId, { silent: true });
     notifyMutation();
   };
@@ -166,139 +166,157 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
 
   return (
     <>
-      <div
-        className="fixed inset-0 z-50 flex justify-end"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Staff dossier for ${displayName}`}
-      >
-        <div
-          className="wlm-scrim-enter fixed inset-0"
-          style={{ backgroundColor: 'var(--scrim)' }}
-          onClick={closeDossier}
-          aria-hidden="true"
-        />
-        <div className="wlm-drawer-right relative z-10 w-full max-w-xl bg-card border-l border-line shadow-2xl h-full flex flex-col overflow-hidden">
-          {/* Header */}
-          <div className="px-6 pt-4 pb-3.5 bg-rail border-b border-line space-y-3.5">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                {dossier?.member?.avatar_url ? (
-                  <img
-                    src={dossier.member.avatar_url}
-                    alt={displayName}
-                    className="h-12 w-12 rounded-full border border-line shrink-0 object-cover"
-                  />
-                ) : (
-                  <UserCircleIcon className="h-12 w-12 text-ink-muted shrink-0" />
-                )}
-                <div className="min-w-0">
-                  <h2 className="text-lg font-bold text-ink truncate">{displayName}</h2>
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-muted mt-0.5">
-                    {dossier?.member?.username && <span>@{dossier.member.username}</span>}
-                    {!loading && dossier && (
-                      <span
-                        className={`px-2 py-0.5 rounded-full font-medium border ${
-                          dossier.in_guild
-                            ? 'bg-sage-bg text-sage-ink border-sage-border'
-                            : isBanned
-                              ? 'bg-clay-bg text-clay-ink border-clay-border'
-                              : 'bg-inset text-ink-secondary border-line'
-                        }`}
-                      >
-                        {dossier.in_guild ? 'In Server' : isBanned ? 'Banned' : 'Not in Server'}
-                      </span>
+      <AnimatePresence>
+        {isOpen && (
+          <div
+            className="fixed inset-0 z-50 flex justify-end"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Staff dossier for ${displayName}`}
+          >
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              className="fixed inset-0 backdrop-blur-[2px]"
+              style={{ backgroundColor: 'var(--scrim)' }}
+              onClick={closeDossier}
+              aria-hidden="true"
+            />
+            <motion.div
+              initial={{ x: '100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '100%' }}
+              transition={DRAWER_SPRING}
+              className="relative z-10 w-full max-w-xl bg-card border-l border-line shadow-2xl h-full flex flex-col overflow-hidden"
+            >
+              {/* Header */}
+              <div className="px-6 pt-4 pb-3.5 bg-rail border-b border-line space-y-3.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {dossier?.member?.avatar_url ? (
+                      <img
+                        src={dossier.member.avatar_url}
+                        alt={displayName}
+                        className="h-12 w-12 rounded-full border border-line shrink-0 object-cover"
+                      />
+                    ) : (
+                      <UserCircleIcon className="h-12 w-12 text-ink-muted shrink-0" />
                     )}
-                    {dossier?.is_new_in_town && (
-                      <span className="px-2 py-0.5 rounded-full font-medium bg-sage-bg text-sage-ink border border-sage-border">
-                        New In Town
-                      </span>
-                    )}
-                    {isTimedOut && (
-                      <span className="px-2 py-0.5 rounded-full font-medium bg-ochre-bg text-ochre-ink border border-ochre-border">
-                        Timed Out
-                      </span>
-                    )}
-                    {isSplatted && (
-                      <span className="px-2 py-0.5 rounded-full font-medium bg-clay-bg text-clay-ink border border-clay-border">
-                        Splatted
-                      </span>
-                    )}
+                    <div className="min-w-0">
+                      <h2 className="font-display text-lg font-bold text-ink truncate">{displayName}</h2>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-muted mt-0.5">
+                        {dossier?.member?.username && <span>@{dossier.member.username}</span>}
+                        {!loading && dossier && (
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-medium border ${
+                              dossier.in_guild
+                                ? 'bg-sage-bg text-sage-ink border-sage-border'
+                                : isBanned
+                                  ? 'bg-clay-bg text-clay-ink border-clay-border'
+                                  : 'bg-inset text-ink-secondary border-line'
+                            }`}
+                          >
+                            {dossier.in_guild ? 'In Server' : isBanned ? 'Banned' : 'Not in Server'}
+                          </span>
+                        )}
+                        {dossier?.is_new_in_town && (
+                          <span className="px-2 py-0.5 rounded-full font-medium bg-sage-bg text-sage-ink border border-sage-border">
+                            New In Town
+                          </span>
+                        )}
+                        {isTimedOut && (
+                          <span className="px-2 py-0.5 rounded-full font-medium bg-ochre-bg text-ochre-ink border border-ochre-border">
+                            Timed Out
+                          </span>
+                        )}
+                        {isSplatted && (
+                          <span className="px-2 py-0.5 rounded-full font-medium bg-clay-bg text-clay-ink border border-clay-border">
+                            Splatted
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={closeDossier}
+                    className="wlm-pressable text-ink-muted hover:text-ink p-1.5 rounded-lg hover:bg-hover"
+                    aria-label="Close member dossier"
+                  >
+                    <XMarkIcon className="h-5 w-5" />
+                  </button>
                 </div>
-              </div>
-              <button
-                type="button"
-                onClick={closeDossier}
-                className="wlm-pressable text-ink-muted hover:text-ink p-1.5 rounded-lg hover:bg-hover"
-                aria-label="Close member dossier"
-              >
-                <XMarkIcon className="h-5 w-5" />
-              </button>
-            </div>
 
-            {/* Smooth Sliding Segmented Tab Bar */}
-            {dossier && (
-              <div
-                className="relative grid grid-cols-4 rounded-xl bg-inset border border-line p-1"
-                role="tablist"
-                aria-label="Dossier sections"
-              >
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/4)] rounded-lg bg-accent transition-transform duration-200"
-                  style={{
-                    transform: `translateX(${activeTabIdx * 100}%)`,
-                    transitionTimingFunction: 'var(--ease-out-quart)',
-                  }}
-                />
-                {DOSSIER_TABS.map((t) => {
-                  const selected = activeTab === t.id;
-                  return (
+                {/* Spring Shared-Element Segmented Tab Bar */}
+                {dossier && (
+                  <div
+                    className="relative grid grid-cols-4 rounded-xl bg-inset border border-line p-1"
+                    role="tablist"
+                    aria-label="Dossier sections"
+                  >
+                    {DOSSIER_TABS.map((t) => {
+                      const selected = activeTab === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={selected}
+                          onClick={() => setActiveTab(t.id)}
+                          className={`relative px-2 py-1.5 rounded-lg text-xs font-semibold truncate transition-colors ${
+                            selected ? 'text-on-accent' : 'text-ink-secondary hover:text-ink'
+                          }`}
+                        >
+                          {selected && (
+                            <motion.span
+                              layoutId="wlm-dossier-tab-pill"
+                              transition={TAB_SPRING}
+                              className="absolute inset-0 rounded-lg bg-accent shadow-xs"
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span className="relative z-10">{t.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Body */}
+              <div className="flex-1 overflow-y-auto p-6 space-y-6">
+                {loading && !dossier ? (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      <SkeletonLine className="h-20 rounded-xl" />
+                      <SkeletonLine className="h-20 rounded-xl" />
+                      <SkeletonLine className="h-20 rounded-xl" />
+                      <SkeletonLine className="h-20 rounded-xl" />
+                    </div>
+                    <SkeletonLine className="h-28 rounded-xl" />
+                    <SkeletonLine className="h-28 rounded-xl" />
+                  </div>
+                ) : error && !dossier ? (
+                  <div className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3">
+                    <span>Could not load this member&apos;s dossier: {error}</span>
                     <button
-                      key={t.id}
                       type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      onClick={() => setActiveTab(t.id)}
-                      className={`relative z-10 px-2 py-1.5 rounded-lg text-xs font-semibold truncate transition-colors ${
-                        selected ? 'text-on-accent' : 'text-ink-secondary hover:text-ink'
-                      }`}
+                      onClick={() => loadDossier(target.userId)}
+                      className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill text-on-accent"
                     >
-                      {t.label}
+                      Retry
                     </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Body */}
-          <div className="flex-1 overflow-y-auto p-6 space-y-6">
-            {loading && !dossier ? (
-              <div className="space-y-4">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  <SkeletonLine className="h-20 rounded-xl" />
-                  <SkeletonLine className="h-20 rounded-xl" />
-                  <SkeletonLine className="h-20 rounded-xl" />
-                  <SkeletonLine className="h-20 rounded-xl" />
-                </div>
-                <SkeletonLine className="h-28 rounded-xl" />
-                <SkeletonLine className="h-28 rounded-xl" />
-              </div>
-            ) : error && !dossier ? (
-              <div className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3">
-                <span>Could not load this member&apos;s dossier: {error}</span>
-                <button
-                  type="button"
-                  onClick={() => loadDossier(target.userId)}
-                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill text-on-accent"
-                >
-                  Retry
-                </button>
-              </div>
-            ) : dossier ? (
-              <div key={activeTab} className="wlm-page-enter space-y-6">
+                  </div>
+                ) : dossier ? (
+                  <motion.div
+                    key={activeTab}
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                    className="space-y-6"
+                  >
                 {activeTab === 'overview' && (
                   <>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -626,11 +644,13 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                     onSuccess={refreshAfterAction}
                   />
                 )}
+                  </motion.div>
+                ) : null}
               </div>
-            ) : null}
+            </motion.div>
           </div>
-        </div>
-      </div>
+        )}
+      </AnimatePresence>
 
       <ConfirmDialog
         open={Boolean(deleteNoteTarget)}

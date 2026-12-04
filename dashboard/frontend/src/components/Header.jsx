@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Bars3Icon,
-  CheckCircleIcon,
   ChevronRightIcon,
   ComputerDesktopIcon,
   ExclamationCircleIcon,
@@ -61,8 +61,8 @@ function Header({
 
   return (
     <>
-      <header className="bg-card border-b border-line text-ink px-4 md:px-6 py-2.5 flex items-center justify-between gap-3 shrink-0">
-        {/* Left: Orientation breadcrumb + bot health */}
+      <header className="bg-card/88 backdrop-blur-md border-b border-line text-ink px-4 md:px-6 py-2.5 flex items-center justify-between gap-3 shrink-0 z-20">
+        {/* Left: Orientation breadcrumb + breathing bot status */}
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
@@ -75,7 +75,7 @@ function Header({
           <BrandBadge size="sm" className="md:hidden" />
 
           <nav aria-label="Current location" className="flex items-center gap-1.5 min-w-0">
-            <span className="text-sm font-semibold text-ink truncate max-w-[125px] sm:max-w-[220px]">
+            <span className="font-display text-sm font-bold text-ink truncate max-w-[125px] sm:max-w-[220px]">
               {activeGuild ? activeGuild.name : 'WLM Staff Console'}
             </span>
             {currentSection && (
@@ -89,9 +89,18 @@ function Header({
                     {currentGroup} /
                   </span>
                 )}
-                <span className="hidden sm:inline text-sm font-medium text-ink-secondary truncate">
-                  {currentSection}
-                </span>
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.span
+                    key={currentSection}
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                    className="hidden sm:inline text-sm font-semibold text-accent-ink truncate"
+                  >
+                    {currentSection}
+                  </motion.span>
+                </AnimatePresence>
               </>
             )}
           </nav>
@@ -112,7 +121,10 @@ function Header({
             title={isOnline ? `Connected as ${status?.bot_tag || 'Bot'}` : 'Bot offline'}
           >
             {isOnline ? (
-              <CheckCircleIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span
+                className="wlm-status-dot h-2 w-2 rounded-full bg-sage-fill shrink-0"
+                aria-hidden="true"
+              />
             ) : (
               <ExclamationCircleIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             )}
@@ -126,7 +138,7 @@ function Header({
             <button
               type="button"
               onClick={onOpenQuickJump}
-              className="wlm-pressable md:hidden inline-flex items-center justify-center rounded-lg border border-line bg-inset hover:bg-hover text-ink-secondary hover:text-ink p-1.5"
+              className="wlm-pressable md:hidden inline-flex items-center justify-center rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink p-1.5"
               aria-label="Quick jump to page"
               title="Quick jump"
             >
@@ -160,7 +172,7 @@ function Header({
                   <button
                     type="button"
                     onClick={() => setSessionsOpen(true)}
-                    className="wlm-pressable hidden sm:inline-flex items-center gap-1 text-xs rounded-lg border border-line bg-inset hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium"
+                    className="wlm-pressable hidden sm:inline-flex items-center gap-1 text-xs rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium"
                     title="Manage your signed-in browsers"
                     aria-label="Manage your signed-in browsers"
                   >
@@ -170,7 +182,7 @@ function Header({
                   <button
                     type="button"
                     onClick={onLogout}
-                    className="wlm-pressable text-xs rounded-lg border border-line bg-inset hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium whitespace-nowrap"
+                    className="wlm-pressable text-xs rounded-xl border border-line bg-card hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium whitespace-nowrap"
                   >
                     Sign Out
                   </button>

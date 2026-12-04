@@ -5,7 +5,7 @@ import ComfortControls from './ComfortControls';
 
 function ConfigError({ missingKeys, onRetry }) {
   return (
-    <div className="min-h-screen bg-canvas text-ink flex flex-col items-center justify-center p-4 relative">
+    <div className="min-h-screen wlm-atelier-bg text-ink flex flex-col items-center justify-center p-4 relative">
       <div className="fixed top-4 right-4 z-30">
         <ComfortControls />
       </div>
@@ -16,7 +16,7 @@ function ConfigError({ missingKeys, onRetry }) {
             <ExclamationTriangleIcon className="h-6 w-6" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-xl font-bold text-ink">Bot Startup Configuration Missing</h1>
+            <h1 className="font-display text-xl font-bold text-ink">Bot Startup Configuration Missing</h1>
             <p className="text-sm text-ink-muted mt-1 leading-relaxed">
               Add the core bot credentials to your server environment before connecting to Discord.
               Per-server channels and roles are configured inside the dashboard once the bot is online.

@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en" data-theme="dark" data-motion="full" data-density="comfortable">
+<html lang="en" data-theme="light" data-motion="full" data-density="comfortable">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#161b1d" />
+    <meta name="theme-color" content="#fafaf7" />
     <meta name="description" content="Wanna Learn More Network Discord Bot Staff Dashboard and Member Portals" />
     <meta property="og:title" content="WLM Staff Dashboard" />
     <meta property="og:description" content="Wanna Learn More Network community dashboard and member portals." />
@@ -16,7 +16,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:ital,wght@0,400..700;1,400..700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:ital,wght@0,400..700;1,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
       rel="stylesheet"
     />
     <title>WLM Staff Dashboard</title>
@@ -24,7 +24,8 @@
       (function () {
         try {
           var root = document.documentElement;
-          var storedTheme = localStorage.getItem('wlm_theme') || 'system';
+          // Sunlit Light Mode is the default for first-time visitors (overridable to Dark or Auto).
+          var storedTheme = localStorage.getItem('wlm_theme') || 'light';
           var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
           var resolvedTheme =
             storedTheme === 'light' || storedTheme === 'dark'
@@ -37,7 +38,7 @@
 
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) {
-            meta.setAttribute('content', resolvedTheme === 'light' ? '#f6f4ef' : '#161b1d');
+            meta.setAttribute('content', resolvedTheme === 'light' ? '#fafaf7' : '#12181b');
           }
 
           var storedMotion = localStorage.getItem('wlm_motion') || 'system';

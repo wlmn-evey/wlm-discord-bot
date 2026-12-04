@@ -8,11 +8,21 @@ import {
   useNavigate,
   useParams,
 } from 'react-router-dom';
+import { motion } from 'motion/react';
+import {
+  ArrowRightIcon,
+  HeartIcon,
+  ScaleIcon,
+  ShieldCheckIcon,
+  UserCircleIcon,
+} from '@heroicons/react/24/outline';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import BrandLogo from './components/BrandLogo';
 import ComfortControls from './components/ComfortControls';
 import QuickJumpModal from './components/QuickJumpModal';
+import MolecularField from './components/MolecularField';
+import SpotlightSurface from './components/SpotlightSurface';
 import Dashboard from './pages/Dashboard';
 import Members from './pages/Members';
 import WelcomeWagon from './pages/WelcomeWagon';
@@ -99,7 +109,7 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
   useQuickJumpShortcut(toggleQuickJump);
 
   return (
-    <div className="flex h-screen bg-canvas text-ink overflow-hidden">
+    <div className="flex h-screen wlm-atelier-bg text-ink overflow-hidden">
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[80] focus:px-3.5 focus:py-2 focus:rounded-xl focus:bg-accent focus:text-on-accent focus:text-sm focus:font-semibold"
@@ -229,7 +239,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const guildHome = `/g/${guildId}`;
 
   return (
-    <div className="flex h-screen bg-canvas text-ink overflow-hidden">
+    <div className="flex h-screen wlm-atelier-bg text-ink overflow-hidden">
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[80] focus:px-3.5 focus:py-2 focus:rounded-xl focus:bg-accent focus:text-on-accent focus:text-sm focus:font-semibold"
@@ -474,7 +484,7 @@ function LegacyGuildRedirect({ subPath = '' }) {
 
   if (!loadedOnce && connectedGuilds.length === 0) {
     return (
-      <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
+      <div className="wlm-atelier-bg text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
         <BrandLogo className="h-16 w-auto opacity-95" />
         <p className="text-sm text-ink-muted">Loading your Discord servers...</p>
       </div>
@@ -670,7 +680,7 @@ function AppInner() {
 
   if (loading) {
     return (
-      <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
+      <div className="wlm-atelier-bg text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
         <BrandLogo className="h-18 w-auto opacity-95" />
         <p className="text-sm text-ink-muted">Loading WLM Staff Dashboard...</p>
       </div>
@@ -679,14 +689,21 @@ function AppInner() {
 
   if (error) {
     return (
-      <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center p-6 relative">
+      <div className="wlm-atelier-bg text-ink h-screen flex flex-col items-center justify-center p-6 relative">
         <div className="fixed top-4 right-4 z-30">
           <ComfortControls />
         </div>
-        <div className="wlm-surface wlm-dialog-enter p-7 max-w-lg w-full space-y-4">
+        <motion.div
+          initial={{ opacity: 0, y: 12, scale: 0.985 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.36, ease: [0.16, 1, 0.3, 1] }}
+          className="wlm-surface p-7 max-w-lg w-full space-y-4"
+        >
           <BrandLogo className="h-12 w-auto" />
           <div>
-            <h1 className="text-xl font-bold text-clay-ink">Can&apos;t Reach the Bot Right Now</h1>
+            <h1 className="font-display text-xl font-bold text-clay-ink">
+              Can&apos;t Reach the Bot Right Now
+            </h1>
             <p className="text-sm text-ink-secondary mt-1.5 leading-relaxed">
               The dashboard could not connect to the bot server ({error}).
             </p>
@@ -698,7 +715,7 @@ function AppInner() {
           >
             Try Again
           </button>
-        </div>
+        </motion.div>
       </div>
     );
   }
@@ -709,14 +726,21 @@ function AppInner() {
 
   if (status && !status.auth_required && !user) {
     return (
-      <div className="min-h-screen bg-canvas text-ink flex items-center justify-center p-4 relative">
+      <div className="min-h-screen wlm-atelier-bg text-ink flex items-center justify-center p-4 relative">
         <div className="fixed top-4 right-4 z-30">
           <ComfortControls />
         </div>
-        <div className="wlm-surface wlm-dialog-enter p-7 sm:p-8 max-w-lg w-full space-y-4">
+        <motion.div
+          initial={{ opacity: 0, y: 12, scale: 0.985 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.36, ease: [0.16, 1, 0.3, 1] }}
+          className="wlm-surface p-7 sm:p-8 max-w-lg w-full space-y-4"
+        >
           <BrandLogo className="h-12 w-auto" />
           <div>
-            <h1 className="text-xl font-bold text-ochre-ink">Dashboard Access Blocked</h1>
+            <h1 className="font-display text-xl font-bold text-ochre-ink">
+              Dashboard Access Blocked
+            </h1>
             <p className="text-sm text-ink-secondary leading-relaxed mt-1.5">
               {localAuthBlockedMessage ||
                 'Local development bypass is disabled for this connection. Open the dashboard directly from localhost (127.0.0.1) or configure Discord OAuth.'}
@@ -729,23 +753,49 @@ function AppInner() {
           >
             Try Again
           </button>
-        </div>
+        </motion.div>
       </div>
     );
   }
 
   if (status && status.auth_required && !user) {
+    const portalLinks = [
+      { to: '/profile', label: 'Community Profile', desc: 'Your level, badges & bio', icon: UserCircleIcon },
+      { to: '/privacy', label: 'Privacy Settings', desc: 'Exports & visibility', icon: ShieldCheckIcon },
+      { to: '/appeals', label: 'Moderation Appeals', desc: 'Check or submit an appeal', icon: ScaleIcon },
+      { to: '/donate', label: 'Supporter Role', desc: 'Link your contribution', icon: HeartIcon },
+    ];
+
     return (
-      <div className="min-h-screen bg-canvas text-ink flex flex-col items-center justify-center p-4 sm:p-6 relative">
+      <div className="min-h-screen wlm-atelier-bg text-ink flex flex-col items-center justify-center p-4 sm:p-6 relative overflow-hidden">
+        <MolecularField density={26} />
         <div className="fixed top-4 right-4 z-30">
           <ComfortControls />
         </div>
-        <div className="wlm-surface wlm-dialog-enter p-7 sm:p-9 max-w-md w-full space-y-6">
-          <div className="text-center space-y-3">
-            <BrandLogo className="h-20 w-auto mx-auto" />
+        <motion.div
+          initial={{ opacity: 0, y: 16, scale: 0.98 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.44, ease: [0.16, 1, 0.3, 1] }}
+          className="relative z-10 wlm-surface bg-card/95 backdrop-blur-md p-7 sm:p-9 max-w-md w-full space-y-6"
+        >
+          <div className="text-center space-y-3.5">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.92 }}
+              animate={{ opacity: 1, scale: 1 }}
+              transition={{ duration: 0.4, delay: 0.06, ease: [0.16, 1, 0.3, 1] }}
+              className="inline-flex flex-col items-center gap-2.5"
+            >
+              <BrandLogo className="h-20 w-auto mx-auto" />
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wide bg-accent-soft text-accent-ink border border-accent-border">
+                <span className="wlm-status-dot h-1.5 w-1.5 rounded-full bg-sage-fill" aria-hidden="true" />
+                Community Operations
+              </span>
+            </motion.div>
             <div>
-              <h1 className="text-2xl font-bold text-ink tracking-tight">WLM Staff Console</h1>
-              <p className="text-sm text-ink-muted mt-1.5 leading-relaxed">
+              <h1 className="font-display text-2xl sm:text-[1.7rem] font-bold text-ink tracking-tight">
+                WLM Staff Console
+              </h1>
+              <p className="text-sm text-ink-muted mt-1.5 leading-relaxed text-balance">
                 Sign in with Discord to review flags, welcome newcomers, check channel health, and
                 manage your community servers.
               </p>
@@ -788,9 +838,13 @@ function AppInner() {
           {status.oauth_configured ? (
             <a
               href={apiUrl('/api/auth/login')}
-              className="wlm-pressable inline-flex items-center justify-center w-full bg-accent hover:bg-accent-hover text-on-accent font-semibold py-3 px-4 rounded-xl text-sm"
+              className="group wlm-pressable inline-flex items-center justify-center gap-2 w-full bg-accent hover:bg-accent-hover text-on-accent font-semibold py-3.5 px-5 rounded-xl text-sm shadow-sm transition-colors"
             >
-              Sign in with Discord
+              <span>Sign in with Discord</span>
+              <ArrowRightIcon
+                className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
+                aria-hidden="true"
+              />
             </a>
           ) : (
             <div className="text-left wlm-inset p-4 text-sm text-ink-secondary space-y-2">
@@ -804,35 +858,33 @@ function AppInner() {
             </div>
           )}
 
-          <div className="pt-4 border-t border-line space-y-2.5">
+          <div className="pt-5 border-t border-line space-y-3">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted text-center">
               Member Self-Service Portals
             </p>
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <Link
-                to="/profile"
-                className="wlm-pressable rounded-xl border border-line bg-inset hover:bg-hover px-3 py-2 text-center font-medium text-ink-secondary hover:text-ink"
-              >
-                Community Profile
-              </Link>
-              <Link
-                to="/privacy"
-                className="wlm-pressable rounded-xl border border-line bg-inset hover:bg-hover px-3 py-2 text-center font-medium text-ink-secondary hover:text-ink"
-              >
-                Privacy Settings
-              </Link>
-              <Link
-                to="/appeals"
-                className="wlm-pressable rounded-xl border border-line bg-inset hover:bg-hover px-3 py-2 text-center font-medium text-ink-secondary hover:text-ink"
-              >
-                Moderation Appeals
-              </Link>
-              <Link
-                to="/donate"
-                className="wlm-pressable rounded-xl border border-line bg-inset hover:bg-hover px-3 py-2 text-center font-medium text-ink-secondary hover:text-ink"
-              >
-                Supporter Role
-              </Link>
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              {portalLinks.map((portal) => {
+                const PortalIcon = portal.icon;
+                return (
+                  <SpotlightSurface
+                    key={portal.to}
+                    as={Link}
+                    to={portal.to}
+                    className="group wlm-pressable rounded-xl border border-line bg-inset/80 hover:bg-card hover:border-line-strong px-3 py-2.5 text-left transition-colors"
+                  >
+                    <div className="flex items-center gap-2">
+                      <PortalIcon
+                        className="h-4 w-4 text-accent-ink shrink-0 transition-transform duration-200 group-hover:scale-105"
+                        aria-hidden="true"
+                      />
+                      <span className="font-semibold text-ink truncate">{portal.label}</span>
+                    </div>
+                    <p className="text-[11px] text-ink-muted mt-1 leading-snug truncate">
+                      {portal.desc}
+                    </p>
+                  </SpotlightSurface>
+                );
+              })}
             </div>
             <div className="flex items-center justify-center gap-4 pt-1 text-xs text-ink-muted">
               <Link to="/legal/privacy" className="hover:text-accent-ink transition-colors">
@@ -844,7 +896,7 @@ function AppInner() {
               </Link>
             </div>
           </div>
-        </div>
+        </motion.div>
       </div>
     );
   }

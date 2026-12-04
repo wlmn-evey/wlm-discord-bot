@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { flushSync } from 'react-dom';
+import { MotionConfig } from 'motion/react';
 import { PreferencesContext } from './PreferencesContext';
 
 const THEME_KEY = 'wlm_theme';
@@ -23,7 +25,7 @@ function writeStored(key, value) {
 }
 
 function getSystemDark() {
-  if (typeof window === 'undefined' || !window.matchMedia) return true;
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
   return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
@@ -32,9 +34,20 @@ function getSystemReducedMotion() {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+function applyThemeToDom(resolvedTheme) {
+  const root = document.documentElement;
+  root.dataset.theme = resolvedTheme;
+  root.style.colorScheme = resolvedTheme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute('content', resolvedTheme === 'light' ? '#fafaf7' : '#12181b');
+  }
+}
+
 export function PreferencesProvider({ children }) {
+  // Default first-time visitors to airy Sunlit Light Mode.
   const [themePreference, setThemePreferenceState] = useState(() =>
-    readStored(THEME_KEY, ['system', 'light', 'dark'], 'system')
+    readStored(THEME_KEY, ['system', 'light', 'dark'], 'light')
   );
   const [motionPreference, setMotionPreferenceState] = useState(() =>
     readStored(MOTION_KEY, ['system', 'full', 'calm'], 'system')
@@ -81,13 +94,7 @@ export function PreferencesProvider({ children }) {
   const isCalmMotion = resolvedMotion === 'calm';
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.dataset.theme = resolvedTheme;
-    root.style.colorScheme = resolvedTheme;
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) {
-      meta.setAttribute('content', resolvedTheme === 'light' ? '#f6f4ef' : '#161b1d');
-    }
+    applyThemeToDom(resolvedTheme);
   }, [resolvedTheme]);
 
   useEffect(() => {
@@ -99,18 +106,94 @@ export function PreferencesProvider({ children }) {
   }, [density]);
 
   const setThemePreference = useCallback((next) => {
-    const safe = ['system', 'light', 'dark'].includes(next) ? next : 'system';
+    const safe = ['system', 'light', 'dark'].includes(next) ? next : 'light';
     setThemePreferenceState(safe);
     writeStored(THEME_KEY, safe);
   }, []);
 
-  const cycleTheme = useCallback(() => {
-    setThemePreferenceState((prev) => {
-      const next = prev === 'light' ? 'dark' : prev === 'dark' ? 'system' : 'light';
-      writeStored(THEME_KEY, next);
-      return next;
-    });
-  }, []);
+  /**
+   * Circular View-Transition sunlight/moonlight wipe radiating from the clicked control.
+   * Degrades cleanly to an instant switch under Calm Motion or browsers without View Transitions.
+   */
+  const transitionTheme = useCallback(
+    (next, event = null) => {
+      const safe = ['system', 'light', 'dark'].includes(next) ? next : 'light';
+      const nextResolved =
+        safe === 'light' || safe === 'dark' ? safe : systemDark ? 'dark' : 'light';
+
+      const canAnimate =
+        !isCalmMotion &&
+        typeof document !== 'undefined' &&
+        typeof document.startViewTransition === 'function' &&
+        nextResolved !== resolvedTheme;
+
+      if (!canAnimate) {
+        setThemePreferenceState(safe);
+        writeStored(THEME_KEY, safe);
+        return;
+      }
+
+      let x = window.innerWidth - 80;
+      let y = 28;
+      if (event) {
+        if (typeof event.clientX === 'number' && event.clientX > 0) {
+          x = event.clientX;
+          y = event.clientY;
+        } else if (event.currentTarget && typeof event.currentTarget.getBoundingClientRect === 'function') {
+          const rect = event.currentTarget.getBoundingClientRect();
+          x = rect.left + rect.width / 2;
+          y = rect.top + rect.height / 2;
+        }
+      }
+
+      const endRadius = Math.hypot(
+        Math.max(x, window.innerWidth - x),
+        Math.max(y, window.innerHeight - y)
+      );
+
+      document.documentElement.classList.add('wlm-theme-transitioning');
+      const vt = document.startViewTransition(() => {
+        flushSync(() => {
+          setThemePreferenceState(safe);
+          writeStored(THEME_KEY, safe);
+        });
+        applyThemeToDom(nextResolved);
+      });
+
+      vt.ready
+        .then(() => {
+          document.documentElement.animate(
+            {
+              clipPath: [
+                `circle(0px at ${x}px ${y}px)`,
+                `circle(${endRadius}px at ${x}px ${y}px)`,
+              ],
+            },
+            {
+              duration: 460,
+              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+              pseudoElement: '::view-transition-new(root)',
+            }
+          );
+        })
+        .catch(() => {
+          // Ignore aborted transitions when rapidly toggled
+        });
+
+      vt.finished.finally(() => {
+        document.documentElement.classList.remove('wlm-theme-transitioning');
+      });
+    },
+    [isCalmMotion, resolvedTheme, systemDark]
+  );
+
+  const cycleTheme = useCallback(
+    (event = null) => {
+      const next = resolvedTheme === 'light' ? 'dark' : 'light';
+      transitionTheme(next, event);
+    },
+    [resolvedTheme, transitionTheme]
+  );
 
   const setMotionPreference = useCallback((next) => {
     const safe = ['system', 'full', 'calm'].includes(next) ? next : 'system';
@@ -147,6 +230,7 @@ export function PreferencesProvider({ children }) {
       themePreference,
       resolvedTheme,
       setThemePreference,
+      transitionTheme,
       cycleTheme,
       motionPreference,
       resolvedMotion,
@@ -162,6 +246,7 @@ export function PreferencesProvider({ children }) {
       themePreference,
       resolvedTheme,
       setThemePreference,
+      transitionTheme,
       cycleTheme,
       motionPreference,
       resolvedMotion,
@@ -175,5 +260,11 @@ export function PreferencesProvider({ children }) {
     ]
   );
 
-  return <PreferencesContext.Provider value={value}>{children}</PreferencesContext.Provider>;
+  return (
+    <PreferencesContext.Provider value={value}>
+      <MotionConfig reducedMotion={isCalmMotion ? 'always' : 'never'}>
+        {children}
+      </MotionConfig>
+    </PreferencesContext.Provider>
+  );
 }
