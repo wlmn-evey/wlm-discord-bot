@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   CheckCircleIcon,
   ExclamationCircleIcon,
@@ -7,6 +8,8 @@ import {
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { ToastContext } from './ToastContext';
+
+const TOAST_SPRING = { type: 'spring', stiffness: 460, damping: 34, mass: 0.75 };
 
 const STYLES = {
   success: {
@@ -65,13 +68,18 @@ function ToastItem({ item, onDismiss }) {
   }, [startTimer]);
 
   return (
-    <div
+    <motion.div
+      layout
+      initial={{ opacity: 0, y: 14, scale: 0.96 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, x: 24, scale: 0.96 }}
+      transition={TOAST_SPRING}
       role="status"
       onMouseEnter={pauseTimer}
       onMouseLeave={startTimer}
       onFocus={pauseTimer}
       onBlur={startTimer}
-      className={`wlm-toast-item wlm-toast-enter pointer-events-auto relative overflow-hidden rounded-xl border shadow-lg text-sm ${cfg.box}`}
+      className={`wlm-toast-item pointer-events-auto relative overflow-hidden rounded-xl border shadow-lg text-sm ${cfg.box}`}
     >
       <div className="flex items-start gap-2.5 px-3.5 py-3">
         <Icon className={`h-5 w-5 shrink-0 mt-0.5 ${cfg.iconColor}`} aria-hidden="true" />
@@ -93,7 +101,7 @@ function ToastItem({ item, onDismiss }) {
           />
         </div>
       )}
-    </div>
+    </motion.div>
   );
 }
 
@@ -130,9 +138,11 @@ export function ToastProvider({ children }) {
         aria-atomic="false"
         className="fixed bottom-4 right-4 z-[70] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
       >
-        {toasts.map((item) => (
-          <ToastItem key={item.id} item={item} onDismiss={dismissToast} />
-        ))}
+        <AnimatePresence mode="popLayout" initial={false}>
+          {toasts.map((item) => (
+            <ToastItem key={item.id} item={item} onDismiss={dismissToast} />
+          ))}
+        </AnimatePresence>
       </div>
     </ToastContext.Provider>
   );

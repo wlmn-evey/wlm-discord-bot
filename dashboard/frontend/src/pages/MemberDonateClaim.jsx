@@ -297,7 +297,7 @@ export default function MemberDonateClaim() {
   const activeLinks = (statusData?.links || []).filter((l) => l.status !== 'revoked');
 
   return (
-    <div className="min-h-screen bg-canvas text-ink py-8 sm:py-10 px-4 sm:px-6">
+    <div className="min-h-screen wlm-atelier-bg text-ink py-8 sm:py-10 px-4 sm:px-6">
       <div className="max-w-3xl mx-auto space-y-6 wlm-page-enter">
         <MemberPortalHeader activePortal="donate" selectedGuildId={selectedGuildId} />
 

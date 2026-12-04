@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   GlobeAltIcon,
   MagnifyingGlassIcon,
@@ -15,9 +16,10 @@ import { NAV_GROUPS } from '../navigation';
 import { usePreferences } from '../context/PreferencesContext';
 import { useModalEscape } from './modalStack';
 
+const HIGHLIGHT_SPRING = { type: 'spring', stiffness: 520, damping: 36, mass: 0.65 };
+
 /**
- * Calm Quick Jump dialog (Cmd+K / Ctrl+K) for jumping straight to any page,
- * switching servers, or adjusting sensory comfort without hunting through menus.
+ * Spring-animated Quick Jump command palette (Cmd+K / Ctrl+K) with gliding selection pill.
  */
 export default function QuickJumpModal({
   open,
@@ -32,7 +34,7 @@ export default function QuickJumpModal({
   const navigate = useNavigate();
   const {
     resolvedTheme,
-    setThemePreference,
+    transitionTheme,
     isCalmMotion,
     toggleCalmMotion,
     density,
@@ -117,12 +119,12 @@ export default function QuickJumpModal({
         group: 'Display & Comfort',
         label:
           resolvedTheme === 'dark'
-            ? 'Switch to Warm Light mode'
-            : 'Switch to Calm Dark mode',
+            ? 'Switch to Sunlit Light mode'
+            : 'Switch to Twilight Dark mode',
         hint: 'Appearance',
-        keywords: 'theme dark light paper glare color mode',
+        keywords: 'theme dark light daylight paper glare color mode',
         icon: resolvedTheme === 'dark' ? SunIcon : MoonIcon,
-        action: () => setThemePreference(resolvedTheme === 'dark' ? 'light' : 'dark'),
+        action: (e) => transitionTheme(resolvedTheme === 'dark' ? 'light' : 'dark', e),
       },
       {
         id: 'pref:motion',
@@ -156,7 +158,7 @@ export default function QuickJumpModal({
     isBotOwner,
     connectedGuilds,
     resolvedTheme,
-    setThemePreference,
+    transitionTheme,
     isCalmMotion,
     toggleCalmMotion,
     density,
@@ -171,11 +173,11 @@ export default function QuickJumpModal({
 
   const clampedIndex = filtered.length > 0 ? Math.min(selectedIndex, filtered.length - 1) : 0;
 
-  const activate = (entry) => {
+  const activate = (entry, event = null) => {
     if (!entry) return;
     if (entry.action) {
-      entry.action();
       onClose();
+      entry.action(event);
       return;
     }
     if (entry.href) {
@@ -188,97 +190,117 @@ export default function QuickJumpModal({
     }
   };
 
-  if (!open) return null;
-
   return (
-    <div
-      className="fixed inset-0 z-[65] flex items-start justify-center px-4 pt-[12vh]"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Quick Jump"
-    >
-      <div
-        className="wlm-scrim-enter fixed inset-0"
-        style={{ backgroundColor: 'var(--scrim)' }}
-        onClick={onClose}
-        aria-hidden="true"
-      />
-      <div className="wlm-dialog-enter wlm-popover relative z-10 w-full max-w-lg rounded-2xl overflow-hidden">
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-line">
-          <MagnifyingGlassIcon className="h-5 w-5 text-ink-muted shrink-0" aria-hidden="true" />
-          <input
-            ref={inputRef}
-            type="text"
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setSelectedIndex(0);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                setSelectedIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0));
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                setSelectedIndex((i) =>
-                  filtered.length ? (i - 1 + filtered.length) % filtered.length : 0
-                );
-              } else if (e.key === 'Enter' && filtered[clampedIndex]) {
-                e.preventDefault();
-                activate(filtered[clampedIndex]);
-              }
-            }}
-            placeholder="Jump to a page, switch server, or adjust comfort..."
-            aria-label="Search pages and settings"
-            className="flex-1 bg-transparent border-0 text-sm text-ink placeholder:text-ink-muted focus:outline-none"
-          />
-          <button
-            type="button"
+    <AnimatePresence>
+      {open && (
+        <div
+          className="fixed inset-0 z-[65] flex items-start justify-center px-4 pt-[12vh]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Quick Jump"
+        >
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 backdrop-blur-[2px]"
+            style={{ backgroundColor: 'var(--scrim)' }}
             onClick={onClose}
-            className="text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover transition-colors"
-            aria-label="Close quick jump"
+            aria-hidden="true"
+          />
+          <motion.div
+            initial={{ opacity: 0, y: 10, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 6, scale: 0.97 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className="wlm-popover relative z-10 w-full max-w-lg rounded-2xl overflow-hidden"
           >
-            <XMarkIcon className="h-4 w-4" />
-          </button>
-        </div>
-
-        <div className="max-h-80 overflow-y-auto p-2 space-y-0.5">
-          {filtered.length === 0 ? (
-            <div className="px-4 py-8 text-center text-sm text-ink-muted">
-              No matching pages or controls for &ldquo;{query}&rdquo;.
+            <div className="flex items-center gap-3 px-4 py-3.5 border-b border-line">
+              <MagnifyingGlassIcon className="h-5 w-5 text-accent-ink shrink-0" aria-hidden="true" />
+              <input
+                ref={inputRef}
+                type="text"
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setSelectedIndex(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setSelectedIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setSelectedIndex((i) =>
+                      filtered.length ? (i - 1 + filtered.length) % filtered.length : 0
+                    );
+                  } else if (e.key === 'Enter' && filtered[clampedIndex]) {
+                    e.preventDefault();
+                    activate(filtered[clampedIndex]);
+                  }
+                }}
+                placeholder="Jump to a page, switch server, or adjust comfort..."
+                aria-label="Search pages and settings"
+                className="flex-1 bg-transparent border-0 text-sm text-ink placeholder:text-ink-muted focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={onClose}
+                className="text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover transition-colors"
+                aria-label="Close quick jump"
+              >
+                <XMarkIcon className="h-4 w-4" />
+              </button>
             </div>
-          ) : (
-            filtered.map((entry, idx) => {
-              const Icon = entry.icon;
-              const active = idx === clampedIndex;
-              return (
-                <button
-                  key={entry.id}
-                  type="button"
-                  onMouseEnter={() => setSelectedIndex(idx)}
-                  onClick={() => activate(entry)}
-                  className={`w-full flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${
-                    active
-                      ? 'bg-accent-soft text-accent-ink'
-                      : 'text-ink-secondary hover:bg-hover hover:text-ink'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                    <span className="font-medium truncate">{entry.label}</span>
-                  </span>
-                  <span className="text-[11px] text-ink-muted shrink-0">{entry.hint}</span>
-                </button>
-              );
-            })
-          )}
-        </div>
 
-        <div className="px-4 py-2.5 border-t border-line bg-inset flex items-center justify-between text-[11px] text-ink-muted">
-          <span>Use ↑ ↓ and Enter to jump</span>
-          <span>Esc to close</span>
+            <div className="max-h-80 overflow-y-auto p-2 space-y-0.5">
+              {filtered.length === 0 ? (
+                <div className="px-4 py-8 text-center text-sm text-ink-muted">
+                  No matching pages or controls for &ldquo;{query}&rdquo;.
+                </div>
+              ) : (
+                filtered.map((entry, idx) => {
+                  const Icon = entry.icon;
+                  const active = idx === clampedIndex;
+                  return (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      onMouseEnter={() => setSelectedIndex(idx)}
+                      onClick={(e) => activate(entry, e)}
+                      className={`relative w-full flex items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${
+                        active ? 'text-accent-ink' : 'text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="wlm-quickjump-highlight"
+                          transition={HIGHLIGHT_SPRING}
+                          className="absolute inset-0 rounded-xl bg-accent-soft border border-accent-border/70"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="relative z-10 flex items-center gap-2.5 min-w-0">
+                        <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span className="font-medium truncate">{entry.label}</span>
+                      </span>
+                      <span className="relative z-10 text-[11px] text-ink-muted shrink-0">
+                        {entry.hint}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="px-4 py-2.5 border-t border-line bg-inset flex items-center justify-between text-[11px] text-ink-muted">
+              <span>Use ↑ ↓ and Enter to jump</span>
+              <span>Esc to close</span>
+            </div>
+          </motion.div>
         </div>
-      </div>
-    </div>
+      )}
+    </AnimatePresence>
   );
 }
