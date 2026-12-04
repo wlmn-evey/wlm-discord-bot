@@ -298,17 +298,49 @@ pub fn parse_transaction_value(
         .or_else(|| nested_tx.and_then(|t| read_str(t, &["campaign_code", "campaign_slug"])));
 
     let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let donated_at = read_str(
-        data,
-        &["transacted_at", "captured_at", "created_at", "donated_at"],
-    )
-    .or_else(|| {
-        nested_tx.and_then(|t| read_str(t, &["transacted_at", "captured_at", "created_at"]))
-    })
-    .unwrap_or_else(|| now_iso.clone());
+    let donated_at = if is_refund_event {
+        nested_tx
+            .and_then(|t| {
+                read_str(
+                    t,
+                    &["transacted_at", "captured_at", "donated_at", "created_at"],
+                )
+            })
+            .or_else(|| {
+                read_str(
+                    data,
+                    &["donated_at", "transacted_at", "captured_at", "created_at"],
+                )
+            })
+            .unwrap_or_else(|| now_iso.clone())
+    } else {
+        read_str(
+            data,
+            &["transacted_at", "captured_at", "donated_at", "created_at"],
+        )
+        .or_else(|| {
+            nested_tx.and_then(|t| {
+                read_str(
+                    t,
+                    &["transacted_at", "captured_at", "donated_at", "created_at"],
+                )
+            })
+        })
+        .unwrap_or_else(|| now_iso.clone())
+    };
 
     let refunded_at = if status == "refunded" || status == "partially_refunded" {
-        read_str(data, &["refunded_at", "created_at"]).or(Some(now_iso))
+        if is_refund_event {
+            read_str(data, &["refunded_at", "created_at", "updated_at"])
+                .or_else(|| nested_tx.and_then(|t| read_str(t, &["refunded_at"])))
+                .or(Some(now_iso))
+        } else {
+            // For REST / transaction payloads, `data["created_at"]` is the original donation date,
+            // never the refund timestamp — only read explicit refund/update timestamps.
+            read_str(data, &["refunded_at", "updated_at"])
+                .or_else(|| nested_tx.and_then(|t| read_str(t, &["refunded_at"])))
+                .or(Some(now_iso))
+        }
     } else {
         None
     };
@@ -368,40 +400,105 @@ pub fn parse_webhook_payload(raw_body: &[u8]) -> Result<ParsedGivebutterWebhook,
     })
 }
 
-/// Fetch transactions from the Givebutter REST API v1 (`GET /v1/transactions`).
-pub async fn fetch_givebutter_transactions(
+/// Result of a paginated Givebutter REST transactions fetch, including whether pagination hit the
+/// configured page ceiling while the API still indicated more pages remained.
+#[derive(Debug, Clone)]
+pub struct GivebutterTransactionFetchResult {
+    pub transactions: Vec<ParsedGivebutterTransaction>,
+    pub pages_fetched: usize,
+    pub truncated: bool,
+}
+
+const MAX_RATE_LIMIT_RETRIES: usize = 4;
+
+fn parse_retry_after_delay(
+    header_val: Option<&reqwest::header::HeaderValue>,
+    attempt: usize,
+) -> std::time::Duration {
+    if let Some(raw) = header_val.and_then(|v| v.to_str().ok()).map(str::trim) {
+        if let Ok(secs) = raw.parse::<u64>() {
+            return if secs == 0 {
+                std::time::Duration::from_millis(20)
+            } else {
+                std::time::Duration::from_secs(secs.min(60))
+            };
+        }
+        if let Ok(secs_f) = raw.parse::<f64>()
+            && secs_f.is_finite()
+            && secs_f >= 0.0
+        {
+            let ms = ((secs_f.min(60.0)) * 1000.0).round() as u64;
+            return std::time::Duration::from_millis(ms.max(20));
+        }
+    }
+    let backoff_secs = (1u64 << attempt.min(5)).min(30);
+    std::time::Duration::from_secs(backoff_secs)
+}
+
+/// Fetch transactions from the Givebutter REST API v1 (`GET /v1/transactions`) with HTTP 429
+/// `Retry-After` backoff/retry and pagination-ceiling truncation detection.
+pub async fn fetch_givebutter_transactions_with_meta(
     client: &reqwest::Client,
     api_base_url: &str,
     api_key: &str,
     max_pages: usize,
-) -> Result<Vec<ParsedGivebutterTransaction>, String> {
+) -> Result<GivebutterTransactionFetchResult, String> {
     let base = api_base_url.trim_end_matches('/');
     let mut all = Vec::new();
     let page_cap = max_pages.clamp(1, 50);
+    let mut pages_fetched = 0usize;
+    let mut truncated = false;
 
     for page in 1..=page_cap {
         let url = format!("{base}/transactions?page={page}&per_page=100");
-        let resp = client
-            .get(&url)
-            .bearer_auth(api_key)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| format!("Failed to reach Givebutter API: {e}"))?;
+        let mut resp_opt = None;
+        for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            let resp = client
+                .get(&url)
+                .bearer_auth(api_key)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("Failed to reach Givebutter API: {e}"))?;
 
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!(
-                "Givebutter API returned HTTP {} on page {page}.",
-                status.as_u16()
-            ));
+            let status = resp.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                if attempt >= MAX_RATE_LIMIT_RETRIES {
+                    return Err(format!(
+                        "Givebutter API returned HTTP 429 on page {page} after {MAX_RATE_LIMIT_RETRIES} retries."
+                    ));
+                }
+                let delay = parse_retry_after_delay(
+                    resp.headers().get(reqwest::header::RETRY_AFTER),
+                    attempt,
+                );
+                tracing::warn!(
+                    page,
+                    attempt = attempt + 1,
+                    delay_ms = delay.as_millis() as u64,
+                    "Givebutter API rate-limited (HTTP 429); backing off before retry"
+                );
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!(
+                    "Givebutter API returned HTTP {} on page {page}.",
+                    status.as_u16()
+                ));
+            }
+            resp_opt = Some(resp);
+            break;
         }
+        let resp = resp_opt
+            .ok_or_else(|| format!("Givebutter API failed to return a response on page {page}."))?;
 
         let body: Value = resp
             .json()
             .await
             .map_err(|e| format!("Failed to parse Givebutter API response JSON: {e}"))?;
 
+        pages_fetched = page;
         let items = body
             .get("data")
             .and_then(Value::as_array)
@@ -430,12 +527,38 @@ pub async fn fetch_givebutter_transactions(
             .and_then(Value::as_u64)
             .map(|lp| lp as usize);
 
-        if !has_next_link && last_page.is_none_or(|lp| page >= lp) {
+        let has_more_pages = has_next_link || last_page.is_some_and(|lp| page < lp);
+        if !has_more_pages {
             break;
+        }
+        if page == page_cap {
+            truncated = true;
+            tracing::warn!(
+                page_cap,
+                fetched = all.len(),
+                last_page = ?last_page,
+                "Givebutter transaction pagination reached the {page_cap}-page ceiling; older transactions/refunds may be truncated"
+            );
         }
     }
 
-    Ok(all)
+    Ok(GivebutterTransactionFetchResult {
+        transactions: all,
+        pages_fetched,
+        truncated,
+    })
+}
+
+/// Fetch transactions from the Givebutter REST API v1 (`GET /v1/transactions`).
+pub async fn fetch_givebutter_transactions(
+    client: &reqwest::Client,
+    api_base_url: &str,
+    api_key: &str,
+    max_pages: usize,
+) -> Result<Vec<ParsedGivebutterTransaction>, String> {
+    fetch_givebutter_transactions_with_meta(client, api_base_url, api_key, max_pages)
+        .await
+        .map(|r| r.transactions)
 }
 
 #[cfg(test)]

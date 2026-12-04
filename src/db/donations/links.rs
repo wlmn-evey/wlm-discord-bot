@@ -669,6 +669,7 @@ pub async fn revoke_link_by_id(
                 revoked_by = $2,
                 revoked_at = utc_now_iso(),
                 revocation_reason = COALESCE($3, revocation_reason),
+                role_synced_at = NULL,
                 updated_at = utc_now_iso()
             WHERE id = $1
             RETURNING id, guild_id, member_id, donor_email_hash, masked_email, status,
@@ -712,22 +713,127 @@ pub async fn mark_link_role_synced(pool: &PgPool, link_id: i64) -> DonationResul
     Ok(())
 }
 
-/// Auto-revoke verified links tied to a fully refunded email hash if that email has NO remaining
-/// qualifying non-refunded donations. Returns `(revoked_link, member_still_has_other_verified_link)`
-/// for every revoked row so Discord role removal can be executed safely.
-pub async fn revoke_links_for_refunded_email(
+/// Revoked donor member needing Discord Supporter role removal reconciliation across participating
+/// guilds (for example when Discord was offline or rate-limited during the original refund).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRevokedRoleCleanup {
+    pub member_id: u64,
+    pub is_auto_refund: bool,
+}
+
+/// List distinct members whose donor links in `participating_guild_ids` have been revoked without
+/// confirmed Discord role-removal sync (`role_synced_at IS NULL` or `role_synced_at < revoked_at`)
+/// and who hold NO remaining active `'verified'` link in any participating guild.
+pub async fn list_revoked_members_needing_role_cleanup(
     pool: &PgPool,
-    guild_id: u64,
+    participating_guild_ids: &[u64],
+) -> DonationResult<Vec<PendingRevokedRoleCleanup>> {
+    if participating_guild_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let guild_ids_i64: Vec<i64> = participating_guild_ids
+        .iter()
+        .map(|&id| id as i64)
+        .collect();
+    let rows: Vec<(i64, bool)> = sqlx::query_as(
+        r#"
+        SELECT
+            d.member_id,
+            BOOL_OR(d.revoked_by = 0) AS is_auto_refund
+        FROM donor_member_links d
+        WHERE d.guild_id = ANY($1::bigint[])
+          AND d.status = 'revoked'
+          AND (
+              d.role_synced_at IS NULL
+              OR (d.revoked_at IS NOT NULL AND d.role_synced_at < d.revoked_at)
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM donor_member_links v
+              WHERE v.guild_id = ANY($1::bigint[])
+                AND v.member_id = d.member_id
+                AND v.status = 'verified'
+          )
+        GROUP BY d.member_id
+        ORDER BY d.member_id ASC
+        "#,
+    )
+    .bind(&guild_ids_i64)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|(mid, is_auto_refund)| {
+            crate::serde_snowflake::from_db_id(mid).map(|nz| PendingRevokedRoleCleanup {
+                member_id: nz.get(),
+                is_auto_refund,
+            })
+        })
+        .collect())
+}
+
+/// Mark all currently revoked links for `member_id` across `participating_guild_ids` as role-synced
+/// after Discord confirms the Supporter role is no longer held across participating guilds.
+pub async fn mark_revoked_links_role_synced_for_member(
+    pool: &PgPool,
+    participating_guild_ids: &[u64],
+    member_id: u64,
+) -> DonationResult<u64> {
+    if participating_guild_ids.is_empty() {
+        return Ok(0);
+    }
+    let guild_ids_i64: Vec<i64> = participating_guild_ids
+        .iter()
+        .map(|&id| id as i64)
+        .collect();
+    let res = sqlx::query(
+        r#"
+        UPDATE donor_member_links
+        SET role_synced_at = utc_now_iso(),
+            updated_at = utc_now_iso()
+        WHERE guild_id = ANY($1::bigint[])
+          AND member_id = $2
+          AND status = 'revoked'
+        "#,
+    )
+    .bind(&guild_ids_i64)
+    .bind(member_id as i64)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Auto-revoke verified links tied to a fully refunded email hash across ALL `participating_guild_ids`
+/// (including `ledger_guild_id`) if that email has NO remaining qualifying non-refunded donations on
+/// `ledger_guild_id`. Clears `role_synced_at` so reconciliation sweeps Discord role removal cleanly
+/// even if Discord is temporarily offline or rate-limited.
+/// Returns `(revoked_link, member_still_has_other_verified_link)` for every revoked row.
+pub async fn revoke_links_for_refunded_email_across_guilds(
+    pool: &PgPool,
+    ledger_guild_id: u64,
+    participating_guild_ids: &[u64],
     donor_email_hash: &str,
     reason: &str,
 ) -> DonationResult<Vec<(DonorMemberLinkRow, bool)>> {
+    let mut scope_guild_ids: Vec<i64> = participating_guild_ids
+        .iter()
+        .map(|&id| id as i64)
+        .collect();
+    let ledger_i64 = ledger_guild_id as i64;
+    if !scope_guild_ids.contains(&ledger_i64) {
+        scope_guild_ids.push(ledger_i64);
+    }
+    scope_guild_ids.sort_unstable();
+    scope_guild_ids.dedup();
+
     let mut tx = pool.begin().await?;
 
-    // Serialize concurrent refund/new-donation operations for the same (guild_id, email_hash)
+    // Serialize concurrent refund/new-donation operations for the same (ledger_guild_id, email_hash)
     // using the exact same advisory lock key as `upsert_donation_record`.
-    lock_donor_email_xact(&mut tx, guild_id, donor_email_hash).await?;
+    lock_donor_email_xact(&mut tx, ledger_guild_id, donor_email_hash).await?;
 
-    if email_hash_has_qualifying_donation_exec(&mut *tx, guild_id, donor_email_hash).await? {
+    if email_hash_has_qualifying_donation_exec(&mut *tx, ledger_guild_id, donor_email_hash).await? {
         tx.commit().await?;
         return Ok(Vec::new());
     }
@@ -739,8 +845,9 @@ pub async fn revoke_links_for_refunded_email(
             revoked_by = 0,
             revoked_at = utc_now_iso(),
             revocation_reason = $3,
+            role_synced_at = NULL,
             updated_at = utc_now_iso()
-        WHERE guild_id = $1
+        WHERE guild_id = ANY($1::bigint[])
           AND donor_email_hash = $2
           AND status = 'verified'
         RETURNING id, guild_id, member_id, donor_email_hash, masked_email, status,
@@ -748,7 +855,7 @@ pub async fn revoke_links_for_refunded_email(
                   linked_at, verified_at, revoked_at, role_synced_at, updated_at
         "#,
     )
-    .bind(guild_id as i64)
+    .bind(&scope_guild_ids)
     .bind(donor_email_hash)
     .bind(reason)
     .fetch_all(&mut *tx)
@@ -760,14 +867,14 @@ pub async fn revoke_links_for_refunded_email(
             r#"
             SELECT id
             FROM donor_member_links
-            WHERE guild_id = $1
+            WHERE guild_id = ANY($1::bigint[])
               AND member_id = $2
               AND status = 'verified'
             LIMIT 1
             FOR UPDATE
             "#,
         )
-        .bind(guild_id as i64)
+        .bind(&scope_guild_ids)
         .bind(link.member_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -777,6 +884,32 @@ pub async fn revoke_links_for_refunded_email(
 
     tx.commit().await?;
     Ok(out)
+}
+
+/// Auto-revoke verified links tied to a fully refunded email hash across all Givebutter-participating
+/// guilds (always including `guild_id`) if that email has NO remaining qualifying non-refunded
+/// donations. Returns `(revoked_link, member_still_has_other_verified_link)` for every revoked row.
+pub async fn revoke_links_for_refunded_email(
+    pool: &PgPool,
+    guild_id: u64,
+    donor_email_hash: &str,
+    reason: &str,
+) -> DonationResult<Vec<(DonorMemberLinkRow, bool)>> {
+    let mut participating =
+        crate::db::guilds::list_givebutter_participating_guild_ids(pool, Some(guild_id))
+            .await
+            .unwrap_or_else(|_| vec![guild_id]);
+    if !participating.contains(&guild_id) {
+        participating.push(guild_id);
+    }
+    revoke_links_for_refunded_email_across_guilds(
+        pool,
+        guild_id,
+        &participating,
+        donor_email_hash,
+        reason,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -29,6 +29,48 @@ pub const FIELD_REJECT_REASON: &str = "qa_reject_reason";
 
 pub const MAX_DISCORD_SELECT_OPTIONS: usize = 25;
 
+/// Merge tag IDs submitted from a Discord edit modal (which can only display the first
+/// `MAX_DISCORD_SELECT_OPTIONS` = 25 guild tags) with any previously attached tags beyond index 25
+/// so editing a question via Discord modal never silently strips hidden tags.
+pub fn merge_modal_edited_tag_ids(
+    all_tags: &[QaTagRow],
+    existing_tags: &[QaTagRow],
+    submitted_visible_ids: &[i64],
+) -> Vec<i64> {
+    let visible_ids: HashSet<i64> = all_tags
+        .iter()
+        .take(MAX_DISCORD_SELECT_OPTIONS)
+        .map(|t| t.id)
+        .collect();
+
+    let mut hidden_existing: Vec<i64> = Vec::new();
+    for tag in existing_tags {
+        if !visible_ids.contains(&tag.id) && !hidden_existing.contains(&tag.id) {
+            hidden_existing.push(tag.id);
+        }
+    }
+
+    let mut merged: Vec<i64> = Vec::with_capacity(MAX_TAGS_PER_QUESTION);
+    let visible_cap = MAX_TAGS_PER_QUESTION.saturating_sub(hidden_existing.len());
+    for &id in submitted_visible_ids {
+        if merged.len() >= visible_cap {
+            break;
+        }
+        if !merged.contains(&id) {
+            merged.push(id);
+        }
+    }
+    for id in hidden_existing {
+        if merged.len() >= MAX_TAGS_PER_QUESTION {
+            break;
+        }
+        if !merged.contains(&id) {
+            merged.push(id);
+        }
+    }
+    merged
+}
+
 fn build_tags_select<'a>(
     tags: &[QaTagRow],
     selected_ids: &HashSet<i64>,
@@ -37,6 +79,15 @@ fn build_tags_select<'a>(
         return None;
     }
     let visible_tags: Vec<&QaTagRow> = tags.iter().take(MAX_DISCORD_SELECT_OPTIONS).collect();
+    let visible_id_set: HashSet<i64> = visible_tags.iter().map(|t| t.id).collect();
+    let hidden_selected_count = selected_ids
+        .iter()
+        .filter(|id| !visible_id_set.contains(id))
+        .count();
+    let available_slots = MAX_TAGS_PER_QUESTION.saturating_sub(hidden_selected_count);
+    if available_slots == 0 {
+        return None;
+    }
     let options: Vec<CreateSelectMenuOption<'a>> = visible_tags
         .iter()
         .map(|t| {
@@ -44,7 +95,7 @@ fn build_tags_select<'a>(
                 .default_selection(selected_ids.contains(&t.id))
         })
         .collect();
-    let max_vals = (visible_tags.len().min(MAX_TAGS_PER_QUESTION)) as u8;
+    let max_vals = (visible_tags.len().min(available_slots)) as u8;
     let menu = CreateSelectMenu::new(
         FIELD_TAGS,
         CreateSelectMenuKind::String {
@@ -56,7 +107,11 @@ fn build_tags_select<'a>(
     .max_values(max_vals)
     .required(false);
 
-    let desc = if tags.len() > MAX_DISCORD_SELECT_OPTIONS {
+    let desc = if hidden_selected_count > 0 {
+        format!(
+            "Pick up to {max_vals} visible tags ({hidden_selected_count} existing tag(s) beyond the first {MAX_DISCORD_SELECT_OPTIONS} will be preserved)."
+        )
+    } else if tags.len() > MAX_DISCORD_SELECT_OPTIONS {
         format!(
             "Pick up to {max_vals} tags (showing first {MAX_DISCORD_SELECT_OPTIONS} of {}).",
             tags.len()

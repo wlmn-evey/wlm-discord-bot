@@ -617,6 +617,18 @@ pub async fn splat(
             )
         }
         AdminSplatAction::Apply => {
+            if ctx
+                .data()
+                .is_privacy_restricted(gid, member.user.id.get(), "game_participation")
+                .await
+            {
+                ctx.say(format!(
+                    "Could not apply `🍅 Splatted` to **{}** (they are not currently participating in the Tomato Game).",
+                    member.display_name()
+                ))
+                .await?;
+                return Ok(());
+            }
             match apply_splatted_status(
                 ctx.http(),
                 ctx.cache(),

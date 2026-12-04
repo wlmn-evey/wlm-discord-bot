@@ -22,8 +22,10 @@ use crate::db::tomato::{
 };
 use crate::serde_snowflake::truncate_chars;
 
-use super::splatted::clear_splatted_role_or_queue_retry;
-use super::{ensure_configured_guild, reject_with_cooldown_refund};
+use super::splatted::{clear_splatted_across_tomato_network, clear_splatted_role_or_queue_retry};
+use super::{
+    ensure_configured_guild, reject_with_cooldown_refund, target_can_view_current_channel,
+};
 
 const MODE_PICKER_IDLE_SECS: u64 = 120;
 
@@ -108,7 +110,7 @@ pub async fn basil(
         return reject_with_cooldown_refund(
             ctx,
             format!(
-                "🛡️ **{}** has opted out of game participation via privacy settings.",
+                "🛡️ **{}** is not participating in the Tomato Game.",
                 target.display_name()
             ),
         )
@@ -275,12 +277,13 @@ pub async fn basil(
                 };
                 vec![container(Color::from_rgb(34, 197, 94), vec![text(body)])]
             };
-            let send_res = send_v2_deferred(
-                ctx,
-                card,
-                CreateAllowedMentions::new().users(vec![target.user.id]),
-            )
-            .await;
+            let allowed_mentions =
+                if target_can_view_current_channel(ctx, serenity::GuildId::new(gid), &target) {
+                    CreateAllowedMentions::new().users(vec![target.user.id])
+                } else {
+                    CreateAllowedMentions::new()
+                };
+            let send_res = send_v2_deferred(ctx, card, allowed_mentions).await;
             // Always reconcile the Splatted role even if replying to the interaction failed.
             if had_splat_record && let Some(gid) = ctx.guild_id() {
                 clear_splatted_role_or_queue_retry(
@@ -448,11 +451,11 @@ pub async fn tomato_optout(
         );
         let send_res = send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await;
         if updated != TomatoPlayMode::Full {
-            clear_splatted_role_or_queue_retry(
+            clear_splatted_across_tomato_network(
                 ctx.http(),
                 ctx.cache(),
                 &state,
-                serenity::GuildId::new(gid),
+                gid,
                 ctx.author().id,
             )
             .await;
@@ -540,11 +543,11 @@ pub async fn tomato_optout(
                     edit_v2_deferred(ctx, updated, CreateAllowedMentions::new()).await;
                 }
                 if saved != TomatoPlayMode::Full {
-                    clear_splatted_role_or_queue_retry(
+                    clear_splatted_across_tomato_network(
                         ctx.http(),
                         ctx.cache(),
                         &state,
-                        serenity::GuildId::new(gid),
+                        gid,
                         ctx.author().id,
                     )
                     .await;

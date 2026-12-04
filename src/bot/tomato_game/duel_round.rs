@@ -6,6 +6,7 @@ use serenity::{
     ButtonStyle, Color, ComponentInteraction, ComponentInteractionCollector, CreateAllowedMentions,
     CreateButton, UserId,
 };
+use tracing::{error, warn};
 
 use crate::bot::ui::unicode_emoji;
 use crate::bot::{BotContext, BotError};
@@ -16,6 +17,49 @@ use super::roll_range;
 use super::throw::spawn_ephemeral_notice;
 
 const DRAW_TIMEOUT_SECS: u64 = 10;
+
+async fn refund_duel_wager_with_retry(
+    pool: &sqlx::PgPool,
+    scope_key: &str,
+    c_id: u64,
+    o_id: u64,
+    wager: i64,
+    context: &str,
+) -> bool {
+    if wager <= 0 {
+        return true;
+    }
+    match db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await {
+        Ok(()) => true,
+        Err(first_err) => {
+            warn!(
+                scope_key,
+                challenger_id = c_id,
+                opponent_id = o_id,
+                wager,
+                context,
+                error = %first_err,
+                "Failed to refund escrowed duel wager; retrying once"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            match db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await {
+                Ok(()) => true,
+                Err(retry_err) => {
+                    error!(
+                        scope_key,
+                        challenger_id = c_id,
+                        opponent_id = o_id,
+                        wager,
+                        context,
+                        error = %retry_err,
+                        "CRITICAL: Failed to refund escrowed duel wager after retry"
+                    );
+                    false
+                }
+            }
+        }
+    }
+}
 
 pub(super) enum RoundOutcome {
     Finished {
@@ -125,7 +169,8 @@ pub(super) async fn run_duel_round(
     if let Err(err) =
         edit_v2_message(ctx.http(), msg, hold_card, CreateAllowedMentions::new()).await
     {
-        let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
+        refund_duel_wager_with_retry(pool, scope_key, c_id, o_id, wager, "hold_card_edit_failed")
+            .await;
         return Err(err.into());
     }
 
@@ -135,8 +180,22 @@ pub(super) async fn run_duel_round(
     loop {
         let click = tokio::select! {
             _ = state.shutdown.cancelled() => {
-                let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
-                let note = if wager > 0 { " Wagers refunded." } else { "" };
+                let refunded = refund_duel_wager_with_retry(
+                    pool,
+                    scope_key,
+                    c_id,
+                    o_id,
+                    wager,
+                    "shutdown_during_suspense",
+                )
+                .await;
+                let note = if wager <= 0 {
+                    ""
+                } else if refunded {
+                    " Wagers refunded."
+                } else {
+                    " ⚠️ Wager refund encountered an error — please contact staff."
+                };
                 let card = action_card(Color::DARK_GREY, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}"), None, vec![]);
                 let _ = edit_v2_message(ctx.http(), msg, card, CreateAllowedMentions::new()).await;
                 return Ok(RoundOutcome::Cancelled);
@@ -165,30 +224,39 @@ pub(super) async fn run_duel_round(
         } else {
             (c_id, c_name, o_id, o_name)
         };
-        let settlement =
-            match db::tomato::settle_escrowed_duel(pool, scope_key, winner_id, loser_id, wager)
-                .await
-            {
-                Ok(s) => s,
-                Err(err) => {
-                    let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
-                    let err_card = action_card(
-                        Color::DARK_GREY,
-                        "⚠️ Something went wrong finishing the duel, so all wagers were refunded.",
-                        None,
-                        vec![],
-                    );
-                    update_or_edit_v2(
-                        ctx.http(),
-                        &comp,
-                        msg,
-                        err_card,
-                        CreateAllowedMentions::new(),
-                    )
-                    .await;
-                    return Err(err.into());
-                }
-            };
+        let settlement = match db::tomato::settle_escrowed_duel(
+            pool, scope_key, winner_id, loser_id, wager,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let refunded = refund_duel_wager_with_retry(
+                    pool,
+                    scope_key,
+                    c_id,
+                    o_id,
+                    wager,
+                    "false_start_settle_failed",
+                )
+                .await;
+                let msg_text = if refunded {
+                    "⚠️ Something went wrong finishing the duel, so all wagers were refunded."
+                } else {
+                    "⚠️ Something went wrong finishing the duel and automatic wager refund failed — please contact staff."
+                };
+                let err_card = action_card(Color::DARK_GREY, msg_text, None, vec![]);
+                update_or_edit_v2(
+                    ctx.http(),
+                    &comp,
+                    msg,
+                    err_card,
+                    CreateAllowedMentions::new(),
+                )
+                .await;
+                return Err(err.into());
+            }
+        };
         let payout_line = if settlement.paid_amount > 0 {
             let word = if settlement.paid_amount == 1 {
                 "Coin"
@@ -241,7 +309,8 @@ pub(super) async fn run_duel_round(
     if let Err(err) =
         edit_v2_message(ctx.http(), msg, draw_card, CreateAllowedMentions::new()).await
     {
-        let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
+        refund_duel_wager_with_retry(pool, scope_key, c_id, o_id, wager, "draw_card_edit_failed")
+            .await;
         return Err(err.into());
     }
 
@@ -250,8 +319,22 @@ pub(super) async fn run_duel_round(
     loop {
         let click = tokio::select! {
             _ = state.shutdown.cancelled() => {
-                let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
-                let note = if wager > 0 { " Wagers refunded." } else { "" };
+                let refunded = refund_duel_wager_with_retry(
+                    pool,
+                    scope_key,
+                    c_id,
+                    o_id,
+                    wager,
+                    "shutdown_during_draw",
+                )
+                .await;
+                let note = if wager <= 0 {
+                    ""
+                } else if refunded {
+                    " Wagers refunded."
+                } else {
+                    " ⚠️ Wager refund encountered an error — please contact staff."
+                };
                 let card = action_card(Color::DARK_GREY, format!("⚙️ Bot's restarting, so the duel was cancelled.{note}"), None, vec![]);
                 let _ = edit_v2_message(ctx.http(), msg, card, CreateAllowedMentions::new()).await;
                 return Ok(RoundOutcome::Cancelled);
@@ -281,30 +364,39 @@ pub(super) async fn run_duel_round(
         } else {
             (o_id, o_name, c_id, c_name)
         };
-        let settlement =
-            match db::tomato::settle_escrowed_duel(pool, scope_key, winner_id, loser_id, wager)
-                .await
-            {
-                Ok(s) => s,
-                Err(err) => {
-                    let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
-                    let err_card = action_card(
-                        Color::DARK_GREY,
-                        "⚠️ Something went wrong finishing the duel, so all wagers were refunded.",
-                        None,
-                        vec![],
-                    );
-                    update_or_edit_v2(
-                        ctx.http(),
-                        &comp,
-                        msg,
-                        err_card,
-                        CreateAllowedMentions::new(),
-                    )
-                    .await;
-                    return Err(err.into());
-                }
-            };
+        let settlement = match db::tomato::settle_escrowed_duel(
+            pool, scope_key, winner_id, loser_id, wager,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let refunded = refund_duel_wager_with_retry(
+                    pool,
+                    scope_key,
+                    c_id,
+                    o_id,
+                    wager,
+                    "quickdraw_settle_failed",
+                )
+                .await;
+                let msg_text = if refunded {
+                    "⚠️ Something went wrong finishing the duel, so all wagers were refunded."
+                } else {
+                    "⚠️ Something went wrong finishing the duel and automatic wager refund failed — please contact staff."
+                };
+                let err_card = action_card(Color::DARK_GREY, msg_text, None, vec![]);
+                update_or_edit_v2(
+                    ctx.http(),
+                    &comp,
+                    msg,
+                    err_card,
+                    CreateAllowedMentions::new(),
+                )
+                .await;
+                return Err(err.into());
+            }
+        };
         let payout_line = if settlement.paid_amount > 0 {
             let word = if settlement.paid_amount == 1 {
                 "Coin"
@@ -336,11 +428,14 @@ pub(super) async fn run_duel_round(
         });
     }
 
-    let _ = db::tomato::refund_duel_wager(pool, scope_key, c_id, o_id, wager).await;
-    let refund_note = if wager > 0 {
+    let refunded =
+        refund_duel_wager_with_retry(pool, scope_key, c_id, o_id, wager, "draw_timeout").await;
+    let refund_note = if wager <= 0 {
+        " Nobody loses any coins."
+    } else if refunded {
         " Wagers refunded."
     } else {
-        " Nobody loses any coins."
+        " ⚠️ Wager refund encountered an error — please contact staff."
     };
     Ok(RoundOutcome::Finished {
         color: Color::DARK_GREY,

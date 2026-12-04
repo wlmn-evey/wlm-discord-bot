@@ -329,7 +329,7 @@ pub async fn announce_spawn_and_setup_thread(
         Ok(false) => {
             // Rampage ended concurrently before we finished setup — delete the newly created webhook!
             has_webhook = false;
-            cleanup_webhook_best_effort(http, webhook_backup).await;
+            let _ = cleanup_webhook_best_effort(http, webhook_backup).await;
         }
         Err(err) => {
             warn!(
@@ -338,7 +338,7 @@ pub async fn announce_spawn_and_setup_thread(
                 "Failed to persist Goose broadcast targets; cleaning up temporary webhook"
             );
             has_webhook = false;
-            cleanup_webhook_best_effort(http, webhook_backup).await;
+            let _ = cleanup_webhook_best_effort(http, webhook_backup).await;
         }
     }
 
@@ -462,8 +462,7 @@ pub async fn post_chaos_action(
                         error = %err,
                         "Goose webhook permanently invalid (401/404); cleaning up and clearing DB record"
                     );
-                    cleanup_webhook_best_effort(http, Some(wh)).await;
-                    let _ = db::goose::delete_rampage_webhook(&state.pool, rampage.id).await;
+                    cleanup_and_delete_rampage_webhook(http, &state.pool, Some(wh)).await;
                 } else {
                     warn!(
                         rampage_id = rampage.id,
@@ -521,9 +520,11 @@ pub async fn post_chaos_action(
 }
 
 /// Post a brief status update (chaos tier-up, activity recharge, or new-member bonus) into the
-/// Watch Thread (falling back to parent channel if no thread exists).
+/// Watch Thread (falling back to parent channel if no thread exists), verifying guild ownership.
 pub async fn post_watch_thread_update(
     http: &serenity::Http,
+    cache: Option<&serenity::Cache>,
+    guild_id: u64,
     watch_thread_id: Option<i64>,
     channel_id: Option<i64>,
     color: Color,
@@ -534,6 +535,7 @@ pub async fn post_watch_thread_update(
         CreateAllowedMentions::new(),
     );
     if let Some(tid_nz) = watch_thread_id.and_then(from_db_id)
+        && crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, tid_nz.get()).await
         && ThreadId::new(tid_nz.get())
             .widen()
             .send_message(http, payload.clone())
@@ -542,7 +544,9 @@ pub async fn post_watch_thread_update(
     {
         return;
     }
-    if let Some(cid_nz) = channel_id.and_then(from_db_id) {
+    if let Some(cid_nz) = channel_id.and_then(from_db_id)
+        && crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, cid_nz.get()).await
+    {
         let _ = ChannelId::new(cid_nz.get())
             .widen()
             .send_message(http, payload)
@@ -681,18 +685,21 @@ pub async fn post_degraded_gazette(
         .await;
 }
 
-/// Best-effort cleanup of a temporary Goose webhook in Discord.
+/// Attempt to delete a temporary Goose webhook in Discord.
+/// Returns `true` when Discord confirms deletion (204) or permanent absence (404/401), or when no
+/// valid webhook ID was present; returns `false` on transient errors so the caller retains the
+/// DB record for a later cleanup sweep.
 pub async fn cleanup_webhook_best_effort(
     http: &serenity::Http,
     webhook: Option<GooseRampageWebhook>,
-) {
+) -> bool {
     let Some(wh) = webhook else {
-        return;
+        return true;
     };
     let Some(wid_nz) = from_db_id(wh.webhook_id) else {
-        return;
+        return true;
     };
-    if let Err(err) = http
+    match http
         .delete_webhook_with_token(
             WebhookId::new(wid_nz.get()),
             &wh.webhook_token,
@@ -700,12 +707,58 @@ pub async fn cleanup_webhook_best_effort(
         )
         .await
     {
-        warn!(
-            rampage_id = wh.rampage_id,
-            webhook_id = wid_nz.get(),
-            error = %err,
-            "Failed to delete temporary Goose webhook (may already be deleted)"
-        );
+        Ok(()) => true,
+        Err(serenity::Error::Http(ref http_err))
+            if matches!(
+                http_err.status_code(),
+                Some(
+                    serenity::http::StatusCode::NOT_FOUND
+                        | serenity::http::StatusCode::UNAUTHORIZED
+                )
+            ) =>
+        {
+            info!(
+                rampage_id = wh.rampage_id,
+                webhook_id = wid_nz.get(),
+                "Temporary Goose webhook already removed or invalid on Discord (404/401)"
+            );
+            true
+        }
+        Err(err) => {
+            warn!(
+                rampage_id = wh.rampage_id,
+                webhook_id = wid_nz.get(),
+                error = %err,
+                "Transient failure deleting temporary Goose webhook; keeping DB row for cleanup retry"
+            );
+            false
+        }
+    }
+}
+
+/// Delete a persisted temporary Goose webhook from Discord and remove its `goose_rampage_webhooks`
+/// row ONLY after Discord confirms deletion (204) or permanent absence (404/401).
+pub async fn cleanup_and_delete_rampage_webhook(
+    http: &serenity::Http,
+    pool: &sqlx::PgPool,
+    webhook: Option<GooseRampageWebhook>,
+) -> bool {
+    let Some(wh) = webhook else {
+        return true;
+    };
+    let rampage_id = wh.rampage_id;
+    let confirmed = cleanup_webhook_best_effort(http, Some(wh)).await;
+    if confirmed {
+        if let Err(err) = db::goose::delete_rampage_webhook(pool, rampage_id).await {
+            warn!(
+                rampage_id,
+                error = %err,
+                "Deleted temporary Goose webhook in Discord but failed to remove DB record"
+            );
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -715,6 +768,17 @@ pub struct GooseRewardOutcome {
     pub xp_awarded: i64,
     pub coins_awarded: i64,
     pub failed: bool,
+}
+
+/// Privacy-safe public reward text for Golden Goose Tomato & Goose Blessing cards.
+/// Intentionally identical whether XP or fallback Tomato Coins were credited so a target's
+/// private GDPR `xp_tracking` opt-out is never disclosed publicly in chat.
+pub fn format_goose_reward_public_text(failed: bool) -> String {
+    if failed {
+        "a warm goose honk *(bonus couldn't be credited right now)*".to_string()
+    } else {
+        "a **✨ Goose Bonus**".to_string()
+    }
 }
 
 /// Award bonus XP for Goose Blessings or Golden Goose Tomato, respecting GDPR `xp_tracking`
@@ -743,7 +807,7 @@ pub async fn award_goose_xp_or_coins(
         .await
         {
             Ok(_) => GooseRewardOutcome {
-                display_text: format!("**+{fallback_coins} Tomato Coins**"),
+                display_text: format_goose_reward_public_text(false),
                 xp_awarded: 0,
                 coins_awarded: fallback_coins,
                 failed: false,
@@ -751,9 +815,7 @@ pub async fn award_goose_xp_or_coins(
             Err(err) => {
                 warn!(user_id = uid, error = %err, "Failed to award fallback Goose bonus coins");
                 GooseRewardOutcome {
-                    display_text:
-                        "a warm goose honk *(bonus coins couldn't be credited right now)*"
-                            .to_string(),
+                    display_text: format_goose_reward_public_text(true),
                     xp_awarded: 0,
                     coins_awarded: 0,
                     failed: true,
@@ -773,7 +835,7 @@ pub async fn award_goose_xp_or_coins(
     .await
     {
         Ok(adj) => {
-            let display_text = if adj.new_level > adj.old_level {
+            if adj.new_level > adj.old_level {
                 let _ = grant_level_rewards_with_handles(
                     http,
                     cache,
@@ -784,12 +846,9 @@ pub async fn award_goose_xp_or_coins(
                     state,
                 )
                 .await;
-                format!("**+{xp_amount} XP** *(Level Up → Lv {}!)*", adj.new_level)
-            } else {
-                format!("**+{xp_amount} XP**")
-            };
+            }
             GooseRewardOutcome {
-                display_text,
+                display_text: format_goose_reward_public_text(false),
                 xp_awarded: xp_amount,
                 coins_awarded: 0,
                 failed: false,
@@ -798,8 +857,7 @@ pub async fn award_goose_xp_or_coins(
         Err(err) => {
             warn!(user_id = uid, error = %err, "Failed to award Goose bonus XP");
             GooseRewardOutcome {
-                display_text: "a warm goose honk *(bonus XP couldn't be credited right now)*"
-                    .to_string(),
+                display_text: format_goose_reward_public_text(true),
                 xp_awarded: 0,
                 coins_awarded: 0,
                 failed: true,

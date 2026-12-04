@@ -173,7 +173,8 @@ async fn load_splatted_role_id(state: &AppState, guild_id: u64) -> Option<u64> {
 }
 
 /// Grant the configured Discord Supporter role to `user_id`, record `role_synced_at`,
-/// and send a best-effort confirmation DM if enabled. Returns `true` if the Discord role was applied.
+/// and send a best-effort confirmation DM if `settings.send_confirmation_dm` is enabled.
+/// Returns `true` if the Discord role was applied.
 pub async fn grant_supporter_role_and_notify(
     state: &AppState,
     guild_id: u64,
@@ -181,6 +182,30 @@ pub async fn grant_supporter_role_and_notify(
     link_id: i64,
     settings: &DonationSettingsRow,
     audit_reason: &str,
+) -> bool {
+    grant_supporter_role_with_options(
+        state,
+        guild_id,
+        user_id,
+        link_id,
+        settings,
+        audit_reason,
+        settings.send_confirmation_dm,
+    )
+    .await
+}
+
+/// Grant the configured Discord Supporter role to `user_id`, record `role_synced_at`,
+/// and optionally send a confirmation DM (`send_dm: false` for manual `/donate` re-syncs
+/// that already display an ephemeral confirmation card).
+pub async fn grant_supporter_role_with_options(
+    state: &AppState,
+    guild_id: u64,
+    user_id: u64,
+    link_id: i64,
+    settings: &DonationSettingsRow,
+    audit_reason: &str,
+    send_dm: bool,
 ) -> bool {
     let Some(role_nz) = settings.supporter_role_id.and_then(from_db_id) else {
         info!(
@@ -229,7 +254,7 @@ pub async fn grant_supporter_role_and_notify(
                 "Granted Discord Supporter role"
             );
 
-            if settings.send_confirmation_dm {
+            if send_dm {
                 send_supporter_dm(
                     &handle,
                     uid,
@@ -332,13 +357,15 @@ pub async fn revoke_supporter_role_and_notify(
     }
 }
 
-/// Check whether `user_id` is in `guild_id` and holds `role_id` (`None` if not in the guild).
-async fn member_in_guild_has_role(
+/// Check whether `user_id` is in `guild_id` and holds `role_id`.
+/// Returns `Ok(Some(has_role))` if in guild, `Ok(None)` if confirmed not in guild (404 or full cache),
+/// or `Err(())` on transient Discord/network error so callers can retry cleanup later.
+async fn member_in_guild_has_role_checked(
     handle: &DiscordHandle,
     guild_id: GuildId,
     user_id: UserId,
     role_id: RoleId,
-) -> Option<bool> {
+) -> Result<Option<bool>, ()> {
     let cached = handle.cache.guild(guild_id).map(|g| {
         if let Some(m) = g.members.get(&user_id) {
             Some(Some(m.roles.contains(&role_id)))
@@ -349,13 +376,28 @@ async fn member_in_guild_has_role(
         }
     });
     if let Some(Some(known)) = cached {
-        return known;
+        return Ok(known);
     }
-    guild_id
-        .member(&handle.http, user_id)
+    match guild_id.member(&handle.http, user_id).await {
+        Ok(m) => Ok(Some(m.roles.contains(&role_id))),
+        Err(serenity::Error::Http(ref http_err)) if matches!(http_err.status_code(), Some(s) if s.as_u16() == 404) => {
+            Ok(None)
+        }
+        Err(_) => Err(()),
+    }
+}
+
+/// Check whether `user_id` is in `guild_id` and holds `role_id` (`None` if not in the guild).
+async fn member_in_guild_has_role(
+    handle: &DiscordHandle,
+    guild_id: GuildId,
+    user_id: UserId,
+    role_id: RoleId,
+) -> Option<bool> {
+    member_in_guild_has_role_checked(handle, guild_id, user_id, role_id)
         .await
         .ok()
-        .map(|m| m.roles.contains(&role_id))
+        .flatten()
 }
 
 /// Grant each Givebutter-participating guild's configured local `supporter_role_id` to `member_id`
@@ -468,20 +510,32 @@ pub async fn grant_supporter_role_across_participating_guilds(
     granted
 }
 
+/// Outcome of attempting to revoke Discord Supporter roles across all Givebutter-participating
+/// guilds for a member. `all_guilds_confirmed` is `true` only when every participating guild was
+/// verified clean (or had the role removed) without offline/rate-limit/transient failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupporterRevocationOutcome {
+    pub removed_count: usize,
+    pub all_guilds_confirmed: bool,
+}
+
 /// Revoke each Givebutter-participating guild's configured local `supporter_role_id` from `member_id`
-/// whenever the member is present in that guild and currently holds the role.
-/// Returns the number of guilds where the role was removed.
-pub async fn revoke_supporter_role_across_participating_guilds(
+/// whenever the member is present in that guild and currently holds the role, tracking whether every
+/// participating guild was cleanly verified so transient Discord outages can be retried later.
+pub async fn revoke_supporter_role_across_participating_guilds_checked(
     state: &AppState,
     member_id: u64,
     reason: &str,
-) -> usize {
+) -> SupporterRevocationOutcome {
     let Some(handle) = state.discord_handle().await else {
         warn!(
             member_id,
             "Skipping cross-guild Supporter role revocation: Discord client is currently offline"
         );
-        return 0;
+        return SupporterRevocationOutcome {
+            removed_count: 0,
+            all_guilds_confirmed: false,
+        };
     };
 
     let primary_gid = state.primary_guild_id().await;
@@ -494,12 +548,16 @@ pub async fn revoke_supporter_role_across_participating_guilds(
                     error = %err,
                     "Failed to list Givebutter-participating guilds for Supporter role revocation"
                 );
-                return 0;
+                return SupporterRevocationOutcome {
+                    removed_count: 0,
+                    all_guilds_confirmed: false,
+                };
             }
         };
 
     let uid = UserId::new(member_id);
     let mut revoked = 0usize;
+    let mut all_guilds_confirmed = true;
 
     for gid in guild_ids {
         if !state.is_guild_allowed(gid) {
@@ -522,6 +580,7 @@ pub async fn revoke_supporter_role_across_participating_guilds(
         )
         .await
         else {
+            all_guilds_confirmed = false;
             continue;
         };
         let Some(role_nz) = settings.supporter_role_id.and_then(from_db_id) else {
@@ -530,9 +589,18 @@ pub async fn revoke_supporter_role_across_participating_guilds(
         let guild_id_obj = GuildId::new(gid);
         let rid = RoleId::new(role_nz.get());
 
-        match member_in_guild_has_role(&handle, guild_id_obj, uid, rid).await {
-            Some(true) => {}
-            _ => continue,
+        match member_in_guild_has_role_checked(&handle, guild_id_obj, uid, rid).await {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) | Ok(None) => continue,
+            Err(()) => {
+                warn!(
+                    guild_id = gid,
+                    user_id = member_id,
+                    "Transient Discord error checking Supporter role membership; deferring cleanup retry"
+                );
+                all_guilds_confirmed = false;
+                continue;
+            }
         }
 
         let splatted_role_id = load_splatted_role_id(state, gid).await;
@@ -546,6 +614,9 @@ pub async fn revoke_supporter_role_across_participating_guilds(
                 reason = err_reason,
                 "Skipping cross-guild Supporter role revocation: role is unsafe or unmanageable"
             );
+            if handle.cache.guild(guild_id_obj).is_none() {
+                all_guilds_confirmed = false;
+            }
             continue;
         }
 
@@ -563,19 +634,45 @@ pub async fn revoke_supporter_role_across_participating_guilds(
                     "Revoked Discord Supporter role across participating guild"
                 );
             }
+            Err(serenity::Error::Http(ref http_err)) if matches!(http_err.status_code(), Some(s) if s.as_u16() == 404) =>
+            {
+                info!(
+                    guild_id = gid,
+                    user_id = member_id,
+                    role_id = role_nz.get(),
+                    "Member or role no longer present (404) while revoking Supporter role"
+                );
+            }
             Err(err) => {
+                all_guilds_confirmed = false;
                 warn!(
                     guild_id = gid,
                     user_id = member_id,
                     role_id = role_nz.get(),
                     error = %err,
-                    "Failed to revoke Discord Supporter role in participating guild"
+                    "Failed to revoke Discord Supporter role in participating guild; will retry"
                 );
             }
         }
     }
 
-    revoked
+    SupporterRevocationOutcome {
+        removed_count: revoked,
+        all_guilds_confirmed,
+    }
+}
+
+/// Revoke each Givebutter-participating guild's configured local `supporter_role_id` from `member_id`
+/// whenever the member is present in that guild and currently holds the role.
+/// Returns the number of guilds where the role was removed.
+pub async fn revoke_supporter_role_across_participating_guilds(
+    state: &AppState,
+    member_id: u64,
+    reason: &str,
+) -> usize {
+    revoke_supporter_role_across_participating_guilds_checked(state, member_id, reason)
+        .await
+        .removed_count
 }
 
 pub(super) async fn send_refund_revocation_dm(state: &AppState, user_id: u64) {

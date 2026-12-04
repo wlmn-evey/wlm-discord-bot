@@ -254,7 +254,10 @@ pub async fn xp_add(
         poise::CreateReply::default()
             .content(format!(
                 "✅ Updated **{target_name}**: `{}` XP (Lv {}) → **`{}` XP** (Lv {}).{reward_note}",
-                adj.old_xp, adj.old_level, adj.new_xp, adj.new_level
+                format_with_commas(adj.old_xp),
+                adj.old_level,
+                format_with_commas(adj.new_xp),
+                adj.new_level
             ))
             .ephemeral(true)
             .allowed_mentions(CreateAllowedMentions::new()),
@@ -349,7 +352,10 @@ pub async fn xp_set(
         poise::CreateReply::default()
             .content(format!(
                 "✅ Set **{target_name}** to **`{} XP`** (Lv {}, was `{} XP` / Lv {}).{reward_note}",
-                adj.new_xp, adj.new_level, adj.old_xp, adj.old_level
+                format_with_commas(adj.new_xp),
+                adj.new_level,
+                format_with_commas(adj.old_xp),
+                adj.old_level
             ))
             .ephemeral(true)
             .allowed_mentions(CreateAllowedMentions::new()),

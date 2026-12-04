@@ -31,10 +31,12 @@ pub use crypto::{
 };
 pub use links::{
     ChallengeAttemptOutcome, ClaimChallengeRow, DonorLinkAuditRow, DonorLinkListResult,
-    DonorMemberLinkRow, UpsertAdminLinkResult, append_claim_audit_event,
+    DonorMemberLinkRow, PendingRevokedRoleCleanup, UpsertAdminLinkResult, append_claim_audit_event,
     attempt_verify_latest_challenge, create_claim_challenge, create_or_reactivate_admin_link,
-    get_link_by_id, list_links_for_member, list_links_paginated, mark_link_role_synced,
-    member_has_active_verified_link, revoke_link_by_id, revoke_links_for_refunded_email,
+    get_link_by_id, list_links_for_member, list_links_paginated,
+    list_revoked_members_needing_role_cleanup, mark_link_role_synced,
+    mark_revoked_links_role_synced_for_member, member_has_active_verified_link, revoke_link_by_id,
+    revoke_links_for_refunded_email, revoke_links_for_refunded_email_across_guilds,
     search_links_paginated, verify_link_by_id, verify_self_service_link,
 };
 pub use records::{

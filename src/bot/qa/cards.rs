@@ -599,8 +599,12 @@ pub fn build_mine_card<'a>(
 }
 
 /// Caller's own answers card (all statuses) with name-visibility toggle select.
+/// Direct Discord Forum answers (`forum_answer_ids`) are excluded from the anonymity toggle
+/// because Discord Forum messages remain attributed to the author's Discord account unless
+/// deleted directly in Discord.
 pub fn build_mine_answers_card<'a>(
     answers: &[QaPendingAnswerRow],
+    forum_answer_ids: &std::collections::HashSet<i64>,
     page: i64,
     total: i64,
     flash_notice: Option<&str>,
@@ -612,7 +616,7 @@ pub fn build_mine_answers_card<'a>(
         vec![text(format!("### 💬 Your Q&A Answers ({total})"))];
 
     if let Some(notice) = flash_notice {
-        children.push(text(format!("> {}", truncate_chars(notice, 180))));
+        children.push(text(format!("> {}", truncate_chars(notice, 260))));
     }
 
     if answers.is_empty() {
@@ -621,9 +625,16 @@ pub fn build_mine_answers_card<'a>(
         ));
     } else {
         let mut lines = Vec::new();
+        let mut has_forum_answers = false;
         for a in answers {
             let badge = format_status_badge(&a.status);
-            let name_flag = if a.show_author_name {
+            let is_forum = forum_answer_ids.contains(&a.id);
+            if is_forum {
+                has_forum_answers = true;
+            }
+            let name_flag = if is_forum {
+                "Discord Forum reply (attributed)"
+            } else if a.show_author_name {
                 "Name shown"
             } else {
                 "Anonymous"
@@ -643,6 +654,7 @@ pub fn build_mine_answers_card<'a>(
 
         let toggle_opts: Vec<CreateSelectMenuOption<'a>> = answers
             .iter()
+            .filter(|a| !forum_answer_ids.contains(&a.id))
             .take(25)
             .map(|a| {
                 let next_flag = if a.show_author_name { "0" } else { "1" };
@@ -661,15 +673,22 @@ pub fn build_mine_answers_card<'a>(
                 ))
             })
             .collect();
-        children.push(select_row(
-            CreateSelectMenu::new(
-                MINE_ANS_ATTR_SELECT,
-                CreateSelectMenuKind::String {
-                    options: toggle_opts.into(),
-                },
-            )
-            .placeholder("Toggle name visibility on one of your answers..."),
-        ));
+        if !toggle_opts.is_empty() {
+            children.push(select_row(
+                CreateSelectMenu::new(
+                    MINE_ANS_ATTR_SELECT,
+                    CreateSelectMenuKind::String {
+                        options: toggle_opts.into(),
+                    },
+                )
+                .placeholder("Toggle name visibility on one of your answers..."),
+            ));
+        }
+        if has_forum_answers {
+            children.push(text(
+                "-# Direct Discord Forum replies remain attributed to your Discord account unless deleted directly in Discord.",
+            ));
+        }
     }
 
     if total_pages > 1 {

@@ -27,14 +27,14 @@ use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
 pub use commands::goose;
-pub use effects::BTN_GOOSE_FEED_PREFIX;
+pub use effects::{BTN_GOOSE_FEED_PREFIX, format_goose_reward_public_text};
 pub use workers::{
     JOB_GOOSE_ARSENAL_CLEANUP, JOB_GOOSE_RAMPAGE, award_crew_ammo_drops,
-    spawn_goose_arsenal_cleanup_task, spawn_goose_rampage_task,
+    spawn_goose_arsenal_cleanup_task, spawn_goose_rampage_task, sweep_orphaned_goose_webhooks,
 };
 
 use effects::{
-    announce_spawn_and_setup_thread, chaos_color, cleanup_webhook_best_effort, post_gazette,
+    announce_spawn_and_setup_thread, chaos_color, cleanup_and_delete_rampage_webhook, post_gazette,
     post_watch_thread_update, render_chaos_progress_line,
 };
 
@@ -396,7 +396,7 @@ pub async fn force_end_rampage(
             )
             .await;
         }
-        cleanup_webhook_best_effort(&handle.http, webhook).await;
+        cleanup_and_delete_rampage_webhook(&handle.http, &state.pool, webhook).await;
     }
 
     Ok(gazette)
@@ -638,6 +638,8 @@ pub async fn handle_goose_interaction(
                 );
                 post_watch_thread_update(
                     &ctx.http,
+                    Some(&ctx.cache),
+                    guild_id,
                     outcome.watch_thread_id,
                     outcome.channel_id,
                     chaos_color(outcome.chaos_level),
@@ -874,6 +876,8 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
                 );
                 post_watch_thread_update(
                     &ctx.http,
+                    Some(&ctx.cache),
+                    guild_id,
                     outcome.watch_thread_id,
                     outcome.channel_id,
                     Color::from_rgb(245, 158, 11),
@@ -898,6 +902,12 @@ pub async fn on_member_join(ctx: &serenity::Context, new_member: &Member, state:
     }
     let guild_id = new_member.guild_id.get();
     if !state.is_guild_allowed(guild_id) {
+        return;
+    }
+    if state
+        .is_privacy_restricted(guild_id, new_member.user.id.get(), "game_participation")
+        .await
+    {
         return;
     }
 
@@ -943,6 +953,8 @@ pub async fn on_member_join(ctx: &serenity::Context, new_member: &Member, state:
             );
             post_watch_thread_update(
                 &ctx.http,
+                Some(&ctx.cache),
+                guild_id,
                 outcome.watch_thread_id,
                 outcome.channel_id,
                 Color::from_rgb(34, 197, 94),
