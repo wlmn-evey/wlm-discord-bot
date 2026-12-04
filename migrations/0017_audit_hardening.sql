@@ -150,8 +150,8 @@ BEGIN
         ON CONFLICT (guild_id) DO NOTHING;
 
         -- Backfill sentinel guild_id = 0 non-global scheduled job runs.
-        INSERT INTO scheduled_job_runs (guild_id, job_name, last_run_at, status, details)
-        SELECT v_primary_guild_id, job_name, last_run_at, status, details
+        INSERT INTO scheduled_job_runs (guild_id, job_name, last_run_at)
+        SELECT v_primary_guild_id, job_name, last_run_at
         FROM scheduled_job_runs
         WHERE guild_id = 0 AND job_name <> 'donation_reconciliation'
         ON CONFLICT (guild_id, job_name) DO NOTHING;

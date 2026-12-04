@@ -14,7 +14,9 @@ use wlm_discord_bot::db;
 use wlm_discord_bot::db::tomato::TomatoStatField;
 use wlm_discord_bot::state::AppState;
 
-use common::{create_signed_member_session_cookie, create_signed_session_cookie, test_pool};
+use common::{
+    create_signed_member_session_cookie, create_signed_session_cookie, raw_test_pool, test_pool,
+};
 
 const GUILD_A: u64 = 111_000_000_000_001;
 const GUILD_B: u64 = 222_000_000_000_002;
@@ -631,4 +633,260 @@ async fn allowed_guild_ids_and_guild_scoped_session_revocation() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn migration_0017_backfills_sentinel_rows_for_existing_primary_guild() {
+    let pool = raw_test_pool().await;
+
+    // 1. Run migrations 0001..=0016 (simulating a production database prior to 0017).
+    let mut pre_0017 = sqlx::migrate!("./migrations");
+    let pre_0017_list: Vec<_> = pre_0017
+        .migrations
+        .iter()
+        .filter(|m| m.version <= 16)
+        .cloned()
+        .collect();
+    assert_eq!(
+        pre_0017_list.len(),
+        16,
+        "expected 16 migrations before 0017"
+    );
+    pre_0017.migrations = std::borrow::Cow::Owned(pre_0017_list);
+    pre_0017.set_ignore_missing(true);
+    pre_0017
+        .run(&pool)
+        .await
+        .expect("run migrations 0001..=0016");
+
+    // 2. Seed an existing primary guild plus sentinel guild_id=0 / 'guild:0' / NULL rows.
+    let primary_gid = GUILD_A as i64;
+    let primary_scope = format!("guild:{GUILD_A}");
+    let member_uid = MEMBER_UID as i64;
+
+    sqlx::query(
+        "INSERT INTO guilds (guild_id, name, is_primary, is_active)
+         VALUES ($1, 'Primary WLM Server', TRUE, TRUE)",
+    )
+    .bind(primary_gid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO scheduled_job_runs (guild_id, job_name, last_run_at)
+         VALUES (0, 'sam_daily', '2026-12-01T00:00:00Z'),
+                (0, 'donation_reconciliation', '2026-12-01T01:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO dsr_compliance_archive (
+             original_dsr_id, user_id_hash, request_type, final_status,
+             identity_verified, requested_at, guild_id
+         ) VALUES (42, 'hash-abc', 'export', 'completed', TRUE, '2026-12-01T00:00:00Z', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO activity (guild_id, user_id, message_count)
+         VALUES (0, $1, 77)",
+    )
+    .bind(member_uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO graduation_queue (guild_id, user_id, requested_by)
+         VALUES (0, $1, $2)",
+    )
+    .bind(member_uid)
+    .bind(ADMIN_A_UID as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO tomato_stats (scope_key, user_id, coins, splatted_until)
+         VALUES ('guild:0', $1, 250, '2026-12-10T00:00:00Z')",
+    )
+    .bind(member_uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO tomato_inventory (scope_key, user_id, item_name, quantity)
+         VALUES ('guild:0', $1, 'golden_tomato', 2)",
+    )
+    .bind(member_uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed both a non-conflicting and a conflicting active restriction/consent row.
+    sqlx::query(
+        "INSERT INTO processing_restrictions (scope_key, user_id, restriction_type)
+         VALUES ('guild:0', $1, 'xp_tracking'),
+                ('guild:0', $1, 'game_participation'),
+                ($2, $1, 'game_participation')",
+    )
+    .bind(member_uid)
+    .bind(&primary_scope)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO privacy_consents (scope_key, user_id, consent_type)
+         VALUES ('guild:0', $1, 'xp_tracking'),
+                ('guild:0', $1, 'profile_data'),
+                ($2, $1, 'profile_data')",
+    )
+    .bind(member_uid)
+    .bind(&primary_scope)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3. Upgrade through 0017 and 0018 (exact production upgrade path).
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("upgrade migrations 0017..0018 should succeed with existing primary guild");
+
+    // 4. Verify scheduled_job_runs backfilled guild-scoped job and kept global reconciliation at 0.
+    let migrated_sam: Option<String> = sqlx::query_scalar(
+        "SELECT last_run_at FROM scheduled_job_runs WHERE guild_id = $1 AND job_name = 'sam_daily'",
+    )
+    .bind(primary_gid)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(migrated_sam.as_deref(), Some("2026-12-01T00:00:00Z"));
+
+    let sentinel_sam_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM scheduled_job_runs WHERE guild_id = 0 AND job_name = 'sam_daily'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sentinel_sam_count, 0);
+
+    let global_recon: Option<String> = sqlx::query_scalar(
+        "SELECT last_run_at FROM scheduled_job_runs WHERE guild_id = 0 AND job_name = 'donation_reconciliation'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(global_recon.as_deref(), Some("2026-12-01T01:00:00Z"));
+
+    // Verify other backfilled tables.
+    let archive_gid: Option<i64> = sqlx::query_scalar(
+        "SELECT guild_id FROM dsr_compliance_archive WHERE original_dsr_id = 42",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(archive_gid, Some(primary_gid));
+
+    let activity_count: i64 = sqlx::query_scalar(
+        "SELECT message_count FROM activity WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(primary_gid)
+    .bind(member_uid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(activity_count, 77);
+
+    let grad_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM graduation_queue WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(primary_gid)
+    .bind(member_uid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grad_count, 1);
+
+    let splatted_until: Option<String> = sqlx::query_scalar(
+        "SELECT splatted_until FROM tomato_splatted_states WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(primary_gid)
+    .bind(member_uid)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(splatted_until.as_deref(), Some("2026-12-10T00:00:00Z"));
+
+    let coins: i64 =
+        sqlx::query_scalar("SELECT coins FROM tomato_stats WHERE scope_key = $1 AND user_id = $2")
+            .bind(&primary_scope)
+            .bind(member_uid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(coins, 250);
+
+    let inv_qty: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM tomato_inventory WHERE scope_key = $1 AND user_id = $2 AND item_name = 'golden_tomato'",
+    )
+    .bind(&primary_scope)
+    .bind(member_uid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(inv_qty, 2);
+
+    let sentinel_restrictions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM processing_restrictions WHERE scope_key = 'guild:0'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sentinel_restrictions, 0);
+
+    let primary_restrictions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM processing_restrictions WHERE scope_key = $1 AND user_id = $2",
+    )
+    .bind(&primary_scope)
+    .bind(member_uid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(primary_restrictions, 2);
+
+    let sentinel_consents: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM privacy_consents WHERE scope_key = 'guild:0'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sentinel_consents, 0);
+
+    let primary_consents: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM privacy_consents WHERE scope_key = $1 AND user_id = $2",
+    )
+    .bind(&primary_scope)
+    .bind(member_uid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(primary_consents, 2);
+
+    // Primary guild settings row preserved legacy-on defaults.
+    let defaults: (bool, bool, bool) = sqlx::query_as(
+        "SELECT level_up_announcements, tomato_chat_drops_enabled, tomato_splatted_role_enabled
+         FROM guild_settings WHERE guild_id = $1",
+    )
+    .bind(primary_gid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(defaults, (true, true, true));
 }

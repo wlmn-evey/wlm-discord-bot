@@ -209,7 +209,7 @@ async fn drop_registered_databases(entries: Vec<(String, String)>) {
 }
 
 #[allow(dead_code)]
-pub async fn test_pool() -> PgPool {
+pub async fn raw_test_pool() -> PgPool {
     let admin_url = std::env::var("TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "postgres://wlm:wlm@127.0.0.1:5432/postgres".to_string());
@@ -235,11 +235,16 @@ pub async fn test_pool() -> PgPool {
     let _ = admin_conn.close().await;
 
     let test_opts = base_opts.database(&db_name);
-    let pool = PgPoolOptions::new()
+    PgPoolOptions::new()
         .max_connections(4)
         .connect_with(test_opts)
         .await
-        .expect("connect to isolated test database");
+        .expect("connect to isolated test database")
+}
+
+#[allow(dead_code)]
+pub async fn test_pool() -> PgPool {
+    let pool = raw_test_pool().await;
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await
