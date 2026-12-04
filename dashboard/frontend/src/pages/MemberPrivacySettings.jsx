@@ -49,9 +49,7 @@ export default function MemberPrivacySettings() {
   const [confirmErasureOpen, setConfirmErasureOpen] = useState(false);
   const [erasureDone, setErasureDone] = useState(null);
   const [error, setError] = useState(null);
-  const [authErrorParam] = useState(() =>
-    new URLSearchParams(window.location.search).get('auth_error')
-  );
+  const [authErrorParam] = useState(() => searchParams.get('auth_error'));
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef(null);
@@ -97,17 +95,11 @@ export default function MemberPrivacySettings() {
   }, [selectedGuildId, cancelPendingPreview]);
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.has('auth_error')) {
-      params.delete('auth_error');
-      const next = params.toString();
-      window.history.replaceState(
-        {},
-        '',
-        `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`
-      );
-    }
-  }, []);
+    if (!searchParams.has('auth_error')) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete('auth_error');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   const resetSessionState = useCallback(() => {
     cancelPendingPreview();
@@ -509,8 +501,8 @@ export default function MemberPrivacySettings() {
                             onClick={() => toggleRestriction(opt)}
                             className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:opacity-60 ${
                               opt.active
-                                ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                                : 'bg-amber-600/80 hover:bg-amber-600 text-white'
+                                ? 'bg-emerald-600 hover:bg-emerald-500 text-on-accent'
+                                : 'bg-amber-600 hover:bg-amber-500 text-on-accent'
                             }`}
                           >
                             {isBusy
@@ -716,7 +708,7 @@ export default function MemberPrivacySettings() {
                         type="button"
                         disabled={busyKey === 'erasure:preview'}
                         onClick={handlePreviewErasure}
-                        className="inline-flex items-center gap-2 rounded-lg bg-red-600/80 hover:bg-red-600 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-white transition"
+                        className="inline-flex items-center gap-2 rounded-lg bg-clay-fill hover:opacity-90 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-on-accent transition"
                       >
                         <TrashIcon className="h-4 w-4" />
                         {busyKey === 'erasure:preview'

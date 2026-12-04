@@ -95,25 +95,17 @@ export default function MemberPortal() {
   const [portal, setPortal] = useState(null);
   const [error, setError] = useState(null);
   const [signingOut, setSigningOut] = useState(false);
-  const [authErrorParam] = useState(() =>
-    new URLSearchParams(window.location.search).get('auth_error')
-  );
+  const [authErrorParam] = useState(() => searchParams.get('auth_error'));
 
   const requestSeqRef = useRef(0);
   const abortRef = useRef(null);
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.has('auth_error')) {
-      params.delete('auth_error');
-      const next = params.toString();
-      window.history.replaceState(
-        {},
-        '',
-        `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`
-      );
-    }
-  }, []);
+    if (!searchParams.has('auth_error')) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete('auth_error');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   const handleSelectGuild = useCallback(
     (gid, _guild, opts = {}) => {

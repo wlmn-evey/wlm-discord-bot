@@ -121,7 +121,9 @@ export default function DonationsAdmin() {
   const { channels, roles, guildId, botConnected } = useGuildMetadata();
   const { openDossier } = useDossier();
 
-  const initialSecondaryOnly = Boolean(activeGuild && !activeGuild.is_primary && !isBotOwner);
+  const activeGuildId = activeGuild?.guild_id ?? null;
+  const activeGuildIsPrimary = Boolean(activeGuild?.is_primary);
+  const initialSecondaryOnly = Boolean(activeGuildId && !activeGuildIsPrimary && !isBotOwner);
   const [ledgerRestricted, setLedgerRestricted] = useState(initialSecondaryOnly);
   const [tab, setTab] = useState(initialSecondaryOnly ? 'settings' : 'links'); // 'links' | 'sync' | 'settings'
   const [overview, setOverview] = useState(null);
@@ -193,7 +195,7 @@ export default function DonationsAdmin() {
   const loadOverview = useCallback(async () => {
     setLoadingOverview(true);
     setSettingsError(null);
-    const knownSecondaryOnly = Boolean(activeGuild && !activeGuild.is_primary && !isBotOwner);
+    const knownSecondaryOnly = Boolean(activeGuildId && !activeGuildIsPrimary && !isBotOwner);
     try {
       const cfg = await apiFetch('/api/admin/donations/settings');
       applySettingsDto(cfg);
@@ -224,7 +226,7 @@ export default function DonationsAdmin() {
     } finally {
       setLoadingOverview(false);
     }
-  }, [activeGuild, isBotOwner, applySettingsDto, toast]);
+  }, [activeGuildId, activeGuildIsPrimary, isBotOwner, applySettingsDto, toast]);
 
   const loadLinks = useCallback(async () => {
     if (ledgerRestricted) {
@@ -533,7 +535,7 @@ export default function DonationsAdmin() {
             <button
               type="button"
               onClick={loadOverview}
-              className="px-3 py-1 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+              className="px-3 py-1 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
             >
               Retry
             </button>

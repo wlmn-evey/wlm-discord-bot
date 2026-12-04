@@ -522,7 +522,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
               <button
                 type="submit"
                 disabled={busy || !kickReason.trim()}
-                className="w-full py-2 rounded-lg text-xs font-semibold bg-orange-700 hover:bg-orange-600 text-white disabled:opacity-50"
+                className="w-full py-2 rounded-lg text-xs font-semibold bg-orange-700 hover:bg-orange-600 text-on-accent disabled:opacity-50"
               >
                 Kick {displayName}
               </button>

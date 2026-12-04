@@ -1,4 +1,13 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, {
+  Suspense,
+  lazy,
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useMemo,
+  useRef,
+} from 'react';
 import {
   Routes,
   Route,
@@ -7,6 +16,7 @@ import {
   useLocation,
   useNavigate,
   useParams,
+  useSearchParams,
 } from 'react-router-dom';
 import { motion } from 'motion/react';
 import {
@@ -18,43 +28,13 @@ import {
   TrophyIcon,
   UserCircleIcon,
 } from '@heroicons/react/24/outline';
-import Sidebar from './components/Sidebar';
-import Header from './components/Header';
 import BrandLogo from './components/BrandLogo';
 import ComfortControls from './components/ComfortControls';
-import QuickJumpModal from './components/QuickJumpModal';
 import MolecularField from './components/MolecularField';
 import SpotlightSurface from './components/SpotlightSurface';
-import Dashboard from './pages/Dashboard';
-import Members from './pages/Members';
-import WelcomeWagon from './pages/WelcomeWagon';
-import Moderation from './pages/Moderation';
-import AutomodShield from './pages/AutomodShield';
-import SamReports from './pages/SamReports';
-import Community from './pages/Community';
-import GooseEvents from './pages/GooseEvents';
-import CommunityQa from './pages/CommunityQa';
-import SuggestionBox from './pages/SuggestionBox';
-import AskAMod from './pages/AskAMod';
-import RolesPermissions from './pages/RolesPermissions';
-import Configuration from './pages/Configuration';
-import PrivacyAdmin from './pages/PrivacyAdmin';
-import DonationsAdmin from './pages/DonationsAdmin';
-import AnnouncementsProfiles from './pages/AnnouncementsProfiles';
-import ServerPicker from './pages/ServerPicker';
-import OwnerNetworks from './pages/OwnerNetworks';
-import MemberPortal from './pages/MemberPortal';
-import PublicLeaderboard from './pages/PublicLeaderboard';
-import MemberProfile from './pages/MemberProfile';
-import MemberDonateClaim from './pages/MemberDonateClaim';
-import PublicPrivacyPolicy from './pages/PublicPrivacyPolicy';
-import PublicPrivacyRequest from './pages/PublicPrivacyRequest';
-import MemberPrivacySettings from './pages/MemberPrivacySettings';
-import MemberAppeals from './pages/MemberAppeals';
 import ConfigError from './components/ConfigError';
 import ConfirmDialog from './components/ConfirmDialog';
 import ErrorBoundary from './components/ErrorBoundary';
-import MemberDossierDrawer from './components/MemberDossierDrawer';
 import { useToast } from './context/ToastContext';
 import { ToastProvider } from './context/ToastProvider';
 import { PreferencesProvider } from './context/PreferencesProvider';
@@ -66,6 +46,90 @@ import { useDossier } from './context/DossierContext';
 import { DossierProvider } from './context/DossierProvider';
 import { PAGE_TITLES, findNavMeta } from './navigation';
 import { apiFetch, apiUrl, setActiveGuildId, setUnauthorizedHandler } from './api';
+
+const Sidebar = lazy(() => import('./components/Sidebar'));
+const Header = lazy(() => import('./components/Header'));
+const QuickJumpModal = lazy(() => import('./components/QuickJumpModal'));
+
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const Members = lazy(() => import('./pages/Members'));
+const WelcomeWagon = lazy(() => import('./pages/WelcomeWagon'));
+const Moderation = lazy(() => import('./pages/Moderation'));
+const AutomodShield = lazy(() => import('./pages/AutomodShield'));
+const SamReports = lazy(() => import('./pages/SamReports'));
+const Community = lazy(() => import('./pages/Community'));
+const GooseEvents = lazy(() => import('./pages/GooseEvents'));
+const CommunityQa = lazy(() => import('./pages/CommunityQa'));
+const SuggestionBox = lazy(() => import('./pages/SuggestionBox'));
+const AskAMod = lazy(() => import('./pages/AskAMod'));
+const RolesPermissions = lazy(() => import('./pages/RolesPermissions'));
+const Configuration = lazy(() => import('./pages/Configuration'));
+const PrivacyAdmin = lazy(() => import('./pages/PrivacyAdmin'));
+const DonationsAdmin = lazy(() => import('./pages/DonationsAdmin'));
+const AnnouncementsProfiles = lazy(() => import('./pages/AnnouncementsProfiles'));
+const ServerPicker = lazy(() => import('./pages/ServerPicker'));
+const OwnerNetworks = lazy(() => import('./pages/OwnerNetworks'));
+const MemberPortal = lazy(() => import('./pages/MemberPortal'));
+const PublicLeaderboard = lazy(() => import('./pages/PublicLeaderboard'));
+const MemberProfile = lazy(() => import('./pages/MemberProfile'));
+const MemberDonateClaim = lazy(() => import('./pages/MemberDonateClaim'));
+const PublicPrivacyPolicy = lazy(() => import('./pages/PublicPrivacyPolicy'));
+const PublicPrivacyRequest = lazy(() => import('./pages/PublicPrivacyRequest'));
+const MemberPrivacySettings = lazy(() => import('./pages/MemberPrivacySettings'));
+const MemberAppeals = lazy(() => import('./pages/MemberAppeals'));
+const MemberDossierDrawer = lazy(() => import('./components/MemberDossierDrawer'));
+const MySessionsModal = lazy(() => import('./components/MySessionsModal'));
+
+function FullPageFallback() {
+  return (
+    <div
+      role="status"
+      aria-label="Loading page"
+      className="wlm-atelier-bg text-ink min-h-screen flex flex-col items-center justify-center gap-4 p-6"
+    >
+      <BrandLogo className="h-14 w-auto opacity-95" />
+      <p className="text-sm text-ink-muted">Loading view...</p>
+    </div>
+  );
+}
+
+function SectionRouteFallback() {
+  return (
+    <div
+      role="status"
+      aria-label="Loading section"
+      className="max-w-[1520px] mx-auto space-y-5"
+      style={{ padding: 'var(--wlm-page-pad)' }}
+    >
+      <div className="space-y-2.5">
+        <div className="wlm-skeleton h-7 w-56" />
+        <div className="wlm-skeleton h-4 w-96 max-w-full" />
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="wlm-surface p-5 space-y-3">
+          <div className="wlm-skeleton h-4 w-28" />
+          <div className="wlm-skeleton h-8 w-20" />
+          <div className="wlm-skeleton h-3 w-full" />
+        </div>
+        <div className="wlm-surface p-5 space-y-3">
+          <div className="wlm-skeleton h-4 w-32" />
+          <div className="wlm-skeleton h-8 w-24" />
+          <div className="wlm-skeleton h-3 w-full" />
+        </div>
+        <div className="wlm-surface p-5 space-y-3">
+          <div className="wlm-skeleton h-4 w-24" />
+          <div className="wlm-skeleton h-8 w-16" />
+          <div className="wlm-skeleton h-3 w-full" />
+        </div>
+      </div>
+      <div className="wlm-surface p-6 space-y-3">
+        <div className="wlm-skeleton h-5 w-44" />
+        <div className="wlm-skeleton h-14 w-full" />
+        <div className="wlm-skeleton h-14 w-full" />
+      </div>
+    </div>
+  );
+}
 
 const LEGACY_STAFF_SUBPATHS = [
   '/members',
@@ -108,11 +172,21 @@ function useQuickJumpShortcut(onOpen) {
 function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentSection, children }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const mainRef = useRef(null);
   const { connectedGuilds, isBotOwner } = useGuilds();
   const location = useLocation();
 
   const toggleQuickJump = useCallback(() => setQuickJumpOpen((v) => !v), []);
   useQuickJumpShortcut(toggleQuickJump);
+
+  useEffect(() => {
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
+  }, [location.pathname]);
+
+  const openSessions = status?.auth_required ? () => setSessionsOpen(true) : null;
 
   return (
     <div className="flex h-screen wlm-atelier-bg text-ink overflow-hidden">
@@ -122,34 +196,40 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
       >
         Skip to main content
       </a>
-      <Sidebar
-        user={user}
-        guildId={null}
-        guildName={null}
-        activeGuild={null}
-        connectedGuilds={connectedGuilds}
-        isBotOwner={isBotOwner}
-        mobileOpen={mobileMenuOpen}
-        onClose={() => setMobileMenuOpen(false)}
-        onOpenQuickJump={() => setQuickJumpOpen(true)}
-      />
-      <div className="flex flex-col flex-1 min-w-0">
-        <Header
-          status={status}
+      <Suspense fallback={null}>
+        <Sidebar
           user={user}
+          guildId={null}
+          guildName={null}
           activeGuild={null}
-          currentSection={currentSection}
-          onLogout={onLogout}
-          onSignedOutEverywhere={onSignedOutEverywhere}
-          onOpenMenu={() => setMobileMenuOpen(true)}
+          connectedGuilds={connectedGuilds}
+          isBotOwner={isBotOwner}
+          mobileOpen={mobileMenuOpen}
+          onClose={() => setMobileMenuOpen(false)}
           onOpenQuickJump={() => setQuickJumpOpen(true)}
+          onOpenSessions={openSessions}
         />
+      </Suspense>
+      <div className="flex flex-col flex-1 min-w-0">
+        <Suspense fallback={null}>
+          <Header
+            status={status}
+            user={user}
+            activeGuild={null}
+            currentSection={currentSection}
+            onLogout={onLogout}
+            onSignedOutEverywhere={onSignedOutEverywhere}
+            onOpenMenu={() => setMobileMenuOpen(true)}
+            onOpenQuickJump={() => setQuickJumpOpen(true)}
+            onOpenSessions={openSessions}
+          />
+        </Suspense>
         {status && !status.logged_in && (
           <div className="bg-ochre-bg border-b border-ochre-border px-6 py-2.5 text-sm text-ochre-ink">
             The bot is currently reconnecting to Discord. Live server actions will wait until it returns online.
           </div>
         )}
-        <main id="main-content" className="flex-1 overflow-y-auto">
+        <main ref={mainRef} id="main-content" className="flex-1 overflow-y-auto">
           <ErrorBoundary
             key={location.pathname}
             variant="section"
@@ -157,20 +237,31 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
             description="An unexpected display error occurred in this view. Your session is safe — try again or choose another section from the sidebar."
           >
             <div className="wlm-page-enter">
-              {children}
+              <Suspense fallback={<SectionRouteFallback />}>{children}</Suspense>
             </div>
           </ErrorBoundary>
         </main>
       </div>
-      <QuickJumpModal
-        open={quickJumpOpen}
-        onClose={() => setQuickJumpOpen(false)}
-        guildId={null}
-        activeGuild={null}
-        user={user}
-        connectedGuilds={connectedGuilds}
-        isBotOwner={isBotOwner}
-      />
+      <Suspense fallback={null}>
+        <QuickJumpModal
+          open={quickJumpOpen}
+          onClose={() => setQuickJumpOpen(false)}
+          guildId={null}
+          activeGuild={null}
+          user={user}
+          connectedGuilds={connectedGuilds}
+          isBotOwner={isBotOwner}
+        />
+      </Suspense>
+      {status?.auth_required && (
+        <Suspense fallback={null}>
+          <MySessionsModal
+            open={sessionsOpen}
+            onClose={() => setSessionsOpen(false)}
+            onSignedOutEverywhere={onSignedOutEverywhere}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -178,9 +269,11 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentS
 function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSignedOutEverywhere }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
+  const [sessionsOpen, setSessionsOpen] = useState(false);
   const [hasUnsavedConfig, setHasUnsavedConfig] = useState(false);
   const [hasUnsavedRoles, setHasUnsavedRoles] = useState(false);
   const [pendingHref, setPendingHref] = useState(null);
+  const mainRef = useRef(null);
   const { guildName } = useGuildMetadata();
   const { connectedGuilds, isBotOwner } = useGuilds();
   const { target: dossierTarget, closeDossier } = useDossier();
@@ -189,6 +282,14 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
 
   const toggleQuickJump = useCallback(() => setQuickJumpOpen((v) => !v), []);
   useQuickJumpShortcut(toggleQuickJump);
+
+  useEffect(() => {
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
+  }, [location.pathname]);
+
+  const openSessions = status?.auth_required ? () => setSessionsOpen(true) : null;
 
   const subPath = extractGuildSubpath(location.pathname, guildId);
   const navMeta = useMemo(() => findNavMeta(subPath), [subPath]);
@@ -260,30 +361,36 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
       >
         Skip to main content
       </a>
-      <Sidebar
-        user={effectiveUser}
-        guildId={guildId}
-        guildName={guildName}
-        activeGuild={activeGuild}
-        connectedGuilds={connectedGuilds}
-        isBotOwner={isBotOwner}
-        mobileOpen={mobileMenuOpen}
-        onClose={() => setMobileMenuOpen(false)}
-        onBeforeNavigate={handleGuardedNavigate}
-        onOpenQuickJump={() => setQuickJumpOpen(true)}
-      />
-      <div className="flex flex-col flex-1 min-w-0">
-        <Header
-          status={status}
+      <Suspense fallback={null}>
+        <Sidebar
           user={effectiveUser}
+          guildId={guildId}
+          guildName={guildName}
           activeGuild={activeGuild}
-          currentSection={navMeta.name}
-          currentGroup={navMeta.groupLabel}
-          onLogout={onLogout}
-          onSignedOutEverywhere={onSignedOutEverywhere}
-          onOpenMenu={() => setMobileMenuOpen(true)}
+          connectedGuilds={connectedGuilds}
+          isBotOwner={isBotOwner}
+          mobileOpen={mobileMenuOpen}
+          onClose={() => setMobileMenuOpen(false)}
+          onBeforeNavigate={handleGuardedNavigate}
           onOpenQuickJump={() => setQuickJumpOpen(true)}
+          onOpenSessions={openSessions}
         />
+      </Suspense>
+      <div className="flex flex-col flex-1 min-w-0">
+        <Suspense fallback={null}>
+          <Header
+            status={status}
+            user={effectiveUser}
+            activeGuild={activeGuild}
+            currentSection={navMeta.name}
+            currentGroup={navMeta.groupLabel}
+            onLogout={onLogout}
+            onSignedOutEverywhere={onSignedOutEverywhere}
+            onOpenMenu={() => setMobileMenuOpen(true)}
+            onOpenQuickJump={() => setQuickJumpOpen(true)}
+            onOpenSessions={openSessions}
+          />
+        </Suspense>
         {status && !status.logged_in && (
           <div className="bg-ochre-bg border-b border-ochre-border px-6 py-2.5 text-sm text-ochre-ink">
             The bot is currently reconnecting to Discord. Live server actions will wait until it returns online.
@@ -303,7 +410,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
             </Link>
           </div>
         )}
-        <main id="main-content" className="flex-1 overflow-y-auto">
+        <main ref={mainRef} id="main-content" className="flex-1 overflow-y-auto">
           <ErrorBoundary
             key={location.pathname}
             variant="section"
@@ -311,7 +418,8 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
             description="An unexpected display error occurred on this page. Your navigation and other tools are unaffected — try again or switch sections."
           >
             <div className="wlm-page-enter">
-              <Routes>
+              <Suspense fallback={<SectionRouteFallback />}>
+                <Routes>
               <Route path="/" element={<Dashboard user={effectiveUser} activeGuild={activeGuild} />} />
               <Route path="/members" element={<Members user={effectiveUser} />} />
               <Route
@@ -409,8 +517,9 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
                   )
                 }
               />
-              <Route path="*" element={<Navigate to={guildHome} replace />} />
-            </Routes>
+                <Route path="*" element={<Navigate to={guildHome} replace />} />
+                </Routes>
+              </Suspense>
             </div>
           </ErrorBoundary>
         </main>
@@ -422,18 +531,31 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
         description="An unexpected display error occurred while rendering this member's dossier. The rest of your dashboard is unaffected."
         onReset={closeDossier}
       >
-        <MemberDossierDrawer user={effectiveUser} activeGuild={activeGuild} />
+        <Suspense fallback={null}>
+          <MemberDossierDrawer user={effectiveUser} activeGuild={activeGuild} />
+        </Suspense>
       </ErrorBoundary>
-      <QuickJumpModal
-        open={quickJumpOpen}
-        onClose={() => setQuickJumpOpen(false)}
-        guildId={guildId}
-        activeGuild={activeGuild}
-        user={effectiveUser}
-        connectedGuilds={connectedGuilds}
-        isBotOwner={isBotOwner}
-        onBeforeNavigate={handleGuardedNavigate}
-      />
+      <Suspense fallback={null}>
+        <QuickJumpModal
+          open={quickJumpOpen}
+          onClose={() => setQuickJumpOpen(false)}
+          guildId={guildId}
+          activeGuild={activeGuild}
+          user={effectiveUser}
+          connectedGuilds={connectedGuilds}
+          isBotOwner={isBotOwner}
+          onBeforeNavigate={handleGuardedNavigate}
+        />
+      </Suspense>
+      {status?.auth_required && (
+        <Suspense fallback={null}>
+          <MySessionsModal
+            open={sessionsOpen}
+            onClose={() => setSessionsOpen(false)}
+            onSignedOutEverywhere={onSignedOutEverywhere}
+          />
+        </Suspense>
+      )}
       <ConfirmDialog
         open={Boolean(pendingHref)}
         variant="warning"
@@ -464,10 +586,15 @@ function GuildScopedRoute({ status, user, onLogout, onSignedOutEverywhere }) {
   const { connectedGuilds, loadedOnce, selectGuild } = useGuilds();
   const validSnowflake = Boolean(guildId && /^\d{15,22}$/.test(guildId));
 
-  // Set module-level guild scope synchronously before children mount and issue fetches.
-  if (validSnowflake) {
+  // Set module-level guild scope in layout phase before child effects issue fetches,
+  // and clear it cleanly when leaving the guild-scoped route.
+  useLayoutEffect(() => {
+    if (!validSnowflake) return undefined;
     setActiveGuildId(guildId);
-  }
+    return () => {
+      setActiveGuildId(null);
+    };
+  }, [guildId, validSnowflake]);
 
   useEffect(() => {
     if (validSnowflake) {
@@ -480,7 +607,7 @@ function GuildScopedRoute({ status, user, onLogout, onSignedOutEverywhere }) {
   }
 
   const activeGuild = connectedGuilds.find((g) => g.guild_id === guildId) || null;
-  if (loadedOnce && connectedGuilds.length > 0 && !activeGuild) {
+  if (loadedOnce && !activeGuild) {
     return <Navigate to="/servers" replace />;
   }
 
@@ -594,19 +721,15 @@ function AppInner() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  const [authErrorParam] = useState(() =>
-    new URLSearchParams(window.location.search).get('auth_error')
-  );
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [authErrorParam] = useState(() => searchParams.get('auth_error'));
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.has('auth_error')) {
-      params.delete('auth_error');
-      const next = params.toString();
-      const cleanUrl = `${window.location.pathname}${next ? `?${next}` : ''}${window.location.hash}`;
-      window.history.replaceState({}, '', cleanUrl);
-    }
-  }, []);
+    if (!searchParams.has('auth_error')) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete('auth_error');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   useEffect(() => {
     setUnauthorizedHandler((detail, code) => {
@@ -675,9 +798,14 @@ function AppInner() {
   }, [loadBootstrap]);
 
   useEffect(() => {
+    let inFlight = false;
+    let cancelled = false;
     const timer = window.setInterval(async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
       try {
         const fresh = await apiFetch('/api/status', { suppressUnauthorized: true });
+        if (cancelled) return;
         setStatus((prev) => {
           if (prev && JSON.stringify(prev) === JSON.stringify(fresh)) {
             return prev;
@@ -686,9 +814,14 @@ function AppInner() {
         });
       } catch {
         // Keep current status on transient network hiccups
+      } finally {
+        inFlight = false;
       }
     }, 30_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, []);
 
   const handleLogout = async () => {
@@ -953,6 +1086,10 @@ function AppRouter() {
   const normalizedPath =
     location.pathname.length > 1 ? location.pathname.replace(/\/+$/, '') : location.pathname;
 
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [location.pathname]);
+
   const portalElement =
     normalizedPath === '/portal' ? (
       <MemberPortal />
@@ -975,7 +1112,7 @@ function AppRouter() {
   if (portalElement) {
     return (
       <ErrorBoundary key={location.pathname} variant="page">
-        {portalElement}
+        <Suspense fallback={<FullPageFallback />}>{portalElement}</Suspense>
       </ErrorBoundary>
     );
   }

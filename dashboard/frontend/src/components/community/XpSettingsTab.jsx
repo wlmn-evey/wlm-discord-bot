@@ -344,7 +344,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
         <button
           type="button"
           onClick={loadSettings}
-          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
         >
           Retry
         </button>
@@ -933,7 +933,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
             type="button"
             disabled={resetPreviewBusy}
             onClick={handlePreviewGuildReset}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-red-800/80 hover:bg-red-700 text-white disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent disabled:opacity-50"
           >
             <ExclamationTriangleIcon className="h-4 w-4" />
             {resetPreviewBusy ? 'Calculating Impact...' : 'Step 1: Preview Server-Wide XP Reset'}

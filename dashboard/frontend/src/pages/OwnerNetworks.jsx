@@ -553,7 +553,7 @@ export default function OwnerNetworks() {
                       <button
                         type="button"
                         onClick={() => openDeleteNetworkDialog(net)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-red-900/50 hover:bg-red-700 text-red-200 hover:text-white border border-red-700/60 transition"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-red-900/50 hover:bg-clay-fill text-red-200 hover:text-on-accent border border-red-700/60 transition"
                       >
                         <TrashIcon className="h-3.5 w-3.5" />
                         Delete

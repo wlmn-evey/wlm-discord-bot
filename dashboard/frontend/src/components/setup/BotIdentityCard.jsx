@@ -174,7 +174,7 @@ function BotIdentityCard({ config, onUpdated, onDraftChange }) {
               disabled={saving || !canChange}
               onChange={(e) => setDraft(e.target.value)}
               placeholder={`${DEFAULT_BOT_NAME} (server default)`}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 focus:border-indigo-500 focus:outline-none px-3 py-2 text-sm text-white placeholder-gray-500 disabled:opacity-60"
+              className="w-full rounded-lg bg-gray-900 border border-gray-700 focus:border-accent focus-visible:ring-2 focus-visible:ring-accent px-3 py-2 text-sm text-white placeholder-gray-500 disabled:opacity-60"
             />
           </div>
 

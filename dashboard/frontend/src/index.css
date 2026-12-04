@@ -503,23 +503,44 @@
 
 [data-theme="light"] .bg-accent,
 [data-theme="light"] .bg-accent.text-white,
+[data-theme="light"] .bg-clay-fill,
+[data-theme="light"] .bg-clay-fill.text-white,
+[data-theme="light"] .bg-sage-fill,
+[data-theme="light"] .bg-sage-fill.text-white,
+[data-theme="light"] .bg-ochre-fill,
+[data-theme="light"] .bg-ochre-fill.text-white,
 [data-theme="light"] .bg-indigo-600.text-white,
+[data-theme="light"] .bg-indigo-600\/80.text-white,
 [data-theme="light"] .bg-indigo-500.text-white,
+[data-theme="light"] .bg-indigo-500\/80.text-white,
 [data-theme="light"] .bg-indigo-700.text-white,
 [data-theme="light"] .bg-emerald-600.text-white,
+[data-theme="light"] .bg-emerald-600\/80.text-white,
 [data-theme="light"] .bg-emerald-500.text-white,
 [data-theme="light"] .bg-green-600.text-white,
+[data-theme="light"] .bg-green-600\/80.text-white,
 [data-theme="light"] .bg-red-600.text-white,
+[data-theme="light"] .bg-red-600\/80.text-white,
 [data-theme="light"] .bg-red-700.text-white,
 [data-theme="light"] .bg-red-500.text-white,
 [data-theme="light"] .bg-rose-600.text-white,
+[data-theme="light"] .bg-rose-600\/80.text-white,
 [data-theme="light"] .bg-amber-600.text-white,
+[data-theme="light"] .bg-amber-600\/80.text-white,
 [data-theme="light"] .bg-amber-500.text-white,
 [data-theme="light"] .bg-sky-600.text-white,
+[data-theme="light"] .bg-sky-600\/80.text-white,
 [data-theme="light"] .bg-teal-600.text-white,
+[data-theme="light"] .bg-teal-600\/80.text-white,
 [data-theme="light"] .bg-blue-600.text-white,
+[data-theme="light"] .bg-blue-600\/80.text-white,
 [data-theme="light"] .bg-purple-600.text-white,
+[data-theme="light"] .bg-purple-600\/80.text-white,
 [data-theme="light"] .bg-orange-600.text-white,
+[data-theme="light"] .bg-orange-600\/80.text-white,
+[data-theme="light"] .bg-orange-700.text-white,
+[data-theme="light"] .bg-red-800.hover\:bg-red-700:hover,
+[data-theme="light"] .bg-red-800\/80.hover\:bg-red-700:hover,
 [data-theme="light"] .hover\:bg-red-700.hover\:text-white:hover,
 [data-theme="light"] .hover\:bg-red-600.hover\:text-white:hover,
 [data-theme="light"] .hover\:bg-indigo-600.hover\:text-white:hover,
@@ -527,6 +548,8 @@
   color: var(--ink-on-accent);
 }
 
+[data-theme="light"] .bg-clay-fill .text-white,
+[data-theme="light"] .bg-orange-700 .text-white,
 [data-theme="light"] .bg-indigo-600 .text-white,
 [data-theme="light"] .bg-emerald-600 .text-white,
 [data-theme="light"] .bg-red-600 .text-white,
@@ -780,6 +803,10 @@
   min-height: 0;
 }
 
+.wlm-accordion[data-open="false"] > div {
+  visibility: hidden;
+}
+
 /* Tactile button response */
 .wlm-pressable {
   transition:
@@ -839,7 +866,8 @@
 }
 
 [data-motion="calm"] .wlm-status-dot,
-[data-motion="calm"] .wlm-skeleton {
+[data-motion="calm"] .wlm-skeleton,
+[data-motion="calm"] .wlm-toast-bar {
   animation: none;
 }
 
@@ -867,7 +895,8 @@
   }
 
   :root:not([data-motion="full"]) .wlm-status-dot,
-  :root:not([data-motion="full"]) .wlm-skeleton {
+  :root:not([data-motion="full"]) .wlm-skeleton,
+  :root:not([data-motion="full"]) .wlm-toast-bar {
     animation: none;
   }
 

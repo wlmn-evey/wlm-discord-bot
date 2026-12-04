@@ -265,7 +265,7 @@ function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
             <button
               type="button"
               onClick={loadAdminSessions}
-              className="px-2 py-1 rounded bg-red-800 hover:bg-red-700 text-white font-semibold shrink-0"
+              className="px-2 py-1 rounded bg-clay-fill hover:opacity-90 text-on-accent font-semibold shrink-0"
             >
               Retry
             </button>
@@ -304,7 +304,7 @@ function AdminOpsPanel({ config, currentUserId, isBotOwner = false }) {
                     <button
                       type="button"
                       onClick={() => setRevokeTarget(s)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-900/50 hover:bg-red-700 text-red-200 hover:text-white border border-red-700/60 transition"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-red-900/50 hover:bg-clay-fill text-red-200 hover:text-on-accent border border-red-700/60 transition"
                     >
                       <ShieldExclamationIcon className="h-3.5 w-3.5" />
                       Force Sign Out

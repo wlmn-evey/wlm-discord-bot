@@ -3,10 +3,13 @@ import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { BrandBadge } from './BrandLogo';
 import { NAV_GROUPS, findNavMeta } from '../navigation';
+import { useModalEscape } from './modalStack';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import {
   CheckIcon,
   ChevronDownIcon,
   ChevronUpDownIcon,
+  ComputerDesktopIcon,
   GlobeAltIcon,
   MagnifyingGlassIcon,
   PlusCircleIcon,
@@ -68,6 +71,8 @@ function ServerSwitcher({
   const menuRef = useRef(null);
   const navigate = useNavigate();
 
+  useModalEscape(open, () => setOpen(false), false);
+
   useEffect(() => {
     if (!open) return undefined;
     const handleClick = (e) => {
@@ -75,14 +80,9 @@ function ServerSwitcher({
         setOpen(false);
       }
     };
-    const handleKey = (e) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
     document.addEventListener('mousedown', handleClick);
-    document.addEventListener('keydown', handleKey);
     return () => {
       document.removeEventListener('mousedown', handleClick);
-      document.removeEventListener('keydown', handleKey);
     };
   }, [open]);
 
@@ -215,6 +215,7 @@ function SidebarContent({
   onNavigate,
   onBeforeNavigate,
   onOpenQuickJump,
+  onOpenSessions,
   layoutScope = 'desktop',
 }) {
   const location = useLocation();
@@ -356,7 +357,12 @@ function SidebarContent({
                   />
                 </button>
 
-                <div className="wlm-accordion" data-open={isOpen ? 'true' : 'false'}>
+                <div
+                  className="wlm-accordion"
+                  data-open={isOpen ? 'true' : 'false'}
+                  aria-hidden={!isOpen}
+                  inert={!isOpen}
+                >
                   <div>
                     <ul role="list" className="space-y-1 pt-1">
                       {group.items.map((item) => {
@@ -478,6 +484,19 @@ function SidebarContent({
 
       {/* Quiet Footer */}
       <div className="pt-3 mt-2 border-t border-line space-y-1 shrink-0">
+        {onOpenSessions && (
+          <button
+            type="button"
+            onClick={() => {
+              onNavigate?.();
+              onOpenSessions();
+            }}
+            className="sm:hidden w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-ink-secondary hover:text-ink hover:bg-hover transition-colors"
+          >
+            <ComputerDesktopIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+            My Active Sessions
+          </button>
+        )}
         {guildId && (
           <div className="flex flex-col gap-1">
             <NavLink
@@ -531,15 +550,12 @@ function Sidebar({
   onClose,
   onBeforeNavigate,
   onOpenQuickJump,
+  onOpenSessions,
 }) {
-  useEffect(() => {
-    if (!mobileOpen) return undefined;
-    const onKey = (e) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [mobileOpen, onClose]);
+  const mobileDrawerRef = useRef(null);
+
+  useFocusTrap(mobileDrawerRef, mobileOpen);
+  useModalEscape(mobileOpen, onClose, false);
 
   return (
     <>
@@ -553,6 +569,7 @@ function Sidebar({
           isBotOwner={isBotOwner}
           onBeforeNavigate={onBeforeNavigate}
           onOpenQuickJump={onOpenQuickJump}
+          onOpenSessions={onOpenSessions}
           layoutScope="desktop"
         />
       </div>
@@ -575,11 +592,13 @@ function Sidebar({
               aria-hidden="true"
             />
             <motion.div
+              ref={mobileDrawerRef}
+              tabIndex={-1}
               initial={{ x: '-100%' }}
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
               transition={{ type: 'spring', stiffness: 360, damping: 36 }}
-              className="relative z-50 flex"
+              className="relative z-50 flex focus:outline-none"
             >
               <SidebarContent
                 user={user}
@@ -591,6 +610,7 @@ function Sidebar({
                 onNavigate={onClose}
                 onBeforeNavigate={onBeforeNavigate}
                 onOpenQuickJump={onOpenQuickJump}
+                onOpenSessions={onOpenSessions}
                 layoutScope="mobile"
               />
             </motion.div>

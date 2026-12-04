@@ -562,7 +562,7 @@ export default function AnnouncementsProfiles({ user }) {
                 <button
                   type="button"
                   onClick={loadScheduled}
-                  className="px-3 py-1 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+                  className="px-3 py-1 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
                 >
                   Retry
                 </button>
@@ -983,7 +983,7 @@ export default function AnnouncementsProfiles({ user }) {
                 <button
                   type="button"
                   onClick={loadProfiles}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
                 >
                   Retry
                 </button>

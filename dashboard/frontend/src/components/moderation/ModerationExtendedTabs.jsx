@@ -435,7 +435,7 @@ export function TempBansTab({ tempBans, onOpenDossier, onInspectCase, onLifted }
                       type="button"
                       disabled={Boolean(busyId)}
                       onClick={() => setLiftTarget(tb)}
-                      className="rounded-lg bg-emerald-600/80 hover:bg-emerald-600 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white"
+                      className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-on-accent"
                     >
                       {busyId === tb.user_id ? 'Lifting...' : 'Unban Early'}
                     </button>

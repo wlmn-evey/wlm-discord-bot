@@ -11,6 +11,7 @@ import {
 import { apiFetch } from '../api';
 import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
+import { usePreferences } from '../context/PreferencesContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
 import BotIdentityCard from '../components/setup/BotIdentityCard';
@@ -65,6 +66,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   const toast = useToast();
   const { refreshGuilds } = useGuilds();
   const guildMeta = useGuildMetadata();
+  const { isCalmMotion } = usePreferences();
   const [searchParams] = useSearchParams();
 
   const [config, setConfig] = useState(null);
@@ -237,7 +239,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     if (showAllSettings) {
       window.setTimeout(() => {
         document.getElementById(`setup-step-${stepId}`)?.scrollIntoView({
-          behavior: 'smooth',
+          behavior: isCalmMotion ? 'auto' : 'smooth',
           block: 'start',
         });
       }, 30);
@@ -253,8 +255,18 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   if (error && !form) {
     return (
       <div className="p-6">
-        <div className="rounded-xl bg-red-950/60 border border-red-700 p-5 text-sm text-red-200 max-w-xl">
-          Couldn&apos;t load server settings: {error}
+        <div
+          role="alert"
+          className="rounded-xl bg-clay-bg border border-clay-border p-5 text-sm text-clay-ink max-w-xl flex flex-wrap items-center justify-between gap-3"
+        >
+          <span>Couldn&apos;t load server settings: {error}</span>
+          <button
+            type="button"
+            onClick={loadConfig}
+            className="wlm-pressable px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
+          >
+            Try Again
+          </button>
         </div>
       </div>
     );
@@ -301,7 +313,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
         ) : null
       }
     >
-      <div className="space-y-6 pb-24">
+      <div className="space-y-6">
         {/* Per-Server Bot Identity (Immediate Discord Nickname Control) */}
         <BotIdentityCard
           config={config}
@@ -453,37 +465,36 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
             </div>
           </section>
         )}
+        {/* Sticky Unsaved Changes Bar */}
+        {isDirty && (
+          <div className="sticky bottom-4 z-30 rounded-xl bg-elevated/95 border border-accent-border shadow-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 backdrop-blur">
+            <div className="text-sm">
+              <p className="font-semibold text-ink">You have unsaved setting changes</p>
+              <p className="text-xs text-ink-muted">
+                Changes take effect in Discord as soon as you save.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleReset}
+                className="wlm-pressable px-3.5 py-2 rounded-lg text-xs font-medium bg-inset hover:bg-hover text-ink-secondary border border-line"
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleSave}
+                className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+              >
+                {saving ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
-
-      {/* Sticky Unsaved Changes Bar */}
-      {isDirty && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100vw-2rem)] max-w-2xl rounded-xl bg-gray-950/95 border border-indigo-500/80 shadow-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 backdrop-blur">
-          <div className="text-sm">
-            <p className="font-semibold text-white">You have unsaved setting changes</p>
-            <p className="text-xs text-gray-400">
-              Changes take effect in Discord as soon as you save.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={saving}
-              onClick={handleReset}
-              className="px-3.5 py-2 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
-            >
-              Reset
-            </button>
-            <button
-              type="button"
-              disabled={saving}
-              onClick={handleSave}
-              className="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
-            >
-              {saving ? 'Saving...' : 'Save Changes'}
-            </button>
-          </div>
-        </div>
-      )}
     </PageGuideLayout>
   );
 }

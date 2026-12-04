@@ -284,7 +284,7 @@ export default function PrivacyAdmin() {
     >
       <div className="space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-800 pb-3">
-          <div className="flex flex-wrap gap-2" role="tablist">
+          <div className="flex flex-wrap gap-2" role="tablist" aria-label="Privacy administration sections">
             {[
               { id: 'dsrs', label: `Data Requests (${dsrTotal})`, icon: ShieldCheckIcon },
               { id: 'archive', label: `Compliance Archive (${archiveTotal})`, icon: ArchiveBoxIcon },
@@ -607,7 +607,7 @@ export default function PrivacyAdmin() {
                 type="button"
                 disabled={busy}
                 onClick={() => setConfirmRetention(true)}
-                className="rounded-lg bg-amber-600/80 hover:bg-amber-600 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-white transition"
+                className="rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-on-accent transition"
               >
                 {busy ? 'Running Sweep...' : 'Run Retention Sweep Now'}
               </button>
@@ -739,7 +739,7 @@ export default function PrivacyAdmin() {
                       type="button"
                       disabled={busy || !selectedDsr.identity_verified}
                       onClick={handlePreviewErasure}
-                      className="rounded-lg bg-red-600/80 hover:bg-red-600 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white"
+                      className="rounded-lg bg-clay-fill hover:opacity-90 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-on-accent"
                     >
                       Preview Impact
                     </button>

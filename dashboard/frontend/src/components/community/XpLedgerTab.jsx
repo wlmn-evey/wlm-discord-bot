@@ -169,7 +169,7 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
           <button
             type="button"
             onClick={loadLedger}
-            className="px-2.5 py-1 rounded bg-red-800 hover:bg-red-700 text-white font-medium"
+            className="px-2.5 py-1 rounded bg-clay-fill hover:opacity-90 text-on-accent font-medium"
           >
             Retry
           </button>

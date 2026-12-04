@@ -230,8 +230,15 @@ function GooseEvents({ user }) {
   // Live 15s auto-poll while a goose is actively rampaging on the Live tab.
   useEffect(() => {
     if (!active || tab !== 'live') return undefined;
-    const timer = window.setInterval(() => {
-      loadOverviewAndHistory(true, false);
+    let inFlight = false;
+    const timer = window.setInterval(async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      try {
+        await loadOverviewAndHistory(true, false);
+      } finally {
+        inFlight = false;
+      }
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [active, tab, loadOverviewAndHistory]);
@@ -437,7 +444,11 @@ function GooseEvents({ user }) {
       }
     >
       {/* Navigation Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3 mb-6" role="tablist">
+      <div
+        className="flex flex-wrap gap-2 border-b border-gray-800 pb-3 mb-6"
+        role="tablist"
+        aria-label="Goose events sections"
+      >
         {[
           { id: 'live', label: 'Live Control & History', icon: FireIcon },
           { id: 'arsenal', label: 'Member Arsenal & Stats', icon: MagnifyingGlassIcon },
@@ -478,7 +489,7 @@ function GooseEvents({ user }) {
           <button
             type="button"
             onClick={() => loadOverviewAndHistory(false, true)}
-            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
           >
             Try Again
           </button>
@@ -735,20 +746,21 @@ function GooseEvents({ user }) {
                     {history.map((r) => (
                       <tr
                         key={r.id}
-                        tabIndex={0}
-                        role="button"
-                        aria-label={`Inspect action log for ${r.goose_name}`}
                         onClick={() => openRampageDetail(r.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            openRampageDetail(r.id);
-                          }
-                        }}
-                        className="hover:bg-gray-700/40 focus:outline-none focus:bg-gray-700/50 focus:ring-2 focus:ring-inset focus:ring-indigo-500 cursor-pointer transition"
+                        className="hover:bg-gray-700/40 cursor-pointer transition"
                       >
                         <td className="py-3 px-4">
-                          <p className="font-semibold text-white">{r.goose_name}</p>
+                          <button
+                            type="button"
+                            aria-label={`Inspect action log for ${r.goose_name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openRampageDetail(r.id);
+                            }}
+                            className="text-left font-semibold text-white hover:text-indigo-300 hover:underline transition"
+                          >
+                            {r.goose_name}
+                          </button>
                           <p className="text-xs text-gray-400">by {r.harvester_name}</p>
                         </td>
                         <td className="py-3 px-4">

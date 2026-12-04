@@ -67,17 +67,40 @@ function SamTrendChart({ runs }) {
           const y = padY + ((100 - val) / 100) * usableH;
           return (
             <g key={val}>
-              <line x1={padX} x2={width - padX} y1={y} y2={y} stroke="#374151" strokeDasharray="3 3" strokeWidth="1" />
-              <text x={2} y={y + 3} fill="#9ca3af" fontSize="9">
+              <line
+                x1={padX}
+                x2={width - padX}
+                y1={y}
+                y2={y}
+                stroke="var(--border-subtle)"
+                strokeDasharray="3 3"
+                strokeWidth="1"
+              />
+              <text x={2} y={y + 3} fill="var(--ink-muted)" fontSize="9">
                 {val}
               </text>
             </g>
           );
         })}
-        <path d={areaPath} fill="rgba(20, 184, 166, 0.14)" />
-        <path d={linePath} fill="none" stroke="#2dd4bf" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+        <path d={areaPath} fill="var(--accent)" fillOpacity="0.14" />
+        <path
+          d={linePath}
+          fill="none"
+          stroke="var(--accent)"
+          strokeWidth="2.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
         {points.map((p) => (
-          <circle key={p.run.id} cx={p.x} cy={p.y} r="3.5" fill="#14b8a6" stroke="#111827" strokeWidth="1.5">
+          <circle
+            key={p.run.id}
+            cx={p.x}
+            cy={p.y}
+            r="3.5"
+            fill="var(--accent)"
+            stroke="var(--surface-card)"
+            strokeWidth="1.5"
+          >
             <title>{`Check #${p.run.id}: ${p.run.avg_score}/100 (${p.run.channel_count} channels)`}</title>
           </circle>
         ))}

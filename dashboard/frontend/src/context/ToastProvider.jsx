@@ -67,6 +67,8 @@ function ToastItem({ item, onDismiss }) {
     return () => window.clearTimeout(timerRef.current);
   }, [startTimer]);
 
+  const isError = item.type === 'error';
+
   return (
     <motion.div
       layout
@@ -74,7 +76,9 @@ function ToastItem({ item, onDismiss }) {
       animate={{ opacity: 1, y: 0, scale: 1 }}
       exit={{ opacity: 0, x: 24, scale: 0.96 }}
       transition={TOAST_SPRING}
-      role="status"
+      role={isError ? 'alert' : 'status'}
+      aria-live={isError ? 'assertive' : 'polite'}
+      aria-atomic="true"
       onMouseEnter={pauseTimer}
       onMouseLeave={startTimer}
       onFocus={pauseTimer}
