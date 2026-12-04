@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircleIcon,
   ExclamationCircleIcon,
@@ -10,26 +10,92 @@ import { ToastContext } from './ToastContext';
 
 const STYLES = {
   success: {
-    box: 'bg-emerald-950/95 border-emerald-600/80 text-emerald-100',
+    box: 'bg-sage-bg border-sage-border text-ink',
     icon: CheckCircleIcon,
-    iconColor: 'text-emerald-400',
+    iconColor: 'text-sage-ink',
+    bar: 'bg-sage-fill',
   },
   error: {
-    box: 'bg-red-950/95 border-red-600/80 text-red-100',
+    box: 'bg-clay-bg border-clay-border text-ink',
     icon: ExclamationCircleIcon,
-    iconColor: 'text-red-400',
+    iconColor: 'text-clay-ink',
+    bar: 'bg-clay-fill',
   },
   warning: {
-    box: 'bg-amber-950/95 border-amber-600/80 text-amber-100',
+    box: 'bg-ochre-bg border-ochre-border text-ink',
     icon: ExclamationTriangleIcon,
-    iconColor: 'text-amber-400',
+    iconColor: 'text-ochre-ink',
+    bar: 'bg-ochre-fill',
   },
   info: {
-    box: 'bg-indigo-950/95 border-indigo-600/80 text-indigo-100',
+    box: 'bg-accent-soft border-accent-border text-ink',
     icon: InformationCircleIcon,
-    iconColor: 'text-indigo-400',
+    iconColor: 'text-accent-ink',
+    bar: 'bg-accent',
   },
 };
+
+function ToastItem({ item, onDismiss }) {
+  const cfg = STYLES[item.type] || STYLES.info;
+  const Icon = cfg.icon;
+  const remainingRef = useRef(item.durationMs);
+  const startedAtRef = useRef(0);
+  const timerRef = useRef(null);
+
+  const startTimer = useCallback(() => {
+    if (!item.durationMs || item.durationMs <= 0) return;
+    startedAtRef.current = Date.now();
+    window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      onDismiss(item.id);
+    }, Math.max(0, remainingRef.current));
+  }, [item.durationMs, item.id, onDismiss]);
+
+  const pauseTimer = useCallback(() => {
+    if (!item.durationMs || item.durationMs <= 0) return;
+    window.clearTimeout(timerRef.current);
+    if (startedAtRef.current) {
+      remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAtRef.current));
+    }
+  }, [item.durationMs]);
+
+  useEffect(() => {
+    startTimer();
+    return () => window.clearTimeout(timerRef.current);
+  }, [startTimer]);
+
+  return (
+    <div
+      role="status"
+      onMouseEnter={pauseTimer}
+      onMouseLeave={startTimer}
+      onFocus={pauseTimer}
+      onBlur={startTimer}
+      className={`wlm-toast-item wlm-toast-enter pointer-events-auto relative overflow-hidden rounded-xl border shadow-lg text-sm ${cfg.box}`}
+    >
+      <div className="flex items-start gap-2.5 px-3.5 py-3">
+        <Icon className={`h-5 w-5 shrink-0 mt-0.5 ${cfg.iconColor}`} aria-hidden="true" />
+        <p className="flex-1 leading-snug">{item.message}</p>
+        <button
+          type="button"
+          onClick={() => onDismiss(item.id)}
+          className="text-ink-muted hover:text-ink p-0.5 rounded-md hover:bg-hover transition-colors"
+          aria-label="Dismiss notification"
+        >
+          <XMarkIcon className="h-4 w-4" />
+        </button>
+      </div>
+      {item.durationMs > 0 && (
+        <div className="h-0.5 w-full bg-line/40 overflow-hidden" aria-hidden="true">
+          <div
+            className={`wlm-toast-bar h-full w-full ${cfg.bar}`}
+            style={{ '--toast-duration': `${item.durationMs}ms` }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function ToastProvider({ children }) {
   const [toasts, setToasts] = useState([]);
@@ -38,24 +104,19 @@ export function ToastProvider({ children }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const addToast = useCallback((message, type = 'info', durationMs = 5000) => {
+  const addToast = useCallback((message, type = 'info', durationMs = 5500) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-4), { id, message, type }]);
-    if (durationMs > 0) {
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, durationMs);
-    }
+    setToasts((prev) => [...prev.slice(-3), { id, message, type, durationMs }]);
     return id;
   }, []);
 
   const value = useMemo(
     () => ({
       toast: addToast,
-      success: (msg, ms) => addToast(msg, 'success', ms),
-      error: (msg, ms = 7000) => addToast(msg, 'error', ms),
+      success: (msg, ms = 5000) => addToast(msg, 'success', ms),
+      error: (msg, ms = 7500) => addToast(msg, 'error', ms),
       warning: (msg, ms = 6500) => addToast(msg, 'warning', ms),
-      info: (msg, ms) => addToast(msg, 'info', ms),
+      info: (msg, ms = 5500) => addToast(msg, 'info', ms),
       dismissToast,
     }),
     [addToast, dismissToast]
@@ -69,28 +130,9 @@ export function ToastProvider({ children }) {
         aria-atomic="false"
         className="fixed bottom-4 right-4 z-[70] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
       >
-        {toasts.map((item) => {
-          const cfg = STYLES[item.type] || STYLES.info;
-          const Icon = cfg.icon;
-          return (
-            <div
-              key={item.id}
-              role="status"
-              className={`pointer-events-auto flex items-start gap-2.5 rounded-lg border px-3.5 py-3 shadow-xl backdrop-blur text-sm ${cfg.box}`}
-            >
-              <Icon className={`h-5 w-5 shrink-0 mt-0.5 ${cfg.iconColor}`} aria-hidden="true" />
-              <p className="flex-1 leading-snug">{item.message}</p>
-              <button
-                type="button"
-                onClick={() => dismissToast(item.id)}
-                className="text-gray-400 hover:text-white p-0.5 rounded"
-                aria-label="Dismiss notification"
-              >
-                <XMarkIcon className="h-4 w-4" />
-              </button>
-            </div>
-          );
-        })}
+        {toasts.map((item) => (
+          <ToastItem key={item.id} item={item} onDismiss={dismissToast} />
+        ))}
       </div>
     </ToastContext.Provider>
   );

@@ -4,6 +4,7 @@ import { apiFetch } from '../api';
 import { useToast } from '../context/ToastContext';
 import TimeDisplay from './TimeDisplay';
 import ConfirmDialog from './ConfirmDialog';
+import { SkeletonLine } from './Skeleton';
 import { useModalEscape } from './modalStack';
 
 function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
@@ -73,20 +74,23 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
         aria-labelledby="my-sessions-title"
       >
         <div
-          className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+          className="wlm-scrim-enter fixed inset-0"
+          style={{ backgroundColor: 'var(--scrim)' }}
           onClick={() => !isBusy && onClose()}
           aria-hidden="true"
         />
-        <div className="relative z-10 w-full max-w-lg rounded-xl bg-gray-800 border border-gray-700 shadow-2xl overflow-hidden">
-          <div className="flex items-center justify-between px-5 py-4 border-b border-gray-700">
+        <div className="wlm-dialog-enter wlm-popover relative z-10 w-full max-w-lg rounded-2xl overflow-hidden">
+          <div className="flex items-center justify-between px-5 py-4 border-b border-line">
             <div className="flex items-center gap-2.5">
-              <ComputerDesktopIcon className="h-5 w-5 text-indigo-400" aria-hidden="true" />
+              <span className="p-2 rounded-xl bg-accent-soft border border-accent-border text-accent-ink">
+                <ComputerDesktopIcon className="h-5 w-5" aria-hidden="true" />
+              </span>
               <div>
-                <h2 id="my-sessions-title" className="text-base font-semibold text-white">
+                <h2 id="my-sessions-title" className="text-base font-semibold text-ink">
                   My Active Sessions
                 </h2>
-                <p className="text-xs text-gray-400">
-                  Devices currently signed into the WLM Staff Dashboard with your Discord account.
+                <p className="text-xs text-ink-muted">
+                  Browsers currently signed into the WLM Staff Console with your Discord account.
                 </p>
               </div>
             </div>
@@ -94,7 +98,7 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
               type="button"
               disabled={isBusy}
               onClick={() => !isBusy && onClose()}
-              className="text-gray-400 hover:text-white p-1 rounded disabled:opacity-50"
+              className="wlm-pressable text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover disabled:opacity-50"
               aria-label="Close sessions dialog"
             >
               <XMarkIcon className="h-5 w-5" />
@@ -103,29 +107,32 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
 
           <div className="p-5 max-h-[60vh] overflow-y-auto space-y-3">
             {loading ? (
-              <p className="text-sm text-gray-400 text-center py-6">Loading your sessions...</p>
+              <div className="space-y-3 py-2">
+                <SkeletonLine className="h-16 w-full rounded-xl" />
+                <SkeletonLine className="h-16 w-full rounded-xl" />
+              </div>
             ) : sessions.length === 0 ? (
-              <p className="text-sm text-gray-400 text-center py-6">
+              <p className="text-sm text-ink-muted text-center py-6">
                 No signed-in browser sessions found (you may be in local preview mode).
               </p>
             ) : (
               sessions.map((s) => (
                 <div
                   key={s.session_id}
-                  className="flex items-start justify-between gap-3 rounded-lg bg-gray-900/80 border border-gray-700/80 p-3.5"
+                  className="wlm-inset flex items-start justify-between gap-3 p-3.5"
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-medium text-white truncate">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-medium text-ink truncate">
                         {s.user_agent ? s.user_agent.slice(0, 64) : 'Web Browser'}
                       </span>
                       {s.is_current && (
-                        <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-900/70 text-emerald-300 border border-emerald-700">
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-sage-bg text-sage-ink border border-sage-border">
                           This browser
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-gray-400 mt-1">
+                    <p className="text-xs text-ink-muted mt-1">
                       Signed in <TimeDisplay value={s.created_at} /> · Last active{' '}
                       <TimeDisplay value={s.last_seen_at || s.created_at} />
                     </p>
@@ -135,7 +142,7 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
                       type="button"
                       disabled={isBusy}
                       onClick={() => handleRevoke(s.session_id)}
-                      className="shrink-0 text-xs px-2.5 py-1.5 rounded bg-gray-700 hover:bg-red-700 text-gray-200 hover:text-white transition disabled:opacity-50"
+                      className="wlm-pressable shrink-0 text-xs px-2.5 py-1.5 rounded-lg bg-card hover:bg-clay-fill text-ink hover:text-on-accent border border-line hover:border-clay-fill disabled:opacity-50"
                     >
                       {busyId === s.session_id ? 'Ending...' : 'End Session'}
                     </button>
@@ -145,12 +152,12 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
             )}
           </div>
 
-          <div className="flex items-center justify-between gap-3 px-5 py-3.5 bg-gray-900/60 border-t border-gray-700">
+          <div className="flex items-center justify-between gap-3 px-5 py-3.5 bg-inset border-t border-line">
             <button
               type="button"
               onClick={() => setConfirmAll(true)}
               disabled={isBusy || sessions.length === 0}
-              className="text-xs font-medium text-red-300 hover:text-red-200 disabled:opacity-40"
+              className="text-xs font-semibold text-clay-ink hover:underline disabled:opacity-40"
             >
               Sign out everywhere
             </button>
@@ -158,7 +165,7 @@ function MySessionsModal({ open, onClose, onSignedOutEverywhere }) {
               type="button"
               disabled={isBusy}
               onClick={() => !isBusy && onClose()}
-              className="px-4 py-1.5 rounded-lg text-sm bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-50"
+              className="wlm-pressable px-4 py-1.5 rounded-xl text-sm font-medium bg-card hover:bg-hover text-ink border border-line disabled:opacity-50"
             >
               Done
             </button>

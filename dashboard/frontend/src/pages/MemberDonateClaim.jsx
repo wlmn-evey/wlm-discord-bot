@@ -14,7 +14,7 @@ import { apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
-import { BrandBadge } from '../components/BrandLogo';
+import MemberPortalHeader from '../components/MemberPortalHeader';
 import MemberServerPicker from '../components/MemberServerPicker';
 import { safeHttpsUrl } from '../utils/format';
 
@@ -297,30 +297,9 @@ export default function MemberDonateClaim() {
   const activeLinks = (statusData?.links || []).filter((l) => l.status !== 'revoked');
 
   return (
-    <div className="min-h-screen bg-gray-900 text-gray-100 py-10 px-4 sm:px-6">
-      <div className="max-w-3xl mx-auto space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-1 border-b border-gray-800">
-          <Link to="/" className="inline-flex items-center gap-2.5 text-white hover:text-indigo-200 transition">
-            <BrandBadge size="sm" />
-            <span className="text-sm font-semibold tracking-tight">Wanna Learn More Network</span>
-          </Link>
-          <Link to="/" className="text-sm text-gray-400 hover:text-gray-200">
-            Staff Dashboard
-          </Link>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
-          <div className="flex flex-wrap items-center gap-4">
-            <Link to={withGuildQuery('/privacy', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
-              My Privacy Settings
-            </Link>
-            <Link to={withGuildQuery('/privacy/request', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
-              Data Request Form
-            </Link>
-            <Link to={withGuildQuery('/appeals', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
-              Moderation Appeals
-            </Link>
-          </div>
-        </div>
+    <div className="min-h-screen bg-canvas text-ink py-8 sm:py-10 px-4 sm:px-6">
+      <div className="max-w-3xl mx-auto space-y-6 wlm-page-enter">
+        <MemberPortalHeader activePortal="donate" selectedGuildId={selectedGuildId} />
 
         <MemberServerPicker
           enabled={Boolean(member)}
@@ -338,7 +317,7 @@ export default function MemberDonateClaim() {
               <div>
                 <h1 className="text-2xl font-bold text-white">Support WLMN</h1>
                 <p className="text-sm text-gray-300 mt-1">
-                  Donate via Givebutter to sustain community programs — and optionally claim your Discord{' '}
+                  Donate via Givebutter to sustain community programs, and optionally claim your Discord{' '}
                   <strong className="text-amber-200">Supporter</strong> role.
                 </p>
               </div>

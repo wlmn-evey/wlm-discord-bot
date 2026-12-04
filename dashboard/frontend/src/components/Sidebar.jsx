@@ -1,94 +1,31 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { NavLink, useNavigate } from 'react-router-dom';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { BrandBadge } from './BrandLogo';
+import { NAV_GROUPS, findNavMeta } from '../navigation';
 import {
-  ChatBubbleLeftRightIcon,
   CheckIcon,
+  ChevronDownIcon,
   ChevronUpDownIcon,
-  Cog6ToothIcon,
   GlobeAltIcon,
-  InboxStackIcon,
-  LightBulbIcon,
-  LockClosedIcon,
-  MegaphoneIcon,
+  MagnifyingGlassIcon,
   PlusCircleIcon,
   ServerStackIcon,
-  UserGroupIcon,
-  UsersIcon,
-  ChartBarIcon,
-  ShieldCheckIcon,
-  ShieldExclamationIcon,
-  FlagIcon,
-  FireIcon,
-  HeartIcon,
-  TrophyIcon,
-  TableCellsIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 
-const navigation = [
-  { name: 'Overview', href: '', icon: ChartBarIcon, allowed: () => true },
-  { name: 'Members', href: '/members', icon: UserGroupIcon, allowed: () => true },
-  {
-    name: 'Welcome Wagon',
-    href: '/welcome-wagon',
-    icon: UsersIcon,
-    allowed: (c) => Boolean(c && (c.is_admin || c.is_welcome_wagon)),
-  },
-  {
-    name: 'Flags & Moderation',
-    href: '/moderation',
-    icon: FlagIcon,
-    allowed: (c) => Boolean(c && (c.is_admin || c.is_moderator)),
-  },
-  {
-    name: 'Automod & Raid Shield',
-    href: '/automod',
-    icon: ShieldExclamationIcon,
-    allowed: (c) => Boolean(c && (c.is_admin || c.is_moderator)),
-  },
-  { name: 'Channel Health', href: '/sam-reports', icon: ShieldCheckIcon, allowed: () => true },
-  { name: 'Community Q&A', href: '/qa', icon: ChatBubbleLeftRightIcon, allowed: () => true },
-  { name: 'Suggestion Box', href: '/suggestions', icon: LightBulbIcon, allowed: () => true },
-  {
-    name: 'Ask a Mod',
-    href: '/ask-a-mod',
-    icon: InboxStackIcon,
-    allowed: (c) => Boolean(c && (c.is_admin || c.is_moderator)),
-  },
-  { name: 'Community & Games', href: '/community', icon: TrophyIcon, allowed: () => true },
-  { name: 'Goose Events', href: '/goose', icon: FireIcon, allowed: () => true },
-  {
-    name: 'Roles & Permissions',
-    href: '/roles-permissions',
-    icon: TableCellsIcon,
-    allowed: () => true,
-  },
-  {
-    name: 'Announcements & Profiles',
-    href: '/announcements',
-    icon: MegaphoneIcon,
-    allowed: (c) => Boolean(c && (c.is_admin || c.is_moderator)),
-  },
-  {
-    name: 'Supporters & Donations',
-    href: '/donations',
-    icon: HeartIcon,
-    allowed: (c, guild) => Boolean(c && c.is_admin && (!guild || guild.share_givebutter_supporters)),
-  },
-  {
-    name: 'Privacy & Data Requests',
-    href: '/privacy-admin',
-    icon: LockClosedIcon,
-    allowed: (c) => Boolean(c && c.is_admin),
-  },
-  {
-    name: 'Setup & Settings',
-    href: '/configuration',
-    icon: Cog6ToothIcon,
-    allowed: (c) => Boolean(c && c.is_admin),
-  },
-];
+const GROUP_PREF_KEY = 'wlm_nav_groups_open';
+
+function readOpenGroups() {
+  try {
+    const raw = window.localStorage.getItem(GROUP_PREF_KEY);
+    if (!raw) return { now: true, safety: true, community: false, admin: false };
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {
+    // ignore storage errors
+  }
+  return { now: true, safety: true, community: false, admin: false };
+}
 
 function classNames(...classes) {
   return classes.filter(Boolean).join(' ');
@@ -101,7 +38,7 @@ function GuildAvatar({ guild, size = 'sm' }) {
       <img
         src={guild.icon_url}
         alt=""
-        className={`${dim} rounded-lg object-cover shrink-0 border border-gray-700`}
+        className={`${dim} rounded-lg object-cover shrink-0 border border-line`}
       />
     );
   }
@@ -113,7 +50,7 @@ function GuildAvatar({ guild, size = 'sm' }) {
     .join('');
   return (
     <span
-      className={`${dim} rounded-lg bg-indigo-600/30 border border-indigo-500/40 text-indigo-200 font-bold inline-flex items-center justify-center shrink-0`}
+      className={`${dim} rounded-lg bg-accent-soft border border-accent-border text-accent-ink font-bold inline-flex items-center justify-center shrink-0`}
     >
       {initials || 'S'}
     </span>
@@ -171,78 +108,80 @@ function ServerSwitcher({
         : `${connectedGuilds.length} connected`;
 
   return (
-    <div ref={menuRef} className="relative mb-5 shrink-0">
+    <div ref={menuRef} className="relative mb-3 shrink-0">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-haspopup="true"
-        className="w-full flex items-center justify-between gap-2 rounded-xl bg-gray-800/90 hover:bg-gray-800 border border-gray-700 hover:border-gray-600 px-2.5 py-2 text-left transition"
+        aria-haspopup="listbox"
+        className="wlm-pressable w-full flex items-center justify-between gap-2 rounded-xl bg-card hover:bg-hover border border-line hover:border-line-strong px-2.5 py-2 text-left"
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <GuildAvatar guild={activeGuild || { name: displayName }} />
           <div className="min-w-0">
-            <p className="text-sm font-semibold text-white truncate leading-tight">{displayName}</p>
-            <p className="text-[11px] text-gray-400 truncate mt-0.5 flex items-center gap-1">
+            <p className="text-sm font-semibold text-ink truncate leading-tight">{displayName}</p>
+            <p className="text-[11px] text-ink-muted truncate mt-0.5 flex items-center gap-1">
               {activeGuild?.network_name && (
-                <GlobeAltIcon className="h-3 w-3 text-indigo-300 shrink-0" />
+                <GlobeAltIcon className="h-3 w-3 text-accent-ink shrink-0" />
               )}
               <span className="truncate">{subtitle}</span>
             </p>
           </div>
         </div>
-        <ChevronUpDownIcon className="h-4 w-4 text-gray-400 shrink-0" aria-hidden="true" />
+        <ChevronUpDownIcon className="h-4 w-4 text-ink-muted shrink-0" aria-hidden="true" />
       </button>
 
       {open && (
-        <div className="absolute left-0 right-0 mt-1.5 z-50 rounded-xl bg-gray-900 border border-gray-700 shadow-2xl py-1.5 max-h-80 overflow-y-auto">
+        <div
+          role="listbox"
+          aria-label="Switch Discord server"
+          className="wlm-popover wlm-popover-enter absolute left-0 right-0 mt-1.5 z-50 rounded-xl py-1.5 max-h-80 overflow-y-auto"
+        >
           {connectedGuilds.length > 0 && (
-            <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-500">
+            <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
               Your Servers
             </div>
           )}
-          <div role="listbox" aria-label="Switch Discord server">
-            {connectedGuilds.map((g) => {
-              const isSelected = g.guild_id === guildId;
-              return (
-                <button
-                  key={g.guild_id}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  onClick={() => goTo(`/g/${g.guild_id}`)}
-                  className={classNames(
-                    isSelected
-                      ? 'bg-indigo-600/20 text-white'
-                      : 'text-gray-300 hover:bg-gray-800 hover:text-white',
-                    'w-full flex items-center justify-between gap-2 px-2.5 py-2 text-left transition'
-                  )}
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <GuildAvatar guild={g} size="sm" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold truncate">{g.name}</p>
-                      <p className="text-[10px] text-gray-400 truncate">
-                        {g.network_name
-                          ? g.network_name
-                          : g.is_primary
-                            ? 'Primary'
-                            : 'Standalone'}
-                        {!g.setup_completed ? ' · Needs setup' : ''}
-                      </p>
-                    </div>
+          {connectedGuilds.map((g) => {
+            const isSelected = g.guild_id === guildId;
+            return (
+              <button
+                key={g.guild_id}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                onClick={() => goTo(`/g/${g.guild_id}`)}
+                className={classNames(
+                  isSelected
+                    ? 'bg-accent-soft text-accent-ink'
+                    : 'text-ink-secondary hover:bg-hover hover:text-ink',
+                  'w-full flex items-center justify-between gap-2 px-3 py-2 text-left transition-colors'
+                )}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <GuildAvatar guild={g} size="sm" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold truncate">{g.name}</p>
+                    <p className="text-[11px] text-ink-muted truncate">
+                      {g.network_name
+                        ? g.network_name
+                        : g.is_primary
+                          ? 'Primary'
+                          : 'Standalone'}
+                      {!g.setup_completed ? ' · Needs setup' : ''}
+                    </p>
                   </div>
-                  {isSelected && <CheckIcon className="h-4 w-4 text-indigo-400 shrink-0" />}
-                </button>
-              );
-            })}
-          </div>
+                </div>
+                {isSelected && <CheckIcon className="h-4 w-4 text-accent-ink shrink-0" />}
+              </button>
+            );
+          })}
 
-          <div className="my-1.5 border-t border-gray-800" />
+          <div className="my-1.5 border-t border-line" />
           <button
             type="button"
             onClick={() => goTo('/servers')}
-            className="w-full flex items-center gap-2 px-2.5 py-2 text-xs font-medium text-indigo-300 hover:bg-gray-800 hover:text-indigo-200 transition"
+            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-accent-ink hover:bg-hover transition-colors"
           >
             <PlusCircleIcon className="h-4 w-4 shrink-0" />
             All Servers &amp; Add Bot
@@ -251,7 +190,7 @@ function ServerSwitcher({
             <button
               type="button"
               onClick={() => goTo('/owner/networks')}
-              className="w-full flex items-center gap-2 px-2.5 py-2 text-xs font-medium text-amber-300 hover:bg-gray-800 hover:text-amber-200 transition"
+              className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium text-ochre-ink hover:bg-hover transition-colors"
             >
               <GlobeAltIcon className="h-4 w-4 shrink-0" />
               Networks &amp; Servers (Owner)
@@ -272,35 +211,83 @@ function SidebarContent({
   isBotOwner = false,
   onNavigate,
   onBeforeNavigate,
+  onOpenQuickJump,
 }) {
+  const location = useLocation();
+  const [openGroups, setOpenGroups] = useState(readOpenGroups);
+
+  const activeSubPath = useMemo(() => {
+    if (!guildId) return '/';
+    const prefix = `/g/${guildId}`;
+    if (!location.pathname.startsWith(prefix)) return '/';
+    const rest = location.pathname.slice(prefix.length);
+    return rest === '' ? '/' : rest.replace(/\/+$/, '') || '/';
+  }, [guildId, location.pathname]);
+
+  const activeGroupId = useMemo(() => findNavMeta(activeSubPath).groupId, [activeSubPath]);
+
+  // Always keep the group containing the active route expanded so users never lose orientation.
+  useEffect(() => {
+    if (!guildId || !activeGroupId) return;
+    setOpenGroups((prev) => {
+      if (prev[activeGroupId]) return prev;
+      const next = { ...prev, [activeGroupId]: true };
+      try {
+        window.localStorage.setItem(GROUP_PREF_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, [guildId, activeGroupId]);
+
+  const toggleGroup = (groupId) => {
+    setOpenGroups((prev) => {
+      const next = { ...prev, [groupId]: !prev[groupId] };
+      try {
+        window.localStorage.setItem(GROUP_PREF_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
   const caps = activeGuild?.capabilities || user?.capabilities;
-  const visibleNav = guildId
-    ? navigation.filter((item) => item.allowed(caps, activeGuild))
-    : [];
+  const visibleGroups = useMemo(() => {
+    if (!guildId) return [];
+    return NAV_GROUPS.map((group) => ({
+      ...group,
+      items: group.items.filter((item) => item.allowed(caps, activeGuild)),
+    })).filter((group) => group.items.length > 0);
+  }, [guildId, caps, activeGuild]);
+
   const basePrefix = guildId ? `/g/${guildId}` : '';
 
   return (
-    <div className="flex flex-col h-full overflow-hidden bg-gray-900 border-r border-gray-800 text-gray-300 w-64 p-4">
-      <div className="flex items-center justify-between gap-2 mb-4 px-1 shrink-0">
+    <div className="flex flex-col h-full overflow-hidden bg-rail border-r border-line text-ink-secondary w-68 p-3.5">
+      {/* Brand Header */}
+      <div className="flex items-center justify-between gap-2 mb-3.5 px-1 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <BrandBadge size="md" />
           <div className="min-w-0">
-            <p className="text-base font-bold text-white tracking-tight truncate">WLM Staff</p>
-            <p className="text-[11px] text-gray-400 truncate">WLMNOP Console</p>
+            <p className="text-sm font-bold text-ink tracking-tight truncate">WLM Staff</p>
+            <p className="text-[11px] text-ink-muted truncate">Community Console</p>
           </div>
         </div>
         {onNavigate && (
           <button
             type="button"
             onClick={onNavigate}
-            className="md:hidden text-gray-400 hover:text-white p-1 rounded"
+            className="md:hidden text-ink-muted hover:text-ink p-1.5 rounded-lg hover:bg-hover transition-colors"
             aria-label="Close navigation menu"
           >
-            <XMarkIcon className="h-6 w-6" />
+            <XMarkIcon className="h-5 w-5" />
           </button>
         )}
       </div>
 
+      {/* Server Switcher */}
       <ServerSwitcher
         guildId={guildId}
         guildName={guildName}
@@ -311,41 +298,102 @@ function SidebarContent({
         onBeforeNavigate={onBeforeNavigate}
       />
 
-      <nav aria-label="Main navigation" className="flex-1 min-h-0 overflow-y-auto pr-1">
+      {/* Quick Jump Button */}
+      {onOpenQuickJump && (
+        <button
+          type="button"
+          onClick={() => {
+            onNavigate?.();
+            onOpenQuickJump();
+          }}
+          className="wlm-pressable mb-4 shrink-0 w-full flex items-center justify-between gap-2 rounded-xl bg-inset hover:bg-hover border border-line px-3 py-2 text-xs text-ink-muted hover:text-ink"
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <MagnifyingGlassIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="truncate">Jump to a page...</span>
+          </span>
+          <kbd className="hidden sm:inline-flex items-center rounded-md border border-line bg-card px-1.5 py-0.5 font-mono text-[10px] font-medium text-ink-muted">
+            ⌘K
+          </kbd>
+        </button>
+      )}
+
+      {/* Grouped Collapsible Navigation */}
+      <nav aria-label="Main navigation" className="flex-1 min-h-0 overflow-y-auto pr-0.5 space-y-3">
         {guildId ? (
-          <ul role="list" className="space-y-1.5">
-            {visibleNav.map((item) => {
-              const target = `${basePrefix}${item.href || ''}`;
-              return (
-                <li key={item.name}>
-                  <NavLink
-                    to={target}
-                    end={item.href === ''}
-                    onClick={(e) => {
-                      if (onBeforeNavigate && !onBeforeNavigate(target)) {
-                        e.preventDefault();
-                        return;
-                      }
-                      onNavigate?.();
-                    }}
-                    className={({ isActive }) =>
-                      classNames(
-                        isActive
-                          ? 'bg-indigo-600/20 text-indigo-200 border border-indigo-500/40'
-                          : 'text-gray-400 hover:text-white hover:bg-gray-800 border border-transparent',
-                        'group flex items-center gap-x-3 rounded-lg px-3 py-2.5 text-sm font-medium transition'
-                      )
-                    }
-                  >
-                    <item.icon className="h-5 w-5 shrink-0" aria-hidden="true" />
-                    <span className="truncate">{item.name}</span>
-                  </NavLink>
-                </li>
-              );
-            })}
-          </ul>
+          visibleGroups.map((group) => {
+            const isOpen = Boolean(openGroups[group.id]);
+            const hasActiveChild = group.id === activeGroupId;
+            return (
+              <div key={group.id}>
+                <button
+                  type="button"
+                  onClick={() => toggleGroup(group.id)}
+                  aria-expanded={isOpen}
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-[11px] font-semibold uppercase tracking-wider text-ink-muted hover:text-ink hover:bg-hover/60 transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{group.label}</span>
+                    {!isOpen && hasActiveChild && (
+                      <span
+                        className="h-1.5 w-1.5 rounded-full bg-accent"
+                        aria-label="Contains active page"
+                      />
+                    )}
+                  </span>
+                  <ChevronDownIcon
+                    className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 ${
+                      isOpen ? 'rotate-0' : '-rotate-90'
+                    }`}
+                    style={{ transitionTimingFunction: 'var(--ease-out-quart)' }}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                <div className="wlm-accordion" data-open={isOpen ? 'true' : 'false'}>
+                  <div>
+                    <ul role="list" className="space-y-1 pt-1">
+                      {group.items.map((item) => {
+                        const target = `${basePrefix}${item.href || ''}`;
+                        return (
+                          <li key={item.name}>
+                            <NavLink
+                              to={target}
+                              end={item.href === ''}
+                              onClick={(e) => {
+                                if (onBeforeNavigate && !onBeforeNavigate(target)) {
+                                  e.preventDefault();
+                                  return;
+                                }
+                                onNavigate?.();
+                              }}
+                              className={({ isActive }) =>
+                                classNames(
+                                  isActive
+                                    ? 'bg-accent-soft text-accent-ink border-accent-border font-semibold'
+                                    : 'text-ink-secondary hover:text-ink hover:bg-hover border-transparent font-medium',
+                                  'wlm-pressable group flex items-center gap-x-2.5 rounded-xl border px-3 text-sm'
+                                )
+                              }
+                              style={{
+                                paddingTop: 'var(--wlm-nav-py)',
+                                paddingBottom: 'var(--wlm-nav-py)',
+                              }}
+                            >
+                              <item.icon className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+                              <span className="truncate">{item.name}</span>
+                            </NavLink>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            );
+          })
         ) : (
-          <ul role="list" className="space-y-1.5">
+          <ul role="list" className="space-y-1">
             <li>
               <NavLink
                 to="/servers"
@@ -353,13 +401,13 @@ function SidebarContent({
                 className={({ isActive }) =>
                   classNames(
                     isActive
-                      ? 'bg-indigo-600/20 text-indigo-200 border border-indigo-500/40'
-                      : 'text-gray-400 hover:text-white hover:bg-gray-800 border border-transparent',
-                    'group flex items-center gap-x-3 rounded-lg px-3 py-2.5 text-sm font-medium transition'
+                      ? 'bg-accent-soft text-accent-ink border-accent-border font-semibold'
+                      : 'text-ink-secondary hover:text-ink hover:bg-hover border-transparent font-medium',
+                    'wlm-pressable group flex items-center gap-x-2.5 rounded-xl border px-3 py-2.5 text-sm'
                   )
                 }
               >
-                <ServerStackIcon className="h-5 w-5 shrink-0" aria-hidden="true" />
+                <ServerStackIcon className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
                 All Servers
               </NavLink>
             </li>
@@ -371,13 +419,13 @@ function SidebarContent({
                   className={({ isActive }) =>
                     classNames(
                       isActive
-                        ? 'bg-amber-600/20 text-amber-200 border border-amber-500/40'
-                        : 'text-gray-400 hover:text-white hover:bg-gray-800 border border-transparent',
-                      'group flex items-center gap-x-3 rounded-lg px-3 py-2.5 text-sm font-medium transition'
+                        ? 'bg-ochre-bg text-ochre-ink border-ochre-border font-semibold'
+                        : 'text-ink-secondary hover:text-ink hover:bg-hover border-transparent font-medium',
+                      'wlm-pressable group flex items-center gap-x-2.5 rounded-xl border px-3 py-2.5 text-sm'
                     )
                   }
                 >
-                  <GlobeAltIcon className="h-5 w-5 shrink-0" aria-hidden="true" />
+                  <GlobeAltIcon className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
                   Networks &amp; Servers
                 </NavLink>
               </li>
@@ -386,7 +434,8 @@ function SidebarContent({
         )}
       </nav>
 
-      <div className="pt-3 mt-2 border-t border-gray-800 space-y-1.5 shrink-0">
+      {/* Quiet Footer */}
+      <div className="pt-3 mt-2 border-t border-line space-y-1 shrink-0">
         {guildId && (
           <div className="flex flex-col gap-1">
             <NavLink
@@ -398,7 +447,7 @@ function SidebarContent({
                 }
                 onNavigate?.();
               }}
-              className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-gray-400 hover:text-white hover:bg-gray-800 transition"
+              className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-ink-muted hover:text-ink hover:bg-hover transition-colors"
             >
               <ServerStackIcon className="h-4 w-4 shrink-0" />
               All Servers / Add Bot
@@ -413,7 +462,7 @@ function SidebarContent({
                   }
                   onNavigate?.();
                 }}
-                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-amber-300/90 hover:text-amber-200 hover:bg-gray-800 transition"
+                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-ochre-ink hover:bg-hover transition-colors"
               >
                 <GlobeAltIcon className="h-4 w-4 shrink-0" />
                 Owner: Networks
@@ -421,8 +470,8 @@ function SidebarContent({
             )}
           </div>
         )}
-        <p className="px-2 pt-1 text-[11px] text-gray-500">
-          Need help? Open the <span className="text-indigo-300 font-medium">Guide</span> on any page.
+        <p className="px-2.5 pt-1 text-[11px] text-ink-muted leading-snug">
+          Each page has an optional <span className="text-accent-ink font-medium">Page Guide</span> button when you want tips.
         </p>
       </div>
     </div>
@@ -439,6 +488,7 @@ function Sidebar({
   mobileOpen,
   onClose,
   onBeforeNavigate,
+  onOpenQuickJump,
 }) {
   useEffect(() => {
     if (!mobileOpen) return undefined;
@@ -460,17 +510,23 @@ function Sidebar({
           connectedGuilds={connectedGuilds}
           isBotOwner={isBotOwner}
           onBeforeNavigate={onBeforeNavigate}
+          onOpenQuickJump={onOpenQuickJump}
         />
       </div>
       {mobileOpen && (
         <div
-          className="fixed inset-0 z-40 flex md:hidden"
+          className="fixed inset-0 z-50 flex md:hidden"
           role="dialog"
           aria-modal="true"
           aria-label="Navigation menu"
         >
-          <div className="fixed inset-0 bg-black/60" onClick={onClose} aria-hidden="true" />
-          <div className="relative z-50 flex">
+          <div
+            className="wlm-scrim-enter fixed inset-0"
+            style={{ backgroundColor: 'var(--scrim)' }}
+            onClick={onClose}
+            aria-hidden="true"
+          />
+          <div className="wlm-drawer-left relative z-50 flex">
             <SidebarContent
               user={user}
               guildId={guildId}
@@ -480,6 +536,7 @@ function Sidebar({
               isBotOwner={isBotOwner}
               onNavigate={onClose}
               onBeforeNavigate={onBeforeNavigate}
+              onOpenQuickJump={onOpenQuickJump}
             />
           </div>
         </div>

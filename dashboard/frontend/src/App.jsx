@@ -11,6 +11,8 @@ import {
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import BrandLogo from './components/BrandLogo';
+import ComfortControls from './components/ComfortControls';
+import QuickJumpModal from './components/QuickJumpModal';
 import Dashboard from './pages/Dashboard';
 import Members from './pages/Members';
 import WelcomeWagon from './pages/WelcomeWagon';
@@ -40,32 +42,14 @@ import ConfirmDialog from './components/ConfirmDialog';
 import MemberDossierDrawer from './components/MemberDossierDrawer';
 import { useToast } from './context/ToastContext';
 import { ToastProvider } from './context/ToastProvider';
+import { PreferencesProvider } from './context/PreferencesProvider';
 import { useGuilds } from './context/GuildContext';
 import { GuildProvider } from './context/GuildProvider';
 import { useGuildMetadata } from './context/GuildMetadataContext';
 import { GuildMetadataProvider } from './context/GuildMetadataProvider';
 import { DossierProvider } from './context/DossierProvider';
+import { PAGE_TITLES, findNavMeta } from './navigation';
 import { apiFetch, apiUrl, setActiveGuildId, setUnauthorizedHandler } from './api';
-
-const PAGE_TITLES = {
-  '': 'Overview',
-  '/': 'Overview',
-  '/members': 'Members',
-  '/welcome-wagon': 'Welcome Wagon',
-  '/moderation': 'Flags & Moderation',
-  '/automod': 'Automod & Raid Shield',
-  '/sam-reports': 'Channel Health',
-  '/community': 'Community & Games',
-  '/goose': 'Goose Events',
-  '/qa': 'Community Q&A',
-  '/suggestions': 'Suggestion Box',
-  '/ask-a-mod': 'Ask a Mod',
-  '/roles-permissions': 'Roles & Permissions',
-  '/announcements': 'Announcements & Profiles',
-  '/donations': 'Supporters & Donations',
-  '/privacy-admin': 'Privacy & Data Requests',
-  '/configuration': 'Setup & Settings',
-};
 
 const LEGACY_STAFF_SUBPATHS = [
   '/members',
@@ -92,12 +76,36 @@ function extractGuildSubpath(pathname, guildId) {
   return rest === '' ? '/' : rest.replace(/\/+$/, '') || '/';
 }
 
-function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, children }) {
+function useQuickJumpShortcut(onOpen) {
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        onOpen();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onOpen]);
+}
+
+function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, currentSection, children }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const { connectedGuilds, isBotOwner } = useGuilds();
+  const location = useLocation();
+
+  const toggleQuickJump = useCallback(() => setQuickJumpOpen((v) => !v), []);
+  useQuickJumpShortcut(toggleQuickJump);
 
   return (
-    <div className="flex h-screen bg-gray-900 text-white overflow-hidden">
+    <div className="flex h-screen bg-canvas text-ink overflow-hidden">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[80] focus:px-3.5 focus:py-2 focus:rounded-xl focus:bg-accent focus:text-on-accent focus:text-sm focus:font-semibold"
+      >
+        Skip to main content
+      </a>
       <Sidebar
         user={user}
         guildId={null}
@@ -107,38 +115,59 @@ function PlatformShell({ status, user, onLogout, onSignedOutEverywhere, children
         isBotOwner={isBotOwner}
         mobileOpen={mobileMenuOpen}
         onClose={() => setMobileMenuOpen(false)}
+        onOpenQuickJump={() => setQuickJumpOpen(true)}
       />
       <div className="flex flex-col flex-1 min-w-0">
         <Header
           status={status}
           user={user}
           activeGuild={null}
+          currentSection={currentSection}
           onLogout={onLogout}
           onSignedOutEverywhere={onSignedOutEverywhere}
           onOpenMenu={() => setMobileMenuOpen(true)}
+          onOpenQuickJump={() => setQuickJumpOpen(true)}
         />
         {status && !status.logged_in && (
-          <div className="bg-amber-900/60 border-b border-amber-700 px-6 py-2 text-sm text-amber-200">
-            The bot is currently reconnecting to Discord. Some live server actions will wait until it&apos;s back online.
+          <div className="bg-ochre-bg border-b border-ochre-border px-6 py-2.5 text-sm text-ochre-ink">
+            The bot is currently reconnecting to Discord. Live server actions will wait until it returns online.
           </div>
         )}
-        <main className="flex-1 overflow-y-auto">{children}</main>
+        <main id="main-content" className="flex-1 overflow-y-auto">
+          <div key={location.pathname} className="wlm-page-enter">
+            {children}
+          </div>
+        </main>
       </div>
+      <QuickJumpModal
+        open={quickJumpOpen}
+        onClose={() => setQuickJumpOpen(false)}
+        guildId={null}
+        activeGuild={null}
+        user={user}
+        connectedGuilds={connectedGuilds}
+        isBotOwner={isBotOwner}
+      />
     </div>
   );
 }
 
 function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSignedOutEverywhere }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const [hasUnsavedConfig, setHasUnsavedConfig] = useState(false);
   const [hasUnsavedRoles, setHasUnsavedRoles] = useState(false);
   const [pendingHref, setPendingHref] = useState(null);
-  const { guildName, botDisplayName, botNickname } = useGuildMetadata();
+  const { guildName } = useGuildMetadata();
   const { connectedGuilds, isBotOwner } = useGuilds();
   const location = useLocation();
   const navigate = useNavigate();
 
+  const toggleQuickJump = useCallback(() => setQuickJumpOpen((v) => !v), []);
+  useQuickJumpShortcut(toggleQuickJump);
+
   const subPath = extractGuildSubpath(location.pathname, guildId);
+  const navMeta = useMemo(() => findNavMeta(subPath), [subPath]);
 
   const effectiveUser = useMemo(
     () => ({
@@ -200,7 +229,13 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const guildHome = `/g/${guildId}`;
 
   return (
-    <div className="flex h-screen bg-gray-900 text-white overflow-hidden">
+    <div className="flex h-screen bg-canvas text-ink overflow-hidden">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-[80] focus:px-3.5 focus:py-2 focus:rounded-xl focus:bg-accent focus:text-on-accent focus:text-sm focus:font-semibold"
+      >
+        Skip to main content
+      </a>
       <Sidebar
         user={effectiveUser}
         guildId={guildId}
@@ -211,141 +246,151 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
         mobileOpen={mobileMenuOpen}
         onClose={() => setMobileMenuOpen(false)}
         onBeforeNavigate={handleGuardedNavigate}
+        onOpenQuickJump={() => setQuickJumpOpen(true)}
       />
       <div className="flex flex-col flex-1 min-w-0">
         <Header
           status={status}
           user={effectiveUser}
           activeGuild={activeGuild}
-          botDisplayName={botDisplayName}
-          botNickname={botNickname}
+          currentSection={navMeta.name}
+          currentGroup={navMeta.groupLabel}
           onLogout={onLogout}
           onSignedOutEverywhere={onSignedOutEverywhere}
           onOpenMenu={() => setMobileMenuOpen(true)}
+          onOpenQuickJump={() => setQuickJumpOpen(true)}
         />
         {status && !status.logged_in && (
-          <div className="bg-amber-900/60 border-b border-amber-700 px-6 py-2 text-sm text-amber-200">
-            The bot is currently reconnecting to Discord. Some live server actions will wait until it&apos;s back online.
+          <div className="bg-ochre-bg border-b border-ochre-border px-6 py-2.5 text-sm text-ochre-ink">
+            The bot is currently reconnecting to Discord. Live server actions will wait until it returns online.
           </div>
         )}
         {activeGuild && !activeGuild.setup_completed && isAdmin && subPath !== '/configuration' && (
-          <div className="bg-indigo-950/80 border-b border-indigo-600/60 px-6 py-2.5 text-sm text-indigo-100 flex flex-wrap items-center justify-between gap-2">
+          <div className="bg-accent-soft border-b border-accent-border px-6 py-2.5 text-sm text-ink flex flex-wrap items-center justify-between gap-2">
             <span>
-              <strong>{activeGuild.name}</strong> hasn&apos;t completed initial setup yet. Pick your
-              moderation channels, onboarding roles, and optional modules in the Setup Wizard.
+              <strong>{activeGuild.name}</strong> has not finished initial setup yet. Pick your
+              moderation channels, onboarding roles, and optional modules in Setup &amp; Settings.
             </span>
             <Link
               to={`/g/${guildId}/configuration`}
-              className="px-3 py-1 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shrink-0 transition"
+              className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent shrink-0"
             >
               Open Setup Wizard
             </Link>
           </div>
         )}
-        <main className="flex-1 overflow-y-auto">
-          <Routes>
-            <Route path="/" element={<Dashboard user={effectiveUser} />} />
-            <Route path="/members" element={<Members user={effectiveUser} />} />
-            <Route
-              path="/welcome-wagon"
-              element={
-                canManageWelcomeWagon ? (
-                  <WelcomeWagon user={effectiveUser} />
-                ) : (
-                  <Navigate to={guildHome} replace />
-                )
-              }
-            />
-            <Route
-              path="/moderation"
-              element={
-                canModerate ? (
-                  <Moderation user={effectiveUser} />
-                ) : (
-                  <Navigate to={guildHome} replace />
-                )
-              }
-            />
-            <Route
-              path="/automod"
-              element={
-                canModerate ? (
-                  <AutomodShield user={effectiveUser} />
-                ) : (
-                  <Navigate to={guildHome} replace />
-                )
-              }
-            />
-            <Route path="/sam-reports" element={<SamReports user={effectiveUser} />} />
-            <Route path="/community" element={<Community user={effectiveUser} />} />
-            <Route path="/goose" element={<GooseEvents user={effectiveUser} />} />
-            <Route path="/qa" element={<CommunityQa user={effectiveUser} />} />
-            <Route path="/suggestions" element={<SuggestionBox user={effectiveUser} />} />
-            <Route
-              path="/ask-a-mod"
-              element={
-                canModerate ? (
-                  <AskAMod user={effectiveUser} />
-                ) : (
-                  <Navigate to={guildHome} replace />
-                )
-              }
-            />
-            <Route
-              path="/roles-permissions"
-              element={
-                <RolesPermissions user={effectiveUser} onDirtyChange={setHasUnsavedRoles} />
-              }
-            />
-            <Route
-              path="/announcements"
-              element={
-                canModerate ? (
-                  <AnnouncementsProfiles user={effectiveUser} />
-                ) : (
-                  <Navigate to={guildHome} replace />
-                )
-              }
-            />
-            <Route
-              path="/donations"
-              element={
-                isAdmin && donationsEnabled ? (
-                  <DonationsAdmin user={effectiveUser} />
-                ) : (
-                  <Navigate to={guildHome} replace />
-                )
-              }
-            />
-            <Route
-              path="/privacy-admin"
-              element={
-                isAdmin ? (
-                  <PrivacyAdmin user={effectiveUser} />
-                ) : (
-                  <Navigate to={guildHome} replace />
-                )
-              }
-            />
-            <Route
-              path="/configuration"
-              element={
-                isAdmin ? (
-                  <Configuration
-                    user={effectiveUser}
-                    onDirtyChange={setHasUnsavedConfig}
-                    onBeforeNavigate={handleGuardedNavigate}
-                  />
-                ) : (
-                  <Navigate to={guildHome} replace />
-                )
-              }
-            />
-            <Route path="*" element={<Navigate to={guildHome} replace />} />
-          </Routes>
+        <main id="main-content" className="flex-1 overflow-y-auto">
+          <div key={location.pathname} className="wlm-page-enter">
+            <Routes>
+              <Route path="/" element={<Dashboard user={effectiveUser} activeGuild={activeGuild} />} />
+              <Route path="/members" element={<Members user={effectiveUser} />} />
+              <Route
+                path="/welcome-wagon"
+                element={
+                  canManageWelcomeWagon ? (
+                    <WelcomeWagon user={effectiveUser} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route
+                path="/moderation"
+                element={
+                  canModerate ? (
+                    <Moderation user={effectiveUser} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route
+                path="/automod"
+                element={
+                  canModerate ? (
+                    <AutomodShield user={effectiveUser} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route path="/sam-reports" element={<SamReports user={effectiveUser} />} />
+              <Route path="/community" element={<Community user={effectiveUser} />} />
+              <Route path="/goose" element={<GooseEvents user={effectiveUser} />} />
+              <Route path="/qa" element={<CommunityQa user={effectiveUser} />} />
+              <Route path="/suggestions" element={<SuggestionBox user={effectiveUser} />} />
+              <Route
+                path="/ask-a-mod"
+                element={
+                  canModerate ? (
+                    <AskAMod user={effectiveUser} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route
+                path="/roles-permissions"
+                element={
+                  <RolesPermissions user={effectiveUser} onDirtyChange={setHasUnsavedRoles} />
+                }
+              />
+              <Route
+                path="/announcements"
+                element={
+                  canModerate ? (
+                    <AnnouncementsProfiles user={effectiveUser} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route
+                path="/donations"
+                element={
+                  isAdmin && donationsEnabled ? (
+                    <DonationsAdmin user={effectiveUser} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route
+                path="/privacy-admin"
+                element={
+                  isAdmin ? (
+                    <PrivacyAdmin user={effectiveUser} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route
+                path="/configuration"
+                element={
+                  isAdmin ? (
+                    <Configuration user={effectiveUser} onDirtyChange={setHasUnsavedConfig} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route path="*" element={<Navigate to={guildHome} replace />} />
+            </Routes>
+          </div>
         </main>
       </div>
       <MemberDossierDrawer user={effectiveUser} activeGuild={activeGuild} />
+      <QuickJumpModal
+        open={quickJumpOpen}
+        onClose={() => setQuickJumpOpen(false)}
+        guildId={guildId}
+        activeGuild={activeGuild}
+        user={effectiveUser}
+        connectedGuilds={connectedGuilds}
+        isBotOwner={isBotOwner}
+        onBeforeNavigate={handleGuardedNavigate}
+      />
       <ConfirmDialog
         open={Boolean(pendingHref)}
         variant="warning"
@@ -392,7 +437,7 @@ function GuildScopedRoute({ status, user, onLogout, onSignedOutEverywhere }) {
   }
 
   const activeGuild = connectedGuilds.find((g) => g.guild_id === guildId) || null;
-  if (loadedOnce && !activeGuild) {
+  if (loadedOnce && connectedGuilds.length > 0 && !activeGuild) {
     return <Navigate to="/servers" replace />;
   }
 
@@ -429,9 +474,9 @@ function LegacyGuildRedirect({ subPath = '' }) {
 
   if (!loadedOnce && connectedGuilds.length === 0) {
     return (
-      <div className="bg-gray-900 text-white h-screen flex flex-col items-center justify-center gap-3 p-6">
+      <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
         <BrandLogo className="h-16 w-auto opacity-95" />
-        <p className="text-sm text-gray-300">Loading your Discord servers...</p>
+        <p className="text-sm text-ink-muted">Loading your Discord servers...</p>
       </div>
     );
   }
@@ -450,6 +495,7 @@ function AuthenticatedApp({ status, user, onLogout, onSignedOutEverywhere }) {
           <PlatformShell
             status={status}
             user={user}
+            currentSection="Server Directory"
             onLogout={onLogout}
             onSignedOutEverywhere={onSignedOutEverywhere}
           >
@@ -464,6 +510,7 @@ function AuthenticatedApp({ status, user, onLogout, onSignedOutEverywhere }) {
             <PlatformShell
               status={status}
               user={user}
+              currentSection="Community Networks"
               onLogout={onLogout}
               onSignedOutEverywhere={onSignedOutEverywhere}
             >
@@ -496,7 +543,6 @@ function AuthenticatedApp({ status, user, onLogout, onSignedOutEverywhere }) {
 
 function AppInner() {
   const toast = useToast();
-  const location = useLocation();
   const [status, setStatus] = useState(null);
   const [user, setUser] = useState(null);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -622,45 +668,33 @@ function AppInner() {
     toast.success('Signed out of all active browsers.');
   };
 
-  const staffLoginHref = useMemo(() => {
-    const params = new URLSearchParams(location.search);
-    params.delete('auth_error');
-    const qs = params.toString();
-    const returnTo = `${location.pathname}${qs ? `?${qs}` : ''}`;
-    if (
-      returnTo &&
-      returnTo !== '/' &&
-      returnTo.startsWith('/') &&
-      !returnTo.startsWith('//') &&
-      returnTo.length <= 256
-    ) {
-      return apiUrl(`/api/auth/login?return_to=${encodeURIComponent(returnTo)}`);
-    }
-    return apiUrl('/api/auth/login');
-  }, [location.pathname, location.search]);
-
   if (loading) {
     return (
-      <div className="bg-gray-900 text-white h-screen flex flex-col items-center justify-center gap-4 p-6">
-        <BrandLogo className="h-20 w-auto opacity-95" />
-        <p className="text-sm text-gray-300">Loading WLM Staff Dashboard...</p>
+      <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center gap-4 p-6">
+        <BrandLogo className="h-18 w-auto opacity-95" />
+        <p className="text-sm text-ink-muted">Loading WLM Staff Dashboard...</p>
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="bg-gray-900 text-white h-screen flex flex-col items-center justify-center p-6">
-        <div className="bg-gray-800 border border-red-500/80 rounded-xl p-6 max-w-lg w-full">
-          <BrandLogo className="h-14 w-auto mb-4" />
-          <h1 className="text-xl font-bold text-red-400 mb-2">Can&apos;t Reach the Bot Right Now</h1>
-          <p className="text-sm text-gray-300 mb-4">
-            The dashboard couldn&apos;t connect to the bot server ({error}).
-          </p>
+      <div className="bg-canvas text-ink h-screen flex flex-col items-center justify-center p-6 relative">
+        <div className="fixed top-4 right-4 z-30">
+          <ComfortControls />
+        </div>
+        <div className="wlm-surface wlm-dialog-enter p-7 max-w-lg w-full space-y-4">
+          <BrandLogo className="h-12 w-auto" />
+          <div>
+            <h1 className="text-xl font-bold text-clay-ink">Can&apos;t Reach the Bot Right Now</h1>
+            <p className="text-sm text-ink-secondary mt-1.5 leading-relaxed">
+              The dashboard could not connect to the bot server ({error}).
+            </p>
+          </div>
           <button
             type="button"
             onClick={loadBootstrap}
-            className="bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold px-4 py-2 rounded-lg"
+            className="wlm-pressable bg-accent hover:bg-accent-hover text-on-accent text-sm font-semibold px-4 py-2.5 rounded-xl"
           >
             Try Again
           </button>
@@ -675,18 +709,23 @@ function AppInner() {
 
   if (status && !status.auth_required && !user) {
     return (
-      <div className="min-h-screen bg-gray-900 text-white flex items-center justify-center p-4">
-        <div className="bg-gray-800 border border-amber-500/70 rounded-xl shadow-xl p-8 max-w-lg w-full">
-          <BrandLogo className="h-14 w-auto mb-4" />
-          <h1 className="text-xl font-bold text-amber-300 mb-2">Dashboard Access Blocked</h1>
-          <p className="text-sm text-gray-300 leading-relaxed mb-4">
-            {localAuthBlockedMessage ||
-              'Local development bypass is disabled for this connection. Open the dashboard directly from localhost (127.0.0.1) or configure Discord OAuth.'}
-          </p>
+      <div className="min-h-screen bg-canvas text-ink flex items-center justify-center p-4 relative">
+        <div className="fixed top-4 right-4 z-30">
+          <ComfortControls />
+        </div>
+        <div className="wlm-surface wlm-dialog-enter p-7 sm:p-8 max-w-lg w-full space-y-4">
+          <BrandLogo className="h-12 w-auto" />
+          <div>
+            <h1 className="text-xl font-bold text-ochre-ink">Dashboard Access Blocked</h1>
+            <p className="text-sm text-ink-secondary leading-relaxed mt-1.5">
+              {localAuthBlockedMessage ||
+                'Local development bypass is disabled for this connection. Open the dashboard directly from localhost (127.0.0.1) or configure Discord OAuth.'}
+            </p>
+          </div>
           <button
             type="button"
             onClick={loadBootstrap}
-            className="bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold px-4 py-2 rounded-lg"
+            className="wlm-pressable bg-accent hover:bg-accent-hover text-on-accent text-sm font-semibold px-4 py-2.5 rounded-xl"
           >
             Try Again
           </button>
@@ -697,86 +736,113 @@ function AppInner() {
 
   if (status && status.auth_required && !user) {
     return (
-      <div className="min-h-screen bg-gray-900 text-white flex items-center justify-center p-4">
-        <div className="bg-gray-800 border border-gray-700 rounded-xl shadow-xl p-8 max-w-md w-full text-center">
-          <BrandLogo className="h-24 w-auto mx-auto mb-5" />
-          <h1 className="text-2xl font-bold mb-2">WLM Staff Dashboard</h1>
-          <p className="text-sm text-gray-400 mb-6">
-            Sign in with Discord to manage your connected servers, invite the bot to a new server,
-            review flags, check channel health, and configure community settings.
-          </p>
+      <div className="min-h-screen bg-canvas text-ink flex flex-col items-center justify-center p-4 sm:p-6 relative">
+        <div className="fixed top-4 right-4 z-30">
+          <ComfortControls />
+        </div>
+        <div className="wlm-surface wlm-dialog-enter p-7 sm:p-9 max-w-md w-full space-y-6">
+          <div className="text-center space-y-3">
+            <BrandLogo className="h-20 w-auto mx-auto" />
+            <div>
+              <h1 className="text-2xl font-bold text-ink tracking-tight">WLM Staff Console</h1>
+              <p className="text-sm text-ink-muted mt-1.5 leading-relaxed">
+                Sign in with Discord to review flags, welcome newcomers, check channel health, and
+                manage your community servers.
+              </p>
+            </div>
+          </div>
 
           {staffAccessDenied && (
-            <div className="mb-4 p-3 rounded-lg bg-red-900/50 border border-red-500 text-red-200 text-sm">
-              Your currently signed-in Discord account does not have staff or server-management
-              permissions on any eligible Discord server. Member self-service portals are linked
-              below.
+            <div className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm leading-relaxed">
+              Your signed-in Discord account does not have staff or server-management permissions on
+              an eligible server. Member portals are linked below.
             </div>
           )}
           {!staffAccessDenied && sessionExpired && (
-            <div className="mb-4 p-3 rounded-lg bg-amber-900/50 border border-amber-600 text-amber-200 text-sm">
+            <div className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm">
               Your session expired. Sign in again to continue.
             </div>
           )}
           {authErrorParam === 'unauthorized' && (
-            <div className="mb-4 p-3 rounded-lg bg-red-900/50 border border-red-500 text-red-200 text-sm">
+            <div className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm">
               Your Discord account does not have staff or server-management permissions on an
               eligible server.
             </div>
           )}
           {authErrorParam === 'cancelled' && (
-            <div className="mb-4 p-3 rounded-lg bg-amber-900/50 border border-amber-600 text-amber-200 text-sm">
+            <div className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm">
               Discord sign-in was cancelled.
             </div>
           )}
           {authErrorParam === 'oauth_failed' && (
-            <div className="mb-4 p-3 rounded-lg bg-red-900/50 border border-red-500 text-red-200 text-sm">
+            <div className="p-3.5 rounded-xl bg-clay-bg border border-clay-border text-clay-ink text-sm">
               Discord sign-in failed or timed out. Please try again.
             </div>
           )}
           {authErrorParam === 'discord_unavailable' && (
-            <div className="mb-4 p-3 rounded-lg bg-amber-900/50 border border-amber-600 text-amber-200 text-sm">
+            <div className="p-3.5 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink text-sm">
               Discord was temporarily unavailable while checking your roles. Please try again.
             </div>
           )}
 
           {status.oauth_configured ? (
             <a
-              href={staffLoginHref}
-              className="inline-block w-full bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-3 px-4 rounded-lg transition"
+              href={apiUrl('/api/auth/login')}
+              className="wlm-pressable inline-flex items-center justify-center w-full bg-accent hover:bg-accent-hover text-on-accent font-semibold py-3 px-4 rounded-xl text-sm"
             >
               Sign in with Discord
             </a>
           ) : (
-            <div className="text-left bg-gray-900 border border-amber-600/60 rounded-lg p-4 text-sm text-gray-300 space-y-2">
-              <p className="font-semibold text-amber-300">Discord sign-in isn&apos;t set up yet</p>
-              <p>
-                Add <code className="text-amber-200">DISCORD_CLIENT_ID</code>,{' '}
-                <code className="text-amber-200">DISCORD_CLIENT_SECRET</code>, and{' '}
-                <code className="text-amber-200">DISCORD_REDIRECT_URI</code> to <code>.env</code>, or
+            <div className="text-left wlm-inset p-4 text-sm text-ink-secondary space-y-2">
+              <p className="font-semibold text-ochre-ink">Discord sign-in is not set up yet</p>
+              <p className="leading-relaxed">
+                Add <code className="text-ochre-ink">DISCORD_CLIENT_ID</code>,{' '}
+                <code className="text-ochre-ink">DISCORD_CLIENT_SECRET</code>, and{' '}
+                <code className="text-ochre-ink">DISCORD_REDIRECT_URI</code> to <code>.env</code>, or
                 enable local dev mode on <code>127.0.0.1</code>.
               </p>
             </div>
           )}
-          <div className="mt-6 pt-4 border-t border-gray-700 flex flex-wrap justify-center gap-4 text-xs text-gray-400">
-            <Link to="/legal/privacy" className="hover:text-indigo-300 transition">
-              Privacy Policy
-            </Link>
-            <Link to="/privacy" className="hover:text-indigo-300 transition">
-              My Privacy Settings
-            </Link>
-            <Link to="/profile" className="hover:text-indigo-300 transition">
-              My Community Profile
-            </Link>
-            <Link to="/privacy/request" className="hover:text-indigo-300 transition">
-              Data Request Form
-            </Link>
-            <Link to="/appeals" className="hover:text-indigo-300 transition">
-              Moderation Appeals
-            </Link>
-            <Link to="/donate" className="hover:text-amber-300 transition">
-              Support &amp; Claim Role
-            </Link>
+
+          <div className="pt-4 border-t border-line space-y-2.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted text-center">
+              Member Self-Service Portals
+            </p>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <Link
+                to="/profile"
+                className="wlm-pressable rounded-xl border border-line bg-inset hover:bg-hover px-3 py-2 text-center font-medium text-ink-secondary hover:text-ink"
+              >
+                Community Profile
+              </Link>
+              <Link
+                to="/privacy"
+                className="wlm-pressable rounded-xl border border-line bg-inset hover:bg-hover px-3 py-2 text-center font-medium text-ink-secondary hover:text-ink"
+              >
+                Privacy Settings
+              </Link>
+              <Link
+                to="/appeals"
+                className="wlm-pressable rounded-xl border border-line bg-inset hover:bg-hover px-3 py-2 text-center font-medium text-ink-secondary hover:text-ink"
+              >
+                Moderation Appeals
+              </Link>
+              <Link
+                to="/donate"
+                className="wlm-pressable rounded-xl border border-line bg-inset hover:bg-hover px-3 py-2 text-center font-medium text-ink-secondary hover:text-ink"
+              >
+                Supporter Role
+              </Link>
+            </div>
+            <div className="flex items-center justify-center gap-4 pt-1 text-xs text-ink-muted">
+              <Link to="/legal/privacy" className="hover:text-accent-ink transition-colors">
+                Privacy Policy
+              </Link>
+              <span aria-hidden="true">·</span>
+              <Link to="/privacy/request" className="hover:text-accent-ink transition-colors">
+                Data Request Form
+              </Link>
+            </div>
           </div>
         </div>
       </div>
@@ -823,9 +889,11 @@ function AppRouter() {
 
 function App() {
   return (
-    <ToastProvider>
-      <AppRouter />
-    </ToastProvider>
+    <PreferencesProvider>
+      <ToastProvider>
+        <AppRouter />
+      </ToastProvider>
+    </PreferencesProvider>
   );
 }
 

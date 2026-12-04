@@ -6,12 +6,6 @@ const SNOWFLAKE_RE = /^\d{15,22}$/;
 
 /**
  * Compact server selector for authenticated member portals (/privacy, /appeals, /donate, /profile).
- * Automatically loads `/api/member/guilds`, highlights the active server (with any Community Network
- * badge), and shows a switcher dropdown whenever the member belongs to 2+ servers with the bot.
- *
- * When `allowExternalSelection` is true (e.g. `/appeals`, which supports kicked/banned members),
- * a `?guild_id=` not present in `/api/member/guilds` is rendered explicitly as a synthetic option
- * instead of silently displaying a different server.
  */
 export default function MemberServerPicker({
   enabled,
@@ -98,15 +92,15 @@ export default function MemberServerPicker({
 
   if (!isExternalSelection && guilds.length === 1 && active) {
     return (
-      <div className="flex flex-wrap items-center gap-2 text-xs text-gray-300 bg-gray-900/70 border border-gray-700/80 rounded-xl px-3.5 py-2">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary bg-card border border-line rounded-xl px-3.5 py-2.5">
         {active.icon_url ? (
           <img src={active.icon_url} alt="" className="h-5 w-5 rounded-full object-cover" />
         ) : (
-          <ServerStackIcon className="h-4 w-4 text-indigo-300 shrink-0" />
+          <ServerStackIcon className="h-4 w-4 text-accent-ink shrink-0" />
         )}
-        <span className="font-medium text-white">{active.name}</span>
+        <span className="font-semibold text-ink">{active.name}</span>
         {active.network_name && (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/40 text-indigo-200 text-[11px]">
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-accent-soft border border-accent-border text-accent-ink text-[11px] font-medium">
             <GlobeAltIcon className="h-3 w-3" />
             {active.network_name}
           </span>
@@ -117,28 +111,28 @@ export default function MemberServerPicker({
 
   if (isExternalSelection && guilds.length === 0) {
     return (
-      <div className="flex flex-wrap items-center gap-2 text-xs text-gray-300 bg-gray-900/70 border border-gray-700/80 rounded-xl px-3.5 py-2">
-        <ServerStackIcon className="h-4 w-4 text-indigo-300 shrink-0" />
-        <span className="font-medium text-white">Selected server ({validSelectedId})</span>
+      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary bg-card border border-line rounded-xl px-3.5 py-2.5">
+        <ServerStackIcon className="h-4 w-4 text-accent-ink shrink-0" />
+        <span className="font-semibold text-ink">Selected server ({validSelectedId})</span>
       </div>
     );
   }
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 bg-gray-900/70 border border-gray-700 rounded-xl px-4 py-2.5">
-      <div className="flex items-center gap-2 text-xs text-gray-300 min-w-0">
+    <div className="flex flex-wrap items-center justify-between gap-3 bg-card border border-line rounded-xl px-4 py-2.5">
+      <div className="flex items-center gap-2 text-xs text-ink-secondary min-w-0">
         {active?.icon_url ? (
           <img
             src={active.icon_url}
             alt=""
-            className="h-6 w-6 rounded-full object-cover shrink-0"
+            className="h-6 w-6 rounded-full object-cover shrink-0 border border-line"
           />
         ) : (
-          <ServerStackIcon className="h-4 w-4 text-indigo-300 shrink-0" />
+          <ServerStackIcon className="h-4 w-4 text-accent-ink shrink-0" />
         )}
-        <span className="font-medium text-gray-300">Server:</span>
+        <span className="font-medium text-ink-secondary">Server:</span>
         {active?.network_name && (
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/40 text-indigo-200 text-[11px] truncate">
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-accent-soft border border-accent-border text-accent-ink text-[11px] font-medium truncate">
             <GlobeAltIcon className="h-3 w-3 shrink-0" />
             {active.network_name}
           </span>
@@ -152,7 +146,7 @@ export default function MemberServerPicker({
           const nextGuild = guilds.find((g) => g.guild_id === nextId) || null;
           onSelectGuild?.(nextId, nextGuild, { replace: false });
         }}
-        className="rounded-lg bg-gray-800 border border-gray-600 px-3 py-1.5 text-xs font-medium text-white focus:border-indigo-500 focus:outline-none max-w-xs"
+        className="rounded-xl bg-inset border border-line px-3 py-1.5 text-xs font-medium text-ink focus:border-accent focus:outline-none max-w-xs"
       >
         {isExternalSelection && (
           <option value={validSelectedId}>Selected server ({validSelectedId})</option>

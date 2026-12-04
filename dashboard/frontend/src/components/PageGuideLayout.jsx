@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   BookOpenIcon,
+  CheckIcon,
+  ClipboardDocumentIcon,
   CommandLineIcon,
   LightBulbIcon,
   ShieldCheckIcon,
@@ -11,18 +13,53 @@ import { PAGE_GUIDES } from '../guides/pageGuides';
 function readGuidePref(pageKey) {
   if (!pageKey) return false;
   try {
-    const raw = window.localStorage.getItem(`wlm_guide_open_${pageKey}`);
-    // Default to OPEN automatically on a staff member's first visit to each page.
-    if (raw === null) return true;
-    return raw === 'true';
+    // Collapsed by default to prevent sensory overload on first visit.
+    return window.localStorage.getItem(`wlm_guide_v2_open_${pageKey}`) === 'true';
   } catch {
-    return true;
+    return false;
   }
 }
 
+function CommandChip({ cmd, desc }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard?.writeText(cmd);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard API unavailable in restricted contexts
+    }
+  };
+
+  return (
+    <div className="wlm-inset px-3 py-2.5 flex items-start justify-between gap-2">
+      <div className="min-w-0">
+        <code className="text-xs font-semibold text-accent-ink break-all">{cmd}</code>
+        <p className="text-xs text-ink-muted mt-0.5 leading-relaxed">{desc}</p>
+      </div>
+      <button
+        type="button"
+        onClick={handleCopy}
+        className="wlm-pressable shrink-0 p-1.5 rounded-lg text-ink-muted hover:text-ink hover:bg-hover"
+        title={copied ? 'Copied command' : `Copy ${cmd}`}
+        aria-label={copied ? `Copied ${cmd}` : `Copy ${cmd}`}
+      >
+        {copied ? (
+          <CheckIcon className="h-3.5 w-3.5 text-sage-ink" aria-hidden="true" />
+        ) : (
+          <ClipboardDocumentIcon className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
+      </button>
+    </div>
+  );
+}
+
 /**
- * Reusable side-by-side workspace + contextual "How This Page Works" guide rail.
- * Opens automatically on first visit per page and remembers Hide/Show preference in localStorage.
+ * Reusable workspace + optional on-demand "Page Guide" rail.
+ * Stays quietly collapsed by default so staff see one focused workspace first,
+ * and remembers open/closed preference per page.
  */
 function PageGuideLayout({
   pageKey,
@@ -47,7 +84,7 @@ function PageGuideLayout({
       const next = !prev;
       if (pageKey) {
         try {
-          window.localStorage.setItem(`wlm_guide_open_${pageKey}`, String(next));
+          window.localStorage.setItem(`wlm_guide_v2_open_${pageKey}`, String(next));
         } catch {
           // Ignore storage quota errors in private browsing
         }
@@ -57,27 +94,32 @@ function PageGuideLayout({
   };
 
   return (
-    <div className="p-4 md:p-6 max-w-[1600px] mx-auto">
+    <div
+      className="max-w-[1520px] mx-auto"
+      style={{ padding: 'var(--wlm-page-pad)' }}
+    >
       <div className="flex flex-wrap items-start justify-between gap-4 mb-6">
         <div className="min-w-0">
-          <h2 className="text-2xl font-bold text-white tracking-tight">{title}</h2>
-          {subtitle && <p className="text-sm text-gray-400 mt-1">{subtitle}</p>}
+          <h2 className="text-2xl font-bold text-ink tracking-tight">{title}</h2>
+          {subtitle && (
+            <p className="text-sm text-ink-muted mt-1 max-w-[68ch] leading-relaxed">{subtitle}</p>
+          )}
         </div>
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {actions}
           {hasGuidePane && (
             <button
               type="button"
               onClick={toggleGuide}
               aria-expanded={guideOpen}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium border transition ${
+              className={`wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium border ${
                 guideOpen
-                  ? 'bg-indigo-600/20 text-indigo-200 border-indigo-500/50 hover:bg-indigo-600/30'
-                  : 'bg-gray-800 text-gray-200 border-gray-700 hover:bg-gray-700'
+                  ? 'bg-accent-soft text-accent-ink border-accent-border hover:bg-accent-soft-hover'
+                  : 'bg-card text-ink-secondary border-line hover:bg-hover hover:text-ink'
               }`}
             >
               <BookOpenIcon className="h-4 w-4" aria-hidden="true" />
-              {guideOpen ? 'Hide Guide' : 'Show Guide'}
+              {guideOpen ? 'Hide Guide' : 'Page Guide'}
             </button>
           )}
         </div>
@@ -89,18 +131,21 @@ function PageGuideLayout({
         {guideOpen && hasGuidePane && (
           <aside
             aria-label={rightPaneTitle || guide?.title || 'Page guide'}
-            className="w-full xl:w-[370px] 2xl:w-[410px] shrink-0 xl:sticky xl:top-6 space-y-4"
+            className="wlm-popover-enter w-full xl:w-[360px] 2xl:w-[390px] shrink-0 xl:sticky xl:top-6 space-y-4"
           >
             {customRightPane ? (
               customRightPane
             ) : (
-              <div className="bg-gray-800/95 border border-indigo-500/30 rounded-xl shadow-lg overflow-hidden">
-                <div className="flex items-start justify-between gap-2 px-5 py-4 bg-indigo-950/50 border-b border-indigo-500/20">
+              <div className="wlm-surface overflow-hidden">
+                <div className="flex items-start justify-between gap-2 px-5 py-4 bg-accent-soft border-b border-line">
                   <div className="flex items-start gap-2.5">
-                    <LightBulbIcon className="h-5 w-5 text-indigo-300 shrink-0 mt-0.5" aria-hidden="true" />
+                    <LightBulbIcon
+                      className="h-5 w-5 text-accent-ink shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
                     <div>
-                      <h3 className="text-sm font-semibold text-white">{guide.title}</h3>
-                      <p className="text-xs text-indigo-200/80 mt-0.5 leading-relaxed">
+                      <h3 className="text-sm font-semibold text-ink">{guide.title}</h3>
+                      <p className="text-xs text-ink-secondary mt-0.5 leading-relaxed">
                         {guide.tagline}
                       </p>
                     </div>
@@ -108,9 +153,9 @@ function PageGuideLayout({
                   <button
                     type="button"
                     onClick={toggleGuide}
-                    className="text-gray-400 hover:text-white p-1 rounded"
+                    className="wlm-pressable text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover"
                     aria-label="Hide guide panel"
-                    title="Hide guide (you can reopen anytime)"
+                    title="Hide guide (reopen anytime with Page Guide)"
                   >
                     <XMarkIcon className="h-4 w-4" />
                   </button>
@@ -118,28 +163,32 @@ function PageGuideLayout({
 
                 <div className="p-5 space-y-5 text-sm">
                   <div>
-                    <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
+                    <h4 className="text-xs font-semibold uppercase tracking-wider text-ink-muted mb-2.5">
                       What you can do here
                     </h4>
-                    <ul className="space-y-2 text-gray-200 text-xs leading-relaxed">
+                    <ul className="space-y-2 text-ink-secondary text-xs leading-relaxed">
                       {guide.whatYouCanDo.map((line) => (
                         <li key={line} className="flex items-start gap-2">
-                          <span className="text-indigo-400 font-bold mt-0.5">•</span>
+                          <span className="text-accent-ink font-bold mt-0.5" aria-hidden="true">
+                            •
+                          </span>
                           <span>{line}</span>
                         </li>
                       ))}
                     </ul>
                   </div>
 
-                  <div className="rounded-lg bg-emerald-950/40 border border-emerald-700/40 p-3.5">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300 mb-2">
+                  <div className="rounded-xl bg-sage-bg border border-sage-border p-3.5">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-sage-ink mb-2">
                       <ShieldCheckIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
                       Good to know before clicking
                     </div>
-                    <ul className="space-y-1.5 text-xs text-emerald-100/90 leading-relaxed">
+                    <ul className="space-y-1.5 text-xs text-ink-secondary leading-relaxed">
                       {guide.safetyNotes.map((note) => (
                         <li key={note} className="flex items-start gap-1.5">
-                          <span className="text-emerald-400 mt-0.5">✓</span>
+                          <span className="text-sage-ink mt-0.5" aria-hidden="true">
+                            ✓
+                          </span>
                           <span>{note}</span>
                         </li>
                       ))}
@@ -148,19 +197,13 @@ function PageGuideLayout({
 
                   {guide.discordCommands?.length > 0 && (
                     <div>
-                      <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
-                        <CommandLineIcon className="h-4 w-4 text-gray-400" aria-hidden="true" />
+                      <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-ink-muted mb-2.5">
+                        <CommandLineIcon className="h-4 w-4 text-ink-muted" aria-hidden="true" />
                         Matching Discord commands
                       </div>
                       <div className="space-y-2">
                         {guide.discordCommands.map((item) => (
-                          <div
-                            key={item.cmd}
-                            className="rounded-lg bg-gray-900/70 border border-gray-700/70 px-3 py-2"
-                          >
-                            <code className="text-xs font-semibold text-indigo-300">{item.cmd}</code>
-                            <p className="text-xs text-gray-400 mt-0.5">{item.desc}</p>
-                          </div>
+                          <CommandChip key={item.cmd} cmd={item.cmd} desc={item.desc} />
                         ))}
                       </div>
                     </div>

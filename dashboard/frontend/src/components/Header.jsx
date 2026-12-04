@@ -1,131 +1,184 @@
 import React, { useState } from 'react';
-import { Bars3Icon, ComputerDesktopIcon, GlobeAltIcon } from '@heroicons/react/24/outline';
-import { DEFAULT_BOT_NAME } from '../utils/format';
+import {
+  Bars3Icon,
+  CheckCircleIcon,
+  ChevronRightIcon,
+  ComputerDesktopIcon,
+  ExclamationCircleIcon,
+  GlobeAltIcon,
+  MagnifyingGlassIcon,
+} from '@heroicons/react/24/outline';
 import { BrandBadge } from './BrandLogo';
+import ComfortControls from './ComfortControls';
 import MySessionsModal from './MySessionsModal';
 
-function roleBadges(capabilities, isBotOwner) {
-  const badges = [];
+function primaryRoleBadge(capabilities, isBotOwner) {
   if (isBotOwner) {
-    badges.push({ label: 'Bot Owner', cls: 'bg-amber-900/70 text-amber-200 border-amber-600/70' });
+    return {
+      label: 'Bot Owner',
+      cls: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+    };
   }
-  if (!capabilities) return badges;
+  if (!capabilities) return null;
   if (capabilities.is_admin) {
-    badges.push({ label: 'Admin', cls: 'bg-indigo-900/70 text-indigo-200 border-indigo-600/70' });
+    return {
+      label: 'Admin',
+      cls: 'bg-accent-soft text-accent-ink border-accent-border',
+    };
   }
-  if (capabilities.is_moderator && !capabilities.is_admin) {
-    badges.push({ label: 'Moderator', cls: 'bg-amber-900/70 text-amber-200 border-amber-600/70' });
+  if (capabilities.is_moderator) {
+    return {
+      label: 'Moderator',
+      cls: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+    };
   }
-  if (capabilities.is_welcome_wagon && !capabilities.is_admin) {
-    badges.push({ label: 'Welcome Wagon', cls: 'bg-emerald-900/70 text-emerald-200 border-emerald-600/70' });
+  if (capabilities.is_welcome_wagon) {
+    return {
+      label: 'Welcome Wagon',
+      cls: 'bg-sage-bg text-sage-ink border-sage-border',
+    };
   }
-  return badges;
+  return null;
 }
 
 function Header({
   status,
   user,
   activeGuild,
-  botDisplayName,
-  botNickname,
+  currentSection,
+  currentGroup,
   onLogout,
   onSignedOutEverywhere,
   onOpenMenu,
+  onOpenQuickJump,
 }) {
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const isOnline = Boolean(status?.logged_in);
-  const badges = roleBadges(activeGuild?.capabilities || user?.capabilities, user?.is_bot_owner);
-  const activeBotLabel =
-    botDisplayName || activeGuild?.bot_nickname || status?.bot_tag || DEFAULT_BOT_NAME;
-  const statusTooltip = !isOnline
-    ? 'Offline'
-    : botNickname && status?.bot_tag
-      ? `${botNickname} (${status.bot_tag})`
-      : activeBotLabel;
+  const badge = primaryRoleBadge(
+    activeGuild?.capabilities || user?.capabilities,
+    user?.is_bot_owner
+  );
 
   return (
     <>
-      <header className="bg-gray-800 border-b border-gray-700 text-white px-4 md:px-6 py-3 shadow-md flex items-center justify-between gap-4">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="bg-card border-b border-line text-ink px-4 md:px-6 py-2.5 flex items-center justify-between gap-3 shrink-0">
+        {/* Left: Orientation breadcrumb + bot health */}
+        <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
             onClick={onOpenMenu}
-            className="md:hidden text-gray-300 hover:text-white p-1.5 rounded hover:bg-gray-700"
+            className="wlm-pressable md:hidden text-ink-secondary hover:text-ink p-1.5 rounded-lg hover:bg-hover"
             aria-label="Open navigation menu"
           >
-            <Bars3Icon className="h-6 w-6" />
+            <Bars3Icon className="h-5 w-5" />
           </button>
           <BrandBadge size="sm" className="md:hidden" />
-          <h1 className="text-lg md:text-xl font-semibold truncate">
-            {activeGuild ? activeGuild.name : 'WLM Staff Dashboard'}
-          </h1>
+
+          <nav aria-label="Current location" className="flex items-center gap-1.5 min-w-0">
+            <span className="text-sm font-semibold text-ink truncate max-w-[125px] sm:max-w-[220px]">
+              {activeGuild ? activeGuild.name : 'WLM Staff Console'}
+            </span>
+            {currentSection && (
+              <>
+                <ChevronRightIcon
+                  className="h-3.5 w-3.5 text-ink-muted shrink-0 hidden sm:block"
+                  aria-hidden="true"
+                />
+                {currentGroup && (
+                  <span className="hidden xl:inline text-xs text-ink-muted shrink-0">
+                    {currentGroup} /
+                  </span>
+                )}
+                <span className="hidden sm:inline text-sm font-medium text-ink-secondary truncate">
+                  {currentSection}
+                </span>
+              </>
+            )}
+          </nav>
+
           {activeGuild?.network_name && (
-            <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-900/60 text-indigo-200 border border-indigo-600/60 shrink-0">
-              <GlobeAltIcon className="h-3.5 w-3.5" />
+            <span className="hidden 2xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-accent-soft text-accent-ink border border-accent-border shrink-0">
+              <GlobeAltIcon className="h-3 w-3" aria-hidden="true" />
               {activeGuild.network_name}
             </span>
           )}
+
           <span
-            title={statusTooltip}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium shrink-0 ${
+            className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border shrink-0 ${
               isOnline
-                ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-700'
-                : 'bg-red-900/60 text-red-300 border border-red-700'
+                ? 'bg-sage-bg text-sage-ink border-sage-border'
+                : 'bg-clay-bg text-clay-ink border-clay-border'
             }`}
+            title={isOnline ? `Connected as ${status?.bot_tag || 'Bot'}` : 'Bot offline'}
           >
-            <span className={`h-2 w-2 rounded-full shrink-0 ${isOnline ? 'bg-emerald-400' : 'bg-red-400'}`} />
-            <span className="sm:hidden">{isOnline ? 'Online' : 'Offline'}</span>
-            <span className="hidden sm:inline max-w-[160px] truncate">
-              {isOnline ? activeBotLabel : 'Offline'}
-            </span>
+            {isOnline ? (
+              <CheckCircleIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <ExclamationCircleIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>{isOnline ? status?.bot_tag || 'Online' : 'Offline'}</span>
           </span>
         </div>
 
-        {user && (
-          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
-            <div className="hidden lg:flex items-center gap-1.5">
-              {badges.map((b) => (
+        {/* Right: Quick Jump, Comfort Controls, and Account */}
+        <div className="flex items-center gap-2 shrink-0">
+          {onOpenQuickJump && (
+            <button
+              type="button"
+              onClick={onOpenQuickJump}
+              className="wlm-pressable md:hidden inline-flex items-center justify-center rounded-lg border border-line bg-inset hover:bg-hover text-ink-secondary hover:text-ink p-1.5"
+              aria-label="Quick jump to page"
+              title="Quick jump"
+            >
+              <MagnifyingGlassIcon className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+
+          <ComfortControls />
+
+          {user && (
+            <div className="flex items-center gap-2 pl-2 border-l border-line">
+              {badge && (
                 <span
-                  key={b.label}
-                  className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${b.cls}`}
+                  className={`hidden xl:inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium border ${badge.cls}`}
                 >
-                  {b.label}
+                  {badge.label}
                 </span>
-              ))}
+              )}
+              {user.avatar_url && (
+                <img
+                  src={user.avatar_url}
+                  alt={user.display_name}
+                  className="h-7 w-7 rounded-full border border-line object-cover"
+                />
+              )}
+              <span className="hidden lg:inline text-xs text-ink font-medium max-w-[120px] truncate">
+                {user.display_name}
+              </span>
+              {status?.auth_required && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setSessionsOpen(true)}
+                    className="wlm-pressable hidden sm:inline-flex items-center gap-1 text-xs rounded-lg border border-line bg-inset hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium"
+                    title="Manage your signed-in browsers"
+                    aria-label="Manage your signed-in browsers"
+                  >
+                    <ComputerDesktopIcon className="h-4 w-4" aria-hidden="true" />
+                    <span className="hidden xl:inline">Sessions</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="wlm-pressable text-xs rounded-lg border border-line bg-inset hover:bg-hover text-ink-secondary hover:text-ink px-2.5 py-1.5 font-medium whitespace-nowrap"
+                  >
+                    Sign Out
+                  </button>
+                </>
+              )}
             </div>
-            {user.avatar_url && (
-              <img
-                src={user.avatar_url}
-                alt={user.display_name}
-                className="h-8 w-8 rounded-full border border-gray-600"
-              />
-            )}
-            <span className="hidden sm:inline text-sm text-gray-200 font-medium max-w-[140px] truncate">
-              {user.display_name}
-            </span>
-            {status?.auth_required && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setSessionsOpen(true)}
-                  className="inline-flex items-center gap-1 text-xs bg-gray-700/80 hover:bg-gray-700 text-gray-200 px-2.5 py-1.5 rounded-md transition"
-                  title="Manage your signed-in browsers"
-                  aria-label="Manage your signed-in browsers"
-                >
-                  <ComputerDesktopIcon className="h-4 w-4" aria-hidden="true" />
-                  <span className="hidden md:inline">Sessions</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onLogout}
-                  className="text-xs bg-gray-700 hover:bg-gray-600 text-gray-200 px-3 py-1.5 rounded-md transition"
-                >
-                  Sign Out
-                </button>
-              </>
-            )}
-          </div>
-        )}
+          )}
+        </div>
       </header>
 
       <MySessionsModal

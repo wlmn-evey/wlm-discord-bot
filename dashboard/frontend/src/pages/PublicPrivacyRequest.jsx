@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { CheckCircleIcon, ShieldCheckIcon, InformationCircleIcon } from '@heroicons/react/24/outline';
-import { BrandBadge } from '../components/BrandLogo';
-import { apiFetch, withGuildQuery } from '../api';
+import MemberPortalHeader from '../components/MemberPortalHeader';
+import { apiFetch } from '../api';
 
 export default function PublicPrivacyRequest() {
   const [searchParams] = useSearchParams();
@@ -80,27 +80,9 @@ export default function PublicPrivacyRequest() {
   };
 
   return (
-    <div className="min-h-screen bg-gray-900 text-gray-100 py-10 px-4 sm:px-6">
-      <div className="max-w-2xl mx-auto space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-1 border-b border-gray-800">
-          <Link to="/" className="inline-flex items-center gap-2.5 text-white hover:text-indigo-200 transition">
-            <BrandBadge size="sm" />
-            <span className="text-sm font-semibold tracking-tight">Wanna Learn More Network</span>
-          </Link>
-          <Link to="/" className="text-sm text-gray-400 hover:text-gray-200">
-            Staff Dashboard
-          </Link>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
-          <Link to="/legal/privacy" className="text-indigo-300 hover:text-indigo-200">
-            Read Privacy Policy
-          </Link>
-          <div className="flex items-center gap-4">
-            <Link to={withGuildQuery('/privacy', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
-              Sign In for Instant Self-Service
-            </Link>
-          </div>
-        </div>
+    <div className="min-h-screen bg-canvas text-ink py-8 sm:py-10 px-4 sm:px-6">
+      <div className="max-w-3xl mx-auto space-y-6 wlm-page-enter">
+        <MemberPortalHeader activePortal="request" selectedGuildId={selectedGuildId} />
 
         <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">
           <div className="flex items-start gap-4">
@@ -113,7 +95,7 @@ export default function PublicPrivacyRequest() {
               </h1>
               <p className="text-sm text-gray-300 mt-1">
                 {schema?.intro ||
-                  'Use this form to ask for a copy of your data, request deletion, or update how we use your data — no login required.'}
+                  'Use this form to ask for a copy of your data, request deletion, or update how we use your data, with no login required.'}
               </p>
             </div>
           </div>

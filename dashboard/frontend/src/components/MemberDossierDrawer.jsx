@@ -14,6 +14,7 @@ import { useToast } from '../context/ToastContext';
 import { actionBadgeClasses, formatNumber, humanizeAction, roleColorHex } from '../utils/format';
 import TimeDisplay from './TimeDisplay';
 import ConfirmDialog from './ConfirmDialog';
+import { SkeletonLine } from './Skeleton';
 import { useModalEscape } from './modalStack';
 import { DossierRolesTab } from './dossier/DossierRolesTab';
 import { DossierTomatoXpTab } from './dossier/DossierTomatoXpTab';
@@ -21,7 +22,7 @@ import { DossierModerationTab } from './dossier/DossierModerationTab';
 
 const DOSSIER_TABS = [
   { id: 'overview', label: 'Overview' },
-  { id: 'roles', label: 'Roles & Promote' },
+  { id: 'roles', label: 'Roles' },
   { id: 'tomato', label: 'Tomato & XP' },
   { id: 'moderation', label: 'Moderation' },
 ];
@@ -99,6 +100,10 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
   const isTimedOut = Boolean(dossier?.member?.communication_disabled_until);
   const isBanned = Boolean(dossier?.ban_info?.banned);
   const isSplatted = Boolean(dossier?.tomato?.splatted_until);
+  const activeTabIdx = Math.max(
+    0,
+    DOSSIER_TABS.findIndex((t) => t.id === activeTab)
+  );
 
   const refreshAfterAction = () => {
     loadDossier(target.userId, { silent: true });
@@ -168,54 +173,55 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
         aria-label={`Staff dossier for ${displayName}`}
       >
         <div
-          className="fixed inset-0 bg-black/60 backdrop-blur-xs"
+          className="wlm-scrim-enter fixed inset-0"
+          style={{ backgroundColor: 'var(--scrim)' }}
           onClick={closeDossier}
           aria-hidden="true"
         />
-        <div className="relative z-10 w-full max-w-xl bg-gray-800 border-l border-gray-700 shadow-2xl h-full flex flex-col overflow-hidden">
+        <div className="wlm-drawer-right relative z-10 w-full max-w-xl bg-card border-l border-line shadow-2xl h-full flex flex-col overflow-hidden">
           {/* Header */}
-          <div className="px-6 pt-4 pb-3 bg-gray-900/90 border-b border-gray-700 space-y-3">
+          <div className="px-6 pt-4 pb-3.5 bg-rail border-b border-line space-y-3.5">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 {dossier?.member?.avatar_url ? (
                   <img
                     src={dossier.member.avatar_url}
                     alt={displayName}
-                    className="h-12 w-12 rounded-full border border-gray-600 shrink-0"
+                    className="h-12 w-12 rounded-full border border-line shrink-0 object-cover"
                   />
                 ) : (
-                  <UserCircleIcon className="h-12 w-12 text-gray-500 shrink-0" />
+                  <UserCircleIcon className="h-12 w-12 text-ink-muted shrink-0" />
                 )}
                 <div className="min-w-0">
-                  <h2 className="text-lg font-bold text-white truncate">{displayName}</h2>
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-gray-400 mt-0.5">
+                  <h2 className="text-lg font-bold text-ink truncate">{displayName}</h2>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-ink-muted mt-0.5">
                     {dossier?.member?.username && <span>@{dossier.member.username}</span>}
                     {!loading && dossier && (
                       <span
-                        className={`px-2 py-0.5 rounded-full font-medium ${
+                        className={`px-2 py-0.5 rounded-full font-medium border ${
                           dossier.in_guild
-                            ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-700/70'
+                            ? 'bg-sage-bg text-sage-ink border-sage-border'
                             : isBanned
-                              ? 'bg-red-900/70 text-red-200 border border-red-700'
-                              : 'bg-gray-700 text-gray-300'
+                              ? 'bg-clay-bg text-clay-ink border-clay-border'
+                              : 'bg-inset text-ink-secondary border-line'
                         }`}
                       >
                         {dossier.in_guild ? 'In Server' : isBanned ? 'Banned' : 'Not in Server'}
                       </span>
                     )}
                     {dossier?.is_new_in_town && (
-                      <span className="px-2 py-0.5 rounded-full font-medium bg-emerald-950/70 text-emerald-200 border border-emerald-700/60">
-                        🌱 New In Town
+                      <span className="px-2 py-0.5 rounded-full font-medium bg-sage-bg text-sage-ink border border-sage-border">
+                        New In Town
                       </span>
                     )}
                     {isTimedOut && (
-                      <span className="px-2 py-0.5 rounded-full font-medium bg-orange-900/60 text-orange-200 border border-orange-600">
+                      <span className="px-2 py-0.5 rounded-full font-medium bg-ochre-bg text-ochre-ink border border-ochre-border">
                         Timed Out
                       </span>
                     )}
                     {isSplatted && (
-                      <span className="px-2 py-0.5 rounded-full font-medium bg-red-900/60 text-red-200 border border-red-700">
-                        🍅 Splatted
+                      <span className="px-2 py-0.5 rounded-full font-medium bg-clay-bg text-clay-ink border border-clay-border">
+                        Splatted
                       </span>
                     )}
                   </div>
@@ -224,32 +230,45 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
               <button
                 type="button"
                 onClick={closeDossier}
-                className="text-gray-400 hover:text-white p-1.5 rounded-lg hover:bg-gray-800"
+                className="wlm-pressable text-ink-muted hover:text-ink p-1.5 rounded-lg hover:bg-hover"
                 aria-label="Close member dossier"
               >
                 <XMarkIcon className="h-5 w-5" />
               </button>
             </div>
 
-            {/* Tab Bar */}
+            {/* Smooth Sliding Segmented Tab Bar */}
             {dossier && (
-              <div className="grid grid-cols-4 gap-1.5" role="tablist" aria-label="Dossier sections">
-                {DOSSIER_TABS.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === t.id}
-                    onClick={() => setActiveTab(t.id)}
-                    className={`px-2 py-1.5 rounded-lg text-xs font-semibold transition truncate ${
-                      activeTab === t.id
-                        ? 'bg-indigo-600 text-white shadow-sm'
-                        : 'bg-gray-800 text-gray-300 hover:bg-gray-700 border border-gray-700/80'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
+              <div
+                className="relative grid grid-cols-4 rounded-xl bg-inset border border-line p-1"
+                role="tablist"
+                aria-label="Dossier sections"
+              >
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/4)] rounded-lg bg-accent transition-transform duration-200"
+                  style={{
+                    transform: `translateX(${activeTabIdx * 100}%)`,
+                    transitionTimingFunction: 'var(--ease-out-quart)',
+                  }}
+                />
+                {DOSSIER_TABS.map((t) => {
+                  const selected = activeTab === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => setActiveTab(t.id)}
+                      className={`relative z-10 px-2 py-1.5 rounded-lg text-xs font-semibold truncate transition-colors ${
+                        selected ? 'text-on-accent' : 'text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -257,53 +276,66 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
           {/* Body */}
           <div className="flex-1 overflow-y-auto p-6 space-y-6">
             {loading && !dossier ? (
-              <p className="text-sm text-gray-400 text-center py-10">Loading member dossier...</p>
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <SkeletonLine className="h-20 rounded-xl" />
+                  <SkeletonLine className="h-20 rounded-xl" />
+                  <SkeletonLine className="h-20 rounded-xl" />
+                  <SkeletonLine className="h-20 rounded-xl" />
+                </div>
+                <SkeletonLine className="h-28 rounded-xl" />
+                <SkeletonLine className="h-28 rounded-xl" />
+              </div>
             ) : error && !dossier ? (
-              <div className="rounded-lg bg-red-950/60 border border-red-700 p-4 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3">
+              <div className="rounded-xl bg-clay-bg border border-clay-border p-4 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3">
                 <span>Could not load this member&apos;s dossier: {error}</span>
                 <button
                   type="button"
                   onClick={() => loadDossier(target.userId)}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill text-on-accent"
                 >
                   Retry
                 </button>
               </div>
             ) : dossier ? (
-              <>
+              <div key={activeTab} className="wlm-page-enter space-y-6">
                 {activeTab === 'overview' && (
                   <>
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                      <div className="rounded-lg bg-gray-900/80 border border-gray-700/80 p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-gray-400">Level &amp; XP</p>
-                        <p className="text-base font-bold text-white mt-0.5">Lv {dossier.level}</p>
-                        <p className="text-[11px] text-gray-400 truncate">
+                      <div className="wlm-inset p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-ink-muted">Level &amp; XP</p>
+                        <p className="text-base font-bold text-ink mt-0.5 tabular-nums">
+                          Lv {dossier.level}
+                        </p>
+                        <p className="text-[11px] text-ink-muted truncate tabular-nums">
                           {formatNumber(dossier.xp)} XP{dossier.rank ? ` · #${dossier.rank}` : ''}
                         </p>
                       </div>
-                      <div className="rounded-lg bg-gray-900/80 border border-gray-700/80 p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-gray-400">Activity</p>
-                        <p className="text-base font-bold text-white mt-0.5">
+                      <div className="wlm-inset p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-ink-muted">Activity</p>
+                        <p className="text-base font-bold text-ink mt-0.5 tabular-nums">
                           {formatNumber(dossier.message_count)}
                         </p>
-                        <p className="text-[11px] text-gray-400">messages</p>
+                        <p className="text-[11px] text-ink-muted">messages</p>
                       </div>
-                      <div className="rounded-lg bg-gray-900/80 border border-gray-700/80 p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-gray-400">Warnings</p>
-                        <p className="text-base font-bold text-white mt-0.5">
+                      <div className="wlm-inset p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-ink-muted">Warnings</p>
+                        <p className="text-base font-bold text-ink mt-0.5 tabular-nums">
                           {dossier.warnings.filter((w) => w.is_active).length} active
                         </p>
-                        <p className="text-[11px] text-gray-400">{dossier.warnings.length} total</p>
+                        <p className="text-[11px] text-ink-muted tabular-nums">
+                          {dossier.warnings.length} total
+                        </p>
                       </div>
-                      <div className="rounded-lg bg-gray-900/80 border border-gray-700/80 p-3">
-                        <p className="text-[10px] uppercase tracking-wider text-gray-400">Tomato Coins</p>
-                        <p className="text-base font-bold text-amber-300 mt-0.5">
+                      <div className="wlm-inset p-3">
+                        <p className="text-[10px] uppercase tracking-wider text-ink-muted">Tomato Coins</p>
+                        <p className="text-base font-bold text-ochre-ink mt-0.5 tabular-nums">
                           {formatNumber(dossier.tomato?.coins ?? 0)}c
                         </p>
                         <button
                           type="button"
                           onClick={() => setActiveTab('tomato')}
-                          className="text-[11px] text-indigo-300 hover:underline"
+                          className="text-[11px] text-accent-ink hover:underline font-medium"
                         >
                           Manage bag →
                         </button>
@@ -313,14 +345,14 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                     {dossier.in_guild && (
                       <div>
                         <div className="flex items-center justify-between gap-2 mb-2">
-                          <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+                          <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
                             Server Roles
                           </h3>
                           <div className="flex items-center gap-3">
                             <button
                               type="button"
                               onClick={() => setActiveTab('roles')}
-                              className="text-xs font-medium text-emerald-300 hover:text-emerald-200 transition"
+                              className="text-xs font-medium text-sage-ink hover:underline"
                             >
                               Edit / Promote →
                             </button>
@@ -336,7 +368,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                                   )
                                 );
                               }}
-                              className="inline-flex items-center gap-1 text-xs font-medium text-indigo-300 hover:text-indigo-200 transition"
+                              className="inline-flex items-center gap-1 text-xs font-medium text-accent-ink hover:underline"
                             >
                               <ShieldCheckIcon className="h-3.5 w-3.5" />
                               Debug Perms →
@@ -351,7 +383,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                               return (
                                 <span
                                   key={rid}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs bg-inset border border-line text-ink-secondary"
                                 >
                                   <span
                                     className="h-2 w-2 rounded-full shrink-0"
@@ -363,35 +395,37 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                             })}
                           </div>
                         ) : (
-                          <p className="text-xs text-gray-500 italic">No assigned roles (@everyone only)</p>
+                          <p className="text-xs text-ink-muted italic">
+                            No assigned roles (@everyone only)
+                          </p>
                         )}
                       </div>
                     )}
 
                     {dossier.community_profile && (
-                      <section className="rounded-xl bg-gray-900/80 border border-indigo-500/30 p-3.5 space-y-2 text-xs">
+                      <section className="rounded-xl bg-accent-soft/50 border border-accent-border p-3.5 space-y-2 text-xs">
                         <div className="flex items-center justify-between gap-2">
-                          <h3 className="font-semibold uppercase tracking-wider text-indigo-300">
+                          <h3 className="font-semibold uppercase tracking-wider text-accent-ink">
                             Community Profile
                           </h3>
                           {dossier.community_profile.pronouns && (
-                            <span className="px-2 py-0.5 rounded-full bg-indigo-950/70 text-indigo-200 border border-indigo-700/60">
+                            <span className="px-2 py-0.5 rounded-full bg-card text-accent-ink border border-accent-border font-medium">
                               {dossier.community_profile.pronouns}
                             </span>
                           )}
                         </div>
-                        <div className="grid grid-cols-2 gap-2 text-gray-300">
+                        <div className="grid grid-cols-2 gap-2 text-ink-secondary">
                           <div>
-                            <span className="text-gray-500">Name:</span>{' '}
-                            <span className="text-white font-medium">
+                            <span className="text-ink-muted">Name:</span>{' '}
+                            <span className="text-ink font-medium">
                               {dossier.community_profile.display_name}
                             </span>
                           </div>
                           {dossier.community_profile.birthday_month &&
                             dossier.community_profile.birthday_day && (
                               <div>
-                                <span className="text-gray-500">Birthday:</span>{' '}
-                                <span className="text-amber-200 font-medium">
+                                <span className="text-ink-muted">Birthday:</span>{' '}
+                                <span className="text-ochre-ink font-medium tabular-nums">
                                   {String(dossier.community_profile.birthday_month).padStart(
                                     2,
                                     '0'
@@ -403,19 +437,19 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                             )}
                           {dossier.community_profile.location && (
                             <div>
-                              <span className="text-gray-500">Location:</span>{' '}
+                              <span className="text-ink-muted">Location:</span>{' '}
                               {dossier.community_profile.location}
                             </div>
                           )}
                           {dossier.community_profile.timezone && (
                             <div>
-                              <span className="text-gray-500">Timezone:</span>{' '}
+                              <span className="text-ink-muted">Timezone:</span>{' '}
                               <code>{dossier.community_profile.timezone}</code>
                             </div>
                           )}
                         </div>
                         {dossier.community_profile.bio && (
-                          <p className="text-gray-300 pt-1 border-t border-gray-800 whitespace-pre-wrap break-words">
+                          <p className="text-ink-secondary pt-1.5 border-t border-line whitespace-pre-wrap break-words">
                             {dossier.community_profile.bio}
                           </p>
                         )}
@@ -424,10 +458,10 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
 
                     <section>
                       <div className="flex items-center justify-between mb-2">
-                        <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
                           Private Staff Notes ({dossier.notes.length})
                         </h3>
-                        <span className="text-[11px] text-gray-400">Never visible to members</span>
+                        <span className="text-[11px] text-ink-muted">Never visible to members</span>
                       </div>
                       <form onSubmit={handleAddNote} className="flex gap-2 mb-3">
                         <input
@@ -437,42 +471,42 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                           onChange={(e) => setNoteText(e.target.value)}
                           aria-label="Add a private staff note"
                           placeholder="Add a private note for other moderators..."
-                          className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+                          className="flex-1 rounded-xl bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
                         />
                         <button
                           type="submit"
                           disabled={savingNote || !noteText.trim()}
-                          className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+                          className="wlm-pressable inline-flex items-center gap-1 px-3.5 py-2 rounded-xl text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
                         >
                           <PlusIcon className="h-4 w-4" />
                           Add
                         </button>
                       </form>
                       {dossier.legacy_notes && (
-                        <div className="mb-2 rounded-lg bg-gray-900/60 border border-gray-700 px-3 py-2 text-xs text-gray-300">
-                          <span className="text-gray-500 uppercase font-semibold mr-2">Legacy Note:</span>
+                        <div className="mb-2 wlm-inset px-3 py-2 text-xs text-ink-secondary">
+                          <span className="text-ink-muted uppercase font-semibold mr-2">Legacy Note:</span>
                           {dossier.legacy_notes}
                         </div>
                       )}
                       {dossier.notes.length === 0 ? (
-                        <p className="text-xs text-gray-500">No private staff notes yet.</p>
+                        <p className="text-xs text-ink-muted">No private staff notes yet.</p>
                       ) : (
                         <div className="space-y-2">
                           {dossier.notes.map((n) => (
                             <div
                               key={n.id}
-                              className="rounded-lg bg-gray-900/80 border border-gray-700/80 p-3 flex items-start justify-between gap-2"
+                              className="wlm-inset p-3 flex items-start justify-between gap-2"
                             >
                               <div className="min-w-0">
-                                <p className="text-sm text-gray-200 break-words">{n.content}</p>
-                                <p className="text-[11px] text-gray-500 mt-1">
+                                <p className="text-sm text-ink break-words">{n.content}</p>
+                                <p className="text-[11px] text-ink-muted mt-1">
                                   #{n.id} · By {n.author_name} · <TimeDisplay value={n.created_at} />
                                 </p>
                               </div>
                               <button
                                 type="button"
                                 onClick={() => setDeleteNoteTarget(n)}
-                                className="text-gray-500 hover:text-red-400 p-1 rounded shrink-0"
+                                className="text-ink-muted hover:text-clay-ink p-1 rounded-lg hover:bg-hover shrink-0 transition-colors"
                                 aria-label={`Delete staff note ${n.id}`}
                               >
                                 <TrashIcon className="h-4 w-4" />
@@ -484,30 +518,27 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                     </section>
 
                     <section>
-                      <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted mb-2">
                         Warnings ({dossier.warnings.length})
                       </h3>
                       {dossier.warnings.length === 0 ? (
-                        <p className="text-xs text-gray-500">Clean record, with no warnings on file.</p>
+                        <p className="text-xs text-ink-muted">Clean record, with no warnings on file.</p>
                       ) : (
                         <div className="space-y-2">
                           {dossier.warnings.map((w) => (
-                            <div
-                              key={w.id}
-                              className="rounded-lg bg-gray-900/80 border border-gray-700/80 p-3 space-y-1.5"
-                            >
+                            <div key={w.id} className="wlm-inset p-3 space-y-1.5">
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-2">
                                   <span
-                                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
                                       w.warning_type === 'red'
-                                        ? 'bg-red-900/70 text-red-200 border border-red-700'
-                                        : 'bg-amber-900/70 text-amber-200 border border-amber-700'
+                                        ? 'bg-clay-bg text-clay-ink border-clay-border'
+                                        : 'bg-ochre-bg text-ochre-ink border-ochre-border'
                                     }`}
                                   >
                                     {w.warning_type === 'red' ? 'Red' : 'Yellow'} #{w.id}
                                   </span>
-                                  <span className="text-xs text-gray-400">
+                                  <span className="text-xs text-ink-muted">
                                     {w.is_active ? 'Open' : 'Resolved'} · <TimeDisplay value={w.created_at} />
                                   </span>
                                 </div>
@@ -516,14 +547,14 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                                     type="button"
                                     disabled={resolvingWarnId !== null}
                                     onClick={() => handleQuickResolveWarn(w.id)}
-                                    className="text-xs text-emerald-300 hover:text-emerald-200 font-medium disabled:opacity-50"
+                                    className="text-xs text-sage-ink hover:underline font-semibold disabled:opacity-50"
                                   >
                                     {resolvingWarnId === w.id ? 'Resolving...' : 'Resolve'}
                                   </button>
                                 )}
                               </div>
-                              <p className="text-sm text-gray-200">{w.reason}</p>
-                              <p className="text-[11px] text-gray-500">
+                              <p className="text-sm text-ink">{w.reason}</p>
+                              <p className="text-[11px] text-ink-muted">
                                 Issued by {w.moderator_name}
                                 {!w.is_active && w.resolved_by_name && ` · Resolved by ${w.resolved_by_name}`}
                                 {w.resolution_note && ` (${w.resolution_note})`}
@@ -535,26 +566,27 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                     </section>
 
                     <section>
-                      <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted mb-2">
                         Recent Activity History
                       </h3>
                       {dossier.recent_mod_logs.length === 0 ? (
-                        <p className="text-xs text-gray-500">No logged moderation events yet.</p>
+                        <p className="text-xs text-ink-muted">No logged moderation events yet.</p>
                       ) : (
                         <div className="space-y-2">
                           {dossier.recent_mod_logs.slice(0, 12).map((log) => (
-                            <div
-                              key={log.id}
-                              className="rounded-lg bg-gray-900/60 border border-gray-700/60 px-3 py-2 text-xs"
-                            >
+                            <div key={log.id} className="wlm-inset px-3 py-2 text-xs">
                               <div className="flex items-center justify-between gap-2">
-                                <span className={`px-2 py-0.5 rounded-full font-medium ${actionBadgeClasses(log.action)}`}>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full font-medium ${actionBadgeClasses(log.action)}`}
+                                >
                                   {humanizeAction(log.action)}
                                 </span>
-                                <TimeDisplay value={log.created_at} className="text-gray-500" />
+                                <TimeDisplay value={log.created_at} className="text-ink-muted" />
                               </div>
-                              {log.reason && <p className="text-gray-300 mt-1 break-words">{log.reason}</p>}
-                              <p className="text-gray-500 mt-0.5">By {log.moderator_name}</p>
+                              {log.reason && (
+                                <p className="text-ink-secondary mt-1 break-words">{log.reason}</p>
+                              )}
+                              <p className="text-ink-muted mt-0.5">By {log.moderator_name}</p>
                             </div>
                           ))}
                         </div>
@@ -594,7 +626,7 @@ function MemberDossierDrawer({ user, activeGuild = null }) {
                     onSuccess={refreshAfterAction}
                   />
                 )}
-              </>
+              </div>
             ) : null}
           </div>
         </div>
