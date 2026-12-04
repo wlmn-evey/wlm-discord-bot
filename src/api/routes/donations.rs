@@ -8,13 +8,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serenity::model::channel::ChannelType;
-use serenity::model::id::{ChannelId, GuildId, RoleId};
+use serenity::model::id::{GuildId, RoleId};
 use tracing::{error, info, warn};
 
 use super::entities::resolve_guild_entities;
-use super::{internal_db_error, parse_optional_snowflake};
-use crate::api::auth::{AdminAuth, ApiError, MemberAuth};
+use super::{
+    AllowedChannelKinds, internal_db_error, parse_optional_snowflake, validate_guild_channel_strict,
+};
+use crate::api::auth::{AdminAuth, ApiError, MemberAuth, StaffSession};
 use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
 use crate::bot::donations::email::send_claim_verification_email;
 use crate::bot::donations::givebutter::{
@@ -322,6 +323,22 @@ async fn require_givebutter_eligible(
     Ok((gcfg, ledger_guild_id))
 }
 
+async fn require_givebutter_ledger_admin(
+    state: &AppState,
+    admin: &StaffSession,
+    guild_id: u64,
+) -> Result<(Arc<ResolvedGuildConfig>, u64), ApiError> {
+    let (gcfg, ledger_guild_id) = require_givebutter_eligible(state, guild_id).await?;
+    if !gcfg.is_primary && !admin.is_bot_owner {
+        return Err(ApiError::with_code(
+            StatusCode::FORBIDDEN,
+            "primary_guild_admin_required",
+            "Shared Givebutter donor ledger administration is restricted to Primary Server admins and Bot Owners. Secondary network servers may configure their local Supporter role and alerts in Settings.",
+        ));
+    }
+    Ok((gcfg, ledger_guild_id))
+}
+
 async fn load_guild_donation_settings(
     state: &AppState,
     guild_id: u64,
@@ -339,6 +356,19 @@ async fn load_guild_donation_settings(
     )
     .await
     .map_err(map_donation_error)
+}
+
+async fn load_ledger_donation_settings(
+    state: &AppState,
+    ledger_guild_id: u64,
+    guild_id: u64,
+    gcfg: &ResolvedGuildConfig,
+) -> Result<DonationSettingsRow, ApiError> {
+    if ledger_guild_id == guild_id {
+        return load_guild_donation_settings(state, guild_id, gcfg).await;
+    }
+    let ledger_gcfg = state.guild_config(ledger_guild_id).await;
+    load_guild_donation_settings(state, ledger_guild_id, &ledger_gcfg).await
 }
 
 fn map_donation_error(err: DonationError) -> ApiError {
@@ -718,7 +748,8 @@ pub async fn get_member_donation_status(
         .map(|nz| nz.get())
         .unwrap_or(0);
 
-    let settings = load_guild_donation_settings(&state, guild_id, &gcfg).await?;
+    let ledger_settings =
+        load_ledger_donation_settings(&state, ledger_guild_id, guild_id, &gcfg).await?;
 
     let rows = if member_uid > 0 {
         db::donations::list_links_for_member(&state.pool, ledger_guild_id, member_uid)
@@ -730,18 +761,18 @@ pub async fn get_member_donation_status(
 
     let has_supporter_link = rows.iter().any(|r| r.status == "verified");
     let email_delivery_configured = state.config.donation_email_provider() != "unconfigured";
-    let claim_ready = settings.self_service_claim_enabled
+    let claim_ready = ledger_settings.self_service_claim_enabled
         && email_delivery_configured
         && state.config.valid_donation_hash_secret().is_some();
 
     Ok(Json(MemberDonationStatusResponse {
-        donation_url: settings.donation_url,
-        self_service_claim_enabled: settings.self_service_claim_enabled,
+        donation_url: ledger_settings.donation_url,
+        self_service_claim_enabled: ledger_settings.self_service_claim_enabled,
         claim_ready,
         email_delivery_configured,
         is_guild_member: member.is_guild_member,
         has_supporter_link,
-        code_ttl_minutes: settings.code_ttl_minutes,
+        code_ttl_minutes: ledger_settings.code_ttl_minutes,
         links: rows.into_iter().map(MemberDonorLinkDto::from).collect(),
     }))
 }
@@ -763,7 +794,8 @@ pub async fn request_member_donation_claim(
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid member ID: {msg}")))?
         .get();
 
-    let settings = load_guild_donation_settings(&state, guild_id, &gcfg).await?;
+    // Enforce global self-service claim policy strictly from the Primary Guild ledger row.
+    let settings = load_ledger_donation_settings(&state, ledger_guild_id, guild_id, &gcfg).await?;
 
     if !settings.self_service_claim_enabled {
         return Err(ApiError::new(
@@ -1005,14 +1037,17 @@ pub async fn verify_member_donation_claim(
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid member ID: {msg}")))?
         .get();
 
-    let settings = load_guild_donation_settings(&state, guild_id, &gcfg).await?;
+    let ledger_settings =
+        load_ledger_donation_settings(&state, ledger_guild_id, guild_id, &gcfg).await?;
 
-    if !settings.self_service_claim_enabled {
+    if !ledger_settings.self_service_claim_enabled {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "Self-service Supporter claiming is currently disabled.",
         ));
     }
+
+    let settings = load_guild_donation_settings(&state, guild_id, &gcfg).await?;
 
     let Some(hash_secret) = state.config.valid_donation_hash_secret() else {
         return Err(ApiError::new(
@@ -1358,7 +1393,7 @@ pub async fn get_admin_donation_overview(
     State(state): State<AppState>,
 ) -> Result<Json<AdminDonationOverviewResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (gcfg, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let (gcfg, ledger_guild_id) = require_givebutter_ledger_admin(&state, &admin, guild_id).await?;
     let mut stats = db::donations::get_overview_stats(&state.pool, ledger_guild_id)
         .await
         .map_err(map_donation_error)?;
@@ -1389,8 +1424,17 @@ pub async fn get_admin_donation_settings(
     State(state): State<AppState>,
 ) -> Result<Json<DonationSettingsDto>, ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (gcfg, _) = require_givebutter_eligible(&state, guild_id).await?;
-    let settings = load_guild_donation_settings(&state, guild_id, &gcfg).await?;
+    let (gcfg, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let mut settings = load_guild_donation_settings(&state, guild_id, &gcfg).await?;
+    if guild_id != ledger_guild_id {
+        let ledger_settings =
+            load_ledger_donation_settings(&state, ledger_guild_id, guild_id, &gcfg).await?;
+        settings.donation_url = ledger_settings.donation_url;
+        settings.self_service_claim_enabled = ledger_settings.self_service_claim_enabled;
+        settings.auto_revoke_on_refund = ledger_settings.auto_revoke_on_refund;
+        settings.code_ttl_minutes = ledger_settings.code_ttl_minutes;
+        settings.max_verify_attempts = ledger_settings.max_verify_attempts;
+    }
     Ok(Json(DonationSettingsDto::from(settings)))
 }
 
@@ -1400,7 +1444,8 @@ pub async fn update_admin_donation_settings(
     Json(req): Json<UpdateDonationSettingsRequest>,
 ) -> Result<Json<DonationSettingsDto>, ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (gcfg, _) = require_givebutter_eligible(&state, guild_id).await?;
+    let (gcfg, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let can_edit_shared_policy = gcfg.is_primary || admin.is_bot_owner;
     let supporter_role_id =
         parse_optional_snowflake(req.supporter_role_id.as_deref(), "supporter_role_id")?;
     let alert_channel_id =
@@ -1411,6 +1456,50 @@ pub async fn update_admin_donation_settings(
         .supporter_role_id
         .and_then(from_db_id)
         .map(|nz| nz.get());
+    let prev_alert_channel_id = prev_settings
+        .alert_channel_id
+        .and_then(from_db_id)
+        .map(|nz| nz.get());
+
+    let (
+        effective_donation_url,
+        effective_self_service,
+        effective_auto_revoke,
+        effective_code_ttl,
+        effective_max_attempts,
+    ) = if can_edit_shared_policy {
+        (
+            req.donation_url,
+            req.self_service_claim_enabled,
+            req.auto_revoke_on_refund,
+            req.code_ttl_minutes,
+            req.max_verify_attempts,
+        )
+    } else {
+        let ledger_settings =
+            load_ledger_donation_settings(&state, ledger_guild_id, guild_id, &gcfg).await?;
+        let policy_changed = req.self_service_claim_enabled
+            != ledger_settings.self_service_claim_enabled
+            || req.auto_revoke_on_refund != ledger_settings.auto_revoke_on_refund
+            || req.code_ttl_minutes != ledger_settings.code_ttl_minutes
+            || req.max_verify_attempts != ledger_settings.max_verify_attempts
+            || (!req.donation_url.trim().is_empty()
+                && req.donation_url.trim() != ledger_settings.donation_url.trim());
+        if policy_changed {
+            return Err(ApiError::with_code(
+                StatusCode::FORBIDDEN,
+                "primary_guild_admin_required",
+                "Shared Givebutter claim and refund policies can only be changed on the Primary Server (or by a Bot Owner). Secondary servers may update their local Supporter role, alert channel, and DM preference.",
+            ));
+        }
+        (
+            ledger_settings.donation_url,
+            ledger_settings.self_service_claim_enabled,
+            ledger_settings.auto_revoke_on_refund,
+            ledger_settings.code_ttl_minutes,
+            ledger_settings.max_verify_attempts,
+        )
+    };
 
     let splatted_role_id = gcfg.tomato_splatted_role_id;
 
@@ -1423,50 +1512,38 @@ pub async fn update_admin_donation_settings(
         ));
     }
 
+    if let Some(cid) = alert_channel_id
+        && alert_channel_id != prev_alert_channel_id
+    {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Donation alert channel",
+            AllowedChannelKinds::TextOrNews,
+            false,
+            false,
+        )
+        .await?;
+    }
+
     let mut validated_supporter_role = false;
     if let Some(handle) = state.discord_handle().await
         && let Some(guild) = handle.cache.guild(GuildId::new(guild_id))
+        && let Some(rid) = supporter_role_id
     {
-        if let Some(rid) = supporter_role_id {
-            let bot_id = handle.cache.current_user().id;
-            let Some(role) = guild.roles.get(&RoleId::new(rid)) else {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("Supporter role (`{rid}`) was not found in this Discord server."),
-                ));
-            };
-            if let Err(reason) =
-                validate_supporter_role(&guild, bot_id, role, &gcfg, splatted_role_id)
-            {
-                return Err(ApiError::new(StatusCode::BAD_REQUEST, reason));
-            }
-            validated_supporter_role = true;
+        let bot_id = handle.cache.current_user().id;
+        let Some(role) = guild.roles.get(&RoleId::new(rid)) else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("Supporter role (`{rid}`) was not found in this Discord server."),
+            ));
+        };
+        if let Err(reason) = validate_supporter_role(&guild, bot_id, role, &gcfg, splatted_role_id)
+        {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, reason));
         }
-
-        if let Some(cid) = alert_channel_id {
-            let ch_id = ChannelId::new(cid);
-            let Some(ch) = guild.viewable_channels.get(&ch_id) else {
-                let msg = if guild.obfuscated_channels.contains_key(&ch_id) {
-                    format!(
-                        "The bot cannot view the donation alert channel (`{cid}`). Grant View Channel permission first."
-                    )
-                } else {
-                    format!(
-                        "Donation alert channel (`{cid}`) was not found in this Discord server."
-                    )
-                };
-                return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
-            };
-            if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "Donation alert channel (`#{}`) must be a Text or Announcement channel.",
-                        ch.base.name
-                    ),
-                ));
-            }
-        }
+        validated_supporter_role = true;
     }
 
     if supporter_role_id.is_some()
@@ -1484,14 +1561,14 @@ pub async fn update_admin_donation_settings(
         guild_id,
         &DonationSettingsUpdate {
             enabled: req.enabled,
-            donation_url: req.donation_url,
+            donation_url: effective_donation_url,
             supporter_role_id,
             alert_channel_id,
-            self_service_claim_enabled: req.self_service_claim_enabled,
-            auto_revoke_on_refund: req.auto_revoke_on_refund,
+            self_service_claim_enabled: effective_self_service,
+            auto_revoke_on_refund: effective_auto_revoke,
             send_confirmation_dm: req.send_confirmation_dm,
-            code_ttl_minutes: req.code_ttl_minutes,
-            max_verify_attempts: req.max_verify_attempts,
+            code_ttl_minutes: effective_code_ttl,
+            max_verify_attempts: effective_max_attempts,
         },
     )
     .await
@@ -1521,7 +1598,7 @@ pub async fn list_admin_donor_links(
     Query(query): Query<AdminDonorLinksQuery>,
 ) -> Result<Json<AdminDonorLinksListResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (_, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let (_, ledger_guild_id) = require_givebutter_ledger_admin(&state, &admin, guild_id).await?;
     let page = query.page.unwrap_or(1).clamp(1, 100_000);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let offset = page.saturating_sub(1).saturating_mul(limit);
@@ -1609,7 +1686,7 @@ pub async fn create_admin_donor_link(
     Json(req): Json<CreateAdminDonorLinkRequest>,
 ) -> Result<(StatusCode, Json<AdminDonorLinkMutationResponse>), ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (gcfg, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let (gcfg, ledger_guild_id) = require_givebutter_ledger_admin(&state, &admin, guild_id).await?;
     let Some(hash_secret) = state.config.valid_donation_hash_secret() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1726,7 +1803,7 @@ pub async fn verify_admin_donor_link(
     Path(link_id): Path<i64>,
 ) -> Result<Json<AdminDonorLinkMutationResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (gcfg, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let (gcfg, ledger_guild_id) = require_givebutter_ledger_admin(&state, &admin, guild_id).await?;
     let admin_uid = admin.user_id.parse::<u64>().unwrap_or(0);
 
     let (link, newly_verified) =
@@ -1815,7 +1892,7 @@ pub async fn revoke_admin_donor_link(
     body: Option<Json<RevokeAdminDonorLinkRequest>>,
 ) -> Result<Json<AdminDonorLinkMutationResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (gcfg, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let (gcfg, ledger_guild_id) = require_givebutter_ledger_admin(&state, &admin, guild_id).await?;
     let admin_uid = admin.user_id.parse::<u64>().unwrap_or(0);
     let reason = body.and_then(|Json(b)| b.reason);
 
@@ -1908,7 +1985,7 @@ pub async fn list_admin_donation_webhooks(
     Query(query): Query<DonationsPaginationQuery>,
 ) -> Result<Json<AdminWebhookEventsResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (_, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let (_, ledger_guild_id) = require_givebutter_ledger_admin(&state, &admin, guild_id).await?;
     let page = query.page.unwrap_or(1).clamp(1, 100_000);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let offset = page.saturating_sub(1).saturating_mul(limit);
@@ -1932,7 +2009,7 @@ pub async fn get_admin_donation_reconciliation(
     Query(query): Query<DonationsPaginationQuery>,
 ) -> Result<Json<AdminReconciliationOverviewResponse>, ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (_, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let (_, ledger_guild_id) = require_givebutter_ledger_admin(&state, &admin, guild_id).await?;
     let page = query.page.unwrap_or(1).clamp(1, 100_000);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let offset = page.saturating_sub(1).saturating_mul(limit);
@@ -1962,7 +2039,7 @@ pub async fn run_admin_donation_reconciliation(
     State(state): State<AppState>,
 ) -> Result<Json<DonationReconciliationRunRow>, ApiError> {
     let guild_id = admin.require_guild_id()?;
-    let (_, ledger_guild_id) = require_givebutter_eligible(&state, guild_id).await?;
+    let (_, ledger_guild_id) = require_givebutter_ledger_admin(&state, &admin, guild_id).await?;
     let run = run_donation_reconciliation(&state, ledger_guild_id, "manual")
         .await
         .map_err(|msg| {

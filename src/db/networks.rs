@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
-use crate::serde_snowflake::{self, from_db_id, truncate_chars};
+use crate::serde_snowflake::{self, from_db_id, parse_snowflake, truncate_chars};
 
 /// Return the canonical isolated scope key for a single Discord guild.
 pub fn guild_scope_key(guild_id: u64) -> String {
@@ -86,6 +86,10 @@ pub struct UpdateNetworkInput {
     pub share_tomato_economy: bool,
     pub share_privacy_preferences: bool,
     pub share_givebutter_supporters: bool,
+    /// Optional guild ID (within this network) to receive shared `net:<id>` Tomato balances when
+    /// disabling `share_tomato_economy`. Defaults to the network's primary guild (or lowest active guild).
+    #[serde(default)]
+    pub tomato_destination_guild_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -219,20 +223,241 @@ pub async fn create_network(
     Ok(row)
 }
 
+/// Transactionally move all `processing_restrictions` and `privacy_consents` from `from_scope`
+/// into `to_scope`, preserving the strictest union of active opt-outs/consents without hitting
+/// partial unique index conflicts or leaving stale active rows behind in `from_scope`.
+pub(crate) async fn move_privacy_preferences_between_scopes_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    from_scope: &str,
+    to_scope: &str,
+) -> sqlx::Result<()> {
+    if from_scope == to_scope {
+        return Ok(());
+    }
+
+    sqlx::query(
+        r#"
+        UPDATE processing_restrictions
+        SET scope_key = $2
+        WHERE scope_key = $1
+          AND NOT EXISTS (
+              SELECT 1 FROM processing_restrictions existing
+              WHERE existing.scope_key = $2
+                AND existing.user_id = processing_restrictions.user_id
+                AND existing.restriction_type = processing_restrictions.restriction_type
+                AND existing.lifted_at IS NULL
+                AND processing_restrictions.lifted_at IS NULL
+          )
+        "#,
+    )
+    .bind(from_scope)
+    .bind(to_scope)
+    .execute(&mut **tx)
+    .await?;
+
+    // Remove superseded active duplicates remaining in `from_scope` so lifting an opt-out in
+    // `to_scope` can never resurrect an old `from_scope` row if scopes later separate.
+    sqlx::query("DELETE FROM processing_restrictions WHERE scope_key = $1 AND lifted_at IS NULL")
+        .bind(from_scope)
+        .execute(&mut **tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE privacy_consents
+        SET scope_key = $2
+        WHERE scope_key = $1
+          AND NOT EXISTS (
+              SELECT 1 FROM privacy_consents existing
+              WHERE existing.scope_key = $2
+                AND existing.user_id = privacy_consents.user_id
+                AND existing.consent_type = privacy_consents.consent_type
+                AND existing.revoked_at IS NULL
+                AND privacy_consents.revoked_at IS NULL
+          )
+        "#,
+    )
+    .bind(from_scope)
+    .bind(to_scope)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query("DELETE FROM privacy_consents WHERE scope_key = $1 AND revoked_at IS NULL")
+        .bind(from_scope)
+        .execute(&mut **tx)
+        .await?;
+
+    Ok(())
+}
+
+/// Transactionally copy all active `processing_restrictions` and `privacy_consents` from
+/// `from_scope` into `to_scope` (`ON CONFLICT DO NOTHING`), leaving `from_scope` intact for peers.
+pub(crate) async fn copy_active_privacy_preferences_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    from_scope: &str,
+    to_scope: &str,
+) -> sqlx::Result<()> {
+    if from_scope == to_scope {
+        return Ok(());
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO processing_restrictions (scope_key, user_id, restriction_type, reason, created_at)
+        SELECT $2, user_id, restriction_type, reason, created_at
+        FROM processing_restrictions
+        WHERE scope_key = $1 AND lifted_at IS NULL
+        ON CONFLICT (scope_key, user_id, restriction_type) WHERE lifted_at IS NULL
+        DO NOTHING
+        "#,
+    )
+    .bind(from_scope)
+    .bind(to_scope)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO privacy_consents (scope_key, user_id, consent_type, source, granted_at)
+        SELECT $2, user_id, consent_type, source, granted_at
+        FROM privacy_consents
+        WHERE scope_key = $1 AND revoked_at IS NULL
+        ON CONFLICT (scope_key, user_id, consent_type) WHERE revoked_at IS NULL
+        DO NOTHING
+        "#,
+    )
+    .bind(from_scope)
+    .bind(to_scope)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
+}
+
+/// Remove active privacy rows from a shared network scope once they have been copied back to every
+/// member guild (prevents stale opt-outs from resurrecting if sharing is later re-enabled).
+pub(crate) async fn clear_active_privacy_preferences_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    scope_key: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM processing_restrictions WHERE scope_key = $1 AND lifted_at IS NULL")
+        .bind(scope_key)
+        .execute(&mut **tx)
+        .await?;
+
+    sqlx::query("DELETE FROM privacy_consents WHERE scope_key = $1 AND revoked_at IS NULL")
+        .bind(scope_key)
+        .execute(&mut **tx)
+        .await?;
+
+    Ok(())
+}
+
+/// Resolve destination guild for moving shared `net:<id>` Tomato balances back to a standalone guild.
+fn pick_tomato_destination_guild(
+    ordered_network_guilds: &[u64],
+    explicit_dest: Option<u64>,
+) -> NetworkResult<Option<u64>> {
+    if let Some(dest) = explicit_dest {
+        if !ordered_network_guilds.contains(&dest) {
+            return Err(NetworkError::Validation(
+                "tomato_destination_guild_id must be a guild currently attached to this Community Network."
+                    .to_string(),
+            ));
+        }
+        return Ok(Some(dest));
+    }
+    Ok(ordered_network_guilds.first().copied())
+}
+
 pub async fn update_network(
     pool: &PgPool,
     id: i64,
     input: &UpdateNetworkInput,
 ) -> NetworkResult<CommunityNetworkRow> {
-    let existing = get_network(pool, id)
-        .await?
-        .ok_or_else(|| NetworkError::NotFound("Community Network not found.".to_string()))?;
+    let explicit_dest = match input
+        .tomato_destination_guild_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            parse_snowflake(raw)
+                .map_err(|msg| {
+                    NetworkError::Validation(format!("tomato_destination_guild_id: {msg}"))
+                })?
+                .get(),
+        ),
+        None => None,
+    };
+
+    let mut tx = pool.begin().await?;
+    let existing: CommunityNetworkRow = sqlx::query_as(
+        r#"
+        SELECT
+            id, slug, name, description,
+            share_tomato_economy, share_privacy_preferences, share_givebutter_supporters,
+            created_by, created_at, updated_at
+        FROM community_networks
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| NetworkError::NotFound("Community Network not found.".to_string()))?;
 
     let (name, slug) = validate_name_and_slug(
         &input.name,
         input.slug.as_deref().or(Some(existing.slug.as_str())),
     )?;
     let description = truncate_chars(input.description.trim(), 300);
+
+    let member_rows: Vec<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT guild_id
+        FROM guilds
+        WHERE network_id = $1
+        ORDER BY is_primary DESC, is_active DESC, guild_id ASC
+        FOR UPDATE
+        "#,
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let network_guilds: Vec<u64> = member_rows
+        .into_iter()
+        .filter_map(|(gid,)| from_db_id(gid).map(|nz| nz.get()))
+        .collect();
+
+    let net_scope = network_scope_key(id);
+
+    // Preserve GDPR opt-outs & consents across `share_privacy_preferences` transitions.
+    if !existing.share_privacy_preferences && input.share_privacy_preferences {
+        for &gid in &network_guilds {
+            move_privacy_preferences_between_scopes_in_tx(
+                &mut tx,
+                &guild_scope_key(gid),
+                &net_scope,
+            )
+            .await?;
+        }
+    } else if existing.share_privacy_preferences && !input.share_privacy_preferences {
+        for &gid in &network_guilds {
+            copy_active_privacy_preferences_in_tx(&mut tx, &net_scope, &guild_scope_key(gid))
+                .await?;
+        }
+        clear_active_privacy_preferences_in_tx(&mut tx, &net_scope).await?;
+    }
+
+    // Move shared Tomato economy into a destination guild when turning off `share_tomato_economy`.
+    if existing.share_tomato_economy
+        && !input.share_tomato_economy
+        && let Some(dest_gid) = pick_tomato_destination_guild(&network_guilds, explicit_dest)?
+    {
+        merge_tomato_scopes_in_tx(&mut tx, &net_scope, &guild_scope_key(dest_gid)).await?;
+    }
 
     let row: CommunityNetworkRow = sqlx::query_as(
         r#"
@@ -258,17 +483,87 @@ pub async fn update_network(
     .bind(input.share_tomato_economy)
     .bind(input.share_privacy_preferences)
     .bind(input.share_givebutter_supporters)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(row)
 }
 
 pub async fn delete_network(pool: &PgPool, id: i64) -> NetworkResult<bool> {
+    delete_network_with_tomato_destination(pool, id, None).await
+}
+
+/// Delete a Community Network transactionally:
+/// - Copies active `net:<id>` privacy opt-outs & consents back to every attached guild before detaching.
+/// - Moves shared `net:<id>` Tomato balances & inventories into `tomato_destination_guild_id`
+///   (defaulting to the network's primary guild, else the lowest active attached guild).
+pub async fn delete_network_with_tomato_destination(
+    pool: &PgPool,
+    id: i64,
+    tomato_destination_guild_id: Option<u64>,
+) -> NetworkResult<bool> {
+    let mut tx = pool.begin().await?;
+    let existing: Option<CommunityNetworkRow> = sqlx::query_as(
+        r#"
+        SELECT
+            id, slug, name, description,
+            share_tomato_economy, share_privacy_preferences, share_givebutter_supporters,
+            created_by, created_at, updated_at
+        FROM community_networks
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(existing) = existing else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+
+    let member_rows: Vec<(i64,)> = sqlx::query_as(
+        r#"
+        SELECT guild_id
+        FROM guilds
+        WHERE network_id = $1
+        ORDER BY is_primary DESC, is_active DESC, guild_id ASC
+        FOR UPDATE
+        "#,
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let network_guilds: Vec<u64> = member_rows
+        .into_iter()
+        .filter_map(|(gid,)| from_db_id(gid).map(|nz| nz.get()))
+        .collect();
+
+    let net_scope = network_scope_key(id);
+
+    if existing.share_privacy_preferences {
+        for &gid in &network_guilds {
+            copy_active_privacy_preferences_in_tx(&mut tx, &net_scope, &guild_scope_key(gid))
+                .await?;
+        }
+        clear_active_privacy_preferences_in_tx(&mut tx, &net_scope).await?;
+    }
+
+    if existing.share_tomato_economy
+        && let Some(dest_gid) =
+            pick_tomato_destination_guild(&network_guilds, tomato_destination_guild_id)?
+    {
+        merge_tomato_scopes_in_tx(&mut tx, &net_scope, &guild_scope_key(dest_gid)).await?;
+    }
+
     let res = sqlx::query("DELETE FROM community_networks WHERE id = $1")
         .bind(id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 
@@ -326,17 +621,40 @@ pub async fn resolve_privacy_scope_key(pool: &PgPool, guild_id: u64) -> sqlx::Re
     }
 }
 
-/// Merge a standalone guild's Tomato economy (`guild:<gid>`) into a target Community Network
-/// (`net:<network_id>`), preserving existing rows in both scopes cleanly when an owner chooses
-/// to fold an existing server's balances into a network.
-pub async fn merge_guild_tomato_into_network(
-    pool: &PgPool,
+/// Resolve the active Tomato Game scope key inside an existing transaction.
+pub(crate) async fn resolve_tomato_scope_key_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
     guild_id: u64,
-    network_id: i64,
+) -> sqlx::Result<String> {
+    let row: Option<(Option<i64>, Option<bool>)> = sqlx::query_as(
+        r#"
+        SELECT g.network_id, n.share_tomato_economy
+        FROM guilds g
+        LEFT JOIN community_networks n ON n.id = g.network_id
+        WHERE g.guild_id = $1
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    match row {
+        Some((Some(net_id), Some(true))) => Ok(network_scope_key(net_id)),
+        _ => Ok(guild_scope_key(guild_id)),
+    }
+}
+
+/// Atomically merge all `tomato_stats` and `tomato_inventory` rows from `src_scope` into
+/// `dst_scope` inside an existing transaction, preserving `opted_out`, `basil_only`,
+/// `last_daily_claim`, `daily_streak`, `lootbox_pity`, and `next_milestone`, then removing `src_scope`.
+pub(crate) async fn merge_tomato_scopes_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    src_scope: &str,
+    dst_scope: &str,
 ) -> sqlx::Result<u64> {
-    let src = guild_scope_key(guild_id);
-    let dst = network_scope_key(network_id);
-    let mut tx = pool.begin().await?;
+    if src_scope == dst_scope {
+        return Ok(0);
+    }
 
     let stats_res = sqlx::query(
         r#"
@@ -366,8 +684,16 @@ pub async fn merge_guild_tomato_into_network(
             times_hit = tomato_stats.times_hit + EXCLUDED.times_hit,
             claimed_starter = tomato_stats.claimed_starter OR EXCLUDED.claimed_starter,
             coins = LEAST(tomato_stats.coins + EXCLUDED.coins, 10000000),
+            last_daily_claim = CASE
+                WHEN tomato_stats.last_daily_claim IS NULL THEN EXCLUDED.last_daily_claim
+                WHEN EXCLUDED.last_daily_claim IS NULL THEN tomato_stats.last_daily_claim
+                ELSE GREATEST(tomato_stats.last_daily_claim, EXCLUDED.last_daily_claim)
+            END,
             message_count = tomato_stats.message_count + EXCLUDED.message_count,
+            next_milestone = GREATEST(tomato_stats.next_milestone, EXCLUDED.next_milestone),
+            daily_streak = GREATEST(tomato_stats.daily_streak, EXCLUDED.daily_streak),
             best_daily_streak = GREATEST(tomato_stats.best_daily_streak, EXCLUDED.best_daily_streak),
+            lootbox_pity = GREATEST(tomato_stats.lootbox_pity, EXCLUDED.lootbox_pity),
             best_hit_streak = GREATEST(tomato_stats.best_hit_streak, EXCLUDED.best_hit_streak),
             best_dodge_streak = GREATEST(tomato_stats.best_dodge_streak, EXCLUDED.best_dodge_streak),
             perfect_catches = tomato_stats.perfect_catches + EXCLUDED.perfect_catches,
@@ -378,6 +704,11 @@ pub async fn merge_guild_tomato_into_network(
             END,
             duels_won = tomato_stats.duels_won + EXCLUDED.duels_won,
             duels_lost = tomato_stats.duels_lost + EXCLUDED.duels_lost,
+            opted_out = tomato_stats.opted_out OR EXCLUDED.opted_out,
+            basil_only = CASE
+                WHEN (tomato_stats.opted_out OR EXCLUDED.opted_out) THEN FALSE
+                ELSE (tomato_stats.basil_only OR EXCLUDED.basil_only)
+            END,
             basil_given = tomato_stats.basil_given + EXCLUDED.basil_given,
             basil_received = tomato_stats.basil_received + EXCLUDED.basil_received,
             basil_buff_charges = LEAST(tomato_stats.basil_buff_charges + EXCLUDED.basil_buff_charges, 3),
@@ -385,9 +716,9 @@ pub async fn merge_guild_tomato_into_network(
             updated_at = utc_now_iso()
         "#,
     )
-    .bind(&src)
-    .bind(&dst)
-    .execute(&mut *tx)
+    .bind(src_scope)
+    .bind(dst_scope)
+    .execute(&mut **tx)
     .await?;
 
     sqlx::query(
@@ -400,20 +731,50 @@ pub async fn merge_guild_tomato_into_network(
             quantity = LEAST(tomato_inventory.quantity + EXCLUDED.quantity, 10000)
         "#,
     )
-    .bind(&src)
-    .bind(&dst)
-    .execute(&mut *tx)
+    .bind(src_scope)
+    .bind(dst_scope)
+    .execute(&mut **tx)
     .await?;
 
     sqlx::query("DELETE FROM tomato_inventory WHERE scope_key = $1")
-        .bind(&src)
-        .execute(&mut *tx)
+        .bind(src_scope)
+        .execute(&mut **tx)
         .await?;
     sqlx::query("DELETE FROM tomato_stats WHERE scope_key = $1")
-        .bind(&src)
-        .execute(&mut *tx)
+        .bind(src_scope)
+        .execute(&mut **tx)
         .await?;
 
-    tx.commit().await?;
     Ok(stats_res.rows_affected())
+}
+
+/// Merge a standalone guild's Tomato economy (`guild:<gid>`) into a target Community Network
+/// (`net:<network_id>`), preserving existing rows in both scopes cleanly when an owner chooses
+/// to fold an existing server's balances into a network.
+pub async fn merge_guild_tomato_into_network(
+    pool: &PgPool,
+    guild_id: u64,
+    network_id: i64,
+) -> sqlx::Result<u64> {
+    let src = guild_scope_key(guild_id);
+    let dst = network_scope_key(network_id);
+    let mut tx = pool.begin().await?;
+    let merged = merge_tomato_scopes_in_tx(&mut tx, &src, &dst).await?;
+    tx.commit().await?;
+    Ok(merged)
+}
+
+/// Move a Community Network's shared Tomato economy (`net:<network_id>`) into a standalone guild
+/// (`guild:<dest_guild_id>`), preserving `opted_out`, `basil_only`, `last_daily_claim`, and `lootbox_pity`.
+pub async fn move_network_tomato_to_guild(
+    pool: &PgPool,
+    network_id: i64,
+    dest_guild_id: u64,
+) -> sqlx::Result<u64> {
+    let src = network_scope_key(network_id);
+    let dst = guild_scope_key(dest_guild_id);
+    let mut tx = pool.begin().await?;
+    let moved = merge_tomato_scopes_in_tx(&mut tx, &src, &dst).await?;
+    tx.commit().await?;
+    Ok(moved)
 }

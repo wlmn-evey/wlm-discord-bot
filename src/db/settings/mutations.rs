@@ -16,8 +16,8 @@ pub async fn set_tomato_splatted_role_id(
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
-        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
-        VALUES ($1, TRUE, utc_now_iso())
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
         ON CONFLICT (guild_id) DO NOTHING
         "#,
     )
@@ -48,6 +48,11 @@ pub async fn set_tomato_splatted_role_id(
         r#"
         UPDATE guild_settings
         SET tomato_splatted_role_id = $1,
+            tomato_splatted_role_enabled = CASE
+                WHEN $1 IS NOT NULL THEN TRUE
+                WHEN $4 THEN FALSE
+                ELSE tomato_splatted_role_enabled
+            END,
             cleared_fields = $2,
             updated_at = utc_now_iso()
         WHERE guild_id = $3
@@ -56,6 +61,7 @@ pub async fn set_tomato_splatted_role_id(
     .bind(role_id.map(|id| id as i64))
     .bind(&cleared_json)
     .bind(guild_id as i64)
+    .bind(mark_cleared)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -72,8 +78,8 @@ pub async fn update_level_up_settings(
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
-        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
-        VALUES ($1, TRUE, utc_now_iso())
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
         ON CONFLICT (guild_id) DO NOTHING
         "#,
     )
@@ -135,8 +141,8 @@ pub async fn update_sam_digest_settings(
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
-        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
-        VALUES ($1, TRUE, utc_now_iso())
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
         ON CONFLICT (guild_id) DO NOTHING
         "#,
     )
@@ -254,8 +260,8 @@ async fn mutate_exclusion_columns(
 
     sqlx::query(
         r#"
-        INSERT INTO guild_settings (guild_id, level_up_announcements, updated_at)
-        VALUES ($1, TRUE, utc_now_iso())
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
         ON CONFLICT (guild_id) DO NOTHING
         "#,
     )
@@ -307,4 +313,69 @@ async fn mutate_exclusion_columns(
         channels: channels.into_iter().collect(),
         categories: categories.into_iter().collect(),
     })
+}
+
+/// Atomically persist or clear a guild's customized Discord bot server nickname
+/// without disturbing any other settings columns.
+pub async fn set_bot_nickname(
+    pool: &PgPool,
+    guild_id: u64,
+    nickname: Option<&str>,
+) -> sqlx::Result<()> {
+    let clean_nick = nickname.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"
+        INSERT INTO guild_settings (guild_id, updated_at)
+        VALUES ($1, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("SELECT guild_id FROM guild_settings WHERE guild_id = $1 FOR UPDATE")
+        .bind(guild_id as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE guild_settings
+        SET bot_nickname = $1,
+            updated_at = utc_now_iso()
+        WHERE guild_id = $2
+        "#,
+    )
+    .bind(clean_nick)
+    .bind(guild_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Fetch all non-empty customized per-guild bot nicknames keyed by `guild_id`.
+pub async fn list_bot_nicknames(
+    pool: &PgPool,
+) -> sqlx::Result<std::collections::HashMap<u64, String>> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT guild_id, bot_nickname FROM guild_settings WHERE bot_nickname IS NOT NULL AND TRIM(bot_nickname) <> ''",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = std::collections::HashMap::with_capacity(rows.len());
+    for (raw_gid, nick) in rows {
+        if let Some(nz) = crate::serde_snowflake::from_db_id(raw_gid) {
+            let trimmed = nick.trim();
+            if !trimmed.is_empty() {
+                out.insert(nz.get(), trimmed.to_string());
+            }
+        }
+    }
+    Ok(out)
 }

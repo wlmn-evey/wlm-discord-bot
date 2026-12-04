@@ -5,7 +5,6 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use chrono::Utc;
-use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -20,7 +19,7 @@ use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
 
 use super::entities::{ResolvedEntities, resolve_guild_entities};
-use super::internal_db_error;
+use super::{AllowedChannelKinds, internal_db_error, validate_guild_channel_strict};
 
 fn map_goose_error(ctx: &str, err: GooseError) -> ApiError {
     match err {
@@ -404,6 +403,27 @@ pub async fn update_goose_settings_api(
         }
     };
 
+    if let Some(Some(cid)) = parsed_channel {
+        let prev_cid = db::goose::get_settings(&state.pool, gid)
+            .await
+            .map_err(|e| map_goose_error("get_goose_settings", e))?
+            .channel_id
+            .and_then(from_db_id)
+            .map(|n| n.get());
+        if prev_cid != Some(cid) {
+            validate_guild_channel_strict(
+                &state,
+                gid,
+                cid,
+                "Goose event channel",
+                AllowedChannelKinds::TextOrNews,
+                false,
+                false,
+            )
+            .await?;
+        }
+    }
+
     let patch = UpdateGooseSettings {
         enabled: payload.enabled,
         channel_id: parsed_channel,
@@ -472,57 +492,38 @@ pub async fn force_spawn_goose_api(
                 )
             })?;
             let target_cid = nz.get();
-            let Some(handle) = state.discord_handle().await else {
-                return Err(ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Discord bot is currently offline; cannot validate target channel.",
-                ));
-            };
-            let bot_id = handle.cache.current_user().id;
-            let validated: Result<(), ApiError> = handle
-                .cache
-                .guild(serenity::GuildId::new(gid))
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Server channel cache is not ready yet. Try again in a moment.",
-                    )
-                })
-                .and_then(|g| {
-                    let Some(ch) = g.viewable_channels.get(&serenity::ChannelId::new(target_cid))
-                    else {
-                        return Err(ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            "Selected channel does not belong to this server or is not viewable by the bot.",
-                        ));
-                    };
-                    if !matches!(
-                        ch.base.kind,
-                        serenity::ChannelType::Text | serenity::ChannelType::News
-                    ) {
-                        return Err(ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            "Target channel must be a text or announcement channel.",
-                        ));
-                    }
-                    let can_send = g.members.get(&bot_id).is_some_and(|bot_member| {
-                        g.user_permissions_in(ch, bot_member).contains(
-                            serenity::Permissions::VIEW_CHANNEL
-                                | serenity::Permissions::SEND_MESSAGES,
-                        )
-                    });
-                    if !can_send {
-                        return Err(ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            "The bot does not have View Channel & Send Messages permissions in that channel.",
-                        ));
-                    }
-                    Ok(())
-                });
-            validated?;
+            validate_guild_channel_strict(
+                &state,
+                gid,
+                target_cid,
+                "Goose target channel",
+                AllowedChannelKinds::TextOrNews,
+                true,
+                true,
+            )
+            .await?;
             Some(target_cid)
         }
-        _ => None,
+        _ => {
+            // Defense in depth: also verify the configured default channel belongs to this guild
+            // before spawning into it (in production or when Discord is connected).
+            let settings = db::goose::get_settings(&state.pool, gid)
+                .await
+                .map_err(|e| map_goose_error("get_goose_settings", e))?;
+            if let Some(saved_cid) = settings.channel_id.and_then(from_db_id).map(|n| n.get()) {
+                validate_guild_channel_strict(
+                    &state,
+                    gid,
+                    saved_cid,
+                    "Goose default channel",
+                    AllowedChannelKinds::TextOrNews,
+                    true,
+                    false,
+                )
+                .await?;
+            }
+            None
+        }
     };
 
     let staff_uid = staff.user_id.parse::<u64>().unwrap_or(0);

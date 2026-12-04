@@ -352,6 +352,9 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
     let gcfg = state.guild_config(gid).await;
+    if !gcfg.tomato_chat_drops_enabled {
+        return;
+    }
     if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
         return;
     }

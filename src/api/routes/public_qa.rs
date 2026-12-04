@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -11,10 +12,12 @@ use serde::{Deserialize, Serialize};
 use serenity::model::id::GuildId;
 
 use crate::api::auth::{ApiError, OptionalPublicQaActor, PublicQaActor, RequiredGuild};
+use crate::api::{OptionalConnectInfo, extract_client_rate_limit_key};
 use crate::bot::qa::{
     notify_author_answer_accepted, post_answer_mod_alert, post_question_mod_alert,
     resolve_public_author_label, sync_question_forum_post, sync_question_forum_post_debounced,
 };
+use crate::config::AppConfig;
 use crate::db::qa::{
     self, PublicQuestionSort, QaAnswerRow, QaCategoryRow, QaError, QaQuestionRow, QaSettingsRow,
     QaTagRow, QuestionFilter, VoteTarget,
@@ -108,6 +111,8 @@ fn should_increment_public_view(
     question_id: i64,
     viewer_id: Option<u64>,
     headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    config: &AppConfig,
 ) -> bool {
     let map = PUBLIC_QA_VIEW_DEBOUNCE.get_or_init(DashMap::new);
     let now = Instant::now();
@@ -123,16 +128,10 @@ fn should_increment_public_view(
     let viewer_key = if let Some(uid) = viewer_id {
         format!("u:{uid}")
     } else {
-        // Coalesce repeated anonymous hits per question (using IP/UA bucket when present, else global
-        // per-question anonymous bucket so unauthenticated GET floods cannot hammer PostgreSQL).
-        let raw_ip = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next_back())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-            .unwrap_or("anon");
-        format!("a:{raw_ip}")
+        // Key anonymous hits using TRUSTED_PROXY_IPS-verified client IP (never trust raw XFF
+        // from untrusted peers, preventing header-spoofing view inflation / DB write amplification).
+        let ip_bucket = extract_client_rate_limit_key(headers, peer_addr, config);
+        format!("a:{ip_bucket}")
     };
 
     let key = (guild_id, question_id, viewer_key);
@@ -149,7 +148,7 @@ fn with_public_cache_headers<T: Serialize>(body: T, cacheable: bool) -> Response
     let mut resp = Json(body).into_response();
     resp.headers_mut().insert(
         header::VARY,
-        HeaderValue::from_static("Cookie, Authorization"),
+        HeaderValue::from_static("Cookie, Authorization, X-WLM-Guild-Id"),
     );
     if cacheable {
         resp.headers_mut().insert(
@@ -712,6 +711,7 @@ pub async fn list_public_qa_questions(
 pub async fn get_public_qa_question_detail(
     RequiredGuild(guild_id): RequiredGuild,
     OptionalPublicQaActor(actor): OptionalPublicQaActor,
+    OptionalConnectInfo(peer_addr): OptionalConnectInfo,
     State(state): State<AppState>,
     Path(question_id): Path<i64>,
     Query(query): Query<PublicQaDetailQuery>,
@@ -741,7 +741,14 @@ pub async fn get_public_qa_question_detail(
 
     let viewer_id_for_view = actor.as_ref().map(|a| a.user_id);
     if query.count_view.unwrap_or(true)
-        && should_increment_public_view(guild_id, question_id, viewer_id_for_view, &headers)
+        && should_increment_public_view(
+            guild_id,
+            question_id,
+            viewer_id_for_view,
+            &headers,
+            peer_addr,
+            &state.config,
+        )
         && qa::increment_view_count_if_approved(&state.pool, guild_id, question_id)
             .await
             .unwrap_or(false)

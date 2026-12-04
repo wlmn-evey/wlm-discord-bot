@@ -37,29 +37,36 @@ fn is_valid_http_link(raw: &str) -> bool {
 }
 
 /// Support WLMN on Givebutter and optionally claim your Discord Supporter role
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
 
     let state = ctx.data();
-    let guild_id = match ctx.guild_id() {
-        Some(g) => g.get(),
-        None => state.primary_guild_id().await.unwrap_or(0),
-    };
-    if guild_id == 0 {
-        let card = container(
-            Color::GOLD,
-            vec![
-                text("## 💛 Donations Unavailable"),
-                divider(),
-                text(
-                    "Givebutter donations aren't configured for this server yet. Please run `/donate` inside a server with donations enabled.",
-                ),
-            ],
-        );
+    let Some(guild_id) = ctx.guild_id().map(|g| g.get()) else {
+        let mut children = vec![
+            text("## 💛 Run Inside a Server or Use the Web Portal"),
+            divider(),
+            text(
+                "Please run `/donate` inside the server whose Supporter perks you want to view or re-sync.\n\n\
+                 You can also donate or manage your Supporter role anytime on the web portal.",
+            ),
+        ];
+        if let Some(claim_base) = state
+            .config
+            .resolved_public_donate_claim_url()
+            .filter(|u| is_valid_http_link(u))
+        {
+            children.push(divider());
+            children.push(button_row(vec![
+                CreateButton::new_link(claim_base)
+                    .label("Open Donation Portal")
+                    .emoji(unicode_emoji("💛")),
+            ]));
+        }
+        let card = container(Color::GOLD, children);
         send_v2_deferred(ctx, vec![card], CreateAllowedMentions::new()).await?;
         return Ok(());
-    }
+    };
 
     let gcfg = state.guild_config(guild_id).await;
     if !gcfg.share_givebutter_supporters {
@@ -98,6 +105,21 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
     });
 
     let primary_guild_id = state.primary_guild_id().await;
+    let ledger_guild_id = primary_guild_id.unwrap_or(guild_id);
+    // Authoritative shared donation policy (URL, self-service claim toggle, code TTL) always comes
+    // from the Primary Guild row, while Supporter role & confirmation DM stay local to this guild.
+    let policy_settings = if ledger_guild_id == guild_id {
+        settings.clone()
+    } else {
+        db::donations::get_settings(
+            &state.pool,
+            ledger_guild_id,
+            &state.config.givebutter_donation_url,
+            state.config.supporter_role_id,
+        )
+        .await
+        .unwrap_or_else(|_| settings.clone())
+    };
     let mut existing_links =
         db::donations::list_links_for_member(&state.pool, guild_id, ctx.author().id.get())
             .await
@@ -117,13 +139,13 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
         .find(|l| l.status == "verified")
         .cloned();
 
-    let safe_donation_url = if is_valid_http_link(&settings.donation_url) {
-        settings.donation_url.trim().to_string()
+    let safe_donation_url = if is_valid_http_link(&policy_settings.donation_url) {
+        policy_settings.donation_url.trim().to_string()
     } else {
         db::donations::DEFAULT_DONATION_URL.to_string()
     };
 
-    let claim_url = if settings.self_service_claim_enabled {
+    let claim_url = if policy_settings.self_service_claim_enabled {
         state
             .config
             .resolved_public_donate_claim_url()
@@ -200,7 +222,7 @@ pub async fn donate(ctx: BotContext<'_>) -> Result<(), BotError> {
                      3. Enter the **exact email address** you used on Givebutter — we'll email you a **6-digit verification code** (valid for {} minutes).\n\
                      4. Enter your 6-digit code to apply your Supporter role automatically!\n\n\
                      -# 🔒 Privacy first: we never save your plaintext email — only an irreversible cryptographic hash. Need help? Open `/ask-a-mod open`.",
-                    settings.code_ttl_minutes
+                    policy_settings.code_ttl_minutes
                 )
             } else {
                 format!(

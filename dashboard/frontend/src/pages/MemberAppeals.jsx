@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   CheckCircleIcon,
@@ -42,6 +42,8 @@ export default function MemberAppeals() {
   const [selectedCase, setSelectedCase] = useState(null);
   const [reason, setReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef(null);
 
   const handleSelectGuild = useCallback(
     (gid, _guild, opts = {}) => {
@@ -50,6 +52,8 @@ export default function MemberAppeals() {
       else next.delete('guild_id');
       setSearchParams(next, { replace: Boolean(opts.replace) });
       setSelectedCase(null);
+      setReason('');
+      setError(null);
     },
     [searchParams, setSearchParams]
   );
@@ -76,38 +80,65 @@ export default function MemberAppeals() {
   }, []);
 
   const loadAll = useCallback(async ({ silent = false } = {}) => {
+    const seq = ++requestSeqRef.current;
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     if (!silent) {
       setLoading(true);
       setError(null);
     }
+
+    let meResolved = false;
     try {
       const me = await apiFetch('/api/member/me', {
         suppressUnauthorized: true,
-        guildId: selectedGuildId,
+        signal: controller.signal,
       });
+      if (seq !== requestSeqRef.current) return;
+      meResolved = true;
       setMember(me);
+
       const res = await apiFetch('/api/member/appeals', {
         suppressUnauthorized: true,
         guildId: selectedGuildId,
+        signal: controller.signal,
       });
+      if (seq !== requestSeqRef.current) return;
       setData(res);
       setError(null);
     } catch (err) {
-      if (err.status === 401 || err.status === 403) {
+      if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
+      if (err.status === 401 || (!meResolved && err.status === 403)) {
         resetSessionState();
+      } else if (err.status === 403) {
+        setData(null);
+        setSelectedCase(null);
+        setReason('');
+        const msg = err.message || 'You do not have access to moderation appeals on this server.';
+        if (!silent) setError(msg);
+        else toast.error(msg);
       } else if (!silent) {
         setError(err.message || 'Could not load your moderation appeals right now.');
       } else {
         toast.error(err.message || 'Could not refresh your moderation appeals.');
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && seq === requestSeqRef.current) setLoading(false);
     }
   }, [selectedGuildId, resetSessionState, toast]);
 
   useEffect(() => {
     document.title = 'Moderation Appeals · WLM Community';
     loadAll();
+    return () => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+      }
+    };
   }, [loadAll]);
 
   const handleSubmit = async (e) => {
@@ -180,6 +211,7 @@ export default function MemberAppeals() {
           enabled={Boolean(member)}
           selectedGuildId={selectedGuildId}
           onSelectGuild={handleSelectGuild}
+          allowExternalSelection
         />
 
         <div className="bg-gray-800 border border-gray-700 rounded-2xl p-6 sm:p-8 shadow-xl space-y-6">

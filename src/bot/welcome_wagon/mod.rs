@@ -76,35 +76,6 @@ pub fn member_has_welcome_wagon_permission_with_config(
         .is_some_and(|role_id| member.roles.contains(&RoleId::new(role_id)))
 }
 
-/// Check whether an explicit live `Member` holds Welcome Wagon, Administrator, or Bot Owner access.
-/// Uses the cached per-guild configuration when warm (never leaking `.env` IDs into other guilds).
-pub fn member_has_welcome_wagon_permission(
-    cache: &serenity::Cache,
-    guild_id: GuildId,
-    member: &Member,
-    state: &AppState,
-) -> bool {
-    if state.config.bot_owner_ids.contains(&member.user.id.get()) {
-        return true;
-    }
-    let is_admin = cache
-        .guild(guild_id)
-        .map(|g| g.owner_id == member.user.id || g.member_permissions(member).administrator())
-        .unwrap_or(false);
-    if is_admin {
-        return true;
-    }
-    let gid = guild_id.get();
-    let role_id = if let Some(entry) = state.guild_config_cache.get(&gid) {
-        entry.1.welcome_wagon_role_id
-    } else if state.config.guild_id == Some(gid) {
-        state.config.welcome_wagon_role_id
-    } else {
-        None
-    };
-    role_id.is_some_and(|rid| member.roles.contains(&RoleId::new(rid)))
-}
-
 pub async fn has_welcome_wagon_permission(ctx: BotContext<'_>) -> bool {
     if ctx
         .data()

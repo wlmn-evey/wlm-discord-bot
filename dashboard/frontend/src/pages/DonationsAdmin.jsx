@@ -6,6 +6,7 @@ import {
   CheckBadgeIcon,
   ClipboardDocumentIcon,
   Cog6ToothIcon,
+  GlobeAltIcon,
   HeartIcon,
   LinkIcon,
   MagnifyingGlassIcon,
@@ -14,11 +15,12 @@ import {
   XCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, withGuildQuery } from '../api';
+import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useDossier } from '../context/DossierContext';
 import { useToast } from '../context/ToastContext';
-import { formatNumber } from '../utils/format';
+import { formatNumber, safeHttpsUrl } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
@@ -115,12 +117,16 @@ function StatusPill({ ok, okLabel, warnLabel }) {
 
 export default function DonationsAdmin() {
   const toast = useToast();
-  const { channels, roles } = useGuildMetadata();
+  const { activeGuild, connectedGuilds, primaryGuildId, isBotOwner } = useGuilds();
+  const { channels, roles, guildId, botConnected } = useGuildMetadata();
   const { openDossier } = useDossier();
 
-  const [tab, setTab] = useState('links'); // 'links' | 'sync' | 'settings'
+  const initialSecondaryOnly = Boolean(activeGuild && !activeGuild.is_primary && !isBotOwner);
+  const [ledgerRestricted, setLedgerRestricted] = useState(initialSecondaryOnly);
+  const [tab, setTab] = useState(initialSecondaryOnly ? 'settings' : 'links'); // 'links' | 'sync' | 'settings'
   const [overview, setOverview] = useState(null);
   const [loadingOverview, setLoadingOverview] = useState(true);
+  const [settingsError, setSettingsError] = useState(null);
 
   // Links tab state
   const [statusFilter, setStatusFilter] = useState('all');
@@ -128,7 +134,7 @@ export default function DonationsAdmin() {
   const [searchApplied, setSearchApplied] = useState('');
   const [linksPage, setLinksPage] = useState(1);
   const [linksData, setLinksData] = useState({ links: [], total: 0 });
-  const [loadingLinks, setLoadingLinks] = useState(true);
+  const [loadingLinks, setLoadingLinks] = useState(!initialSecondaryOnly);
 
   // Create link modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -158,6 +164,7 @@ export default function DonationsAdmin() {
 
   // Settings tab state
   const [settingsForm, setSettingsForm] = useState({
+    enabled: true,
     donation_url: 'https://givebutter.com/wlmn',
     supporter_role_id: '',
     alert_channel_id: '',
@@ -169,32 +176,61 @@ export default function DonationsAdmin() {
   });
   const [savingSettings, setSavingSettings] = useState(false);
 
+  const applySettingsDto = useCallback((cfg) => {
+    setSettingsForm({
+      enabled: Boolean(cfg.enabled),
+      donation_url: cfg.donation_url || 'https://givebutter.com/wlmn',
+      supporter_role_id: cfg.supporter_role_id || '',
+      alert_channel_id: cfg.alert_channel_id || '',
+      self_service_claim_enabled: Boolean(cfg.self_service_claim_enabled),
+      auto_revoke_on_refund: Boolean(cfg.auto_revoke_on_refund),
+      send_confirmation_dm: Boolean(cfg.send_confirmation_dm),
+      code_ttl_minutes: Number(cfg.code_ttl_minutes) || 15,
+      max_verify_attempts: Number(cfg.max_verify_attempts) || 5,
+    });
+  }, []);
+
   const loadOverview = useCallback(async () => {
     setLoadingOverview(true);
+    setSettingsError(null);
+    const knownSecondaryOnly = Boolean(activeGuild && !activeGuild.is_primary && !isBotOwner);
     try {
-      const [ov, cfg] = await Promise.all([
-        apiFetch('/api/admin/donations/overview'),
-        apiFetch('/api/admin/donations/settings'),
-      ]);
-      setOverview(ov);
-      setSettingsForm({
-        donation_url: cfg.donation_url || 'https://givebutter.com/wlmn',
-        supporter_role_id: cfg.supporter_role_id || '',
-        alert_channel_id: cfg.alert_channel_id || '',
-        self_service_claim_enabled: Boolean(cfg.self_service_claim_enabled),
-        auto_revoke_on_refund: Boolean(cfg.auto_revoke_on_refund),
-        send_confirmation_dm: Boolean(cfg.send_confirmation_dm),
-        code_ttl_minutes: Number(cfg.code_ttl_minutes) || 15,
-        max_verify_attempts: Number(cfg.max_verify_attempts) || 5,
-      });
+      const cfg = await apiFetch('/api/admin/donations/settings');
+      applySettingsDto(cfg);
+
+      if (knownSecondaryOnly) {
+        setOverview(null);
+        setLedgerRestricted(true);
+        setTab('settings');
+        return;
+      }
+
+      try {
+        const ov = await apiFetch('/api/admin/donations/overview');
+        setOverview(ov);
+        setLedgerRestricted(false);
+      } catch (ovErr) {
+        if (ovErr.status === 403 && ovErr.code === 'primary_guild_admin_required') {
+          setOverview(null);
+          setLedgerRestricted(true);
+          setTab('settings');
+        } else {
+          throw ovErr;
+        }
+      }
     } catch (err) {
+      setSettingsError(err.message || 'Could not load donation settings right now.');
       toast.error(err.message || 'Could not load donation overview.');
     } finally {
       setLoadingOverview(false);
     }
-  }, [toast]);
+  }, [activeGuild, isBotOwner, applySettingsDto, toast]);
 
   const loadLinks = useCallback(async () => {
+    if (ledgerRestricted) {
+      setLoadingLinks(false);
+      return;
+    }
     setLoadingLinks(true);
     try {
       const params = new URLSearchParams({
@@ -211,13 +247,22 @@ export default function DonationsAdmin() {
       }
       setLinksData(res);
     } catch (err) {
-      toast.error(err.message || 'Could not load donor links.');
+      if (err.status === 403 && err.code === 'primary_guild_admin_required') {
+        setLedgerRestricted(true);
+        setTab('settings');
+      } else {
+        toast.error(err.message || 'Could not load donor links.');
+      }
     } finally {
       setLoadingLinks(false);
     }
-  }, [linksPage, statusFilter, searchApplied, toast]);
+  }, [ledgerRestricted, linksPage, statusFilter, searchApplied, toast]);
 
   const loadSyncData = useCallback(async () => {
+    if (ledgerRestricted) {
+      setLoadingSync(false);
+      return;
+    }
     setLoadingSync(true);
     try {
       const [wh, rec] = await Promise.all([
@@ -227,25 +272,32 @@ export default function DonationsAdmin() {
       setWebhooksData(wh);
       setReconcileData(rec);
     } catch (err) {
-      toast.error(err.message || 'Could not load sync & webhook history.');
+      if (err.status === 403 && err.code === 'primary_guild_admin_required') {
+        setLedgerRestricted(true);
+        setTab('settings');
+      } else {
+        toast.error(err.message || 'Could not load sync & webhook history.');
+      }
     } finally {
       setLoadingSync(false);
     }
-  }, [webhooksPage, recordsPage, toast]);
+  }, [ledgerRestricted, webhooksPage, recordsPage, toast]);
 
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
 
   useEffect(() => {
-    loadLinks();
-  }, [loadLinks]);
+    if (!ledgerRestricted) {
+      loadLinks();
+    }
+  }, [ledgerRestricted, loadLinks]);
 
   useEffect(() => {
-    if (tab === 'sync') {
+    if (!ledgerRestricted && tab === 'sync') {
       loadSyncData();
     }
-  }, [tab, loadSyncData]);
+  }, [ledgerRestricted, tab, loadSyncData]);
 
   // Member search autocomplete inside the Create Donor Link modal
   useEffect(() => {
@@ -368,9 +420,10 @@ export default function DonationsAdmin() {
     e.preventDefault();
     setSavingSettings(true);
     try {
-      await apiFetch('/api/admin/donations/settings', {
+      const saved = await apiFetch('/api/admin/donations/settings', {
         method: 'PUT',
         body: JSON.stringify({
+          enabled: Boolean(settingsForm.enabled),
           donation_url: settingsForm.donation_url.trim(),
           supporter_role_id: settingsForm.supporter_role_id || null,
           alert_channel_id: settingsForm.alert_channel_id || null,
@@ -381,8 +434,15 @@ export default function DonationsAdmin() {
           max_verify_attempts: Number(settingsForm.max_verify_attempts),
         }),
       });
-      toast.success('Givebutter donation settings saved.');
-      await loadOverview();
+      applySettingsDto(saved);
+      toast.success(
+        ledgerRestricted
+          ? 'Local Supporter role & alert settings saved.'
+          : 'Givebutter donation settings saved.'
+      );
+      if (!ledgerRestricted) {
+        await loadOverview();
+      }
     } catch (err) {
       toast.error(err.message || 'Could not save donation settings.');
     } finally {
@@ -401,6 +461,19 @@ export default function DonationsAdmin() {
 
   const assignableRoles = (roles || []).filter((r) => !r.managed);
   const textChannels = (channels || []).filter((c) => c.kind === 'text' || c.kind === 'news');
+  const supporterRoleMissing = Boolean(
+    settingsForm.supporter_role_id &&
+      !assignableRoles.some((r) => r.id === settingsForm.supporter_role_id)
+  );
+  const alertChannelMissing = Boolean(
+    settingsForm.alert_channel_id &&
+      !textChannels.some((c) => c.id === settingsForm.alert_channel_id)
+  );
+  const primaryAdminGuild =
+    primaryGuildId && primaryGuildId !== guildId
+      ? connectedGuilds.find((g) => g.guild_id === primaryGuildId && g.capabilities?.is_admin)
+      : null;
+  const safeCampaignUrl = safeHttpsUrl(settingsForm.donation_url);
   const stats = overview?.stats;
   const totalLinkPages = Math.max(1, Math.ceil((linksData.total || 0) / PAGE_SIZE));
   const totalWebhookPages = Math.max(1, Math.ceil((webhooksData.total || 0) / 15));
@@ -410,11 +483,15 @@ export default function DonationsAdmin() {
     <PageGuideLayout
       pageKey="donations"
       title="Supporters & Donations"
-      subtitle="Privacy-first Givebutter donor linking, Supporter role automation, webhooks, and hourly ledger sync."
+      subtitle={
+        ledgerRestricted
+          ? 'Configure local Discord Supporter role syncing and alerts for this Community Network server.'
+          : 'Privacy-first Givebutter donor linking, Supporter role automation, webhooks, and hourly ledger sync.'
+      }
       actions={
         <div className="flex flex-wrap items-center gap-2">
           <Link
-            to="/donate"
+            to={withGuildQuery('/donate', guildId)}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 text-xs font-semibold text-gray-200 transition"
@@ -422,139 +499,188 @@ export default function DonationsAdmin() {
             Member Claim Page
             <ArrowTopRightOnSquareIcon className="h-4 w-4" />
           </Link>
-          <button
-            type="button"
-            onClick={handleRunSyncNow}
-            disabled={runningSync}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 disabled:opacity-60 px-3 py-2 text-xs font-semibold text-gray-100 transition"
-          >
-            <ArrowPathIcon className={`h-4 w-4 ${runningSync ? 'animate-spin' : ''}`} />
-            {runningSync ? 'Syncing...' : 'Run Givebutter Sync'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white transition"
-          >
-            <PlusIcon className="h-4 w-4" />
-            Link Donor
-          </button>
+          {!ledgerRestricted && (
+            <>
+              <button
+                type="button"
+                onClick={handleRunSyncNow}
+                disabled={runningSync}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 disabled:opacity-60 px-3 py-2 text-xs font-semibold text-gray-100 transition"
+              >
+                <ArrowPathIcon className={`h-4 w-4 ${runningSync ? 'animate-spin' : ''}`} />
+                {runningSync ? 'Syncing...' : 'Run Givebutter Sync'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white transition"
+              >
+                <PlusIcon className="h-4 w-4" />
+                Link Donor
+              </button>
+            </>
+          )}
         </div>
       }
     >
       <div className="space-y-6">
-        {/* KPI Strip */}
-        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-          <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-            <p className="text-xs text-gray-400">Verified Supporters</p>
-            <p className="text-2xl font-bold text-emerald-300 mt-1">
-              {loadingOverview ? '—' : formatNumber(stats?.verified_links ?? 0)}
-            </p>
-          </div>
-          <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-            <p className="text-xs text-gray-400">Pending Links</p>
-            <p className="text-2xl font-bold text-amber-300 mt-1">
-              {loadingOverview ? '—' : formatNumber(stats?.pending_links ?? 0)}
-            </p>
-          </div>
-          <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-            <p className="text-xs text-gray-400">Qualifying Donations</p>
-            <p className="text-2xl font-bold text-white mt-1">
-              {loadingOverview ? '—' : formatNumber(stats?.qualifying_donations ?? 0)}
-            </p>
-          </div>
-          <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-            <p className="text-xs text-gray-400">Recorded Net Total</p>
-            <p className="text-2xl font-bold text-amber-200 mt-1">
-              {loadingOverview ? '—' : formatCurrency(stats?.total_net_cents ?? 0)}
-            </p>
-          </div>
-          <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
-            <p className="text-xs text-gray-400">Failed Webhooks (24h)</p>
-            <p
-              className={`text-2xl font-bold mt-1 ${
-                (stats?.failed_webhooks_24h ?? 0) > 0 ? 'text-rose-400' : 'text-gray-200'
-              }`}
-            >
-              {loadingOverview ? '—' : formatNumber(stats?.failed_webhooks_24h ?? 0)}
-            </p>
-          </div>
-        </div>
-
-        {/* Readiness Banner when any core secret/role is missing */}
-        {overview &&
-          (!overview.hash_secret_configured ||
-            !overview.givebutter_api_configured ||
-            !overview.webhook_secret_configured ||
-            !overview.supporter_role_id) && (
-            <div className="rounded-xl bg-amber-950/35 border border-amber-500/40 p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100">
-              <div className="space-y-1">
-                <p className="font-semibold text-amber-200">Finish Givebutter setup to unlock full automation</p>
-                <div className="flex flex-wrap gap-2 pt-1">
-                  <StatusPill
-                    ok={overview.hash_secret_configured}
-                    okLabel="Hash Secret"
-                    warnLabel="Missing DONATION_CLAIM_HASH_SECRET"
-                  />
-                  <StatusPill
-                    ok={overview.givebutter_api_configured}
-                    okLabel="Givebutter API"
-                    warnLabel="Missing GIVEBUTTER_API_KEY"
-                  />
-                  <StatusPill
-                    ok={overview.webhook_secret_configured}
-                    okLabel="Webhook Secret"
-                    warnLabel="Missing GIVEBUTTER_WEBHOOK_SECRET"
-                  />
-                  <StatusPill
-                    ok={overview.email_provider !== 'unconfigured'}
-                    okLabel={`Email (${overview.email_provider})`}
-                    warnLabel="Email Delivery Unconfigured"
-                  />
-                  <StatusPill
-                    ok={Boolean(overview.supporter_role_id)}
-                    okLabel="Supporter Role"
-                    warnLabel="Pick Supporter Role"
-                  />
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTab('settings')}
-                className="rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 px-3 py-1.5 font-semibold text-amber-200"
-              >
-                Open Setup & Settings
-              </button>
-            </div>
-          )}
-
-        {/* Tabs */}
-        <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3" role="tablist">
-          {[
-            { id: 'links', label: 'Donor Links', icon: LinkIcon },
-            { id: 'sync', label: 'Sync, Ledger & Webhooks', icon: ShieldCheckIcon },
-            { id: 'settings', label: 'Settings & Setup', icon: Cog6ToothIcon },
-          ].map((t) => (
+        {settingsError && (
+          <div
+            role="alert"
+            className="rounded-xl bg-red-950/60 border border-red-700 p-4 text-sm text-red-200 flex flex-wrap items-center justify-between gap-3"
+          >
+            <span>{settingsError}</span>
             <button
-              key={t.id}
               type="button"
-              role="tab"
-              aria-selected={tab === t.id}
-              onClick={() => setTab(t.id)}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition ${
-                tab === t.id
-                  ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/50'
-                  : 'bg-gray-800 text-gray-400 hover:text-white border border-gray-700'
-              }`}
+              onClick={loadOverview}
+              className="px-3 py-1 rounded-lg text-xs font-semibold bg-red-800 hover:bg-red-700 text-white"
             >
-              <t.icon className="h-4 w-4" />
-              {t.label}
+              Retry
             </button>
-          ))}
-        </div>
+          </div>
+        )}
+
+        {ledgerRestricted ? (
+          <div className="rounded-xl bg-indigo-950/40 border border-indigo-600/50 p-4 flex flex-wrap items-start justify-between gap-4 text-xs text-indigo-100">
+            <div className="flex items-start gap-3 max-w-2xl">
+              <GlobeAltIcon className="h-5 w-5 text-indigo-300 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-white">
+                  Secondary Server · Local Supporter Settings Only
+                </p>
+                <p className="text-indigo-200/90 leading-relaxed">
+                  Donor records, verification policies, Givebutter webhooks, and ledger sync are
+                  managed centrally on your Community Network&apos;s Primary Server. Use this page
+                  to enable or pause Supporter perks on this server and choose your local Discord
+                  Supporter role, alert channel, and DM preference.
+                </p>
+              </div>
+            </div>
+            {primaryAdminGuild && (
+              <Link
+                to={`/g/${primaryAdminGuild.guild_id}/donations`}
+                className="shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white transition"
+              >
+                Manage Ledger on {primaryAdminGuild.name}
+              </Link>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* KPI Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
+                <p className="text-xs text-gray-400">Verified Supporters</p>
+                <p className="text-2xl font-bold text-emerald-300 mt-1">
+                  {loadingOverview ? '—' : formatNumber(stats?.verified_links ?? 0)}
+                </p>
+              </div>
+              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
+                <p className="text-xs text-gray-400">Pending Links</p>
+                <p className="text-2xl font-bold text-amber-300 mt-1">
+                  {loadingOverview ? '—' : formatNumber(stats?.pending_links ?? 0)}
+                </p>
+              </div>
+              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
+                <p className="text-xs text-gray-400">Qualifying Donations</p>
+                <p className="text-2xl font-bold text-white mt-1">
+                  {loadingOverview ? '—' : formatNumber(stats?.qualifying_donations ?? 0)}
+                </p>
+              </div>
+              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
+                <p className="text-xs text-gray-400">Recorded Net Total</p>
+                <p className="text-2xl font-bold text-amber-200 mt-1">
+                  {loadingOverview ? '—' : formatCurrency(stats?.total_net_cents ?? 0)}
+                </p>
+              </div>
+              <div className="bg-gray-800 border border-gray-700 rounded-xl p-4">
+                <p className="text-xs text-gray-400">Failed Webhooks (24h)</p>
+                <p
+                  className={`text-2xl font-bold mt-1 ${
+                    (stats?.failed_webhooks_24h ?? 0) > 0 ? 'text-rose-400' : 'text-gray-200'
+                  }`}
+                >
+                  {loadingOverview ? '—' : formatNumber(stats?.failed_webhooks_24h ?? 0)}
+                </p>
+              </div>
+            </div>
+
+            {/* Readiness Banner when any core secret/role is missing */}
+            {overview &&
+              (!overview.hash_secret_configured ||
+                !overview.givebutter_api_configured ||
+                !overview.webhook_secret_configured ||
+                !overview.supporter_role_id) && (
+                <div className="rounded-xl bg-amber-950/35 border border-amber-500/40 p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100">
+                  <div className="space-y-1">
+                    <p className="font-semibold text-amber-200">Finish Givebutter setup to unlock full automation</p>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <StatusPill
+                        ok={overview.hash_secret_configured}
+                        okLabel="Hash Secret"
+                        warnLabel="Missing DONATION_CLAIM_HASH_SECRET"
+                      />
+                      <StatusPill
+                        ok={overview.givebutter_api_configured}
+                        okLabel="Givebutter API"
+                        warnLabel="Missing GIVEBUTTER_API_KEY"
+                      />
+                      <StatusPill
+                        ok={overview.webhook_secret_configured}
+                        okLabel="Webhook Secret"
+                        warnLabel="Missing GIVEBUTTER_WEBHOOK_SECRET"
+                      />
+                      <StatusPill
+                        ok={overview.email_provider !== 'unconfigured'}
+                        okLabel={`Email (${overview.email_provider})`}
+                        warnLabel="Email Delivery Unconfigured"
+                      />
+                      <StatusPill
+                        ok={Boolean(overview.supporter_role_id)}
+                        okLabel="Supporter Role"
+                        warnLabel="Pick Supporter Role"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTab('settings')}
+                    className="rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 px-3 py-1.5 font-semibold text-amber-200"
+                  >
+                    Open Setup & Settings
+                  </button>
+                </div>
+              )}
+
+            {/* Tabs */}
+            <div className="flex flex-wrap gap-2 border-b border-gray-800 pb-3" role="tablist">
+              {[
+                { id: 'links', label: 'Donor Links', icon: LinkIcon },
+                { id: 'sync', label: 'Sync, Ledger & Webhooks', icon: ShieldCheckIcon },
+                { id: 'settings', label: 'Settings & Setup', icon: Cog6ToothIcon },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === t.id}
+                  onClick={() => setTab(t.id)}
+                  className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition ${
+                    tab === t.id
+                      ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/50'
+                      : 'bg-gray-800 text-gray-400 hover:text-white border border-gray-700'
+                  }`}
+                >
+                  <t.icon className="h-4 w-4" />
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
 
         {/* TAB 1: Donor Links */}
-        {tab === 'links' && (
+        {!ledgerRestricted && tab === 'links' && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap gap-1.5">
@@ -748,7 +874,7 @@ export default function DonationsAdmin() {
         )}
 
         {/* TAB 2: Sync, Ledger & Webhooks */}
-        {tab === 'sync' && (
+        {!ledgerRestricted && tab === 'sync' && (
           <div className="space-y-6">
             {/* Reconciliation History */}
             <section className="bg-gray-800 border border-gray-700 rounded-xl overflow-hidden">
@@ -1015,32 +1141,64 @@ export default function DonationsAdmin() {
           </div>
         )}
 
-        {/* TAB 3: Settings & Setup */}
-        {tab === 'settings' && (
+        {/* TAB 3: Settings & Setup (also default local-only view for secondary network servers) */}
+        {(ledgerRestricted || tab === 'settings') && (
           <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
             <form
               onSubmit={handleSaveSettings}
               className="lg:col-span-3 bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-5"
             >
-              <h3 className="text-base font-semibold text-white">Guild Donation & Supporter Settings</h3>
-
               <div>
-                <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-donation-url">
-                  Givebutter Campaign URL
-                </label>
-                <input
-                  id="gb-donation-url"
-                  type="url"
-                  required
-                  value={settingsForm.donation_url}
-                  onChange={(e) => setSettingsForm((s) => ({ ...s, donation_url: e.target.value }))}
-                  placeholder="https://givebutter.com/wlmn"
-                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
-                />
-                <p className="text-xs text-gray-400 mt-1">
-                  Linked from the <code className="text-indigo-300">/donate</code> Discord command and the self-service claim page.
-                </p>
+                <h3 className="text-base font-semibold text-white">
+                  {ledgerRestricted
+                    ? 'Local Server Supporter Settings'
+                    : 'Guild Donation & Supporter Settings'}
+                </h3>
+                {ledgerRestricted && (
+                  <p className="text-xs text-gray-400 mt-1">
+                    Verified supporters from the shared Community Network automatically sync to the
+                    Discord role you pick below.
+                  </p>
+                )}
               </div>
+
+              <label className="flex items-start gap-3 rounded-xl bg-gray-900/70 border border-gray-700 p-4 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settingsForm.enabled)}
+                  onChange={(e) => setSettingsForm((s) => ({ ...s, enabled: e.target.checked }))}
+                  className="mt-1 rounded bg-gray-900 border-gray-600 text-indigo-600"
+                />
+                <div>
+                  <p className="text-sm font-medium text-white">
+                    Enable Givebutter Supporter Perks on This Server
+                  </p>
+                  <p className="text-xs text-gray-400">
+                    Turns Supporter role grants and revocations on or off specifically for this
+                    Discord server.
+                  </p>
+                </div>
+              </label>
+
+              {!ledgerRestricted && (
+                <div>
+                  <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-donation-url">
+                    Givebutter Campaign URL
+                  </label>
+                  <input
+                    id="gb-donation-url"
+                    type="url"
+                    required
+                    value={settingsForm.donation_url}
+                    onChange={(e) => setSettingsForm((s) => ({ ...s, donation_url: e.target.value }))}
+                    placeholder="https://givebutter.com/wlmn"
+                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
+                  />
+                  <p className="text-xs text-gray-400 mt-1">
+                    Linked from the <code className="text-indigo-300">/donate</code> Discord command and the self-service claim page.
+                  </p>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -1054,6 +1212,13 @@ export default function DonationsAdmin() {
                     className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
                   >
                     <option value="">Not selected</option>
+                    {supporterRoleMissing && (
+                      <option value={settingsForm.supporter_role_id}>
+                        {botConnected
+                          ? `Missing role (${settingsForm.supporter_role_id})`
+                          : `Role ${settingsForm.supporter_role_id}`}
+                      </option>
+                    )}
                     {assignableRoles.map((r) => (
                       <option key={r.id} value={r.id}>
                         @{r.name}
@@ -1076,6 +1241,13 @@ export default function DonationsAdmin() {
                     className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
                   >
                     <option value="">None (dashboard only)</option>
+                    {alertChannelMissing && (
+                      <option value={settingsForm.alert_channel_id}>
+                        {botConnected
+                          ? `Missing channel (${settingsForm.alert_channel_id})`
+                          : `Channel ${settingsForm.alert_channel_id}`}
+                      </option>
+                    )}
                     {textChannels.map((c) => (
                       <option key={c.id} value={c.id}>
                         #{c.name}
@@ -1089,40 +1261,44 @@ export default function DonationsAdmin() {
               </div>
 
               <div className="space-y-3 pt-2 border-t border-gray-700">
-                <label className="flex items-start gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={settingsForm.self_service_claim_enabled}
-                    onChange={(e) =>
-                      setSettingsForm((s) => ({ ...s, self_service_claim_enabled: e.target.checked }))
-                    }
-                    className="mt-1 rounded bg-gray-900 border-gray-600 text-indigo-600"
-                  />
-                  <div>
-                    <p className="text-sm font-medium text-white">Enable Self-Service Supporter Claiming</p>
-                    <p className="text-xs text-gray-400">
-                      Allows Discord members to sign in at <code>/donate</code> and verify their donation email with a 6-digit code.
-                    </p>
-                  </div>
-                </label>
+                {!ledgerRestricted && (
+                  <>
+                    <label className="flex items-start gap-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={settingsForm.self_service_claim_enabled}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({ ...s, self_service_claim_enabled: e.target.checked }))
+                        }
+                        className="mt-1 rounded bg-gray-900 border-gray-600 text-indigo-600"
+                      />
+                      <div>
+                        <p className="text-sm font-medium text-white">Enable Self-Service Supporter Claiming</p>
+                        <p className="text-xs text-gray-400">
+                          Allows Discord members to sign in at <code>/donate</code> and verify their donation email with a 6-digit code.
+                        </p>
+                      </div>
+                    </label>
 
-                <label className="flex items-start gap-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={settingsForm.auto_revoke_on_refund}
-                    onChange={(e) =>
-                      setSettingsForm((s) => ({ ...s, auto_revoke_on_refund: e.target.checked }))
-                    }
-                    className="mt-1 rounded bg-gray-900 border-gray-600 text-indigo-600"
-                  />
-                  <div>
-                    <p className="text-sm font-medium text-white">Auto-Revoke Supporter Role on Full Refund / Chargeback</p>
-                    <p className="text-xs text-gray-400">
-                      Automatically revokes links and removes the Supporter role when Givebutter reports a full refund
-                      and the donor has no other active qualifying donations.
-                    </p>
-                  </div>
-                </label>
+                    <label className="flex items-start gap-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={settingsForm.auto_revoke_on_refund}
+                        onChange={(e) =>
+                          setSettingsForm((s) => ({ ...s, auto_revoke_on_refund: e.target.checked }))
+                        }
+                        className="mt-1 rounded bg-gray-900 border-gray-600 text-indigo-600"
+                      />
+                      <div>
+                        <p className="text-sm font-medium text-white">Auto-Revoke Supporter Role on Full Refund / Chargeback</p>
+                        <p className="text-xs text-gray-400">
+                          Automatically revokes links and removes the Supporter role when Givebutter reports a full refund
+                          and the donor has no other active qualifying donations.
+                        </p>
+                      </div>
+                    </label>
+                  </>
+                )}
 
                 <label className="flex items-start gap-3 cursor-pointer">
                   <input
@@ -1142,137 +1318,232 @@ export default function DonationsAdmin() {
                 </label>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-gray-700">
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-code-ttl">
-                    Verification Code TTL (Minutes, 5–60)
-                  </label>
-                  <input
-                    id="gb-code-ttl"
-                    type="number"
-                    min={5}
-                    max={60}
-                    value={settingsForm.code_ttl_minutes}
-                    onChange={(e) => setSettingsForm((s) => ({ ...s, code_ttl_minutes: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
-                  />
+              {!ledgerRestricted && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-gray-700">
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-code-ttl">
+                      Verification Code TTL (Minutes, 5–60)
+                    </label>
+                    <input
+                      id="gb-code-ttl"
+                      type="number"
+                      required
+                      step="1"
+                      min={5}
+                      max={60}
+                      value={settingsForm.code_ttl_minutes}
+                      onChange={(e) => setSettingsForm((s) => ({ ...s, code_ttl_minutes: e.target.value }))}
+                      className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-max-attempts">
+                      Max Verification Attempts (1–10)
+                    </label>
+                    <input
+                      id="gb-max-attempts"
+                      type="number"
+                      required
+                      step="1"
+                      min={1}
+                      max={10}
+                      value={settingsForm.max_verify_attempts}
+                      onChange={(e) => setSettingsForm((s) => ({ ...s, max_verify_attempts: e.target.value }))}
+                      className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 mb-1.5" htmlFor="gb-max-attempts">
-                    Max Verification Attempts (1–10)
-                  </label>
-                  <input
-                    id="gb-max-attempts"
-                    type="number"
-                    min={1}
-                    max={10}
-                    value={settingsForm.max_verify_attempts}
-                    onChange={(e) => setSettingsForm((s) => ({ ...s, max_verify_attempts: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
-                  />
-                </div>
-              </div>
+              )}
 
               <div className="pt-2">
                 <button
                   type="submit"
-                  disabled={savingSettings}
+                  disabled={savingSettings || loadingOverview}
                   className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-5 py-2.5 text-sm font-semibold text-white transition"
                 >
-                  {savingSettings ? 'Saving...' : 'Save Donation Settings'}
+                  {savingSettings
+                    ? 'Saving...'
+                    : ledgerRestricted
+                      ? 'Save Local Supporter Settings'
+                      : 'Save Donation Settings'}
                 </button>
               </div>
             </form>
 
-            {/* Right column: Connection health & Webhook setup */}
-            <div className="lg:col-span-2 space-y-4">
-              <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3">
-                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                  <HeartIcon className="h-4 w-4 text-amber-400" />
-                  Integration Health
-                </h3>
-                <div className="space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-gray-300">HMAC Hash Secret</span>
-                    <StatusPill
-                      ok={Boolean(overview?.hash_secret_configured)}
-                      okLabel="Configured"
-                      warnLabel="Required (32+ chars)"
-                    />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-gray-300">Givebutter API Key</span>
-                    <StatusPill
-                      ok={Boolean(overview?.givebutter_api_configured)}
-                      okLabel="Configured"
-                      warnLabel="Not Set"
-                    />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-gray-300">Webhook Signing Secret</span>
-                    <StatusPill
-                      ok={Boolean(overview?.webhook_secret_configured)}
-                      okLabel="Configured"
-                      warnLabel="Not Set"
-                    />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-gray-300">Verification Email</span>
-                    <StatusPill
-                      ok={overview?.email_provider && overview.email_provider !== 'unconfigured'}
-                      okLabel={overview?.email_provider === 'resend' ? 'Resend API' : 'Webhook'}
-                      warnLabel="Not Set"
-                    />
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-gray-300">Supporter Role</span>
-                    <StatusPill
-                      ok={Boolean(overview?.supporter_role_id)}
-                      okLabel="Configured"
-                      warnLabel="Select Role"
-                    />
+            {/* Right column: Connection health & Webhook setup (Primary) OR Local Status & Inherited Policy (Secondary) */}
+            {ledgerRestricted ? (
+              <div className="lg:col-span-2 space-y-4">
+                <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3">
+                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                    <HeartIcon className="h-4 w-4 text-amber-400" />
+                    Local Server Readiness
+                  </h3>
+                  <div className="space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-300">Server Perks Status</span>
+                      <StatusPill
+                        ok={Boolean(settingsForm.enabled)}
+                        okLabel="Enabled"
+                        warnLabel="Paused"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-300">Local Supporter Role</span>
+                      <StatusPill
+                        ok={Boolean(settingsForm.supporter_role_id)}
+                        okLabel="Configured"
+                        warnLabel="Select Role"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-300">Confirmation DMs</span>
+                      <StatusPill
+                        ok={Boolean(settingsForm.send_confirmation_dm)}
+                        okLabel="On"
+                        warnLabel="Off"
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3 text-xs">
-                <h3 className="text-sm font-semibold text-white">Givebutter Webhook Setup</h3>
-                <p className="text-gray-400">
-                  In Givebutter (<strong>Settings → Developers → Webhooks</strong>), add this endpoint URL and subscribe
-                  to <code className="text-amber-200">transaction.succeeded</code> and{' '}
-                  <code className="text-amber-200">refund.created</code>:
-                </p>
-                <div className="flex items-center gap-2 bg-gray-900 border border-gray-700 rounded-lg px-3 py-2">
-                  <code className="text-indigo-300 break-all flex-1">
-                    {overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter'}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      copyText(
-                        overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter',
-                        'webhook URL'
-                      )
-                    }
-                    className="text-gray-400 hover:text-white p-1"
-                    title="Copy webhook URL"
-                    aria-label="Copy webhook URL"
-                  >
-                    <ClipboardDocumentIcon className="h-4 w-4" />
-                  </button>
+                <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3 text-xs">
+                  <h3 className="text-sm font-semibold text-white">
+                    Inherited Network Policy (Primary Server)
+                  </h3>
+                  <p className="text-gray-400">
+                    These shared campaign and claim rules are configured on the Primary Server and
+                    apply across all participating Community Network servers.
+                  </p>
+                  <dl className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-gray-400">Campaign URL</dt>
+                      <dd className="text-indigo-300 truncate max-w-[200px]">
+                        {safeCampaignUrl ? (
+                          <a
+                            href={safeCampaignUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="hover:underline"
+                          >
+                            {settingsForm.donation_url}
+                          </a>
+                        ) : (
+                          settingsForm.donation_url || '—'
+                        )}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-gray-400">Self-Service Claiming</dt>
+                      <dd className="font-medium text-gray-200">
+                        {settingsForm.self_service_claim_enabled ? 'Enabled' : 'Paused'}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-gray-400">Auto-Revoke on Refund</dt>
+                      <dd className="font-medium text-gray-200">
+                        {settingsForm.auto_revoke_on_refund ? 'Enabled' : 'Manual only'}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-gray-400">Verification Code TTL</dt>
+                      <dd className="font-medium text-gray-200">
+                        {settingsForm.code_ttl_minutes} min (max {settingsForm.max_verify_attempts}{' '}
+                        attempts)
+                      </dd>
+                    </div>
+                  </dl>
                 </div>
-                <p className="text-gray-400 pt-1">
-                  Required server <code className="text-gray-200">.env</code> variables:
-                </p>
-                <ul className="space-y-1 font-mono text-[11px] text-gray-300 bg-gray-900/80 border border-gray-700 rounded-lg p-3">
-                  <li>GIVEBUTTER_API_KEY</li>
-                  <li>GIVEBUTTER_WEBHOOK_SECRET</li>
-                  <li>DONATION_CLAIM_HASH_SECRET</li>
-                  <li>RESEND_API_KEY</li>
-                  <li>DONATION_EMAIL_FROM</li>
-                </ul>
               </div>
-            </div>
+            ) : (
+              <div className="lg:col-span-2 space-y-4">
+                <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3">
+                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                    <HeartIcon className="h-4 w-4 text-amber-400" />
+                    Integration Health
+                  </h3>
+                  <div className="space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-300">HMAC Hash Secret</span>
+                      <StatusPill
+                        ok={Boolean(overview?.hash_secret_configured)}
+                        okLabel="Configured"
+                        warnLabel="Required (32+ chars)"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-300">Givebutter API Key</span>
+                      <StatusPill
+                        ok={Boolean(overview?.givebutter_api_configured)}
+                        okLabel="Configured"
+                        warnLabel="Not Set"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-300">Webhook Signing Secret</span>
+                      <StatusPill
+                        ok={Boolean(overview?.webhook_secret_configured)}
+                        okLabel="Configured"
+                        warnLabel="Not Set"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-300">Verification Email</span>
+                      <StatusPill
+                        ok={overview?.email_provider && overview.email_provider !== 'unconfigured'}
+                        okLabel={overview?.email_provider === 'resend' ? 'Resend API' : 'Webhook'}
+                        warnLabel="Not Set"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-300">Supporter Role</span>
+                      <StatusPill
+                        ok={Boolean(overview?.supporter_role_id)}
+                        okLabel="Configured"
+                        warnLabel="Select Role"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3 text-xs">
+                  <h3 className="text-sm font-semibold text-white">Givebutter Webhook Setup</h3>
+                  <p className="text-gray-400">
+                    In Givebutter (<strong>Settings → Developers → Webhooks</strong>), add this endpoint URL and subscribe
+                    to <code className="text-amber-200">transaction.succeeded</code> and{' '}
+                    <code className="text-amber-200">refund.created</code>:
+                  </p>
+                  <div className="flex items-center gap-2 bg-gray-900 border border-gray-700 rounded-lg px-3 py-2">
+                    <code className="text-indigo-300 break-all flex-1">
+                      {overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter'}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        copyText(
+                          overview?.webhook_endpoint_url || 'https://bot.wlmn.org/api/webhooks/givebutter',
+                          'webhook URL'
+                        )
+                      }
+                      className="text-gray-400 hover:text-white p-1"
+                      title="Copy webhook URL"
+                      aria-label="Copy webhook URL"
+                    >
+                      <ClipboardDocumentIcon className="h-4 w-4" />
+                    </button>
+                  </div>
+                  <p className="text-gray-400 pt-1">
+                    Required server <code className="text-gray-200">.env</code> variables:
+                  </p>
+                  <ul className="space-y-1 font-mono text-[11px] text-gray-300 bg-gray-900/80 border border-gray-700 rounded-lg p-3">
+                    <li>GIVEBUTTER_API_KEY</li>
+                    <li>GIVEBUTTER_WEBHOOK_SECRET</li>
+                    <li>DONATION_CLAIM_HASH_SECRET</li>
+                    <li>RESEND_API_KEY</li>
+                    <li>DONATION_EMAIL_FROM</li>
+                  </ul>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

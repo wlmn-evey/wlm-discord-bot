@@ -58,6 +58,7 @@ pub struct ScheduledMessageRow {
     pub posted_message_id: Option<i64>,
     pub failed_at: Option<String>,
     pub failure_reason: Option<String>,
+    pub claimed_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -68,6 +69,8 @@ impl ScheduledMessageRow {
             "posted"
         } else if self.failed_at.is_some() {
             "failed"
+        } else if self.claimed_at.is_some() {
+            "sending"
         } else {
             "pending"
         }
@@ -395,7 +398,7 @@ pub async fn create_scheduled_message(
         RETURNING
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            created_at, updated_at
+            claimed_at, created_at, updated_at
         "#,
     )
     .bind(guild_id as i64)
@@ -432,6 +435,12 @@ pub async fn update_pending_scheduled_message(
             "This announcement has already been posted and can no longer be edited.".to_string(),
         ));
     }
+    if row.claimed_at.is_some() && row.failed_at.is_none() {
+        return Err(AnnouncementError::Conflict(
+            "This announcement is currently being delivered and cannot be edited right now."
+                .to_string(),
+        ));
+    }
 
     let updated: Option<ScheduledMessageRow> = sqlx::query_as(
         r#"
@@ -442,12 +451,16 @@ pub async fn update_pending_scheduled_message(
             scheduled_at = $6,
             failed_at = NULL,
             failure_reason = NULL,
+            claimed_at = NULL,
             updated_at = utc_now_iso()
-        WHERE id = $1 AND guild_id = $2 AND posted_at IS NULL
+        WHERE id = $1
+          AND guild_id = $2
+          AND posted_at IS NULL
+          AND (claimed_at IS NULL OR failed_at IS NOT NULL)
         RETURNING
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            created_at, updated_at
+            claimed_at, created_at, updated_at
         "#,
     )
     .bind(id)
@@ -461,7 +474,8 @@ pub async fn update_pending_scheduled_message(
 
     updated.ok_or_else(|| {
         AnnouncementError::Conflict(
-            "This announcement was already posted before your edit could be saved.".to_string(),
+            "This announcement is already being delivered or was posted before your edit could be saved."
+                .to_string(),
         )
     })
 }
@@ -476,7 +490,7 @@ pub async fn get_scheduled_message(
         SELECT
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            created_at, updated_at
+            claimed_at, created_at, updated_at
         FROM scheduled_messages
         WHERE id = $1 AND guild_id = $2
         "#,
@@ -525,7 +539,7 @@ pub async fn list_scheduled_messages(
         SELECT
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            created_at, updated_at
+            claimed_at, created_at, updated_at
         FROM scheduled_messages
         WHERE {where_clause}
         ORDER BY {order_clause}
@@ -570,7 +584,7 @@ pub async fn count_by_status(pool: &PgPool, guild_id: u64) -> AnnouncementResult
     })
 }
 
-/// Cancel a pending (or remove a failed) scheduled message. Posted rows cannot be cancelled.
+/// Cancel a pending (or remove a failed) scheduled message. Posted or currently sending rows cannot be cancelled.
 pub async fn cancel_scheduled_message(
     pool: &PgPool,
     guild_id: u64,
@@ -587,15 +601,24 @@ pub async fn cancel_scheduled_message(
             "This announcement has already been posted and cannot be cancelled.".to_string(),
         ));
     }
+    if row.claimed_at.is_some() && row.failed_at.is_none() {
+        return Err(AnnouncementError::Conflict(
+            "This announcement is currently being delivered and cannot be cancelled right now."
+                .to_string(),
+        ));
+    }
 
     let deleted: Option<ScheduledMessageRow> = sqlx::query_as(
         r#"
         DELETE FROM scheduled_messages
-        WHERE id = $1 AND guild_id = $2 AND posted_at IS NULL
+        WHERE id = $1
+          AND guild_id = $2
+          AND posted_at IS NULL
+          AND (claimed_at IS NULL OR failed_at IS NOT NULL)
         RETURNING
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            created_at, updated_at
+            claimed_at, created_at, updated_at
         "#,
     )
     .bind(id)
@@ -605,12 +628,13 @@ pub async fn cancel_scheduled_message(
 
     deleted.ok_or_else(|| {
         AnnouncementError::Conflict(
-            "This announcement was already posted before it could be cancelled.".to_string(),
+            "This announcement is already being delivered or was posted before it could be cancelled."
+                .to_string(),
         )
     })
 }
 
-/// Find pending scheduled messages whose `scheduled_at <= now` for delivery.
+/// Find unclaimed pending scheduled messages whose `scheduled_at <= now`.
 pub async fn find_pending_due(
     pool: &PgPool,
     guild_id: u64,
@@ -623,11 +647,12 @@ pub async fn find_pending_due(
         SELECT
             id, guild_id, channel_id, content, mention_mode, scheduled_at,
             created_by, posted_at, posted_message_id, failed_at, failure_reason,
-            created_at, updated_at
+            claimed_at, created_at, updated_at
         FROM scheduled_messages
         WHERE guild_id = $1
           AND posted_at IS NULL
           AND failed_at IS NULL
+          AND claimed_at IS NULL
           AND scheduled_at <= $2
         ORDER BY scheduled_at ASC, id ASC
         LIMIT $3
@@ -639,6 +664,93 @@ pub async fn find_pending_due(
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// Atomically claim due pending scheduled messages (`claimed_at = now`) using `FOR UPDATE SKIP LOCKED`
+/// so concurrent ticks or transient DB failures after Discord accepts a message never duplicate-post.
+pub async fn claim_due_scheduled_messages(
+    pool: &PgPool,
+    guild_id: u64,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> AnnouncementResult<Vec<ScheduledMessageRow>> {
+    let now_iso = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let rows: Vec<ScheduledMessageRow> = sqlx::query_as(
+        r#"
+        WITH due AS (
+            SELECT id
+            FROM scheduled_messages
+            WHERE guild_id = $1
+              AND posted_at IS NULL
+              AND failed_at IS NULL
+              AND claimed_at IS NULL
+              AND scheduled_at <= $2
+            ORDER BY scheduled_at ASC, id ASC
+            LIMIT $3
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE scheduled_messages sm
+        SET claimed_at = $2,
+            updated_at = utc_now_iso()
+        FROM due
+        WHERE sm.id = due.id
+        RETURNING
+            sm.id, sm.guild_id, sm.channel_id, sm.content, sm.mention_mode, sm.scheduled_at,
+            sm.created_by, sm.posted_at, sm.posted_message_id, sm.failed_at, sm.failure_reason,
+            sm.claimed_at, sm.created_at, sm.updated_at
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&now_iso)
+    .bind(limit.clamp(1, 50))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Release a claim ONLY when delivery was aborted BEFORE calling Discord (e.g. cold guild cache),
+/// allowing the next tick to retry safely. Never call this after Discord may have accepted the post.
+pub async fn release_scheduled_message_claim(pool: &PgPool, id: i64) -> AnnouncementResult<bool> {
+    let res = sqlx::query(
+        r#"
+        UPDATE scheduled_messages
+        SET claimed_at = NULL,
+            updated_at = utc_now_iso()
+        WHERE id = $1 AND posted_at IS NULL AND failed_at IS NULL AND claimed_at IS NOT NULL
+        "#,
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Mark stale in-flight claims (older than `stale_before`) as failed rather than auto-retrying,
+/// preserving at-most-once delivery semantics (especially for `@everyone` announcements).
+pub async fn fail_stale_claimed_scheduled_messages(
+    pool: &PgPool,
+    guild_id: u64,
+    stale_before: DateTime<Utc>,
+) -> AnnouncementResult<u64> {
+    let cutoff_iso = stale_before.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let res = sqlx::query(
+        r#"
+        UPDATE scheduled_messages
+        SET failed_at = utc_now_iso(),
+            failure_reason = 'Delivery interrupted before confirmation; verify channel before rescheduling.',
+            updated_at = utc_now_iso()
+        WHERE guild_id = $1
+          AND posted_at IS NULL
+          AND failed_at IS NULL
+          AND claimed_at IS NOT NULL
+          AND claimed_at <= $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&cutoff_iso)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Idempotently mark a pending scheduled message as posted. Returns `true` if transitioned.

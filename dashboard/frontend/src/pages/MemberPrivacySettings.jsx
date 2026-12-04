@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowDownTrayIcon,
@@ -12,12 +12,14 @@ import {
 import { apiDownload, apiFetch, apiUrl, withGuildQuery } from '../api';
 import { useToast } from '../context/ToastContext';
 import { BrandBadge } from '../components/BrandLogo';
+import ConfirmDialog from '../components/ConfirmDialog';
 import MemberServerPicker from '../components/MemberServerPicker';
 
 const AUTH_ERROR_MESSAGES = {
   cancelled: 'Discord sign-in was cancelled.',
   oauth_failed: 'Discord sign-in failed or timed out. Please try again.',
-  discord_unavailable: 'Discord was temporarily unavailable while verifying your account. Please try again.',
+  discord_unavailable:
+    'Discord was temporarily unavailable while verifying your account. Please try again.',
   unauthorized: 'Could not verify your Discord account. Please try signing in again.',
 };
 
@@ -25,6 +27,12 @@ function formatStepBreakdown(steps, actions) {
   const matches = (steps || []).filter((s) => actions.includes(s.action) && s.row_count > 0);
   if (matches.length === 0) return 'None found';
   return matches.map((s) => `${s.label} (${s.row_count})`).join(', ');
+}
+
+function countStepsByActions(steps, actions) {
+  return (steps || [])
+    .filter((s) => actions.includes(s.action))
+    .reduce((sum, s) => sum + (Number(s.row_count) || 0), 0);
 }
 
 export default function MemberPrivacySettings() {
@@ -35,12 +43,18 @@ export default function MemberPrivacySettings() {
   const [member, setMember] = useState(null);
   const [state, setState] = useState(null);
   const [busyKey, setBusyKey] = useState(null);
+  const [exportScope, setExportScope] = useState('guild'); // 'guild' | 'all'
+  const [deleteScope, setDeleteScope] = useState('guild'); // 'guild' | 'all'
   const [erasurePreview, setErasurePreview] = useState(null);
+  const [confirmErasureOpen, setConfirmErasureOpen] = useState(false);
   const [erasureDone, setErasureDone] = useState(null);
   const [error, setError] = useState(null);
   const [authErrorParam] = useState(() =>
     new URLSearchParams(window.location.search).get('auth_error')
   );
+
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef(null);
 
   const handleSelectGuild = useCallback(
     (gid, _guild, opts = {}) => {
@@ -49,6 +63,8 @@ export default function MemberPrivacySettings() {
       else next.delete('guild_id');
       setSearchParams(next, { replace: Boolean(opts.replace) });
       setErasurePreview(null);
+      setConfirmErasureOpen(false);
+      setErasureDone(null);
     },
     [searchParams, setSearchParams]
   );
@@ -70,6 +86,7 @@ export default function MemberPrivacySettings() {
     setMember(null);
     setState(null);
     setErasurePreview(null);
+    setConfirmErasureOpen(false);
     setErasureDone(null);
     setError(null);
   }, []);
@@ -86,41 +103,66 @@ export default function MemberPrivacySettings() {
     [resetSessionState, toast]
   );
 
-  const loadAll = useCallback(async ({ silent = false } = {}) => {
-    if (!silent) {
-      setLoading(true);
-      setError(null);
-    }
-    try {
-      const me = await apiFetch('/api/member/me', {
-        suppressUnauthorized: true,
-        guildId: selectedGuildId,
-      });
-      setMember(me);
-      const privacyState = await apiFetch('/api/member/privacy/state', {
-        suppressUnauthorized: true,
-        guildId: selectedGuildId,
-      });
-      setState(privacyState);
-      setError(null);
-    } catch (err) {
-      if (err.status === 401 || err.status === 403) {
-        setMember(null);
-        setState(null);
-        setErasurePreview(null);
-      } else if (!silent) {
-        setError(err.message || 'Could not load your privacy settings right now.');
-      } else {
-        toast.error(err.message || 'Could not refresh your privacy settings right now.');
+  const loadAll = useCallback(
+    async ({ silent = false } = {}) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const seq = ++requestSeqRef.current;
+
+      if (!silent) {
+        setLoading(true);
+        setError(null);
       }
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, [selectedGuildId, toast]);
+      try {
+        const me = await apiFetch('/api/member/me', {
+          suppressUnauthorized: true,
+          signal: controller.signal,
+        });
+        if (seq !== requestSeqRef.current) return;
+        setMember(me);
+
+        const privacyState = await apiFetch('/api/member/privacy/state', {
+          suppressUnauthorized: true,
+          guildId: selectedGuildId,
+          signal: controller.signal,
+        });
+        if (seq !== requestSeqRef.current) return;
+        setState(privacyState);
+        setError(null);
+      } catch (err) {
+        if (err?.name === 'AbortError' || seq !== requestSeqRef.current) return;
+        if (err.status === 401) {
+          resetSessionState();
+        } else if (err.status === 403) {
+          setState(null);
+          setErasurePreview(null);
+          setConfirmErasureOpen(false);
+          if (!silent) {
+            setError(err.message || 'You do not have access to privacy controls for this server.');
+          } else {
+            toast.error(err.message || 'You do not have access to privacy controls for this server.');
+          }
+        } else if (!silent) {
+          setError(err.message || 'Could not load your privacy settings right now.');
+        } else {
+          toast.error(err.message || 'Could not refresh your privacy settings right now.');
+        }
+      } finally {
+        if (seq === requestSeqRef.current && !silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [selectedGuildId, resetSessionState, toast]
+  );
 
   useEffect(() => {
     document.title = 'My Privacy Settings · WLM Community';
     loadAll();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadAll]);
 
   const toggleRestriction = async (option) => {
@@ -183,11 +225,15 @@ export default function MemberPrivacySettings() {
     if (busyKey) return;
     setBusyKey(`export:${format}`);
     try {
-      const filename = await apiDownload(`/api/member/privacy/export?format=${format}`, {
-        filenameFallback: `wlm-my-data.${format}`,
-        suppressUnauthorized: true,
-        guildId: selectedGuildId,
-      });
+      const scopeParam = exportScope === 'all' ? 'all' : 'guild';
+      const filename = await apiDownload(
+        `/api/member/privacy/export?format=${format}&scope=${scopeParam}`,
+        {
+          filenameFallback: `wlm-my-data-${scopeParam}.${format}`,
+          suppressUnauthorized: true,
+          guildId: selectedGuildId,
+        }
+      );
       toast.success(`Downloaded ${filename}.`);
     } catch (err) {
       handleMutationError(err, 'Export failed.');
@@ -204,9 +250,9 @@ export default function MemberPrivacySettings() {
         method: 'POST',
         suppressUnauthorized: true,
         guildId: selectedGuildId,
-        body: JSON.stringify({ confirm: false }),
+        body: JSON.stringify({ confirm: false, scope: deleteScope }),
       });
-      setErasurePreview(res.summary);
+      setErasurePreview({ summary: res.summary, scope: deleteScope });
     } catch (err) {
       handleMutationError(err, 'Could not preview deletion.');
     } finally {
@@ -215,20 +261,27 @@ export default function MemberPrivacySettings() {
   };
 
   const handleConfirmErasure = async () => {
-    if (busyKey) return;
+    if (busyKey || !erasurePreview) return;
+    const scopeToExecute = erasurePreview.scope;
     setBusyKey('erasure:confirm');
     try {
       const res = await apiFetch('/api/member/privacy/delete', {
         method: 'POST',
         suppressUnauthorized: true,
         guildId: selectedGuildId,
-        body: JSON.stringify({ confirm: true }),
+        body: JSON.stringify({ confirm: true, scope: scopeToExecute }),
       });
-      setErasureDone(res.summary);
+      setErasureDone({ summary: res.summary, scope: scopeToExecute });
       setErasurePreview(null);
-      setMember(null);
-      setState(null);
-      toast.success('Your personal data has been erased and you have been signed out.');
+      setConfirmErasureOpen(false);
+      if (scopeToExecute === 'guild') {
+        toast.success('Your personal data for this server has been erased.');
+        await loadAll({ silent: true });
+      } else {
+        setMember(null);
+        setState(null);
+        toast.success('Your personal data across all servers has been erased and you have been signed out.');
+      }
     } catch (err) {
       handleMutationError(err, 'Deletion failed.');
     } finally {
@@ -245,11 +298,20 @@ export default function MemberPrivacySettings() {
     }
   };
 
+  const previewSummary = erasurePreview?.summary || null;
+  const previewScope = erasurePreview?.scope || deleteScope;
+  const retainedSharedCount = previewSummary
+    ? countStepsByActions(previewSummary.steps, ['retained_shared_network'])
+    : 0;
+
   return (
     <div className="min-h-screen bg-gray-900 text-gray-100 py-10 px-4 sm:px-6">
       <div className="max-w-3xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3 pb-1 border-b border-gray-800">
-          <Link to="/" className="inline-flex items-center gap-2.5 text-white hover:text-indigo-200 transition">
+          <Link
+            to="/"
+            className="inline-flex items-center gap-2.5 text-white hover:text-indigo-200 transition"
+          >
             <BrandBadge size="sm" />
             <span className="text-sm font-semibold tracking-tight">Wanna Learn More Network</span>
           </Link>
@@ -259,13 +321,19 @@ export default function MemberPrivacySettings() {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
           <div className="flex items-center gap-4">
-            <Link to={withGuildQuery('/profile', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
+            <Link
+              to={withGuildQuery('/profile', selectedGuildId)}
+              className="text-indigo-300 hover:text-indigo-200"
+            >
               My Profile
             </Link>
             <Link to="/legal/privacy" className="text-indigo-300 hover:text-indigo-200">
               Privacy Policy
             </Link>
-            <Link to={withGuildQuery('/privacy/request', selectedGuildId)} className="text-indigo-300 hover:text-indigo-200">
+            <Link
+              to={withGuildQuery('/privacy/request', selectedGuildId)}
+              className="text-indigo-300 hover:text-indigo-200"
+            >
               No-Login Request Form
             </Link>
           </div>
@@ -293,7 +361,8 @@ export default function MemberPrivacySettings() {
             {member && (
               <div className="flex items-center gap-3">
                 <span className="text-sm text-gray-300">
-                  Signed in as <strong className="text-white">{member.display_name || member.username}</strong>
+                  Signed in as{' '}
+                  <strong className="text-white">{member.display_name || member.username}</strong>
                 </span>
                 <button
                   type="button"
@@ -308,7 +377,8 @@ export default function MemberPrivacySettings() {
 
           {authErrorParam && !member && (
             <div className="p-3.5 rounded-xl bg-amber-900/40 border border-amber-600/60 text-amber-200 text-sm">
-              {AUTH_ERROR_MESSAGES[authErrorParam] || 'Discord sign-in could not be completed. Please try again.'}
+              {AUTH_ERROR_MESSAGES[authErrorParam] ||
+                'Discord sign-in could not be completed. Please try again.'}
             </div>
           )}
 
@@ -316,27 +386,39 @@ export default function MemberPrivacySettings() {
             <div className="rounded-xl bg-emerald-950/50 border border-emerald-600/60 p-5 space-y-2">
               <div className="flex items-center gap-2 text-emerald-300 font-semibold">
                 <CheckCircleIcon className="h-5 w-5" />
-                Personal Data Deleted
+                {erasureDone.scope === 'guild'
+                  ? 'Server Personal Data Deleted'
+                  : 'All Personal Data Deleted'}
               </div>
               <p className="text-sm text-emerald-100/90">
-                Removed {erasureDone.total_deleted} personal record(s), redacted/anonymized{' '}
-                {erasureDone.total_anonymized} community contribution(s), and kept{' '}
-                {erasureDone.total_exempt} safety/moderation record(s).
+                Removed {erasureDone.summary.total_deleted} personal record(s), redacted/anonymized{' '}
+                {erasureDone.summary.total_anonymized} community contribution(s), and kept{' '}
+                {erasureDone.summary.total_exempt} safety/moderation record(s).
+                {erasureDone.scope === 'guild' &&
+                  ' You remain signed in so you can manage other servers or adjust opt-outs.'}
               </p>
             </div>
           )}
 
           {loading ? (
-            <div className="py-12 text-center text-gray-400 text-sm">Loading your privacy controls...</div>
+            <div className="py-12 text-center text-gray-400 text-sm">
+              Loading your privacy controls...
+            </div>
           ) : error ? (
-            <div className="p-4 rounded-xl bg-red-900/40 border border-red-600/60 text-red-200 text-sm">
+            <div
+              role="alert"
+              className="p-4 rounded-xl bg-red-900/40 border border-red-600/60 text-red-200 text-sm"
+            >
               {error}
             </div>
           ) : !member ? (
             <div className="bg-gray-900/70 border border-gray-700 rounded-xl p-6 text-center space-y-4">
-              <h2 className="text-lg font-semibold text-white">Sign in with Discord to manage your data</h2>
+              <h2 className="text-lg font-semibold text-white">
+                Sign in with Discord to manage your data
+              </h2>
               <p className="text-sm text-gray-300 max-w-lg mx-auto">
-                Verify your Discord account to pause XP or game tracking, download your data in JSON or CSV, or erase your personal data instantly.
+                Verify your Discord account to pause XP or game tracking, download your data in JSON
+                or CSV, or erase your personal data instantly.
               </p>
               <div className="flex flex-wrap justify-center gap-3 pt-1">
                 <a
@@ -370,12 +452,16 @@ export default function MemberPrivacySettings() {
                     </p>
                   </div>
                 )}
+
                 {/* Opt-Outs / Processing Restrictions */}
                 <section className="space-y-3">
                   <div>
-                    <h2 className="text-lg font-semibold text-white">Pause Feature Data Collection</h2>
+                    <h2 className="text-lg font-semibold text-white">
+                      Pause Feature Data Collection
+                    </h2>
                     <p className="text-xs text-gray-400 mt-0.5">
-                      Toggle any feature below to stop new collection right away. Changes also sync with <code>/privacy</code> in Discord.
+                      Toggle any feature below to stop new collection right away. Changes also sync
+                      with <code>/privacy</code> in Discord.
                     </p>
                   </div>
                   <div className="space-y-2.5">
@@ -389,7 +475,9 @@ export default function MemberPrivacySettings() {
                           <div>
                             <p className="text-sm font-semibold text-white">{opt.label}</p>
                             <p className="text-xs text-gray-400">
-                              {opt.active ? 'Paused — no new data is being collected.' : 'Active — normal participation.'}
+                              {opt.active
+                                ? 'Paused — no new data is being collected.'
+                                : 'Active — normal participation.'}
                             </p>
                           </div>
                           <button
@@ -402,7 +490,11 @@ export default function MemberPrivacySettings() {
                                 : 'bg-amber-600/80 hover:bg-amber-600 text-white'
                             }`}
                           >
-                            {isBusy ? 'Saving...' : opt.active ? 'Resume Collection' : 'Opt Out / Pause'}
+                            {isBusy
+                              ? 'Saving...'
+                              : opt.active
+                                ? 'Resume Collection'
+                                : 'Opt Out / Pause'}
                           </button>
                         </div>
                       );
@@ -448,7 +540,11 @@ export default function MemberPrivacySettings() {
                                 : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                             }`}
                           >
-                            {isBusy ? 'Saving...' : opt.active ? 'Revoke Consent' : 'Grant Consent'}
+                            {isBusy
+                              ? 'Saving...'
+                              : opt.active
+                                ? 'Revoke Consent'
+                                : 'Grant Consent'}
                           </button>
                         </div>
                       );
@@ -461,9 +557,49 @@ export default function MemberPrivacySettings() {
                   <div>
                     <h2 className="text-lg font-semibold text-white">Download a Copy of Your Data</h2>
                     <p className="text-xs text-gray-400 mt-0.5">
-                      Export all personal records we hold for your account (XP, Tomato Game stats, Q&amp;A, Suggestions, Ask a Mod, restrictions, consents, and safety records) in JSON or spreadsheet-safe CSV.
+                      Export all personal records we hold for your account (XP, Tomato Game stats,
+                      community profile, Q&amp;A, Suggestions, Ask a Mod, restrictions, consents, and
+                      safety records) in JSON or spreadsheet-safe CSV.
                     </p>
                   </div>
+
+                  <div
+                    className="inline-flex rounded-lg bg-gray-900 border border-gray-700 p-1 text-xs"
+                    role="group"
+                    aria-label="Export scope"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={exportScope === 'guild'}
+                      onClick={() => setExportScope('guild')}
+                      className={`px-3 py-1.5 rounded-md font-medium transition ${
+                        exportScope === 'guild'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-gray-300 hover:text-white'
+                      }`}
+                    >
+                      This server only
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={exportScope === 'all'}
+                      onClick={() => setExportScope('all')}
+                      className={`px-3 py-1.5 rounded-md font-medium transition ${
+                        exportScope === 'all'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-gray-300 hover:text-white'
+                      }`}
+                    >
+                      All servers
+                    </button>
+                  </div>
+
+                  <p className="text-xs text-gray-400">
+                    {exportScope === 'guild'
+                      ? 'Exports records tied to the currently selected server (plus any shared Community Network data it uses).'
+                      : 'Exports all of your records across every Discord server using this bot.'}
+                  </p>
+
                   <div className="flex flex-wrap gap-3">
                     <button
                       type="button"
@@ -492,14 +628,65 @@ export default function MemberPrivacySettings() {
                     <div className="flex items-start gap-3">
                       <ExclamationTriangleIcon className="h-6 w-6 text-red-400 shrink-0 mt-0.5" />
                       <div>
-                        <h2 className="text-base font-semibold text-red-200">Delete My Personal Data</h2>
+                        <h2 className="text-base font-semibold text-red-200">
+                          Delete My Personal Data
+                        </h2>
                         <p className="text-xs text-red-100/80 mt-1 leading-relaxed">
-                          Permanently removes your XP, Tomato Game progress, votes, preferences, and active sessions, and redacts/anonymizes your Q&amp;A, Suggestions, and Ask a Mod text. Safety warnings and moderation audit logs remain exempt for community safety.
+                          Choose whether to erase your personal data for{' '}
+                          <strong>this server only</strong> or across{' '}
+                          <strong>all servers using this bot</strong>. Safety warnings and
+                          moderation audit logs remain exempt for community safety.
                         </p>
                       </div>
                     </div>
 
-                    {!erasurePreview ? (
+                    <div className="space-y-1.5">
+                      <div
+                        className="inline-flex rounded-lg bg-gray-900 border border-red-800/70 p-1 text-xs"
+                        role="group"
+                        aria-label="Deletion scope"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={deleteScope === 'guild'}
+                          onClick={() => {
+                            setDeleteScope('guild');
+                            setErasurePreview(null);
+                            setConfirmErasureOpen(false);
+                          }}
+                          className={`px-3 py-1.5 rounded-md font-medium transition ${
+                            deleteScope === 'guild'
+                              ? 'bg-red-600 text-white'
+                              : 'text-gray-300 hover:text-white'
+                          }`}
+                        >
+                          This server only
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={deleteScope === 'all'}
+                          onClick={() => {
+                            setDeleteScope('all');
+                            setErasurePreview(null);
+                            setConfirmErasureOpen(false);
+                          }}
+                          className={`px-3 py-1.5 rounded-md font-medium transition ${
+                            deleteScope === 'all'
+                              ? 'bg-red-600 text-white'
+                              : 'text-gray-300 hover:text-white'
+                          }`}
+                        >
+                          All servers
+                        </button>
+                      </div>
+                      <p className="text-xs text-red-100/75">
+                        {deleteScope === 'guild'
+                          ? 'Removes your XP, profile, and server-local records for the selected server only. Shared Community Network data used by other active servers is kept intact unless you choose "All servers".'
+                          : 'Permanently erases your XP, Tomato Game progress, profiles, donor links, votes, preferences, and active sessions across EVERY Discord server on this bot and signs you out.'}
+                      </p>
+                    </div>
+
+                    {!previewSummary ? (
                       <button
                         type="button"
                         disabled={busyKey === 'erasure:preview'}
@@ -507,35 +694,63 @@ export default function MemberPrivacySettings() {
                         className="inline-flex items-center gap-2 rounded-lg bg-red-600/80 hover:bg-red-600 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-white transition"
                       >
                         <TrashIcon className="h-4 w-4" />
-                        {busyKey === 'erasure:preview' ? 'Checking Records...' : 'Preview What Would Be Deleted'}
+                        {busyKey === 'erasure:preview'
+                          ? 'Checking Records...'
+                          : deleteScope === 'guild'
+                            ? 'Preview This Server Deletion'
+                            : 'Preview All-Servers Deletion'}
                       </button>
                     ) : (
                       <div className="rounded-lg bg-gray-900/90 border border-red-600/50 p-4 space-y-3 text-xs text-gray-200">
-                        <p className="font-semibold text-red-200 text-sm">Deletion Impact Preview</p>
-                        <p>
-                          <strong>Will be permanently deleted ({erasurePreview.total_deleted}):</strong>{' '}
-                          {formatStepBreakdown(erasurePreview.steps, ['hard_delete'])}
+                        <p className="font-semibold text-red-200 text-sm">
+                          Deletion Impact Preview (
+                          {previewScope === 'guild' ? 'This Server Only' : 'All Servers'})
                         </p>
                         <p>
-                          <strong>Will be redacted &amp; anonymized ({erasurePreview.total_anonymized}):</strong>{' '}
-                          {formatStepBreakdown(erasurePreview.steps, ['anonymize', 'sentinel'])}
+                          <strong>Will be permanently deleted ({previewSummary.total_deleted}):</strong>{' '}
+                          {formatStepBreakdown(previewSummary.steps, ['hard_delete'])}
                         </p>
                         <p>
-                          <strong>Retained for safety / legal accountability ({erasurePreview.total_exempt}):</strong>{' '}
-                          {formatStepBreakdown(erasurePreview.steps, ['exempt'])}
+                          <strong>
+                            Will be redacted &amp; anonymized ({previewSummary.total_anonymized}):
+                          </strong>{' '}
+                          {formatStepBreakdown(previewSummary.steps, ['anonymize', 'sentinel'])}
+                        </p>
+                        {retainedSharedCount > 0 && (
+                          <p className="text-indigo-200">
+                            <strong>
+                              Retained for other servers in your Community Network (
+                              {retainedSharedCount}):
+                            </strong>{' '}
+                            {formatStepBreakdown(previewSummary.steps, ['retained_shared_network'])}
+                          </p>
+                        )}
+                        <p>
+                          <strong>
+                            Retained for safety / legal accountability ({previewSummary.total_exempt}
+                            ):
+                          </strong>{' '}
+                          {formatStepBreakdown(previewSummary.steps, ['exempt'])}
                         </p>
                         <div className="flex flex-wrap gap-3 pt-2">
                           <button
                             type="button"
                             disabled={busyKey === 'erasure:confirm'}
-                            onClick={handleConfirmErasure}
+                            onClick={() => setConfirmErasureOpen(true)}
                             className="rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white transition"
                           >
-                            {busyKey === 'erasure:confirm' ? 'Deleting...' : 'Permanently Delete My Data'}
+                            {busyKey === 'erasure:confirm'
+                              ? 'Deleting...'
+                              : previewScope === 'guild'
+                                ? 'Delete My Data for This Server...'
+                                : 'Permanently Delete All My Data...'}
                           </button>
                           <button
                             type="button"
-                            onClick={() => setErasurePreview(null)}
+                            onClick={() => {
+                              setErasurePreview(null);
+                              setConfirmErasureOpen(false);
+                            }}
                             className="rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2 text-xs font-semibold text-gray-100 transition"
                           >
                             Cancel
@@ -550,6 +765,27 @@ export default function MemberPrivacySettings() {
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmErasureOpen && Boolean(previewSummary)}
+        variant="danger"
+        title={
+          previewScope === 'guild'
+            ? 'Permanently delete your data for this server?'
+            : 'Permanently delete your data across ALL servers?'
+        }
+        description={
+          previewScope === 'guild'
+            ? `This will permanently delete ${previewSummary?.total_deleted ?? 0} record(s) and anonymize ${previewSummary?.total_anonymized ?? 0} contribution(s) for the selected server. Records in other servers (and any shared Community Network data used by other servers) remain untouched, and you will stay signed in.`
+            : `This will permanently delete ${previewSummary?.total_deleted ?? 0} record(s), anonymize ${previewSummary?.total_anonymized ?? 0} contribution(s), revoke any verified Supporter donor links, and immediately sign you out across EVERY Discord server using this bot. This cannot be undone.`
+        }
+        confirmLabel={
+          previewScope === 'guild' ? 'Delete This Server Data' : 'Delete All My Data'
+        }
+        busy={busyKey === 'erasure:confirm'}
+        onConfirm={handleConfirmErasure}
+        onCancel={() => setConfirmErasureOpen(false)}
+      />
     </div>
   );
 }

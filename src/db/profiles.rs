@@ -152,15 +152,23 @@ pub fn validate_https_avatar_url(raw: Option<&str>) -> ProfileResult<Option<Stri
         )));
     }
     let parsed = Url::parse(trimmed).map_err(|_| {
-        ProfileError::Validation("Avatar URL must be a valid https:// URL.".to_string())
+        ProfileError::Validation(
+            "Avatar URL must be a valid Discord CDN https:// URL (cdn.discordapp.com or media.discordapp.net)."
+                .to_string(),
+        )
     })?;
+    let host_ok = parsed.host_str().is_some_and(|h| {
+        h.eq_ignore_ascii_case("cdn.discordapp.com")
+            || h.eq_ignore_ascii_case("media.discordapp.net")
+    });
     if parsed.scheme() != "https"
-        || parsed.host_str().is_none()
+        || !host_ok
+        || parsed.port().is_some()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
     {
         return Err(ProfileError::Validation(
-            "Avatar URL must use https:// with a valid host and no embedded credentials."
+            "Avatar URL must be an https:// URL on cdn.discordapp.com or media.discordapp.net (no custom ports or embedded credentials)."
                 .to_string(),
         ));
     }
@@ -434,10 +442,11 @@ pub async fn list_profiles_admin(
 
 /// Find members whose birthday matches `local_date` (celebrating Feb 29 birthdays on Feb 28 in
 /// non-leap years), excluding anyone already announced for `local_date` and excluding anyone with
-/// an active GDPR `birthday_announcements` processing restriction.
+/// an active GDPR `birthday_announcements` processing restriction in `privacy_scope_key`.
 pub async fn find_unannounced_birthdays_for_date(
     pool: &PgPool,
     guild_id: u64,
+    privacy_scope_key: &str,
     local_date: NaiveDate,
 ) -> ProfileResult<Vec<MemberProfileRow>> {
     let month = local_date.month() as i16;
@@ -468,6 +477,7 @@ pub async fn find_unannounced_birthdays_for_date(
               SELECT 1
               FROM processing_restrictions pr
               WHERE pr.user_id = mp.user_id
+                AND pr.scope_key = $6
                 AND pr.restriction_type = 'birthday_announcements'
                 AND pr.lifted_at IS NULL
           )
@@ -479,6 +489,7 @@ pub async fn find_unannounced_birthdays_for_date(
     .bind(day)
     .bind(include_leap_feb29)
     .bind(&date_key)
+    .bind(privacy_scope_key)
     .fetch_all(pool)
     .await?;
 
@@ -559,10 +570,15 @@ mod tests {
         assert_eq!(validate_https_avatar_url(None).unwrap(), None);
         assert_eq!(validate_https_avatar_url(Some("   ")).unwrap(), None);
         assert!(validate_https_avatar_url(Some("https://cdn.discordapp.com/a.png")).is_ok());
+        assert!(validate_https_avatar_url(Some("https://media.discordapp.net/a.png")).is_ok());
+        assert!(validate_https_avatar_url(Some("https://example.com/a.png")).is_err());
+        assert!(validate_https_avatar_url(Some("https://cdn.discordapp.com:8443/a.png")).is_err());
         assert!(validate_https_avatar_url(Some("http://cdn.discordapp.com/a.png")).is_err());
         assert!(validate_https_avatar_url(Some("javascript:alert(1)")).is_err());
         assert!(validate_https_avatar_url(Some("data:image/png;base64,abc")).is_err());
         assert!(validate_https_avatar_url(Some("/relative/path.png")).is_err());
-        assert!(validate_https_avatar_url(Some("https://user:pass@example.com/a.png")).is_err());
+        assert!(
+            validate_https_avatar_url(Some("https://user:pass@cdn.discordapp.com/a.png")).is_err()
+        );
     }
 }

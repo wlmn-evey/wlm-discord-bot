@@ -13,6 +13,7 @@ import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
+import BotIdentityCard from '../components/setup/BotIdentityCard';
 import DiscordPreviewCard from '../components/setup/DiscordPreviewCard';
 import AdminOpsPanel from '../components/setup/AdminOpsPanel';
 import {
@@ -53,13 +54,14 @@ function formFromConfig(cfg) {
     tomato_splatted_role_id: cfg.tomato_splatted_role_disabled
       ? '__disabled__'
       : cfg.tomato_splatted_role_id || 'auto',
+    tomato_chat_drops_enabled: Boolean(cfg.tomato_chat_drops_enabled),
     busy_mode: cfg.busy_mode || 'balanced',
     busy_exempt_channel_ids: cfg.busy_exempt_channel_ids || [],
     busy_exempt_category_ids: cfg.busy_exempt_category_ids || [],
   };
 }
 
-function Configuration({ user, onDirtyChange }) {
+function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   const toast = useToast();
   const { refreshGuilds } = useGuilds();
   const guildMeta = useGuildMetadata();
@@ -77,6 +79,7 @@ function Configuration({ user, onDirtyChange }) {
   );
   const [showAllSettings, setShowAllSettings] = useState(false);
   const [sampleNick, setSampleNick] = useState('Alex (she/her)');
+  const [botNamePreview, setBotNamePreview] = useState('');
 
   const loadConfig = useCallback(async () => {
     try {
@@ -163,6 +166,7 @@ function Configuration({ user, onDirtyChange }) {
           form.tomato_splatted_role_id === '__disabled__'
             ? null
             : form.tomato_splatted_role_id || 'auto',
+        tomato_chat_drops_enabled: Boolean(form.tomato_chat_drops_enabled),
         busy_mode: form.busy_mode || 'balanced',
         busy_exempt_channel_ids: form.busy_exempt_channel_ids || [],
         busy_exempt_category_ids: form.busy_exempt_category_ids || [],
@@ -207,7 +211,14 @@ function Configuration({ user, onDirtyChange }) {
       return <ModerationStepPanel form={form} updateField={updateField} onFocusStep={focus} />;
     }
     if (stepId === 'leveling') {
-      return <LevelingStepPanel form={form} updateField={updateField} onFocusStep={focus} />;
+      return (
+        <LevelingStepPanel
+          form={form}
+          updateField={updateField}
+          onFocusStep={focus}
+          onBeforeNavigate={onBeforeNavigate}
+        />
+      );
     }
     if (stepId === 'sam') {
       return <SamSkipListStepPanel form={form} updateField={updateField} onFocusStep={focus} />;
@@ -285,11 +296,31 @@ function Configuration({ user, onDirtyChange }) {
             form={form}
             config={config}
             sampleNick={sampleNick}
+            botName={botNamePreview}
           />
         ) : null
       }
     >
       <div className="space-y-6 pb-24">
+        {/* Per-Server Bot Identity (Immediate Discord Nickname Control) */}
+        <BotIdentityCard
+          config={config}
+          onDraftChange={setBotNamePreview}
+          onUpdated={(res) => {
+            setConfig((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    bot_nickname: res.bot_nickname,
+                    bot_display_name: res.bot_display_name,
+                    bot_global_name: res.bot_global_name,
+                  }
+                : prev
+            );
+            refreshGuilds();
+          }}
+        />
+
         {/* Step Progress Strip */}
         <div className="bg-gray-800 border border-gray-700 rounded-xl p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-400">

@@ -142,9 +142,7 @@ pub async fn run_retention_cleanup(
     }
 
     // 2. Anonymize lifted_by on lifted restrictions older than 365 days within this guild's privacy scope
-    let privacy_scope = crate::db::networks::resolve_privacy_scope_key(pool, guild_id)
-        .await
-        .unwrap_or_else(|_| crate::db::networks::guild_scope_key(guild_id));
+    let privacy_scope = crate::db::networks::resolve_privacy_scope_key(pool, guild_id).await?;
     let restriction_cutoff = (Utc::now() - Duration::days(365))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
@@ -178,8 +176,12 @@ pub async fn run_retention_cleanup(
     .await?
     .rows_affected() as i64;
 
-    // 4. Prune stale sessions
-    report.stale_sessions_pruned = match crate::db::sessions::prune_stale_sessions(pool).await {
+    // 4. Prune guild-scoped stale sessions (avoids returning cross-guild counts to a guild admin)
+    report.stale_sessions_pruned = match crate::db::sessions::prune_stale_sessions_for_guild(
+        pool, guild_id,
+    )
+    .await
+    {
         Ok(n) => n as i64,
         Err(err) => {
             warn!(guild_id, error = %err, "Failed to prune stale sessions during retention sweep");
@@ -217,9 +219,13 @@ pub async fn run_retention_cleanup(
     sam_tx.commit().await?;
     report.sam_history_pruned = cascaded_history.max(deleted_runs);
 
-    // 6. Prune expired Goose arsenal rows, stale goose_activity, and anonymize aged Goose event IDs
-    report.goose_arsenal_pruned = match crate::db::goose::cleanup_expired_arsenal(pool, Utc::now())
-        .await
+    // 6. Prune expired guild-scoped Goose arsenal rows, stale goose_activity, and anonymize aged Goose event IDs
+    report.goose_arsenal_pruned = match crate::db::goose::cleanup_expired_arsenal_for_guild(
+        pool,
+        guild_id,
+        Utc::now(),
+    )
+    .await
     {
         Ok(n) => n as i64,
         Err(err) => {

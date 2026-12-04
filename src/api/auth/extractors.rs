@@ -240,7 +240,9 @@ async fn load_cookie_session(
 
 /// Resolve live (or persisted) capabilities and membership for `(session, guild_id)` with strict
 /// tenant isolation:
-/// - Bot Owners always receive full capabilities on any allowed guild.
+/// - Durably checks `session_guild_revocations` FIRST so per-guild force-revocation cannot be
+///   bypassed by live Discord role re-hydration (fails closed with `503` on DB error).
+/// - Bot Owners always receive full capabilities on any allowed, non-revoked guild.
 /// - When Discord is connected, live cache/REST is authoritative and syncs `session_guild_access`.
 /// - When Discord is offline, uses `session_guild_access` for `(session_id, guild_id)`.
 /// - Only falls back to legacy `sessions` booleans when the session has ZERO `session_guild_access`
@@ -249,24 +251,51 @@ async fn resolve_capabilities_for_guild(
     state: &AppState,
     loaded: &LoadedSession,
     guild_id: Option<u64>,
-) -> (StaffCapabilities, bool) {
+) -> Result<(StaffCapabilities, bool), ApiError> {
+    if let Some(gid) = guild_id {
+        match db::sessions::is_session_revoked_for_guild(&state.pool, &loaded.session_id, gid).await
+        {
+            Ok(true) => {
+                return Err(ApiError::with_code(
+                    StatusCode::UNAUTHORIZED,
+                    "session_revoked_for_guild",
+                    "Your session for this server has been revoked. Please sign in again.",
+                ));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                error!(
+                    guild_id = gid,
+                    user_id = loaded.uid,
+                    error = %err,
+                    "Failed to check per-guild session revocation; failing closed"
+                );
+                return Err(ApiError::with_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "auth_unavailable",
+                    "Unable to verify session status right now. Please try again.",
+                ));
+            }
+        }
+    }
+
     if state.config.is_bot_owner(loaded.uid) {
-        return (
+        return Ok((
             StaffCapabilities {
                 is_admin: true,
                 is_moderator: true,
                 is_welcome_wagon: true,
             },
             true,
-        );
+        ));
     }
 
     let Some(gid) = guild_id else {
-        return (loaded.legacy_caps, loaded.legacy_is_guild_member);
+        return Ok((loaded.legacy_caps, loaded.legacy_is_guild_member));
     };
 
     if !state.is_guild_allowed(gid) {
-        return (StaffCapabilities::default(), false);
+        return Ok((StaffCapabilities::default(), false));
     }
 
     if let Some((fresh_caps, fresh_member)) =
@@ -282,20 +311,20 @@ async fn resolve_capabilities_for_guild(
             fresh_member,
         )
         .await;
-        return (fresh_caps, fresh_member);
+        return Ok((fresh_caps, fresh_member));
     }
 
     if let Ok(Some(row)) =
         db::sessions::get_session_guild_access(&state.pool, &loaded.session_id, gid).await
     {
-        return (
+        return Ok((
             StaffCapabilities {
                 is_admin: row.is_admin,
                 is_moderator: row.is_moderator,
                 is_welcome_wagon: row.is_welcome_wagon,
             },
             row.is_guild_member,
-        );
+        ));
     }
 
     // Strict tenant isolation: if this session has explicit `session_guild_access` rows for other
@@ -304,14 +333,14 @@ async fn resolve_capabilities_for_guild(
         .await
         .unwrap_or_default();
     if !existing_grants.is_empty() {
-        return (StaffCapabilities::default(), false);
+        return Ok((StaffCapabilities::default(), false));
     }
 
     let primary_gid = state.primary_guild_id().await;
     if primary_gid == Some(gid) {
-        (loaded.legacy_caps, loaded.legacy_is_guild_member)
+        Ok((loaded.legacy_caps, loaded.legacy_is_guild_member))
     } else {
-        (StaffCapabilities::default(), false)
+        Ok((StaffCapabilities::default(), false))
     }
 }
 
@@ -353,7 +382,7 @@ impl FromRequestParts<AppState> for MemberAuth {
 
         let loaded = load_cookie_session(parts, state).await?;
         let (live_caps, is_guild_member) =
-            resolve_capabilities_for_guild(state, &loaded, target_guild_id).await;
+            resolve_capabilities_for_guild(state, &loaded, target_guild_id).await?;
         Ok(MemberAuth(MemberSession {
             user_id: loaded.uid.to_string(),
             username: loaded.username,
@@ -383,10 +412,10 @@ impl FromRequestParts<AppState> for OptionalMemberAuth {
             .ok()
             .flatten();
         match load_cookie_session(parts, state).await {
-            Ok(loaded) => {
-                let (live_caps, is_guild_member) =
-                    resolve_capabilities_for_guild(state, &loaded, target_guild_id).await;
-                Ok(OptionalMemberAuth(Some(MemberSession {
+            Ok(loaded) => match resolve_capabilities_for_guild(state, &loaded, target_guild_id)
+                .await
+            {
+                Ok((live_caps, is_guild_member)) => Ok(OptionalMemberAuth(Some(MemberSession {
                     user_id: loaded.uid.to_string(),
                     username: loaded.username,
                     display_name: loaded.display_name,
@@ -399,8 +428,9 @@ impl FromRequestParts<AppState> for OptionalMemberAuth {
                     guild_id_u64: target_guild_id,
                     session_id: Some(loaded.session_id),
                     manageable_guilds_json: loaded.manageable_guilds_json,
-                })))
-            }
+                }))),
+                Err(_) => Ok(OptionalMemberAuth(None)),
+            },
             Err(_) => Ok(OptionalMemberAuth(None)),
         }
     }
@@ -601,7 +631,13 @@ impl FromRequestParts<AppState> for AnyStaffSessionAuth {
 
         let is_bot_owner = state.config.is_bot_owner(loaded.uid);
         let (target_caps, _) =
-            resolve_capabilities_for_guild(state, &loaded, target_guild_id).await;
+            match resolve_capabilities_for_guild(state, &loaded, target_guild_id).await {
+                Ok(pair) => pair,
+                Err(err) if err.code == Some("session_revoked_for_guild") => {
+                    (StaffCapabilities::default(), false)
+                }
+                Err(err) => return Err(err),
+            };
 
         let has_manageable = loaded
             .manageable_guilds_json
@@ -687,7 +723,8 @@ impl FromRequestParts<AppState> for StaffAuth {
         }
 
         let is_bot_owner = state.config.is_bot_owner(loaded.uid);
-        let (live_caps, _) = resolve_capabilities_for_guild(state, &loaded, target_guild_id).await;
+        let (live_caps, _) =
+            resolve_capabilities_for_guild(state, &loaded, target_guild_id).await?;
 
         if !live_caps.has_any_staff_access() {
             // Check whether the user still has staff access on ANY other guild or manageable servers.

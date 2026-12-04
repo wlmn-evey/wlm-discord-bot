@@ -35,7 +35,7 @@ fn map_privacy_error(err: PrivacyError) -> ApiError {
     }
 }
 
-async fn revoke_erased_supporter_roles(
+pub(crate) async fn revoke_erased_supporter_roles(
     state: &AppState,
     user_id: u64,
     verified_donor_guilds: &[u64],
@@ -391,8 +391,8 @@ pub async fn export_my_data(
         .scope
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("guild"))
-        && let Some(gid) = member.guild_id_u64
     {
+        let gid = member.require_guild_id()?;
         let scope = PrivacyScope::for_guild(&state.pool, gid)
             .await
             .map_err(map_privacy_error)?;

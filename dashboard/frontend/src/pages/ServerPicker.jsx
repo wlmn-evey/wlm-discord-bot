@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowPathIcon,
@@ -55,8 +55,13 @@ export default function ServerPicker() {
     allowlistEnabled,
     isBotOwner,
     loading,
+    loadedOnce,
     refreshGuilds,
   } = useGuilds();
+
+  useEffect(() => {
+    document.title = 'Your Discord Servers · WLM Staff Dashboard';
+  }, []);
 
   const handleRefresh = async () => {
     const res = await refreshGuilds();
@@ -128,7 +133,11 @@ export default function ServerPicker() {
           </h3>
         </div>
 
-        {connectedGuilds.length === 0 ? (
+        {loading && !loadedOnce && connectedGuilds.length === 0 ? (
+          <div className="rounded-2xl bg-gray-800 border border-gray-700 p-8 text-center text-sm text-gray-400">
+            Loading your connected Discord servers...
+          </div>
+        ) : connectedGuilds.length === 0 ? (
           <div className="rounded-2xl bg-gray-800 border border-gray-700 p-8 text-center space-y-3">
             <ServerStackIcon className="h-10 w-10 text-gray-500 mx-auto" />
             <h4 className="text-base font-semibold text-white">No connected servers yet</h4>
@@ -198,6 +207,15 @@ export default function ServerPicker() {
                       ) : (
                         <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-900 text-gray-400 border border-gray-700">
                           Isolated Server
+                        </span>
+                      )}
+
+                      {g.bot_nickname && (
+                        <span
+                          className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-indigo-950/70 text-indigo-200 border border-indigo-500/40"
+                          title="Custom bot nickname in this server (default: WLMNOP)"
+                        >
+                          Bot: {g.bot_nickname}
                         </span>
                       )}
 

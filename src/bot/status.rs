@@ -312,11 +312,13 @@ pub async fn status(ctx: BotContext<'_>) -> Result<(), BotError> {
         "🚩 **{active_flags}** open flags · 🔒 **{active_locks}** locked channels · ⏳ **{waiting_count}** waiting (+{stranded_count} roleless) · 🎓 **{pending_grads}** queued grads"
     );
 
+    let bot_name = state.bot_display_name(Some(gid)).await;
+
     let card = vec![container(
         accent,
         vec![
             text(format!(
-                "## 🩺 Bot & Server Health\n{status_headline}\n**Uptime:** `{uptime_str}` · **Ping:** `{ping_str}` · **Member Sync:** {cache_line}\n{scope_line}"
+                "## 🩺 {bot_name} & Server Health\n{status_headline}\n**Uptime:** `{uptime_str}` · **Ping:** `{ping_str}` · **Member Sync:** {cache_line}\n{scope_line}"
             )),
             divider(),
             text(format!(

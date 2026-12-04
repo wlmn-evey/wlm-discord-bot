@@ -1,13 +1,19 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
 use rand::Rng;
-use serenity::{ChannelId, Color, CreateAllowedMentions, GuildId, Reaction, ReactionType, UserId};
+use serenity::{ChannelId, Color, CreateAllowedMentions, CreateMessage, GuildId, Reaction, UserId};
 use tracing::warn;
 
+use crate::bot::busy::{
+    BusyMode, ChannelBusyLevel, channel_busy_level_from_settings, spawn_auto_delete,
+    try_claim_busy_notice_slot,
+};
 use crate::bot::ui::{container, divider, section_thumb, text, v2_channel_message};
 use crate::db;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::xp_ledger::{
     PassiveXpAwardInput, XpSource, apply_multiplier, effective_multiplier_for_roles,
 };
@@ -15,14 +21,6 @@ use crate::state::AppState;
 
 use super::exclusions::is_channel_xp_excluded;
 use super::rewards::{format_with_commas, grant_level_rewards_with_handles};
-
-fn reaction_emoji_key(emoji: &ReactionType) -> String {
-    match emoji {
-        ReactionType::Custom { id, .. } => format!("c{}", id.get()),
-        ReactionType::Unicode(s) => s.to_string(),
-        _ => "other".to_string(),
-    }
-}
 
 /// Award passive Reaction XP when a member adds a reaction to someone else's message.
 pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state: &AppState) {
@@ -53,18 +51,8 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         return;
     }
 
-    // Prevent self-reactions (reactor == message author). Fail safe if author matches.
+    // Fast-path self-reaction rejection when the gateway includes message_author_id.
     if reaction.message_author_id == Some(user_id) {
-        return;
-    }
-    // If gateway omitted message_author_id, double-check cache/message to prevent self-farming.
-    if reaction.message_author_id.is_none()
-        && let Ok(msg) = reaction
-            .channel_id
-            .message(&ctx.http, reaction.message_id)
-            .await
-        && msg.author.id == user_id
-    {
         return;
     }
 
@@ -84,13 +72,34 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         return;
     }
 
-    // Fast-path in-memory cooldown
+    // Fast-path in-memory cooldown (per-entry expiration, zero cross-guild eviction)
     let now_inst = Instant::now();
     let cd_dur = Duration::from_secs(xp_cfg.reaction_cooldown_seconds.max(1) as u64);
-    if let Some(last) = state.xp_reaction_cooldowns.get(&(gid, uid))
-        && now_inst.duration_since(*last) < cd_dur
-    {
+    if state.is_xp_reaction_cooldown_active(gid, uid, now_inst) {
         return;
+    }
+
+    // If gateway omitted message_author_id, fetch the message AFTER checking enabled + cooldown
+    // and fail CLOSED on error so self-reaction XP farming is impossible.
+    if reaction.message_author_id.is_none() {
+        match reaction
+            .channel_id
+            .message(&ctx.http, reaction.message_id)
+            .await
+        {
+            Ok(msg) if msg.author.id == user_id => return,
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    channel_id = reaction.channel_id.get(),
+                    message_id = reaction.message_id.get(),
+                    error = %err,
+                    "Failed to verify reacted message author; skipping reaction XP (fail-closed)"
+                );
+                return;
+            }
+        }
     }
 
     // Skip Ask-a-Mod private threads
@@ -151,12 +160,6 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         return;
     }
 
-    if state.xp_reaction_cooldowns.len() > 1000 {
-        state
-            .xp_reaction_cooldowns
-            .retain(|_, ts| now_inst.duration_since(*ts) < cd_dur);
-    }
-
     let multipliers = db::xp_ledger::list_role_multipliers(&state.pool, guild_id.get())
         .await
         .unwrap_or_default();
@@ -173,9 +176,10 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
         return;
     }
 
-    let emoji_key = reaction_emoji_key(&reaction.emoji);
+    // Key idempotency by `(guild, user, message)` (1 Reaction XP award per user per message,
+    // blocking both remove/re-add and multi-emoji farming on the same message).
     let idem_key = format!(
-        "reaction:{}:{}:{}:{emoji_key}",
+        "reaction:{}:{}:{}",
         guild_id.get(),
         uid,
         reaction.message_id.get()
@@ -188,7 +192,7 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
             source: XpSource::Reaction,
             amount: xp_gain,
             daily_cap: xp_cfg.reaction_daily_cap,
-            cooldown_seconds: None,
+            cooldown_seconds: Some(xp_cfg.reaction_cooldown_seconds),
             reason: "Reaction XP",
             idempotency_key: Some(&idem_key),
             now: Utc::now(),
@@ -204,7 +208,7 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     };
 
     if outcome.awarded {
-        state.xp_reaction_cooldowns.insert((gid, uid), now_inst);
+        state.record_xp_reaction_cooldown(gid, uid, now_inst, cd_dur);
     }
     if !outcome.leveled_up() {
         return;
@@ -224,11 +228,13 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
     announce_passive_level_up(
         &ctx.http,
         &ctx.cache,
+        state,
         guild_id,
         user_id,
         outcome.new_level,
         outcome.total_xp,
         &unlocked_rewards,
+        &gcfg,
         guild_settings.as_ref(),
         Some(reaction.channel_id),
     )
@@ -236,35 +242,34 @@ pub async fn on_reaction_add(ctx: &serenity::Context, reaction: &Reaction, state
 }
 
 /// Shared level-up notification helper for non-message passive XP (Reaction & Voice).
-/// Uses the configured dedicated level-up channel when set, or falls back to `fallback_channel`
-/// (reaction channel) if available; fails open so notification failures never affect XP awards.
+/// Respects `gcfg.level_up_announcements`, `level_up_overflow_only`, and `BusyMode`/`ChannelBusyLevel`,
+/// failing open so notification failures never affect XP awards.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn announce_passive_level_up(
-    http: &serenity::Http,
+    http: &Arc<serenity::Http>,
     cache: &serenity::Cache,
+    state: &AppState,
     guild_id: GuildId,
     user_id: UserId,
     new_level: i64,
     total_xp: i64,
     unlocked_rewards: &[String],
+    gcfg: &ResolvedGuildConfig,
     guild_settings: Option<&db::settings::GuildSettingsRow>,
     fallback_channel: Option<serenity::GenericChannelId>,
 ) {
-    let announce_enabled = guild_settings
-        .map(|s| s.level_up_announcements)
-        .unwrap_or(true);
-    if !announce_enabled {
+    if !gcfg.level_up_announcements {
         return;
     }
 
-    let dest = guild_settings
-        .and_then(|s| s.resolve_opt_u64(s.level_up_channel_id, "level_up_channel_id", None))
+    let configured_channel = gcfg
+        .level_up_channel_id
         .and_then(std::num::NonZeroU64::new)
-        .map(|nz| ChannelId::new(nz.get()).widen())
-        .or(fallback_channel);
-    let Some(dest_ch) = dest else {
-        return;
-    };
+        .filter(|nz| crate::bot::channel_belongs_to_guild(cache, guild_id.get(), nz.get()))
+        .map(|nz| ChannelId::new(nz.get()).widen());
+    let overflow_only = gcfg.level_up_overflow_only;
+    let busy_mode = BusyMode::from_str_lossy(&gcfg.busy_mode);
+    let effective_overflow_only = overflow_only && busy_mode != BusyMode::Off;
 
     let (display_name, avatar_url) = cache
         .guild(guild_id)
@@ -281,31 +286,167 @@ pub(crate) async fn announce_passive_level_up(
         });
 
     let total_xp_str = format_with_commas(total_xp);
-    let mut children = vec![section_thumb(
-        vec![
-            format!("### ✨ Level Up, <@{}>!", user_id.get()),
-            format!(
-                "Way to go, **{display_name}**! You just hit **Level {new_level}** (`{total_xp_str} XP` total)."
-            ),
-        ],
-        avatar_url,
-        Some("Member avatar".into()),
-    )];
-    if !unlocked_rewards.is_empty() {
-        children.push(divider());
-        children.push(text(unlocked_rewards.join("\n")));
+    let build_card = |with_ping: bool| {
+        let heading = if with_ping {
+            format!("### ✨ Level Up, <@{}>!", user_id.get())
+        } else {
+            "### ✨ Level Up!".to_string()
+        };
+        let mut children = vec![section_thumb(
+            vec![
+                heading,
+                format!(
+                    "Way to go, **{display_name}**! You just hit **Level {new_level}** (`{total_xp_str} XP` total)."
+                ),
+            ],
+            avatar_url.clone(),
+            Some("Member avatar".into()),
+        )];
+        if !unlocked_rewards.is_empty() {
+            children.push(divider());
+            children.push(text(unlocked_rewards.join("\n")));
+        }
+        vec![container(Color::GOLD, children)]
+    };
+
+    let has_rewards = !unlocked_rewards.is_empty();
+    let compact_toast = || {
+        let reward_tail = if has_rewards {
+            format!(" · {}", unlocked_rewards.join(" · "))
+        } else {
+            String::new()
+        };
+        format!("✨ **{display_name}** just hit **Level {new_level}**!{reward_tail}")
+    };
+
+    // Dedicated level-up channel mode (when Adaptive Overflow is off, Busy-Awareness is off,
+    // or there is no source text channel such as Voice XP).
+    if let Some(dest) = configured_channel
+        && (!effective_overflow_only || fallback_channel.is_none())
+    {
+        let payload = v2_channel_message(
+            build_card(true),
+            CreateAllowedMentions::new().users(vec![user_id]),
+        );
+        match dest.send_message(http, payload).await {
+            Ok(_) => return,
+            Err(err) => {
+                warn!(
+                    channel_id = dest.get(),
+                    user_id = user_id.get(),
+                    error = %err,
+                    "Could not send passive XP level-up announcement to dedicated channel"
+                );
+                if fallback_channel.is_none() || fallback_channel == Some(dest) {
+                    return;
+                }
+            }
+        }
     }
 
-    let payload = v2_channel_message(
-        vec![container(Color::GOLD, children)],
-        CreateAllowedMentions::new().users(vec![user_id]),
-    );
-    if let Err(err) = dest_ch.send_message(http, payload).await {
-        warn!(
-            channel_id = dest_ch.get(),
-            user_id = user_id.get(),
-            error = %err,
-            "Could not send passive XP level-up announcement"
-        );
+    let Some(fallback_ch) = fallback_channel else {
+        return;
+    };
+
+    let busy_level =
+        channel_busy_level_from_settings(state, cache, guild_id, fallback_ch, guild_settings);
+
+    match busy_level {
+        ChannelBusyLevel::Quiet => {
+            let payload = v2_channel_message(
+                build_card(true),
+                CreateAllowedMentions::new().users(vec![user_id]),
+            );
+            if let Err(err) = fallback_ch.send_message(http, payload).await {
+                warn!(
+                    channel_id = fallback_ch.get(),
+                    user_id = user_id.get(),
+                    error = %err,
+                    "Could not send passive XP level-up announcement"
+                );
+            }
+        }
+        ChannelBusyLevel::Busy => {
+            if has_rewards || try_claim_busy_notice_slot(state, fallback_ch.get()) {
+                let ttl = if has_rewards || new_level % 5 == 0 {
+                    60
+                } else {
+                    30
+                };
+                if let Ok(sent) = fallback_ch
+                    .send_message(
+                        http,
+                        CreateMessage::new()
+                            .content(compact_toast())
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await
+                {
+                    spawn_auto_delete(Arc::clone(http), state.shutdown.clone(), sent, ttl);
+                }
+            }
+            if effective_overflow_only
+                && has_rewards
+                && let Some(dest) = configured_channel
+                && dest != fallback_ch
+                && let Err(err) = dest
+                    .send_message(
+                        http,
+                        v2_channel_message(
+                            build_card(true),
+                            CreateAllowedMentions::new().users(vec![user_id]),
+                        ),
+                    )
+                    .await
+            {
+                warn!(
+                    channel_id = dest.get(),
+                    user_id = user_id.get(),
+                    error = %err,
+                    "Could not send passive XP reward overflow card"
+                );
+            }
+        }
+        ChannelBusyLevel::VeryBusy => {
+            let mut overflow_sent = false;
+            if effective_overflow_only
+                && let Some(dest) = configured_channel
+                && dest != fallback_ch
+            {
+                match dest
+                    .send_message(
+                        http,
+                        v2_channel_message(
+                            build_card(true),
+                            CreateAllowedMentions::new().users(vec![user_id]),
+                        ),
+                    )
+                    .await
+                {
+                    Ok(_) => overflow_sent = true,
+                    Err(err) => {
+                        warn!(
+                            channel_id = dest.get(),
+                            user_id = user_id.get(),
+                            error = %err,
+                            "Could not send VeryBusy passive XP overflow card"
+                        );
+                    }
+                }
+            }
+            if !overflow_sent
+                && has_rewards
+                && let Ok(sent) = fallback_ch
+                    .send_message(
+                        http,
+                        CreateMessage::new()
+                            .content(compact_toast())
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    )
+                    .await
+            {
+                spawn_auto_delete(Arc::clone(http), state.shutdown.clone(), sent, 30);
+            }
+        }
     }
 }

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 pub use arsenal::{
     GooseAmmoConsumeResult, GooseArsenalRow, check_ammo_available, cleanup_expired_arsenal,
-    consume_ammo, grant_ammo, grant_random_ammo, grant_random_ammo_from_pool, list_player_arsenal,
-    refund_ammo,
+    cleanup_expired_arsenal_for_guild, consume_ammo, grant_ammo, grant_random_ammo,
+    grant_random_ammo_from_pool, list_player_arsenal, refund_ammo,
 };
 pub use rampage::{
     GooseActionRow, GooseActivityRechargeOutcome, GooseAwardHolder, GooseFeedOutcome,

@@ -111,9 +111,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     let cooldown_secs = xp_cfg.message_cooldown_seconds.max(1) as u64;
     let cooldown_dur = Duration::from_secs(cooldown_secs);
 
-    if let Some(last) = state.xp_cooldowns.get(&(gid, uid))
-        && now_inst.duration_since(*last) < cooldown_dur
-    {
+    if state.is_xp_cooldown_active(gid, uid, now_inst) {
         return;
     }
 
@@ -152,13 +150,6 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
         return;
     }
 
-    // Periodically evict stale cooldown entries to bound memory over long uptimes.
-    if state.xp_cooldowns.len() > 1000 {
-        state
-            .xp_cooldowns
-            .retain(|_, ts| now_inst.duration_since(*ts) < cooldown_dur);
-    }
-
     let multipliers = db::xp_ledger::list_role_multipliers(&state.pool, guild_id.get())
         .await
         .unwrap_or_default();
@@ -194,7 +185,7 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     };
 
     if outcome.awarded {
-        state.xp_cooldowns.insert((gid, uid), now_inst);
+        state.record_xp_cooldown(gid, uid, now_inst, cooldown_dur);
     }
 
     if !outcome.leveled_up() {
@@ -212,27 +203,17 @@ pub async fn on_message(ctx: &serenity::Context, message: &Message, state: &AppS
     )
     .await;
 
-    let announce_enabled = settings
-        .as_ref()
-        .map(|s| s.level_up_announcements)
-        .unwrap_or(true);
-    if !announce_enabled {
+    if !gcfg.level_up_announcements {
         return;
     }
 
-    let configured_channel = settings
-        .as_ref()
-        .and_then(|s| s.resolve_opt_u64(s.level_up_channel_id, "level_up_channel_id", None))
+    let configured_channel = gcfg
+        .level_up_channel_id
         .and_then(std::num::NonZeroU64::new)
+        .filter(|nz| crate::bot::channel_belongs_to_guild(&ctx.cache, gid, nz.get()))
         .map(|nz| ChannelId::new(nz.get()).widen());
-    let overflow_only = settings
-        .as_ref()
-        .map(|s| s.level_up_overflow_only)
-        .unwrap_or(false);
-    let busy_mode = settings
-        .as_ref()
-        .map(|s| BusyMode::from_str_lossy(s.busy_mode_str()))
-        .unwrap_or(BusyMode::Balanced);
+    let overflow_only = gcfg.level_up_overflow_only;
+    let busy_mode = BusyMode::from_str_lossy(&gcfg.busy_mode);
     let effective_overflow_only = overflow_only && busy_mode != BusyMode::Off;
     let busy_level = channel_busy_level_from_settings(
         state,
@@ -489,10 +470,10 @@ pub(crate) async fn show_rank_for_member(
     };
 
     let next_reward = rewards.into_iter().find(|r| r.level > level);
-    let privacy_scope = ctx.data().privacy_scope_key(guild_id.get()).await;
-    let xp_opted_out = db::privacy::is_restricted(pool, &privacy_scope, target_id, "xp_tracking")
-        .await
-        .unwrap_or(false);
+    let xp_opted_out = ctx
+        .data()
+        .is_privacy_restricted(guild_id.get(), target_id, "xp_tracking")
+        .await;
     let xp_cfg = db::xp_ledger::get_xp_settings(pool, guild_id.get())
         .await
         .unwrap_or_else(|_| db::xp_ledger::XpSettingsRow::defaults_for(guild_id.get()));

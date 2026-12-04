@@ -7,7 +7,8 @@ import {
   MagnifyingGlassIcon,
   PlayIcon,
 } from '@heroicons/react/24/outline';
-import { apiDownload, apiFetch } from '../api';
+import { apiDownload, apiFetch, guildPath } from '../api';
+import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber, pluralize } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
@@ -23,6 +24,7 @@ function scoreBadgeClasses(score) {
 
 function SamReports({ user }) {
   const toast = useToast();
+  const { guildId } = useGuildMetadata();
   const isAdmin = Boolean(user?.capabilities && user.capabilities.is_admin);
 
   const [data, setData] = useState(null);
@@ -147,7 +149,7 @@ function SamReports({ user }) {
           {isAdmin && (
             <>
               <Link
-                to="/configuration?step=sam"
+                to={guildPath(guildId, '/configuration?step=sam')}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
               >
                 <Cog6ToothIcon className="h-4 w-4" />

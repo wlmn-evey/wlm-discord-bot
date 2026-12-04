@@ -7,7 +7,7 @@ import {
   UserCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, guildPath } from '../api';
 import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
@@ -26,9 +26,9 @@ const DOSSIER_TABS = [
   { id: 'moderation', label: 'Moderation' },
 ];
 
-function MemberDossierDrawer({ user }) {
+function MemberDossierDrawer({ user, activeGuild = null }) {
   const { target, closeDossier, notifyMutation } = useDossier();
-  const { getRole } = useGuildMetadata();
+  const { getRole, guildId } = useGuildMetadata();
   const toast = useToast();
   const navigate = useNavigate();
 
@@ -329,7 +329,12 @@ function MemberDossierDrawer({ user }) {
                               onClick={() => {
                                 const uid = target.userId;
                                 closeDossier();
-                                navigate(`/roles-permissions?user=${encodeURIComponent(uid)}`);
+                                navigate(
+                                  guildPath(
+                                    guildId,
+                                    `/roles-permissions?user=${encodeURIComponent(uid)}`
+                                  )
+                                );
                               }}
                               className="inline-flex items-center gap-1 text-xs font-medium text-indigo-300 hover:text-indigo-200 transition"
                             >
@@ -574,6 +579,7 @@ function MemberDossierDrawer({ user }) {
                     dossier={dossier}
                     userId={target.userId}
                     displayName={displayName}
+                    activeGuild={activeGuild}
                     onSuccess={refreshAfterAction}
                   />
                 )}

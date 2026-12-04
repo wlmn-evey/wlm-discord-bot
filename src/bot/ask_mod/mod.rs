@@ -162,6 +162,18 @@ pub async fn open_ask_mod_inquiry(
             )
         })?;
 
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, parent_cid.get()).await {
+        warn!(
+            guild_id,
+            parent_channel_id = parent_cid.get(),
+            "Refusing to create Ask a Mod thread in host channel outside guild"
+        );
+        return Err(AskModError::Conflict(
+            "The configured Ask a Mod host channel does not belong to this server. Please let an admin know."
+                .to_string(),
+        ));
+    }
+
     let thread_name = truncate_chars(&format!("ask-mod · {clean_subject}"), 96);
     let created_thread = CreateThread::new(thread_name)
         .kind(ChannelType::PrivateThread)
@@ -280,33 +292,43 @@ pub async fn open_ask_mod_inquiry(
 
     // Optional staff alert channel card with direct Jump to Thread & Claim buttons.
     if let Some(alert_nz) = cfg.staff_alert_channel_id.and_then(from_db_id) {
-        let url = thread_url(guild_id, tid.get());
-        let alert_card = cards::build_staff_alert_card(&inquiry, &author_label, None, &url);
-        match ChannelId::new(alert_nz.get())
-            .widen()
-            .send_message(
-                http,
-                v2_channel_message(alert_card, CreateAllowedMentions::new()),
-            )
-            .await
+        if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, alert_nz.get()).await
         {
-            Ok(sent) => {
-                let _ = ask_mod::set_staff_alert_message(
-                    &state.pool,
-                    guild_id,
-                    inquiry.id,
-                    alert_nz.get(),
-                    sent.id.get(),
+            warn!(
+                guild_id,
+                inquiry_id = inquiry.id,
+                channel_id = alert_nz.get(),
+                "Refusing to post Ask a Mod staff alert to channel outside guild"
+            );
+        } else {
+            let url = thread_url(guild_id, tid.get());
+            let alert_card = cards::build_staff_alert_card(&inquiry, &author_label, None, &url);
+            match ChannelId::new(alert_nz.get())
+                .widen()
+                .send_message(
+                    http,
+                    v2_channel_message(alert_card, CreateAllowedMentions::new()),
                 )
-                .await;
-            }
-            Err(err) => {
-                warn!(
-                    inquiry_id = inquiry.id,
-                    channel_id = alert_nz.get(),
-                    error = %err,
-                    "Failed to post Ask a Mod staff alert card"
-                );
+                .await
+            {
+                Ok(sent) => {
+                    let _ = ask_mod::set_staff_alert_message(
+                        &state.pool,
+                        guild_id,
+                        inquiry.id,
+                        alert_nz.get(),
+                        sent.id.get(),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    warn!(
+                        inquiry_id = inquiry.id,
+                        channel_id = alert_nz.get(),
+                        error = %err,
+                        "Failed to post Ask a Mod staff alert card"
+                    );
+                }
             }
         }
     }
@@ -343,7 +365,8 @@ pub async fn sync_inquiry_cards(
     if let (Some(tid_nz), Some(mid_nz)) = (
         from_db_id(inquiry.thread_id),
         inquiry.starter_message_id.and_then(from_db_id),
-    ) {
+    ) && crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, tid_nz.get()).await
+    {
         // Unarchive first in case Discord auto-archived the thread so message editing succeeds.
         let _ = EditThread::new()
             .archived(false)
@@ -370,7 +393,8 @@ pub async fn sync_inquiry_cards(
     if let (Some(ch_nz), Some(msg_nz)) = (
         inquiry.staff_alert_channel_id.and_then(from_db_id),
         inquiry.staff_alert_message_id.and_then(from_db_id),
-    ) {
+    ) && crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_nz.get()).await
+    {
         let url = thread_url(guild_id, inquiry.thread_id as u64);
         let components =
             cards::build_staff_alert_card(inquiry, &author_label, claimed_label.as_deref(), &url);

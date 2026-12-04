@@ -287,6 +287,22 @@ async fn notify_reconciliation_alert(
     let Some(handle) = state.discord_handle().await else {
         return;
     };
+    let run_guild_id = run.guild_id as u64;
+    if !crate::bot::verify_channel_belongs_to_guild(
+        &handle.http,
+        Some(&handle.cache),
+        run_guild_id,
+        cid_nz.get(),
+    )
+    .await
+    {
+        warn!(
+            guild_id = run_guild_id,
+            channel_id = cid_nz.get(),
+            "Refusing to post Givebutter reconciliation alert to channel outside guild"
+        );
+        return;
+    }
 
     let (accent, heading) = if run.status == "failed" {
         (

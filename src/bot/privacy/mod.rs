@@ -102,12 +102,8 @@ fn format_discord_rel_time(iso: &str) -> String {
 }
 
 async fn resolve_privacy_context(ctx: BotContext<'_>) -> Option<(u64, Arc<ResolvedGuildConfig>)> {
-    let state = ctx.data();
-    let gid = match ctx.guild_id() {
-        Some(g) => g.get(),
-        None => state.primary_guild_id().await?,
-    };
-    let gcfg = state.guild_config(gid).await;
+    let gid = ctx.guild_id()?.get();
+    let gcfg = ctx.data().guild_config(gid).await;
     Some((gid, gcfg))
 }
 
@@ -126,17 +122,66 @@ fn shared_privacy_network_note(gcfg: &ResolvedGuildConfig) -> Option<String> {
     ))
 }
 
+fn append_guild_id_query(url: &url::Url, guild_id: u64) -> String {
+    let mut updated = url.clone();
+    let existing: Vec<(String, String)> = updated
+        .query_pairs()
+        .filter(|(k, _)| k != "guild_id")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = updated.query_pairs_mut();
+        qp.clear();
+        for (k, v) in existing {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("guild_id", &guild_id.to_string());
+    }
+    updated.to_string()
+}
+
 async fn send_privacy_guild_required(ctx: BotContext<'_>) -> Result<(), BotError> {
-    let card = vec![container(
-        Color::GOLD,
-        vec![
-            text("### 🛡️ Run Inside a Server"),
-            divider(),
-            text(
-                "Please run `/privacy` inside the server whose privacy settings you want to view or manage.",
-            ),
-        ],
-    )];
+    let state = ctx.data();
+    let mut children = vec![
+        text("### 🛡️ Run Inside a Server or Use the Web Portal"),
+        divider(),
+        text(
+            "Please run `/privacy` inside the server whose privacy settings you want to view or manage so your preferences apply to the right server.\n\n\
+             If you've left or been removed from a server, you can still export or delete your data anytime via the web Privacy Portal and Data Rights Form (with a server picker).",
+        ),
+    ];
+
+    let mut buttons: Vec<CreateButton<'static>> = Vec::new();
+    if let Some(origin) = state
+        .config
+        .dashboard_origin
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        && let Ok(mut parsed) = url::Url::parse(origin)
+    {
+        parsed.set_path("/privacy");
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        buttons.push(CreateButton::new_link(parsed.to_string()).label("Privacy Portal"));
+        parsed.set_path("/privacy/request");
+        buttons.push(CreateButton::new_link(parsed.to_string()).label("Data Rights Form"));
+    } else if let Some(dsr_url) = state
+        .config
+        .public_dsr_form_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+    {
+        buttons.push(CreateButton::new_link(dsr_url.to_string()).label("Open Data Rights Form"));
+    }
+    if !buttons.is_empty() {
+        children.push(divider());
+        children.push(button_row(buttons));
+    }
+
+    let card = vec![container(Color::GOLD, children)];
     send_v2_deferred(ctx, card, CreateAllowedMentions::new()).await?;
     Ok(())
 }
@@ -144,6 +189,7 @@ async fn send_privacy_guild_required(ctx: BotContext<'_>) -> Result<(), BotError
 /// Manage your personal data, opt-outs, consents, and privacy rights.
 #[poise::command(
     slash_command,
+    guild_only,
     subcommands(
         "info",
         "opt_out",
@@ -159,7 +205,7 @@ pub async fn privacy(_ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 /// View your current privacy status, what data we store, and how to export or delete your data.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let state = ctx.data();
@@ -284,21 +330,35 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
         ),
     ];
     if let Some(url) = dsr_url
-        && let Ok(mut parsed) = url::Url::parse(url.trim())
+        && let Ok(parsed) = url::Url::parse(url.trim())
         && matches!(parsed.scheme(), "https" | "http")
     {
-        let mut buttons =
-            vec![CreateButton::new_link(parsed.to_string()).label("Open Data Rights Form")];
-        if is_dashboard_origin_url(&parsed, &state) {
-            parsed.set_path("/privacy");
-            parsed.set_query(None);
-            parsed.set_fragment(None);
+        let is_dash = is_dashboard_origin_url(&parsed, &state);
+        let dsr_link = if is_dash && !gcfg.is_primary {
+            append_guild_id_query(&parsed, gid)
+        } else {
+            parsed.to_string()
+        };
+        let mut buttons = vec![CreateButton::new_link(dsr_link).label("Open Data Rights Form")];
+        if is_dash {
+            let mut settings_url = parsed.clone();
+            settings_url.set_path("/privacy");
+            settings_url.set_query(None);
+            settings_url.set_fragment(None);
+            let settings_link = if gcfg.is_primary {
+                settings_url.to_string()
+            } else {
+                append_guild_id_query(&settings_url, gid)
+            };
             buttons.insert(
                 0,
-                CreateButton::new_link(parsed.to_string()).label("Privacy Settings"),
+                CreateButton::new_link(settings_link).label("Privacy Settings"),
             );
-            parsed.set_path("/legal/privacy");
-            buttons.push(CreateButton::new_link(parsed.to_string()).label("Privacy Policy"));
+            let mut policy_url = parsed;
+            policy_url.set_path("/legal/privacy");
+            policy_url.set_query(None);
+            policy_url.set_fragment(None);
+            buttons.push(CreateButton::new_link(policy_url.to_string()).label("Privacy Policy"));
         }
         card5_children.push(divider());
         card5_children.push(button_row(buttons));
@@ -310,7 +370,7 @@ pub async fn info(ctx: BotContext<'_>) -> Result<(), BotError> {
 }
 
 /// Opt out of future data collection for a specific feature.
-#[poise::command(slash_command, rename = "opt-out")]
+#[poise::command(slash_command, guild_only, rename = "opt-out")]
 pub async fn opt_out(
     ctx: BotContext<'_>,
     #[description = "Feature to opt out of"] category: RestrictionChoice,
@@ -357,7 +417,7 @@ pub async fn opt_out(
 }
 
 /// Resume data collection for a feature you previously opted out of.
-#[poise::command(slash_command, rename = "opt-in")]
+#[poise::command(slash_command, guild_only, rename = "opt-in")]
 pub async fn opt_in(
     ctx: BotContext<'_>,
     #[description = "Feature to opt back into"] category: RestrictionChoice,
@@ -400,7 +460,7 @@ pub async fn opt_in(
 }
 
 /// Record your explicit consent for a processing category.
-#[poise::command(slash_command)]
+#[poise::command(slash_command, guild_only)]
 pub async fn consent(
     ctx: BotContext<'_>,
     #[description = "Consent category to grant"] category: ConsentChoice,
@@ -441,7 +501,7 @@ pub async fn consent(
 }
 
 /// Revoke a previously granted consent.
-#[poise::command(slash_command, rename = "revoke-consent")]
+#[poise::command(slash_command, guild_only, rename = "revoke-consent")]
 pub async fn revoke_consent(
     ctx: BotContext<'_>,
     #[description = "Consent category to revoke"] category: ConsentChoice,
@@ -485,7 +545,7 @@ pub async fn revoke_consent(
 }
 
 /// List all of your currently active consents.
-#[poise::command(slash_command, rename = "view-consent")]
+#[poise::command(slash_command, guild_only, rename = "view-consent")]
 pub async fn view_consent(ctx: BotContext<'_>) -> Result<(), BotError> {
     ctx.defer_ephemeral().await?;
     let state = ctx.data();

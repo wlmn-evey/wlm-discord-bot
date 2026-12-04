@@ -14,12 +14,17 @@ pub struct MemberDataExport {
     pub warnings: Vec<String>,
 }
 
+enum ExportBind<'a> {
+    None,
+    GuildIds(&'a [i64]),
+    ScopeKeys(&'a [String]),
+}
+
 async fn query_json_array_with_bind(
     tx: &mut Transaction<'_, Postgres>,
     sql: &str,
     user_id: i64,
-    extra_i64: Option<i64>,
-    extra_str: Option<&str>,
+    bind: ExportBind<'_>,
     section_name: &str,
     warnings: &mut Vec<String>,
 ) -> serde_json::Value {
@@ -38,22 +43,22 @@ async fn query_json_array_with_bind(
         return serde_json::Value::Array(vec![]);
     }
 
-    let res = match (extra_i64, extra_str) {
-        (Some(gid), None) => {
+    let res = match bind {
+        ExportBind::GuildIds(gids) => {
             sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
                 .bind(user_id)
-                .bind(gid)
+                .bind(gids)
                 .fetch_one(&mut **tx)
                 .await
         }
-        (None, Some(sk)) => {
+        ExportBind::ScopeKeys(sks) => {
             sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
                 .bind(user_id)
-                .bind(sk)
+                .bind(sks)
                 .fetch_one(&mut **tx)
                 .await
         }
-        _ => {
+        ExportBind::None => {
             sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
                 .bind(user_id)
                 .fetch_one(&mut **tx)
@@ -107,7 +112,7 @@ pub async fn export_member_data(pool: &PgPool, user_id: u64) -> PrivacyResult<Me
 }
 
 /// Export personal data held about a Discord member under an explicit `PrivacyScope`
-/// (`PlatformAll` for member self-service across all servers, or `Guild` for single-guild DSRs).
+/// (`PlatformAll` for all servers, `Network` for a Community Network, or `Guild` for a single server).
 pub async fn export_member_data_scoped(
     pool: &PgPool,
     user_id: u64,
@@ -122,23 +127,16 @@ pub async fn export_member_data_scoped(
         .execute(&mut *tx)
         .await?;
 
-    let guild_filter = match scope {
-        PrivacyScope::PlatformAll => None,
-        PrivacyScope::Guild { guild_id, .. } => Some(*guild_id as i64),
-    };
-    let (tomato_scope_filter, privacy_scope_filter) = match scope {
-        PrivacyScope::PlatformAll => (None, None),
-        PrivacyScope::Guild {
-            tomato_scope_key,
-            privacy_scope_key,
-            ..
-        } => (
-            Some(tomato_scope_key.as_str()),
-            Some(privacy_scope_key.as_str()),
-        ),
-    };
+    let guild_filter_vec = scope.guild_filter_i64();
+    let guild_filter = guild_filter_vec.as_deref();
+    let donation_filter_vec = scope.donation_guild_filter_i64();
+    let donation_filter = donation_filter_vec.as_deref();
+    let tomato_scopes_vec = scope.tomato_scope_keys();
+    let tomato_scopes = tomato_scopes_vec.as_deref();
+    let privacy_scopes_vec = scope.privacy_scope_keys();
+    let privacy_scopes = privacy_scopes_vec.as_deref();
 
-    // Per-guild tables: `(section_name, platform_sql, guild_sql)`
+    // Per-guild tables: `(section_name, platform_sql, guilds_sql)`
     let guild_queries: &[(&str, &str, &str)] = &[
         (
             "levels_and_approval",
@@ -148,7 +146,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, xp, level, is_approved, last_xp_at, created_at, updated_at
-                FROM users WHERE user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM users WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -159,7 +157,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, level, coins_awarded, claimed_at
-                FROM level_coin_rewards_claimed WHERE user_id = $1 AND guild_id = $2 ORDER BY claimed_at DESC
+                FROM level_coin_rewards_claimed WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY claimed_at DESC
             ) t",
         ),
         (
@@ -170,7 +168,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, message_count, created_at, updated_at
-                FROM activity WHERE user_id = $1 AND guild_id = $2
+                FROM activity WHERE user_id = $1 AND guild_id = ANY($2)
             ) t",
         ),
         (
@@ -179,7 +177,7 @@ pub async fn export_member_data_scoped(
                 SELECT guild_id::text AS guild_id, added_at FROM graduation_queue WHERE user_id = $1
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT guild_id::text AS guild_id, added_at FROM graduation_queue WHERE user_id = $1 AND guild_id = $2
+                SELECT guild_id::text AS guild_id, added_at FROM graduation_queue WHERE user_id = $1 AND guild_id = ANY($2)
             ) t",
         ),
         (
@@ -190,7 +188,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, warning_type, reason, is_active, resolved_at, created_at
-                FROM warnings WHERE user_id = $1 AND guild_id = $2 AND deleted_at IS NULL ORDER BY created_at DESC
+                FROM warnings WHERE user_id = $1 AND guild_id = ANY($2) AND deleted_at IS NULL ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -201,7 +199,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, action, reason, voided_at, void_reason, created_at
-                FROM moderation_logs WHERE target_user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM moderation_logs WHERE target_user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -214,7 +212,7 @@ pub async fn export_member_data_scoped(
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, case_id, action, reason, status,
                        reviewer_reason, timeout_at, resolved_at, created_at
-                FROM moderation_appeals WHERE appellant_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM moderation_appeals WHERE appellant_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -227,7 +225,7 @@ pub async fn export_member_data_scoped(
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, case_id, reason, expires_at,
                        lifted_at, lifted_reason, created_at
-                FROM temp_bans WHERE user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM temp_bans WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -238,7 +236,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, splatted_until, updated_at
-                FROM tomato_splatted_states WHERE user_id = $1 AND guild_id = $2
+                FROM tomato_splatted_states WHERE user_id = $1 AND guild_id = ANY($2)
             ) t",
         ),
         (
@@ -251,7 +249,7 @@ pub async fn export_member_data_scoped(
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, ammo_type, quantity, remaining_uses,
                        expires_at, source_rampage_id, created_at, updated_at
-                FROM goose_arsenal WHERE member_id = $1 AND guild_id = $2 ORDER BY expires_at ASC
+                FROM goose_arsenal WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY expires_at ASC
             ) t",
         ),
         (
@@ -262,7 +260,30 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, last_active_at, counted_for_recharge
-                FROM goose_activity WHERE user_id = $1 AND guild_id = $2 ORDER BY last_active_at DESC
+                FROM goose_activity WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY last_active_at DESC
+            ) t",
+        ),
+        (
+            "goose_rampages",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, goose_name, chaos_level,
+                       (harvester_id = $1) AS was_summoner,
+                       (nemesis_id = $1) AS was_nemesis,
+                       (champion_id = $1) AS was_champion,
+                       started_at, ended_at
+                FROM goose_rampages
+                WHERE harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1
+                ORDER BY started_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, goose_name, chaos_level,
+                       (harvester_id = $1) AS was_summoner,
+                       (nemesis_id = $1) AS was_nemesis,
+                       (champion_id = $1) AS was_champion,
+                       started_at, ended_at
+                FROM goose_rampages
+                WHERE (harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1) AND guild_id = ANY($2)
+                ORDER BY started_at DESC
             ) t",
         ),
         (
@@ -280,7 +301,7 @@ pub async fn export_member_data_scoped(
                        CASE WHEN actor_id = $1 THEN 'actor' ELSE 'target' END AS role,
                        detail_json, created_at
                 FROM goose_actions
-                WHERE (actor_id = $1 OR target_id = $1) AND guild_id = $2
+                WHERE (actor_id = $1 OR target_id = $1) AND guild_id = ANY($2)
                 ORDER BY created_at DESC
             ) t",
         ),
@@ -296,7 +317,7 @@ pub async fn export_member_data_scoped(
                 SELECT id, guild_id::text AS guild_id, title, body, status, show_author_name,
                        vote_score, answer_count, view_count, moderation_reason, close_reason,
                        created_at, updated_at
-                FROM qa_questions WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM qa_questions WHERE author_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -309,7 +330,7 @@ pub async fn export_member_data_scoped(
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, question_id, guild_id::text AS guild_id, body, status, show_author_name,
                        is_accepted, vote_score, source, moderation_reason, created_at, updated_at
-                FROM qa_answers WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM qa_answers WHERE author_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -320,7 +341,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, target_type, target_id, value, created_at
-                FROM qa_votes WHERE voter_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM qa_votes WHERE voter_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -331,7 +352,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, award_kind, target_id, xp_amount, created_at
-                FROM qa_xp_awards WHERE user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM qa_xp_awards WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -344,7 +365,7 @@ pub async fn export_member_data_scoped(
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, category, title, body, status, show_author_name,
                        vote_score, staff_response, created_at, updated_at
-                FROM suggestions WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM suggestions WHERE author_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -355,7 +376,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, suggestion_id, value, created_at
-                FROM suggestion_votes WHERE voter_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM suggestion_votes WHERE voter_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -368,7 +389,7 @@ pub async fn export_member_data_scoped(
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, topic, subject, initial_message, status,
                        close_summary, created_at, updated_at
-                FROM ask_mod_threads WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at DESC
+                FROM ask_mod_threads WHERE author_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -379,7 +400,7 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, inquiry_id, content, created_at, edited_at, deleted_at
-                FROM ask_mod_messages WHERE author_id = $1 AND guild_id = $2 ORDER BY created_at ASC
+                FROM ask_mod_messages WHERE author_id = $1 AND guild_id = ANY($2) ORDER BY created_at ASC
             ) t",
         ),
         (
@@ -392,20 +413,7 @@ pub async fn export_member_data_scoped(
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, request_type, status, identity_verified, requester_notes,
                        completed_at, created_at, updated_at
-                FROM data_subject_requests WHERE discord_user_id = $1 AND guild_id = $2 ORDER BY created_at DESC
-            ) t",
-        ),
-        (
-            "donor_links",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
-                       linked_at, verified_at, revoked_at, revocation_reason, updated_at
-                FROM donor_member_links WHERE member_id = $1 ORDER BY updated_at DESC
-            ) t",
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
-                       linked_at, verified_at, revoked_at, revocation_reason, updated_at
-                FROM donor_member_links WHERE member_id = $1 AND guild_id = $2 ORDER BY updated_at DESC
+                FROM data_subject_requests WHERE discord_user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -418,7 +426,7 @@ pub async fn export_member_data_scoped(
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, display_name, pronouns, bio, location,
                        timezone, birthday_month, birthday_day, avatar_url, created_at, updated_at
-                FROM member_profiles WHERE user_id = $1 AND guild_id = $2 ORDER BY updated_at DESC
+                FROM member_profiles WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY updated_at DESC
             ) t",
         ),
         (
@@ -429,7 +437,20 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT guild_id::text AS guild_id, announced_date, announced_at
-                FROM birthday_announcement_log WHERE user_id = $1 AND guild_id = $2 ORDER BY announced_date DESC
+                FROM birthday_announcement_log WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY announced_date DESC
+            ) t",
+        ),
+        (
+            "scheduled_messages",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, channel_id::text AS channel_id, mention_mode,
+                       scheduled_at, posted_at, failed_at, created_at
+                FROM scheduled_messages WHERE created_by = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, channel_id::text AS channel_id, mention_mode,
+                       scheduled_at, posted_at, failed_at, created_at
+                FROM scheduled_messages WHERE created_by = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
             ) t",
         ),
         (
@@ -440,25 +461,110 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT id, guild_id::text AS guild_id, amount, source, reason, created_at
-                FROM xp_ledger WHERE user_id = $1 AND guild_id = $2 ORDER BY created_at DESC, id DESC
+                FROM xp_ledger WHERE user_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC, id DESC
+            ) t",
+        ),
+        (
+            "xp_guild_reset_tokens",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, affected_users, total_xp, expires_at, used_at, created_at
+                FROM xp_guild_reset_tokens WHERE requested_by = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT guild_id::text AS guild_id, affected_users, total_xp, expires_at, used_at, created_at
+                FROM xp_guild_reset_tokens WHERE requested_by = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
+            ) t",
+        ),
+        // Safe session metadata only — never exports hashed session tokens (`sessions.id`).
+        (
+            "sessions",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT public_id, session_scope, username, display_name, avatar_url, user_agent,
+                       created_at, last_seen_at, expires_at, revoked_at
+                FROM sessions WHERE user_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT s.public_id, s.session_scope, s.username, s.display_name, s.avatar_url, s.user_agent,
+                       s.created_at, s.last_seen_at, s.expires_at, s.revoked_at
+                FROM sessions s
+                WHERE s.user_id = $1
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM session_guild_access g
+                          WHERE g.session_id = s.id AND g.guild_id = ANY($2)
+                      )
+                      OR NOT EXISTS (
+                          SELECT 1 FROM session_guild_access any_g
+                          WHERE any_g.session_id = s.id
+                      )
+                  )
+                ORDER BY s.created_at DESC
             ) t",
         ),
     ];
 
-    for &(name, sql_all, sql_guild) in guild_queries {
-        let sql = if guild_filter.is_some() {
-            sql_guild
-        } else {
-            sql_all
+    for &(name, sql_all, sql_guilds) in guild_queries {
+        let (sql, bind) = match guild_filter {
+            Some(gids) => (sql_guilds, ExportBind::GuildIds(gids)),
+            None => (sql_all, ExportBind::None),
         };
-        let value =
-            query_json_array_with_bind(&mut tx, sql, uid, guild_filter, None, name, &mut warnings)
-                .await;
+        let value = query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await;
+        sections.insert(name.to_string(), value);
+    }
+
+    // Givebutter donor tables: resolved via `donation_ledger_guild_id` so secondary networked
+    // guilds export shared supporter records accurately (safe metadata only — never hashes/codes).
+    let donation_queries: &[(&str, &str, &str)] = &[
+        (
+            "donor_links",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
+                       linked_at, verified_at, revoked_at, revocation_reason, updated_at
+                FROM donor_member_links WHERE member_id = $1 ORDER BY updated_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, masked_email, status, verification_method,
+                       linked_at, verified_at, revoked_at, revocation_reason, updated_at
+                FROM donor_member_links WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY updated_at DESC
+            ) t",
+        ),
+        (
+            "donation_claim_challenges",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, masked_email, attempts_used, max_attempts,
+                       expires_at, consumed_at, last_attempt_at, created_at
+                FROM donation_claim_challenges WHERE member_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, masked_email, attempts_used, max_attempts,
+                       expires_at, consumed_at, last_attempt_at, created_at
+                FROM donation_claim_challenges WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
+            ) t",
+        ),
+        (
+            "donation_claim_audit_events",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, event_type, created_at
+                FROM donation_claim_audit_events WHERE member_id = $1 ORDER BY created_at DESC
+            ) t",
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
+                SELECT id, guild_id::text AS guild_id, event_type, created_at
+                FROM donation_claim_audit_events WHERE member_id = $1 AND guild_id = ANY($2) ORDER BY created_at DESC
+            ) t",
+        ),
+    ];
+
+    for &(name, sql_all, sql_guilds) in donation_queries {
+        let (sql, bind) = match donation_filter {
+            Some(gids) => (sql_guilds, ExportBind::GuildIds(gids)),
+            None => (sql_all, ExportBind::None),
+        };
+        let value = query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await;
         sections.insert(name.to_string(), value);
     }
 
     // Scope-keyed tables (`tomato_stats`, `tomato_inventory`, `processing_restrictions`, `privacy_consents`)
-    let scope_queries: &[(&str, &str, &str, Option<&str>)] = &[
+    let scope_queries: &[(&str, &str, &str, Option<&[String]>)] = &[
         (
             "tomato_game_stats",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
@@ -471,9 +577,9 @@ pub async fn export_member_data_scoped(
                 SELECT scope_key, tomatoes_thrown, tomatoes_landed, tomatoes_dodged, times_hit, coins,
                        daily_streak, best_daily_streak, duels_won, duels_lost, opted_out,
                        basil_only, basil_given, basil_received, caprese_plated, created_at, updated_at
-                FROM tomato_stats WHERE user_id = $1 AND scope_key = $2
+                FROM tomato_stats WHERE user_id = $1 AND scope_key = ANY($2)
             ) t",
-            tomato_scope_filter,
+            tomato_scopes,
         ),
         (
             "tomato_game_inventory",
@@ -481,9 +587,9 @@ pub async fn export_member_data_scoped(
                 SELECT scope_key, item_name, quantity FROM tomato_inventory WHERE user_id = $1 ORDER BY scope_key ASC, item_name ASC
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-                SELECT scope_key, item_name, quantity FROM tomato_inventory WHERE user_id = $1 AND scope_key = $2 ORDER BY item_name ASC
+                SELECT scope_key, item_name, quantity FROM tomato_inventory WHERE user_id = $1 AND scope_key = ANY($2) ORDER BY scope_key ASC, item_name ASC
             ) t",
-            tomato_scope_filter,
+            tomato_scopes,
         ),
         (
             "processing_restrictions",
@@ -493,9 +599,9 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT scope_key, restriction_type, reason, created_at, lifted_at
-                FROM processing_restrictions WHERE user_id = $1 AND scope_key = $2 ORDER BY created_at DESC
+                FROM processing_restrictions WHERE user_id = $1 AND scope_key = ANY($2) ORDER BY created_at DESC
             ) t",
-            privacy_scope_filter,
+            privacy_scopes,
         ),
         (
             "privacy_consents",
@@ -505,16 +611,18 @@ pub async fn export_member_data_scoped(
             ) t",
             "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (
                 SELECT scope_key, consent_type, source, granted_at, revoked_at
-                FROM privacy_consents WHERE user_id = $1 AND scope_key = $2 ORDER BY granted_at DESC
+                FROM privacy_consents WHERE user_id = $1 AND scope_key = ANY($2) ORDER BY granted_at DESC
             ) t",
-            privacy_scope_filter,
+            privacy_scopes,
         ),
     ];
 
-    for &(name, sql_all, sql_scoped, sk) in scope_queries {
-        let sql = if sk.is_some() { sql_scoped } else { sql_all };
-        let value =
-            query_json_array_with_bind(&mut tx, sql, uid, None, sk, name, &mut warnings).await;
+    for &(name, sql_all, sql_scoped, sks) in scope_queries {
+        let (sql, bind) = match sks {
+            Some(keys) => (sql_scoped, ExportBind::ScopeKeys(keys)),
+            None => (sql_all, ExportBind::None),
+        };
+        let value = query_json_array_with_bind(&mut tx, sql, uid, bind, name, &mut warnings).await;
         sections.insert(name.to_string(), value);
     }
 

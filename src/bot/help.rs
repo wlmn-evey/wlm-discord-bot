@@ -12,7 +12,7 @@ use crate::bot::ui::{
     V2_COLLECTOR_MAX_SECS, container, divider, edit_v2_deferred, select_row, send_v2_deferred,
     spawn_ephemeral_click_notice, text, update_v2_component,
 };
-use crate::bot::welcome_wagon::member_has_welcome_wagon_permission;
+use crate::bot::welcome_wagon::member_has_welcome_wagon_permission_with_config;
 use crate::bot::{BotContext, BotError};
 
 const WELCOME_WAGON_COMMANDS: &[&str] = &["newmembers", "graduate", "ungraduate"];
@@ -128,9 +128,12 @@ async fn caller_roles_for_member(
                 member_is_staff_moderator(ctx.cache(), gid, m, &state, cfg)
             });
     let is_ww = is_admin
-        || guild_id.zip(member).is_some_and(|(gid, m)| {
-            member_has_welcome_wagon_permission(ctx.cache(), gid, m, &state)
-        });
+        || guild_id
+            .zip(member)
+            .zip(gcfg.as_deref())
+            .is_some_and(|((gid, m), cfg)| {
+                member_has_welcome_wagon_permission_with_config(ctx.cache(), gid, m, &state, cfg)
+            });
     CallerPerms {
         is_ww,
         is_mod,
@@ -249,6 +252,7 @@ async fn autocomplete_help_commands<'a>(
 
 fn render_help_hub<'a>(
     perms: &CallerPerms,
+    bot_name: &str,
     category: &str,
     select_id: Option<&str>,
 ) -> Vec<CreateComponent<'a>> {
@@ -261,10 +265,10 @@ fn render_help_hub<'a>(
         _ => "overview",
     };
 
-    let (accent, header, body) = match active_cat {
+    let (accent, header, body): (Color, String, String) = match active_cat {
         "core" => (
             Color::from_rgb(88, 101, 242),
-            "## 🧭 Core & Profile",
+            "## 🧭 Core & Profile".to_string(),
             "• `/pronouns` · Set or update your server pronouns\n\
              • `/profile view|edit|timezone|clear` · View or update your private community profile and optional birthday\n\
              • `/suggest submit|browse|mine` · Submit ideas, vote on suggestions, or check your submissions\n\
@@ -282,7 +286,7 @@ fn render_help_hub<'a>(
         ),
         "levels" => (
             Color::from_rgb(99, 102, 241),
-            "## ✨ Levels & XP",
+            "## ✨ Levels & XP".to_string(),
             "• `/rank [member]` · Check your (or someone else's) level, rank, active role multiplier, and XP progress\n\
              • `/leaderboard [window] [page]` · Browse the All Time, Last 7 Days, or Last 30 Days server XP leaderboard\n\n\
              *Earn XP from chatting (and Voice / Reactions when enabled by admins), with optional role multipliers and daily anti-farming caps.*"
@@ -290,7 +294,7 @@ fn render_help_hub<'a>(
         ),
         "tomato" => (
             Color::RED,
-            "## 🍅 Tomato Game & 🪿 Goose Chaos Events",
+            "## 🍅 Tomato Game & 🪿 Goose Chaos Events".to_string(),
             "• `/claim` · Grab your free starter pack (5 Regular Tomatoes + 2 Fresh Basil + 50 coins)\n\
              • `/daily` · Claim daily coins + 1 Fresh Basil (every 22h) & a free bonus box every 7 days\n\
              • `/inventory` · Check your bag, open lootboxes, or jump to `/tomato-shop`\n\
@@ -306,7 +310,7 @@ fn render_help_hub<'a>(
         ),
         "welcome" => (
             Color::DARK_GREEN,
-            "## 👋 Welcome Wagon (Staff)",
+            "## 👋 Welcome Wagon (Staff)".to_string(),
             "• `/newmembers [ready_only]` · Browse New In Town members and graduate them right from the list\n\
              • `/graduate @member [announce]` · Graduate a member from New In Town\n\
              • `/ungraduate @member` · Give New In Town back if someone graduated by mistake"
@@ -347,7 +351,7 @@ fn render_help_hub<'a>(
             }
             (
                 Color::ORANGE,
-                "## 🛡️ Moderation, Channels & SAM (Staff)",
+                "## 🛡️ Moderation, Channels & SAM (Staff)".to_string(),
                 lines.join("\n"),
             )
         }
@@ -374,12 +378,12 @@ fn render_help_hub<'a>(
                 lines.push("• `/xp exclude|settings|multipliers|rewards|reward-add|reward-remove` · Manage no-XP channels, role multipliers, level-up channel, and milestone rewards");
             }
             if perms.is_owner {
-                lines.push("• `/sync` · Refresh slash commands in this server");
+                lines.push("• `/sync` · Refresh global slash commands and clear guild duplicates");
                 lines.push("• `/shutdown` · Shut down the bot and dashboard cleanly");
             }
             (
                 Color::from_rgb(168, 85, 247),
-                "## ⚙️ Admin & Owner Operations",
+                "## ⚙️ Admin & Owner Operations".to_string(),
                 lines.join("\n"),
             )
         }
@@ -424,7 +428,7 @@ fn render_help_hub<'a>(
             }
             (
                 Color::from_rgb(88, 101, 242),
-                "## 📚 WLM Bot Commands",
+                format!("## 📚 {bot_name} Commands"),
                 format!(
                     "Pick a category below to see what's available, or run `/help command:<name>` for details on one command.\n\n{}",
                     sections.join("\n")
@@ -588,9 +592,13 @@ pub async fn help(
         return Ok(());
     }
 
+    let bot_name = ctx
+        .data()
+        .bot_display_name(ctx.guild_id().map(|g| g.get()))
+        .await;
     let select_id = format!("help_cat_{}", ctx.id());
     let mut active_cat = "overview".to_string();
-    let initial = render_help_hub(&perms, &active_cat, Some(&select_id));
+    let initial = render_help_hub(&perms, &bot_name, &active_cat, Some(&select_id));
     send_v2_deferred(ctx, initial, CreateAllowedMentions::new()).await?;
 
     let caller_id = ctx.author().id;
@@ -630,7 +638,7 @@ pub async fn help(
             && let Some(val) = values.first()
         {
             active_cat = val.clone();
-            let updated = render_help_hub(&perms, &active_cat, Some(&select_id));
+            let updated = render_help_hub(&perms, &bot_name, &active_cat, Some(&select_id));
             let _ =
                 update_v2_component(ctx.http(), &comp, updated, CreateAllowedMentions::new()).await;
         } else {
@@ -642,7 +650,7 @@ pub async fn help(
         }
     }
 
-    let final_card = render_help_hub(&perms, &active_cat, None);
+    let final_card = render_help_hub(&perms, &bot_name, &active_cat, None);
     edit_v2_deferred(ctx, final_card, CreateAllowedMentions::new()).await;
     Ok(())
 }

@@ -4,12 +4,18 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::db::networks;
-use crate::serde_snowflake::from_db_id;
+use crate::serde_snowflake::{from_db_id, truncate_chars};
 
-use super::{PrivacyResult, erasure_action_label};
+use super::{
+    NOTES_MAX_LEN, PrivacyError, PrivacyResult, erasure_action_label, sanitize_control_chars,
+};
 
-/// Controls whether a GDPR export or erasure operates platform-wide (all guilds & scopes)
-/// or is strictly bounded to a single Discord guild (preventing cross-tenant data deletion).
+const SHARED_TOMATO_RETAINED_REASON: &str = "Shared Community Network Tomato economy retained while active peer servers remain; use network-wide or all-servers deletion to erase";
+const SHARED_PRIVACY_RETAINED_REASON: &str = "Shared Community Network privacy preferences retained while active peer servers remain; use network-wide or all-servers deletion to erase";
+const SHARED_DONOR_RETAINED_REASON: &str = "Shared Community Network Givebutter supporter link retained while active peer servers remain; use network-wide or all-servers deletion to erase";
+
+/// Controls whether a GDPR export or erasure operates platform-wide (all guilds & scopes),
+/// across an entire Community Network, or strictly bounded to a single Discord guild.
 #[derive(Debug, Clone)]
 pub enum PrivacyScope {
     PlatformAll,
@@ -21,28 +27,83 @@ pub enum PrivacyScope {
         erase_tomato_scope: bool,
         /// True when `privacy_scope_key` belongs exclusively to this guild (not shared with another active guild).
         erase_privacy_scope: bool,
+        /// Guild ID owning the Givebutter donation ledger for this guild (its own `guild_id` if standalone/primary,
+        /// or `primary_guild_id` when participating in the primary guild's shared Givebutter network).
+        donation_ledger_guild_id: Option<u64>,
+        /// True when >1 active guild shares the Givebutter ledger (single-guild erasure retains it).
+        has_shared_givebutter_peers: bool,
+    },
+    Network {
+        network_id: i64,
+        guild_ids: Vec<u64>,
+        tomato_scope_key: Option<String>,
+        privacy_scope_key: Option<String>,
+        /// `Some(primary_guild_id)` when this network owns or shares the primary guild's Givebutter ledger.
+        donation_ledger_guild_id: Option<u64>,
+        /// Active participating guilds whose Supporter role must be revoked when shared donor links are erased.
+        givebutter_participating_guild_ids: Vec<u64>,
     },
 }
 
 impl PrivacyScope {
-    /// Build a guild-bounded `PrivacyScope`, inspecting whether the guild shares Tomato or
-    /// privacy tables with any other active server in its Community Network.
+    /// Build a guild-bounded `PrivacyScope`, inspecting whether the guild shares Tomato,
+    /// privacy preferences, or Givebutter supporter perks with any other active server.
     pub async fn for_guild(pool: &PgPool, guild_id: u64) -> PrivacyResult<Self> {
-        let row: Option<(Option<i64>, Option<bool>, Option<bool>)> = sqlx::query_as(
+        let mut tx = pool.begin().await?;
+        let scope = Self::for_guild_in_tx(&mut tx, guild_id).await?;
+        tx.commit().await?;
+        Ok(scope)
+    }
+
+    /// Build a guild-bounded `PrivacyScope` using an existing transaction (avoids nested pool checkout).
+    pub(crate) async fn for_guild_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        guild_id: u64,
+    ) -> PrivacyResult<Self> {
+        #[derive(sqlx::FromRow)]
+        struct GuildNetworkScopeRow {
+            is_primary: bool,
+            network_id: Option<i64>,
+            share_tomato_economy: Option<bool>,
+            share_privacy_preferences: Option<bool>,
+            share_givebutter_supporters: Option<bool>,
+        }
+
+        let row: Option<GuildNetworkScopeRow> = sqlx::query_as(
             r#"
-            SELECT g.network_id, n.share_tomato_economy, n.share_privacy_preferences
-            FROM guilds g
-            LEFT JOIN community_networks n ON n.id = g.network_id
-            WHERE g.guild_id = $1
-            "#,
+                SELECT
+                    g.is_primary,
+                    g.network_id,
+                    n.share_tomato_economy,
+                    n.share_privacy_preferences,
+                    n.share_givebutter_supporters
+                FROM guilds g
+                LEFT JOIN community_networks n ON n.id = g.network_id
+                WHERE g.guild_id = $1
+                "#,
         )
         .bind(guild_id as i64)
-        .fetch_optional(pool)
+        .fetch_optional(&mut **tx)
         .await?;
 
-        let (network_id, share_tomato, share_privacy) = match row {
-            Some((Some(nid), st, sp)) => (Some(nid), st.unwrap_or(false), sp.unwrap_or(false)),
-            _ => (None, false, false),
+        let (is_primary, network_id, share_tomato, share_privacy, share_givebutter) = match row {
+            Some(GuildNetworkScopeRow {
+                is_primary,
+                network_id: Some(nid),
+                share_tomato_economy,
+                share_privacy_preferences,
+                share_givebutter_supporters,
+            }) => (
+                is_primary,
+                Some(nid),
+                share_tomato_economy.unwrap_or(false),
+                share_privacy_preferences.unwrap_or(false),
+                share_givebutter_supporters.unwrap_or(false),
+            ),
+            Some(GuildNetworkScopeRow { is_primary, .. }) => {
+                (is_primary, None, false, false, false)
+            }
+            None => (false, None, false, false, false),
         };
 
         let other_active_peers = if let Some(nid) = network_id {
@@ -51,12 +112,54 @@ impl PrivacyScope {
             )
             .bind(nid)
             .bind(guild_id as i64)
-            .fetch_one(pool)
+            .fetch_one(&mut **tx)
             .await?;
             cnt > 0
         } else {
             false
         };
+
+        let primary_row: Option<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT guild_id, network_id FROM guilds WHERE is_primary = TRUE ORDER BY guild_id ASC LIMIT 1",
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
+        let primary_gid = primary_row.and_then(|(gid, _)| from_db_id(gid).map(|nz| nz.get()));
+        let primary_network_id = primary_row.and_then(|(_, nid)| nid);
+
+        let in_primary_network = network_id.is_some() && network_id == primary_network_id;
+        let participates_in_shared_givebutter =
+            is_primary || (in_primary_network && share_givebutter);
+
+        let (donation_ledger_guild_id, has_shared_givebutter_peers) =
+            if participates_in_shared_givebutter {
+                let ledger_gid = primary_gid.or(Some(guild_id));
+                let peer_count: i64 = if let Some(p_nid) = primary_network_id {
+                    let (cnt,): (i64,) = sqlx::query_as(
+                        r#"
+                        SELECT COUNT(*)
+                        FROM guilds g
+                        LEFT JOIN community_networks n ON n.id = g.network_id
+                        WHERE g.is_active = TRUE
+                          AND g.guild_id <> $1
+                          AND (
+                              g.is_primary = TRUE
+                              OR (g.network_id = $2 AND n.share_givebutter_supporters = TRUE)
+                          )
+                        "#,
+                    )
+                    .bind(guild_id as i64)
+                    .bind(p_nid)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    cnt
+                } else {
+                    0
+                };
+                (ledger_gid, peer_count > 0)
+            } else {
+                (Some(guild_id), false)
+            };
 
         let tomato_scope_key = match (network_id, share_tomato) {
             (Some(nid), true) => networks::network_scope_key(nid),
@@ -73,6 +176,84 @@ impl PrivacyScope {
             privacy_scope_key,
             erase_tomato_scope: !(share_tomato && other_active_peers),
             erase_privacy_scope: !(share_privacy && other_active_peers),
+            donation_ledger_guild_id,
+            has_shared_givebutter_peers,
+        })
+    }
+
+    /// Build a Community Network-wide `PrivacyScope` covering every guild attached to `network_id`,
+    /// its shared `net:<id>` scopes, and (if it is the primary guild's network) the shared Givebutter ledger.
+    pub async fn for_network(pool: &PgPool, network_id: i64) -> PrivacyResult<Self> {
+        let mut tx = pool.begin().await?;
+        let scope = Self::for_network_in_tx(&mut tx, network_id).await?;
+        tx.commit().await?;
+        Ok(scope)
+    }
+
+    pub(crate) async fn for_network_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        network_id: i64,
+    ) -> PrivacyResult<Self> {
+        let net_row: Option<(bool, bool, bool)> = sqlx::query_as(
+            r#"
+            SELECT share_tomato_economy, share_privacy_preferences, share_givebutter_supporters
+            FROM community_networks
+            WHERE id = $1
+            "#,
+        )
+        .bind(network_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        let Some((share_tomato, share_privacy, share_givebutter)) = net_row else {
+            return Err(PrivacyError::NotFound(
+                "Community Network not found.".to_string(),
+            ));
+        };
+
+        let member_rows: Vec<(i64, bool, bool)> = sqlx::query_as(
+            r#"
+            SELECT guild_id, is_primary, is_active
+            FROM guilds
+            WHERE network_id = $1
+            ORDER BY is_primary DESC, guild_id ASC
+            "#,
+        )
+        .bind(network_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        let mut guild_ids = Vec::with_capacity(member_rows.len());
+        let mut active_guild_ids = Vec::with_capacity(member_rows.len());
+        let mut primary_in_network: Option<u64> = None;
+
+        for (raw_gid, is_primary, is_active) in member_rows {
+            if let Some(nz) = from_db_id(raw_gid) {
+                let gid = nz.get();
+                guild_ids.push(gid);
+                if is_active {
+                    active_guild_ids.push(gid);
+                }
+                if is_primary {
+                    primary_in_network = Some(gid);
+                }
+            }
+        }
+
+        let (donation_ledger_guild_id, givebutter_participating_guild_ids) =
+            match primary_in_network {
+                Some(primary_gid) if share_givebutter => (Some(primary_gid), active_guild_ids),
+                Some(primary_gid) => (Some(primary_gid), vec![primary_gid]),
+                None => (None, Vec::new()),
+            };
+
+        Ok(Self::Network {
+            network_id,
+            guild_ids,
+            tomato_scope_key: share_tomato.then(|| networks::network_scope_key(network_id)),
+            privacy_scope_key: share_privacy.then(|| networks::network_scope_key(network_id)),
+            donation_ledger_guild_id,
+            givebutter_participating_guild_ids,
         })
     }
 
@@ -80,6 +261,83 @@ impl PrivacyScope {
         match self {
             Self::PlatformAll => "platform-wide",
             Self::Guild { .. } => "guild-scoped",
+            Self::Network { .. } => "network-wide",
+        }
+    }
+
+    pub(crate) fn guild_filter_i64(&self) -> Option<Vec<i64>> {
+        match self {
+            Self::PlatformAll => None,
+            Self::Guild { guild_id, .. } => Some(vec![*guild_id as i64]),
+            Self::Network { guild_ids, .. } => Some(guild_ids.iter().map(|&g| g as i64).collect()),
+        }
+    }
+
+    pub(crate) fn tomato_scope_keys(&self) -> Option<Vec<String>> {
+        match self {
+            Self::PlatformAll => None,
+            Self::Guild {
+                tomato_scope_key, ..
+            } => Some(vec![tomato_scope_key.clone()]),
+            Self::Network {
+                guild_ids,
+                tomato_scope_key,
+                ..
+            } => {
+                let mut keys: Vec<String> = guild_ids
+                    .iter()
+                    .map(|&g| networks::guild_scope_key(g))
+                    .collect();
+                if let Some(nk) = tomato_scope_key {
+                    keys.push(nk.clone());
+                }
+                Some(keys)
+            }
+        }
+    }
+
+    pub(crate) fn privacy_scope_keys(&self) -> Option<Vec<String>> {
+        match self {
+            Self::PlatformAll => None,
+            Self::Guild {
+                privacy_scope_key, ..
+            } => Some(vec![privacy_scope_key.clone()]),
+            Self::Network {
+                guild_ids,
+                privacy_scope_key,
+                ..
+            } => {
+                let mut keys: Vec<String> = guild_ids
+                    .iter()
+                    .map(|&g| networks::guild_scope_key(g))
+                    .collect();
+                if let Some(nk) = privacy_scope_key {
+                    keys.push(nk.clone());
+                }
+                Some(keys)
+            }
+        }
+    }
+
+    pub(crate) fn donation_guild_filter_i64(&self) -> Option<Vec<i64>> {
+        match self {
+            Self::PlatformAll => None,
+            Self::Guild {
+                donation_ledger_guild_id,
+                guild_id,
+                ..
+            } => Some(vec![donation_ledger_guild_id.unwrap_or(*guild_id) as i64]),
+            Self::Network {
+                guild_ids,
+                donation_ledger_guild_id,
+                ..
+            } => {
+                let mut set: BTreeSet<i64> = guild_ids.iter().map(|&g| g as i64).collect();
+                if let Some(ledger_gid) = donation_ledger_guild_id {
+                    set.insert(*ledger_gid as i64);
+                }
+                Some(set.into_iter().collect())
+            }
         }
     }
 }
@@ -101,6 +359,7 @@ pub struct ErasureSummary {
     pub total_deleted: i64,
     pub total_anonymized: i64,
     pub total_exempt: i64,
+    pub total_retained_shared: i64,
     pub steps: Vec<ErasureStepResult>,
 }
 
@@ -129,11 +388,13 @@ fn finalize_summary(
     let mut total_deleted = 0;
     let mut total_anonymized = 0;
     let mut total_exempt = 0;
+    let mut total_retained_shared = 0;
     for s in &steps {
         match s.action {
             "hard_delete" => total_deleted += s.row_count,
             "anonymize" | "sentinel" => total_anonymized += s.row_count,
             "exempt" => total_exempt += s.row_count,
+            "retained_shared_network" => total_retained_shared += s.row_count,
             _ => {}
         }
     }
@@ -143,22 +404,23 @@ fn finalize_summary(
         total_deleted,
         total_anonymized,
         total_exempt,
+        total_retained_shared,
         steps,
     }
 }
 
-async fn count_guild_rows(
+async fn count_guilds_rows(
     pool: &PgPool,
     sql_all: &str,
-    sql_guild: &str,
+    sql_guilds: &str,
     uid: i64,
-    guild_filter: Option<i64>,
+    guild_filter: Option<&[i64]>,
 ) -> PrivacyResult<i64> {
     let (n,): (i64,) = match guild_filter {
-        Some(gid) => {
-            sqlx::query_as(sqlx::AssertSqlSafe(sql_guild))
+        Some(gids) => {
+            sqlx::query_as(sqlx::AssertSqlSafe(sql_guilds))
                 .bind(uid)
-                .bind(gid)
+                .bind(gids)
                 .fetch_one(pool)
                 .await?
         }
@@ -172,18 +434,43 @@ async fn count_guild_rows(
     Ok(n)
 }
 
-async fn count_scope_rows(
+async fn count_guilds_rows_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    sql_all: &str,
+    sql_guilds: &str,
+    uid: i64,
+    guild_filter: Option<&[i64]>,
+) -> PrivacyResult<i64> {
+    let (n,): (i64,) = match guild_filter {
+        Some(gids) => {
+            sqlx::query_as(sqlx::AssertSqlSafe(sql_guilds))
+                .bind(uid)
+                .bind(gids)
+                .fetch_one(&mut **tx)
+                .await?
+        }
+        None => {
+            sqlx::query_as(sqlx::AssertSqlSafe(sql_all))
+                .bind(uid)
+                .fetch_one(&mut **tx)
+                .await?
+        }
+    };
+    Ok(n)
+}
+
+async fn count_scopes_rows(
     pool: &PgPool,
     sql_all: &str,
     sql_scoped: &str,
     uid: i64,
-    scope_filter: Option<&str>,
+    scope_filter: Option<&[String]>,
 ) -> PrivacyResult<i64> {
     let (n,): (i64,) = match scope_filter {
-        Some(sk) => {
+        Some(sks) => {
             sqlx::query_as(sqlx::AssertSqlSafe(sql_scoped))
                 .bind(uid)
-                .bind(sk)
+                .bind(sks)
                 .fetch_one(pool)
                 .await?
         }
@@ -197,17 +484,42 @@ async fn count_scope_rows(
     Ok(n)
 }
 
-async fn exec_guild(
+async fn count_scopes_rows_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     sql_all: &str,
-    sql_guild: &str,
+    sql_scoped: &str,
     uid: i64,
-    guild_filter: Option<i64>,
+    scope_filter: Option<&[String]>,
+) -> PrivacyResult<i64> {
+    let (n,): (i64,) = match scope_filter {
+        Some(sks) => {
+            sqlx::query_as(sqlx::AssertSqlSafe(sql_scoped))
+                .bind(uid)
+                .bind(sks)
+                .fetch_one(&mut **tx)
+                .await?
+        }
+        None => {
+            sqlx::query_as(sqlx::AssertSqlSafe(sql_all))
+                .bind(uid)
+                .fetch_one(&mut **tx)
+                .await?
+        }
+    };
+    Ok(n)
+}
+
+async fn exec_guilds(
+    tx: &mut Transaction<'_, Postgres>,
+    sql_all: &str,
+    sql_guilds: &str,
+    uid: i64,
+    guild_filter: Option<&[i64]>,
 ) -> PrivacyResult<i64> {
     let affected = match guild_filter {
-        Some(gid) => sqlx::query(sqlx::AssertSqlSafe(sql_guild))
+        Some(gids) => sqlx::query(sqlx::AssertSqlSafe(sql_guilds))
             .bind(uid)
-            .bind(gid)
+            .bind(gids)
             .execute(&mut **tx)
             .await?
             .rows_affected(),
@@ -220,17 +532,17 @@ async fn exec_guild(
     Ok(affected as i64)
 }
 
-async fn exec_scope(
+async fn exec_scopes(
     tx: &mut Transaction<'_, Postgres>,
     sql_all: &str,
     sql_scoped: &str,
     uid: i64,
-    scope_filter: Option<&str>,
+    scope_filter: Option<&[String]>,
 ) -> PrivacyResult<i64> {
     let affected = match scope_filter {
-        Some(sk) => sqlx::query(sqlx::AssertSqlSafe(sql_scoped))
+        Some(sks) => sqlx::query(sqlx::AssertSqlSafe(sql_scoped))
             .bind(uid)
-            .bind(sk)
+            .bind(sks)
             .execute(&mut **tx)
             .await?
             .rows_affected(),
@@ -248,127 +560,114 @@ pub async fn preview_member_erasure(pool: &PgPool, user_id: u64) -> PrivacyResul
     preview_member_erasure_scoped(pool, user_id, &PrivacyScope::PlatformAll).await
 }
 
-/// Preview row counts for either platform-wide or single-guild right-to-erasure.
+/// Preview network-wide row counts for Bot-Owner erasure across a Community Network.
+pub async fn preview_network_member_erasure(
+    pool: &PgPool,
+    network_id: i64,
+    user_id: u64,
+) -> PrivacyResult<ErasureSummary> {
+    let scope = PrivacyScope::for_network(pool, network_id).await?;
+    preview_member_erasure_scoped(pool, user_id, &scope).await
+}
+
+/// Preview row counts for platform-wide, network-wide, or single-guild right-to-erasure.
 pub async fn preview_member_erasure_scoped(
     pool: &PgPool,
     user_id: u64,
     scope: &PrivacyScope,
 ) -> PrivacyResult<ErasureSummary> {
     let uid = user_id as i64;
-    let guild_filter = match scope {
-        PrivacyScope::PlatformAll => None,
-        PrivacyScope::Guild { guild_id, .. } => Some(*guild_id as i64),
-    };
+    let guild_filter_vec = scope.guild_filter_i64();
+    let guild_filter = guild_filter_vec.as_deref();
+    let tomato_scopes_vec = scope.tomato_scope_keys();
+    let tomato_scopes = tomato_scopes_vec.as_deref();
+    let privacy_scopes_vec = scope.privacy_scope_keys();
+    let privacy_scopes = privacy_scopes_vec.as_deref();
+    let donation_filter_vec = scope.donation_guild_filter_i64();
+    let donation_filter = donation_filter_vec.as_deref();
 
-    let (tomato_inv_cnt, tomato_stats_cnt) = match scope {
-        PrivacyScope::PlatformAll => (
-            count_scope_rows(
-                pool,
-                "SELECT COUNT(*) FROM tomato_inventory WHERE user_id = $1",
-                "",
-                uid,
-                None,
-            )
-            .await?,
-            count_scope_rows(
-                pool,
-                "SELECT COUNT(*) FROM tomato_stats WHERE user_id = $1",
-                "",
-                uid,
-                None,
-            )
-            .await?,
-        ),
-        PrivacyScope::Guild {
-            tomato_scope_key,
-            erase_tomato_scope: true,
-            ..
-        } => (
-            count_scope_rows(
-                pool,
-                "",
-                "SELECT COUNT(*) FROM tomato_inventory WHERE user_id = $1 AND scope_key = $2",
-                uid,
-                Some(tomato_scope_key.as_str()),
-            )
-            .await?,
-            count_scope_rows(
-                pool,
-                "",
-                "SELECT COUNT(*) FROM tomato_stats WHERE user_id = $1 AND scope_key = $2",
-                uid,
-                Some(tomato_scope_key.as_str()),
-            )
-            .await?,
-        ),
+    let retain_shared_tomato = matches!(
+        scope,
         PrivacyScope::Guild {
             erase_tomato_scope: false,
             ..
-        } => (0, 0),
-    };
-
-    let (restrictions_cnt, consents_cnt) = match scope {
-        PrivacyScope::PlatformAll => (
-            count_scope_rows(
-                pool,
-                "SELECT COUNT(*) FROM processing_restrictions WHERE user_id = $1",
-                "",
-                uid,
-                None,
-            )
-            .await?,
-            count_scope_rows(
-                pool,
-                "SELECT COUNT(*) FROM privacy_consents WHERE user_id = $1",
-                "",
-                uid,
-                None,
-            )
-            .await?,
-        ),
-        PrivacyScope::Guild {
-            privacy_scope_key,
-            erase_privacy_scope: true,
-            ..
-        } => (
-            count_scope_rows(
-                pool,
-                "",
-                "SELECT COUNT(*) FROM processing_restrictions WHERE user_id = $1 AND scope_key = $2",
-                uid,
-                Some(privacy_scope_key.as_str()),
-            )
-            .await?,
-            count_scope_rows(
-                pool,
-                "",
-                "SELECT COUNT(*) FROM privacy_consents WHERE user_id = $1 AND scope_key = $2",
-                uid,
-                Some(privacy_scope_key.as_str()),
-            )
-            .await?,
-        ),
+        }
+    );
+    let retain_shared_privacy = matches!(
+        scope,
         PrivacyScope::Guild {
             erase_privacy_scope: false,
             ..
-        } => (0, 0),
-    };
+        }
+    );
+    let retain_shared_donations = matches!(
+        scope,
+        PrivacyScope::Guild {
+            has_shared_givebutter_peers: true,
+            ..
+        }
+    );
+
+    let tomato_inv_cnt = count_scopes_rows(
+        pool,
+        "SELECT COUNT(*) FROM tomato_inventory WHERE user_id = $1",
+        "SELECT COUNT(*) FROM tomato_inventory WHERE user_id = $1 AND scope_key = ANY($2)",
+        uid,
+        tomato_scopes,
+    )
+    .await?;
+    let tomato_stats_cnt = count_scopes_rows(
+        pool,
+        "SELECT COUNT(*) FROM tomato_stats WHERE user_id = $1",
+        "SELECT COUNT(*) FROM tomato_stats WHERE user_id = $1 AND scope_key = ANY($2)",
+        uid,
+        tomato_scopes,
+    )
+    .await?;
+
+    let restrictions_cnt = count_scopes_rows(
+        pool,
+        "SELECT COUNT(*) FROM processing_restrictions WHERE user_id = $1",
+        "SELECT COUNT(*) FROM processing_restrictions WHERE user_id = $1 AND scope_key = ANY($2)",
+        uid,
+        privacy_scopes,
+    )
+    .await?;
+    let consents_cnt = count_scopes_rows(
+        pool,
+        "SELECT COUNT(*) FROM privacy_consents WHERE user_id = $1",
+        "SELECT COUNT(*) FROM privacy_consents WHERE user_id = $1 AND scope_key = ANY($2)",
+        uid,
+        privacy_scopes,
+    )
+    .await?;
 
     let sessions_cnt = match guild_filter {
-        Some(gid) => {
-            let (n,): (i64,) = sqlx::query_as(
+        Some(gids) => {
+            let (access_n,): (i64,) = sqlx::query_as(
                 r#"
                 SELECT COUNT(*)
                 FROM session_guild_access g
                 JOIN sessions s ON s.id = g.session_id
-                WHERE s.user_id = $1 AND g.guild_id = $2
+                WHERE s.user_id = $1 AND g.guild_id = ANY($2)
                 "#,
             )
             .bind(uid)
-            .bind(gid)
+            .bind(gids)
             .fetch_one(pool)
             .await?;
-            n
+            let (orphan_n,): (i64,) = sqlx::query_as(
+                r#"
+                SELECT COUNT(*)
+                FROM sessions s
+                WHERE s.user_id = $1
+                  AND NOT EXISTS (SELECT 1 FROM session_guild_access g WHERE g.session_id = s.id)
+                "#,
+            )
+            .bind(uid)
+            .fetch_one(pool)
+            .await?;
+            access_n + orphan_n
         }
         None => {
             let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions WHERE user_id = $1")
@@ -379,15 +678,39 @@ pub async fn preview_member_erasure_scoped(
         }
     };
 
+    let (tomato_action, tomato_basis) = if retain_shared_tomato {
+        ("retained_shared_network", SHARED_TOMATO_RETAINED_REASON)
+    } else {
+        ("hard_delete", "Right to erasure")
+    };
+    let (privacy_action, privacy_basis) = if retain_shared_privacy {
+        ("retained_shared_network", SHARED_PRIVACY_RETAINED_REASON)
+    } else {
+        ("hard_delete", "Right to erasure")
+    };
+    let (donor_del_action, donor_del_basis) = if retain_shared_donations {
+        ("retained_shared_network", SHARED_DONOR_RETAINED_REASON)
+    } else {
+        ("hard_delete", "Right to erasure")
+    };
+    let (donor_audit_action, donor_audit_basis) = if retain_shared_donations {
+        ("retained_shared_network", SHARED_DONOR_RETAINED_REASON)
+    } else {
+        (
+            "anonymize",
+            "Member ID and email hash scrubbed while retaining non-identifying compliance telemetry",
+        )
+    };
+
     let steps = vec![
         step(
             "users",
             "XP, Levels & Approval State",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM users WHERE user_id = $1",
-                "SELECT COUNT(*) FROM users WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM users WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -398,10 +721,10 @@ pub async fn preview_member_erasure_scoped(
             "level_coin_rewards_claimed",
             "Level Milestone Bonus Coin Claims",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM level_coin_rewards_claimed WHERE user_id = $1",
-                "SELECT COUNT(*) FROM level_coin_rewards_claimed WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM level_coin_rewards_claimed WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -412,10 +735,24 @@ pub async fn preview_member_erasure_scoped(
             "xp_ledger",
             "XP Ledger History",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM xp_ledger WHERE user_id = $1",
-                "SELECT COUNT(*) FROM xp_ledger WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM xp_ledger WHERE user_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Right to erasure",
+        ),
+        step(
+            "xp_guild_reset_tokens",
+            "XP Reset Confirmation Tokens",
+            "hard_delete",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM xp_guild_reset_tokens WHERE requested_by = $1",
+                "SELECT COUNT(*) FROM xp_guild_reset_tokens WHERE requested_by = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -426,10 +763,10 @@ pub async fn preview_member_erasure_scoped(
             "activity",
             "Message Activity Counts",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM activity WHERE user_id = $1",
-                "SELECT COUNT(*) FROM activity WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM activity WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -440,10 +777,10 @@ pub async fn preview_member_erasure_scoped(
             "graduation_queue",
             "Welcome Wagon Graduation Queue",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM graduation_queue WHERE user_id = $1",
-                "SELECT COUNT(*) FROM graduation_queue WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM graduation_queue WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -453,25 +790,25 @@ pub async fn preview_member_erasure_scoped(
         step(
             "tomato_inventory",
             "Tomato Game Bag Inventory",
-            "hard_delete",
+            tomato_action,
             tomato_inv_cnt,
-            "Right to erasure",
+            tomato_basis,
         ),
         step(
             "tomato_stats",
             "Tomato Game Stats & Economy",
-            "hard_delete",
+            tomato_action,
             tomato_stats_cnt,
-            "Right to erasure",
+            tomato_basis,
         ),
         step(
             "tomato_splatted_states",
             "Active Tomato Splat Status",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM tomato_splatted_states WHERE user_id = $1",
-                "SELECT COUNT(*) FROM tomato_splatted_states WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM tomato_splatted_states WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -482,10 +819,10 @@ pub async fn preview_member_erasure_scoped(
             "goose_arsenal",
             "Goose Chaos Special Ammo Arsenal",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM goose_arsenal WHERE member_id = $1",
-                "SELECT COUNT(*) FROM goose_arsenal WHERE member_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM goose_arsenal WHERE member_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -496,10 +833,10 @@ pub async fn preview_member_erasure_scoped(
             "goose_activity",
             "Goose Chaos Recent Activity Tracker",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM goose_activity WHERE user_id = $1",
-                "SELECT COUNT(*) FROM goose_activity WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM goose_activity WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -510,10 +847,10 @@ pub async fn preview_member_erasure_scoped(
             "qa_votes",
             "Community Q&A Votes",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM qa_votes WHERE voter_id = $1",
-                "SELECT COUNT(*) FROM qa_votes WHERE voter_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM qa_votes WHERE voter_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -524,10 +861,10 @@ pub async fn preview_member_erasure_scoped(
             "qa_xp_awards",
             "Community Q&A XP Award Records",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM qa_xp_awards WHERE user_id = $1",
-                "SELECT COUNT(*) FROM qa_xp_awards WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM qa_xp_awards WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -538,10 +875,10 @@ pub async fn preview_member_erasure_scoped(
             "member_notes",
             "Staff Member Notes",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM member_notes WHERE user_id = $1",
-                "SELECT COUNT(*) FROM member_notes WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM member_notes WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -552,10 +889,10 @@ pub async fn preview_member_erasure_scoped(
             "suggestion_votes",
             "Suggestion Box Votes",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM suggestion_votes WHERE voter_id = $1",
-                "SELECT COUNT(*) FROM suggestion_votes WHERE voter_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM suggestion_votes WHERE voter_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -565,16 +902,16 @@ pub async fn preview_member_erasure_scoped(
         step(
             "processing_restrictions",
             "Privacy Opt-Out Records",
-            "hard_delete",
+            privacy_action,
             restrictions_cnt,
-            "Right to erasure",
+            privacy_basis,
         ),
         step(
             "privacy_consents",
             "Consent Records",
-            "hard_delete",
+            privacy_action,
             consents_cnt,
-            "Right to erasure",
+            privacy_basis,
         ),
         step(
             "sessions",
@@ -586,39 +923,39 @@ pub async fn preview_member_erasure_scoped(
         step(
             "donor_member_links",
             "Givebutter Supporter Donor Links",
-            "hard_delete",
-            count_guild_rows(
+            donor_del_action,
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM donor_member_links WHERE member_id = $1",
-                "SELECT COUNT(*) FROM donor_member_links WHERE member_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM donor_member_links WHERE member_id = $1 AND guild_id = ANY($2)",
                 uid,
-                guild_filter,
+                donation_filter,
             )
             .await?,
-            "Right to erasure",
+            donor_del_basis,
         ),
         step(
             "donation_claim_challenges",
             "Donation Claim Verification Challenges",
-            "hard_delete",
-            count_guild_rows(
+            donor_del_action,
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM donation_claim_challenges WHERE member_id = $1",
-                "SELECT COUNT(*) FROM donation_claim_challenges WHERE member_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM donation_claim_challenges WHERE member_id = $1 AND guild_id = ANY($2)",
                 uid,
-                guild_filter,
+                donation_filter,
             )
             .await?,
-            "Right to erasure",
+            donor_del_basis,
         ),
         step(
             "member_profiles",
             "Member Profile & Birthday",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM member_profiles WHERE user_id = $1",
-                "SELECT COUNT(*) FROM member_profiles WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM member_profiles WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -629,10 +966,10 @@ pub async fn preview_member_erasure_scoped(
             "birthday_announcement_log",
             "Birthday Announcement History",
             "hard_delete",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM birthday_announcement_log WHERE user_id = $1",
-                "SELECT COUNT(*) FROM birthday_announcement_log WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM birthday_announcement_log WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -640,13 +977,41 @@ pub async fn preview_member_erasure_scoped(
             "Right to erasure",
         ),
         step(
+            "scheduled_messages",
+            "Scheduled Announcements Authored",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM scheduled_messages WHERE created_by = $1",
+                "SELECT COUNT(*) FROM scheduled_messages WHERE created_by = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Creator ID removed while preserving server announcement schedule",
+        ),
+        step(
+            "xp_ledger_actor_refs",
+            "XP Ledger Staff Actor References",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM xp_ledger WHERE actor_id = $1 AND user_id <> $1",
+                "SELECT COUNT(*) FROM xp_ledger WHERE actor_id = $1 AND user_id <> $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Admin actor ID scrubbed while preserving immutable member XP ledger",
+        ),
+        step(
             "qa_questions",
             "Community Q&A Questions",
             "anonymize",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM qa_questions WHERE author_id = $1",
-                "SELECT COUNT(*) FROM qa_questions WHERE author_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM qa_questions WHERE author_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -657,10 +1022,10 @@ pub async fn preview_member_erasure_scoped(
             "qa_answers",
             "Community Q&A Answers",
             "anonymize",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM qa_answers WHERE author_id = $1",
-                "SELECT COUNT(*) FROM qa_answers WHERE author_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM qa_answers WHERE author_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -671,10 +1036,10 @@ pub async fn preview_member_erasure_scoped(
             "suggestions",
             "Suggestion Box Submissions",
             "anonymize",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM suggestions WHERE author_id = $1",
-                "SELECT COUNT(*) FROM suggestions WHERE author_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM suggestions WHERE author_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -685,10 +1050,10 @@ pub async fn preview_member_erasure_scoped(
             "ask_mod_threads",
             "Ask a Mod Inquiries",
             "anonymize",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM ask_mod_threads WHERE author_id = $1",
-                "SELECT COUNT(*) FROM ask_mod_threads WHERE author_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM ask_mod_threads WHERE author_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -699,10 +1064,10 @@ pub async fn preview_member_erasure_scoped(
             "ask_mod_messages",
             "Ask a Mod Messages",
             "anonymize",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM ask_mod_messages WHERE author_id = $1",
-                "SELECT COUNT(*) FROM ask_mod_messages WHERE author_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM ask_mod_messages WHERE author_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -713,10 +1078,10 @@ pub async fn preview_member_erasure_scoped(
             "goose_rampages",
             "Goose Rampage Credits (Summoner, Nemesis, Champion)",
             "anonymize",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM goose_rampages WHERE harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1",
-                "SELECT COUNT(*) FROM goose_rampages WHERE (harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1) AND guild_id = $2",
+                "SELECT COUNT(*) FROM goose_rampages WHERE (harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1) AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -727,10 +1092,10 @@ pub async fn preview_member_erasure_scoped(
             "goose_actions",
             "Goose Rampage Action Log",
             "anonymize",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM goose_actions WHERE actor_id = $1 OR target_id = $1",
-                "SELECT COUNT(*) FROM goose_actions WHERE (actor_id = $1 OR target_id = $1) AND guild_id = $2",
+                "SELECT COUNT(*) FROM goose_actions WHERE (actor_id = $1 OR target_id = $1) AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -740,25 +1105,25 @@ pub async fn preview_member_erasure_scoped(
         step(
             "donation_claim_audit_events",
             "Donation Claim Audit Trail",
-            "anonymize",
-            count_guild_rows(
+            donor_audit_action,
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM donation_claim_audit_events WHERE member_id = $1",
-                "SELECT COUNT(*) FROM donation_claim_audit_events WHERE member_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM donation_claim_audit_events WHERE member_id = $1 AND guild_id = ANY($2)",
                 uid,
-                guild_filter,
+                donation_filter,
             )
             .await?,
-            "Member ID and email hash scrubbed while retaining non-identifying compliance telemetry",
+            donor_audit_basis,
         ),
         step(
             "moderation_appeals",
             "Moderation Appeal Submissions",
             "anonymize",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM moderation_appeals WHERE appellant_id = $1",
-                "SELECT COUNT(*) FROM moderation_appeals WHERE appellant_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM moderation_appeals WHERE appellant_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -769,10 +1134,10 @@ pub async fn preview_member_erasure_scoped(
             "warnings",
             "Safety Flags & Warnings",
             "exempt",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM warnings WHERE user_id = $1",
-                "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -783,10 +1148,10 @@ pub async fn preview_member_erasure_scoped(
             "moderation_logs",
             "Moderation Audit Trail",
             "exempt",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM moderation_logs WHERE target_user_id = $1",
-                "SELECT COUNT(*) FROM moderation_logs WHERE target_user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM moderation_logs WHERE target_user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -797,10 +1162,10 @@ pub async fn preview_member_erasure_scoped(
             "temp_bans",
             "Temporary Ban Records",
             "exempt",
-            count_guild_rows(
+            count_guilds_rows(
                 pool,
                 "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1",
-                "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1 AND guild_id = $2",
+                "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1 AND guild_id = ANY($2)",
                 uid,
                 guild_filter,
             )
@@ -819,24 +1184,50 @@ pub(crate) async fn execute_member_erasure_in_tx(
     scope: &PrivacyScope,
 ) -> PrivacyResult<(ErasureSummary, Vec<u64>)> {
     let uid = user_id as i64;
-    let guild_filter = match scope {
-        PrivacyScope::PlatformAll => None,
-        PrivacyScope::Guild { guild_id, .. } => Some(*guild_id as i64),
-    };
+    let guild_filter_vec = scope.guild_filter_i64();
+    let guild_filter = guild_filter_vec.as_deref();
+    let tomato_scopes_vec = scope.tomato_scope_keys();
+    let tomato_scopes = tomato_scopes_vec.as_deref();
+    let privacy_scopes_vec = scope.privacy_scope_keys();
+    let privacy_scopes = privacy_scopes_vec.as_deref();
+    let donation_filter_vec = scope.donation_guild_filter_i64();
+    let donation_filter = donation_filter_vec.as_deref();
 
-    let del_users = exec_guild(
+    let retain_shared_tomato = matches!(
+        scope,
+        PrivacyScope::Guild {
+            erase_tomato_scope: false,
+            ..
+        }
+    );
+    let retain_shared_privacy = matches!(
+        scope,
+        PrivacyScope::Guild {
+            erase_privacy_scope: false,
+            ..
+        }
+    );
+    let retain_shared_donations = matches!(
+        scope,
+        PrivacyScope::Guild {
+            has_shared_givebutter_peers: true,
+            ..
+        }
+    );
+
+    let del_users = exec_guilds(
         tx,
         "DELETE FROM users WHERE user_id = $1",
-        "DELETE FROM users WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM users WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let del_level_coin_claims = exec_guild(
+    let del_level_coin_claims = exec_guilds(
         tx,
         "DELETE FROM level_coin_rewards_claimed WHERE user_id = $1",
-        "DELETE FROM level_coin_rewards_claimed WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM level_coin_rewards_claimed WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -845,10 +1236,18 @@ pub(crate) async fn execute_member_erasure_in_tx(
     sqlx::query("SET LOCAL wlm.allow_xp_ledger_purge = 'on'")
         .execute(&mut **tx)
         .await?;
-    let del_xp_ledger = exec_guild(
+    let del_xp_ledger = exec_guilds(
         tx,
         "DELETE FROM xp_ledger WHERE user_id = $1",
-        "DELETE FROM xp_ledger WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM xp_ledger WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    let anon_xp_ledger_actor = exec_guilds(
+        tx,
+        "UPDATE xp_ledger SET actor_id = NULL WHERE actor_id = $1",
+        "UPDATE xp_ledger SET actor_id = NULL WHERE actor_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -857,102 +1256,107 @@ pub(crate) async fn execute_member_erasure_in_tx(
         .execute(&mut **tx)
         .await?;
 
-    let del_activity = exec_guild(
+    let del_xp_reset_tokens = exec_guilds(
+        tx,
+        "DELETE FROM xp_guild_reset_tokens WHERE requested_by = $1",
+        "DELETE FROM xp_guild_reset_tokens WHERE requested_by = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
+    let del_activity = exec_guilds(
         tx,
         "DELETE FROM activity WHERE user_id = $1",
-        "DELETE FROM activity WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM activity WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let _ = exec_guild(
+    let _ = exec_guilds(
         tx,
         "UPDATE graduation_queue SET requested_by = NULL WHERE requested_by = $1",
-        "UPDATE graduation_queue SET requested_by = NULL WHERE requested_by = $1 AND guild_id = $2",
+        "UPDATE graduation_queue SET requested_by = NULL WHERE requested_by = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let del_grad = exec_guild(
+    let del_grad = exec_guilds(
         tx,
         "DELETE FROM graduation_queue WHERE user_id = $1",
-        "DELETE FROM graduation_queue WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM graduation_queue WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let (del_tomato_inv, del_tomato_stats) = match scope {
-        PrivacyScope::PlatformAll => (
-            exec_scope(
-                tx,
-                "DELETE FROM tomato_inventory WHERE user_id = $1",
-                "",
-                uid,
-                None,
-            )
-            .await?,
-            exec_scope(
-                tx,
-                "DELETE FROM tomato_stats WHERE user_id = $1",
-                "",
-                uid,
-                None,
-            )
-            .await?,
-        ),
-        PrivacyScope::Guild {
-            tomato_scope_key,
-            erase_tomato_scope: true,
-            ..
-        } => (
-            exec_scope(
-                tx,
-                "",
-                "DELETE FROM tomato_inventory WHERE user_id = $1 AND scope_key = $2",
-                uid,
-                Some(tomato_scope_key.as_str()),
-            )
-            .await?,
-            exec_scope(
-                tx,
-                "",
-                "DELETE FROM tomato_stats WHERE user_id = $1 AND scope_key = $2",
-                uid,
-                Some(tomato_scope_key.as_str()),
-            )
-            .await?,
-        ),
-        PrivacyScope::Guild {
-            erase_tomato_scope: false,
-            ..
-        } => (0, 0),
+    let (tomato_inv_cnt, tomato_stats_cnt, tomato_action, tomato_basis) = if retain_shared_tomato {
+        let inv = count_scopes_rows_in_tx(
+            tx,
+            "SELECT COUNT(*) FROM tomato_inventory WHERE user_id = $1",
+            "SELECT COUNT(*) FROM tomato_inventory WHERE user_id = $1 AND scope_key = ANY($2)",
+            uid,
+            tomato_scopes,
+        )
+        .await?;
+        let stats = count_scopes_rows_in_tx(
+            tx,
+            "SELECT COUNT(*) FROM tomato_stats WHERE user_id = $1",
+            "SELECT COUNT(*) FROM tomato_stats WHERE user_id = $1 AND scope_key = ANY($2)",
+            uid,
+            tomato_scopes,
+        )
+        .await?;
+        (
+            inv,
+            stats,
+            "retained_shared_network",
+            SHARED_TOMATO_RETAINED_REASON,
+        )
+    } else {
+        let inv = exec_scopes(
+            tx,
+            "DELETE FROM tomato_inventory WHERE user_id = $1",
+            "DELETE FROM tomato_inventory WHERE user_id = $1 AND scope_key = ANY($2)",
+            uid,
+            tomato_scopes,
+        )
+        .await?;
+        let stats = exec_scopes(
+            tx,
+            "DELETE FROM tomato_stats WHERE user_id = $1",
+            "DELETE FROM tomato_stats WHERE user_id = $1 AND scope_key = ANY($2)",
+            uid,
+            tomato_scopes,
+        )
+        .await?;
+        (inv, stats, "hard_delete", "Right to erasure")
     };
 
-    let del_splatted = exec_guild(
+    let del_splatted = exec_guilds(
         tx,
         "DELETE FROM tomato_splatted_states WHERE user_id = $1",
-        "DELETE FROM tomato_splatted_states WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM tomato_splatted_states WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let del_goose_arsenal = exec_guild(
+    let del_goose_arsenal = exec_guilds(
         tx,
         "DELETE FROM goose_arsenal WHERE member_id = $1",
-        "DELETE FROM goose_arsenal WHERE member_id = $1 AND guild_id = $2",
+        "DELETE FROM goose_arsenal WHERE member_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let del_goose_activity = exec_guild(
+    let del_goose_activity = exec_guilds(
         tx,
         "DELETE FROM goose_activity WHERE user_id = $1",
-        "DELETE FROM goose_activity WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM goose_activity WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -960,11 +1364,11 @@ pub(crate) async fn execute_member_erasure_in_tx(
 
     // Delete Q&A votes and recompute cached vote_score on every affected question/answer in the same tx.
     let deleted_qa_votes: Vec<(String, i64)> = match guild_filter {
-        Some(gid) => sqlx::query_as(
-            "DELETE FROM qa_votes WHERE voter_id = $1 AND guild_id = $2 RETURNING target_type, target_id",
+        Some(gids) => sqlx::query_as(
+            "DELETE FROM qa_votes WHERE voter_id = $1 AND guild_id = ANY($2) RETURNING target_type, target_id",
         )
         .bind(uid)
-        .bind(gid)
+        .bind(gids)
         .fetch_all(&mut **tx)
         .await?,
         None => sqlx::query_as(
@@ -1024,19 +1428,19 @@ pub(crate) async fn execute_member_erasure_in_tx(
         .await?;
     }
 
-    let del_qa_xp_awards = exec_guild(
+    let del_qa_xp_awards = exec_guilds(
         tx,
         "DELETE FROM qa_xp_awards WHERE user_id = $1",
-        "DELETE FROM qa_xp_awards WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM qa_xp_awards WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let del_member_notes = exec_guild(
+    let del_member_notes = exec_guilds(
         tx,
         "DELETE FROM member_notes WHERE user_id = $1",
-        "DELETE FROM member_notes WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM member_notes WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -1044,11 +1448,11 @@ pub(crate) async fn execute_member_erasure_in_tx(
 
     // Delete Suggestion votes and recompute cached tallies in the same tx.
     let deleted_sug_votes: Vec<(i64,)> = match guild_filter {
-        Some(gid) => sqlx::query_as(
-            "DELETE FROM suggestion_votes WHERE voter_id = $1 AND guild_id = $2 RETURNING suggestion_id",
+        Some(gids) => sqlx::query_as(
+            "DELETE FROM suggestion_votes WHERE voter_id = $1 AND guild_id = ANY($2) RETURNING suggestion_id",
         )
         .bind(uid)
-        .bind(gid)
+        .bind(gids)
         .fetch_all(&mut **tx)
         .await?,
         None => sqlx::query_as(
@@ -1090,81 +1494,99 @@ pub(crate) async fn execute_member_erasure_in_tx(
         .await?;
     }
 
-    let (del_restrictions, del_consents) = match scope {
-        PrivacyScope::PlatformAll => {
-            sqlx::query("UPDATE processing_restrictions SET lifted_by = NULL WHERE lifted_by = $1")
-                .bind(uid)
-                .execute(&mut **tx)
-                .await?;
-            (
-                exec_scope(
-                    tx,
-                    "DELETE FROM processing_restrictions WHERE user_id = $1",
-                    "",
-                    uid,
-                    None,
-                )
-                .await?,
-                exec_scope(
-                    tx,
-                    "DELETE FROM privacy_consents WHERE user_id = $1",
-                    "",
-                    uid,
-                    None,
-                )
-                .await?,
-            )
-        }
-        PrivacyScope::Guild {
-            privacy_scope_key,
-            erase_privacy_scope: true,
-            ..
-        } => {
-            sqlx::query(
-                "UPDATE processing_restrictions SET lifted_by = NULL WHERE lifted_by = $1 AND scope_key = $2",
-            )
-            .bind(uid)
-            .bind(privacy_scope_key)
-            .execute(&mut **tx)
-            .await?;
-            (
-                exec_scope(
-                    tx,
-                    "",
-                    "DELETE FROM processing_restrictions WHERE user_id = $1 AND scope_key = $2",
-                    uid,
-                    Some(privacy_scope_key.as_str()),
-                )
-                .await?,
-                exec_scope(
-                    tx,
-                    "",
-                    "DELETE FROM privacy_consents WHERE user_id = $1 AND scope_key = $2",
-                    uid,
-                    Some(privacy_scope_key.as_str()),
-                )
-                .await?,
-            )
-        }
-        PrivacyScope::Guild {
-            erase_privacy_scope: false,
-            ..
-        } => (0, 0),
+    let (restrictions_cnt, consents_cnt, privacy_action, privacy_basis) = if retain_shared_privacy {
+        let r = count_scopes_rows_in_tx(
+            tx,
+            "SELECT COUNT(*) FROM processing_restrictions WHERE user_id = $1",
+            "SELECT COUNT(*) FROM processing_restrictions WHERE user_id = $1 AND scope_key = ANY($2)",
+            uid,
+            privacy_scopes,
+        )
+        .await?;
+        let c = count_scopes_rows_in_tx(
+            tx,
+            "SELECT COUNT(*) FROM privacy_consents WHERE user_id = $1",
+            "SELECT COUNT(*) FROM privacy_consents WHERE user_id = $1 AND scope_key = ANY($2)",
+            uid,
+            privacy_scopes,
+        )
+        .await?;
+        (
+            r,
+            c,
+            "retained_shared_network",
+            SHARED_PRIVACY_RETAINED_REASON,
+        )
+    } else {
+        let _ = exec_scopes(
+            tx,
+            "UPDATE processing_restrictions SET lifted_by = NULL WHERE lifted_by = $1",
+            "UPDATE processing_restrictions SET lifted_by = NULL WHERE lifted_by = $1 AND scope_key = ANY($2)",
+            uid,
+            privacy_scopes,
+        )
+        .await?;
+        let r = exec_scopes(
+            tx,
+            "DELETE FROM processing_restrictions WHERE user_id = $1",
+            "DELETE FROM processing_restrictions WHERE user_id = $1 AND scope_key = ANY($2)",
+            uid,
+            privacy_scopes,
+        )
+        .await?;
+        let c = exec_scopes(
+            tx,
+            "DELETE FROM privacy_consents WHERE user_id = $1",
+            "DELETE FROM privacy_consents WHERE user_id = $1 AND scope_key = ANY($2)",
+            uid,
+            privacy_scopes,
+        )
+        .await?;
+        (r, c, "hard_delete", "Right to erasure")
     };
 
     let del_sessions = match guild_filter {
-        Some(gid) => sqlx::query(
-            r#"
-            DELETE FROM session_guild_access
-            WHERE guild_id = $2
-              AND session_id IN (SELECT id FROM sessions WHERE user_id = $1)
-            "#,
-        )
-        .bind(uid)
-        .bind(gid)
-        .execute(&mut **tx)
-        .await?
-        .rows_affected() as i64,
+        Some(gids) => {
+            let removed_access = sqlx::query(
+                r#"
+                DELETE FROM session_guild_access
+                WHERE guild_id = ANY($2)
+                  AND session_id IN (SELECT id FROM sessions WHERE user_id = $1)
+                "#,
+            )
+            .bind(uid)
+            .bind(gids)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected() as i64;
+
+            let _ = sqlx::query(
+                r#"
+                DELETE FROM session_guild_revocations
+                WHERE guild_id = ANY($2)
+                  AND session_id IN (SELECT id FROM sessions WHERE user_id = $1)
+                "#,
+            )
+            .bind(uid)
+            .bind(gids)
+            .execute(&mut **tx)
+            .await?;
+
+            // Delete orphaned `sessions` rows carrying user PII once zero guild access rows remain.
+            let removed_orphan_sessions = sqlx::query(
+                r#"
+                DELETE FROM sessions s
+                WHERE s.user_id = $1
+                  AND NOT EXISTS (SELECT 1 FROM session_guild_access g WHERE g.session_id = s.id)
+                "#,
+            )
+            .bind(uid)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected() as i64;
+
+            removed_access.max(removed_orphan_sessions)
+        }
         None => sqlx::query("DELETE FROM sessions WHERE user_id = $1")
             .bind(uid)
             .execute(&mut **tx)
@@ -1172,203 +1594,250 @@ pub(crate) async fn execute_member_erasure_in_tx(
             .rows_affected() as i64,
     };
 
-    let deleted_donor_links: Vec<(i64, String)> = match guild_filter {
-        Some(gid) => sqlx::query_as(
-            "DELETE FROM donor_member_links WHERE member_id = $1 AND guild_id = $2 RETURNING guild_id, status",
+    let (
+        donor_links_cnt,
+        donation_challenges_cnt,
+        donation_audit_cnt,
+        donor_del_action,
+        donor_del_basis,
+        donor_audit_action,
+        donor_audit_basis,
+        verified_donor_guilds,
+    ) = if retain_shared_donations {
+        let links = count_guilds_rows_in_tx(
+            tx,
+            "SELECT COUNT(*) FROM donor_member_links WHERE member_id = $1",
+            "SELECT COUNT(*) FROM donor_member_links WHERE member_id = $1 AND guild_id = ANY($2)",
+            uid,
+            donation_filter,
         )
-        .bind(uid)
-        .bind(gid)
-        .fetch_all(&mut **tx)
-        .await?,
-        None => sqlx::query_as(
-            "DELETE FROM donor_member_links WHERE member_id = $1 RETURNING guild_id, status",
+        .await?;
+        let challenges = count_guilds_rows_in_tx(
+            tx,
+            "SELECT COUNT(*) FROM donation_claim_challenges WHERE member_id = $1",
+            "SELECT COUNT(*) FROM donation_claim_challenges WHERE member_id = $1 AND guild_id = ANY($2)",
+            uid,
+            donation_filter,
         )
-        .bind(uid)
-        .fetch_all(&mut **tx)
-        .await?,
+        .await?;
+        let audits = count_guilds_rows_in_tx(
+            tx,
+            "SELECT COUNT(*) FROM donation_claim_audit_events WHERE member_id = $1",
+            "SELECT COUNT(*) FROM donation_claim_audit_events WHERE member_id = $1 AND guild_id = ANY($2)",
+            uid,
+            donation_filter,
+        )
+        .await?;
+        (
+            links,
+            challenges,
+            audits,
+            "retained_shared_network",
+            SHARED_DONOR_RETAINED_REASON,
+            "retained_shared_network",
+            SHARED_DONOR_RETAINED_REASON,
+            Vec::new(),
+        )
+    } else {
+        let deleted_donor_links: Vec<(i64, String)> = match donation_filter {
+            Some(gids) => sqlx::query_as(
+                "DELETE FROM donor_member_links WHERE member_id = $1 AND guild_id = ANY($2) RETURNING guild_id, status",
+            )
+            .bind(uid)
+            .bind(gids)
+            .fetch_all(&mut **tx)
+            .await?,
+            None => sqlx::query_as(
+                "DELETE FROM donor_member_links WHERE member_id = $1 RETURNING guild_id, status",
+            )
+            .bind(uid)
+            .fetch_all(&mut **tx)
+            .await?,
+        };
+        let links = deleted_donor_links.len() as i64;
+        let had_verified = deleted_donor_links
+            .iter()
+            .any(|(_, status)| status == "verified");
+
+        let mut donor_gids: BTreeSet<u64> = deleted_donor_links
+            .into_iter()
+            .filter(|(_, status)| status == "verified")
+            .filter_map(|(gid, _)| from_db_id(gid).map(|nz| nz.get()))
+            .collect();
+        if had_verified
+            && let PrivacyScope::Network {
+                givebutter_participating_guild_ids,
+                ..
+            } = scope
+        {
+            for &g in givebutter_participating_guild_ids {
+                donor_gids.insert(g);
+            }
+        }
+
+        let challenges = exec_guilds(
+            tx,
+            "DELETE FROM donation_claim_challenges WHERE member_id = $1",
+            "DELETE FROM donation_claim_challenges WHERE member_id = $1 AND guild_id = ANY($2)",
+            uid,
+            donation_filter,
+        )
+        .await?;
+
+        let audits = exec_guilds(
+            tx,
+            "UPDATE donation_claim_audit_events SET member_id = NULL, email_hash = NULL WHERE member_id = $1",
+            "UPDATE donation_claim_audit_events SET member_id = NULL, email_hash = NULL WHERE member_id = $1 AND guild_id = ANY($2)",
+            uid,
+            donation_filter,
+        )
+        .await?;
+
+        (
+            links,
+            challenges,
+            audits,
+            "hard_delete",
+            "Right to erasure",
+            "anonymize",
+            "Member ID and email hash scrubbed while retaining non-identifying compliance telemetry",
+            donor_gids.into_iter().collect(),
+        )
     };
-    let del_donor_links = deleted_donor_links.len() as i64;
-    let verified_donor_guilds: Vec<u64> = deleted_donor_links
-        .into_iter()
-        .filter(|(_, status)| status == "verified")
-        .filter_map(|(gid, _)| from_db_id(gid).map(|nz| nz.get()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
 
-    let del_donation_challenges = exec_guild(
-        tx,
-        "DELETE FROM donation_claim_challenges WHERE member_id = $1",
-        "DELETE FROM donation_claim_challenges WHERE member_id = $1 AND guild_id = $2",
-        uid,
-        guild_filter,
-    )
-    .await?;
-
-    let del_member_profiles = exec_guild(
+    let del_member_profiles = exec_guilds(
         tx,
         "DELETE FROM member_profiles WHERE user_id = $1",
-        "DELETE FROM member_profiles WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM member_profiles WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let del_birthday_logs = exec_guild(
+    let del_birthday_logs = exec_guilds(
         tx,
         "DELETE FROM birthday_announcement_log WHERE user_id = $1",
-        "DELETE FROM birthday_announcement_log WHERE user_id = $1 AND guild_id = $2",
+        "DELETE FROM birthday_announcement_log WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let _ = exec_guild(
+    let anon_scheduled_msgs = exec_guilds(
         tx,
         "UPDATE scheduled_messages SET created_by = 0 WHERE created_by = $1",
-        "UPDATE scheduled_messages SET created_by = 0 WHERE created_by = $1 AND guild_id = $2",
+        "UPDATE scheduled_messages SET created_by = 0 WHERE created_by = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let anon_qa_q = exec_guild(
+    let anon_qa_q = exec_guilds(
         tx,
         "UPDATE qa_questions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1",
-        "UPDATE qa_questions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = $2",
+        "UPDATE qa_questions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let anon_qa_a = exec_guild(
+    let anon_qa_a = exec_guilds(
         tx,
         "UPDATE qa_answers SET body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1",
-        "UPDATE qa_answers SET body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = $2",
+        "UPDATE qa_answers SET body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let anon_sug = exec_guild(
+    let anon_sug = exec_guilds(
         tx,
         "UPDATE suggestions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1",
-        "UPDATE suggestions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = $2",
+        "UPDATE suggestions SET title = '[redacted]', body = '[redacted]', author_id = 0, show_author_name = FALSE, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let anon_ask_threads = exec_guild(
+    let anon_ask_threads = exec_guilds(
         tx,
         "UPDATE ask_mod_threads SET subject = '[redacted]', initial_message = '[redacted]', close_summary = NULL, author_id = 0, last_message_by = CASE WHEN last_message_by = $1 THEN NULL ELSE last_message_by END, updated_at = utc_now_iso() WHERE author_id = $1",
-        "UPDATE ask_mod_threads SET subject = '[redacted]', initial_message = '[redacted]', close_summary = NULL, author_id = 0, last_message_by = CASE WHEN last_message_by = $1 THEN NULL ELSE last_message_by END, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = $2",
+        "UPDATE ask_mod_threads SET subject = '[redacted]', initial_message = '[redacted]', close_summary = NULL, author_id = 0, last_message_by = CASE WHEN last_message_by = $1 THEN NULL ELSE last_message_by END, updated_at = utc_now_iso() WHERE author_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let _ = exec_guild(
+    let _ = exec_guilds(
         tx,
         "UPDATE ask_mod_threads SET last_message_by = NULL WHERE last_message_by = $1",
-        "UPDATE ask_mod_threads SET last_message_by = NULL WHERE last_message_by = $1 AND guild_id = $2",
+        "UPDATE ask_mod_threads SET last_message_by = NULL WHERE last_message_by = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let anon_ask_msgs = exec_guild(
+    let anon_ask_msgs = exec_guilds(
         tx,
         "UPDATE ask_mod_messages SET content = '[redacted]', attachments_json = '[]', author_id = 0, author_name = '[deleted]' WHERE author_id = $1",
-        "UPDATE ask_mod_messages SET content = '[redacted]', attachments_json = '[]', author_id = 0, author_name = '[deleted]' WHERE author_id = $1 AND guild_id = $2",
+        "UPDATE ask_mod_messages SET content = '[redacted]', attachments_json = '[]', author_id = 0, author_name = '[deleted]' WHERE author_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let anon_goose_rampages = exec_guild(
+    let anon_goose_rampages = exec_guilds(
         tx,
         "UPDATE goose_rampages SET harvester_id = CASE WHEN harvester_id = $1 THEN 0 ELSE harvester_id END, nemesis_id = CASE WHEN nemesis_id = $1 THEN NULL ELSE nemesis_id END, champion_id = CASE WHEN champion_id = $1 THEN NULL ELSE champion_id END, updated_at = utc_now_iso() WHERE harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1",
-        "UPDATE goose_rampages SET harvester_id = CASE WHEN harvester_id = $1 THEN 0 ELSE harvester_id END, nemesis_id = CASE WHEN nemesis_id = $1 THEN NULL ELSE nemesis_id END, champion_id = CASE WHEN champion_id = $1 THEN NULL ELSE champion_id END, updated_at = utc_now_iso() WHERE (harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1) AND guild_id = $2",
+        "UPDATE goose_rampages SET harvester_id = CASE WHEN harvester_id = $1 THEN 0 ELSE harvester_id END, nemesis_id = CASE WHEN nemesis_id = $1 THEN NULL ELSE nemesis_id END, champion_id = CASE WHEN champion_id = $1 THEN NULL ELSE champion_id END, updated_at = utc_now_iso() WHERE (harvester_id = $1 OR nemesis_id = $1 OR champion_id = $1) AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let anon_goose_actions = exec_guild(
+    let anon_goose_actions = exec_guilds(
         tx,
         "UPDATE goose_actions SET actor_id = CASE WHEN actor_id = $1 THEN NULL ELSE actor_id END, target_id = CASE WHEN target_id = $1 THEN NULL ELSE target_id END WHERE actor_id = $1 OR target_id = $1",
-        "UPDATE goose_actions SET actor_id = CASE WHEN actor_id = $1 THEN NULL ELSE actor_id END, target_id = CASE WHEN target_id = $1 THEN NULL ELSE target_id END WHERE (actor_id = $1 OR target_id = $1) AND guild_id = $2",
+        "UPDATE goose_actions SET actor_id = CASE WHEN actor_id = $1 THEN NULL ELSE actor_id END, target_id = CASE WHEN target_id = $1 THEN NULL ELSE target_id END WHERE (actor_id = $1 OR target_id = $1) AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
-    let anon_donation_audit = exec_guild(
-        tx,
-        "UPDATE donation_claim_audit_events SET member_id = NULL, email_hash = NULL WHERE member_id = $1",
-        "UPDATE donation_claim_audit_events SET member_id = NULL, email_hash = NULL WHERE member_id = $1 AND guild_id = $2",
-        uid,
-        guild_filter,
-    )
-    .await?;
-
-    let anon_mod_appeals = exec_guild(
+    let anon_mod_appeals = exec_guilds(
         tx,
         "UPDATE moderation_appeals SET reason = '[redacted]', appellant_id = 0, updated_at = utc_now_iso() WHERE appellant_id = $1",
-        "UPDATE moderation_appeals SET reason = '[redacted]', appellant_id = 0, updated_at = utc_now_iso() WHERE appellant_id = $1 AND guild_id = $2",
+        "UPDATE moderation_appeals SET reason = '[redacted]', appellant_id = 0, updated_at = utc_now_iso() WHERE appellant_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
     .await?;
 
     // Count legal-exempt moderation records (retained per GDPR Art. 17(3)(e))
-    let (exempt_warnings,): (i64,) = match guild_filter {
-        Some(gid) => {
-            sqlx::query_as("SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND guild_id = $2")
-                .bind(uid)
-                .bind(gid)
-                .fetch_one(&mut **tx)
-                .await?
-        }
-        None => {
-            sqlx::query_as("SELECT COUNT(*) FROM warnings WHERE user_id = $1")
-                .bind(uid)
-                .fetch_one(&mut **tx)
-                .await?
-        }
-    };
-    let (exempt_mod_logs,): (i64,) =
-        match guild_filter {
-            Some(gid) => sqlx::query_as(
-                "SELECT COUNT(*) FROM moderation_logs WHERE target_user_id = $1 AND guild_id = $2",
-            )
-            .bind(uid)
-            .bind(gid)
-            .fetch_one(&mut **tx)
-            .await?,
-            None => {
-                sqlx::query_as("SELECT COUNT(*) FROM moderation_logs WHERE target_user_id = $1")
-                    .bind(uid)
-                    .fetch_one(&mut **tx)
-                    .await?
-            }
-        };
-    let (exempt_temp_bans,): (i64,) = match guild_filter {
-        Some(gid) => {
-            sqlx::query_as("SELECT COUNT(*) FROM temp_bans WHERE user_id = $1 AND guild_id = $2")
-                .bind(uid)
-                .bind(gid)
-                .fetch_one(&mut **tx)
-                .await?
-        }
-        None => {
-            sqlx::query_as("SELECT COUNT(*) FROM temp_bans WHERE user_id = $1")
-                .bind(uid)
-                .fetch_one(&mut **tx)
-                .await?
-        }
-    };
+    let exempt_warnings = count_guilds_rows_in_tx(
+        tx,
+        "SELECT COUNT(*) FROM warnings WHERE user_id = $1",
+        "SELECT COUNT(*) FROM warnings WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    let exempt_mod_logs = count_guilds_rows_in_tx(
+        tx,
+        "SELECT COUNT(*) FROM moderation_logs WHERE target_user_id = $1",
+        "SELECT COUNT(*) FROM moderation_logs WHERE target_user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    let exempt_temp_bans = count_guilds_rows_in_tx(
+        tx,
+        "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1",
+        "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
 
     let steps = vec![
         step(
@@ -1393,6 +1862,13 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "Right to erasure",
         ),
         step(
+            "xp_guild_reset_tokens",
+            "XP Reset Confirmation Tokens",
+            "hard_delete",
+            del_xp_reset_tokens,
+            "Right to erasure",
+        ),
+        step(
             "activity",
             "Message Activity Counts",
             "hard_delete",
@@ -1409,16 +1885,16 @@ pub(crate) async fn execute_member_erasure_in_tx(
         step(
             "tomato_inventory",
             "Tomato Game Bag Inventory",
-            "hard_delete",
-            del_tomato_inv,
-            "Right to erasure",
+            tomato_action,
+            tomato_inv_cnt,
+            tomato_basis,
         ),
         step(
             "tomato_stats",
             "Tomato Game Stats & Economy",
-            "hard_delete",
-            del_tomato_stats,
-            "Right to erasure",
+            tomato_action,
+            tomato_stats_cnt,
+            tomato_basis,
         ),
         step(
             "tomato_splatted_states",
@@ -1472,16 +1948,16 @@ pub(crate) async fn execute_member_erasure_in_tx(
         step(
             "processing_restrictions",
             "Privacy Opt-Out Records",
-            "hard_delete",
-            del_restrictions,
-            "Right to erasure",
+            privacy_action,
+            restrictions_cnt,
+            privacy_basis,
         ),
         step(
             "privacy_consents",
             "Consent Records",
-            "hard_delete",
-            del_consents,
-            "Right to erasure",
+            privacy_action,
+            consents_cnt,
+            privacy_basis,
         ),
         step(
             "sessions",
@@ -1493,16 +1969,16 @@ pub(crate) async fn execute_member_erasure_in_tx(
         step(
             "donor_member_links",
             "Givebutter Supporter Donor Links",
-            "hard_delete",
-            del_donor_links,
-            "Right to erasure",
+            donor_del_action,
+            donor_links_cnt,
+            donor_del_basis,
         ),
         step(
             "donation_claim_challenges",
             "Donation Claim Verification Challenges",
-            "hard_delete",
-            del_donation_challenges,
-            "Right to erasure",
+            donor_del_action,
+            donation_challenges_cnt,
+            donor_del_basis,
         ),
         step(
             "member_profiles",
@@ -1517,6 +1993,20 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "hard_delete",
             del_birthday_logs,
             "Right to erasure",
+        ),
+        step(
+            "scheduled_messages",
+            "Scheduled Announcements Authored",
+            "anonymize",
+            anon_scheduled_msgs,
+            "Creator ID removed while preserving server announcement schedule",
+        ),
+        step(
+            "xp_ledger_actor_refs",
+            "XP Ledger Staff Actor References",
+            "anonymize",
+            anon_xp_ledger_actor,
+            "Admin actor ID scrubbed while preserving immutable member XP ledger",
         ),
         step(
             "qa_questions",
@@ -1570,9 +2060,9 @@ pub(crate) async fn execute_member_erasure_in_tx(
         step(
             "donation_claim_audit_events",
             "Donation Claim Audit Trail",
-            "anonymize",
-            anon_donation_audit,
-            "Member ID and email hash scrubbed while retaining non-identifying compliance telemetry",
+            donor_audit_action,
+            donation_audit_cnt,
+            donor_audit_basis,
         ),
         step(
             "moderation_appeals",
@@ -1620,6 +2110,52 @@ pub async fn execute_member_erasure_scoped(
     let result = execute_member_erasure_in_tx(&mut tx, user_id, scope).await?;
     tx.commit().await?;
     Ok(result)
+}
+
+/// Atomically execute Bot-Owner network-wide right-to-erasure across every guild in `network_id`,
+/// its shared `net:<id>` Tomato/privacy scopes, and (when applicable) the shared Givebutter ledger,
+/// returning `(summary, verified_donor_guilds_for_role_revocation)`.
+pub async fn execute_network_member_erasure(
+    pool: &PgPool,
+    network_id: i64,
+    user_id: u64,
+    actor_id: u64,
+) -> PrivacyResult<(ErasureSummary, Vec<u64>)> {
+    let mut tx = pool.begin().await?;
+    let scope = PrivacyScope::for_network_in_tx(&mut tx, network_id).await?;
+    let (summary, verified_donor_guilds) =
+        execute_member_erasure_in_tx(&mut tx, user_id, &scope).await?;
+
+    let audit_guild_id = match &scope {
+        PrivacyScope::Network {
+            donation_ledger_guild_id,
+            guild_ids,
+            ..
+        } => donation_ledger_guild_id.or_else(|| guild_ids.first().copied()),
+        _ => None,
+    };
+
+    if let Some(gid) = audit_guild_id {
+        let note = truncate_chars(
+            &sanitize_control_chars(&format!(
+                "Network #{network_id} erasure executed (deleted={}, anonymized={}, exempt={}).",
+                summary.total_deleted, summary.total_anonymized, summary.total_exempt
+            )),
+            NOTES_MAX_LEN,
+        );
+        super::dsr::record_privacy_audit_in_tx(
+            &mut tx,
+            gid,
+            "privacy_network_erasure_executed",
+            Some(user_id),
+            actor_id,
+            &note,
+        )
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok((summary, verified_donor_guilds))
 }
 
 /// Atomically execute platform-wide right-to-erasure in a single PostgreSQL transaction,

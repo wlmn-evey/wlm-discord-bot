@@ -13,21 +13,22 @@ import {
   UserGroupIcon,
   UsersIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../api';
+import { apiFetch, guildPath } from '../api';
 import { useDossier } from '../context/DossierContext';
+import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber, formatUptime, pluralize } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
 import TimeDisplay from '../components/TimeDisplay';
 
-function buildChecklist(caps, overview) {
+function buildChecklist(caps, overview, guildId) {
   const items = [];
   if (caps && caps.is_admin) {
     items.push({
       id: 'setup',
       title: 'Walk through the 6-Step Setup Configurator',
       desc: 'Verify channels, test your pronoun format against live members, and check bot permissions.',
-      to: '/configuration',
+      to: guildPath(guildId, '/configuration'),
       cta: 'Open Setup',
     });
   }
@@ -39,7 +40,7 @@ function buildChecklist(caps, overview) {
           ? `Review ${pluralize(overview.ready_for_graduation_count, 'member')} ready to graduate`
           : 'Check in on New In Town members',
       desc: 'Welcome new folks, check waiting-room arrivals, or graduate ready members in one click.',
-      to: '/welcome-wagon',
+      to: guildPath(guildId, '/welcome-wagon'),
       cta: 'Welcome Wagon',
     });
   }
@@ -51,7 +52,7 @@ function buildChecklist(caps, overview) {
           ? `Review ${pluralize(overview.open_flags_count, 'open flag or warning', 'open flags or warnings')}`
           : 'Explore Flags, Dossiers & Channel Locks',
       desc: 'Click any member name to inspect notes, warnings, and timeout controls in one drawer.',
-      to: '/moderation',
+      to: guildPath(guildId, '/moderation'),
       cta: 'Moderation',
     });
   }
@@ -59,7 +60,7 @@ function buildChecklist(caps, overview) {
     id: 'sam',
     title: 'Check Channel Health trends',
     desc: 'See which channels need a topic, pinned message, or permission check.',
-    to: '/sam-reports',
+    to: guildPath(guildId, '/sam-reports'),
     cta: 'Channel Health',
   });
   return items;
@@ -68,6 +69,7 @@ function buildChecklist(caps, overview) {
 function Dashboard({ user }) {
   const toast = useToast();
   const { openDossier, refreshTick } = useDossier();
+  const { guildId } = useGuildMetadata();
   const [overview, setOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -122,7 +124,7 @@ function Dashboard({ user }) {
     }
   };
 
-  const checklist = buildChecklist(caps, overview);
+  const checklist = buildChecklist(caps, overview, guildId);
 
   return (
     <PageGuideLayout
@@ -208,7 +210,7 @@ function Dashboard({ user }) {
           {/* Primary KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             <Link
-              to="/members"
+              to={guildPath(guildId, '/members')}
               className="rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-indigo-500/50 p-5 transition block"
             >
               <div className="flex items-center justify-between text-gray-400 text-xs font-medium">
@@ -230,7 +232,7 @@ function Dashboard({ user }) {
               const Wrapper = canWelcome ? Link : 'div';
               const props = canWelcome
                 ? {
-                    to: '/welcome-wagon',
+                    to: guildPath(guildId, '/welcome-wagon'),
                     className:
                       'rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-emerald-500/50 p-5 transition block',
                   }
@@ -258,7 +260,7 @@ function Dashboard({ user }) {
               const Wrapper = canModerate ? Link : 'div';
               const props = canModerate
                 ? {
-                    to: '/moderation',
+                    to: guildPath(guildId, '/moderation'),
                     className:
                       'rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-amber-500/50 p-5 transition block',
                   }
@@ -283,7 +285,7 @@ function Dashboard({ user }) {
             })()}
 
             <Link
-              to="/suggestions"
+              to={guildPath(guildId, '/suggestions')}
               className="rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-indigo-500/50 p-5 transition block"
             >
               <div className="flex items-center justify-between text-gray-400 text-xs font-medium">
@@ -302,7 +304,7 @@ function Dashboard({ user }) {
 
             {canModerate && (
               <Link
-                to="/ask-a-mod"
+                to={guildPath(guildId, '/ask-a-mod')}
                 className="rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-sky-500/50 p-5 transition block"
               >
                 <div className="flex items-center justify-between text-gray-400 text-xs font-medium">
@@ -321,7 +323,7 @@ function Dashboard({ user }) {
             )}
 
             <Link
-              to="/sam-reports"
+              to={guildPath(guildId, '/sam-reports')}
               className={`rounded-xl bg-gray-800 hover:bg-gray-800/80 border border-gray-700 hover:border-teal-500/50 p-5 transition block ${
                 canModerate ? '' : 'sm:col-span-2'
               }`}
@@ -374,7 +376,10 @@ function Dashboard({ user }) {
             <section className="rounded-xl bg-gray-800 border border-gray-700 overflow-hidden">
               <div className="px-5 py-4 border-b border-gray-700 flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-white">Recent Flags &amp; Warnings</h3>
-                <Link to="/moderation" className="text-xs font-medium text-indigo-300 hover:text-indigo-200">
+                <Link
+                  to={guildPath(guildId, '/moderation')}
+                  className="text-xs font-medium text-indigo-300 hover:text-indigo-200"
+                >
                   Manage all →
                 </Link>
               </div>

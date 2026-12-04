@@ -19,7 +19,10 @@ use crate::db::ask_mod::{
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
-use super::{ActionResultResponse, default_true, parse_optional_snowflake};
+use super::{
+    ActionResultResponse, AllowedChannelKinds, default_true, parse_optional_snowflake,
+    validate_guild_channel_strict,
+};
 
 fn map_ask_mod_error(err: AskModError) -> ApiError {
     match err {
@@ -255,6 +258,44 @@ pub async fn update_ask_mod_settings(
         payload.staff_alert_channel_id.as_deref(),
         "staff_alert_channel_id",
     )?;
+
+    let prev = ask_mod::get_settings(&state.pool, guild_id)
+        .await
+        .map_err(map_ask_mod_error)?;
+    let prev_parent = prev.parent_channel_id.and_then(from_db_id).map(|n| n.get());
+    let prev_alert = prev
+        .staff_alert_channel_id
+        .and_then(from_db_id)
+        .map(|n| n.get());
+
+    if let Some(cid) = parent_channel_id
+        && parent_channel_id != prev_parent
+    {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Ask a Mod parent channel",
+            AllowedChannelKinds::TextOrNews,
+            false,
+            false,
+        )
+        .await?;
+    }
+    if let Some(cid) = staff_alert_channel_id
+        && staff_alert_channel_id != prev_alert
+    {
+        validate_guild_channel_strict(
+            &state,
+            guild_id,
+            cid,
+            "Ask a Mod staff alert channel",
+            AllowedChannelKinds::TextOrNews,
+            false,
+            false,
+        )
+        .await?;
+    }
 
     let update = AskModSettingsUpdate {
         enabled: payload.enabled,

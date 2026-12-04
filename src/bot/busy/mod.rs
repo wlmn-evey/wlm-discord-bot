@@ -9,6 +9,7 @@ use serenity::{ChannelId, GenericChannelId, GuildId, Message, MessageType};
 use tokio_util::sync::CancellationToken;
 
 use crate::bot::ui::unicode_emoji;
+use crate::db::guilds::ResolvedGuildConfig;
 use crate::db::settings::GuildSettingsRow;
 use crate::state::AppState;
 
@@ -89,7 +90,7 @@ pub fn classify_busy_level(
 }
 
 /// Record a human message in the rolling per-channel activity window for busy-awareness.
-pub fn record_human_message(state: &AppState, message: &Message) {
+pub fn record_human_message(state: &AppState, message: &Message, gcfg: &ResolvedGuildConfig) {
     if message.author.bot() {
         return;
     }
@@ -106,14 +107,7 @@ pub fn record_human_message(state: &AppState, message: &Message) {
     if !state.is_guild_allowed(gid) {
         return;
     }
-    let waiting_room_ch = if let Some(entry) = state.guild_config_cache.get(&gid) {
-        entry.1.approval_waiting_room_channel_id
-    } else if state.config.guild_id == Some(gid) {
-        state.config.approval_waiting_room_channel_id
-    } else {
-        None
-    };
-    if waiting_room_ch == Some(message.channel_id.get()) {
+    if gcfg.approval_waiting_room_channel_id == Some(message.channel_id.get()) {
         return;
     }
     record_activity_sample(

@@ -203,7 +203,7 @@ pub async fn list_actions_filtered(
              OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided', 'appeal_resolved'))
              OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))
-             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') OR action LIKE 'qa\_%' ESCAPE '\' OR action LIKE 'automod\_%' ESCAPE '\' OR action LIKE 'escalation\_%' ESCAPE '\'))
+             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'bot_nickname_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') OR action LIKE 'qa\_%' ESCAPE '\' OR action LIKE 'automod\_%' ESCAPE '\' OR action LIKE 'escalation\_%' ESCAPE '\'))
           ))
           AND ($4::bigint IS NULL OR target_user_id = $4)
           AND ($5::bigint IS NULL OR moderator_id = $5)
@@ -211,7 +211,7 @@ pub async fn list_actions_filtered(
           AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' ESCAPE '\' OR LOWER(action) LIKE '%' || LOWER($7) || '%' ESCAPE '\')
           AND ($8::text IS NULL OR created_at >= $8)
           AND ($9::text IS NULL OR created_at <= $9)
-          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') AND action NOT LIKE 'qa\_%' ESCAPE '\' AND action NOT LIKE 'automod\_%' ESCAPE '\' AND action NOT LIKE 'escalation\_%' ESCAPE '\'))
+          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'bot_nickname_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') AND action NOT LIKE 'qa\_%' ESCAPE '\' AND action NOT LIKE 'automod\_%' ESCAPE '\' AND action NOT LIKE 'escalation\_%' ESCAPE '\'))
         "#,
     )
     .bind(guild_id as i64)
@@ -239,7 +239,7 @@ pub async fn list_actions_filtered(
              OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided', 'appeal_resolved'))
              OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))
-             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') OR action LIKE 'qa\_%' ESCAPE '\' OR action LIKE 'automod\_%' ESCAPE '\' OR action LIKE 'escalation\_%' ESCAPE '\'))
+             OR ($3 = 'onboarding_admin' AND (action IN ('approve', 'graduate', 'ungraduate', 'pronoun_revert', 'config_updated', 'bot_nickname_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') OR action LIKE 'qa\_%' ESCAPE '\' OR action LIKE 'automod\_%' ESCAPE '\' OR action LIKE 'escalation\_%' ESCAPE '\'))
           ))
           AND ($4::bigint IS NULL OR target_user_id = $4)
           AND ($5::bigint IS NULL OR moderator_id = $5)
@@ -247,7 +247,7 @@ pub async fn list_actions_filtered(
           AND ($7::text IS NULL OR LOWER(reason) LIKE '%' || LOWER($7) || '%' ESCAPE '\' OR LOWER(action) LIKE '%' || LOWER($7) || '%' ESCAPE '\')
           AND ($8::text IS NULL OR created_at >= $8)
           AND ($9::text IS NULL OR created_at <= $9)
-          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') AND action NOT LIKE 'qa\_%' ESCAPE '\' AND action NOT LIKE 'automod\_%' ESCAPE '\' AND action NOT LIKE 'escalation\_%' ESCAPE '\'))
+          AND (NOT $10 OR (action NOT IN ('approve', 'graduate', 'ungraduate', 'config_updated', 'bot_nickname_updated', 'admin_backup', 'xp_adjust', 'sessions_revoked', 'role_update', 'promote', 'demote', 'tomato_adjust', 'template_created', 'template_updated', 'template_deleted') AND action NOT LIKE 'qa\_%' ESCAPE '\' AND action NOT LIKE 'automod\_%' ESCAPE '\' AND action NOT LIKE 'escalation\_%' ESCAPE '\'))
         ORDER BY created_at DESC, id DESC
         LIMIT $11 OFFSET $12
         "#,

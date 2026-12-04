@@ -63,6 +63,9 @@ pub struct ResolvedGuildConfig {
     pub share_privacy_preferences: bool,
     pub share_givebutter_supporters: bool,
 
+    // Server Bot Identity
+    pub bot_nickname: Option<String>,
+
     // Onboarding & Pronouns
     pub approval_enabled: bool,
     pub approval_waiting_room_channel_id: Option<u64>,
@@ -96,13 +99,24 @@ pub struct ResolvedGuildConfig {
     pub xp_excluded_channel_ids: HashSet<u64>,
     pub xp_excluded_category_ids: HashSet<u64>,
     pub tomato_splatted_role_id: Option<u64>,
+    pub tomato_splatted_role_enabled: bool,
     pub tomato_splatted_role_disabled: bool,
+    pub tomato_chat_drops_enabled: bool,
     pub busy_mode: String,
     pub busy_exempt_channel_ids: HashSet<u64>,
     pub busy_exempt_category_ids: HashSet<u64>,
 }
 
 impl ResolvedGuildConfig {
+    /// Effective bot display name in this server (custom per-server nickname or default `WLMNOP`).
+    pub fn bot_display_name(&self) -> &str {
+        self.bot_nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::config::DEFAULT_BOT_NAME)
+    }
+
     /// True when the Pronoun Approval / Waiting Room workflow is enabled AND has all required IDs.
     pub fn approval_ready(&self) -> bool {
         self.approval_enabled
@@ -178,6 +192,42 @@ pub async fn mark_guild_inactive(pool: &PgPool, guild_id: u64) -> sqlx::Result<(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Mark any currently active DB guild absent from Discord's connected `Ready` list as inactive,
+/// returning the list of newly deactivated guild IDs so callers can purge in-memory runtime state.
+pub async fn reconcile_active_guilds(
+    pool: &PgPool,
+    connected_guild_ids: &[u64],
+) -> sqlx::Result<Vec<u64>> {
+    let connected_i64: Vec<i64> = connected_guild_ids.iter().map(|&id| id as i64).collect();
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        r#"
+        UPDATE guilds
+        SET is_active = FALSE,
+            updated_at = utc_now_iso()
+        WHERE is_active = TRUE
+          AND NOT (guild_id = ANY($1))
+        RETURNING guild_id
+        "#,
+    )
+    .bind(&connected_i64)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id,)| from_db_id(id).map(|nz| nz.get()))
+        .collect())
+}
+
+pub async fn guild_exists(pool: &PgPool, guild_id: u64) -> sqlx::Result<bool> {
+    let found: Option<(i64,)> =
+        sqlx::query_as("SELECT guild_id FROM guilds WHERE guild_id = $1 LIMIT 1")
+            .bind(guild_id as i64)
+            .fetch_optional(pool)
+            .await?;
+    Ok(found.is_some())
 }
 
 pub async fn mark_setup_completed(pool: &PgPool, guild_id: u64) -> sqlx::Result<()> {
@@ -298,41 +348,277 @@ pub async fn get_primary_guild_id(pool: &PgPool) -> sqlx::Result<Option<u64>> {
     Ok(row.and_then(|(id,)| from_db_id(id).map(|nz| nz.get())))
 }
 
+/// Designate an existing registered guild as the primary guild, transactionally migrating the
+/// shared Givebutter ledger tables from the previous primary guild ID to `guild_id` so verified
+/// donor links, transactions, webhooks, and audit history are never orphaned.
+/// Returns `Err(sqlx::Error::RowNotFound)` if `guild_id` is not registered in `guilds`.
 pub async fn set_primary_guild(pool: &PgPool, guild_id: u64) -> sqlx::Result<()> {
+    let target_gid = guild_id as i64;
     let mut tx = pool.begin().await?;
+
+    let target_exists: Option<(i64,)> =
+        sqlx::query_as("SELECT guild_id FROM guilds WHERE guild_id = $1 FOR UPDATE")
+            .bind(target_gid)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if target_exists.is_none() {
+        return Err(sqlx::Error::RowNotFound);
+    }
+
+    let previous_primary: Option<(i64,)> = sqlx::query_as(
+        "SELECT guild_id FROM guilds WHERE is_primary = TRUE ORDER BY guild_id ASC LIMIT 1 FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let old_gid = previous_primary.map(|(id,)| id);
+
+    if old_gid == Some(target_gid) {
+        tx.commit().await?;
+        return Ok(());
+    }
+
     sqlx::query(
         "UPDATE guilds SET is_primary = FALSE, updated_at = utc_now_iso() WHERE is_primary = TRUE",
     )
     .execute(&mut *tx)
     .await?;
+
     sqlx::query(
-        r#"
-        INSERT INTO guilds (guild_id, is_active, is_primary, updated_at)
-        VALUES ($1, TRUE, TRUE, utc_now_iso())
-        ON CONFLICT (guild_id) DO UPDATE SET
-            is_primary = TRUE,
-            updated_at = utc_now_iso()
-        "#,
+        "UPDATE guilds SET is_primary = TRUE, updated_at = utc_now_iso() WHERE guild_id = $1",
     )
-    .bind(guild_id as i64)
+    .bind(target_gid)
     .execute(&mut *tx)
     .await?;
+
+    if let Some(src_gid) = old_gid
+        && src_gid > 0
+        && src_gid != target_gid
+    {
+        // 1. donation_records: merge any colliding (provider, external_transaction_id) rows first.
+        sqlx::query(
+            r#"
+            UPDATE donation_records dst
+            SET donor_email_hash = COALESCE(src.donor_email_hash, dst.donor_email_hash),
+                masked_email = COALESCE(src.masked_email, dst.masked_email),
+                amount_cents = GREATEST(dst.amount_cents, src.amount_cents),
+                refunded_cents = GREATEST(dst.refunded_cents, src.refunded_cents),
+                status = CASE WHEN src.updated_at > dst.updated_at THEN src.status ELSE dst.status END,
+                refunded_at = COALESCE(dst.refunded_at, src.refunded_at),
+                updated_at = GREATEST(dst.updated_at, src.updated_at)
+            FROM donation_records src
+            WHERE src.guild_id = $1
+              AND dst.guild_id = $2
+              AND dst.provider = src.provider
+              AND dst.external_transaction_id = src.external_transaction_id
+            "#,
+        )
+        .bind(src_gid)
+        .bind(target_gid)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            DELETE FROM donation_records src
+            WHERE src.guild_id = $1
+              AND EXISTS (
+                  SELECT 1 FROM donation_records dst
+                  WHERE dst.guild_id = $2
+                    AND dst.provider = src.provider
+                    AND dst.external_transaction_id = src.external_transaction_id
+              )
+            "#,
+        )
+        .bind(src_gid)
+        .bind(target_gid)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE donation_records SET guild_id = $2, updated_at = utc_now_iso() WHERE guild_id = $1",
+        )
+        .bind(src_gid)
+        .bind(target_gid)
+        .execute(&mut *tx)
+        .await?;
+
+        // 2. donor_member_links: resolve partial unique index (`uq_donor_member_links_verified_email`)
+        //    and pair unique constraint (`uq_donor_member_links_pair`) before moving rows.
+        sqlx::query(
+            r#"
+            UPDATE donor_member_links src
+            SET status = 'revoked',
+                revoked_at = COALESCE(src.revoked_at, utc_now_iso()),
+                revocation_reason = COALESCE(src.revocation_reason, 'Superseded during primary guild transfer'),
+                updated_at = utc_now_iso()
+            WHERE src.guild_id = $1
+              AND src.status = 'verified'
+              AND EXISTS (
+                  SELECT 1 FROM donor_member_links dst
+                  WHERE dst.guild_id = $2
+                    AND dst.donor_email_hash = src.donor_email_hash
+                    AND dst.status = 'verified'
+              )
+            "#,
+        )
+        .bind(src_gid)
+        .bind(target_gid)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE donor_member_links dst
+            SET status = CASE
+                    WHEN dst.status = 'verified' OR src.status = 'verified' THEN 'verified'
+                    WHEN src.updated_at > dst.updated_at THEN src.status
+                    ELSE dst.status
+                END,
+                verified_at = COALESCE(dst.verified_at, src.verified_at),
+                verified_by = COALESCE(dst.verified_by, src.verified_by),
+                role_synced_at = COALESCE(dst.role_synced_at, src.role_synced_at),
+                updated_at = GREATEST(dst.updated_at, src.updated_at)
+            FROM donor_member_links src
+            WHERE src.guild_id = $1
+              AND dst.guild_id = $2
+              AND dst.donor_email_hash = src.donor_email_hash
+              AND dst.member_id = src.member_id
+            "#,
+        )
+        .bind(src_gid)
+        .bind(target_gid)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            DELETE FROM donor_member_links src
+            WHERE src.guild_id = $1
+              AND EXISTS (
+                  SELECT 1 FROM donor_member_links dst
+                  WHERE dst.guild_id = $2
+                    AND dst.donor_email_hash = src.donor_email_hash
+                    AND dst.member_id = src.member_id
+              )
+            "#,
+        )
+        .bind(src_gid)
+        .bind(target_gid)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE donor_member_links SET guild_id = $2, updated_at = utc_now_iso() WHERE guild_id = $1",
+        )
+        .bind(src_gid)
+        .bind(target_gid)
+        .execute(&mut *tx)
+        .await?;
+
+        // 3. Remaining Givebutter ledger tables (no per-guild unique conflicts).
+        sqlx::query(
+            "UPDATE donation_claim_challenges SET guild_id = $2, updated_at = utc_now_iso() WHERE guild_id = $1",
+        )
+        .bind(src_gid)
+        .bind(target_gid)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE donation_webhook_events SET guild_id = $2 WHERE guild_id = $1")
+            .bind(src_gid)
+            .bind(target_gid)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("UPDATE donation_reconciliation_runs SET guild_id = $2 WHERE guild_id = $1")
+            .bind(src_gid)
+            .bind(target_gid)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("UPDATE donation_claim_audit_events SET guild_id = $2 WHERE guild_id = $1")
+            .bind(src_gid)
+            .bind(target_gid)
+            .execute(&mut *tx)
+            .await?;
+    }
+
     tx.commit().await?;
     Ok(())
 }
 
+/// Attach or detach an existing registered guild from a Community Network, transactionally
+/// synchronizing GDPR `processing_restrictions` & `privacy_consents` across scope transitions so
+/// opt-outs and consents are never silently dropped or orphaned.
+/// Returns `Err(sqlx::Error::RowNotFound)` if `guild_id` (or target `network_id`) does not exist.
 pub async fn set_guild_network(
     pool: &PgPool,
     guild_id: u64,
     network_id: Option<i64>,
 ) -> sqlx::Result<GuildRow> {
-    sqlx::query_as(
+    let mut tx = pool.begin().await?;
+
+    let existing: GuildRow = sqlx::query_as(
         r#"
-        INSERT INTO guilds (guild_id, network_id, is_active, updated_at)
-        VALUES ($1, $2, TRUE, utc_now_iso())
-        ON CONFLICT (guild_id) DO UPDATE SET
-            network_id = EXCLUDED.network_id,
+        SELECT
+            guild_id, network_id, name, icon_hash, is_active, is_primary,
+            setup_completed_at, joined_at, last_seen_at, updated_at
+        FROM guilds
+        WHERE guild_id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(guild_id as i64)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(sqlx::Error::RowNotFound)?;
+
+    if existing.network_id != network_id {
+        let g_scope = guild_scope_key(guild_id);
+
+        if let Some(old_nid) = existing.network_id {
+            let old_shares_privacy: Option<(bool,)> = sqlx::query_as(
+                "SELECT share_privacy_preferences FROM community_networks WHERE id = $1",
+            )
+            .bind(old_nid)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if old_shares_privacy.is_some_and(|(shared,)| shared) {
+                crate::db::networks::copy_active_privacy_preferences_in_tx(
+                    &mut tx,
+                    &network_scope_key(old_nid),
+                    &g_scope,
+                )
+                .await?;
+            }
+        }
+
+        if let Some(new_nid) = network_id {
+            let (new_shares_privacy,): (bool,) = sqlx::query_as(
+                "SELECT share_privacy_preferences FROM community_networks WHERE id = $1",
+            )
+            .bind(new_nid)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+
+            if new_shares_privacy {
+                crate::db::networks::move_privacy_preferences_between_scopes_in_tx(
+                    &mut tx,
+                    &g_scope,
+                    &network_scope_key(new_nid),
+                )
+                .await?;
+            }
+        }
+    }
+
+    let updated: GuildRow = sqlx::query_as(
+        r#"
+        UPDATE guilds
+        SET network_id = $2,
             updated_at = utc_now_iso()
+        WHERE guild_id = $1
         RETURNING
             guild_id, network_id, name, icon_hash, is_active, is_primary,
             setup_completed_at, joined_at, last_seen_at, updated_at
@@ -340,25 +626,42 @@ pub async fn set_guild_network(
     )
     .bind(guild_id as i64)
     .bind(network_id)
-    .fetch_one(pool)
-    .await
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(updated)
 }
 
-/// List all active guild IDs eligible to participate in the shared organization Givebutter ledger
-/// (the primary guild plus any guild attached to a Community Network with `share_givebutter_supporters = TRUE`).
+/// List all active guild IDs eligible to participate in the shared organization Givebutter ledger:
+/// ONLY the primary guild and active guilds attached to the **primary guild's** Community Network
+/// when that network has `share_givebutter_supporters = TRUE`.
 pub async fn list_givebutter_participating_guild_ids(
     pool: &PgPool,
     fallback_primary_guild_id: Option<u64>,
 ) -> sqlx::Result<Vec<u64>> {
     let rows: Vec<(i64,)> = sqlx::query_as(
         r#"
+        WITH primary_guild AS (
+            SELECT guild_id, network_id
+            FROM guilds
+            WHERE is_primary = TRUE
+            ORDER BY guild_id ASC
+            LIMIT 1
+        )
         SELECT g.guild_id
         FROM guilds g
         LEFT JOIN community_networks n ON n.id = g.network_id
+        LEFT JOIN primary_guild pg ON TRUE
         WHERE g.is_active = TRUE
           AND (
               g.is_primary = TRUE
-              OR (g.network_id IS NOT NULL AND n.share_givebutter_supporters = TRUE)
+              OR (
+                  g.network_id IS NOT NULL
+                  AND pg.network_id IS NOT NULL
+                  AND g.network_id = pg.network_id
+                  AND n.share_givebutter_supporters = TRUE
+              )
           )
         ORDER BY g.is_primary DESC, g.guild_id ASC
         "#,
@@ -370,10 +673,10 @@ pub async fn list_givebutter_participating_guild_ids(
         .into_iter()
         .filter_map(|(id,)| from_db_id(id).map(|nz| nz.get()))
         .collect();
-    if let Some(primary) = fallback_primary_guild_id
-        && !ids.contains(&primary)
+    if ids.is_empty()
+        && let Some(primary) = fallback_primary_guild_id
     {
-        ids.insert(0, primary);
+        ids.push(primary);
     }
     Ok(ids)
 }
@@ -406,8 +709,20 @@ pub async fn load_resolved_guild_config(
         .and_then(|g| g.share_privacy_preferences)
         .unwrap_or(false)
         && network_id.is_some();
+
+    let primary_network_id: Option<i64> = if !is_primary && network_id.is_some() {
+        sqlx::query_scalar(
+            "SELECT network_id FROM guilds WHERE is_primary = TRUE ORDER BY guild_id ASC LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await?
+        .flatten()
+    } else {
+        network_id
+    };
+    let in_primary_network = network_id.is_some() && network_id == primary_network_id;
     let share_givebutter_supporters = is_primary
-        || (network_id.is_some()
+        || (in_primary_network
             && guild_row
                 .as_ref()
                 .and_then(|g| g.share_givebutter_supporters)
@@ -548,7 +863,7 @@ pub async fn load_resolved_guild_config(
     let level_up_announcements = db_settings
         .as_ref()
         .map(|s| s.level_up_announcements)
-        .unwrap_or(true);
+        .unwrap_or(is_primary);
     let level_up_overflow_only = db_settings
         .as_ref()
         .map(|s| s.level_up_overflow_only)
@@ -581,12 +896,21 @@ pub async fn load_resolved_guild_config(
         .map(|s| s.excluded_xp_categories())
         .unwrap_or_default();
 
-    let tomato_splatted_role_disabled = db_settings
-        .as_ref()
-        .is_some_and(|s| s.is_field_cleared("tomato_splatted_role_id"));
     let tomato_splatted_role_id = db_settings.as_ref().and_then(|s| {
         s.resolve_opt_u64(s.tomato_splatted_role_id, "tomato_splatted_role_id", None)
     });
+    let tomato_splatted_role_disabled = match &db_settings {
+        Some(s) => {
+            s.is_field_cleared("tomato_splatted_role_id")
+                || (!s.tomato_splatted_role_enabled && tomato_splatted_role_id.is_none())
+        }
+        None => !is_primary,
+    };
+    let tomato_splatted_role_enabled = !tomato_splatted_role_disabled;
+    let tomato_chat_drops_enabled = db_settings
+        .as_ref()
+        .map(|s| s.tomato_chat_drops_enabled)
+        .unwrap_or(is_primary);
 
     let busy_mode = db_settings
         .as_ref()
@@ -600,6 +924,13 @@ pub async fn load_resolved_guild_config(
         .as_ref()
         .map(|s| s.busy_exempt_categories())
         .unwrap_or_default();
+
+    let bot_nickname = db_settings
+        .as_ref()
+        .and_then(|s| s.bot_nickname.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     Ok(ResolvedGuildConfig {
         guild_id,
@@ -621,6 +952,7 @@ pub async fn load_resolved_guild_config(
         share_tomato_economy,
         share_privacy_preferences,
         share_givebutter_supporters,
+        bot_nickname,
         approval_enabled,
         approval_waiting_room_channel_id,
         approval_unapproved_role_id,
@@ -647,7 +979,9 @@ pub async fn load_resolved_guild_config(
         xp_excluded_channel_ids,
         xp_excluded_category_ids,
         tomato_splatted_role_id,
+        tomato_splatted_role_enabled,
         tomato_splatted_role_disabled,
+        tomato_chat_drops_enabled,
         busy_mode,
         busy_exempt_channel_ids,
         busy_exempt_category_ids,
@@ -680,7 +1014,9 @@ pub async fn bootstrap_primary_guild_from_env(
         r#"
         INSERT INTO guilds (guild_id, is_active, is_primary, updated_at)
         VALUES ($1, TRUE, $2, utc_now_iso())
-        ON CONFLICT (guild_id) DO NOTHING
+        ON CONFLICT (guild_id) DO UPDATE SET
+            is_primary = CASE WHEN $2 THEN TRUE ELSE guilds.is_primary END,
+            updated_at = utc_now_iso()
         "#,
     )
     .bind(gid_i64)
@@ -688,7 +1024,73 @@ pub async fn bootstrap_primary_guild_from_env(
     .execute(&mut *tx)
     .await?;
 
-    // Migrate any sentinel 0 rows cleanly without violating composite PKs.
+    // Preserve legacy-on passive defaults for the primary guild when unconfigured.
+    sqlx::query(
+        r#"
+        INSERT INTO guild_settings (
+            guild_id,
+            level_up_announcements,
+            tomato_chat_drops_enabled,
+            tomato_splatted_role_enabled,
+            updated_at
+        )
+        VALUES ($1, TRUE, TRUE, TRUE, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(gid_i64)
+    .execute(&mut *tx)
+    .await?;
+
+    // Seed `donation_settings.enabled = TRUE` for the primary guild when unconfigured so
+    // upgrading from single-guild `.env` never silently disables Givebutter supporter claims.
+    let default_donation_url = {
+        let trimmed = app_config.givebutter_donation_url.trim();
+        if trimmed.starts_with("https://") && trimmed.len() <= 300 {
+            trimmed
+        } else {
+            crate::db::donations::DEFAULT_DONATION_URL
+        }
+    };
+    sqlx::query(
+        r#"
+        INSERT INTO donation_settings (
+            guild_id, enabled, donation_url, supporter_role_id, updated_at
+        )
+        VALUES ($1, TRUE, $2, $3, utc_now_iso())
+        ON CONFLICT (guild_id) DO NOTHING
+        "#,
+    )
+    .bind(gid_i64)
+    .bind(default_donation_url)
+    .bind(app_config.supporter_role_id.map(|id| id as i64))
+    .execute(&mut *tx)
+    .await?;
+
+    // Migrate any sentinel 0 / NULL rows cleanly without violating composite PKs.
+    sqlx::query(
+        r#"
+        INSERT INTO scheduled_job_runs (guild_id, job_name, last_run_at, status, details)
+        SELECT $1, job_name, last_run_at, status, details
+        FROM scheduled_job_runs
+        WHERE guild_id = 0 AND job_name <> 'donation_reconciliation'
+        ON CONFLICT (guild_id, job_name) DO NOTHING
+        "#,
+    )
+    .bind(gid_i64)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM scheduled_job_runs WHERE guild_id = 0 AND job_name <> 'donation_reconciliation'",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE dsr_compliance_archive SET guild_id = $1 WHERE guild_id IS NULL")
+        .bind(gid_i64)
+        .execute(&mut *tx)
+        .await?;
+
     sqlx::query(
         r#"
         INSERT INTO activity (guild_id, user_id, message_count, created_at, updated_at)
@@ -794,6 +1196,9 @@ pub async fn bootstrap_primary_guild_from_env(
     .bind(&target_scope)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM processing_restrictions WHERE scope_key = 'guild:0'")
+        .execute(&mut *tx)
+        .await?;
 
     sqlx::query(
         r#"
@@ -813,6 +1218,9 @@ pub async fn bootstrap_primary_guild_from_env(
     .bind(&target_scope)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM privacy_consents WHERE scope_key = 'guild:0'")
+        .execute(&mut *tx)
+        .await?;
 
     tx.commit().await?;
     Ok(())

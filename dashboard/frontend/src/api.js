@@ -37,6 +37,19 @@ function isUnscopedApiPath(path) {
 }
 
 /**
+ * Build a guild-scoped staff route (`/g/{guildId}{subPath}`) so internal links
+ * preserve the active server without bouncing through `localStorage`.
+ */
+export function guildPath(guildId, subPath = '') {
+  const cleanSub =
+    !subPath || subPath === '/' ? '' : subPath.startsWith('/') ? subPath : `/${subPath}`;
+  if (guildId && /^\d{15,22}$/.test(String(guildId).trim())) {
+    return `/g/${String(guildId).trim()}${cleanSub}`;
+  }
+  return cleanSub || '/';
+}
+
+/**
  * Append `?guild_id=` (or `&guild_id=`) to a relative URL path when `guildId` is present.
  */
 export function withGuildQuery(path, guildId) {

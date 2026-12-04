@@ -77,7 +77,12 @@ async fn send_req(
 #[tokio::test]
 async fn goose_rampage_lifecycle_uniqueness_feeding_cooldown_escalation_and_gazette() {
     let pool = test_pool().await;
-    let settings = get_settings(&pool, GUILD_ID).await.unwrap();
+    let mut settings = get_settings(&pool, GUILD_ID).await.unwrap();
+    assert!(
+        !settings.enabled,
+        "new guilds must default Goose to opt-in disabled"
+    );
+    settings.enabled = true;
     let t0 = Utc::now();
 
     // First spawn succeeds; second concurrent spawn for same guild is rejected atomically.
@@ -467,7 +472,8 @@ async fn goose_arsenal_boomerang_uses_expiry_and_cleanup_are_atomic() {
 #[tokio::test]
 async fn goose_privacy_export_erasure_retention_and_backup_exclude_webhook_tokens() {
     let pool = test_pool().await;
-    let settings = get_settings(&pool, GUILD_ID).await.unwrap();
+    let mut settings = get_settings(&pool, GUILD_ID).await.unwrap();
+    settings.enabled = true;
     let t0 = Utc::now();
 
     let rampage = create_rampage(
@@ -794,7 +800,7 @@ async fn goose_hardening_recharge_dedup_scoping_atomic_settings_and_api_validati
             &pool,
             GUILD_ID,
             &UpdateGooseSettings {
-                enabled: None,
+                enabled: Some(true),
                 channel_id: None,
                 spawn_chance: Some(0.12),
                 base_duration_minutes: None,
@@ -1002,7 +1008,8 @@ async fn goose_feed_button_guard_prechecks_candidates_cleanup_and_paused_spawn()
     let state = test_state().await;
     let pool = state.pool.clone();
     let app = build_router(state.clone());
-    let settings = get_settings(&pool, GUILD_ID).await.unwrap();
+    let mut settings = get_settings(&pool, GUILD_ID).await.unwrap();
+    settings.enabled = true;
     let t0 = Utc::now();
 
     // 1. Create rampage #1, verify feed_goose_for_rampage accepts matching ID and rejects stale IDs.

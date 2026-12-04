@@ -65,8 +65,7 @@ export function OnboardingStepPanel({
   const [testResult, setTestResult] = useState(null);
   const [postingPanel, setPostingPanel] = useState(false);
 
-  const waitingChannelId =
-    form.approval_waiting_room_channel_id || config?.approval_waiting_room_channel_id;
+  const waitingChannelId = form.approval_waiting_room_channel_id ?? '';
   const waitingChannel = getChannel(waitingChannelId);
   const activePreset =
     PRONOUN_PRESETS.find(
@@ -641,7 +640,7 @@ export function ModerationStepPanel({ form, updateField, onFocusStep }) {
   );
 }
 
-export function LevelingStepPanel({ form, updateField, onFocusStep }) {
+export function LevelingStepPanel({ form, updateField, onFocusStep, onBeforeNavigate }) {
   return (
     <div className="space-y-5" onFocus={onFocusStep}>
       <label className="flex items-start gap-3 rounded-xl bg-gray-900/70 border border-gray-700 p-4 cursor-pointer">
@@ -673,12 +672,31 @@ export function LevelingStepPanel({ form, updateField, onFocusStep }) {
         />
       )}
 
+      <label className="flex items-start gap-3 rounded-xl bg-gray-900/70 border border-gray-700 p-4 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={Boolean(form.tomato_chat_drops_enabled)}
+          onChange={(e) => updateField('tomato_chat_drops_enabled', e.target.checked)}
+          className="mt-1 h-4 w-4 rounded border-gray-600 bg-gray-800 accent-red-500"
+        />
+        <div>
+          <span className="text-sm font-semibold text-white block">
+            Enable random Tomato Game chat drops
+          </span>
+          <span className="text-xs text-gray-400">
+            Occasionally spawn interactive bonus Tomato drops in active channels. Newly added servers
+            start with chat drops off until enabled here.
+          </span>
+        </div>
+      </label>
+
       <BusyAwarenessPanel form={form} updateField={updateField} onFocus={onFocusStep} />
 
       <SplattedRolePicker
         value={form.tomato_splatted_role_id}
         onChange={(v) => updateField('tomato_splatted_role_id', v)}
         onFocus={onFocusStep}
+        onBeforeNavigate={onBeforeNavigate}
       />
     </div>
   );

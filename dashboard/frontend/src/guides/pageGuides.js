@@ -314,14 +314,15 @@ export const PAGE_GUIDES = {
   },
   configuration: {
     title: 'Guided Setup Configurator',
-    tagline: 'Configure every part of the bot step by step with live Discord previews and permission checks.',
+    tagline: 'Configure WLMNOP per server — customize the bot nickname, roles, channels, and modules with live Discord previews.',
     whatYouCanDo: [
+      'Customize WLMNOP’s Discord server nickname (or reset it back to WLMNOP) independently for each server right from the top card.',
       'Walk through all 6 steps in order, or switch to "Show All Settings" anytime if you already know what you want.',
-      'Watch the live Discord preview on the right update as you change channels, messages, or pronoun patterns.',
+      'Watch the live Discord preview on the right update as you change the bot name, channels, messages, or pronoun patterns.',
       'Test a new pronoun pattern against real server members before saving so nobody gets accidentally reverted.',
     ],
     safetyNotes: [
-      'Nothing changes in Discord until you click Save Changes at the bottom.',
+      'Bot nickname changes apply immediately in Discord (and require the Change Nickname permission). All other settings stay draft until you click Save Changes at the bottom.',
       'Green "Ready" badges mean the bot can both see and post in that channel. Amber badges tell you which Discord permission to grant first.',
     ],
     discordCommands: [

@@ -43,6 +43,13 @@ struct RaidAlertBatch {
 
 static RAID_ALERT_TRACKER: OnceLock<DashMap<u64, RaidAlertBatch>> = OnceLock::new();
 
+/// Purge guild-keyed automod in-memory trackers when the bot leaves a guild or reconciles offline removals.
+pub fn cleanup_guild_state(guild_id: u64) {
+    if let Some(tracker) = RAID_ALERT_TRACKER.get() {
+        tracker.remove(&guild_id);
+    }
+}
+
 fn automod_error_user_message(err: &AutomodError) -> String {
     match err {
         AutomodError::Validation(m) | AutomodError::NotFound(m) | AutomodError::Conflict(m) => {

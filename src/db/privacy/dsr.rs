@@ -8,7 +8,7 @@ use super::{
     PrivacySettingsRow, USERNAME_MAX_LEN, sanitize_control_chars,
 };
 
-async fn record_privacy_audit_in_tx(
+pub(super) async fn record_privacy_audit_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     guild_id: u64,
     action: &str,
@@ -575,15 +575,19 @@ pub async fn execute_dsr_erasure_with_audit(
         .get();
 
     // Enforce strict guild-scoped erasure for Guild Admin DSRs so one server cannot erase
-    // a member's data from another server.
-    let scope = PrivacyScope::for_guild(pool, guild_id).await?;
+    // a member's data from another server (resolved on `&mut tx` to avoid nested pool checkout).
+    let scope = PrivacyScope::for_guild_in_tx(&mut tx, guild_id).await?;
     let (summary, verified_donor_guilds) =
         execute_member_erasure_in_tx(&mut tx, uid, &scope).await?;
 
     let summary_note = truncate_chars(
         &sanitize_control_chars(&format!(
-            "Executed {} erasure (deleted={}, anonymized={}, exempt={}).",
-            summary.scope, summary.total_deleted, summary.total_anonymized, summary.total_exempt
+            "Executed {} erasure (deleted={}, anonymized={}, exempt={}, retained_shared={}).",
+            summary.scope,
+            summary.total_deleted,
+            summary.total_anonymized,
+            summary.total_exempt,
+            summary.total_retained_shared
         )),
         NOTES_MAX_LEN,
     );

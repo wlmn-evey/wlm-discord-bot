@@ -479,7 +479,7 @@ pub async fn list_xp_ledger_api(
         Some(raw) => Some(XpSource::from_raw(raw).ok_or_else(|| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "source must be one of: message, voice, reaction, admin_award, system.",
+                "source must be one of: message, voice, reaction, admin_award, system, reset.",
             )
         })?),
         None => None,

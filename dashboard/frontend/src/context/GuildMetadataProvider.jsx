@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiFetch } from '../api';
+import { DEFAULT_BOT_NAME } from '../utils/format';
 import { GuildMetadataContext } from './GuildMetadataContext';
 
 export function GuildMetadataProvider({ enabled, guildId, botOnline, children }) {
@@ -18,6 +19,20 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
       setLoading(false);
     }
   }, [enabled, guildId]);
+
+  const applyBotNicknameUpdate = useCallback((res) => {
+    if (!res) return;
+    setMetadata((prev) =>
+      prev
+        ? {
+            ...prev,
+            bot_nickname: res.bot_nickname ?? null,
+            bot_display_name: res.bot_display_name || res.bot_nickname || DEFAULT_BOT_NAME,
+            bot_global_name: res.bot_global_name || prev.bot_global_name || DEFAULT_BOT_NAME,
+          }
+        : prev
+    );
+  }, []);
 
   useEffect(() => {
     if (enabled && guildId) {
@@ -50,10 +65,19 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
       return 'ok';
     };
 
+    const botNickname = metadata?.bot_nickname || null;
+    const botDisplayName = metadata?.bot_display_name || botNickname || DEFAULT_BOT_NAME;
+    const botGlobalName = metadata?.bot_global_name || DEFAULT_BOT_NAME;
+
     return {
       metadata,
       loading,
       botConnected: Boolean(metadata?.bot_connected),
+      botNickname,
+      botDisplayName,
+      botGlobalName,
+      botAvatarUrl: metadata?.bot_avatar_url || null,
+      botCanChangeNickname: Boolean(metadata?.bot_can_change_nickname),
       guildId: metadata?.guild_id || guildId || null,
       guildName: metadata?.guild_name || null,
       channels,
@@ -65,8 +89,9 @@ export function GuildMetadataProvider({ enabled, guildId, botOnline, children })
       getRole,
       channelPermissionStatus,
       refreshMetadata,
+      applyBotNicknameUpdate,
     };
-  }, [metadata, guildId, loading, refreshMetadata]);
+  }, [metadata, guildId, loading, refreshMetadata, applyBotNicknameUpdate]);
 
   return <GuildMetadataContext.Provider value={value}>{children}</GuildMetadataContext.Provider>;
 }

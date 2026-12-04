@@ -142,6 +142,7 @@ pub fn erasure_action_label(action: &str) -> &'static str {
         "hard_delete" => "Deleted",
         "anonymize" | "sentinel" => "Anonymised",
         "exempt" => "Kept for legal reasons",
+        "retained_shared_network" => "Retained (shared network)",
         _ => "Processed",
     }
 }
@@ -294,7 +295,8 @@ pub use dsr::{
 pub use erasure::{
     ErasureStepResult, ErasureSummary, PrivacyScope, execute_member_erasure,
     execute_member_erasure_returning_donor_guilds, execute_member_erasure_scoped,
-    preview_member_erasure, preview_member_erasure_scoped,
+    execute_network_member_erasure, preview_member_erasure, preview_member_erasure_scoped,
+    preview_network_member_erasure,
 };
 pub use export::{
     MemberDataExport, export_member_data, export_member_data_scoped, render_member_export_csv,

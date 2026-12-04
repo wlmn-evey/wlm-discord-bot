@@ -125,7 +125,9 @@ pub(super) async fn execute_quick_graduate_batch(
     let mut skipped_readonly = false;
     let mut celebration_failed = false;
     if announce && !graduated_entries.is_empty() {
-        let configured_ch = resolve_celebration_channel(state, guild_id).await;
+        let configured_ch = resolve_celebration_channel(state, guild_id)
+            .await
+            .filter(|ch| crate::bot::channel_belongs_to_guild(cache, guild_id.get(), ch.get()));
         let can_post = configured_ch.is_some()
             || state.config.bot_owner_ids.contains(&actor.user.id.get())
             || super::commands::actor_can_send_in_channel(cache, guild_id, fallback_channel, actor);

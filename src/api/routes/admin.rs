@@ -8,7 +8,6 @@ use axum::response::Response;
 use chrono::Utc;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
-use serenity::model::channel::ChannelType;
 use serenity::model::id::{ChannelId, GuildId};
 use tokio::io::AsyncReadExt;
 use tracing::{error, info, warn};
@@ -18,7 +17,7 @@ use crate::bot::approval::post_waiting_room_panel;
 use crate::db;
 use crate::state::AppState;
 
-use super::parse_optional_snowflake;
+use super::{AllowedChannelKinds, parse_optional_snowflake, validate_guild_channel_strict};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SetupWaitingRoomRequest {
@@ -62,29 +61,21 @@ pub async fn action_setup_waiting_room(
             )
         })?;
 
-    let (guild_name, channel_label) = if let Some(guild) = handle.cache.guild(GuildId::new(gid)) {
-        let cid = ChannelId::new(target_cid);
-        let Some(ch) = guild.viewable_channels.get(&cid) else {
-            let msg = if guild.obfuscated_channels.contains_key(&cid) {
-                "The bot cannot view that channel yet. Grant View Channel permission first."
-                    .to_string()
-            } else {
-                "That channel was not found in this Discord server.".to_string()
-            };
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, msg));
-        };
-        if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "Channel #{} must be a text or announcement channel.",
-                    ch.base.name
-                ),
-            ));
-        }
-        (guild.name.to_string(), format!("#{}", ch.base.name))
-    } else {
-        ("the server".to_string(), "the waiting room".to_string())
+    let Some((guild_name, channel_label)) = validate_guild_channel_strict(
+        &state,
+        gid,
+        target_cid,
+        "Waiting Room channel",
+        AllowedChannelKinds::TextOrNews,
+        false,
+        true,
+    )
+    .await?
+    else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Server channel cache is not ready yet. Try again in a moment.",
+        ));
     };
 
     let format_hint = gcfg.pronoun_format_hint.clone();

@@ -284,7 +284,11 @@ pub async fn graduate(
     if should_announce {
         let (target_ch, needs_sender_perm): (GenericChannelId, bool) = if let Some(ch) = channel {
             (ch.id.widen(), false)
-        } else if let Some(cfg_ch) = resolve_celebration_channel(&ctx.data(), member.guild_id).await
+        } else if let Some(cfg_ch) = resolve_celebration_channel(&ctx.data(), member.guild_id)
+            .await
+            .filter(|ch| {
+                crate::bot::channel_belongs_to_guild(ctx.cache(), member.guild_id.get(), ch.get())
+            })
         {
             (cfg_ch.widen(), false)
         } else {

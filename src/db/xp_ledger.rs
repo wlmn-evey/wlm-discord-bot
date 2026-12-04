@@ -23,6 +23,7 @@ pub enum XpSource {
     Reaction,
     AdminAward,
     System,
+    Reset,
 }
 
 impl XpSource {
@@ -33,6 +34,7 @@ impl XpSource {
             Self::Reaction => "reaction",
             Self::AdminAward => "admin_award",
             Self::System => "system",
+            Self::Reset => "reset",
         }
     }
 
@@ -43,6 +45,7 @@ impl XpSource {
             "reaction" => Some(Self::Reaction),
             "admin_award" => Some(Self::AdminAward),
             "system" => Some(Self::System),
+            "reset" => Some(Self::Reset),
             _ => None,
         }
     }
@@ -201,7 +204,7 @@ impl XpSettingsRow {
             XpSource::Voice => self.voice_daily_cap,
             XpSource::Reaction => self.reaction_daily_cap,
             XpSource::AdminAward => self.admin_daily_award_cap,
-            XpSource::System => 0,
+            XpSource::System | XpSource::Reset => 0,
         }
     }
 }
@@ -681,23 +684,55 @@ pub async fn award_passive_xp(
     .fetch_one(&mut *tx)
     .await?;
 
-    if input.source == XpSource::Message
-        && let Some(cd_secs) = input.cooldown_seconds
+    if let Some(cd_secs) = input.cooldown_seconds
         && cd_secs > 0
-        && let Some(ref last_str) = last_xp_at
-        && let Ok(last_dt) = DateTime::parse_from_rfc3339(last_str)
-        && input.now.signed_duration_since(last_dt.with_timezone(&Utc)) < Duration::seconds(cd_secs)
     {
-        tx.commit().await?;
-        return Ok(PassiveXpAwardOutcome {
-            awarded: false,
-            deduplicated: false,
-            capped: false,
-            xp_gained: 0,
-            total_xp: current_xp,
-            old_level: current_level,
-            new_level: current_level,
-        });
+        let within_cooldown = if input.source == XpSource::Message {
+            last_xp_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|last_dt| {
+                    input.now.signed_duration_since(last_dt.with_timezone(&Utc))
+                        < Duration::seconds(cd_secs)
+                })
+        } else {
+            // Enforce per-source cooldown atomically under the `users FOR UPDATE` row lock
+            // (eliminates TOCTOU bursts for Reaction / Voice XP).
+            let last_source_ts: Option<(String,)> = sqlx::query_as(
+                r#"
+                SELECT created_at
+                FROM xp_ledger
+                WHERE guild_id = $1 AND user_id = $2 AND source = $3
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(input.guild_id as i64)
+            .bind(input.user_id as i64)
+            .bind(input.source.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            last_source_ts
+                .and_then(|(s,)| DateTime::parse_from_rfc3339(&s).ok())
+                .is_some_and(|last_dt| {
+                    input.now.signed_duration_since(last_dt.with_timezone(&Utc))
+                        < Duration::seconds(cd_secs)
+                })
+        };
+
+        if within_cooldown {
+            tx.commit().await?;
+            return Ok(PassiveXpAwardOutcome {
+                awarded: false,
+                deduplicated: false,
+                capped: false,
+                xp_gained: 0,
+                total_xp: current_xp,
+                old_level: current_level,
+                new_level: current_level,
+            });
+        }
     }
 
     if input.amount <= 0 {
@@ -744,6 +779,29 @@ pub async fn award_passive_xp(
         }
     }
 
+    // Clamp against `MAX_USER_XP` BEFORE inserting into `xp_ledger` so capped users never
+    // accumulate phantom positive ledger rows that drift from `users.xp`.
+    let new_xp = current_xp
+        .saturating_add(effective_gain)
+        .clamp(0, MAX_USER_XP);
+    let actual_gain = new_xp - current_xp;
+    if actual_gain <= 0 {
+        tx.commit().await?;
+        return Ok(PassiveXpAwardOutcome {
+            awarded: false,
+            deduplicated: false,
+            capped: true,
+            xp_gained: 0,
+            total_xp: current_xp,
+            old_level: current_level,
+            new_level: current_level,
+        });
+    }
+    if actual_gain < effective_gain {
+        capped = true;
+    }
+    effective_gain = actual_gain;
+
     let now_iso = input.now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let inserted = insert_ledger_entry_in_tx(
         &mut tx,
@@ -771,9 +829,6 @@ pub async fn award_passive_xp(
         });
     }
 
-    let new_xp = current_xp
-        .saturating_add(effective_gain)
-        .clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
 
     if input.source == XpSource::Message {
@@ -1053,12 +1108,24 @@ pub async fn award_system_xp(
         });
     }
 
+    let new_xp = old_xp.saturating_add(amount).clamp(0, MAX_USER_XP);
+    let effective_gain = new_xp - old_xp;
+    if effective_gain <= 0 {
+        tx.commit().await?;
+        return Ok(XpAdjustment {
+            old_xp,
+            new_xp: old_xp,
+            old_level,
+            new_level: old_level,
+        });
+    }
+
     let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let inserted = insert_ledger_entry_in_tx(
         &mut tx,
         guild_id,
         user_id,
-        amount,
+        effective_gain,
         XpSource::System,
         reason,
         None,
@@ -1076,7 +1143,6 @@ pub async fn award_system_xp(
         });
     }
 
-    let new_xp = old_xp.saturating_add(amount).clamp(0, MAX_USER_XP);
     let new_level = level_for_total_xp(new_xp);
     sqlx::query(
         r#"
@@ -1154,7 +1220,12 @@ pub async fn get_leaderboard_window(
                 LEFT JOIN users u
                   ON u.guild_id = l.guild_id AND u.user_id = l.user_id
                 WHERE l.guild_id = $1
+                  AND l.source <> 'reset'
                   AND l.created_at >= $2
+                  AND l.id > COALESCE(
+                      (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                      0
+                  )
                 GROUP BY l.user_id, u.xp, u.level
                 HAVING SUM(l.amount) > 0
                 ORDER BY SUM(l.amount) DESC, l.user_id ASC
@@ -1194,7 +1265,13 @@ pub async fn count_ranked_users_window(
                 FROM (
                     SELECT user_id
                     FROM xp_ledger
-                    WHERE guild_id = $1 AND created_at >= $2
+                    WHERE guild_id = $1
+                      AND source <> 'reset'
+                      AND created_at >= $2
+                      AND id > COALESCE(
+                          (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                          0
+                      )
                     GROUP BY user_id
                     HAVING SUM(amount) > 0
                 ) ranked
@@ -1242,7 +1319,14 @@ pub async fn get_user_rank_window(
                 r#"
                 SELECT COALESCE(SUM(amount), 0)::bigint
                 FROM xp_ledger
-                WHERE guild_id = $1 AND user_id = $2 AND created_at >= $3
+                WHERE guild_id = $1
+                  AND user_id = $2
+                  AND source <> 'reset'
+                  AND created_at >= $3
+                  AND id > COALESCE(
+                      (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                      0
+                  )
                 "#,
             )
             .bind(guild_id as i64)
@@ -1259,7 +1343,13 @@ pub async fn get_user_rank_window(
                 FROM (
                     SELECT user_id, SUM(amount)::bigint AS total
                     FROM xp_ledger
-                    WHERE guild_id = $1 AND created_at >= $2
+                    WHERE guild_id = $1
+                      AND source <> 'reset'
+                      AND created_at >= $2
+                      AND id > COALESCE(
+                          (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+                          0
+                      )
                     GROUP BY user_id
                     HAVING SUM(amount) > 0
                 ) t
@@ -1503,7 +1593,7 @@ pub async fn execute_guild_reset(
             guild_id,
             *uid as u64,
             -*xp,
-            XpSource::AdminAward,
+            XpSource::Reset,
             &ledger_reason,
             Some(requested_by),
             None,

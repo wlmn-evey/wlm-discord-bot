@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Bars3Icon, ComputerDesktopIcon, GlobeAltIcon } from '@heroicons/react/24/outline';
+import { DEFAULT_BOT_NAME } from '../utils/format';
 import { BrandBadge } from './BrandLogo';
 import MySessionsModal from './MySessionsModal';
 
@@ -21,10 +22,26 @@ function roleBadges(capabilities, isBotOwner) {
   return badges;
 }
 
-function Header({ status, user, activeGuild, onLogout, onSignedOutEverywhere, onOpenMenu }) {
+function Header({
+  status,
+  user,
+  activeGuild,
+  botDisplayName,
+  botNickname,
+  onLogout,
+  onSignedOutEverywhere,
+  onOpenMenu,
+}) {
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const isOnline = Boolean(status?.logged_in);
   const badges = roleBadges(activeGuild?.capabilities || user?.capabilities, user?.is_bot_owner);
+  const activeBotLabel =
+    botDisplayName || activeGuild?.bot_nickname || status?.bot_tag || DEFAULT_BOT_NAME;
+  const statusTooltip = !isOnline
+    ? 'Offline'
+    : botNickname && status?.bot_tag
+      ? `${botNickname} (${status.bot_tag})`
+      : activeBotLabel;
 
   return (
     <>
@@ -49,14 +66,18 @@ function Header({ status, user, activeGuild, onLogout, onSignedOutEverywhere, on
             </span>
           )}
           <span
+            title={statusTooltip}
             className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium shrink-0 ${
               isOnline
                 ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-700'
                 : 'bg-red-900/60 text-red-300 border border-red-700'
             }`}
           >
-            <span className={`h-2 w-2 rounded-full ${isOnline ? 'bg-emerald-400' : 'bg-red-400'}`} />
-            {isOnline ? status?.bot_tag || 'Online' : 'Offline'}
+            <span className={`h-2 w-2 rounded-full shrink-0 ${isOnline ? 'bg-emerald-400' : 'bg-red-400'}`} />
+            <span className="sm:hidden">{isOnline ? 'Online' : 'Offline'}</span>
+            <span className="hidden sm:inline max-w-[160px] truncate">
+              {isOnline ? activeBotLabel : 'Offline'}
+            </span>
           </span>
         </div>
 

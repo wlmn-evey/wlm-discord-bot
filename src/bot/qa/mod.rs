@@ -87,6 +87,15 @@ pub async fn post_question_mod_alert(
     let Some(ch_raw) = cfg.mod_alert_channel_id.and_then(from_db_id) else {
         return;
     };
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_raw.get()).await {
+        warn!(
+            guild_id,
+            question_id = question.id,
+            channel_id = ch_raw.get(),
+            "Refusing to post Q&A question mod alert to channel outside guild"
+        );
+        return;
+    }
 
     let author_label = resolve_staff_author_label(cache, guild_id, question.author_id);
     let components =
@@ -133,6 +142,15 @@ pub async fn post_answer_mod_alert(
     let Some(ch_raw) = cfg.mod_alert_channel_id.and_then(from_db_id) else {
         return;
     };
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_raw.get()).await {
+        warn!(
+            guild_id,
+            answer_id = answer.id,
+            channel_id = ch_raw.get(),
+            "Refusing to post Q&A answer mod alert to channel outside guild"
+        );
+        return;
+    }
 
     let author_label = resolve_staff_author_label(cache, guild_id, answer.author_id);
     let components = cards::build_mod_alert_answer(question, answer, &author_label);
@@ -179,6 +197,15 @@ pub async fn sync_question_mod_alert(
     ) else {
         return;
     };
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_raw.get()).await {
+        warn!(
+            guild_id,
+            question_id = question.id,
+            channel_id = ch_raw.get(),
+            "Refusing to sync Q&A question mod alert in channel outside guild"
+        );
+        return;
+    }
     let author_label = resolve_staff_author_label(cache, guild_id, question.author_id);
     let components =
         cards::build_mod_alert_question_resolved(question, tags, &author_label, moderator_label);
@@ -207,6 +234,15 @@ pub async fn sync_answer_mod_alert(
     ) else {
         return;
     };
+    if !crate::bot::verify_channel_belongs_to_guild(http, cache, guild_id, ch_raw.get()).await {
+        warn!(
+            guild_id,
+            answer_id = answer.id,
+            channel_id = ch_raw.get(),
+            "Refusing to sync Q&A answer mod alert in channel outside guild"
+        );
+        return;
+    }
     let author_label = resolve_staff_author_label(cache, guild_id, answer.author_id);
     let components =
         cards::build_mod_alert_answer_resolved(question, answer, &author_label, moderator_label);

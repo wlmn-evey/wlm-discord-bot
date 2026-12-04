@@ -9,13 +9,15 @@ use dashmap::{DashMap, DashSet};
 use serde::Serialize;
 use serenity::cache::Cache;
 use serenity::http::Http;
+use serenity::model::id::GuildId;
+use serenity::model::permissions::Permissions;
 use sha2::{Digest, Sha512};
 use sqlx::PgPool;
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, DEFAULT_BOT_NAME};
 use crate::db;
 use crate::db::guilds::ResolvedGuildConfig;
 
@@ -23,6 +25,18 @@ const MAX_RATE_LIMIT_KEYS: usize = 4_096;
 const MAX_AUTOMOD_SPAM_KEYS: usize = 8_192;
 const MAX_INVALID_WEBHOOK_SIG_EVENTS_PER_GUILD: usize = 10_000;
 const GUILD_CONFIG_CACHE_TTL: Duration = Duration::from_secs(60);
+const RECENT_BOT_NICKNAME_TTL: Duration = Duration::from_secs(10);
+const BOT_NICKNAME_UPDATES_PER_MINUTE: usize = 5;
+
+/// Resolved bot identity & rename capability inside a specific Discord guild.
+#[derive(Debug, Clone, Serialize)]
+pub struct BotGuildIdentity {
+    pub bot_nickname: Option<String>,
+    pub bot_display_name: String,
+    pub bot_global_name: String,
+    pub bot_avatar_url: Option<String>,
+    pub bot_can_change_nickname: bool,
+}
 
 /// Tracks waiting-room join greeting `(channel_id, message_id, posted_at)`.
 pub type WaitingRoomGreeting = (u64, u64, Instant);
@@ -137,6 +151,7 @@ pub type QaVoteFlipKey = (u64, u64, &'static str, i64);
 pub struct VoiceXpSession {
     pub channel_id: u64,
     pub started_at_utc: DateTime<Utc>,
+    pub last_settled_at_utc: DateTime<Utc>,
     pub intervals_awarded: u64,
 }
 
@@ -168,13 +183,15 @@ pub struct AppState {
     pub qa_forum_reconcile_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Deduplicates concurrent waiting-room onboarding keyed by `(guild_id, user_id)`.
     pub onboarding_in_flight: Arc<DashSet<(u64, u64)>>,
-    /// Fast-path in-memory cooldowns keyed by `(guild_id, user_id)` to avoid unnecessary DB writes on message spam.
+    /// Fast-path in-memory message XP cooldown expirations (`expires_at`) keyed by `(guild_id, user_id)`.
     pub xp_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
-    /// Fast-path in-memory cooldowns for reaction XP awards keyed by `(guild_id, user_id)`.
+    /// Fast-path in-memory reaction XP cooldown expirations (`expires_at`) keyed by `(guild_id, user_id)`.
     pub xp_reaction_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
     /// Active eligible voice sessions keyed by `(guild_id, user_id)` for interval-based Voice XP.
     pub voice_xp_sessions: Arc<DashMap<(u64, u64), VoiceXpSession>>,
-    /// Serializes periodic voice XP settlement ticks against voice-state updates.
+    /// Per-guild locks serializing voice XP ticks against voice-state & member-leave updates.
+    pub voice_xp_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    /// Legacy global voice XP lock (prefer `voice_xp_lock_for(guild_id)`).
     pub voice_xp_tick_lock: Arc<Mutex<()>>,
     pub tomato_msg_cooldowns: Arc<DashMap<(u64, u64), Instant>>,
     /// Prevents overlapping incoming tomatoes aimed at the same `(guild_id, target_id)` simultaneously.
@@ -218,9 +235,13 @@ pub struct AppState {
     pub goose_lifecycle_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     /// Serializes Givebutter donation reconciliation sweeps (hourly worker, webhook catch-up, manual admin runs).
     pub donation_reconcile_lock: Arc<Mutex<()>>,
-    /// Serializes 1-minute scheduled announcement delivery sweeps.
+    /// Per-guild locks serializing 1-minute scheduled announcement delivery sweeps.
+    pub scheduled_messages_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    /// Legacy global scheduled announcement lock (prefer `scheduled_messages_lock_for(guild_id)`).
     pub scheduled_messages_lock: Arc<Mutex<()>>,
-    /// Serializes daily timezone-aware birthday announcement sweeps.
+    /// Per-guild locks serializing daily timezone-aware birthday announcement sweeps.
+    pub birthday_announce_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    /// Legacy global birthday announcement lock (prefer `birthday_announce_lock_for(guild_id)`).
     pub birthday_announce_lock: Arc<Mutex<()>>,
     /// Per-(member_id, action) rolling 1-hour rate limits for self-service donation claim requests & verifications.
     pub donation_claim_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
@@ -235,6 +256,11 @@ pub struct AppState {
     /// In-memory rolling 24h counter of rejected invalid-signature Givebutter webhook attempts
     /// (avoids unauthenticated PostgreSQL flooding).
     pub invalid_webhook_signatures: Arc<DashMap<u64, VecDeque<Instant>>>,
+    /// Per-guild rolling 60-second rate limit for dashboard bot nickname updates (5 / 60s).
+    pub bot_nickname_rate_limits: Arc<DashMap<String, VecDeque<Instant>>>,
+    /// Short-lived post-REST confirmation cache `(confirmed_at, nick)` to prevent stale-cache
+    /// flicker before Discord's `GUILD_MEMBER_UPDATE` gateway event arrives.
+    pub recent_bot_nicknames: Arc<DashMap<u64, (Instant, Option<String>)>>,
 }
 
 impl AppState {
@@ -272,6 +298,7 @@ impl AppState {
             xp_cooldowns: Arc::new(DashMap::new()),
             xp_reaction_cooldowns: Arc::new(DashMap::new()),
             voice_xp_sessions: Arc::new(DashMap::new()),
+            voice_xp_locks: Arc::new(DashMap::new()),
             voice_xp_tick_lock: Arc::new(Mutex::new(())),
             tomato_msg_cooldowns: Arc::new(DashMap::new()),
             tomato_targets_in_flight: Arc::new(DashSet::new()),
@@ -294,7 +321,9 @@ impl AppState {
             goose_footprint_cooldowns: Arc::new(DashMap::new()),
             goose_lifecycle_locks: Arc::new(DashMap::new()),
             donation_reconcile_lock: Arc::new(Mutex::new(())),
+            scheduled_messages_locks: Arc::new(DashMap::new()),
             scheduled_messages_lock: Arc::new(Mutex::new(())),
+            birthday_announce_locks: Arc::new(DashMap::new()),
             birthday_announce_lock: Arc::new(Mutex::new(())),
             donation_claim_rate_limits: Arc::new(DashMap::new()),
             donation_live_sync_cooldowns: Arc::new(DashMap::new()),
@@ -302,6 +331,126 @@ impl AppState {
             webhook_rate_limits: Arc::new(DashMap::new()),
             rate_limit_audit_cooldowns: Arc::new(DashMap::new()),
             invalid_webhook_signatures: Arc::new(DashMap::new()),
+            bot_nickname_rate_limits: Arc::new(DashMap::new()),
+            recent_bot_nicknames: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Enforce per-guild rolling 60-second rate limit for dashboard bot nickname changes.
+    pub fn check_bot_nickname_rate_limit(&self, guild_id: u64) -> Result<(), u64> {
+        self.check_bounded_window_limit(
+            &self.bot_nickname_rate_limits,
+            &guild_id.to_string(),
+            Duration::from_secs(60),
+            BOT_NICKNAME_UPDATES_PER_MINUTE,
+            MAX_RATE_LIMIT_KEYS,
+        )
+    }
+
+    /// Cache a just-confirmed REST bot nickname for a short TTL so immediate dashboard reads do not
+    /// flicker back to pre-update Serenity gateway cache values.
+    pub fn record_recent_bot_nickname(&self, guild_id: u64, nickname: Option<String>) {
+        let now = Instant::now();
+        if self.recent_bot_nicknames.len() > 256 {
+            self.recent_bot_nicknames
+                .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < RECENT_BOT_NICKNAME_TTL);
+        }
+        self.recent_bot_nicknames.insert(guild_id, (now, nickname));
+    }
+
+    /// Clear any short-lived REST nickname override once the Discord gateway cache has updated.
+    pub fn clear_recent_bot_nickname(&self, guild_id: u64) {
+        self.recent_bot_nicknames.remove(&guild_id);
+    }
+
+    /// Resolve the bot's effective identity and `Change Nickname` capability inside `guild_id`.
+    pub async fn resolve_bot_guild_identity(&self, guild_id: u64) -> BotGuildIdentity {
+        let recent_override = self.recent_bot_nicknames.get(&guild_id).and_then(|entry| {
+            if Instant::now().saturating_duration_since(entry.0) < RECENT_BOT_NICKNAME_TTL {
+                Some(entry.1.clone())
+            } else {
+                None
+            }
+        });
+        let gcfg = self.guild_config(guild_id).await;
+        let handle = self.discord_handle().await;
+
+        if let Some(handle) = handle {
+            let current_user = handle.cache.current_user();
+            let bot_uid = current_user.id;
+            let bot_global_name = {
+                let raw = current_user.name.trim();
+                if raw.is_empty() {
+                    DEFAULT_BOT_NAME.to_string()
+                } else {
+                    raw.to_string()
+                }
+            };
+            let global_avatar = current_user.face();
+            drop(current_user);
+
+            if let Some(guild) = handle.cache.guild(GuildId::new(guild_id)) {
+                let bot_member = guild.members.get(&bot_uid);
+                let live_nick = bot_member
+                    .and_then(|bm| bm.nick.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let bot_nickname = match recent_override {
+                    Some(confirmed) => confirmed,
+                    None if bot_member.is_some() => live_nick,
+                    None => gcfg.bot_nickname.clone(),
+                };
+                let bot_display_name = bot_nickname
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_BOT_NAME.to_string());
+                let bot_avatar_url = Some(bot_member.map(|bm| bm.face()).unwrap_or(global_avatar));
+                let bot_can_change_nickname = bot_member.is_some_and(|bm| {
+                    guild
+                        .member_permissions(bm)
+                        .contains(Permissions::CHANGE_NICKNAME)
+                });
+
+                return BotGuildIdentity {
+                    bot_nickname,
+                    bot_display_name,
+                    bot_global_name,
+                    bot_avatar_url,
+                    bot_can_change_nickname,
+                };
+            }
+
+            let bot_nickname = recent_override.unwrap_or_else(|| gcfg.bot_nickname.clone());
+            let bot_display_name = bot_nickname
+                .clone()
+                .unwrap_or_else(|| DEFAULT_BOT_NAME.to_string());
+            return BotGuildIdentity {
+                bot_nickname,
+                bot_display_name,
+                bot_global_name,
+                bot_avatar_url: Some(global_avatar),
+                bot_can_change_nickname: false,
+            };
+        }
+
+        let bot_nickname = recent_override.unwrap_or_else(|| gcfg.bot_nickname.clone());
+        let bot_display_name = bot_nickname
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOT_NAME.to_string());
+        BotGuildIdentity {
+            bot_nickname,
+            bot_display_name,
+            bot_global_name: DEFAULT_BOT_NAME.to_string(),
+            bot_avatar_url: None,
+            bot_can_change_nickname: false,
+        }
+    }
+
+    /// Resolve the bot's display name for `guild_id` (custom per-server nickname or `WLMNOP`).
+    pub async fn bot_display_name(&self, guild_id: Option<u64>) -> String {
+        match guild_id {
+            Some(gid) => self.resolve_bot_guild_identity(gid).await.bot_display_name,
+            None => DEFAULT_BOT_NAME.to_string(),
         }
     }
 
@@ -528,6 +677,122 @@ impl AppState {
             .clone()
     }
 
+    pub fn voice_xp_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.voice_xp_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn scheduled_messages_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.scheduled_messages_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn birthday_announce_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.birthday_announce_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Returns `true` if a message XP cooldown for `(guild_id, user_id)` has not yet expired.
+    pub fn is_xp_cooldown_active(&self, guild_id: u64, user_id: u64, now: Instant) -> bool {
+        self.xp_cooldowns
+            .get(&(guild_id, user_id))
+            .is_some_and(|exp| *exp > now)
+    }
+
+    /// Record a message XP cooldown expiration (`now + duration`), pruning only expired entries
+    /// across all guilds so short-cooldown servers never evict stricter servers' active cooldowns.
+    pub fn record_xp_cooldown(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        now: Instant,
+        duration: Duration,
+    ) {
+        if self.xp_cooldowns.len() > 1_000 {
+            self.xp_cooldowns.retain(|_, exp| *exp > now);
+        }
+        self.xp_cooldowns
+            .insert((guild_id, user_id), now + duration);
+    }
+
+    /// Returns `true` if a reaction XP cooldown for `(guild_id, user_id)` has not yet expired.
+    pub fn is_xp_reaction_cooldown_active(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        now: Instant,
+    ) -> bool {
+        self.xp_reaction_cooldowns
+            .get(&(guild_id, user_id))
+            .is_some_and(|exp| *exp > now)
+    }
+
+    /// Record a reaction XP cooldown expiration (`now + duration`), pruning only expired entries
+    /// across all guilds so short-cooldown servers never evict stricter servers' active cooldowns.
+    pub fn record_xp_reaction_cooldown(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        now: Instant,
+        duration: Duration,
+    ) {
+        if self.xp_reaction_cooldowns.len() > 1_000 {
+            self.xp_reaction_cooldowns.retain(|_, exp| *exp > now);
+        }
+        self.xp_reaction_cooldowns
+            .insert((guild_id, user_id), now + duration);
+    }
+
+    /// Purge all guild-keyed in-memory runtime caches, locks, sessions, and cooldowns when the
+    /// bot leaves a guild (`GuildDelete`) or reconciles offline removals on `Ready`.
+    pub fn cleanup_guild_runtime_state(&self, guild_id: u64) {
+        self.guild_config_cache.remove(&guild_id);
+        self.sam_locks.remove(&guild_id);
+        self.splatted_role_locks.remove(&guild_id);
+        self.splatted_role_priority_checked
+            .retain(|(g, _)| *g != guild_id);
+        self.approvals_in_flight.retain(|(g, _)| *g != guild_id);
+        self.onboarding_reconcile_locks.remove(&guild_id);
+        self.qa_forum_reconcile_locks.remove(&guild_id);
+        self.onboarding_in_flight.retain(|(g, _)| *g != guild_id);
+        self.xp_cooldowns.retain(|(g, _), _| *g != guild_id);
+        self.xp_reaction_cooldowns
+            .retain(|(g, _), _| *g != guild_id);
+        self.voice_xp_sessions.retain(|(g, _), _| *g != guild_id);
+        self.voice_xp_locks.remove(&guild_id);
+        self.tomato_msg_cooldowns.retain(|(g, _), _| *g != guild_id);
+        self.tomato_targets_in_flight
+            .retain(|(g, _)| *g != guild_id);
+        self.tomato_target_cooldowns
+            .retain(|(g, _), _| *g != guild_id);
+        self.tomato_active_duels.retain(|(g, _)| *g != guild_id);
+        self.caprese_target_cooldowns
+            .retain(|(g, _), _| *g != guild_id);
+        self.recent_bot_ban_events
+            .retain(|(g, _, _), _| *g != guild_id);
+        self.waiting_room_greetings
+            .retain(|(g, _), _| *g != guild_id);
+        self.pronoun_warning_cooldowns
+            .retain(|(g, _), _| *g != guild_id);
+        self.share_cooldowns.retain(|(g, _), _| *g != guild_id);
+        self.qa_vote_flips.retain(|(g, _, _, _), _| *g != guild_id);
+        self.automod_spam_windows.retain(|(g, _), _| *g != guild_id);
+        self.goose_activity_dedup.retain(|(g, _), _| *g != guild_id);
+        self.goose_lifecycle_locks.remove(&guild_id);
+        self.scheduled_messages_locks.remove(&guild_id);
+        self.birthday_announce_locks.remove(&guild_id);
+        self.donation_live_sync_cooldowns.remove(&guild_id);
+        self.invalid_webhook_signatures.remove(&guild_id);
+        self.bot_nickname_rate_limits.remove(&guild_id.to_string());
+        self.recent_bot_nicknames.remove(&guild_id);
+    }
+
     /// Returns `true` if `guild_id` passes `ALLOWED_GUILD_IDS` (or if allowlist is empty).
     pub fn is_guild_allowed(&self, guild_id: u64) -> bool {
         self.config.is_guild_allowed(guild_id)
@@ -567,6 +832,7 @@ impl AppState {
                     share_tomato_economy: false,
                     share_privacy_preferences: false,
                     share_givebutter_supporters: is_env_primary,
+                    bot_nickname: None,
                     approval_enabled: false,
                     approval_waiting_room_channel_id: if is_env_primary {
                         self.config.approval_waiting_room_channel_id
@@ -632,7 +898,7 @@ impl AppState {
                         None
                     },
                     level_up_channel_id: None,
-                    level_up_announcements: true,
+                    level_up_announcements: is_env_primary,
                     level_up_overflow_only: false,
                     sam_excluded_channel_ids: std::collections::HashSet::new(),
                     sam_excluded_category_ids: std::collections::HashSet::new(),
@@ -641,7 +907,9 @@ impl AppState {
                     xp_excluded_channel_ids: std::collections::HashSet::new(),
                     xp_excluded_category_ids: std::collections::HashSet::new(),
                     tomato_splatted_role_id: None,
-                    tomato_splatted_role_disabled: false,
+                    tomato_splatted_role_enabled: is_env_primary,
+                    tomato_splatted_role_disabled: !is_env_primary,
+                    tomato_chat_drops_enabled: is_env_primary,
                     busy_mode: "balanced".to_string(),
                     busy_exempt_channel_ids: std::collections::HashSet::new(),
                     busy_exempt_category_ids: std::collections::HashSet::new(),
@@ -666,15 +934,38 @@ impl AppState {
         self.guild_config(guild_id).await.privacy_scope_key.clone()
     }
 
+    /// Fail-closed GDPR privacy restriction check for a member in `guild_id`.
+    /// Uses the cached `privacy_scope_key` on a fresh cache hit; on cache miss, delegates directly
+    /// to `is_restricted_for_guild_fail_closed` so transient DB errors ALWAYS fail closed (`true`)
+    /// rather than silently falling back to `guild:<id>` for a networked server.
     pub async fn is_privacy_restricted(
         &self,
         guild_id: u64,
         user_id: u64,
         restriction_type: &str,
     ) -> bool {
-        let scope_key = self.privacy_scope_key(guild_id).await;
-        db::privacy::is_restricted_fail_closed(&self.pool, &scope_key, user_id, restriction_type)
-            .await
+        let now = Instant::now();
+        if let Some(entry) = self.guild_config_cache.get(&guild_id)
+            && now.saturating_duration_since(entry.0) < GUILD_CONFIG_CACHE_TTL
+        {
+            let scope_key = entry.1.privacy_scope_key.clone();
+            drop(entry);
+            return db::privacy::is_restricted_fail_closed(
+                &self.pool,
+                &scope_key,
+                user_id,
+                restriction_type,
+            )
+            .await;
+        }
+
+        db::privacy::is_restricted_for_guild_fail_closed(
+            &self.pool,
+            guild_id,
+            user_id,
+            restriction_type,
+        )
+        .await
     }
 
     /// Resolve the primary guild ID (DB `guilds.is_primary` -> `.env` `PRIMARY_GUILD_ID`/`GUILD_ID` -> first active guild).
@@ -690,23 +981,21 @@ impl AppState {
         self.active_guild_ids().await.into_iter().next()
     }
 
-    /// List all currently active & allowed guild IDs (union of live Discord cache + active DB guilds + `.env` primary),
-    /// ordered with the primary guild first.
+    /// List all currently active & allowed guild IDs (union of active DB guilds + live Discord cache),
+    /// ordered with the primary guild first. Never re-inserts `config.guild_id` if PostgreSQL has
+    /// explicitly marked it inactive (`is_active = FALSE`); only falls back to `config.guild_id`
+    /// when the DB query fails or the guild has not yet been registered in `guilds`.
     pub async fn active_guild_ids(&self) -> Vec<u64> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
 
-        if let Ok(Some(primary)) = db::guilds::get_primary_guild_id(&self.pool).await
-            && self.is_guild_allowed(primary)
-            && seen.insert(primary)
-        {
-            out.push(primary);
-        }
-        if let Some(env_gid) = self.config.guild_id
-            && self.is_guild_allowed(env_gid)
-            && seen.insert(env_gid)
-        {
-            out.push(env_gid);
+        let db_active_res = db::guilds::list_active_guild_ids(&self.pool).await;
+        if let Ok(ref db_ids) = db_active_res {
+            for &raw in db_ids {
+                if self.is_guild_allowed(raw) && seen.insert(raw) {
+                    out.push(raw);
+                }
+            }
         }
         if let Some(handle) = self.discord_handle().await {
             for gid in handle.cache.guilds() {
@@ -716,13 +1005,23 @@ impl AppState {
                 }
             }
         }
-        if let Ok(db_ids) = db::guilds::list_active_guild_ids(&self.pool).await {
-            for raw in db_ids {
-                if self.is_guild_allowed(raw) && seen.insert(raw) {
-                    out.push(raw);
-                }
+
+        if out.is_empty()
+            && let Some(env_gid) = self.config.guild_id
+            && self.is_guild_allowed(env_gid)
+        {
+            let explicitly_inactive = match db_active_res {
+                Ok(_) => matches!(
+                    db::guilds::get_guild(&self.pool, env_gid).await,
+                    Ok(Some(row)) if !row.is_active
+                ),
+                Err(_) => false,
+            };
+            if !explicitly_inactive && seen.insert(env_gid) {
+                out.push(env_gid);
             }
         }
+
         out
     }
 
