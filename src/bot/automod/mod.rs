@@ -1,5 +1,6 @@
 pub mod engine;
 
+use std::cmp::Reverse;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use serenity::{
     Color, CreateAllowedMentions, EditMember, GuildId, Member, Message, Permissions, RoleId,
     Timestamp, UserId,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::bot::moderation::role_guard::top_role_rank;
 use crate::bot::moderation::{
@@ -48,6 +49,96 @@ pub fn cleanup_guild_state(guild_id: u64) {
     if let Some(tracker) = RAID_ALERT_TRACKER.get() {
         tracker.remove(&guild_id);
     }
+}
+
+const DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES: usize = 512;
+
+fn automod_tier_rank(tier: &str) -> u8 {
+    match tier {
+        "enforce" => 3,
+        "soft" => 2,
+        "shadow" => 1,
+        _ => 0,
+    }
+}
+
+fn automod_action_rank(action: &str) -> u8 {
+    match action {
+        "ban" => 4,
+        "kick" => 3,
+        "timeout" => 2,
+        "warn" | "warn_yellow" | "warn_red" => 1,
+        _ => 0,
+    }
+}
+
+/// Select the highest-severity matched automod rule by `(tier, action_severity)`
+/// (`enforce > soft > shadow`, `ban > kick > timeout > warn`), breaking ties by longer timeout
+/// duration and then lowest `rule_id`.
+pub fn select_highest_severity_hit(hits: Vec<RuleMatch>) -> Option<RuleMatch> {
+    hits.into_iter().max_by_key(|h| {
+        let timeout_mins = if h.action == "timeout" {
+            h.action_duration_minutes.unwrap_or(10)
+        } else {
+            0
+        };
+        (
+            automod_tier_rank(&h.tier),
+            automod_action_rank(&h.action),
+            timeout_mins,
+            Reverse(h.rule_id),
+        )
+    })
+}
+
+fn conservative_url_encoded_len(ch: char) -> usize {
+    if ch.is_ascii_alphanumeric() {
+        1
+    } else {
+        ch.len_utf8() * 3
+    }
+}
+
+/// Clamp a Discord `X-Audit-Log-Reason` header value so its URL percent-encoded byte length
+/// never exceeds `max_encoded_bytes` (Discord's hard limit is 512 encoded bytes).
+pub fn clamp_discord_audit_reason(raw: &str, max_encoded_bytes: usize) -> String {
+    if max_encoded_bytes == 0 {
+        return String::new();
+    }
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t') || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim();
+    let total_encoded: usize = trimmed.chars().map(conservative_url_encoded_len).sum();
+    if total_encoded <= max_encoded_bytes {
+        return trimmed.to_string();
+    }
+
+    // Conservative worst-case encoded cost for "..." is 9 bytes (`%2E%2E%2E`).
+    let ellipsis = "...";
+    let ellipsis_encoded = 9usize;
+    let budget = max_encoded_bytes.saturating_sub(ellipsis_encoded);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in trimmed.chars() {
+        let cost = conservative_url_encoded_len(ch);
+        if used + cost > budget {
+            break;
+        }
+        out.push(ch);
+        used += cost;
+    }
+    if max_encoded_bytes >= ellipsis_encoded {
+        out.push_str(ellipsis);
+    }
+    out
 }
 
 fn automod_error_user_message(err: &AutomodError) -> String {
@@ -404,7 +495,7 @@ async fn evaluate_and_enforce_message(
     let mention_count = (msg.mentions.len() as usize)
         + (msg.mention_roles.len() as usize)
         + usize::from(msg.mention_everyone());
-    let hit = {
+    let initial_hits = {
         let eval_ctx = MessageEvalContext {
             raw_content: &msg.content,
             mention_count,
@@ -415,57 +506,77 @@ async fn evaluate_and_enforce_message(
             spam_window_counts: &spam_counter,
         };
         let (_norm, hits) = evaluate_rules(&rules, &eval_ctx);
-        hits.into_iter().next()
+        hits
     };
-    let Some(hit) = hit else {
+    if initial_hits.is_empty() {
         return false;
-    };
+    }
 
-    // On member cache miss, fetch live member state before enforcing so staff / exempt-role
-    // members are never hit by mistake and bot hierarchy is verified accurately.
-    if !snap.member_cached
-        && let Ok(live_member) = guild_id.member(&ctx.http, msg.author.id).await
-    {
+    // On member cache miss, fetch live member state and re-evaluate ALL rules with live roles so
+    // staff / exempt-role members are never hit by mistake and higher-severity non-exempt hits
+    // still enforce. Fail closed on transient REST errors or missing guild cache.
+    let final_hits = if !snap.member_cached {
+        let live_member = match guild_id.member(&ctx.http, msg.author.id).await {
+            Ok(member) => member,
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    user_id = uid,
+                    error = %err,
+                    "Skipping automod enforcement on member cache miss: failed to fetch live member"
+                );
+                return false;
+            }
+        };
         let bot_uid = ctx.cache.current_user().id;
-        let (live_staff, live_roles, live_bot_above) = ctx
-            .cache
-            .guild(guild_id)
-            .map(|g| {
-                let is_staff =
-                    guild_member_is_staff_moderator(&g, &live_member, &state.config, &gcfg);
-                let roles: Vec<u64> = live_member.roles.iter().map(|r| r.get()).collect();
-                let bot_top = g
-                    .members
-                    .get(&bot_uid)
-                    .and_then(|bm| top_role_rank(&g, &bm.roles));
-                let target_top = top_role_rank(&g, &live_member.roles);
-                let bot_above = g.owner_id != live_member.user.id
-                    && match (bot_top, target_top) {
-                        (Some(b), Some(t)) => b > t,
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
-                (is_staff, roles, bot_above)
-            })
-            .unwrap_or_else(|| {
-                let roles: Vec<u64> = live_member.roles.iter().map(|r| r.get()).collect();
-                let has_mod_role = roles
-                    .iter()
-                    .any(|rid| gcfg.flag_moderator_role_ids.contains(rid));
-                (has_mod_role, roles, false)
-            });
+        let Some((live_staff, live_roles, live_bot_above)) = ctx.cache.guild(guild_id).map(|g| {
+            let is_staff = guild_member_is_staff_moderator(&g, &live_member, &state.config, &gcfg);
+            let roles: Vec<u64> = live_member.roles.iter().map(|r| r.get()).collect();
+            let bot_top = g
+                .members
+                .get(&bot_uid)
+                .and_then(|bm| top_role_rank(&g, &bm.roles));
+            let target_top = top_role_rank(&g, &live_member.roles);
+            let bot_above = g.owner_id != live_member.user.id
+                && match (bot_top, target_top) {
+                    (Some(b), Some(t)) => b > t,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+            (is_staff, roles, bot_above)
+        }) else {
+            warn!(
+                guild_id = gid,
+                user_id = uid,
+                "Skipping automod enforcement on member cache miss: guild not cached to verify staff/hierarchy"
+            );
+            return false;
+        };
         if live_staff {
             return false;
         }
-        if let Some(matched_rule) = rules.iter().find(|r| r.id == hit.rule_id) {
-            let exempt_roles = matched_rule.parsed_exempt_roles();
-            if !exempt_roles.is_empty() && live_roles.iter().any(|r| exempt_roles.contains(r)) {
-                return false;
-            }
-        }
         snap.role_ids = live_roles;
         snap.bot_can_act_on_target = live_bot_above;
-    }
+        snap.member_cached = true;
+
+        let eval_ctx = MessageEvalContext {
+            raw_content: &msg.content,
+            mention_count,
+            channel_id: Some(msg.channel_id.get()),
+            parent_channel_id: snap.parent_channel_id,
+            category_id: snap.category_id,
+            role_ids: &snap.role_ids,
+            spam_window_counts: &spam_counter,
+        };
+        let (_norm, reeval_hits) = evaluate_rules(&rules, &eval_ctx);
+        reeval_hits
+    } else {
+        initial_hits
+    };
+
+    let Some(hit) = select_highest_severity_hit(final_hits) else {
+        return false;
+    };
 
     let _ = automod::record_rule_hit(&state.pool, hit.rule_id).await;
     let snippet = truncate_chars(msg.content.trim(), 300);
@@ -496,13 +607,11 @@ async fn evaluate_and_enforce_message(
             false
         }
         "soft" => {
-            let deleted = msg
-                .delete(
-                    &ctx.http,
-                    Some(&format!("Automod (soft): {}", hit.rule_name)),
-                )
-                .await
-                .is_ok();
+            let delete_reason = clamp_discord_audit_reason(
+                &format!("Automod (soft): {}", hit.rule_name),
+                DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
+            );
+            let deleted = msg.delete(&ctx.http, Some(&delete_reason)).await.is_ok();
             let dm_action_text = if deleted {
                 "Message deleted (soft reminder — no formal moderation strike recorded)"
             } else {
@@ -550,13 +659,11 @@ async fn evaluate_and_enforce_message(
             // `enforce` tier: delete message, verify hierarchy & execute Discord action honestly,
             // DM BEFORE kick/ban so Discord does not reject with 50007, and record only the
             // action that actually took effect so escalation weights stay accurate.
-            let deleted = msg
-                .delete(
-                    &ctx.http,
-                    Some(&format!("Automod (enforce): {}", hit.rule_name)),
-                )
-                .await
-                .is_ok();
+            let delete_reason = clamp_discord_audit_reason(
+                &format!("Automod (enforce): {}", hit.rule_name),
+                DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
+            );
+            let deleted = msg.delete(&ctx.http, Some(&delete_reason)).await.is_ok();
             let del_prefix = if deleted {
                 "Message deleted"
             } else {
@@ -568,16 +675,22 @@ async fn evaluate_and_enforce_message(
                 "ban" => "ban",
                 _ => "warn_yellow",
             };
-            let audit_reason = format!(
-                "Automod [{}]{source_tag}: {}",
-                hit.rule_name, hit.matched_detail
+            let audit_reason = clamp_discord_audit_reason(
+                &format!(
+                    "Automod [{}]{source_tag}: {}",
+                    hit.rule_name, hit.matched_detail
+                ),
+                DISCORD_AUDIT_REASON_MAX_ENCODED_BYTES,
             );
             let privacy_url = resolve_dm_privacy_url(state, gid).await;
+
+            let mut case_db_failed = false;
+            let mut pre_removal_dm_mismatch = false;
 
             let (case_id, applied_summary, dm_ok) = if !snap.bot_can_act_on_target
                 && requested_action != "warn_yellow"
             {
-                let cid = db::moderation::record_case(
+                let cid = match db::moderation::record_case(
                     &state.pool,
                     gid,
                     "warn_yellow",
@@ -590,7 +703,14 @@ async fn evaluate_and_enforce_message(
                     None,
                 )
                 .await
-                .ok();
+                {
+                    Ok(id) => Some(id),
+                    Err(err) => {
+                        case_db_failed = true;
+                        error!(guild_id = gid, user_id = uid, error = %err, "Failed to record automod hierarchy-fallback case");
+                        None
+                    }
+                };
                 let summary = format!(
                     "{del_prefix} & formal warning recorded (skipped Discord {requested_action} due to role hierarchy)"
                 );
@@ -651,7 +771,7 @@ async fn evaluate_and_enforce_message(
                                 format!("{del_prefix} & warning logged (timeout API failed)"),
                             )
                         };
-                        let cid = db::moderation::record_case(
+                        let cid = match db::moderation::record_case(
                             &state.pool,
                             gid,
                             actual_action,
@@ -664,7 +784,14 @@ async fn evaluate_and_enforce_message(
                             dur_opt,
                         )
                         .await
-                        .ok();
+                        {
+                            Ok(id) => Some(id),
+                            Err(err) => {
+                                case_db_failed = true;
+                                error!(guild_id = gid, user_id = uid, action = actual_action, error = %err, "Failed to record automod timeout case");
+                                None
+                            }
+                        };
                         let escalation =
                             automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
                                 .await
@@ -684,7 +811,14 @@ async fn evaluate_and_enforce_message(
                         (cid, summary, dm_ok)
                     }
                     "kick" => {
-                        let reserved_cid = db::moderation::reserve_case_id(&state.pool).await.ok();
+                        let reserved_cid = match db::moderation::reserve_case_id(&state.pool).await
+                        {
+                            Ok(id) => Some(id),
+                            Err(err) => {
+                                error!(guild_id = gid, user_id = uid, error = %err, "Failed to reserve case ID for automod kick");
+                                None
+                            }
+                        };
                         let pre_escalation =
                             automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
                                 .await
@@ -713,8 +847,18 @@ async fn evaluate_and_enforce_message(
                                 false
                             }
                         };
+                        if !kicked && dm_ok {
+                            pre_removal_dm_mismatch = true;
+                        }
                         let (actual_action, summary) = if kicked {
                             ("kick", dm_summary)
+                        } else if dm_ok {
+                            (
+                                "warn_yellow",
+                                format!(
+                                    "{del_prefix} & warning logged (Discord kick API failed AFTER pre-removal DM was sent — manual follow-up needed)"
+                                ),
+                            )
                         } else {
                             (
                                 "warn_yellow",
@@ -722,7 +866,7 @@ async fn evaluate_and_enforce_message(
                             )
                         };
                         let cid = match reserved_cid {
-                            Some(id) => db::moderation::record_case_with_id(
+                            Some(id) => match db::moderation::record_case_with_id(
                                 &state.pool,
                                 id,
                                 gid,
@@ -736,8 +880,22 @@ async fn evaluate_and_enforce_message(
                                 None,
                             )
                             .await
-                            .ok(),
-                            None => db::moderation::record_case(
+                            {
+                                Ok(saved_id) => Some(saved_id),
+                                Err(err) => {
+                                    case_db_failed = true;
+                                    error!(
+                                        guild_id = gid,
+                                        user_id = uid,
+                                        reserved_case_id = id,
+                                        action = actual_action,
+                                        error = %err,
+                                        "Failed to persist reserved automod kick case in DB; omitted from #mod-log"
+                                    );
+                                    None
+                                }
+                            },
+                            None => match db::moderation::record_case(
                                 &state.pool,
                                 gid,
                                 actual_action,
@@ -750,12 +908,26 @@ async fn evaluate_and_enforce_message(
                                 None,
                             )
                             .await
-                            .ok(),
+                            {
+                                Ok(saved_id) => Some(saved_id),
+                                Err(err) => {
+                                    case_db_failed = true;
+                                    error!(guild_id = gid, user_id = uid, action = actual_action, error = %err, "Failed to record automod kick case");
+                                    None
+                                }
+                            },
                         };
                         (cid, summary, dm_ok)
                     }
                     "ban" => {
-                        let reserved_cid = db::moderation::reserve_case_id(&state.pool).await.ok();
+                        let reserved_cid = match db::moderation::reserve_case_id(&state.pool).await
+                        {
+                            Ok(id) => Some(id),
+                            Err(err) => {
+                                error!(guild_id = gid, user_id = uid, error = %err, "Failed to reserve case ID for automod ban");
+                                None
+                            }
+                        };
                         let pre_escalation =
                             automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
                                 .await
@@ -801,8 +973,18 @@ async fn evaluate_and_enforce_message(
                                 false
                             }
                         };
+                        if !banned && dm_ok {
+                            pre_removal_dm_mismatch = true;
+                        }
                         let (actual_action, summary) = if banned {
                             ("ban", dm_summary)
+                        } else if dm_ok {
+                            (
+                                "warn_yellow",
+                                format!(
+                                    "{del_prefix} & warning logged (Discord ban API failed AFTER pre-removal DM was sent — manual follow-up needed)"
+                                ),
+                            )
                         } else {
                             (
                                 "warn_yellow",
@@ -810,7 +992,7 @@ async fn evaluate_and_enforce_message(
                             )
                         };
                         let cid = match reserved_cid {
-                            Some(id) => db::moderation::record_case_with_id(
+                            Some(id) => match db::moderation::record_case_with_id(
                                 &state.pool,
                                 id,
                                 gid,
@@ -824,8 +1006,22 @@ async fn evaluate_and_enforce_message(
                                 None,
                             )
                             .await
-                            .ok(),
-                            None => db::moderation::record_case(
+                            {
+                                Ok(saved_id) => Some(saved_id),
+                                Err(err) => {
+                                    case_db_failed = true;
+                                    error!(
+                                        guild_id = gid,
+                                        user_id = uid,
+                                        reserved_case_id = id,
+                                        action = actual_action,
+                                        error = %err,
+                                        "Failed to persist reserved automod ban case in DB; omitted from #mod-log"
+                                    );
+                                    None
+                                }
+                            },
+                            None => match db::moderation::record_case(
                                 &state.pool,
                                 gid,
                                 actual_action,
@@ -838,12 +1034,19 @@ async fn evaluate_and_enforce_message(
                                 None,
                             )
                             .await
-                            .ok(),
+                            {
+                                Ok(saved_id) => Some(saved_id),
+                                Err(err) => {
+                                    case_db_failed = true;
+                                    error!(guild_id = gid, user_id = uid, action = actual_action, error = %err, "Failed to record automod ban case");
+                                    None
+                                }
+                            },
                         };
                         (cid, summary, dm_ok)
                     }
                     _ => {
-                        let cid = db::moderation::record_case(
+                        let cid = match db::moderation::record_case(
                             &state.pool,
                             gid,
                             "warn_yellow",
@@ -856,7 +1059,14 @@ async fn evaluate_and_enforce_message(
                             None,
                         )
                         .await
-                        .ok();
+                        {
+                            Ok(id) => Some(id),
+                            Err(err) => {
+                                case_db_failed = true;
+                                error!(guild_id = gid, user_id = uid, error = %err, "Failed to record automod warning case");
+                                None
+                            }
+                        };
                         let summary = format!("{del_prefix} & formal warning recorded");
                         let escalation =
                             automod::compute_escalation_preview(&state.pool, gid, uid, &hit.track)
@@ -883,6 +1093,13 @@ async fn evaluate_and_enforce_message(
                 .await
                 .ok();
 
+            let dm_notice_label = if pre_removal_dm_mismatch {
+                "Sent (pre-removal notice — Discord action failed!)"
+            } else if dm_ok {
+                "Sent"
+            } else {
+                "DMs closed"
+            };
             let mut card = ModLogCard::new(
                 format!("🚨 Automod Enforced · {}{source_tag}", hit.rule_name),
                 Color::DARK_RED,
@@ -891,9 +1108,11 @@ async fn evaluate_and_enforce_message(
             .field("Channel", format!("<#{}>", msg.channel_id.get()))
             .field("Match", &hit.matched_detail)
             .field("Action", &applied_summary)
-            .field("DM Notice", if dm_ok { "Sent" } else { "DMs closed" });
+            .field("DM Notice", dm_notice_label);
             if let Some(cid) = case_id {
                 card = card.field("Case", format!("#{cid}"));
+            } else if case_db_failed {
+                card = card.field("Case", "⚠️ Failed to save in DB (check server logs)");
             }
             if let Some(ref esc) = escalation {
                 card = card.field(

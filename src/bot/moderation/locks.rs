@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -27,6 +28,7 @@ use super::auth::{member_is_staff_moderator, resolve_live_member};
 use super::channel_ops::{
     UnlockChannelError, unlock_channel_with_handle, unlock_channel_with_token,
 };
+use super::mod_log::{ModLogCard, send_mod_log_v2};
 
 pub const BTN_UNLOCK_CHANNEL_PREFIX: &str = "unlock_channel_";
 
@@ -454,23 +456,32 @@ async fn check_member_unlock_perm(
     }
     let gcfg = state.guild_config(guild_id.get()).await;
     let is_mod = member_is_staff_moderator(cache, guild_id, actor, state, &gcfg);
+    let eval_channel = |guild: &serenity::Guild, ch: &serenity::GuildChannel| {
+        if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
+            return Err("Only text or announcement channels can be unlocked.");
+        }
+        let perms = guild.user_permissions_in(ch, actor);
+        let ok = guild.owner_id == actor.user.id
+            || perms.administrator()
+            || (perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_CHANNELS)
+                && (perms.contains(Permissions::MANAGE_ROLES) || is_mod));
+        if ok {
+            Ok(())
+        } else {
+            Err(
+                "You need Manage Channels and Manage Permissions (or a Moderator role) in that channel.",
+            )
+        }
+    };
+
     let cached_result = cache.guild(guild_id).and_then(|guild| {
         if let Some(ch) = guild.viewable_channels.get(&target_id) {
-            if !matches!(ch.base.kind, ChannelType::Text | ChannelType::News) {
-                return Some(Err("Only text or announcement channels can be unlocked."));
-            }
-            let perms = guild.user_permissions_in(ch, actor);
-            let ok = guild.owner_id == actor.user.id
-                || perms.administrator()
-                || (perms.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_CHANNELS)
-                    && (perms.contains(Permissions::MANAGE_ROLES) || is_mod));
-            return Some(if ok {
-                Ok(())
-            } else {
-                Err("You need Manage Channels and Manage Permissions (or a Moderator role) in that channel.")
-            });
+            return Some(eval_channel(&guild, ch));
         }
-        let th = guild.threads.iter().find(|t| t.id.get() == target_id.get())?;
+        let th = guild
+            .threads
+            .iter()
+            .find(|t| t.id.get() == target_id.get())?;
         let Some(parent) = guild.viewable_channels.get(&th.parent_id) else {
             return Some(Err("Couldn't check permissions on that thread's channel."));
         };
@@ -489,6 +500,10 @@ async fn check_member_unlock_perm(
     }
 
     match http.get_channel(target_id.widen()).await {
+        Ok(serenity::Channel::GuildViewable(ch)) if ch.base.guild_id == guild_id => cache
+            .guild(guild_id)
+            .map(|guild| eval_channel(&guild, &ch))
+            .unwrap_or(Err("Couldn't verify your permissions right now.")),
         Ok(serenity::Channel::GuildThread(th)) if th.base.guild_id == guild_id => cache
             .guild(guild_id)
             .and_then(|guild| {
@@ -696,15 +711,35 @@ pub async fn handle_unlock_channel_button(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AutoUnlockFailureState {
+    consecutive_failures: u32,
+    next_retry_at: tokio::time::Instant,
+    staff_alerted: bool,
+}
+
+/// Exponential backoff schedule for repeated auto-unlock failures (e.g. HTTP 403 missing permissions):
+/// 1m -> 2m -> 4m -> 8m -> 16m -> 32m -> capped at 60m.
+pub(crate) fn compute_auto_unlock_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(6);
+    let secs = 60u64.saturating_mul(1u64 << shift).min(3_600);
+    Duration::from_secs(secs)
+}
+
 /// 60-second background sweeper that automatically unlocks any timed `/lock` channels or threads
 /// once their `unlock_at` timestamp has elapsed.
 pub fn spawn_auto_unlock_task(state: AppState) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(20)) => {}
         }
+
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+
+        let mut failure_backoff: HashMap<(u64, u64), AutoUnlockFailureState> = HashMap::new();
 
         loop {
             let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -713,12 +748,34 @@ pub fn spawn_auto_unlock_task(state: AppState) {
                 if !active_guilds.is_empty() {
                     match db::channel_locks::list_due_auto_unlocks(&state.pool, &now_iso).await {
                         Ok(due) if !due.is_empty() => {
+                            let due_keys: HashSet<(u64, u64)> = due
+                                .iter()
+                                .filter_map(|&(g, c)| {
+                                    Some((from_db_id(g)?.get(), from_db_id(c)?.get()))
+                                })
+                                .collect();
+                            failure_backoff.retain(|k, _| due_keys.contains(k));
+
                             let bot_id = handle.cache.current_user().id.get();
                             for gid in active_guilds {
+                                if state.shutdown.is_cancelled() {
+                                    break;
+                                }
                                 for &(_, cid_raw) in due.iter().filter(|&&(g, _)| g == gid as i64) {
+                                    if state.shutdown.is_cancelled() {
+                                        break;
+                                    }
                                     let Some(cid) = from_db_id(cid_raw) else {
                                         continue;
                                     };
+                                    let key = (gid, cid.get());
+                                    let now = tokio::time::Instant::now();
+                                    if let Some(st) = failure_backoff.get(&key)
+                                        && now < st.next_retry_at
+                                    {
+                                        continue;
+                                    }
+
                                     match unlock_channel_with_handle(
                                         &handle.http,
                                         &handle.cache,
@@ -732,23 +789,74 @@ pub fn spawn_auto_unlock_task(state: AppState) {
                                     )
                                     .await
                                     {
-                                        Ok(()) => info!(
-                                            guild_id = gid,
-                                            channel_id = cid.get(),
-                                            "Auto-unlocked timed channel lock"
-                                        ),
-                                        Err(UnlockChannelError::NotLocked) => {}
-                                        Err(err) => warn!(
-                                            guild_id = gid,
-                                            channel_id = cid.get(),
-                                            error = ?err,
-                                            "Auto-unlock attempt failed; will retry on next tick"
-                                        ),
+                                        Ok(()) => {
+                                            failure_backoff.remove(&key);
+                                            info!(
+                                                guild_id = gid,
+                                                channel_id = cid.get(),
+                                                "Auto-unlocked timed channel lock"
+                                            );
+                                        }
+                                        Err(UnlockChannelError::NotLocked) => {
+                                            failure_backoff.remove(&key);
+                                        }
+                                        Err(err) => {
+                                            let prev = failure_backoff.get(&key).copied();
+                                            let consecutive = prev.map_or(1, |s| {
+                                                s.consecutive_failures.saturating_add(1)
+                                            });
+                                            let backoff = compute_auto_unlock_backoff(consecutive);
+                                            let mut staff_alerted =
+                                                prev.is_some_and(|s| s.staff_alerted);
+                                            warn!(
+                                                guild_id = gid,
+                                                channel_id = cid.get(),
+                                                consecutive_failures = consecutive,
+                                                retry_in_secs = backoff.as_secs(),
+                                                error = ?err,
+                                                "Auto-unlock attempt failed; backing off before retry"
+                                            );
+                                            if matches!(
+                                                err,
+                                                UnlockChannelError::DiscordRestoreFailed
+                                            ) && consecutive >= 3
+                                                && !staff_alerted
+                                            {
+                                                staff_alerted = true;
+                                                let card = ModLogCard::new(
+                                                    "⚠️ Scheduled Auto-Unlock Failed",
+                                                    Color::ORANGE,
+                                                )
+                                                .summary(
+                                                    "Repeated attempts to restore permissions after a timed `/lock` failed (likely missing Manage Roles / Manage Channels / Manage Threads permissions). Please run `/unlock` manually or restore bot permissions.",
+                                                )
+                                                .field("Channel", format!("<#{}>", cid.get()))
+                                                .field("Attempts", consecutive.to_string());
+                                                send_mod_log_v2(
+                                                    &handle.http,
+                                                    &state,
+                                                    GuildId::new(gid),
+                                                    card,
+                                                )
+                                                .await;
+                                            }
+                                            failure_backoff.insert(
+                                                key,
+                                                AutoUnlockFailureState {
+                                                    consecutive_failures: consecutive,
+                                                    next_retry_at: tokio::time::Instant::now()
+                                                        + backoff,
+                                                    staff_alerted,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            failure_backoff.clear();
+                        }
                         Err(err) => {
                             warn!(error = %err, "Failed to query due channel auto-unlocks");
                         }
@@ -765,4 +873,19 @@ pub fn spawn_auto_unlock_task(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_unlock_backoff_grows_exponentially_and_caps_at_one_hour() {
+        assert_eq!(compute_auto_unlock_backoff(1), Duration::from_secs(60));
+        assert_eq!(compute_auto_unlock_backoff(2), Duration::from_secs(120));
+        assert_eq!(compute_auto_unlock_backoff(3), Duration::from_secs(240));
+        assert_eq!(compute_auto_unlock_backoff(6), Duration::from_secs(1920));
+        assert_eq!(compute_auto_unlock_backoff(7), Duration::from_secs(3600));
+        assert_eq!(compute_auto_unlock_backoff(20), Duration::from_secs(3600));
+    }
 }

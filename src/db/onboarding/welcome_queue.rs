@@ -66,6 +66,26 @@ pub async fn enqueue_welcome_item(
                  WHEN welcome_queue_items.status = 'departed' THEN NULL
                  ELSE welcome_queue_items.claimed_at
              END,
+             engaged_by = CASE
+                 WHEN welcome_queue_items.status = 'departed' THEN NULL
+                 ELSE welcome_queue_items.engaged_by
+             END,
+             engaged_at = CASE
+                 WHEN welcome_queue_items.status = 'departed' THEN NULL
+                 ELSE welcome_queue_items.engaged_at
+             END,
+             escalated_by = CASE
+                 WHEN welcome_queue_items.status = 'departed' THEN NULL
+                 ELSE welcome_queue_items.escalated_by
+             END,
+             escalated_at = CASE
+                 WHEN welcome_queue_items.status = 'departed' THEN NULL
+                 ELSE welcome_queue_items.escalated_at
+             END,
+             escalation_reason = CASE
+                 WHEN welcome_queue_items.status = 'departed' THEN NULL
+                 ELSE welcome_queue_items.escalation_reason
+             END,
              falling_off_flagged_at = CASE
                  WHEN welcome_queue_items.status = 'departed' THEN NULL
                  ELSE welcome_queue_items.falling_off_flagged_at
@@ -298,16 +318,46 @@ pub async fn mark_welcome_engaged(
     user_id: u64,
     actor_id: Option<u64>,
 ) -> OnboardingResult<WelcomeQueueItemRow> {
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        "INSERT INTO welcome_queue_items (guild_id, user_id, status, approved_at, updated_at)
+         VALUES ($1, $2, 'pending', utc_now_iso(), utc_now_iso())
+         ON CONFLICT (guild_id, user_id) DO NOTHING",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let current: WelcomeQueueItemRow = sqlx::query_as(
+        "SELECT guild_id, user_id, status, approved_at, claimed_by, claimed_at,
+                engaged_by, engaged_at, escalated_by, escalated_at, escalation_reason,
+                falling_off_flagged_at, notes, updated_at
+         FROM welcome_queue_items
+         WHERE guild_id = $1 AND user_id = $2
+         FOR UPDATE",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if matches!(current.status.as_str(), "graduated" | "departed") {
+        return Err(OnboardingError::Conflict(format!(
+            "Cannot mark a member as engaged whose welcome queue status is '{}'.",
+            current.status
+        )));
+    }
+
     let row: WelcomeQueueItemRow = sqlx::query_as(
-        "INSERT INTO welcome_queue_items
-            (guild_id, user_id, status, approved_at, engaged_by, engaged_at, updated_at)
-         VALUES ($1, $2, 'engaged', utc_now_iso(), $3, utc_now_iso(), utc_now_iso())
-         ON CONFLICT (guild_id, user_id) DO UPDATE SET
-             status = 'engaged',
-             engaged_by = COALESCE($3, welcome_queue_items.engaged_by),
+        "UPDATE welcome_queue_items
+         SET status = 'engaged',
+             engaged_by = COALESCE($3, engaged_by),
              engaged_at = utc_now_iso(),
              falling_off_flagged_at = NULL,
              updated_at = utc_now_iso()
+         WHERE guild_id = $1 AND user_id = $2
          RETURNING guild_id, user_id, status, approved_at, claimed_by, claimed_at,
                    engaged_by, engaged_at, escalated_by, escalated_at, escalation_reason,
                    falling_off_flagged_at, notes, updated_at",
@@ -315,8 +365,10 @@ pub async fn mark_welcome_engaged(
     .bind(guild_id as i64)
     .bind(user_id as i64)
     .bind(actor_id.map(|v| v as i64))
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+
+    tx.commit().await?;
     Ok(row)
 }
 
@@ -360,16 +412,46 @@ pub async fn escalate_welcome_item(
         ));
     }
 
+    let mut tx = pool.begin().await?;
+
+    sqlx::query(
+        "INSERT INTO welcome_queue_items (guild_id, user_id, status, approved_at, updated_at)
+         VALUES ($1, $2, 'pending', utc_now_iso(), utc_now_iso())
+         ON CONFLICT (guild_id, user_id) DO NOTHING",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .execute(&mut *tx)
+    .await?;
+
+    let current: WelcomeQueueItemRow = sqlx::query_as(
+        "SELECT guild_id, user_id, status, approved_at, claimed_by, claimed_at,
+                engaged_by, engaged_at, escalated_by, escalated_at, escalation_reason,
+                falling_off_flagged_at, notes, updated_at
+         FROM welcome_queue_items
+         WHERE guild_id = $1 AND user_id = $2
+         FOR UPDATE",
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if matches!(current.status.as_str(), "graduated" | "departed") {
+        return Err(OnboardingError::Conflict(format!(
+            "Cannot escalate a member whose welcome queue status is '{}'.",
+            current.status
+        )));
+    }
+
     let row: WelcomeQueueItemRow = sqlx::query_as(
-        "INSERT INTO welcome_queue_items
-            (guild_id, user_id, status, approved_at, escalated_by, escalated_at, escalation_reason, updated_at)
-         VALUES ($1, $2, 'escalated', utc_now_iso(), $3, utc_now_iso(), $4, utc_now_iso())
-         ON CONFLICT (guild_id, user_id) DO UPDATE SET
-             status = 'escalated',
+        "UPDATE welcome_queue_items
+         SET status = 'escalated',
              escalated_by = $3,
              escalated_at = utc_now_iso(),
              escalation_reason = $4,
              updated_at = utc_now_iso()
+         WHERE guild_id = $1 AND user_id = $2
          RETURNING guild_id, user_id, status, approved_at, claimed_by, claimed_at,
                    engaged_by, engaged_at, escalated_by, escalated_at, escalation_reason,
                    falling_off_flagged_at, notes, updated_at",
@@ -378,8 +460,10 @@ pub async fn escalate_welcome_item(
     .bind(user_id as i64)
     .bind(actor_id.map(|v| v as i64))
     .bind(cleaned)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+
+    tx.commit().await?;
     Ok(row)
 }
 

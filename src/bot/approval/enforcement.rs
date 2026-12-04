@@ -25,13 +25,17 @@ const JOB_ENFORCE_PRONOUNS: &str = "enforce_pronouns";
 /// live `DiscordHandle` on each tick so gateway reconnects never use a stale cache.
 pub fn spawn_enforce_pronouns_task(state: AppState) {
     tokio::spawn(async move {
-        // Check every 10 minutes whether the hourly run is due (and catch up shortly after boot).
-        let mut interval = tokio::time::interval(Duration::from_secs(600));
         // Brief initial delay so guild member chunking completes first.
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(45)) => {}
         }
+
+        // Check every 10 minutes whether the hourly run is due (created AFTER startup sleep so
+        // the immediate t=0 tick never causes a startup double-sweep).
+        let mut interval = tokio::time::interval(Duration::from_secs(600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
 
         loop {
             if let Some(handle) = state.discord_handle().await {
@@ -174,18 +178,88 @@ async fn run_pronoun_enforcement_once(
         .unwrap_or_else(|| "the waiting room".to_string());
 
     // Sweep 2: Revert approved members whose nickname no longer includes pronouns.
-    for (user_id, display_name, has_nit) in sweep.revert_targets {
+    for (user_id, cached_display_name, _cached_has_nit) in sweep.revert_targets {
         if state.shutdown.is_cancelled() {
             return false;
         }
-        if let Err(err) = http
-            .add_member_role(
-                guild_id,
-                user_id,
-                unapproved_role,
-                Some("Pronoun policy enforcement."),
-            )
-            .await
+        if state.approvals_in_flight.contains(&(gid, user_id.get()))
+            || state.onboarding_in_flight.contains(&(gid, user_id.get()))
+        {
+            continue;
+        }
+
+        // REST-verify live member state before reverting so stale cache snapshots never revert
+        // someone who just added pronouns, was promoted, or already left the server.
+        let live_member = match guild_id.member(http, user_id).await {
+            Ok(m) => m,
+            Err(serenity::Error::Http(http_err))
+                if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+            {
+                continue;
+            }
+            Err(err) => {
+                warn!(
+                    guild_id = gid,
+                    user = %cached_display_name,
+                    error = %err,
+                    "Skipping pronoun revert: failed to REST-verify live member state"
+                );
+                continue;
+            }
+        };
+
+        if live_member.user.bot()
+            || live_member.pending()
+            || !live_member.roles.contains(&member_role)
+        {
+            continue;
+        }
+
+        let still_below_bot = cache.guild(guild_id).is_some_and(|guild| {
+            if live_member.user.id == guild.owner_id {
+                return false;
+            }
+            let role_positions: HashMap<RoleId, i16> =
+                guild.roles.iter().map(|r| (r.id, r.position)).collect();
+            let bot_is_owner = bot_user_id == guild.owner_id;
+            let bot_top_rank = guild
+                .members
+                .get(&bot_user_id)
+                .and_then(|bot_m| member_top_role_rank(&bot_m.roles, &role_positions));
+            let live_rank = member_top_role_rank(&live_member.roles, &role_positions);
+            !is_member_at_or_above_bot(live_rank, bot_top_rank, bot_is_owner)
+        });
+        if !still_below_bot {
+            continue;
+        }
+
+        let live_effective_name = live_member
+            .nick
+            .as_deref()
+            .or(live_member.user.global_name.as_deref());
+        if live_effective_name.is_some_and(|n| matches_pronoun_policy(n, &re)) {
+            continue;
+        }
+
+        if state.approvals_in_flight.contains(&(gid, user_id.get()))
+            || state.onboarding_in_flight.contains(&(gid, user_id.get()))
+        {
+            continue;
+        }
+
+        let display_name = live_member.display_name().to_string();
+        let has_nit = new_in_town_role.is_some_and(|nit| live_member.roles.contains(&nit));
+        let already_had_unapproved = live_member.roles.contains(&unapproved_role);
+
+        if !already_had_unapproved
+            && let Err(err) = http
+                .add_member_role(
+                    guild_id,
+                    user_id,
+                    unapproved_role,
+                    Some("Pronoun policy enforcement."),
+                )
+                .await
         {
             warn!(user = %display_name, error = %err, "Skipping pronoun revert (could not assign unapproved role)");
             continue;
@@ -200,7 +274,24 @@ async fn run_pronoun_enforcement_once(
             )
             .await
         {
-            warn!(user = %display_name, error = %err, "Failed to remove member role during pronoun revert");
+            warn!(user = %display_name, error = %err, "Failed to remove member role during pronoun revert; rolling back unapproved role");
+            if !already_had_unapproved
+                && let Err(rb_err) = http
+                    .remove_member_role(
+                        guild_id,
+                        user_id,
+                        unapproved_role,
+                        Some("Rollback pronoun revert after member role removal failed."),
+                    )
+                    .await
+            {
+                warn!(
+                    guild_id = gid,
+                    user = %display_name,
+                    error = %rb_err,
+                    "Failed to roll back unapproved role after member role removal failure"
+                );
+            }
             continue;
         }
 

@@ -340,6 +340,7 @@ pub fn build_mine_card<'a>(
     total: i64,
 ) -> Vec<CreateComponent<'a>> {
     let total_pages = ((total + LIST_PAGE_SIZE - 1) / LIST_PAGE_SIZE).max(1);
+    let page = page.clamp(1, total_pages);
     let mut children = vec![
         text("## 🗂️ My Ask a Mod Questions"),
         text(format!(
@@ -380,9 +381,9 @@ pub fn build_mine_card<'a>(
 
     if total_pages > 1 {
         children.push(pagination_row(
-            format!("{MINE_PAGE_PREFIX}{}", page.saturating_sub(1).max(1)),
+            format!("{MINE_PAGE_PREFIX}prev:{}", page.saturating_sub(1).max(1)),
             format!("modq:mine:ind:{page}"),
-            format!("{MINE_PAGE_PREFIX}{}", (page + 1).min(total_pages)),
+            format!("{MINE_PAGE_PREFIX}next:{}", (page + 1).min(total_pages)),
             page,
             total_pages,
         ));

@@ -449,10 +449,26 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             Ok(Some(row)) => {
                 let next = !row.show_author_name;
                 match suggestions::set_author_visibility(&state.pool, gid, sid, uid, next).await {
-                    Ok(_) => {
-                        sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid)
-                            .await;
-                        if next {
+                    Ok(updated) => {
+                        let has_board_post = updated.board_channel_id.is_some()
+                            && updated.board_message_id.is_some();
+                        let (_, board_synced) = sync_suggestion_board_post_with_status(
+                            &ctx.http,
+                            Some(&ctx.cache),
+                            state,
+                            gid,
+                            sid,
+                        )
+                        .await;
+                        if has_board_post && !board_synced {
+                            if next {
+                                "Saved your preference to show your name, but I couldn't update the public board post right now. Please try again in a moment or let staff know."
+                                    .to_string()
+                            } else {
+                                "Saved your preference to hide your name, but I couldn't update the public board post right now — your name may still appear on the board until it refreshes. Try again or let staff know."
+                                    .to_string()
+                            }
+                        } else if next {
                             "Your server name is now shown on this suggestion.".to_string()
                         } else {
                             "This suggestion is now anonymous publicly.".to_string()
@@ -551,19 +567,21 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         return;
     }
 
-    // ── Browse: Pagination (`sug:browse:page:<status>:<sort>:<page>`) ───────
+    // ── Browse: Pagination (`sug:browse:page:<status>:<sort>:<prev|next>:<page>` or legacy `...:<page>`)
     if let Some(rest) = cid.strip_prefix(BROWSE_PAGE_PREFIX) {
         let parts: Vec<&str> = rest.split(':').collect();
-        if parts.len() != 3 {
-            return;
-        }
-        let status_sel = if suggestions::is_public_status(parts[0]) {
-            parts[0]
+        let (status_raw, sort_raw, page_raw) = match parts.as_slice() {
+            [st, srt, pg] => (*st, *srt, *pg),
+            [st, srt, "prev" | "next", pg] | [st, srt, pg, "prev" | "next"] => (*st, *srt, *pg),
+            _ => return,
+        };
+        let status_sel = if suggestions::is_public_status(status_raw) {
+            status_raw
         } else {
             "all"
         };
-        let sort = SuggestionSort::from_str_opt(Some(parts[1]));
-        let page = parts[2].parse::<i64>().unwrap_or(1).clamp(1, 10_000);
+        let sort = SuggestionSort::from_str_opt(Some(sort_raw));
+        let page = page_raw.parse::<i64>().unwrap_or(1).clamp(1, 10_000);
         let offset = page.saturating_sub(1).saturating_mul(LIST_PAGE_SIZE);
         let _ = comp.defer(&ctx.http).await;
         let (items, total) = suggestions::list_suggestions(
@@ -589,9 +607,15 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         return;
     }
 
-    // ── Mine: Pagination (`sug:mine:page:<page>`) ───────────────────────────
+    // ── Mine: Pagination (`sug:mine:page:<prev|next>:<page>` or legacy `sug:mine:page:<page>`)
     if let Some(raw_page) = cid.strip_prefix(MINE_PAGE_PREFIX) {
-        let page = raw_page.parse::<i64>().unwrap_or(1).clamp(1, 10_000);
+        let page_str = raw_page
+            .strip_prefix("prev:")
+            .or_else(|| raw_page.strip_prefix("next:"))
+            .or_else(|| raw_page.strip_suffix(":prev"))
+            .or_else(|| raw_page.strip_suffix(":next"))
+            .unwrap_or(raw_page);
+        let page = page_str.parse::<i64>().unwrap_or(1).clamp(1, 10_000);
         let offset = page.saturating_sub(1).saturating_mul(LIST_PAGE_SIZE);
         let _ = comp.defer(&ctx.http).await;
         let cfg = suggestions::get_settings(&state.pool, gid)
@@ -635,10 +659,28 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
             Ok(Some(row)) => {
                 let next = !row.show_author_name;
                 match suggestions::set_author_visibility(&state.pool, gid, sid, uid, next).await {
-                    Ok(_) => {
-                        sync_suggestion_board_post(&ctx.http, Some(&ctx.cache), state, gid, sid)
-                            .await;
-                        if next {
+                    Ok(updated) => {
+                        let has_board_post = updated.board_channel_id.is_some()
+                            && updated.board_message_id.is_some();
+                        let (_, board_synced) = sync_suggestion_board_post_with_status(
+                            &ctx.http,
+                            Some(&ctx.cache),
+                            state,
+                            gid,
+                            sid,
+                        )
+                        .await;
+                        if has_board_post && !board_synced {
+                            if next {
+                                format!(
+                                    "Saved preference to show your name on Suggestion #{sid}, but I couldn't update the public board post right now."
+                                )
+                            } else {
+                                format!(
+                                    "Saved preference to hide your name on Suggestion #{sid}, but I couldn't update the public board post right now — your name may still appear on the board until it refreshes."
+                                )
+                            }
+                        } else if next {
                             format!("Suggestion #{sid} now shows your server name.")
                         } else {
                             format!("Suggestion #{sid} is now anonymous publicly.")

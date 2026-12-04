@@ -186,9 +186,15 @@ async fn handle_component(ctx: &serenity::Context, comp: &ComponentInteraction, 
         return;
     }
 
-    // ── Mine: Pagination (`modq:mine:page:<page>`) ──────────────────────────
+    // ── Mine: Pagination (`modq:mine:page:<prev|next>:<page>` or legacy `modq:mine:page:<page>`) ──
     if let Some(raw_page) = cid.strip_prefix(MINE_PAGE_PREFIX) {
-        let page = raw_page.parse::<i64>().unwrap_or(1).clamp(1, 10_000);
+        let page_str = raw_page
+            .strip_prefix("prev:")
+            .or_else(|| raw_page.strip_prefix("next:"))
+            .or_else(|| raw_page.strip_suffix(":prev"))
+            .or_else(|| raw_page.strip_suffix(":next"))
+            .unwrap_or(raw_page);
+        let page = page_str.parse::<i64>().unwrap_or(1).clamp(1, 10_000);
         let offset = page.saturating_sub(1).saturating_mul(LIST_PAGE_SIZE);
         let _ = comp.defer(&ctx.http).await;
         let (items, total) = ask_mod::list_inquiries(

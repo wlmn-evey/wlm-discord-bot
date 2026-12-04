@@ -989,6 +989,22 @@ async fn handle_event(
     Ok(())
 }
 
+/// Pure guild-resolution guard matching Automod's partial `MESSAGE_UPDATE` cache lookup so
+/// edited messages in confidential `/ask-a-mod` private threads never slip past into Automod.
+pub fn resolve_ask_mod_thread_guild_id_from_parts(
+    msg_guild_id: Option<u64>,
+    is_edit: bool,
+    cached_thread_guild_id: Option<u64>,
+    is_allowed: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    match msg_guild_id {
+        Some(gid) if is_allowed(gid) => Some(gid),
+        Some(_) => None,
+        None if !is_edit => None,
+        None => cached_thread_guild_id.filter(|&gid| is_allowed(gid)),
+    }
+}
+
 /// Returns `true` when `msg` was posted inside a tracked `/ask-a-mod` private thread,
 /// skipping DMs and regular top-level guild channels via cache with zero DB queries.
 async fn is_ask_mod_private_thread(
@@ -997,15 +1013,27 @@ async fn is_ask_mod_private_thread(
     msg: &serenity::Message,
     is_edit: bool,
 ) -> bool {
-    if !is_edit && msg.guild_id.is_none() {
-        return false;
-    }
-    let Some(gid) = msg.guild_id.map(|g| g.get()) else {
+    let cached_thread_guild_id = if is_edit && msg.guild_id.is_none() {
+        ctx.cache.guilds().into_iter().find_map(|gid| {
+            let raw = gid.get();
+            (state.is_guild_allowed(raw)
+                && ctx
+                    .cache
+                    .guild(gid)
+                    .is_some_and(|g| g.threads.iter().any(|t| t.id.get() == msg.channel_id.get())))
+            .then_some(raw)
+        })
+    } else {
+        None
+    };
+    let Some(gid) = resolve_ask_mod_thread_guild_id_from_parts(
+        msg.guild_id.map(|g| g.get()),
+        is_edit,
+        cached_thread_guild_id,
+        |raw| state.is_guild_allowed(raw),
+    ) else {
         return false;
     };
-    if !state.is_guild_allowed(gid) {
-        return false;
-    }
     if let Some(guild) = ctx.cache.guild(serenity::GuildId::new(gid))
         && guild
             .viewable_channels

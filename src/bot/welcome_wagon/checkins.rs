@@ -3,24 +3,112 @@ use std::time::Duration;
 use chrono::Utc;
 use poise::serenity_prelude as serenity;
 use serenity::{
-    ButtonStyle, ChannelId, Color, CreateAllowedMentions, CreateButton, CreateComponent, GuildId,
-    Interaction, RoleId, UserId,
+    ButtonStyle, ChannelId, Color, CreateAllowedMentions, CreateButton, CreateComponent,
+    EditInteractionResponse, GuildId, Interaction, MessageFlags, RoleId, UserId,
 };
 use tracing::{info, warn};
 
 use crate::bot::moderation::{ModLogCard, send_mod_log_v2};
 use crate::bot::ui::{
-    button_row, container, divider, safe_v2_text, text, unicode_emoji, update_v2_component,
+    button_row, container, divider, safe_v2_text, send_text_followup, text, unicode_emoji,
     v2_channel_message,
 };
 use crate::db;
-use crate::db::onboarding::{checkins, welcome_queue};
+use crate::db::onboarding::{OnboardingError, checkins, welcome_queue};
 use crate::serde_snowflake::{format_discord_timestamp, from_db_id, truncate_chars};
 use crate::state::AppState;
 
 pub const JOB_CHECKIN_DMS: &str = "onboarding_checkin_dms";
 pub const JOB_FALLING_OFF: &str = "falling_off_detection";
 pub const CHECKIN_CUSTOM_ID_PREFIX: &str = "checkin:";
+const STALE_CLAIM_MINUTES: i64 = 15;
+const MAX_TRANSIENT_RETRIES: u8 = 5;
+const TRANSIENT_RETRY_DELAY_MINUTES: i64 = 10;
+
+/// Classification of Discord API errors during check-in DM delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckinErrorDisposition {
+    /// Discord error `50007` (Cannot send messages to this user — DMs disabled or blocked).
+    DmClosed,
+    /// Transient error (HTTP 429 rate limit, 5xx server error, or transport/network blip) — retry.
+    RetryTransient,
+    /// Non-retryable 4xx failure (e.g., invalid user, bad payload).
+    PermanentFailure,
+}
+
+/// Pure classifier mapping HTTP status + optional Discord JSON error code to retry disposition.
+pub fn classify_checkin_http_error(
+    status: serenity::http::StatusCode,
+    discord_code: Option<i64>,
+) -> CheckinErrorDisposition {
+    if discord_code == Some(50007) {
+        return CheckinErrorDisposition::DmClosed;
+    }
+    if status == serenity::http::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return CheckinErrorDisposition::RetryTransient;
+    }
+    CheckinErrorDisposition::PermanentFailure
+}
+
+/// Inspect a Serenity error structurally to distinguish Discord code `50007` (`dm_closed`),
+/// transient 429/5xx/network errors (retryable), and permanent 4xx failures.
+pub fn classify_checkin_discord_error(err: &serenity::Error) -> CheckinErrorDisposition {
+    match err {
+        serenity::Error::Http(serenity::HttpError::UnsuccessfulRequest(resp)) => {
+            classify_checkin_http_error(resp.status_code, Some(resp.error.code.0 as i64))
+        }
+        serenity::Error::Http(_) => CheckinErrorDisposition::RetryTransient,
+        _ => CheckinErrorDisposition::PermanentFailure,
+    }
+}
+
+fn parse_checkin_retry_count(error_detail: Option<&str>) -> u8 {
+    let Some(raw) = error_detail else {
+        return 0;
+    };
+    let Some(rest) = raw.strip_prefix("[retry ") else {
+        return 0;
+    };
+    let Some((num_str, _)) = rest.split_once('/') else {
+        return 0;
+    };
+    num_str.parse::<u8>().unwrap_or(0)
+}
+
+async fn handle_transient_or_terminal_checkin_error(
+    pool: &sqlx::PgPool,
+    row: &checkins::CheckinDmRow,
+    err: &serenity::Error,
+) {
+    let detail = truncate_chars(&err.to_string(), 300);
+    match classify_checkin_discord_error(err) {
+        CheckinErrorDisposition::DmClosed => {
+            let _ = checkins::mark_checkin_terminal(pool, row.id, "dm_closed", Some(&detail)).await;
+        }
+        CheckinErrorDisposition::RetryTransient => {
+            let next_attempt = parse_checkin_retry_count(row.error_detail.as_deref()) + 1;
+            if next_attempt <= MAX_TRANSIENT_RETRIES {
+                let retry_at = (Utc::now()
+                    + chrono::Duration::minutes(TRANSIENT_RETRY_DELAY_MINUTES))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
+                let tagged = truncate_chars(
+                    &format!("[retry {next_attempt}/{MAX_TRANSIENT_RETRIES}] {detail}"),
+                    380,
+                );
+                let _ = checkins::release_checkin_for_retry(pool, row.id, &retry_at, Some(&tagged))
+                    .await;
+            } else {
+                let tagged = truncate_chars(&format!("[retries exhausted] {detail}"), 380);
+                let _ =
+                    checkins::mark_checkin_terminal(pool, row.id, "failed", Some(&tagged)).await;
+            }
+        }
+        CheckinErrorDisposition::PermanentFailure => {
+            let _ = checkins::mark_checkin_terminal(pool, row.id, "failed", Some(&detail)).await;
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct FallingOffSweepResult {
@@ -131,7 +219,7 @@ pub fn spawn_checkin_dm_task(state: AppState) {
         }
 
         let mut interval = tokio::time::interval(Duration::from_secs(300));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
 
         loop {
@@ -140,6 +228,29 @@ pub fn spawn_checkin_dm_task(state: AppState) {
                     if state.shutdown.is_cancelled() {
                         break;
                     }
+                    let stale_before = (Utc::now()
+                        - chrono::Duration::minutes(STALE_CLAIM_MINUTES))
+                    .format("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
+                    match checkins::reap_stale_claimed_checkins(&state.pool, gid, &stale_before)
+                        .await
+                    {
+                        Ok(reaped) if reaped > 0 => {
+                            warn!(
+                                guild_id = gid,
+                                reaped, "Reaped stale claimed onboarding check-in DM rows"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                guild_id = gid,
+                                error = %err,
+                                "Failed reaping stale claimed check-in DM rows"
+                            );
+                        }
+                        _ => {}
+                    }
+
                     let Ok(settings) = checkins::get_settings(&state.pool, gid).await else {
                         continue;
                     };
@@ -169,6 +280,9 @@ pub fn spawn_checkin_dm_task(state: AppState) {
                         .unwrap_or_else(|| "the server".to_string());
 
                     for row in due {
+                        if state.shutdown.is_cancelled() {
+                            break;
+                        }
                         let Some(uid) = from_db_id(row.user_id).map(|nz| nz.get()) else {
                             let _ = checkins::mark_checkin_terminal(
                                 &state.pool,
@@ -239,13 +353,8 @@ pub fn spawn_checkin_dm_task(state: AppState) {
                                 continue;
                             }
                             Err(err) => {
-                                let _ = checkins::mark_checkin_terminal(
-                                    &state.pool,
-                                    row.id,
-                                    "failed",
-                                    Some(&truncate_chars(&err.to_string(), 300)),
-                                )
-                                .await;
+                                handle_transient_or_terminal_checkin_error(&state.pool, &row, &err)
+                                    .await;
                                 continue;
                             }
                         };
@@ -260,6 +369,27 @@ pub fn spawn_checkin_dm_task(state: AppState) {
                                 row.id,
                                 "cancelled",
                                 Some("Member currently unapproved"),
+                            )
+                            .await;
+                            continue;
+                        }
+
+                        if gcfg.welcome_wagon_enabled
+                            && let Some(nit_rid) = gcfg.welcome_new_in_town_role_id
+                            && !member.roles.contains(&RoleId::new(nit_rid))
+                        {
+                            let _ = checkins::mark_checkin_terminal(
+                                &state.pool,
+                                row.id,
+                                "cancelled",
+                                Some("Member no longer holds New In Town role"),
+                            )
+                            .await;
+                            let _ = checkins::cancel_pending_checkins_for_user(
+                                &state.pool,
+                                gid,
+                                uid,
+                                "cancelled",
                             )
                             .await;
                             continue;
@@ -294,23 +424,15 @@ pub fn spawn_checkin_dm_task(state: AppState) {
                                 let _ = checkins::mark_checkin_sent(&state.pool, row.id).await;
                             }
                             Err(err) => {
-                                let detail = err.to_string();
-                                // Discord code 50007 = Cannot send messages to this user (DMs closed).
-                                let is_dm_closed = detail.contains("50007")
-                                    || detail.contains("Cannot send messages to this user");
-                                let status = if is_dm_closed { "dm_closed" } else { "failed" };
-                                let _ = checkins::mark_checkin_terminal(
-                                    &state.pool,
-                                    row.id,
-                                    status,
-                                    Some(&truncate_chars(&detail, 300)),
-                                )
-                                .await;
+                                handle_transient_or_terminal_checkin_error(&state.pool, &row, &err)
+                                    .await;
                             }
                         }
                     }
 
-                    let _ = db::jobs::record_run(&state.pool, gid, JOB_CHECKIN_DMS).await;
+                    if !state.shutdown.is_cancelled() {
+                        let _ = db::jobs::record_run(&state.pool, gid, JOB_CHECKIN_DMS).await;
+                    }
                 }
             }
 
@@ -334,7 +456,7 @@ pub fn spawn_falling_off_task(state: AppState) {
         }
 
         let mut interval = tokio::time::interval(Duration::from_secs(1800));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
 
         loop {
@@ -414,6 +536,9 @@ pub async fn run_falling_off_sweep_once(
     let gid = GuildId::new(guild_id);
 
     for cand in candidates {
+        if state.shutdown.is_cancelled() {
+            return Err("Shutdown requested during falling-off sweep".into());
+        }
         let Some(uid) = from_db_id(cand.user_id).map(|nz| nz.get()) else {
             continue;
         };
@@ -520,6 +645,21 @@ pub async fn run_falling_off_sweep_once(
     })
 }
 
+fn existing_response_note(response: Option<&str>) -> &'static str {
+    match response {
+        Some("doing_great") => {
+            "✅ **Response already recorded!** Enjoy exploring at your own pace — we're glad you're here."
+        }
+        Some("need_help") => {
+            "💬 **We've already let the Welcome Wagon hosts know you'd like a hand!** You can also run `/ask-a-mod open` in the server anytime to talk privately with moderators."
+        }
+        Some("paused") => {
+            "🔕 **Check-in DMs are already paused.** You can re-enable them anytime via `/privacy opt-in`."
+        }
+        _ => "✅ **Your check-in response has already been recorded.**",
+    }
+}
+
 /// Global persistent dispatcher for `checkin:*` DM buttons (`ok`, `help`, `pause`).
 pub async fn handle_checkin_interaction(
     ctx: &serenity::Context,
@@ -546,13 +686,16 @@ pub async fn handle_checkin_interaction(
         return true;
     }
 
+    // Defer immediately BEFORE any DB/REST work so Discord never times out after 3 seconds.
+    if comp.defer(&ctx.http).await.is_err() {
+        return true;
+    }
+
     let uid = comp.user.id.get();
     let Ok(Some(row)) = checkins::get_checkin_by_id(&state.pool, gid, checkin_id).await else {
-        let _ = comp.defer(&ctx.http).await;
         return true;
     };
     if row.user_id != uid as i64 {
-        let _ = comp.defer(&ctx.http).await;
         return true;
     }
 
@@ -568,76 +711,202 @@ pub async fn handle_checkin_interaction(
     let original_body = settings.render_template(row.step_index, &guild_name);
 
     let response_note = match action {
-        "ok" => {
-            let _ =
-                checkins::record_checkin_response(&state.pool, gid, checkin_id, uid, "doing_great")
-                    .await;
-            let _ = welcome_queue::mark_welcome_engaged(&state.pool, gid, uid, None).await;
-            "✅ **So glad to hear it!** Enjoy exploring at your own pace — we're glad you're here."
-        }
-        "help" => {
-            let _ =
-                checkins::record_checkin_response(&state.pool, gid, checkin_id, uid, "need_help")
-                    .await;
-            let gcfg = state.guild_config(gid).await;
-            let _ = welcome_queue::escalate_welcome_item(
-                &state.pool,
-                gid,
-                uid,
-                None,
-                &format!("Member requested help via Check-In DM #{}", row.step_index),
-            )
-            .await;
-
-            // Notify Welcome Wagon report channel (or mod-log fallback) gently.
-            let notify_ch = gcfg
-                .welcome_wagon_report_channel_id
-                .or(gcfg.flag_alert_channel_id)
-                .or(gcfg.mod_log_channel_id)
-                .and_then(std::num::NonZeroU64::new)
-                .map(|nz| ChannelId::new(nz.get()))
-                .filter(|ch| crate::bot::channel_belongs_to_guild(&ctx.cache, gid, ch.get()));
-            if let Some(ch) = notify_ch {
-                let alert = vec![container(
-                    Color::from_rgb(37, 88, 133),
-                    vec![
-                        text("### 💬 Newcomer Asked for a Hand"),
-                        text(format!(
-                            "<@{uid}> clicked **\"I'd love some help\"** on Check-In DM #{}. Claim them in the **Welcome Queue** and say hello!",
-                            row.step_index
-                        )),
-                    ],
-                )];
-                let _ = ch
-                    .widen()
-                    .send_message(
-                        &ctx.http,
-                        v2_channel_message(alert, CreateAllowedMentions::new()),
+        "ok" | "help" => {
+            // Verify live active guild membership before mutating Welcome Queue or alerting staff.
+            match guild_id.member(&ctx.http, comp.user.id).await {
+                Ok(_) => {}
+                Err(serenity::Error::Http(http_err))
+                    if http_err.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+                {
+                    let _ = welcome_queue::mark_welcome_departed(&state.pool, gid, uid).await;
+                    let _ = checkins::cancel_pending_checkins_for_user(
+                        &state.pool,
+                        gid,
+                        uid,
+                        "cancelled",
                     )
                     .await;
+                    let updated = build_checkin_dm_card(
+                        gid,
+                        &guild_name,
+                        checkin_id,
+                        row.step_index,
+                        &original_body,
+                        Some(
+                            "ℹ️ It looks like you're no longer a member of this server, so no check-in update was needed.",
+                        ),
+                    );
+                    let _ = comp
+                        .edit_response(
+                            &ctx.http,
+                            EditInteractionResponse::new()
+                                .flags(MessageFlags::IS_COMPONENTS_V2)
+                                .components(updated)
+                                .allowed_mentions(CreateAllowedMentions::new()),
+                        )
+                        .await;
+                    return true;
+                }
+                Err(err) => {
+                    warn!(
+                        guild_id = gid,
+                        user_id = uid,
+                        error = %err,
+                        "Transient error verifying guild membership during check-in interaction"
+                    );
+                    let _ = send_text_followup(
+                        &ctx.http,
+                        &comp.token,
+                        "Couldn't verify your server membership right now. Please tap that button again in a moment.",
+                        CreateAllowedMentions::new(),
+                        true,
+                    )
+                    .await;
+                    return true;
+                }
             }
-            "💬 **Got it!** We've let the Welcome Wagon hosts know you'd appreciate a hand. You can also run `/ask-a-mod open` in the server anytime to talk privately with moderators."
+
+            let resp_key = if action == "ok" {
+                "doing_great"
+            } else {
+                "need_help"
+            };
+            match checkins::record_checkin_response(&state.pool, gid, checkin_id, uid, resp_key)
+                .await
+            {
+                Ok(Some(_)) => {
+                    if action == "ok" {
+                        let _ =
+                            welcome_queue::mark_welcome_engaged(&state.pool, gid, uid, None).await;
+                        "✅ **So glad to hear it!** Enjoy exploring at your own pace — we're glad you're here."
+                    } else {
+                        match welcome_queue::escalate_welcome_item(
+                            &state.pool,
+                            gid,
+                            uid,
+                            None,
+                            &format!("Member requested help via Check-In DM #{}", row.step_index),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                let gcfg = state.guild_config(gid).await;
+                                // Notify Welcome Wagon report channel (or mod-log fallback) gently.
+                                let notify_ch = gcfg
+                                    .welcome_wagon_report_channel_id
+                                    .or(gcfg.flag_alert_channel_id)
+                                    .or(gcfg.mod_log_channel_id)
+                                    .and_then(std::num::NonZeroU64::new)
+                                    .map(|nz| ChannelId::new(nz.get()))
+                                    .filter(|ch| {
+                                        crate::bot::channel_belongs_to_guild(
+                                            &ctx.cache,
+                                            gid,
+                                            ch.get(),
+                                        )
+                                    });
+                                if let Some(ch) = notify_ch {
+                                    let alert = vec![container(
+                                        Color::from_rgb(37, 88, 133),
+                                        vec![
+                                            text("### 💬 Newcomer Asked for a Hand"),
+                                            text(format!(
+                                                "<@{uid}> clicked **\"I'd love some help\"** on Check-In DM #{}. Claim them in the **Welcome Queue** and say hello!",
+                                                row.step_index
+                                            )),
+                                        ],
+                                    )];
+                                    let _ = ch
+                                        .widen()
+                                        .send_message(
+                                            &ctx.http,
+                                            v2_channel_message(alert, CreateAllowedMentions::new()),
+                                        )
+                                        .await;
+                                }
+                                "💬 **Got it!** We've let the Welcome Wagon hosts know you'd appreciate a hand. You can also run `/ask-a-mod open` in the server anytime to talk privately with moderators."
+                            }
+                            Err(OnboardingError::Conflict(_)) => {
+                                "💬 **Thanks for checking in!** You've already finished onboarding, so if you need anything at all you can run `/ask-a-mod open` in the server anytime to chat with moderators."
+                            }
+                            Err(err) => {
+                                warn!(
+                                    guild_id = gid,
+                                    user_id = uid,
+                                    error = %err,
+                                    "Failed escalating welcome queue item from check-in DM"
+                                );
+                                "💬 **Thanks for reaching out!** You can also run `/ask-a-mod open` in the server anytime to talk privately with moderators."
+                            }
+                        }
+                    }
+                }
+                Ok(None) => existing_response_note(row.member_response.as_deref()),
+                Err(err) => {
+                    warn!(
+                        guild_id = gid,
+                        checkin_id,
+                        user_id = uid,
+                        error = %err,
+                        "Failed recording check-in response"
+                    );
+                    let _ = send_text_followup(
+                        &ctx.http,
+                        &comp.token,
+                        &err.user_message(),
+                        CreateAllowedMentions::new(),
+                        true,
+                    )
+                    .await;
+                    return true;
+                }
+            }
         }
         "pause" => {
-            let _ = checkins::record_checkin_response(&state.pool, gid, checkin_id, uid, "paused")
-                .await;
-            let _ = checkins::cancel_pending_checkins_for_user(&state.pool, gid, uid, "opted_out")
-                .await;
-            let gcfg = state.guild_config(gid).await;
-            let _ = db::privacy::restrictions::add_restriction(
-                &state.pool,
-                &gcfg.privacy_scope_key,
-                uid,
-                "checkin_dms",
-                Some("Paused via check-in DM button"),
-            )
-            .await;
-            "🔕 **Check-in DMs paused.** You won't receive any more automated check-in messages from us. You can re-enable them anytime via `/privacy opt-in`."
+            match checkins::record_checkin_response(&state.pool, gid, checkin_id, uid, "paused")
+                .await
+            {
+                Ok(Some(_)) => {
+                    let _ = checkins::cancel_pending_checkins_for_user(
+                        &state.pool,
+                        gid,
+                        uid,
+                        "opted_out",
+                    )
+                    .await;
+                    let gcfg = state.guild_config(gid).await;
+                    let _ = db::privacy::restrictions::add_restriction(
+                        &state.pool,
+                        &gcfg.privacy_scope_key,
+                        uid,
+                        "checkin_dms",
+                        Some("Paused via check-in DM button"),
+                    )
+                    .await;
+                    "🔕 **Check-in DMs paused.** You won't receive any more automated check-in messages from us. You can re-enable them anytime via `/privacy opt-in`."
+                }
+                Ok(None) => existing_response_note(row.member_response.as_deref()),
+                Err(err) => {
+                    warn!(
+                        guild_id = gid,
+                        checkin_id,
+                        user_id = uid,
+                        error = %err,
+                        "Failed recording pause check-in response"
+                    );
+                    let _ = send_text_followup(
+                        &ctx.http,
+                        &comp.token,
+                        &err.user_message(),
+                        CreateAllowedMentions::new(),
+                        true,
+                    )
+                    .await;
+                    return true;
+                }
+            }
         }
-        _ => {
-            let _ = comp.defer(&ctx.http).await;
-            return true;
-        }
+        _ => return true,
     };
 
     let updated = build_checkin_dm_card(
@@ -648,6 +917,21 @@ pub async fn handle_checkin_interaction(
         &original_body,
         Some(response_note),
     );
-    let _ = update_v2_component(&ctx.http, comp, updated, CreateAllowedMentions::new()).await;
+    if let Err(err) = comp
+        .edit_response(
+            &ctx.http,
+            EditInteractionResponse::new()
+                .flags(MessageFlags::IS_COMPONENTS_V2)
+                .components(updated)
+                .allowed_mentions(CreateAllowedMentions::new()),
+        )
+        .await
+    {
+        warn!(
+            custom_id = %comp.data.custom_id,
+            error = %err,
+            "Failed to edit deferred check-in DM card"
+        );
+    }
     true
 }

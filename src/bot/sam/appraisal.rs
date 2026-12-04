@@ -76,12 +76,27 @@ struct ChannelSnapshot {
 /// Appraise every bot-accessible, non-excluded text/news channel in `guild_id`,
 /// persist current scores and a historical snapshot run in PostgreSQL (with automatic 180-day
 /// retention pruning), and preserve existing reports for transiently unreachable channels.
+/// Manual runs (`is_scheduled = false`) do NOT update `JOB_DAILY_SAM` so running `/sam-update`
+/// never starves automated daily/weekly digests.
 pub async fn run_sam_appraisal(
     http: &Http,
     cache: &Cache,
     state: &AppState,
     guild_id: GuildId,
     triggered_by: &str,
+) -> Result<SamAppraisalOutcome, SamError> {
+    run_sam_appraisal_with_mode(http, cache, state, guild_id, triggered_by, false).await
+}
+
+/// Core SAM appraisal runner with explicit `is_scheduled` flag controlling whether
+/// `JOB_DAILY_SAM` is recorded in `scheduled_job_runs`.
+pub async fn run_sam_appraisal_with_mode(
+    http: &Http,
+    cache: &Cache,
+    state: &AppState,
+    guild_id: GuildId,
+    triggered_by: &str,
+    is_scheduled: bool,
 ) -> Result<SamAppraisalOutcome, SamError> {
     let guild_id_raw = guild_id.get();
     let sam_lock = state.sam_lock_for(guild_id_raw);
@@ -91,10 +106,10 @@ pub async fn run_sam_appraisal(
     let bot_user_id = cache.current_user().id;
 
     let gcfg = state.guild_config(guild_id_raw).await;
+    // Propagate DB errors instead of silently defaulting to empty exclusion lists!
     let settings = db::settings::get_guild_settings(&state.pool, guild_id_raw)
         .await
-        .ok()
-        .flatten();
+        .map_err(|e| SamError::Other(e.into()))?;
     let excluded_channels: HashSet<u64> = settings
         .as_ref()
         .map(|s| s.excluded_sam_channels())
@@ -175,6 +190,11 @@ pub async fn run_sam_appraisal(
     let mut pending_upserts = Vec::with_capacity(snapshots.len());
 
     for snap in snapshots {
+        if state.shutdown.is_cancelled() {
+            return Err(SamError::Other(anyhow::anyhow!(
+                "Shutdown requested during SAM appraisal"
+            )));
+        }
         // Keep the channel ID in `active_ids` on transient Discord 429/5xx errors so
         // stale pruning never wipes a valid channel's report.
         match snap
@@ -264,7 +284,9 @@ pub async fn run_sam_appraisal(
     .await
     .map_err(|e| SamError::Other(e.into()))?;
 
-    let _ = db::jobs::record_run(&state.pool, guild_id_raw, JOB_DAILY_SAM).await;
+    if is_scheduled {
+        let _ = db::jobs::record_run(&state.pool, guild_id_raw, JOB_DAILY_SAM).await;
+    }
 
     info!(
         guild_id = guild_id_raw,
@@ -347,11 +369,14 @@ fn announcement_channel_locked(
 /// reading the live `DiscordHandle` on each tick so reconnects never use a stale cache.
 pub fn spawn_daily_appraisal_task(state: AppState) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1800));
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(90)) => {}
         }
+
+        let mut interval = tokio::time::interval(Duration::from_secs(1800));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
 
         loop {
             if let Some(handle) = state.discord_handle().await {
@@ -376,12 +401,13 @@ pub fn spawn_daily_appraisal_task(state: AppState) {
                                 return;
                             }
                             let guild_id = GuildId::new(gid);
-                            match run_sam_appraisal(
+                            match run_sam_appraisal_with_mode(
                                 &handle.http,
                                 &handle.cache,
                                 &state,
                                 guild_id,
                                 "scheduled",
+                                true,
                             )
                             .await
                             {

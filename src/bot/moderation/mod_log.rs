@@ -5,7 +5,9 @@ use serenity::{
 };
 use tracing::warn;
 
-use crate::bot::ui::{button_row, container, divider, safe_v2_text, text, v2_channel_message};
+use crate::bot::ui::{
+    button_row, container, divider, enforce_v2_text_budget, safe_v2_text, text, v2_channel_message,
+};
 use crate::db::warnings::FlagType;
 use crate::state::AppState;
 
@@ -65,34 +67,76 @@ impl ModLogCard {
     }
 
     pub fn into_components(self) -> Vec<CreateComponent<'static>> {
-        let mut children = Vec::new();
+        let mut text_blocks = Vec::new();
         let header = match self.summary {
-            Some(s) => format!("### {}\n{}", self.title, safe_v2_text(&s, 800)),
-            None => format!("### {}", self.title),
+            Some(s) => format!(
+                "### {}\n{}",
+                safe_v2_text(&self.title, 250),
+                safe_v2_text(&s, 800)
+            ),
+            None => format!("### {}", safe_v2_text(&self.title, 250)),
         };
-        children.push(text(header));
+        text_blocks.push(header);
 
-        if !self.fields.is_empty() || self.reason.is_some() {
-            children.push(divider());
-        }
-        if !self.fields.is_empty() {
+        let meta_idx = if !self.fields.is_empty() {
             let meta = self
                 .fields
                 .into_iter()
                 .map(|(k, v)| format!("**{k}:** {v}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            children.push(text(safe_v2_text(&meta, 1_500)));
+            let idx = text_blocks.len();
+            text_blocks.push(safe_v2_text(&meta, 1_500));
+            Some(idx)
+        } else {
+            None
+        };
+
+        let reason_idx = if let Some((label, value)) = self.reason {
+            let idx = text_blocks.len();
+            text_blocks.push(safe_v2_text(&format!("**{label}**\n{value}"), 1_500));
+            Some(idx)
+        } else {
+            None
+        };
+
+        let footer_idx = if let Some(foot) = self.footer {
+            let idx = text_blocks.len();
+            text_blocks.push(format!("-# {}", safe_v2_text(&foot, 300)));
+            Some(idx)
+        } else {
+            None
+        };
+
+        // Enforce Discord's combined 4,000-character V2 TextDisplay ceiling with safety headroom.
+        enforce_v2_text_budget(&mut text_blocks, 3_950);
+
+        let mut children = Vec::new();
+        children.push(text(std::mem::take(&mut text_blocks[0])));
+
+        if meta_idx.is_some() || reason_idx.is_some() {
+            children.push(divider());
         }
-        if let Some((label, value)) = self.reason {
-            children.push(text(safe_v2_text(&format!("**{label}**\n{value}"), 1_500)));
+        if let Some(idx) = meta_idx {
+            children.push(text(std::mem::take(&mut text_blocks[idx])));
+        }
+        if let Some(idx) = reason_idx {
+            children.push(text(std::mem::take(&mut text_blocks[idx])));
         }
         if !self.buttons.is_empty() {
             children.push(divider());
-            children.push(button_row(self.buttons));
+            // Discord allows at most 5 buttons per ActionRow and 40 total V2 components per message.
+            let mut btn_iter = self.buttons.into_iter().take(25);
+            loop {
+                let chunk: Vec<CreateButton<'static>> = btn_iter.by_ref().take(5).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                children.push(button_row(chunk));
+            }
         }
-        if let Some(foot) = self.footer {
-            children.push(text(format!("-# {}", safe_v2_text(&foot, 300))));
+        if let Some(idx) = footer_idx {
+            children.push(text(std::mem::take(&mut text_blocks[idx])));
         }
 
         vec![container(self.color, children)]

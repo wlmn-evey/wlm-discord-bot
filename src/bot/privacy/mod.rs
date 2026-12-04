@@ -592,18 +592,49 @@ pub async fn view_consent(ctx: BotContext<'_>) -> Result<(), BotError> {
     Ok(())
 }
 
+/// Collect all guild IDs that must undergo GDPR retention cleanup: both active guilds AND
+/// inactive/departed guilds still present in PostgreSQL so retained PII never outlives its window.
+pub async fn retention_target_guild_ids(state: &AppState) -> Vec<u64> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for gid in state.active_guild_ids().await {
+        if seen.insert(gid) {
+            out.push(gid);
+        }
+    }
+    match db::guilds::list_guilds(&state.pool, false).await {
+        Ok(rows) => {
+            for row in rows {
+                if let Some(gid) = crate::serde_snowflake::from_db_id(row.guild_id).map(|n| n.get())
+                    && seen.insert(gid)
+                {
+                    out.push(gid);
+                }
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "Failed listing all registered guilds for GDPR retention; continuing with active guilds");
+        }
+    }
+    out
+}
+
 /// Daily background worker that archives expired DSRs (with integrity verification),
-/// anonymizes aged privacy metadata, and prunes stale sessions across all active guilds.
+/// anonymizes aged privacy metadata, and prunes stale sessions across all registered guilds
+/// (both active and inactive).
 pub fn spawn_privacy_retention_task(state: AppState) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(3600));
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(120)) => {}
         }
 
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+
         loop {
-            for gid in state.active_guild_ids().await {
+            for gid in retention_target_guild_ids(&state).await {
                 if state.shutdown.is_cancelled() {
                     break;
                 }
