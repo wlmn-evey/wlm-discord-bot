@@ -13,6 +13,9 @@ docker-compose.yml
 !.env.example
 dashboard/frontend/node_modules
 dashboard/frontend/dist
+dashboard/frontend/eslint.config.js
+*.md
+**/*.md
 *.db
 *.db-wal
 *.db-shm

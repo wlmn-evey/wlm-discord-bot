@@ -255,9 +255,10 @@ pub async fn callback(
         ));
     };
 
+    let discord_api_base = state.config.discord_api_base_url.trim_end_matches('/');
     let token_resp = match state
         .http_client
-        .post("https://discord.com/api/v10/oauth2/token")
+        .post(format!("{discord_api_base}/oauth2/token"))
         .form(&[
             ("client_id", client_id),
             ("client_secret", client_secret),
@@ -297,7 +298,7 @@ pub async fn callback(
 
     let user_resp = match state
         .http_client
-        .get("https://discord.com/api/v10/users/@me")
+        .get(format!("{discord_api_base}/users/@me"))
         .bearer_auth(&token_data.access_token)
         .send()
         .await
