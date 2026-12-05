@@ -27,7 +27,7 @@ cookie = "0.18"
 dashmap = "6"
 dotenvy = "0.15"
 futures-util = "0.3"
-hmac = "0.12"
+hmac = "0.13"
 poise = { git = "https://github.com/serenity-rs/poise", rev = "851528796475c07bac8505599af59b8139daa526" }
 rand = "0.9"
 regex = "1"
