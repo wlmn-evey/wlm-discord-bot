@@ -1,8 +1,10 @@
+# syntax=docker/dockerfile:1
+
 # Stage 1: Build the React + Tailwind v4 Dashboard
 FROM node:22-bookworm-slim AS frontend-builder
 WORKDIR /app/dashboard/frontend
 COPY dashboard/frontend/package.json dashboard/frontend/package-lock.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci
 COPY dashboard/frontend/index.html dashboard/frontend/postcss.config.js dashboard/frontend/vite.config.js ./
 COPY dashboard/frontend/public ./public
 COPY dashboard/frontend/src ./src
@@ -15,18 +17,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
 COPY src ./src
-RUN cargo build --release --locked
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/app/target,sharing=locked \
+    cargo build --release --locked --no-default-features --bin wlm-discord-bot \
+    && cp /app/target/release/wlm-discord-bot /app/wlm-discord-bot
 
 # Stage 3: Minimal Hardened Runtime Image
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin wlm \
     && mkdir -p /app/data \
     && chown wlm:wlm /app/data
 
-COPY --from=rust-builder --chown=root:root /app/target/release/wlm-discord-bot /app/wlm-discord-bot
-COPY --from=rust-builder --chown=root:root /app/target/release/migrate_sqlite_to_pg /app/migrate_sqlite_to_pg
+COPY --from=rust-builder --chown=root:root /app/wlm-discord-bot /app/wlm-discord-bot
 COPY --from=frontend-builder --chown=root:root /app/dashboard/frontend/dist /app/dashboard/frontend/dist
 
 ENV API_BIND_ADDR=0.0.0.0:8080 \
@@ -38,6 +46,6 @@ USER wlm
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/api/health || exit 1
+    CMD port="${API_BIND_ADDR##*:}"; port="${port:-8080}"; curl -fsS "http://127.0.0.1:${port}/api/health" || exit 1
 
 ENTRYPOINT ["/app/wlm-discord-bot"]

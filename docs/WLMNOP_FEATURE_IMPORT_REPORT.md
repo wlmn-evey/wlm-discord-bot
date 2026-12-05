@@ -3,7 +3,7 @@
 **Prepared:** 2026-12-01  
 **Source Compared:** `WLMNOP DISCORD BOT` (TypeScript/Node.js monorepo) vs. `wlm-discord-bot` (Rust single-binary + React/Vite staff dashboard)
 
-This report catalogs every valuable capability from the previous **WLMNOP** platform that is not yet in `wlm-discord-bot`, organized by priority so we can tackle items 1–4 immediately and return to the remaining items later.
+This report catalogs every valuable capability from the previous **WLMNOP** platform imported into `wlm-discord-bot`, organized by priority. Items #1–#10 and parts of Item #11 have shipped; the remaining items in Item #11 represent the active polish backlog.
 
 ---
 
@@ -17,11 +17,11 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
 | 4 | Custom Automod Engine, Advisory Escalation Ladder & Raid Mode (`/raidmode`) | Tier 1 — High Impact | **Shipped (PR #18)** |
 | 5 | Givebutter Donor Integration (`/donate` + Supporter Role Linking) | Tier 2 — High Value | **Shipped** |
 | 6 | Goose Chaos Events (`/goose`) | Tier 2 — High Value | **Shipped (PR #19)** |
-| 7 | Onboarding & Welcome Wagon Upgrades (`/roles`, Census, Queue Claiming, Check-Ins, Falling-Off) | Tier 2 — High Value | **Shipped** |
+| 7 | Onboarding & Welcome Wagon Upgrades (`/roles`, Census, Queue Claiming, Check-Ins, Falling-Off) | Tier 2 — High Value | **Shipped (PR #37)** |
 | 8 | Scheduled Announcements & Member Profiles / Birthdays | Tier 2 — High Value | **Shipped (PR #27)** |
 | 9 | XP System Upgrades (Voice/Reaction XP, Multipliers, Daily Caps, Time Windows, Immutable Ledger) | Tier 3 — Targeted Polish | **Shipped** |
-| 10 | Unified Member Self-Service Portal (`/portal`) & Public Leaderboards | Tier 3 — Targeted Polish | **Shipped** |
-| 11 | Safety Flag Hardening & Dashboard Security/UX Polish (Admin Audit Log, Step-Up Auth, `Cmd+K`, Config Export/Import, Non-Color A11y Cues) | Tier 3 — Targeted Polish | Backlog |
+| 10 | Unified Member Self-Service Portal (`/portal`) & Public Leaderboards (`/leaderboard`) | Tier 3 — Targeted Polish | **Shipped (PR #38)** |
+| 11 | Safety Flag Hardening & Dashboard Security/UX Polish (`Cmd+K` & Daily Flag Caps shipped; Admin Audit Log, Step-Up Auth, Config Export/Import, Velocity Escalation remaining) | Tier 3 — Targeted Polish | **Partially Shipped** |
 
 ---
 
@@ -76,58 +76,61 @@ This report catalogs every valuable capability from the previous **WLMNOP** plat
 
 ---
 
-## Tier 2 — High Value Backlog (Community Engagement & Staff Operations)
+## Tier 2 — High Value (Shipped — Community Engagement & Staff Operations)
 
 ### 5. Givebutter Donor Integration (`/donate` + Supporter Role Linking)
 - **WLMNOP Reference:** `docs/specs/donations.md`
-- **Scope for future import:**
+- **Shipped scope:**
   - `/donate` slash command pointing to the organization's Givebutter URL.
   - Givebutter webhook ingestion (constant-time check of the raw signing secret Givebutter sends in the `Signature` header + idempotency table) and hourly reconciliation job.
   - Privacy-first donor email storage: normalize + HMAC-SHA256 hash; display masked emails (`j***n@e***.com`) in dashboard; never persist plaintext donor emails.
-  - Admin donor-link management (list/create/verify/revoke) that auto-grants/revokes the Discord Supporter role, PLUS finish the self-service OAuth-bound claim flow that WLMNOP left incomplete.
+  - Admin donor-link management (list/create/verify/revoke) that auto-grants/revokes the Discord Supporter role, PLUS the completed OAuth-bound 6-digit email claim flow (`/donate`) that WLMNOP left incomplete.
 
 ### 6. Goose Chaos Events (`/goose`)
 - **WLMNOP Reference:** `docs/specs/games.md`
-- **Scope for future import:**
-  - Rare spontaneous guild event (e.g., 2.5% chance on Tomato throws, or staff force-spawn/force-end from dashboard) with generated royal names (*"Sir Bartholomew the Magnificent"*).
+- **Shipped scope:**
+  - Rare spontaneous guild event (configurable spawn chance on Tomato/Basil/Caprese play, or staff force-spawn/force-end from dashboard) with generated royal names (*"Sir Bartholomew the Magnificent"*).
   - Active 2–6 hours; `/goose feed` extends duration with diminishing returns and escalates chaos (`Normal` → `Energized` → `Rampage` → `Legendary`), rewarding collaboration with higher gift & XP blessing odds.
-  - 72-hour special ammo drops (`Splat Grenade`, `Golden Tomato`, `Boomerang Tomato`, `Stealth Tomato`, `Honkinator`) integrated with Tomato Game 2.0.
+  - 72-hour special ammo drops (`Splat Grenade`, `Golden Goose Tomato`, `Boomerang Tomato`, `Stealth Tomato`, `The Honkinator`) integrated with Tomato Game 2.0.
   - End-of-rampage **Goose Gazette** posted to a configured channel crowning the *Nemesis* and *Champion Feeder*.
 
 ### 7. Onboarding & Welcome Wagon Upgrades
 - **WLMNOP Reference:** `docs/specs/onboarding.md`, `docs/specs/welcome-queue.md`
-- **Scope for future import:**
-  - **`/roles` self-assignable role picker:** Guild-configurable single-select and multi-select Discord dropdown groups (interests, ping roles, etc.).
-  - **Onboarding Census:** Optional post-approval dropdown categories mapping selections to Discord roles, manageable from the dashboard.
-  - **Welcome Queue Claiming & Escalation:** Let Welcome Wagon volunteers `claim`, `unclaim`, `mark engaged` (with undo toast + persistent revert button), `escalate`, and add queue notes so volunteers never double-welcome a member.
+- **Shipped scope:**
+  - **`/roles` self-assignable role picker & `/setup-roles-panel`:** Guild-configurable single-select and multi-select Discord dropdown groups (interests, ping roles, etc.).
+  - **Onboarding Census (`/census` & `/setup-census-panel`):** Optional post-approval dropdown categories mapping selections to Discord roles, manageable from the dashboard.
+  - **Welcome Queue Claiming & Escalation:** Lets Welcome Wagon volunteers `claim`, `unclaim`, `mark engaged` (with undo toast + persistent revert button), `escalate`, and add queue notes so volunteers never double-welcome a member.
   - **Automated Check-In DMs & Falling-Off Detection:** Up to 3 spaced check-in DMs after approval, plus a daily job flagging approved members with 0 messages/XP after 7 days.
 
 ### 8. Scheduled Announcements & Member Profiles / Birthdays
 - **WLMNOP Reference:** `docs/specs/scheduled-messages.md`, `docs/specs/profiles.md`, `docs/specs/background-jobs.md`
-- **Scope for future import:**
+- **Shipped scope:**
   - **Scheduled Messages:** Dashboard composer to schedule future Discord channel posts, backed directly by PostgreSQL with a 1-minute delivery loop and visible permanent-failure status (e.g., deleted channel `10003`).
   - **Member Profiles (`/profile`) & Daily Birthday Announcements:** Optional bio, location, timezone, and month/day birthday (hidden in admin list views for PII protection), plus a daily guild-timezone-aware birthday post honoring privacy opt-outs.
 
 ---
 
-## Tier 3 — Targeted Polish Backlog
+## Tier 3 — Targeted Polish
 
-### 9. XP System Upgrades
+### 9. XP System Upgrades *(Shipped)*
 - **WLMNOP Reference:** `docs/specs/xp-and-leveling.md`
-- Voice XP (interval-based, minimum 2 members in channel to prevent solo farming), Reaction XP (excluding self-reactions), per-role XP multipliers, per-source daily caps, 7-day/30-day/all-time leaderboard windows, zero-XP leaderboard nudge, and an append-only `xp_ledger` with admin daily award cap.
+- **Shipped scope:** Voice XP (interval-based, minimum 2 human members in channel to prevent solo farming), Reaction XP (excluding self-reactions), per-role XP multipliers, per-source daily caps, 7-day/30-day/all-time leaderboard windows, zero-XP leaderboard nudge, and an append-only `xp_ledger` with admin daily award cap and two-step guild XP reset.
 
-### 10. Unified Member Self-Service Portal (`/portal`) & Public Leaderboards (`/leaderboard`)
+### 10. Unified Member Self-Service Portal (`/portal`) & Public Leaderboards (`/leaderboard`) *(Shipped)*
 - **WLMNOP Reference:** `apps/web-service/src/routes/member-portal.routes.ts`, `public-leaderboard.routes.ts`
-- Single member hub combining own XP summary, Tomato Game 2.0 stats, Q&A submissions, moderation history/appeals, and privacy settings, plus privacy-safe public XP/Tomato leaderboards (stripping raw Discord snowflakes).
+- **Shipped scope:** Single member hub combining own XP summary, Tomato Game 2.0 stats, Q&A submissions, moderation history/appeals, and privacy settings, plus privacy-safe public XP/Tomato leaderboards (stripping raw Discord user snowflakes and snowflake-bearing avatar URLs).
 
-### 11. Safety Flag Hardening & Dashboard Security/UX Polish
+### 11. Safety Flag Hardening & Dashboard Security/UX Polish *(Partially Shipped)*
 - **WLMNOP Reference:** `packages/moderation/src/safety-alert.service.ts`, `docs/specs/dashboard.md`, `docs/specs/bot.md`
-- **Safety Flags (`/yellow` / `/red`):** Channel velocity escalation, repeat-pattern detection, per-user daily caps, temporary abuse restriction with auto-restore, and honest `/red` card copy when mod notification delivery fails.
-- **Unified Admin Audit Log:** Dedicated searchable audit log covering *all* config, role, XP, privacy, and moderation mutations (not only `moderation_logs`).
-- **Step-Up Re-Confirmation:** Single-use confirmation token flow for destructive dashboard mutations.
-- **`Cmd+K` Command Palette:** Keyboard-first navigation across dashboard pages and members.
-- **Slash Command Dry-Run Diff Preview & JSON Config Export/Import.**
-- **Accessibility Polish:** Non-color state glyphs on every semantic-accent Discord card and WCAG dashboard audit guardrails.
+- **Shipped:**
+  - **`Cmd+K` / `Ctrl+K` Command Palette (`QuickJumpModal.jsx`):** Keyboard-first quick jump across staff dashboard sections, servers, and tools (`dashboard/frontend/src/App.jsx`, `dashboard/frontend/src/components/QuickJumpModal.jsx`).
+  - **Safety Flag Per-User Daily Caps (`src/bot/flag.rs`):** Rolling 24-hour per-member cap (`MEMBER_FLAG_DAILY_CAP = 5` per server; staff moderators exempt) alongside per-user/per-channel cooldowns.
+- **Remaining Backlog:**
+  - **Safety Flag Advanced Abuse Controls:** Channel velocity auto-escalation, repeat-pattern detection, temporary flag abuse restriction with auto-restore, and explicit degraded copy on `/red` cards when moderator alert delivery fails.
+  - **Unified Admin Audit Log:** Dedicated searchable audit log covering *all* config, role, XP, privacy, and moderation mutations (beyond `moderation_logs`).
+  - **Step-Up Re-Confirmation:** Generalized single-use confirmation token flow for destructive dashboard mutations (currently implemented for two-step guild XP resets).
+  - **Slash Command Dry-Run Diff Preview & JSON Config Export/Import.**
+  - **Additional Accessibility Polish:** Non-color state glyphs across every semantic-accent Discord card and automated WCAG CI guardrails.
 
 ---
 

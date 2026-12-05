@@ -1,7 +1,6 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::Query;
@@ -10,11 +9,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-use common::{create_signed_member_session_cookie, create_signed_session_cookie, test_pool};
+use common::{
+    AbortOnDrop, TempPathGuard, create_signed_member_session_cookie, create_signed_session_cookie,
+    test_pool,
+};
 use wlm_discord_bot::api::build_router;
 use wlm_discord_bot::config::AppConfig;
 use wlm_discord_bot::db;
@@ -279,24 +280,23 @@ async fn givebutter_webhook_signature_verification_idempotency_and_refund_auto_r
 
 #[tokio::test]
 async fn self_service_oauth_claim_flow_via_mock_resend_and_replay_protection() {
-    // Spin up a local mock Resend server capturing delivered 6-digit codes.
-    let captured_emails: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let captured_clone = Arc::clone(&captured_emails);
+    // Spin up a local mock Resend server delivering captured 6-digit codes over an mpsc channel.
+    let (email_tx, mut email_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let mock_resend = Router::new().route(
         "/emails",
         post(move |Json(payload): Json<Value>| {
-            let store = Arc::clone(&captured_clone);
+            let tx = email_tx.clone();
             async move {
-                store.lock().await.push(payload);
+                let _ = tx.send(payload);
                 (StatusCode::OK, Json(json!({ "id": "re_mock_1" })))
             }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_addr = listener.local_addr().unwrap();
-    let server_handle = tokio::spawn(async move {
+    let _mock_server = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(listener, mock_resend).await;
-    });
+    }));
 
     let mut extra = HashMap::new();
     extra.insert("RESEND_API_KEY".into(), "re_test_key".into());
@@ -369,7 +369,11 @@ async fn self_service_oauth_claim_flow_via_mock_resend_and_replay_protection() {
         serde_json::from_str::<Value>(&body_nomatch).unwrap()["accepted"],
         true
     );
-    assert_eq!(captured_emails.lock().await.len(), 0);
+    tokio::task::yield_now().await;
+    assert!(
+        email_rx.try_recv().is_err(),
+        "non-matching email must not trigger any outbound Resend request"
+    );
 
     // 3. Matching email returns identical 202 and sends a 6-digit code asynchronously via mock Resend.
     let (st_req, _) = send_req(
@@ -382,16 +386,11 @@ async fn self_service_oauth_claim_flow_via_mock_resend_and_replay_protection() {
     .await;
     assert_eq!(st_req, StatusCode::ACCEPTED);
 
-    let mut sent = Vec::new();
-    for _ in 0..200 {
-        sent = captured_emails.lock().await.clone();
-        if !sent.is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert_eq!(sent.len(), 1);
-    let text_body = sent[0]["text"].as_str().unwrap();
+    let first_email = tokio::time::timeout(std::time::Duration::from_secs(5), email_rx.recv())
+        .await
+        .expect("timed out waiting for mock Resend verification email")
+        .expect("mock Resend email channel closed");
+    let text_body = first_email["text"].as_str().unwrap();
     let code_regex = regex::Regex::new(r"verification code is: (\d{6})").unwrap();
     let code = code_regex
         .captures(text_body)
@@ -449,17 +448,12 @@ async fn self_service_oauth_claim_flow_via_mock_resend_and_replay_protection() {
     )
     .await;
     assert_eq!(st_req_b, StatusCode::ACCEPTED);
-    let mut sent_after_b = Vec::new();
-    for _ in 0..200 {
-        sent_after_b = captured_emails.lock().await.clone();
-        if sent_after_b.len() >= 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert_eq!(sent_after_b.len(), 2);
+    let second_email = tokio::time::timeout(std::time::Duration::from_secs(5), email_rx.recv())
+        .await
+        .expect("timed out waiting for second mock Resend verification email")
+        .expect("mock Resend email channel closed");
     let code_b = code_regex
-        .captures(sent_after_b[1]["text"].as_str().unwrap())
+        .captures(second_email["text"].as_str().unwrap())
         .unwrap()
         .get(1)
         .unwrap()
@@ -501,8 +495,6 @@ async fn self_service_oauth_claim_flow_via_mock_resend_and_replay_protection() {
             .await
             .unwrap()
     );
-
-    server_handle.abort();
 }
 
 #[tokio::test]
@@ -550,9 +542,9 @@ async fn givebutter_reconciliation_sync_and_refund_revocation_against_mock_api()
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_addr = listener.local_addr().unwrap();
-    let server_handle = tokio::spawn(async move {
+    let _mock_server = AbortOnDrop(tokio::spawn(async move {
         let _ = axum::serve(listener, mock_gb).await;
-    });
+    }));
 
     let mut extra = HashMap::new();
     extra.insert("GIVEBUTTER_API_KEY".into(), "gb_test_api_key".into());
@@ -618,8 +610,6 @@ async fn givebutter_reconciliation_sync_and_refund_revocation_against_mock_api()
     assert!(!body_hist.contains("steady@example.com"));
     assert!(!body_hist.contains("donor_email_hash"));
     assert!(body_hist.contains("s***y@e***.com"));
-
-    server_handle.abort();
 }
 
 #[tokio::test]
@@ -853,16 +843,18 @@ async fn donations_gdpr_export_erasure_retention_and_backup_isolation() {
     assert!(exported_links[0].get("donor_email_hash").is_none());
 
     // 2. Logical JSON backup includes donor_member_links but excludes transient donation_claim_challenges.
-    let backup_path = std::env::temp_dir().join(format!(
+    let backup_guard = TempPathGuard(std::env::temp_dir().join(format!(
         "wlm_donations_backup_test_{}_{}.json",
         std::process::id(),
         rand::random::<u32>()
-    ));
-    db::create_online_backup(&state.pool, &backup_path)
+    )));
+    db::create_online_backup(&state.pool, backup_guard.path())
         .await
         .unwrap();
-    let backup_raw = tokio::fs::read_to_string(&backup_path).await.unwrap();
-    let _ = tokio::fs::remove_file(&backup_path).await;
+    let backup_raw = tokio::fs::read_to_string(backup_guard.path())
+        .await
+        .unwrap();
+    drop(backup_guard);
     let backup_json: Value = serde_json::from_str(&backup_raw).unwrap();
     assert!(backup_json["tables"].get("donor_member_links").is_some());
     assert!(backup_json["tables"].get("donation_records").is_some());

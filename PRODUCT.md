@@ -6,7 +6,7 @@ product
 
 ## Users
 
-Volunteer Discord staff (admins, moderators, Welcome Wagon hosts, and bot owners) and everyday community members across the Wanna Learn More Network (WLMN) and connected sister Discord servers. Staff check in throughout the day and evening to triage member flags, welcome newcomers, review suggestions and Q&A, check channel health, and configure server settings. Community members visit self-service portals to manage their profile, privacy preferences, moderation appeals, and supporter roles. Many staff and community members are autistic or sensory-sensitive and benefit strongly from low-glare surfaces, predictable layout structure, clear chunking, and gentle, purposeful movement.
+Volunteer Discord staff (admins, moderators, Welcome Wagon hosts, and bot owners) and everyday community members across the Wanna Learn More Network (WLMN) and connected sister Discord servers. Staff check in throughout the day and evening to triage member flags, welcome newcomers, review suggestions and Q&A, check channel health, and configure server settings. Community members visit 6 unified self-service portals — **My Hub** (`/portal`), **Leaderboards** (`/leaderboard`), **Profile** (`/profile`), **Privacy** (`/privacy`), **Appeals** (`/appeals`), and **Supporter** (`/donate`) — plus the public **Privacy Policy** (`/legal/privacy`) and **No-Login Data Request** form (`/privacy/request`). Many staff and community members are autistic or sensory-sensitive and benefit strongly from low-glare surfaces, predictable layout structure, clear chunking, and gentle, purposeful movement.
 
 ## Product Purpose
 

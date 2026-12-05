@@ -343,14 +343,21 @@ async fn flags_warnings_crud_filtering_dossier_and_notes_api() {
             ))
     );
 
-    // Date-only `from=YYYY-MM-DD&to=YYYY-MM-DD` matches today's logs cleanly
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    // Date-only `from=YYYY-MM-DD&to=YYYY-MM-DD` matches pinned timestamps cleanly without
+    // ever flaking across a 00:00:00 UTC midnight boundary.
+    let pinned_day = "2026-06-15";
+    sqlx::query("UPDATE moderation_logs SET created_at = $2 WHERE guild_id = $1")
+        .bind(guild_id as i64)
+        .bind(format!("{pinned_day}T12:00:00Z"))
+        .execute(&pool)
+        .await
+        .unwrap();
     let today_logs = router
         .clone()
         .oneshot(
             Request::builder()
                 .uri(format!(
-                    "/api/moderation/logs?target_user_id={target_uid}&from={today}&to={today}"
+                    "/api/moderation/logs?target_user_id={target_uid}&from={pinned_day}&to={pinned_day}"
                 ))
                 .header(header::COOKIE, &mod_cookie)
                 .body(Body::empty())

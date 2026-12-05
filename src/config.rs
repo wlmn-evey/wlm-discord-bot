@@ -141,6 +141,7 @@ pub struct AppConfig {
     pub static_frontend_dir: Option<String>,
 
     // Dashboard Discord OAuth2 Auth
+    pub discord_api_base_url: String,
     pub discord_client_id: Option<String>,
     pub discord_client_secret: Option<String>,
     pub discord_redirect_uri: Option<String>,
@@ -192,6 +193,7 @@ impl fmt::Debug for AppConfig {
                     .as_ref()
                     .map(|_| "[REDACTED]"),
             )
+            .field("discord_api_base_url", &self.discord_api_base_url)
             .field("discord_client_id", &self.discord_client_id)
             .field(
                 "discord_client_secret",
@@ -337,6 +339,10 @@ impl AppConfig {
         let privacy_archive_hash_secret = get("PRIVACY_ARCHIVE_HASH_SECRET");
         let static_frontend_dir = get("STATIC_FRONTEND_DIR");
 
+        let discord_api_base_url = get("DISCORD_API_BASE_URL")
+            .unwrap_or_else(|| "https://discord.com/api/v10".to_string())
+            .trim_end_matches('/')
+            .to_string();
         let discord_client_id = get("DISCORD_CLIENT_ID");
         let discord_client_secret = get("DISCORD_CLIENT_SECRET");
         let discord_redirect_uri = get("DISCORD_REDIRECT_URI");
@@ -395,6 +401,7 @@ impl AppConfig {
             public_dsr_form_url,
             privacy_archive_hash_secret,
             static_frontend_dir,
+            discord_api_base_url,
             discord_client_id,
             discord_client_secret,
             discord_redirect_uri,
@@ -745,5 +752,25 @@ mod tests {
         assert!(!net_mapped_v6.contains(mapped_out));
         assert!(any_v6.contains(mapped_in));
         assert!(!any_v6.contains(plain_in));
+    }
+
+    #[test]
+    fn discord_api_base_url_defaults_and_trims_trailing_slashes() {
+        let default_cfg = AppConfig::from_map(&HashMap::new());
+        assert_eq!(
+            default_cfg.discord_api_base_url,
+            "https://discord.com/api/v10"
+        );
+
+        let mut env = HashMap::new();
+        env.insert(
+            "DISCORD_API_BASE_URL".into(),
+            "http://127.0.0.1:43210/api/v10///".into(),
+        );
+        let custom_cfg = AppConfig::from_map(&env);
+        assert_eq!(
+            custom_cfg.discord_api_base_url,
+            "http://127.0.0.1:43210/api/v10"
+        );
     }
 }

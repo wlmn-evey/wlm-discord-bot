@@ -7,6 +7,7 @@ pub mod donations;
 pub mod goose;
 pub mod graduations;
 pub mod guilds;
+#[cfg(feature = "sqlite-import")]
 pub mod import_sqlite;
 pub mod jobs;
 pub mod levels;

@@ -1,22 +1,29 @@
+#[cfg(feature = "sqlite-import")]
 mod common;
 
+#[cfg(feature = "sqlite-import")]
 use std::path::Path;
 
+#[cfg(feature = "sqlite-import")]
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use wlm_discord_bot::db;
+#[cfg(feature = "sqlite-import")]
 use wlm_discord_bot::db::import_sqlite::import_sqlite_into_postgres;
 
-use common::test_pool;
+#[cfg(feature = "sqlite-import")]
+use common::{TempPathGuard, test_pool};
 
+#[cfg(feature = "sqlite-import")]
 #[tokio::test]
 async fn sqlite_to_postgres_importer_migrates_all_domains_idempotently() {
     let pg_pool = test_pool().await;
 
-    let sqlite_path = std::env::temp_dir().join(format!(
+    let sqlite_guard = TempPathGuard(std::env::temp_dir().join(format!(
         "wlm-legacy-import-{}-{:x}.db",
         std::process::id(),
         rand::random::<u32>()
-    ));
+    )));
+    let sqlite_path = sqlite_guard.path().to_path_buf();
 
     // 1. Build a real legacy SQLite database using the archived SQLite migrations.
     let sqlite_opts = SqliteConnectOptions::new()
@@ -195,9 +202,7 @@ async fn sqlite_to_postgres_importer_migrates_all_domains_idempotently() {
         new_note.id
     );
 
-    let _ = std::fs::remove_file(&sqlite_path);
-    let _ = std::fs::remove_file(format!("{}-wal", sqlite_path.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", sqlite_path.display()));
+    drop(sqlite_guard);
 }
 
 #[test]

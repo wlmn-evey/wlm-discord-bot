@@ -15,23 +15,26 @@ use wlm_discord_bot::db;
 use wlm_discord_bot::db::sam::{DEFAULT_HISTORY_RETENTION_DAYS, UpsertSamReport};
 use wlm_discord_bot::state::AppState;
 
-use common::{create_signed_session_cookie, test_pool};
+use common::{TempPathGuard, create_signed_session_cookie, test_pool};
 
 #[tokio::test]
 async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     let pool = test_pool().await;
-    let tmp_log_dir = std::env::temp_dir().join(format!(
+    let tmp_log_dir = TempPathGuard(std::env::temp_dir().join(format!(
         "wlm-api-backup-logs-{}-{:x}",
         std::process::id(),
         rand::random::<u32>()
-    ));
+    )));
     let guild_id: u64 = 1_382_491_029_384_756_289;
     let channel_id: u64 = 987_654_321_012_345_678;
     let mut env = HashMap::new();
     env.insert("GUILD_ID".into(), guild_id.to_string());
     env.insert("BOT_OWNER_IDS".into(), "5001".into());
     env.insert("WELCOME_NEW_IN_TOWN_ROLE_ID".into(), "444444444444".into());
-    env.insert("LOG_DIR".into(), tmp_log_dir.to_string_lossy().into_owned());
+    env.insert(
+        "LOG_DIR".into(),
+        tmp_log_dir.path().to_string_lossy().into_owned(),
+    );
     env.insert(
         "SESSION_SECRET".into(),
         "test-secret-with-more-than-32-characters-for-sha512-derivation".into(),
@@ -143,7 +146,41 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     assert!(!sess_text.contains("secret-token-admin-1"));
     assert!(!sess_text.contains("secret-token-admin-second"));
     let sess_json: serde_json::Value = serde_json::from_str(sess_text).unwrap();
-    assert_eq!(sess_json["sessions"].as_array().unwrap().len(), 2);
+    let admin_sessions = sess_json["sessions"].as_array().unwrap();
+    assert_eq!(admin_sessions.len(), 2);
+    let admin_second_public_id = admin_sessions
+        .iter()
+        .find(|s| s["is_current"] == false)
+        .expect("admin should have a non-current second session")["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mod_sessions_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/sessions")
+                .header(header::COOKIE, &mod_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mod_sessions_resp.status(), StatusCode::OK);
+    let mod_sess_json: serde_json::Value = serde_json::from_slice(
+        &mod_sessions_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let mod_public_id = mod_sess_json["sessions"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Revoke other -> 404; revoke own second -> 200; admin force-revoke mod -> 200
     let revoke_other = router
@@ -151,7 +188,7 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri("/api/auth/sessions/pub-slot-5002-18")
+                .uri(format!("/api/auth/sessions/{mod_public_id}"))
                 .header(header::COOKIE, &admin_cookie_1)
                 .header("x-requested-with", "fetch")
                 .body(Body::empty())
@@ -166,7 +203,7 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri("/api/auth/sessions/pub-slot-5001-25")
+                .uri(format!("/api/auth/sessions/{admin_second_public_id}"))
                 .header(header::COOKIE, &admin_cookie_1)
                 .header("x-requested-with", "fetch")
                 .body(Body::empty())
@@ -451,5 +488,5 @@ async fn sessions_sam_history_csv_welcome_wagon_and_online_backup_api() {
     assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
 
     pool.close().await;
-    let _ = std::fs::remove_dir_all(&tmp_log_dir);
+    drop(tmp_log_dir);
 }

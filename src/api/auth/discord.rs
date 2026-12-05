@@ -335,7 +335,7 @@ pub(super) async fn verify_user_across_guilds(
         state,
         user_id,
         oauth_access_token,
-        "https://discord.com/api/v10",
+        &state.config.discord_api_base_url,
     )
     .await
 }
