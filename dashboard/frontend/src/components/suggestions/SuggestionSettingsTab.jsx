@@ -28,7 +28,7 @@ export default function SuggestionSettingsTab({
   }, [settings]);
 
   if (!form) {
-    return <p className="text-sm text-gray-400">Loading Suggestion Box settings…</p>;
+    return <p className="text-sm text-ink-muted py-4">Loading Suggestion Box settings...</p>;
   }
 
   const update = (key, val) => setForm((prev) => ({ ...prev, [key]: val }));
@@ -49,22 +49,24 @@ export default function SuggestionSettingsTab({
   return (
     <div className="space-y-6">
       {/* Permanent Panel Launcher */}
-      <div className="bg-indigo-950/30 border border-indigo-500/40 rounded-xl p-5 space-y-3">
-        <div>
-          <h3 className="text-base font-semibold text-white">Post Permanent Suggestion Box Panel</h3>
-          <p className="text-xs text-gray-300 mt-0.5">
+      <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        <div className="bg-accent-soft/55 px-5 py-4">
+          <h2 className="font-display text-base font-bold text-ink">
+            Post Permanent Suggestion Box Panel
+          </h2>
+          <p className="text-xs text-ink-secondary mt-0.5">
             Posts a standing card in Discord with persistent <strong>Submit a Suggestion</strong>,{' '}
             <strong>Browse Suggestions</strong>, and <strong>My Suggestions</strong> buttons that stay active across bot restarts.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="bg-card px-5 py-4 flex flex-wrap items-center gap-3">
           <select
             aria-label="Channel for permanent Suggestion Box panel"
             value={panelChannelId}
             onChange={(e) => setPanelChannelId(e.target.value)}
-            className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus-visible:ring-2 focus-visible:ring-accent"
+            className="flex-1 min-w-[220px] rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent"
           >
-            <option value="">Choose a Discord channel…</option>
+            <option value="">Choose a Discord channel...</option>
             {(textChannels || []).map((ch) => (
               <option key={ch.id} value={ch.id}>
                 #{ch.name}
@@ -75,46 +77,48 @@ export default function SuggestionSettingsTab({
             type="button"
             disabled={busy || !panelChannelId}
             onClick={() => onPostHubPanel(panelChannelId)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+            className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
           >
-            <PaperAirplaneIcon className="h-4 w-4" /> Post Suggestion Panel
+            <PaperAirplaneIcon className="h-4 w-4" aria-hidden="true" /> Post Suggestion Panel
           </button>
         </div>
-      </div>
+      </section>
 
       {/* Main Settings Form */}
       <form
         onSubmit={handleSubmit}
-        className="bg-gray-800/60 border border-gray-700/80 rounded-xl p-5 space-y-6"
+        className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line"
       >
-        <div className="flex items-center justify-between gap-4 border-b border-gray-700 pb-4">
+        <div className="bg-card px-5 py-4 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h3 className="text-base font-semibold text-white">Suggestion Box Configuration</h3>
-            <p className="text-xs text-gray-400">
+            <h2 className="font-display text-base font-bold text-ink">
+              Suggestion Box Configuration
+            </h2>
+            <p className="text-xs text-ink-muted mt-0.5">
               Control public board delivery, pre-moderation, anonymity defaults, and daily submission limits.
             </p>
           </div>
-          <label className="inline-flex items-center gap-2 text-sm font-medium text-gray-200 cursor-pointer">
+          <label className="inline-flex items-center gap-2 text-sm font-semibold text-ink cursor-pointer select-none">
             <input
               type="checkbox"
               checked={form.enabled}
               onChange={(e) => update('enabled', e.target.checked)}
-              className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500"
+              className="h-4 w-4 rounded border-line bg-card accent-accent"
             />
             Suggestion Box Enabled
           </label>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="bg-card p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label htmlFor={`${fieldId}-board-channel`} className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-board-channel`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Public Suggestion Board Channel (Text or Forum)
             </label>
             <select
               id={`${fieldId}-board-channel`}
               value={form.board_channel_id}
               onChange={(e) => update('board_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
             >
               <option value="">None (slash commands &amp; dashboard only)</option>
               {(textChannels || []).length > 0 && (
@@ -136,20 +140,20 @@ export default function SuggestionSettingsTab({
                 </optgroup>
               )}
             </select>
-            <p className="text-xs text-gray-500 mt-1">
-              Approved suggestions post here with live 👍 / 👎 vote buttons and synced status badges (plus Forum tags when using a Forum channel).
+            <p className="text-xs text-ink-muted mt-1">
+              Approved suggestions post here with live upvote and downvote buttons and synced status badges (plus Forum tags when using a Forum channel).
             </p>
           </div>
 
           <div>
-            <label htmlFor={`${fieldId}-alert-channel`} className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-alert-channel`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Staff Moderation Alert Channel
             </label>
             <select
               id={`${fieldId}-alert-channel`}
               value={form.mod_alert_channel_id}
               onChange={(e) => update('mod_alert_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
             >
               <option value="">None (Dashboard queue only)</option>
               {(textChannels || []).map((ch) => (
@@ -158,62 +162,62 @@ export default function SuggestionSettingsTab({
                 </option>
               ))}
             </select>
-            <p className="text-xs text-gray-500 mt-1">
+            <p className="text-xs text-ink-muted mt-1">
               Posts Approve &amp; Reject review cards whenever a new suggestion awaits approval.
             </p>
           </div>
         </div>
 
-        <div className="space-y-3 pt-4 border-t border-gray-700/70">
-          <label className="flex items-start gap-2.5 text-sm text-gray-200 cursor-pointer">
+        <div className="bg-card p-5 space-y-3.5">
+          <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
             <input
               type="checkbox"
               checked={form.require_approval}
               onChange={(e) => update('require_approval', e.target.checked)}
-              className="mt-0.5 h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500"
+              className="mt-0.5 h-4 w-4 rounded border-line bg-card accent-accent"
             />
             <span>
               Require moderator approval before publishing publicly
-              <span className="block text-xs text-gray-500">
-                Recommended ON for public boards — keeps spam and off-topic submissions out of the voting channel.
+              <span className="block text-xs text-ink-muted">
+                Recommended ON for public boards to keep spam and off-topic submissions out of the voting channel.
               </span>
             </span>
           </label>
 
-          <label className="flex items-start gap-2.5 text-sm text-gray-200 cursor-pointer">
+          <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
             <input
               type="checkbox"
               checked={form.allow_anonymous}
               onChange={(e) => update('allow_anonymous', e.target.checked)}
-              className="mt-0.5 h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500"
+              className="mt-0.5 h-4 w-4 rounded border-line bg-card accent-accent"
             />
             <span>
               Allow anonymous suggestions (anonymous publicly by default)
-              <span className="block text-xs text-gray-500">
+              <span className="block text-xs text-ink-muted">
                 Members can still opt in to show their name; moderators always see the author for accountability.
               </span>
             </span>
           </label>
 
-          <label className="flex items-start gap-2.5 text-sm text-gray-200 cursor-pointer">
+          <label className="flex items-start gap-2.5 text-sm text-ink cursor-pointer">
             <input
               type="checkbox"
               checked={form.auto_create_discussion_thread}
               onChange={(e) => update('auto_create_discussion_thread', e.target.checked)}
-              className="mt-0.5 h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500"
+              className="mt-0.5 h-4 w-4 rounded border-line bg-card accent-accent"
             />
             <span>
               Auto-create a public discussion thread on each suggestion (Text board channels)
-              <span className="block text-xs text-gray-500">
+              <span className="block text-xs text-ink-muted">
                 Gives community members a tidy place to discuss each suggestion without cluttering the board channel.
               </span>
             </span>
           </label>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-gray-700/70">
+        <div className="bg-card p-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label htmlFor={`${fieldId}-suggestions-per-day`} className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-suggestions-per-day`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Max Suggestions per Member (24h)
             </label>
             <input
@@ -223,18 +227,18 @@ export default function SuggestionSettingsTab({
               max={100}
               value={form.suggestions_per_day}
               onChange={(e) => update('suggestions_per_day', e.target.value)}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
             />
           </div>
         </div>
 
-        <div className="flex justify-end pt-2">
+        <div className="bg-inset/35 px-5 py-3.5 flex justify-end">
           <button
             type="submit"
             disabled={busy}
-            className="px-5 py-2 rounded-lg text-sm font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+            className="wlm-pressable px-5 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
           >
-            {busy ? 'Saving…' : 'Save Suggestion Settings'}
+            {busy ? 'Saving...' : 'Save Suggestion Settings'}
           </button>
         </div>
       </form>

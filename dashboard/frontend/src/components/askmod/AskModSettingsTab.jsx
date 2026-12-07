@@ -37,7 +37,7 @@ export default function AskModSettingsTab({
   }, [settings]);
 
   if (!form) {
-    return <p className="text-sm text-gray-400">Loading Ask a Mod settings…</p>;
+    return <p className="text-sm text-ink-muted py-4">Loading Ask a Mod settings...</p>;
   }
 
   const update = (key, val) => setForm((prev) => ({ ...prev, [key]: val }));
@@ -74,22 +74,24 @@ export default function AskModSettingsTab({
   return (
     <div className="space-y-6">
       {/* Permanent Ask a Mod Panel Launcher */}
-      <div className="bg-sky-950/30 border border-sky-500/40 rounded-xl p-5 space-y-3">
-        <div>
-          <h3 className="text-base font-semibold text-white">Post Permanent Ask a Mod Panel</h3>
-          <p className="text-xs text-gray-300 mt-0.5">
+      <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        <div className="bg-sky-bg/55 px-5 py-4">
+          <h2 className="font-display text-base font-bold text-ink">
+            Post Permanent Ask a Mod Panel
+          </h2>
+          <p className="text-xs text-ink-secondary mt-0.5">
             Posts a standing card in Discord with persistent <strong>Ask a Mod</strong> and{' '}
             <strong>My Questions</strong> buttons. Clicking <strong>Ask a Mod</strong> opens a form and launches a private thread with moderators.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="bg-card px-5 py-4 flex flex-wrap items-center gap-3">
           <select
             aria-label="Channel for permanent Ask a Mod panel"
             value={panelChannelId}
             onChange={(e) => setPanelChannelId(e.target.value)}
-            className="flex-1 min-w-[220px] rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white focus-visible:ring-2 focus-visible:ring-accent"
+            className="flex-1 min-w-[220px] rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink focus-visible:ring-2 focus-visible:ring-accent"
           >
-            <option value="">Choose a Discord channel…</option>
+            <option value="">Choose a Discord channel...</option>
             {(textChannels || []).map((ch) => (
               <option key={ch.id} value={ch.id}>
                 #{ch.name}
@@ -100,68 +102,68 @@ export default function AskModSettingsTab({
             type="button"
             disabled={busy || !panelChannelId}
             onClick={() => onPostHubPanel(panelChannelId)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-40"
+            className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
           >
-            <PaperAirplaneIcon className="h-4 w-4" /> Post Ask a Mod Panel
+            <PaperAirplaneIcon className="h-4 w-4" aria-hidden="true" /> Post Ask a Mod Panel
           </button>
         </div>
-      </div>
+      </section>
 
       {/* Main Settings Form */}
       <form
         onSubmit={handleSubmit}
-        className="bg-gray-800/60 border border-gray-700/80 rounded-xl p-5 space-y-6"
+        className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line"
       >
-        <div className="flex items-center justify-between gap-4 border-b border-gray-700 pb-4">
+        <div className="bg-card px-5 py-4 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h3 className="text-base font-semibold text-white">Ask a Mod Configuration</h3>
-            <p className="text-xs text-gray-400">
+            <h2 className="font-display text-base font-bold text-ink">Ask a Mod Configuration</h2>
+            <p className="text-xs text-ink-muted mt-0.5">
               Choose where private threads are hosted, which moderator roles are invited, and thread limits.
             </p>
           </div>
-          <label className="inline-flex items-center gap-2 text-sm font-medium text-gray-200 cursor-pointer">
+          <label className="inline-flex items-center gap-2 text-sm font-semibold text-ink cursor-pointer select-none">
             <input
               type="checkbox"
               checked={form.enabled}
               onChange={(e) => update('enabled', e.target.checked)}
-              className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500"
+              className="h-4 w-4 rounded border-line bg-card accent-accent"
             />
             Ask a Mod Enabled
           </label>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="bg-card p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label htmlFor={`${fieldId}-parent-channel`} className="block text-xs font-medium text-gray-300 mb-1">
-              Private Thread Host Channel <span className="text-amber-300">(Required)</span>
+            <label htmlFor={`${fieldId}-parent-channel`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
+              Private Thread Host Channel <span className="text-ochre-ink">(Required)</span>
             </label>
             <select
               id={`${fieldId}-parent-channel`}
               value={form.parent_channel_id}
               onChange={(e) => update('parent_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
             >
-              <option value="">Select a text channel…</option>
+              <option value="">Select a text channel...</option>
               {(textChannels || []).map((ch) => (
                 <option key={ch.id} value={ch.id}>
                   #{ch.name}
                 </option>
               ))}
             </select>
-            <p className="text-xs text-gray-500 mt-1">
+            <p className="text-xs text-ink-muted mt-1">
               Private threads are created under this channel (often the same channel where you post the Ask a Mod panel). Ensure the bot has <strong>Create Private Threads</strong> &amp; <strong>Manage Threads</strong> permissions.
             </p>
           </div>
 
           <div>
-            <label htmlFor={`${fieldId}-alert-channel`} className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-alert-channel`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Staff Alert Channel (Optional)
             </label>
             <select
               id={`${fieldId}-alert-channel`}
               value={form.staff_alert_channel_id}
               onChange={(e) => update('staff_alert_channel_id', e.target.value)}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
             >
               <option value="">None (thread ping + Dashboard only)</option>
               {(textChannels || []).map((ch) => (
@@ -170,36 +172,38 @@ export default function AskModSettingsTab({
                 </option>
               ))}
             </select>
-            <p className="text-xs text-gray-500 mt-1">
+            <p className="text-xs text-ink-muted mt-1">
               Posts a summary card with a direct Jump-to-Thread &amp; Claim button whenever a member opens a new Ask a Mod thread.
             </p>
           </div>
         </div>
 
         {/* Moderator roles to ping/add */}
-        <div className="space-y-2 pt-4 border-t border-gray-700/70">
+        <div className="bg-card p-5 space-y-2.5">
           <div>
-            <p className="text-xs font-medium text-gray-300">
+            <p className="text-xs font-semibold text-ink-secondary">
               Moderator Roles Invited into New Private Threads (Optional Override)
             </p>
-            <p className="text-xs text-gray-500 mt-0.5">
+            <p className="text-xs text-ink-muted mt-0.5">
               Leave unchecked to automatically use your configured moderator roles (
-              {(settings.fallback_mod_role_ids || []).length} role
-              {(settings.fallback_mod_role_ids || []).length === 1 ? '' : 's'} from server config).
+              <span className="font-mono tabular-nums">
+                {(settings.fallback_mod_role_ids || []).length}
+              </span>{' '}
+              role{(settings.fallback_mod_role_ids || []).length === 1 ? '' : 's'} from server config).
             </p>
           </div>
           {selectableRoles.length > 0 && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-44 overflow-y-auto bg-gray-900/60 border border-gray-700/80 rounded-lg p-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-44 overflow-y-auto bg-inset/45 border border-line rounded-lg p-3">
               {selectableRoles.map((role) => (
                 <label
                   key={role.id}
-                  className="inline-flex items-center gap-2 text-xs text-gray-200 cursor-pointer truncate"
+                  className="inline-flex items-center gap-2 text-xs text-ink cursor-pointer truncate"
                 >
                   <input
                     type="checkbox"
                     checked={form.ping_role_ids.includes(role.id)}
                     onChange={() => toggleRole(role.id)}
-                    className="h-3.5 w-3.5 rounded border-gray-600 bg-gray-900 text-indigo-500 shrink-0"
+                    className="h-3.5 w-3.5 rounded border-line bg-card accent-accent shrink-0"
                   />
                   <span className="truncate">@{role.name}</span>
                 </label>
@@ -209,9 +213,9 @@ export default function AskModSettingsTab({
         </div>
 
         {/* Limits & Auto-archive */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-gray-700/70">
+        <div className="bg-card p-5 grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label htmlFor={`${fieldId}-max-open`} className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-max-open`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Max Open Threads per Member
             </label>
             <input
@@ -221,11 +225,11 @@ export default function AskModSettingsTab({
               max={10}
               value={form.max_open_per_user}
               onChange={(e) => update('max_open_per_user', e.target.value)}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
             />
           </div>
           <div>
-            <label htmlFor={`${fieldId}-cooldown`} className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-cooldown`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Cooldown Between Threads (minutes)
             </label>
             <input
@@ -235,18 +239,18 @@ export default function AskModSettingsTab({
               max={1440}
               value={form.cooldown_minutes}
               onChange={(e) => update('cooldown_minutes', e.target.value)}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
             />
           </div>
           <div>
-            <label htmlFor={`${fieldId}-auto-archive`} className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-auto-archive`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Discord Auto-Archive Duration
             </label>
             <select
               id={`${fieldId}-auto-archive`}
               value={form.auto_archive_minutes}
               onChange={(e) => update('auto_archive_minutes', Number(e.target.value))}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink"
             >
               {AUTO_ARCHIVE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -258,9 +262,9 @@ export default function AskModSettingsTab({
         </div>
 
         {/* Welcome message & DM on close */}
-        <div className="space-y-3 pt-4 border-t border-gray-700/70">
+        <div className="bg-card p-5 space-y-3">
           <div>
-            <label htmlFor={`${fieldId}-welcome-message`} className="block text-xs font-medium text-gray-300 mb-1">
+            <label htmlFor={`${fieldId}-welcome-message`} className="block text-xs font-semibold text-ink-secondary mb-1.5">
               Custom Welcome Note Inside New Threads (Optional)
             </label>
             <textarea
@@ -269,28 +273,28 @@ export default function AskModSettingsTab({
               maxLength={1000}
               value={form.welcome_message}
               onChange={(e) => update('welcome_message', e.target.value)}
-              placeholder="e.g. Thanks for reaching out! A moderator will be with you soon — feel free to drop screenshots or links here."
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+              placeholder="e.g. Thanks for reaching out! A moderator will be with you soon. Feel free to drop screenshots or links here."
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
             />
           </div>
-          <label className="inline-flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
+          <label className="inline-flex items-center gap-2 text-sm text-ink cursor-pointer select-none">
             <input
               type="checkbox"
               checked={form.dm_on_close}
               onChange={(e) => update('dm_on_close', e.target.checked)}
-              className="h-4 w-4 rounded border-gray-600 bg-gray-900 text-indigo-500"
+              className="h-4 w-4 rounded border-line bg-card accent-accent"
             />
             Send a polite best-effort DM summary to the member when a thread is closed
           </label>
         </div>
 
-        <div className="flex justify-end pt-2">
+        <div className="bg-inset/35 px-5 py-3.5 flex justify-end">
           <button
             type="submit"
             disabled={busy}
-            className="px-5 py-2 rounded-lg text-sm font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+            className="wlm-pressable px-5 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
           >
-            {busy ? 'Saving…' : 'Save Ask a Mod Settings'}
+            {busy ? 'Saving...' : 'Save Ask a Mod Settings'}
           </button>
         </div>
       </form>

@@ -10,13 +10,22 @@ const PAGE_SIZE = 30;
 
 const SOURCE_FILTERS = [
   { id: 'all', label: 'All Sources' },
-  { id: 'message', label: '💬 Message' },
-  { id: 'voice', label: '🎙️ Voice' },
-  { id: 'reaction', label: '✨ Reaction' },
-  { id: 'admin_award', label: '🛡️ Admin' },
-  { id: 'system', label: '⚙️ System' },
-  { id: 'reset', label: '🔄 Reset' },
+  { id: 'message', label: 'Message' },
+  { id: 'voice', label: 'Voice' },
+  { id: 'reaction', label: 'Reaction' },
+  { id: 'admin_award', label: 'Admin' },
+  { id: 'system', label: 'System' },
+  { id: 'reset', label: 'Reset' },
 ];
+
+const SOURCE_BADGE_CLASSES = {
+  message: 'bg-accent-soft text-accent-ink border-accent-border',
+  voice: 'bg-sage-bg text-sage-ink border-sage-border',
+  reaction: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+  admin_award: 'bg-sunbeam-bg text-sunbeam-ink border-ochre-border',
+  system: 'bg-sky-bg text-sky-ink border-sky-border',
+  reset: 'bg-clay-bg text-clay-ink border-clay-border',
+};
 
 export default function XpLedgerTab({ canModerate, refreshKey }) {
   const { openDossier } = useDossier();
@@ -62,22 +71,28 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
   const total = data?.total || 0;
 
   return (
-    <section className="rounded-xl bg-gray-800 border border-gray-700 overflow-hidden">
-      <div className="px-5 py-4 border-b border-gray-700 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <ClipboardDocumentListIcon className="h-5 w-5 text-indigo-400" />
+    <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+      <div className="bg-card px-5 py-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <ClipboardDocumentListIcon className="h-5 w-5 text-accent-ink shrink-0" aria-hidden="true" />
             <div>
-              <h3 className="text-base font-semibold text-white">Immutable XP Audit Ledger</h3>
-              <p className="text-xs text-gray-400">
-                Append-only history of every XP award, deduction, and reset ({formatNumber(total)} matching rows).
+              <h2 className="font-display text-base font-bold text-ink">
+                Immutable XP Audit Ledger
+              </h2>
+              <p className="text-xs text-ink-muted">
+                Append-only history of every XP award, deduction, and reset (
+                <span className="font-mono tabular-nums">{formatNumber(total)}</span> matching rows).
               </p>
             </div>
           </div>
 
-          <form onSubmit={handleApplyUserFilter} className="flex items-center gap-1.5">
+          <form onSubmit={handleApplyUserFilter} className="flex flex-wrap items-center gap-1.5">
             <div className="relative">
-              <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <MagnifyingGlassIcon
+                className="h-4 w-4 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
               <input
                 type="text"
                 inputMode="numeric"
@@ -85,12 +100,12 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
                 onChange={(e) => setUserIdInput(e.target.value)}
                 placeholder="Filter by Discord User ID"
                 aria-label="Filter ledger by Discord User ID"
-                className="w-52 rounded-lg bg-gray-900 border border-gray-700 pl-8 pr-3 py-1.5 text-xs text-white placeholder-gray-500"
+                className="w-52 rounded-lg bg-canvas border border-line pl-8 pr-3 py-1.5 text-xs font-mono text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
               />
             </div>
             <button
               type="submit"
-              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white"
+              className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
             >
               Filter
             </button>
@@ -102,7 +117,7 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
                   setAppliedUserId('');
                   setOffset(0);
                 }}
-                className="px-2 py-1.5 rounded-lg text-xs font-medium bg-gray-900 border border-gray-700 text-gray-300 hover:text-white"
+                className="wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover border border-line text-ink-secondary hover:text-ink"
               >
                 Clear
               </button>
@@ -121,10 +136,10 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
                   setSourceFilter(f.id);
                   setOffset(0);
                 }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                   sourceFilter === f.id
-                    ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200'
-                    : 'bg-gray-900 border-gray-700 text-gray-300 hover:bg-gray-700'
+                    ? 'bg-accent-soft border-accent text-accent-ink'
+                    : 'bg-canvas border-line text-ink-secondary hover:bg-hover hover:text-ink'
                 }`}
               >
                 {f.label}
@@ -138,20 +153,20 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
                 type="button"
                 disabled={offset === 0 || loading}
                 onClick={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}
-                className="px-2.5 py-1.5 rounded bg-gray-900 border border-gray-700 text-white disabled:opacity-40"
+                className="wlm-pressable px-2.5 py-1.5 rounded-lg bg-canvas hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
               >
                 Previous
               </button>
-              <span className="text-gray-400">
+              <span className="font-mono text-ink-muted tabular-nums">
                 {total === 0
                   ? '0 entries'
-                  : `${Math.min(offset + 1, total)}–${Math.min(offset + PAGE_SIZE, total)} of ${formatNumber(total)}`}
+                  : `${Math.min(offset + 1, total)}-${Math.min(offset + PAGE_SIZE, total)} of ${formatNumber(total)}`}
               </span>
               <button
                 type="button"
                 disabled={offset + PAGE_SIZE >= total || loading}
                 onClick={() => setOffset((o) => o + PAGE_SIZE)}
-                className="px-2.5 py-1.5 rounded bg-gray-900 border border-gray-700 text-white disabled:opacity-40"
+                className="wlm-pressable px-2.5 py-1.5 rounded-lg bg-canvas hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
               >
                 Next
               </button>
@@ -163,29 +178,29 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
       {error && (
         <div
           role="alert"
-          className="m-4 rounded-lg bg-red-950/60 border border-red-700 px-4 py-3 text-xs text-red-200 flex items-center justify-between gap-2"
+          className="bg-clay-bg px-5 py-3.5 text-xs text-clay-ink flex flex-wrap items-center justify-between gap-2"
         >
           <span>{error}</span>
           <button
             type="button"
             onClick={loadLedger}
-            className="px-2.5 py-1 rounded bg-clay-fill hover:opacity-90 text-on-accent font-medium"
+            className="wlm-pressable px-3 py-1 rounded-lg bg-clay-fill hover:opacity-90 text-on-accent font-semibold"
           >
             Retry
           </button>
         </div>
       )}
 
-      <div className="overflow-x-auto">
+      <div className="bg-card overflow-x-auto">
         {loading && !data ? (
-          <p className="p-8 text-center text-sm text-gray-400">Loading immutable XP ledger...</p>
+          <p className="p-8 text-center text-sm text-ink-muted">Loading immutable XP ledger...</p>
         ) : entries.length === 0 ? (
-          <p className="p-8 text-center text-sm text-gray-400">
+          <p className="p-8 text-center text-sm text-ink-muted">
             No XP ledger entries match the current filters yet.
           </p>
         ) : (
           <table className="w-full text-left text-sm">
-            <thead className="bg-gray-900/70 text-xs uppercase tracking-wider text-gray-400 border-b border-gray-700">
+            <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
               <tr>
                 <th className="py-3 px-4">When</th>
                 <th className="py-3 px-4">Member</th>
@@ -195,13 +210,15 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
                 <th className="py-3 px-4 hidden md:table-cell">Actor</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-700/70">
+            <tbody className="divide-y divide-line">
               {entries.map((row) => {
                 const badge = xpSourceBadge(row.source);
+                const badgeClasses =
+                  SOURCE_BADGE_CLASSES[row.source] || 'bg-inset text-ink-secondary border-line';
                 const positive = row.amount >= 0;
                 return (
-                  <tr key={row.id} className="hover:bg-gray-700/35">
-                    <td className="py-2.5 px-4 text-xs text-gray-400 whitespace-nowrap">
+                  <tr key={row.id} className="hover:bg-hover/60 transition-colors">
+                    <td className="py-2.5 px-4 text-xs text-ink-muted whitespace-nowrap">
                       <TimeDisplay value={row.created_at} />
                     </td>
                     <td className="py-2.5 px-4">
@@ -210,19 +227,19 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
                           <img
                             src={row.user_avatar_url}
                             alt={row.user_name}
-                            className="h-6 w-6 rounded-full border border-gray-600 shrink-0"
+                            className="h-6 w-6 rounded-full border border-line shrink-0"
                           />
                         )}
                         {canModerate ? (
                           <button
                             type="button"
                             onClick={() => openDossier(row.user_id, row.user_name)}
-                            className="text-xs font-medium text-indigo-300 hover:underline truncate max-w-[160px]"
+                            className="text-xs font-semibold text-accent-ink hover:underline truncate max-w-[160px]"
                           >
                             {row.user_name}
                           </button>
                         ) : (
-                          <span className="text-xs font-medium text-white truncate max-w-[160px]">
+                          <span className="text-xs font-semibold text-ink truncate max-w-[160px]">
                             {row.user_name}
                           </span>
                         )}
@@ -230,23 +247,26 @@ export default function XpLedgerTab({ canModerate, refreshKey }) {
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium border ${badge.classes}`}
+                        className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border ${badgeClasses}`}
                       >
                         {badge.label}
                       </span>
                     </td>
                     <td
-                      className={`py-2.5 px-4 text-right font-semibold text-xs whitespace-nowrap ${
-                        positive ? 'text-emerald-300' : 'text-red-300'
+                      className={`py-2.5 px-4 text-right font-mono font-semibold text-xs whitespace-nowrap tabular-nums ${
+                        positive ? 'text-sage-ink' : 'text-clay-ink'
                       }`}
                     >
                       {positive ? `+${formatNumber(row.amount)}` : formatNumber(row.amount)} XP
                     </td>
-                    <td className="py-2.5 px-4 text-xs text-gray-200 max-w-xs truncate" title={row.reason}>
-                      {row.reason || '—'}
+                    <td
+                      className="py-2.5 px-4 text-xs text-ink-secondary max-w-xs truncate"
+                      title={row.reason}
+                    >
+                      {row.reason || <span className="text-ink-muted">None</span>}
                     </td>
-                    <td className="py-2.5 px-4 text-xs text-gray-400 whitespace-nowrap hidden md:table-cell">
-                      {row.actor_name || (row.actor_id ? row.actor_id : 'Automatic')}
+                    <td className="py-2.5 px-4 text-xs text-ink-muted whitespace-nowrap hidden md:table-cell">
+                      {row.actor_name || (row.actor_id ? <span className="font-mono tabular-nums">{row.actor_id}</span> : 'Automatic')}
                     </td>
                   </tr>
                 );

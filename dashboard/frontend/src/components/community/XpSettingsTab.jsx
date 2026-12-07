@@ -1,9 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BoltIcon,
+  ChatBubbleLeftIcon,
   ExclamationTriangleIcon,
+  FolderIcon,
+  MicrophoneIcon,
+  NoSymbolIcon,
   PlusIcon,
+  ShieldCheckIcon,
   ShieldExclamationIcon,
+  SparklesIcon,
+  SpeakerXMarkIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../../api';
@@ -42,6 +49,9 @@ function arraysEqual(a, b) {
   }
   return true;
 }
+
+const INPUT_CLASS =
+  'w-full rounded-lg bg-canvas border border-line px-2.5 py-1.5 text-sm font-mono tabular-nums text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent';
 
 export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   const toast = useToast();
@@ -331,20 +341,20 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   };
 
   if (loading && !form) {
-    return <div className="text-sm text-gray-400 py-8">Loading XP engine configuration...</div>;
+    return <div className="text-sm text-ink-muted py-8">Loading XP engine configuration...</div>;
   }
 
   if (error && !form) {
     return (
       <div
         role="alert"
-        className="rounded-xl bg-red-950/60 border border-red-700 p-5 text-sm text-red-200 flex items-center justify-between gap-3"
+        className="rounded-xl bg-clay-bg border border-clay-border p-5 text-sm text-clay-ink flex flex-wrap items-center justify-between gap-3"
       >
         <span>Couldn&apos;t load XP settings: {error}</span>
         <button
           type="button"
           onClick={loadSettings}
-          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
+          className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
         >
           Retry
         </button>
@@ -357,247 +367,260 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
   return (
     <div className="space-y-6">
       <form onSubmit={handleSaveSettings} className="space-y-6">
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          {/* Message XP Card */}
-          <section className="rounded-xl bg-gray-800 border border-gray-700 p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">💬 Message XP</h3>
-              <label className="inline-flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(form.message_xp_enabled)}
-                  onChange={(e) => updateField('message_xp_enabled', e.target.checked)}
-                  className="rounded border-gray-600 bg-gray-900 accent-indigo-500"
-                />
-                Enabled
-              </label>
+        {/* Passive XP Channels: Message / Voice / Reaction in a unified hairline grid */}
+        <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <div className="grid grid-cols-1 lg:grid-cols-3 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card">
+            {/* Message XP */}
+            <div className="p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-sm font-bold text-ink inline-flex items-center gap-2">
+                  <ChatBubbleLeftIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
+                  Message XP
+                </h2>
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-ink-secondary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.message_xp_enabled)}
+                    onChange={(e) => updateField('message_xp_enabled', e.target.checked)}
+                    className="h-4 w-4 rounded border-line bg-card accent-accent"
+                  />
+                  Enabled
+                </label>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <label className="space-y-1">
+                  <span className="text-ink-muted font-medium">Min XP</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={0}
+                    max={1000}
+                    value={form.message_xp_min}
+                    onChange={(e) => updateField('message_xp_min', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-ink-muted font-medium">Max XP</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={0}
+                    max={1000}
+                    value={form.message_xp_max}
+                    onChange={(e) => updateField('message_xp_max', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-ink-muted font-medium">Cooldown (sec)</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={5}
+                    max={3600}
+                    value={form.message_cooldown_seconds}
+                    onChange={(e) => updateField('message_cooldown_seconds', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-ink-muted font-medium">Min Chars</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={0}
+                    max={500}
+                    value={form.message_min_length}
+                    onChange={(e) => updateField('message_min_length', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="col-span-2 space-y-1">
+                  <span className="text-ink-muted font-medium">UTC Daily Cap (0 = unlimited)</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={0}
+                    max={100000}
+                    value={form.message_daily_cap}
+                    onChange={(e) => updateField('message_daily_cap', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+              </div>
             </div>
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
-              <label className="space-y-1">
-                <span className="text-gray-400">Min XP</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={0}
-                  max={1000}
-                  value={form.message_xp_min}
-                  onChange={(e) => updateField('message_xp_min', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-gray-400">Max XP</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={0}
-                  max={1000}
-                  value={form.message_xp_max}
-                  onChange={(e) => updateField('message_xp_max', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-gray-400">Cooldown (sec)</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={5}
-                  max={3600}
-                  value={form.message_cooldown_seconds}
-                  onChange={(e) => updateField('message_cooldown_seconds', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-gray-400">Min Chars</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={0}
-                  max={500}
-                  value={form.message_min_length}
-                  onChange={(e) => updateField('message_min_length', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="col-span-2 space-y-1">
-                <span className="text-gray-400">UTC Daily Cap (0 = unlimited)</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={0}
-                  max={100000}
-                  value={form.message_daily_cap}
-                  onChange={(e) => updateField('message_daily_cap', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-            </div>
-          </section>
 
-          {/* Voice XP Card */}
-          <section className="rounded-xl bg-gray-800 border border-gray-700 p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">🎙️ Voice XP</h3>
-              <label className="inline-flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(form.voice_xp_enabled)}
-                  onChange={(e) => updateField('voice_xp_enabled', e.target.checked)}
-                  className="rounded border-gray-600 bg-gray-900 accent-emerald-500"
-                />
-                Enabled
-              </label>
+            {/* Voice XP */}
+            <div className="p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-sm font-bold text-ink inline-flex items-center gap-2">
+                  <MicrophoneIcon className="h-4 w-4 text-sage-ink shrink-0" aria-hidden="true" />
+                  Voice XP
+                </h2>
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-ink-secondary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.voice_xp_enabled)}
+                    onChange={(e) => updateField('voice_xp_enabled', e.target.checked)}
+                    className="h-4 w-4 rounded border-line bg-card accent-accent"
+                  />
+                  Enabled
+                </label>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <label className="space-y-1">
+                  <span className="text-ink-muted font-medium">XP / Interval</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={0}
+                    max={1000}
+                    value={form.voice_xp_per_interval}
+                    onChange={(e) => updateField('voice_xp_per_interval', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-ink-muted font-medium">Interval (min)</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={1}
+                    max={60}
+                    value={form.voice_interval_minutes}
+                    onChange={(e) => updateField('voice_interval_minutes', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="col-span-2 space-y-1">
+                  <span className="text-ink-muted font-medium">Min Non-Bot Members in Channel</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={1}
+                    max={50}
+                    value={form.voice_min_channel_members}
+                    onChange={(e) => updateField('voice_min_channel_members', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="col-span-2 space-y-1">
+                  <span className="text-ink-muted font-medium">UTC Daily Cap (0 = unlimited)</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={0}
+                    max={100000}
+                    value={form.voice_daily_cap}
+                    onChange={(e) => updateField('voice_daily_cap', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+              </div>
+              <p className="text-xs text-ink-muted">
+                Automatically skips AFK channels, excluded channels/categories, and solo farming.
+              </p>
             </div>
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
-              <label className="space-y-1">
-                <span className="text-gray-400">XP / Interval</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={0}
-                  max={1000}
-                  value={form.voice_xp_per_interval}
-                  onChange={(e) => updateField('voice_xp_per_interval', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-gray-400">Interval (min)</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={1}
-                  max={60}
-                  value={form.voice_interval_minutes}
-                  onChange={(e) => updateField('voice_interval_minutes', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="col-span-2 space-y-1">
-                <span className="text-gray-400">Min Non-Bot Members in Channel</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={1}
-                  max={50}
-                  value={form.voice_min_channel_members}
-                  onChange={(e) => updateField('voice_min_channel_members', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="col-span-2 space-y-1">
-                <span className="text-gray-400">UTC Daily Cap (0 = unlimited)</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={0}
-                  max={100000}
-                  value={form.voice_daily_cap}
-                  onChange={(e) => updateField('voice_daily_cap', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-            </div>
-            <p className="text-[11px] text-gray-400">
-              Automatically skips AFK channels, excluded channels/categories, and solo farming.
-            </p>
-          </section>
 
-          {/* Reaction XP Card */}
-          <section className="rounded-xl bg-gray-800 border border-gray-700 p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">✨ Reaction XP</h3>
-              <label className="inline-flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(form.reaction_xp_enabled)}
-                  onChange={(e) => updateField('reaction_xp_enabled', e.target.checked)}
-                  className="rounded border-gray-600 bg-gray-900 accent-amber-500"
-                />
-                Enabled
-              </label>
+            {/* Reaction XP */}
+            <div className="p-5 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display text-sm font-bold text-ink inline-flex items-center gap-2">
+                  <SparklesIcon className="h-4 w-4 text-ochre-ink shrink-0" aria-hidden="true" />
+                  Reaction XP
+                </h2>
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-ink-secondary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.reaction_xp_enabled)}
+                    onChange={(e) => updateField('reaction_xp_enabled', e.target.checked)}
+                    className="h-4 w-4 rounded border-line bg-card accent-accent"
+                  />
+                  Enabled
+                </label>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <label className="space-y-1">
+                  <span className="text-ink-muted font-medium">Min XP</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={0}
+                    max={500}
+                    value={form.reaction_xp_min}
+                    onChange={(e) => updateField('reaction_xp_min', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-ink-muted font-medium">Max XP</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={0}
+                    max={500}
+                    value={form.reaction_xp_max}
+                    onChange={(e) => updateField('reaction_xp_max', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="col-span-2 space-y-1">
+                  <span className="text-ink-muted font-medium">Cooldown (sec)</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={5}
+                    max={3600}
+                    value={form.reaction_cooldown_seconds}
+                    onChange={(e) => updateField('reaction_cooldown_seconds', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+                <label className="col-span-2 space-y-1">
+                  <span className="text-ink-muted font-medium">UTC Daily Cap (0 = unlimited)</span>
+                  <input
+                    type="number"
+                    required
+                    step="1"
+                    min={0}
+                    max={100000}
+                    value={form.reaction_daily_cap}
+                    onChange={(e) => updateField('reaction_daily_cap', e.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </label>
+              </div>
+              <p className="text-xs text-ink-muted">
+                Self-reactions and reactions on bot messages are automatically ignored.
+              </p>
             </div>
-            <div className="grid grid-cols-2 gap-2.5 text-xs">
-              <label className="space-y-1">
-                <span className="text-gray-400">Min XP</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={0}
-                  max={500}
-                  value={form.reaction_xp_min}
-                  onChange={(e) => updateField('reaction_xp_min', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-gray-400">Max XP</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={0}
-                  max={500}
-                  value={form.reaction_xp_max}
-                  onChange={(e) => updateField('reaction_xp_max', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="col-span-2 space-y-1">
-                <span className="text-gray-400">Cooldown (sec)</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={5}
-                  max={3600}
-                  value={form.reaction_cooldown_seconds}
-                  onChange={(e) => updateField('reaction_cooldown_seconds', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-              <label className="col-span-2 space-y-1">
-                <span className="text-gray-400">UTC Daily Cap (0 = unlimited)</span>
-                <input
-                  type="number"
-                  required
-                  step="1"
-                  min={0}
-                  max={100000}
-                  value={form.reaction_daily_cap}
-                  onChange={(e) => updateField('reaction_daily_cap', e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-white"
-                />
-              </label>
-            </div>
-            <p className="text-[11px] text-gray-400">
-              Self-reactions and reactions on bot messages are automatically ignored.
-            </p>
-          </section>
-        </div>
+          </div>
 
-        {/* Admin Safety Cap & Passive XP Exclusions */}
-        <section className="rounded-xl bg-gray-800 border border-gray-700 p-5 space-y-5">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-            <div className="space-y-2">
-              <h3 className="text-sm font-semibold text-white">🛡️ Admin Daily Award Guardrail</h3>
-              <p className="text-xs text-gray-400">
-                Caps total positive admin XP granted to any single member per UTC day (negative deductions &amp; resets are always allowed).
+          {/* Admin Safety Cap & Role Exclusions */}
+          <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-line bg-card">
+            <div className="p-5 space-y-2.5">
+              <h3 className="font-display text-sm font-bold text-ink inline-flex items-center gap-2">
+                <ShieldCheckIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
+                Admin Daily Award Guardrail
+              </h3>
+              <p className="text-xs text-ink-muted">
+                Caps total positive admin XP granted to any single member per UTC day (negative deductions and resets are always allowed).
               </p>
               <label className="block space-y-1 text-xs">
-                <span className="text-gray-300">Max Admin Award XP / Member / UTC Day</span>
+                <span className="text-ink-secondary font-medium">Max Admin Award XP / Member / UTC Day</span>
                 <input
                   type="number"
                   required
@@ -606,14 +629,17 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                   max={1000000}
                   value={form.admin_daily_award_cap}
                   onChange={(e) => updateField('admin_daily_award_cap', e.target.value)}
-                  className="w-56 rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-white"
+                  className="w-56 rounded-lg bg-canvas border border-line px-3 py-1.5 text-sm font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
                 />
               </label>
             </div>
 
-            <div className="space-y-2">
-              <h3 className="text-sm font-semibold text-white">🚫 Excluded Roles (No Passive XP)</h3>
-              <p className="text-xs text-gray-400">
+            <div className="p-5 space-y-2.5">
+              <h3 className="font-display text-sm font-bold text-ink inline-flex items-center gap-2">
+                <NoSymbolIcon className="h-4 w-4 text-ink-secondary shrink-0" aria-hidden="true" />
+                Excluded Roles (No Passive XP)
+              </h3>
+              <p className="text-xs text-ink-muted">
                 Members holding any role below will not earn Message, Voice, or Reaction XP.
               </p>
               <div className="flex gap-2">
@@ -621,7 +647,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                   value={roleToExclude}
                   onChange={(e) => setRoleToExclude(e.target.value)}
                   aria-label="Select role to exclude from passive XP"
-                  className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-xs text-white"
+                  className="flex-1 rounded-lg bg-canvas border border-line px-3 py-1.5 text-xs text-ink"
                 >
                   <option value="">Choose a role to exclude...</option>
                   {selectableRoles
@@ -636,7 +662,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                   type="button"
                   disabled={!roleToExclude}
                   onClick={handleAddExcludedRole}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-40"
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-inset hover:bg-hover border border-line text-ink disabled:opacity-40"
                 >
                   Add
                 </button>
@@ -648,14 +674,14 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                     return (
                       <span
                         key={rid}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs bg-inset border border-line text-ink"
                       >
                         @{meta?.name || rid}
                         <button
                           type="button"
                           onClick={() => handleRemoveExcludedRole(rid)}
                           aria-label={`Remove excluded role ${meta?.name || rid}`}
-                          className="text-gray-400 hover:text-red-300"
+                          className="text-ink-muted hover:text-clay-ink font-semibold"
                         >
                           ×
                         </button>
@@ -667,10 +693,14 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-4 border-t border-gray-700/80">
-            <div className="space-y-2">
-              <h3 className="text-sm font-semibold text-white">🔇 Excluded Channels (No Passive XP)</h3>
-              <p className="text-xs text-gray-400">
+          {/* Channel & Category Exclusions */}
+          <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-line bg-card">
+            <div className="p-5 space-y-2.5">
+              <h3 className="font-display text-sm font-bold text-ink inline-flex items-center gap-2">
+                <SpeakerXMarkIcon className="h-4 w-4 text-ink-secondary shrink-0" aria-hidden="true" />
+                Excluded Channels (No Passive XP)
+              </h3>
+              <p className="text-xs text-ink-muted">
                 Messages, voice sessions, and reactions in these channels will not grant XP.
               </p>
               <div className="flex gap-2">
@@ -678,14 +708,14 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                   value={channelToExclude}
                   onChange={(e) => setChannelToExclude(e.target.value)}
                   aria-label="Select channel to exclude from passive XP"
-                  className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-xs text-white"
+                  className="flex-1 rounded-lg bg-canvas border border-line px-3 py-1.5 text-xs text-ink"
                 >
                   <option value="">Choose a channel to exclude...</option>
                   {selectableChannels
                     .filter((c) => !xpExcludedChannels.includes(c.id))
                     .map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.kind === 'voice' || c.kind === 'stage' ? `🔊 ${c.name}` : `#${c.name}`}
+                        {c.kind === 'voice' || c.kind === 'stage' ? `Voice: ${c.name}` : `#${c.name}`}
                         {c.parent_name ? ` (${c.parent_name})` : ''}
                       </option>
                     ))}
@@ -694,7 +724,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                   type="button"
                   disabled={!channelToExclude}
                   onClick={handleAddExcludedChannel}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-40"
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-inset hover:bg-hover border border-line text-ink disabled:opacity-40"
                 >
                   Add
                 </button>
@@ -705,7 +735,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                     const ch = getChannel(cid);
                     const label = ch
                       ? ch.kind === 'voice' || ch.kind === 'stage'
-                        ? `🔊 ${ch.name}`
+                        ? `Voice: ${ch.name}`
                         : `#${ch.name}`
                       : botConnected
                         ? `Removed channel (${cid})`
@@ -713,14 +743,14 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                     return (
                       <span
                         key={cid}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs bg-inset border border-line text-ink"
                       >
                         {label}
                         <button
                           type="button"
                           onClick={() => handleRemoveExcludedChannel(cid)}
                           aria-label={`Remove excluded channel ${label}`}
-                          className="text-gray-400 hover:text-red-300"
+                          className="text-ink-muted hover:text-clay-ink font-semibold"
                         >
                           ×
                         </button>
@@ -729,13 +759,16 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                   })}
                 </div>
               ) : (
-                <p className="text-[11px] text-gray-500">No individual channels excluded.</p>
+                <p className="text-xs text-ink-muted">No individual channels excluded.</p>
               )}
             </div>
 
-            <div className="space-y-2">
-              <h3 className="text-sm font-semibold text-white">📁 Excluded Categories (No Passive XP)</h3>
-              <p className="text-xs text-gray-400">
+            <div className="p-5 space-y-2.5">
+              <h3 className="font-display text-sm font-bold text-ink inline-flex items-center gap-2">
+                <FolderIcon className="h-4 w-4 text-ink-secondary shrink-0" aria-hidden="true" />
+                Excluded Categories (No Passive XP)
+              </h3>
+              <p className="text-xs text-ink-muted">
                 Every text, forum, and voice channel inside these categories will be excluded from passive XP.
               </p>
               <div className="flex gap-2">
@@ -743,7 +776,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                   value={categoryToExclude}
                   onChange={(e) => setCategoryToExclude(e.target.value)}
                   aria-label="Select category to exclude from passive XP"
-                  className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-xs text-white"
+                  className="flex-1 rounded-lg bg-canvas border border-line px-3 py-1.5 text-xs text-ink"
                 >
                   <option value="">Choose a category to exclude...</option>
                   {(categories || [])
@@ -758,7 +791,7 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                   type="button"
                   disabled={!categoryToExclude}
                   onClick={handleAddExcludedCategory}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-40"
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-inset hover:bg-hover border border-line text-ink disabled:opacity-40"
                 >
                   Add
                 </button>
@@ -775,14 +808,14 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                     return (
                       <span
                         key={cid}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-gray-900 border border-gray-700 text-gray-200"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs bg-inset border border-line text-ink"
                       >
                         {label}
                         <button
                           type="button"
                           onClick={() => handleRemoveExcludedCategory(cid)}
                           aria-label={`Remove excluded category ${label}`}
-                          className="text-gray-400 hover:text-red-300"
+                          className="text-ink-muted hover:text-clay-ink font-semibold"
                         >
                           ×
                         </button>
@@ -791,19 +824,20 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                   })}
                 </div>
               ) : (
-                <p className="text-[11px] text-gray-500">No categories excluded.</p>
+                <p className="text-xs text-ink-muted">No categories excluded.</p>
               )}
             </div>
           </div>
 
-          <div className="pt-2 border-t border-gray-700 flex flex-wrap items-center justify-between gap-3">
-            <span className="text-xs text-gray-400">
-              Channel &amp; category exclusions save with XP settings and stay synced with <code>/xp exclude</code>.
+          <div className="bg-inset/35 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-ink-muted">
+              Channel and category exclusions save with XP settings and stay synced with{' '}
+              <code className="font-mono text-accent-ink">/xp exclude</code>.
             </span>
             <button
               type="submit"
               disabled={saving}
-              className="px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+              className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
             >
               {saving ? 'Saving Settings...' : 'Save XP Engine Settings'}
             </button>
@@ -812,98 +846,103 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
       </form>
 
       {/* Role XP Multipliers */}
-      <section className="rounded-xl bg-gray-800 border border-gray-700 p-5 space-y-4">
-        <div className="flex items-center gap-2">
-          <BoltIcon className="h-5 w-5 text-amber-400" />
-          <div>
-            <h3 className="text-base font-semibold text-white">Per-Role XP Multipliers</h3>
-            <p className="text-xs text-gray-400">
-              Boost or dampen passive XP for specific roles (0.1×–10.0×). When a member holds multiple roles, the highest multiplier wins.
-            </p>
+      <section className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        <div className="bg-card px-5 py-4 space-y-4">
+          <div className="flex items-center gap-2.5">
+            <BoltIcon className="h-5 w-5 text-ochre-ink shrink-0" aria-hidden="true" />
+            <div>
+              <h2 className="font-display text-base font-bold text-ink">Per-Role XP Multipliers</h2>
+              <p className="text-xs text-ink-muted">
+                Boost or dampen passive XP for specific roles (0.1x to 10.0x). When a member holds multiple roles, the highest multiplier wins.
+              </p>
+            </div>
           </div>
+
+          <form onSubmit={handleUpsertMultiplier} className="flex flex-wrap items-end gap-2.5">
+            <label className="flex-1 min-w-[200px] space-y-1 text-xs">
+              <span className="text-ink-muted font-medium">Server Role</span>
+              <select
+                value={multRoleId}
+                onChange={(e) => setMultRoleId(e.target.value)}
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink"
+              >
+                <option value="">Choose a role...</option>
+                {selectableRoles.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    @{r.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="w-40 space-y-1 text-xs">
+              <span className="text-ink-muted font-medium">Multiplier (0.1-10.0)</span>
+              <input
+                type="number"
+                required
+                step="0.05"
+                min={0.1}
+                max={10.0}
+                value={multValue}
+                onChange={(e) => setMultValue(e.target.value)}
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={multBusy || !multRoleId}
+              className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent disabled:opacity-40"
+            >
+              <PlusIcon className="h-4 w-4" aria-hidden="true" />
+              Save Multiplier
+            </button>
+          </form>
         </div>
 
-        <form onSubmit={handleUpsertMultiplier} className="flex flex-wrap items-end gap-2.5">
-          <label className="flex-1 min-w-[200px] space-y-1 text-xs">
-            <span className="text-gray-400">Server Role</span>
-            <select
-              value={multRoleId}
-              onChange={(e) => setMultRoleId(e.target.value)}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
-            >
-              <option value="">Choose a role...</option>
-              {selectableRoles.map((r) => (
-                <option key={r.id} value={r.id}>
-                  @{r.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="w-36 space-y-1 text-xs">
-            <span className="text-gray-400">Multiplier (0.1–10.0)</span>
-            <input
-              type="number"
-              required
-              step="0.05"
-              min={0.1}
-              max={10.0}
-              value={multValue}
-              onChange={(e) => setMultValue(e.target.value)}
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
-            />
-          </label>
-          <button
-            type="submit"
-            disabled={multBusy || !multRoleId}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-40"
-          >
-            <PlusIcon className="h-4 w-4" />
-            Save Multiplier
-          </button>
-        </form>
-
-        {multipliers.length === 0 ? (
-          <p className="text-xs text-gray-400 py-2">
-            No custom role multipliers configured — everyone earns 1.0× base XP.
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
+        <div className="bg-card overflow-x-auto">
+          {multipliers.length === 0 ? (
+            <p className="px-5 py-6 text-xs text-ink-muted">
+              No custom role multipliers configured. Everyone earns 1.0x base XP.
+            </p>
+          ) : (
             <table className="w-full text-left text-xs">
-              <thead className="bg-gray-900/70 uppercase tracking-wider text-gray-400 border-b border-gray-700">
+              <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted border-b border-line">
                 <tr>
-                  <th className="py-2.5 px-3">Role</th>
-                  <th className="py-2.5 px-3">Multiplier</th>
-                  <th className="py-2.5 px-3">Updated</th>
-                  <th className="py-2.5 px-3 text-right">Action</th>
+                  <th className="py-2.5 px-4">Role</th>
+                  <th className="py-2.5 px-4">Multiplier</th>
+                  <th className="py-2.5 px-4">Updated</th>
+                  <th className="py-2.5 px-4 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-700/70">
+              <tbody className="divide-y divide-line">
                 {multipliers.map((m) => {
                   const meta = roleLookup.get(m.role_id);
-                  const dotColor = m.role_color || roleHexColor(meta?.color) || '#6366f1';
+                  const dotColor = m.role_color || roleHexColor(meta?.color) || 'var(--accent)';
                   return (
-                    <tr key={m.role_id} className="hover:bg-gray-700/35">
-                      <td className="py-2.5 px-3 font-medium text-white flex items-center gap-2">
-                        <span
-                          className="h-2.5 w-2.5 rounded-full shrink-0"
-                          style={{ backgroundColor: dotColor }}
-                        />
-                        @{m.role_name}
+                    <tr key={m.role_id} className="hover:bg-hover/60 transition-colors">
+                      <td className="py-2.5 px-4 font-semibold text-ink">
+                        <span className="inline-flex items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: dotColor }}
+                            aria-hidden="true"
+                          />
+                          @{m.role_name}
+                        </span>
                       </td>
-                      <td className="py-2.5 px-3 font-bold text-amber-300">
-                        {Number(m.multiplier).toFixed(2)}×
+                      <td className="py-2.5 px-4 font-mono font-bold text-ochre-ink tabular-nums">
+                        {Number(m.multiplier).toFixed(2)}x
                       </td>
-                      <td className="py-2.5 px-3 text-gray-400">
+                      <td className="py-2.5 px-4 text-ink-muted">
                         <TimeDisplay value={m.updated_at} />
                       </td>
-                      <td className="py-2.5 px-3 text-right">
+                      <td className="py-2.5 px-4 text-right">
                         <button
                           type="button"
                           disabled={multBusy}
                           onClick={() => handleDeleteMultiplier(m.role_id, m.role_name)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-950/60 hover:bg-red-900/80 border border-red-800/70 text-red-200 disabled:opacity-40"
+                          className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-clay-bg hover:opacity-90 border border-clay-border text-clay-ink font-semibold disabled:opacity-40"
                         >
-                          <TrashIcon className="h-3.5 w-3.5" />
+                          <TrashIcon className="h-3.5 w-3.5" aria-hidden="true" />
                           Remove
                         </button>
                       </td>
@@ -912,79 +951,91 @@ export default function XpSettingsTab({ refreshKey, onGuildResetDone }) {
                 })}
               </tbody>
             </table>
-          </div>
-        )}
+          )}
+        </div>
       </section>
 
       {/* Danger Zone: Two-Step Guild-Wide XP Reset */}
-      <section className="rounded-xl bg-red-950/25 border border-red-800/60 p-5 space-y-4">
-        <div className="flex items-start gap-2.5">
-          <ShieldExclamationIcon className="h-5 w-5 text-red-400 shrink-0 mt-0.5" />
+      <section className="rounded-xl bg-clay-bg/45 border border-clay-border overflow-hidden divide-y divide-clay-border">
+        <div className="p-5 flex items-start gap-2.5">
+          <ShieldExclamationIcon className="h-5 w-5 text-clay-ink shrink-0 mt-0.5" aria-hidden="true" />
           <div>
-            <h3 className="text-base font-semibold text-red-200">Danger Zone — Reset All Server XP</h3>
-            <p className="text-xs text-red-200/80 mt-0.5">
+            <h2 className="font-display text-base font-bold text-clay-ink">
+              Danger Zone: Reset All Server XP
+            </h2>
+            <p className="text-xs text-ink-secondary mt-0.5">
               Resets every member back to 0 XP (Level 1) for a new season. Compensating negative entries are recorded in the immutable XP ledger and moderation log.
             </p>
           </div>
         </div>
 
         {!resetPreview ? (
-          <button
-            type="button"
-            disabled={resetPreviewBusy}
-            onClick={handlePreviewGuildReset}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent disabled:opacity-50"
-          >
-            <ExclamationTriangleIcon className="h-4 w-4" />
-            {resetPreviewBusy ? 'Calculating Impact...' : 'Step 1: Preview Server-Wide XP Reset'}
-          </button>
+          <div className="bg-card px-5 py-4">
+            <button
+              type="button"
+              disabled={resetPreviewBusy}
+              onClick={handlePreviewGuildReset}
+              className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent disabled:opacity-50"
+            >
+              <ExclamationTriangleIcon className="h-4 w-4" aria-hidden="true" />
+              {resetPreviewBusy ? 'Calculating Impact...' : 'Step 1: Preview Server-Wide XP Reset'}
+            </button>
+          </div>
         ) : (
-          <div className="rounded-lg bg-gray-900/80 border border-red-700/70 p-4 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-              <div>
-                <p className="text-gray-400">Affected Members</p>
-                <p className="text-lg font-bold text-white mt-0.5">
+          <div className="bg-card divide-y divide-line">
+            <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-line bg-inset/25">
+              <div className="px-5 py-3.5">
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                  Affected Members
+                </p>
+                <p className="font-mono text-xl font-bold text-ink mt-1 tabular-nums">
                   {formatNumber(resetPreview.affected_users)}
                 </p>
               </div>
-              <div>
-                <p className="text-gray-400">Total XP to Clear</p>
-                <p className="text-lg font-bold text-red-300 mt-0.5">
+              <div className="px-5 py-3.5">
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                  Total XP to Clear
+                </p>
+                <p className="font-mono text-xl font-bold text-clay-ink mt-1 tabular-nums">
                   {formatNumber(resetPreview.total_xp)} XP
                 </p>
               </div>
-              <div>
-                <p className="text-gray-400">Confirmation Token Expires</p>
-                <p className="text-sm font-semibold text-amber-200 mt-1">
+              <div className="px-5 py-3.5">
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                  Confirmation Token Expires
+                </p>
+                <p className="text-sm font-semibold text-ochre-ink mt-1.5">
                   <TimeDisplay value={resetPreview.expires_at} />
                 </p>
               </div>
             </div>
-            <input
-              type="text"
-              maxLength={200}
-              value={resetReason}
-              onChange={(e) => setResetReason(e.target.value)}
-              placeholder="Reason for audit log (e.g. Season 2 reset)"
-              aria-label="Guild XP reset reason"
-              className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-xs text-white placeholder-gray-500"
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={resetPreview.affected_users === 0}
-                onClick={() => setConfirmGuildReset(true)}
-                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-500 text-white disabled:opacity-40"
-              >
-                Step 2: Execute Guild XP Reset...
-              </button>
-              <button
-                type="button"
-                onClick={() => setResetPreview(null)}
-                className="px-3 py-2 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700"
-              >
-                Cancel
-              </button>
+            <div className="p-5 space-y-3">
+              <input
+                type="text"
+                maxLength={200}
+                value={resetReason}
+                onChange={(e) => setResetReason(e.target.value)}
+                placeholder="Reason for audit log (e.g. Season 2 reset)"
+                aria-label="Guild XP reset reason"
+                className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={resetPreview.affected_users === 0}
+                  onClick={() => setConfirmGuildReset(true)}
+                  className="wlm-pressable px-3.5 py-2 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent disabled:opacity-40"
+                >
+                  Step 2: Execute Guild XP Reset...
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResetPreview(null)}
+                  className="wlm-pressable px-3 py-2 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           </div>
         )}

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ClockIcon,
   DocumentTextIcon,
@@ -9,6 +9,7 @@ import {
 import { apiFetch } from '../../api';
 import { useToast } from '../../context/ToastContext';
 import { useModalEscape } from '../modalStack';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
 
 const TIMEOUT_PRESETS = [
   { label: '10 min', minutes: 10 },
@@ -24,6 +25,7 @@ export default function QaResponseModerationModal({
   onComplete,
 }) {
   const toast = useToast();
+  const dialogRef = useRef(null);
   const [busy, setBusy] = useState(false);
 
   // Warn fields
@@ -72,6 +74,7 @@ export default function QaResponseModerationModal({
     }
   }, [action]);
 
+  useFocusTrap(dialogRef, Boolean(action && answer));
   useModalEscape(Boolean(action && answer), onClose, busy);
 
   if (!action || !answer) return null;
@@ -263,12 +266,12 @@ export default function QaResponseModerationModal({
 
   const headerConfig = {
     timeout: {
-      icon: <ClockIcon className="h-5 w-5 text-orange-400" />,
-      title: isTimedOut ? `Manage Timeout — ${authorName}` : `Time Out ${authorName}`,
+      icon: <ClockIcon className="h-5 w-5 text-ochre-ink" aria-hidden="true" />,
+      title: isTimedOut ? `Manage Timeout: ${authorName}` : `Time Out ${authorName}`,
       subtitle: `Response #${answer.id} on Question #${qId}`,
     },
     warn: {
-      icon: <ExclamationTriangleIcon className="h-5 w-5 text-amber-400" />,
+      icon: <ExclamationTriangleIcon className="h-5 w-5 text-ochre-ink" aria-hidden="true" />,
       title: `Warn ${authorName}`,
       subtitle: `Response #${answer.id} on Question #${qId}${
         answer.author_active_warnings > 0
@@ -277,12 +280,12 @@ export default function QaResponseModerationModal({
       }`,
     },
     note: {
-      icon: <DocumentTextIcon className="h-5 w-5 text-indigo-400" />,
-      title: `Add Staff Note — ${authorName}`,
+      icon: <DocumentTextIcon className="h-5 w-5 text-accent-ink" aria-hidden="true" />,
+      title: `Add Staff Note: ${authorName}`,
       subtitle: `Private staff-only note linked to Response #${answer.id}`,
     },
     delete: {
-      icon: <TrashIcon className="h-5 w-5 text-rose-400" />,
+      icon: <TrashIcon className="h-5 w-5 text-clay-ink" aria-hidden="true" />,
       title: `Delete Response #${answer.id}`,
       subtitle: `Authored by ${authorName} on Question #${qId}`,
     },
@@ -292,30 +295,43 @@ export default function QaResponseModerationModal({
 
   return (
     <div
-      className="fixed inset-0 z-[62] flex items-center justify-center bg-black/75 p-4"
+      className="fixed inset-0 z-[62] flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="qa-response-mod-title"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose?.();
-      }}
     >
-      <div className="bg-gray-900 border border-gray-700 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
-        <div className="flex items-start justify-between gap-3">
+      <div
+        className="fixed inset-0 backdrop-blur-[2px]"
+        style={{ backgroundColor: 'var(--scrim)' }}
+        onClick={() => !busy && onClose?.()}
+        aria-hidden="true"
+      />
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="relative z-10 bg-card border border-line rounded-2xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden focus:outline-none"
+        style={{ boxShadow: 'var(--shadow-dialog)' }}
+      >
+        <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-line bg-card">
           <div className="flex items-start gap-2.5 min-w-0">
             <div className="mt-0.5 shrink-0">{headerConfig.icon}</div>
             <div className="min-w-0">
-              <h3 id="qa-response-mod-title" className="text-base font-semibold text-white truncate">
+              <h3
+                id="qa-response-mod-title"
+                className="font-display text-base font-bold text-ink truncate"
+              >
                 {headerConfig.title}
               </h3>
-              <p className="text-xs text-gray-400 mt-0.5">{headerConfig.subtitle}</p>
+              <p className="text-xs font-mono text-ink-muted mt-0.5 tabular-nums">
+                {headerConfig.subtitle}
+              </p>
             </div>
           </div>
           <button
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="text-gray-400 hover:text-white p-1"
+            className="wlm-pressable text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover disabled:opacity-40"
             aria-label="Close moderation dialog"
           >
             <XMarkIcon className="h-5 w-5" />
@@ -323,329 +339,337 @@ export default function QaResponseModerationModal({
         </div>
 
         {/* Quoted response preview */}
-        <div className="bg-gray-800/70 border border-gray-700/80 rounded-lg p-3 space-y-1">
-          <div className="flex items-center justify-between text-[11px] text-gray-400">
+        <div className="bg-inset/45 border-b border-line px-5 py-3.5 space-y-1">
+          <div className="flex items-center justify-between text-[11px] text-ink-muted">
             <span>
-              {answer.source === 'forum' ? 'Forum Reply' : 'Official Answer'} #{answer.id} by{' '}
-              <strong className="text-gray-200">{authorName}</strong>
+              {answer.source === 'forum' ? 'Forum Reply' : 'Official Answer'}{' '}
+              <span className="font-mono tabular-nums">#{answer.id}</span> by{' '}
+              <strong className="text-ink font-semibold">{authorName}</strong>
             </span>
-            <span className="capitalize">{answer.status}</span>
+            <span className="capitalize font-mono">{answer.status}</span>
           </div>
-          <p className="text-xs text-gray-200 whitespace-pre-wrap line-clamp-4">{answer.body}</p>
+          <p className="text-xs text-ink-secondary whitespace-pre-wrap line-clamp-4">{answer.body}</p>
         </div>
 
-        {/* Mode: Timeout */}
-        {mode === 'timeout' && (
-          <div className="space-y-4">
-            {isTimedOut && (
-              <div className="rounded-lg bg-emerald-950/40 border border-emerald-700/50 p-3 space-y-2">
-                <p className="text-xs text-emerald-200">
-                  {authorName} is currently timed out. You can lift their timeout early or replace
-                  it with a new duration below.
-                </p>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleLiftTimeout}
-                  className="w-full py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
-                >
-                  {busy ? 'Lifting…' : 'Lift Timeout Early'}
-                </button>
-              </div>
-            )}
-
-            <form onSubmit={handleSubmitTimeout} className="space-y-3.5">
-              <div className="space-y-2">
-                <span className="block text-xs font-medium text-gray-300">Timeout duration</span>
-                <div className="flex flex-wrap gap-1.5">
-                  {TIMEOUT_PRESETS.map((p) => (
-                    <button
-                      key={p.minutes}
-                      type="button"
-                      aria-pressed={Number(durationMinutes) === p.minutes}
-                      onClick={() => setDurationMinutes(String(p.minutes))}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium border transition ${
-                        Number(durationMinutes) === p.minutes
-                          ? 'bg-orange-600/30 border-orange-500 text-orange-200'
-                          : 'bg-gray-800 border-gray-700 text-gray-300 hover:text-white'
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
+        <div className="p-5 overflow-y-auto flex-1 bg-card">
+          {/* Mode: Timeout */}
+          {mode === 'timeout' && (
+            <div className="space-y-4">
+              {isTimedOut && (
+                <div className="rounded-lg bg-sage-bg border border-sage-border p-3.5 space-y-2.5">
+                  <p className="text-xs text-sage-ink">
+                    {authorName} is currently timed out. You can lift their timeout early or replace
+                    it with a new duration below.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleLiftTimeout}
+                    className="wlm-pressable w-full py-1.5 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
+                  >
+                    {busy ? 'Lifting...' : 'Lift Timeout Early'}
+                  </button>
                 </div>
-                <div className="flex items-center gap-2">
-                  <label htmlFor="qa-timeout-mins" className="text-xs text-gray-400">
-                    Custom minutes (1–40,320):
+              )}
+
+              <form onSubmit={handleSubmitTimeout} className="space-y-4">
+                <div className="space-y-2">
+                  <span className="block text-xs font-semibold text-ink-secondary">
+                    Timeout duration
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {TIMEOUT_PRESETS.map((p) => (
+                      <button
+                        key={p.minutes}
+                        type="button"
+                        aria-pressed={Number(durationMinutes) === p.minutes}
+                        onClick={() => setDurationMinutes(String(p.minutes))}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                          Number(durationMinutes) === p.minutes
+                            ? 'bg-ochre-bg border-ochre-border text-ochre-ink'
+                            : 'bg-canvas border-line text-ink-secondary hover:bg-hover hover:text-ink'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <label htmlFor="qa-timeout-mins" className="text-xs text-ink-muted">
+                      Custom minutes (1-40,320):
+                    </label>
+                    <input
+                      id="qa-timeout-mins"
+                      type="number"
+                      min={1}
+                      max={40320}
+                      value={durationMinutes}
+                      onChange={(e) => setDurationMinutes(e.target.value)}
+                      className="w-28 rounded-lg bg-canvas border border-line px-2.5 py-1 text-sm font-mono tabular-nums text-ink focus-visible:ring-2 focus-visible:ring-accent"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="qa-timeout-reason" className="block text-xs font-semibold text-ink-secondary mb-1.5">
+                    Reason <span className="text-clay-ink">*</span>
                   </label>
-                  <input
-                    id="qa-timeout-mins"
-                    type="number"
-                    min={1}
-                    max={40320}
-                    value={durationMinutes}
-                    onChange={(e) => setDurationMinutes(e.target.value)}
-                    className="w-28 rounded-lg bg-gray-800 border border-gray-700 px-2.5 py-1 text-sm text-white"
+                  <textarea
+                    id="qa-timeout-reason"
+                    rows={2}
+                    required
+                    maxLength={450}
+                    value={reason}
+                    onChange={(e) => setReason(e.target.value)}
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
                   />
                 </div>
+
+                <div>
+                  <label htmlFor="qa-timeout-disposition" className="block text-xs font-semibold text-ink-secondary mb-1.5">
+                    Action on this response
+                  </label>
+                  <select
+                    id="qa-timeout-disposition"
+                    value={responseDisposition}
+                    onChange={(e) => setResponseDisposition(e.target.value)}
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink"
+                  >
+                    <option value="delete">
+                      Delete response from Q&amp;A{hasForumMessage ? ' & Discord Forum' : ''}
+                    </option>
+                    <option value="reject">
+                      Hide / reject response from Q&amp;A{hasForumMessage ? ' & remove from Forum' : ''}
+                    </option>
+                    <option value="keep">Keep response as-is</option>
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-ink cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={dmUser}
+                    onChange={(e) => setDmUser(e.target.checked)}
+                    className="h-4 w-4 rounded border-line bg-card accent-accent"
+                  />
+                  Send a private DM letting them know when their timeout ends
+                </label>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-line">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onClose}
+                    className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busy || !reason.trim() || !Number(durationMinutes)}
+                    className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent disabled:opacity-50"
+                  >
+                    {busy ? 'Applying...' : 'Apply Timeout'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* Mode: Warn */}
+          {mode === 'warn' && (
+            <form onSubmit={handleSubmitWarn} className="space-y-4">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  aria-pressed={severity === 'yellow'}
+                  onClick={() => setSeverity('yellow')}
+                  className={`flex-1 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                    severity === 'yellow'
+                      ? 'bg-ochre-bg border-ochre-border text-ochre-ink'
+                      : 'bg-canvas border-line text-ink-muted hover:bg-hover hover:text-ink'
+                  }`}
+                >
+                  Yellow Warning
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={severity === 'red'}
+                  onClick={() => setSeverity('red')}
+                  className={`flex-1 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                    severity === 'red'
+                      ? 'bg-clay-bg border-clay-border text-clay-ink'
+                      : 'bg-canvas border-line text-ink-muted hover:bg-hover hover:text-ink'
+                  }`}
+                >
+                  Red Warning
+                </button>
               </div>
 
               <div>
-                <label htmlFor="qa-timeout-reason" className="block text-xs font-medium text-gray-300 mb-1">
-                  Reason <span className="text-rose-400">*</span>
+                <label htmlFor="qa-warn-reason" className="block text-xs font-semibold text-ink-secondary mb-1.5">
+                  Warning reason <span className="text-clay-ink">*</span>
                 </label>
                 <textarea
-                  id="qa-timeout-reason"
-                  rows={2}
+                  id="qa-warn-reason"
+                  rows={3}
                   required
                   maxLength={450}
                   value={reason}
                   onChange={(e) => setReason(e.target.value)}
-                  className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
+                  className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
                 />
               </div>
 
               <div>
-                <label htmlFor="qa-timeout-disposition" className="block text-xs font-medium text-gray-300 mb-1">
+                <label htmlFor="qa-warn-disposition" className="block text-xs font-semibold text-ink-secondary mb-1.5">
                   Action on this response
                 </label>
                 <select
-                  id="qa-timeout-disposition"
+                  id="qa-warn-disposition"
                   value={responseDisposition}
                   onChange={(e) => setResponseDisposition(e.target.value)}
-                  className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-xs text-white"
+                  className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink"
                 >
-                  <option value="delete">
-                    Delete response from Q&amp;A{hasForumMessage ? ' & Discord Forum' : ''}
-                  </option>
+                  <option value="keep">Keep response as-is</option>
                   <option value="reject">
                     Hide / reject response from Q&amp;A{hasForumMessage ? ' & remove from Forum' : ''}
                   </option>
-                  <option value="keep">Keep response as-is</option>
+                  <option value="delete">
+                    Delete response from Q&amp;A{hasForumMessage ? ' & Discord Forum' : ''}
+                  </option>
                 </select>
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-ink cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={dmUser}
                   onChange={(e) => setDmUser(e.target.checked)}
-                  className="rounded border-gray-600 bg-gray-800"
+                  className="h-4 w-4 rounded border-line bg-card accent-accent"
                 />
-                Send a private DM letting them know when their timeout ends
+                Send a polite private DM notice to this member
               </label>
 
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2 pt-2 border-t border-line">
                 <button
                   type="button"
                   disabled={busy}
                   onClick={onClose}
-                  className="px-4 py-2 rounded-lg text-sm bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-50"
+                  className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={busy || !reason.trim() || !Number(durationMinutes)}
-                  className="px-4 py-2 rounded-lg text-sm font-medium bg-orange-600 hover:bg-orange-500 text-white disabled:opacity-50"
+                  disabled={busy || !reason.trim()}
+                  className={`wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold text-on-accent hover:opacity-90 disabled:opacity-50 ${
+                    severity === 'red' ? 'bg-clay-fill' : 'bg-ochre-fill'
+                  }`}
                 >
-                  {busy ? 'Applying…' : 'Apply Timeout'}
+                  {busy ? 'Issuing...' : 'Issue Warning'}
                 </button>
               </div>
             </form>
-          </div>
-        )}
+          )}
 
-        {/* Mode: Warn */}
-        {mode === 'warn' && (
-          <form onSubmit={handleSubmitWarn} className="space-y-3.5">
-            <div className="flex gap-2">
-              <button
-                type="button"
-                aria-pressed={severity === 'yellow'}
-                onClick={() => setSeverity('yellow')}
-                className={`flex-1 py-1.5 rounded-lg text-xs font-semibold border transition ${
-                  severity === 'yellow'
-                    ? 'bg-amber-600/30 border-amber-500 text-amber-200'
-                    : 'bg-gray-800 border-gray-700 text-gray-400'
-                }`}
-              >
-                Yellow Warning
-              </button>
-              <button
-                type="button"
-                aria-pressed={severity === 'red'}
-                onClick={() => setSeverity('red')}
-                className={`flex-1 py-1.5 rounded-lg text-xs font-semibold border transition ${
-                  severity === 'red'
-                    ? 'bg-rose-600/30 border-rose-500 text-rose-200'
-                    : 'bg-gray-800 border-gray-700 text-gray-400'
-                }`}
-              >
-                Red Warning
-              </button>
-            </div>
-
-            <div>
-              <label htmlFor="qa-warn-reason" className="block text-xs font-medium text-gray-300 mb-1">
-                Warning reason <span className="text-rose-400">*</span>
-              </label>
-              <textarea
-                id="qa-warn-reason"
-                rows={3}
-                required
-                maxLength={450}
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="qa-warn-disposition" className="block text-xs font-medium text-gray-300 mb-1">
-                Action on this response
-              </label>
-              <select
-                id="qa-warn-disposition"
-                value={responseDisposition}
-                onChange={(e) => setResponseDisposition(e.target.value)}
-                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-xs text-white"
-              >
-                <option value="keep">Keep response as-is</option>
-                <option value="reject">
-                  Hide / reject response from Q&amp;A{hasForumMessage ? ' & remove from Forum' : ''}
-                </option>
-                <option value="delete">
-                  Delete response from Q&amp;A{hasForumMessage ? ' & Discord Forum' : ''}
-                </option>
-              </select>
-            </div>
-
-            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={dmUser}
-                onChange={(e) => setDmUser(e.target.checked)}
-                className="rounded border-gray-600 bg-gray-800"
-              />
-              Send a polite private DM notice to this member
-            </label>
-
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={onClose}
-                className="px-4 py-2 rounded-lg text-sm bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={busy || !reason.trim()}
-                className="px-4 py-2 rounded-lg text-sm font-medium bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50"
-              >
-                {busy ? 'Issuing…' : 'Issue Warning'}
-              </button>
-            </div>
-          </form>
-        )}
-
-        {/* Mode: Staff Note */}
-        {mode === 'note' && (
-          <form onSubmit={handleSubmitNote} className="space-y-3.5">
-            <div>
-              <label htmlFor="qa-staff-note" className="block text-xs font-medium text-gray-300 mb-1">
-                Private staff note <span className="text-rose-400">*</span>
-              </label>
-              <textarea
-                id="qa-staff-note"
-                rows={4}
-                required
-                maxLength={450}
-                value={noteContent}
-                onChange={(e) => setNoteContent(e.target.value)}
-                placeholder="Record private staff context on this member's dossier..."
-                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
-              />
-              <p className="text-xs text-gray-500 mt-1">
-                Visible only to staff in the member&apos;s dossier — never shown or DM&apos;d to the member.
-              </p>
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={onClose}
-                className="px-4 py-2 rounded-lg text-sm bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={busy || !noteContent.trim()}
-                className="px-4 py-2 rounded-lg text-sm font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
-              >
-                {busy ? 'Saving…' : 'Save Staff Note'}
-              </button>
-            </div>
-          </form>
-        )}
-
-        {/* Mode: Delete Response */}
-        {mode === 'delete' && (
-          <form onSubmit={handleSubmitDelete} className="space-y-3.5">
-            <p className="text-xs text-rose-200 bg-rose-950/40 border border-rose-700/50 rounded-lg p-3">
-              This permanently removes Response #{answer.id} from the Q&amp;A database (and clears its
-              votes/accepted status). The deletion and response text are preserved in the staff moderation log.
-            </p>
-
-            <div>
-              <label htmlFor="qa-delete-reason" className="block text-xs font-medium text-gray-300 mb-1">
-                Reason for deletion (optional — logged to #mod-log)
-              </label>
-              <input
-                id="qa-delete-reason"
-                type="text"
-                maxLength={500}
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                placeholder="e.g. Off-topic spam, harassment, personal info..."
-                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
-              />
-            </div>
-
-            {hasForumMessage && (
-              <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={deleteDiscordMessage}
-                  onChange={(e) => setDeleteDiscordMessage(e.target.checked)}
-                  className="rounded border-gray-600 bg-gray-800"
+          {/* Mode: Staff Note */}
+          {mode === 'note' && (
+            <form onSubmit={handleSubmitNote} className="space-y-4">
+              <div>
+                <label htmlFor="qa-staff-note" className="block text-xs font-semibold text-ink-secondary mb-1.5">
+                  Private staff note <span className="text-clay-ink">*</span>
+                </label>
+                <textarea
+                  id="qa-staff-note"
+                  rows={4}
+                  required
+                  maxLength={450}
+                  value={noteContent}
+                  onChange={(e) => setNoteContent(e.target.value)}
+                  placeholder="Record private staff context on this member's dossier..."
+                  className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
                 />
-                Also delete this message from the Discord Forum thread
-              </label>
-            )}
+                <p className="text-xs text-ink-muted mt-1">
+                  Visible only to staff in the member&apos;s dossier; never shown or DM&apos;d to the member.
+                </p>
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-line">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onClose}
+                  className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy || !noteContent.trim()}
+                  className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                >
+                  {busy ? 'Saving...' : 'Save Staff Note'}
+                </button>
+              </div>
+            </form>
+          )}
 
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={onClose}
-                className="px-4 py-2 rounded-lg text-sm bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="px-4 py-2 rounded-lg text-sm font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50"
-              >
-                {busy ? 'Deleting…' : 'Delete Response'}
-              </button>
-            </div>
-          </form>
-        )}
+          {/* Mode: Delete Response */}
+          {mode === 'delete' && (
+            <form onSubmit={handleSubmitDelete} className="space-y-4">
+              <p className="text-xs text-clay-ink bg-clay-bg border border-clay-border rounded-lg p-3.5">
+                This permanently removes Response{' '}
+                <span className="font-mono tabular-nums">#{answer.id}</span> from the Q&amp;A database
+                (and clears its votes/accepted status). The deletion and response text are preserved in the staff moderation log.
+              </p>
+
+              <div>
+                <label htmlFor="qa-delete-reason" className="block text-xs font-semibold text-ink-secondary mb-1.5">
+                  Reason for deletion (optional, logged to #mod-log)
+                </label>
+                <input
+                  id="qa-delete-reason"
+                  type="text"
+                  maxLength={500}
+                  value={reason}
+                  onChange={(e) => setReason(e.target.value)}
+                  placeholder="e.g. Off-topic spam, harassment, personal info..."
+                  className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
+                />
+              </div>
+
+              {hasForumMessage && (
+                <label className="flex items-center gap-2 text-xs text-ink cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={deleteDiscordMessage}
+                    onChange={(e) => setDeleteDiscordMessage(e.target.checked)}
+                    className="h-4 w-4 rounded border-line bg-card accent-accent"
+                  />
+                  Also delete this message from the Discord Forum thread
+                </label>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-line">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onClose}
+                  className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent disabled:opacity-50"
+                >
+                  {busy ? 'Deleting...' : 'Delete Response'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
       </div>
     </div>
   );
