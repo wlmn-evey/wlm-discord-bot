@@ -790,7 +790,8 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                     badgeClass: 'bg-inset text-ink-secondary border-line',
                   };
                   const SignalIcon = meta.icon;
-                  const isVelocity = ev.event_type === 'channel_velocity_escalation' || !ev.user_id;
+                  const isVelocity = ev.event_type === 'channel_velocity_escalation';
+                  const hasTargetUser = !isVelocity && Boolean(ev.user_id);
                   return (
                     <tr key={ev.id} className="hover:bg-hover/60 transition-colors">
                       <td className="py-3 px-4 whitespace-nowrap">
@@ -817,6 +818,10 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                           <span className="font-medium text-ink-secondary">
                             Anonymous reporters
                           </span>
+                        ) : !ev.user_id ? (
+                          <span className="font-medium text-ink-secondary">
+                            Anonymized member
+                          </span>
                         ) : (
                           <button
                             type="button"
@@ -839,7 +844,7 @@ export function FlagAbuseTab({ user, onOpenDossier, onRestrictionsChanged, refre
                         {ev.summary}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
-                        {!isVelocity && (
+                        {hasTargetUser && (
                           <button
                             type="button"
                             onClick={() =>

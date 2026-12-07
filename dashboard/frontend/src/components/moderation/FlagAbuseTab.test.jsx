@@ -95,6 +95,23 @@ const BASE_EVENTS = [
     auto_restricted: false,
     created_at: '2026-12-07T11:45:00Z',
   },
+  {
+    id: 203,
+    guild_id: '123456789012345678',
+    event_type: 'member_burst_pattern',
+    channel_id: '700000000000000001',
+    channel_name: '#general',
+    user_id: null,
+    user_name: null,
+    user_avatar_url: null,
+    trigger_flag_id: 57,
+    window_count: 4,
+    distinct_count: 1,
+    threshold: 3,
+    summary: '[redacted]',
+    auto_restricted: false,
+    created_at: '2026-12-07T11:50:00Z',
+  },
 ];
 
 function renderWithProviders(ui) {
@@ -290,6 +307,10 @@ describe('FlagAbuseTab & ResolveFlagModal', () => {
     );
 
     expect(await screen.findByText('Anonymous reporters')).toBeInTheDocument();
+    expect(screen.getByText('Anonymized member')).toBeInTheDocument();
+    // Only Casey (non-velocity with non-null user_id) renders a Restrict row action button
+    const restrictRowButtons = screen.getAllByRole('button', { name: 'Restrict' });
+    expect(restrictRowButtons).toHaveLength(1);
     const caseyBtn = screen.getByRole('button', { name: 'Casey' });
     await user.click(caseyBtn);
     expect(onOpenDossier).toHaveBeenCalledWith('900000000000000002', 'Casey');

@@ -561,6 +561,48 @@ async fn false_alarm_resolution_triggers_pattern_alert_auto_restrict_and_reopen_
         !block_msg.contains(restriction.trigger_summary.as_deref().unwrap()),
         "member block notice must never expose internal trigger_summary"
     );
+
+    // Offline bot fail-closed check: when DISCORD_BOT_TOKEN is configured and Discord is disconnected,
+    // false-alarm resolution must NOT trigger pattern alerts or auto-restrict (staff exemption cannot be verified).
+    let offline_state = build_test_state(pool.clone(), GUILD_A, true);
+    let offline_mod = create_signed_session_cookie(
+        &offline_state,
+        "sess-fa-offline-mod",
+        MOD_ID,
+        false,
+        true,
+        false,
+    )
+    .await;
+    let offline_app = build_router(offline_state);
+    for i in 1..=5 {
+        let fid = warnings::add_channel_warning(
+            &pool,
+            GUILD_A,
+            CHANNEL_1,
+            MEMBER_TWO,
+            &format!("Offline false-alarm flag #{i}"),
+            FlagType::Yellow,
+        )
+        .await
+        .unwrap();
+        let (st, _) = send_json(
+            &offline_app,
+            Method::POST,
+            &format!("/api/flags/{fid}/resolve"),
+            &offline_mod,
+            Some(json!({ "outcome": "false_alarm" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    assert!(
+        flag_abuse::get_active_restriction(&pool, GUILD_A, MEMBER_TWO)
+            .await
+            .unwrap()
+            .is_none(),
+        "offline false-alarm resolution must fail closed without auto-restricting"
+    );
 }
 
 #[tokio::test]

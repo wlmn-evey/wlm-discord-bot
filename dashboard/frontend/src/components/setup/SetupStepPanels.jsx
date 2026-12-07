@@ -10,7 +10,7 @@ import {
   ShieldExclamationIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import { apiFetch } from '../../api';
+import { apiFetch, guildPath } from '../../api';
 import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { useToast } from '../../context/ToastContext';
 import { pluralize, roleColorHex } from '../../utils/format';
@@ -470,7 +470,7 @@ export function WelcomeWagonStepPanel({ form, updateField, onFocusStep }) {
 }
 
 export function ModerationStepPanel({ form, updateField, onFocusStep }) {
-  const { roles, getRole, botConnected } = useGuildMetadata();
+  const { roles, getRole, botConnected, guildId } = useGuildMetadata();
   const toast = useToast();
   const [pickModRole, setPickModRole] = useState('');
   const [notifyUserInput, setNotifyUserInput] = useState('');
@@ -659,7 +659,7 @@ export function ModerationStepPanel({ form, updateField, onFocusStep }) {
           </div>
         </div>
         <Link
-          to="/moderation?tab=flag_controls"
+          to={guildPath(guildId, '/moderation?tab=flag_controls')}
           className="wlm-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-accent-ink border border-accent-border shrink-0"
         >
           Open Flag Controls

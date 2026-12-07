@@ -452,7 +452,7 @@ pub async fn post_flag_abuse_staff_card(
     }
 }
 
-async fn is_user_staff_in_guild(
+async fn is_user_staff_or_unverified_in_guild(
     state: &AppState,
     guild_id: u64,
     user_id: u64,
@@ -462,6 +462,14 @@ async fn is_user_staff_in_guild(
         return true;
     }
     let Some(handle) = handle else {
+        if state.config.discord_bot_token.is_some() {
+            warn!(
+                guild_id,
+                user_id,
+                "Discord bot is disconnected; failing closed on staff exemption check for false-alarm evaluation"
+            );
+            return true;
+        }
         return false;
     };
     let gcfg = state.guild_config(guild_id).await;
@@ -470,10 +478,23 @@ async fn is_user_staff_in_guild(
     if cached_user_is_staff_moderator(&handle.cache, gid, uid, state, &gcfg) {
         return true;
     }
-    if let Ok(member) = gid.member(&handle.http, uid).await {
-        return member_is_staff_moderator(&handle.cache, gid, &member, state, &gcfg);
+    match gid.member(&handle.http, uid).await {
+        Ok(member) => member_is_staff_moderator(&handle.cache, gid, &member, state, &gcfg),
+        Err(serenity::Error::Http(ref e))
+            if e.status_code() == Some(serenity::http::StatusCode::NOT_FOUND) =>
+        {
+            false
+        }
+        Err(err) => {
+            warn!(
+                guild_id,
+                user_id,
+                error = %err,
+                "Failed to verify reporter staff status with Discord; failing closed on false-alarm evaluation"
+            );
+            true
+        }
     }
-    false
 }
 
 fn guild_name_from_cache(handle: Option<&crate::state::DiscordHandle>, guild_id: u64) -> String {
@@ -773,7 +794,7 @@ async fn apply_auto_restriction(
     settings: &SafetyFlagSettings,
     handle: Option<&crate::state::DiscordHandle>,
 ) -> Option<FlagRestrictionRow> {
-    let created = match flag_abuse::create_restriction(
+    let mut created = match flag_abuse::create_restriction(
         &state.pool,
         &NewFlagRestriction {
             guild_id,
@@ -812,6 +833,7 @@ async fn apply_auto_restriction(
     {
         let _ =
             flag_abuse::set_restriction_case_id(&state.pool, guild_id, created.id, case_id).await;
+        created.case_id = Some(case_id);
     }
 
     if let Some(handle) = handle {
@@ -1240,7 +1262,7 @@ pub async fn on_channel_flag_resolved(
     let reporter_id = reporter_nz.get();
 
     let handle = state.discord_handle().await;
-    if is_user_staff_in_guild(state, guild_id, reporter_id, handle.as_ref()).await {
+    if is_user_staff_or_unverified_in_guild(state, guild_id, reporter_id, handle.as_ref()).await {
         return;
     }
 
