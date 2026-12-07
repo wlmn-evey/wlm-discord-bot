@@ -95,6 +95,34 @@ pub(super) async fn autocomplete_all_flags<'a>(
     autocomplete_flags_by_state(ctx, partial, None).await
 }
 
+#[derive(Debug, Clone, Copy, poise::ChoiceParameter)]
+pub enum FlagResolveOutcomeChoice {
+    #[name = "Addressed"]
+    Addressed,
+    #[name = "False Alarm"]
+    FalseAlarm,
+    #[name = "Escalated"]
+    Escalated,
+}
+
+impl FlagResolveOutcomeChoice {
+    fn as_key(self) -> &'static str {
+        match self {
+            Self::Addressed => "addressed",
+            Self::FalseAlarm => "false_alarm",
+            Self::Escalated => "escalated",
+        }
+    }
+
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Addressed => "Addressed",
+            Self::FalseAlarm => "False Alarm",
+            Self::Escalated => "Escalated",
+        }
+    }
+}
+
 /// Mark an active channel flag or warning as resolved.
 #[poise::command(slash_command, guild_only, rename = "resolve-flag")]
 pub async fn resolve_flag(
@@ -106,6 +134,8 @@ pub async fn resolve_flag(
     #[description = "Optional note on how it was handled"]
     #[max_length = 300]
     note: Option<String>,
+    #[description = "Optional resolution outcome (Addressed, False Alarm, or Escalated)"]
+    outcome: Option<FlagResolveOutcomeChoice>,
 ) -> Result<(), BotError> {
     if !is_staff_moderator(ctx).await {
         ctx.send(
@@ -159,18 +189,27 @@ pub async fn resolve_flag(
         return Ok(());
     }
 
-    let cleaned_note = note
+    let outcome_key = outcome.map(FlagResolveOutcomeChoice::as_key);
+    let outcome_label = outcome.map(FlagResolveOutcomeChoice::as_label);
+    let raw_note = note
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, 300));
+    let cleaned_note = match (outcome_label, raw_note) {
+        (Some(lbl), Some(n)) => Some(truncate_chars(&format!("[{lbl}] {n}"), 300)),
+        (Some(lbl), None) => Some(format!("[{lbl}]")),
+        (None, Some(n)) => Some(n),
+        (None, None) => None,
+    };
 
-    let resolved = db::warnings::resolve_warning(
+    let resolved = db::warnings::resolve_warning_with_outcome(
         &ctx.data().pool,
         guild_id.get(),
         id,
         ctx.author().id.get(),
         cleaned_note.as_deref(),
+        outcome_key,
     )
     .await?;
 
@@ -198,8 +237,19 @@ pub async fn resolve_flag(
     )
     .await?;
 
+    crate::bot::flag_abuse::on_channel_flag_resolved(
+        &ctx.data(),
+        guild_id.get(),
+        &existing,
+        outcome_key,
+    )
+    .await;
+
     let mut log_card = ModLogCard::new(format!("✅ {kind} #{id} Resolved"), Color::DARK_GREEN)
         .field("Resolved By", format!("<@{}>", ctx.author().id.get()));
+    if let Some(lbl) = outcome_label {
+        log_card = log_card.field("Outcome", lbl);
+    }
     if let Some(uid) = target_uid {
         log_card = log_card.field("Member", format!("<@{uid}>"));
     }
@@ -212,15 +262,18 @@ pub async fn resolve_flag(
     }
     send_mod_log_v2(ctx.http(), &ctx.data(), guild_id, log_card).await;
     let resolver_name = super::auth::invoker_display_name(ctx).await;
-    super::flag_resolve_modal::sync_resolved_mod_log_button(
-        ctx.http(),
-        &existing,
-        format!("Resolved by {resolver_name}"),
-    )
-    .await;
+    let synced_label = match outcome_label {
+        Some(lbl) => format!("Resolved ({lbl}) by {resolver_name}"),
+        None => format!("Resolved by {resolver_name}"),
+    };
+    super::flag_resolve_modal::sync_resolved_mod_log_button(ctx.http(), &existing, synced_label)
+        .await;
 
-    ctx.say(format!("✅ Marked {kind_lower} **#{id}** as resolved."))
-        .await?;
+    let reply_msg = match outcome_label {
+        Some(lbl) => format!("✅ Marked {kind_lower} **#{id}** as resolved (**{lbl}**)."),
+        None => format!("✅ Marked {kind_lower} **#{id}** as resolved."),
+    };
+    ctx.say(reply_msg).await?;
     Ok(())
 }
 

@@ -30,6 +30,9 @@ const RECENT_BOT_NICKNAME_TTL: Duration = Duration::from_secs(10);
 const BOT_NICKNAME_UPDATES_PER_MINUTE: usize = 5;
 const MEMBER_NOT_FOUND_TTL: Duration = Duration::from_secs(60);
 const MAX_MEMBER_NOT_FOUND_CACHE_ENTRIES: usize = 4_096;
+const MAX_FLAG_VELOCITY_CHANNELS: usize = 1_024;
+const MAX_FLAG_VELOCITY_ENTRIES_PER_CHANNEL: usize = 32;
+const FLAG_VELOCITY_PER_USER_DEDUP: Duration = Duration::from_secs(60);
 const XP_COOLDOWN_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 const RECENT_BOT_NICKNAME_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -201,6 +204,7 @@ pub struct DiscordHandle {
 }
 
 pub type QaVoteFlipKey = (u64, u64, &'static str, i64);
+pub type FlagVelocityAttempts = VecDeque<(Instant, u64)>;
 
 #[derive(Debug, Clone)]
 pub struct VoiceXpSession {
@@ -280,6 +284,10 @@ pub struct AppState {
     pub flag_user_cooldowns: Arc<DashMap<(u64, u64), (Instant, crate::db::warnings::FlagType)>>,
     /// Per-`(guild_id, channel_id)` recent flag dedup `(raised_at, flag_type)` for `/yellow` and `/red`.
     pub flag_channel_cooldowns: Arc<DashMap<(u64, u64), (Instant, crate::db::warnings::FlagType)>>,
+    /// Per-guild locks serializing safety flag velocity auto-escalation and repeat-pattern evaluation.
+    pub flag_abuse_locks: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    /// Bounded corroborating channel-dedup flag attempts `(timestamp, user_id)` keyed by `(guild_id, channel_id)`.
+    pub flag_channel_velocity_attempts: Arc<DashMap<(u64, u64), FlagVelocityAttempts>>,
     /// Sliding 1-hour window of Q&A vote direction flips per `(guild_id, voter_id, target_type, target_id)`.
     pub qa_vote_flips: Arc<DashMap<QaVoteFlipKey, VecDeque<Instant>>>,
     /// Sliding 1-hour window of public DSR submissions per client key (3/hour limit).
@@ -384,6 +392,8 @@ impl AppState {
             share_cooldowns: Arc::new(DashMap::new()),
             flag_user_cooldowns: Arc::new(DashMap::new()),
             flag_channel_cooldowns: Arc::new(DashMap::new()),
+            flag_abuse_locks: Arc::new(DashMap::new()),
+            flag_channel_velocity_attempts: Arc::new(DashMap::new()),
             qa_vote_flips: Arc::new(DashMap::new()),
             public_dsr_rate_limits: Arc::new(DashMap::new()),
             automod_spam_windows: Arc::new(DashMap::new()),
@@ -810,6 +820,97 @@ impl AppState {
             .clone()
     }
 
+    pub fn flag_abuse_lock_for(&self, guild_id: u64) -> Arc<Mutex<()>> {
+        self.flag_abuse_locks
+            .entry(guild_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Record a corroborating dedup-blocked `/yellow` attempt for velocity escalation.
+    /// Enforces a per-user 60-second dedup so one member cannot inflate channel velocity,
+    /// and bounds both map keys (1,024) and per-channel entries (32).
+    pub fn record_flag_channel_velocity_attempt(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+        now: Instant,
+        window: Duration,
+    ) -> bool {
+        let key = (guild_id, channel_id);
+        let max_keep = window.max(Duration::from_secs(60));
+        if !self.flag_channel_velocity_attempts.contains_key(&key)
+            && self.flag_channel_velocity_attempts.len() >= MAX_FLAG_VELOCITY_CHANNELS
+        {
+            self.flag_channel_velocity_attempts.retain(|_, q| {
+                q.back()
+                    .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) < max_keep)
+            });
+            if self.flag_channel_velocity_attempts.len() >= MAX_FLAG_VELOCITY_CHANNELS {
+                let target_len = (MAX_FLAG_VELOCITY_CHANNELS * 3) / 4;
+                let to_evict = self
+                    .flag_channel_velocity_attempts
+                    .len()
+                    .saturating_sub(target_len)
+                    .max(1);
+                let mut candidates: Vec<(Instant, (u64, u64))> = self
+                    .flag_channel_velocity_attempts
+                    .iter()
+                    .map(|e| {
+                        let last = e.value().back().map(|(ts, _)| *ts).unwrap_or(now);
+                        (last, *e.key())
+                    })
+                    .collect();
+                candidates.sort_by_key(|(ts, _)| *ts);
+                for (_, evict_key) in candidates.into_iter().take(to_evict) {
+                    self.flag_channel_velocity_attempts.remove(&evict_key);
+                }
+            }
+        }
+
+        let mut entry = self.flag_channel_velocity_attempts.entry(key).or_default();
+        while entry
+            .front()
+            .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) >= max_keep)
+        {
+            entry.pop_front();
+        }
+        if entry.iter().any(|(ts, uid)| {
+            *uid == user_id && now.saturating_duration_since(*ts) < FLAG_VELOCITY_PER_USER_DEDUP
+        }) {
+            return false;
+        }
+        if entry.len() >= MAX_FLAG_VELOCITY_ENTRIES_PER_CHANNEL {
+            entry.pop_front();
+        }
+        entry.push_back((now, user_id));
+        true
+    }
+
+    /// Return reporter IDs from corroborating dedup-blocked `/yellow` attempts within `window`.
+    pub fn recent_flag_channel_velocity_attempts(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        now: Instant,
+        window: Duration,
+    ) -> Vec<u64> {
+        let Some(mut entry) = self
+            .flag_channel_velocity_attempts
+            .get_mut(&(guild_id, channel_id))
+        else {
+            return Vec::new();
+        };
+        while entry
+            .front()
+            .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) >= window)
+        {
+            entry.pop_front();
+        }
+        entry.iter().map(|(_, uid)| *uid).collect()
+    }
+
     /// Returns `true` if a message XP cooldown for `(guild_id, user_id)` has not yet expired.
     pub fn is_xp_cooldown_active(&self, guild_id: u64, user_id: u64, now: Instant) -> bool {
         self.xp_cooldowns
@@ -907,6 +1008,9 @@ impl AppState {
         self.share_cooldowns.retain(|(g, _), _| *g != guild_id);
         self.flag_user_cooldowns.retain(|(g, _), _| *g != guild_id);
         self.flag_channel_cooldowns
+            .retain(|(g, _), _| *g != guild_id);
+        self.flag_abuse_locks.remove(&guild_id);
+        self.flag_channel_velocity_attempts
             .retain(|(g, _), _| *g != guild_id);
         self.qa_vote_flips.retain(|(g, _, _, _), _| *g != guild_id);
         self.automod_spam_windows.retain(|(g, _), _| *g != guild_id);

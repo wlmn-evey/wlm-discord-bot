@@ -199,7 +199,7 @@ pub async fn list_actions_filtered(
         WHERE guild_id = $1
           AND ($2::text IS NULL OR action = $2)
           AND ($3::text IS NULL OR (
-                ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
+                ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted', 'flag_velocity_escalated', 'flag_pattern_alert', 'flag_restricted', 'flag_unrestricted'))
              OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided', 'appeal_resolved'))
              OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))
@@ -235,7 +235,7 @@ pub async fn list_actions_filtered(
         WHERE guild_id = $1
           AND ($2::text IS NULL OR action = $2)
           AND ($3::text IS NULL OR (
-                ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted'))
+                ($3 = 'warnings_flags' AND action IN ('warn_yellow', 'warn_red', 'flag_yellow', 'flag_red', 'flag_resolved', 'flag_reopened', 'warn_deleted', 'flag_velocity_escalated', 'flag_pattern_alert', 'flag_restricted', 'flag_unrestricted'))
              OR ($3 = 'removals' AND action IN ('timeout', 'untimeout', 'kick', 'ban', 'tempban', 'softban', 'unban', 'case_voided', 'appeal_resolved'))
              OR ($3 = 'channels' AND action IN ('lock', 'unlock', 'slowmode', 'purge'))
              OR ($3 = 'notes' AND action IN ('note', 'note_deleted'))

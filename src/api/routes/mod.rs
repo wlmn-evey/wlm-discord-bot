@@ -7,6 +7,7 @@ mod config;
 mod config_regex;
 mod donations;
 mod entities;
+mod flag_abuse;
 mod flags;
 mod goose;
 mod member_actions;
@@ -105,6 +106,14 @@ pub use donations::{
     update_admin_donation_settings, verify_admin_donor_link, verify_member_donation_claim,
 };
 pub use entities::{ModerationLogDto, WarningDto};
+pub use flag_abuse::{
+    CreateFlagRestrictionRequest, CreateFlagRestrictionResponse, FlagAbuseEventDto,
+    FlagAbuseEventsListResponse, FlagAbuseEventsQuery, FlagRestrictionDto,
+    FlagRestrictionsListResponse, FlagRestrictionsQuery, LiftFlagRestrictionRequest,
+    LiftFlagRestrictionResponse, SafetyFlagSettingsDto, create_flag_restriction,
+    get_flag_abuse_settings, lift_flag_restriction, list_flag_abuse_events, list_flag_restrictions,
+    update_flag_abuse_settings,
+};
 pub use flags::{
     FlagMutationResponse, FlagsQuery, FlagsResponse, ResolveFlagRequest, delete_flag, get_flags,
     reopen_flag, resolve_flag,

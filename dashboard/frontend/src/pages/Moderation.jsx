@@ -1,9 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   ArrowPathIcon,
+  CheckCircleIcon,
   CheckIcon,
+  ExclamationTriangleIcon,
   MagnifyingGlassIcon,
   PlusIcon,
+  ShieldExclamationIcon,
   TrashIcon,
 } from '@heroicons/react/24/outline';
 import { apiFetch } from '../api';
@@ -31,18 +35,70 @@ import {
   TempBansTab,
   TemplatesTab,
 } from '../components/moderation/ModerationExtendedTabs';
+import FlagAbuseTab from '../components/moderation/FlagAbuseTab';
 import CaseDetailModal from '../components/moderation/CaseDetailModal';
 
 const PAGE_SIZE = 25;
 const APPEALS_PAGE_SIZE = 50;
+const VALID_TABS = new Set([
+  'flags',
+  'flag_controls',
+  'appeals',
+  'tempbans',
+  'locks',
+  'logs',
+  'members',
+  'bans',
+  'templates',
+]);
+
+const OUTCOME_BADGE_META = {
+  addressed: {
+    label: 'Addressed',
+    icon: CheckCircleIcon,
+    badgeClass: 'bg-sage-bg text-sage-ink border-sage-border',
+  },
+  false_alarm: {
+    label: 'False Alarm',
+    icon: ExclamationTriangleIcon,
+    badgeClass: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+  },
+  escalated: {
+    label: 'Escalated',
+    icon: ShieldExclamationIcon,
+    badgeClass: 'bg-clay-bg text-clay-ink border-clay-border',
+  },
+};
 
 function Moderation({ user }) {
   const toast = useToast();
   const { openDossier, refreshTick } = useDossier();
   const { textChannels, roles } = useGuildMetadata();
   const currentUserId = user?.user_id || user?.id;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlTab = searchParams.get('tab');
+  const tab = VALID_TABS.has(urlTab) ? urlTab : 'flags';
+  const [activeRestrictionsCount, setActiveRestrictionsCount] = useState(0);
+  const [flagControlsTick, setFlagControlsTick] = useState(0);
 
-  const [tab, setTab] = useState('flags');
+  const setTab = useCallback(
+    (nextTab) => {
+      const normalized = VALID_TABS.has(nextTab) ? nextTab : 'flags';
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (normalized === 'flags') {
+            next.delete('tab');
+          } else {
+            next.set('tab', normalized);
+          }
+          return next;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
 
   // Flags & Warnings state
   const [flagData, setFlagData] = useState(null);
@@ -187,6 +243,11 @@ function Moderation({ user }) {
     if (!isCancelled()) setTemplates(res.templates || []);
   }, []);
 
+  const loadActiveRestrictionsCount = useCallback(async (isCancelled = () => false) => {
+    const res = await apiFetch('/api/flags/abuse/restrictions?status=active&limit=1&offset=0');
+    if (!isCancelled()) setActiveRestrictionsCount(res.active_count ?? 0);
+  }, []);
+
   const safeRefresh = useCallback(
     (promises) =>
       Promise.all(promises).catch((err) => {
@@ -206,11 +267,15 @@ function Moderation({ user }) {
         loadAppeals(),
         appealStatusFilter !== 'pending' ? loadPendingAppealsCount() : Promise.resolve(),
         loadTempBans(),
+        loadActiveRestrictionsCount(),
         tab === 'logs' ? loadLogs() : Promise.resolve(),
         tab === 'members' ? loadMembers() : Promise.resolve(),
         tab === 'bans' ? loadBans() : Promise.resolve(),
         tab === 'templates' ? loadTemplates() : Promise.resolve(),
       ]);
+      if (tab === 'flag_controls') {
+        setFlagControlsTick((n) => n + 1);
+      }
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -218,6 +283,7 @@ function Moderation({ user }) {
     }
   }, [
     appealStatusFilter,
+    loadActiveRestrictionsCount,
     loadAppeals,
     loadBans,
     loadFlags,
@@ -317,6 +383,14 @@ function Moderation({ user }) {
   }, [loadTempBans, refreshTick, toast]);
 
   useEffect(() => {
+    let cancelled = false;
+    loadActiveRestrictionsCount(() => cancelled).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [loadActiveRestrictionsCount, refreshTick]);
+
+  useEffect(() => {
     if (tab !== 'templates') return undefined;
     let cancelled = false;
     loadTemplates(() => cancelled).catch((err) => {
@@ -353,16 +427,23 @@ function Moderation({ user }) {
     }
   };
 
-  const handleResolveFlag = async (id, resolutionNote) => {
+  const handleResolveFlag = async (id, resolutionNote, outcome) => {
     try {
       setModalBusy(true);
       await apiFetch(`/api/flags/${id}/resolve`, {
         method: 'POST',
-        body: JSON.stringify({ resolution_note: resolutionNote }),
+        body: JSON.stringify({
+          resolution_note: resolutionNote,
+          outcome: outcome || undefined,
+        }),
       });
       toast.success(`Resolved #${id}.`);
       setResolveTarget(null);
-      await Promise.all([loadFlags(), tab === 'logs' ? loadLogs() : Promise.resolve()]);
+      await Promise.all([
+        loadFlags(),
+        loadActiveRestrictionsCount(),
+        tab === 'logs' ? loadLogs() : Promise.resolve(),
+      ]);
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -451,6 +532,12 @@ function Moderation({ user }) {
         tone: openFlagsCount > 0 ? 'warning' : 'success',
       },
       {
+        id: 'flag_controls',
+        label: 'Flag Restrictions',
+        value: formatNumber(activeRestrictionsCount),
+        tone: activeRestrictionsCount > 0 ? 'danger' : 'neutral',
+      },
+      {
         id: 'appeals',
         label: 'Appeals',
         value: formatNumber(pendingAppealsCount),
@@ -469,12 +556,18 @@ function Moderation({ user }) {
         tone: activeLocksCount > 0 ? 'danger' : 'neutral',
       },
     ],
-    [openFlagsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
+    [openFlagsCount, activeRestrictionsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
   );
 
   const tabItems = useMemo(
     () => [
       { id: 'flags', label: 'Flags & Warnings', count: openFlagsCount, urgent: openFlagsCount > 0 },
+      {
+        id: 'flag_controls',
+        label: 'Flag Controls',
+        count: activeRestrictionsCount,
+        urgent: activeRestrictionsCount > 0,
+      },
       { id: 'appeals', label: 'Appeals', count: pendingAppealsCount, urgent: pendingAppealsCount > 0 },
       { id: 'tempbans', label: 'Temp Bans', count: tempBans.length, urgent: false },
       { id: 'locks', label: 'Channel Locks', count: activeLocksCount, urgent: activeLocksCount > 0 },
@@ -483,7 +576,7 @@ function Moderation({ user }) {
       { id: 'bans', label: 'Bans', count: null, urgent: false },
       { id: 'templates', label: 'Templates', count: null, urgent: false },
     ],
-    [openFlagsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
+    [openFlagsCount, activeRestrictionsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
   );
 
   return (
@@ -745,6 +838,18 @@ function Moderation({ user }) {
                           >
                             · {w.is_active ? 'Open' : 'Resolved'}
                           </span>
+                          {!w.is_active && w.resolution_outcome && OUTCOME_BADGE_META[w.resolution_outcome] && (() => {
+                            const meta = OUTCOME_BADGE_META[w.resolution_outcome];
+                            const OutcomeIcon = meta.icon;
+                            return (
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-semibold ${meta.badgeClass}`}
+                              >
+                                <OutcomeIcon className="h-3 w-3" aria-hidden="true" />
+                                {meta.label}
+                              </span>
+                            );
+                          })()}
                         </div>
                         <p className="text-sm text-ink break-words">{w.reason}</p>
                         <p className="text-xs text-ink-muted">
@@ -823,6 +928,15 @@ function Moderation({ user }) {
               </div>
             )}
           </div>
+        )}
+
+        {tab === 'flag_controls' && (
+          <FlagAbuseTab
+            user={user}
+            onOpenDossier={openDossier}
+            onRestrictionsChanged={setActiveRestrictionsCount}
+            refreshTick={refreshTick + flagControlsTick}
+          />
         )}
 
         {tab === 'appeals' && (

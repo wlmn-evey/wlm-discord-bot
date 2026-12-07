@@ -101,6 +101,7 @@ pub struct WarningDto {
     pub resolved_by_name: Option<String>,
     pub resolved_at: Option<String>,
     pub resolution_note: Option<String>,
+    pub resolution_outcome: Option<String>,
 }
 
 fn enrich_warnings(rows: Vec<WarningRow>, entities: &ResolvedEntities) -> Vec<WarningDto> {
@@ -123,6 +124,7 @@ fn enrich_warnings(rows: Vec<WarningRow>, entities: &ResolvedEntities) -> Vec<Wa
             resolved_by: w.resolved_by.map(|rid| rid.to_string()),
             resolved_at: w.resolved_at,
             resolution_note: w.resolution_note,
+            resolution_outcome: w.resolution_outcome,
         })
         .collect()
 }

@@ -1135,6 +1135,14 @@ pub async fn preview_member_erasure_scoped(
                     uid,
                     guild_filter,
                 )
+                .await?
+                + count_guilds_rows(
+                    pool,
+                    "SELECT COUNT(*) FROM safety_flag_restrictions WHERE moderator_id = $1 OR lifted_by = $1",
+                    "SELECT COUNT(*) FROM safety_flag_restrictions WHERE (moderator_id = $1 OR lifted_by = $1) AND guild_id = ANY($2)",
+                    uid,
+                    guild_filter,
+                )
                 .await?,
             "Staff actor IDs scrubbed while preserving server moderation and community records",
         ),
@@ -1265,6 +1273,20 @@ pub async fn preview_member_erasure_scoped(
             "Appeal reason redacted and appellant ID removed while preserving case outcome",
         ),
         step(
+            "safety_flag_abuse_events",
+            "Safety Flag Anti-Abuse Telemetry",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM safety_flag_abuse_events WHERE user_id = $1",
+                "SELECT COUNT(*) FROM safety_flag_abuse_events WHERE user_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Member ID and summary redacted while preserving aggregate anti-abuse telemetry",
+        ),
+        step(
             "warnings",
             "Safety Flags & Warnings",
             "exempt",
@@ -1305,6 +1327,20 @@ pub async fn preview_member_erasure_scoped(
             )
             .await?,
             "Retained for community safety and active ban enforcement",
+        ),
+        step(
+            "safety_flag_restrictions",
+            "Safety Flag Restriction Records",
+            "exempt",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM safety_flag_restrictions WHERE user_id = $1",
+                "SELECT COUNT(*) FROM safety_flag_restrictions WHERE user_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Retained for community safety and flag abuse prevention",
         ),
     ];
 
@@ -2049,6 +2085,15 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    let anon_flag_abuse_events = exec_guilds(
+        tx,
+        "UPDATE safety_flag_abuse_events SET user_id = NULL, summary = '[redacted]' WHERE user_id = $1",
+        "UPDATE safety_flag_abuse_events SET user_id = NULL, summary = '[redacted]' WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
     // Scrub staff-actor columns referencing the erased user across moderation & community tables.
     let anon_ask_mod_staff = exec_guilds(
         tx,
@@ -2124,13 +2169,31 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    let anon_flag_restriction_staff = exec_guilds(
+        tx,
+        "UPDATE safety_flag_restrictions
+         SET moderator_id = CASE WHEN moderator_id = $1 THEN 0 ELSE moderator_id END,
+             lifted_by = CASE WHEN lifted_by = $1 THEN NULL ELSE lifted_by END,
+             updated_at = utc_now_iso()
+         WHERE moderator_id = $1 OR lifted_by = $1",
+        "UPDATE safety_flag_restrictions
+         SET moderator_id = CASE WHEN moderator_id = $1 THEN 0 ELSE moderator_id END,
+             lifted_by = CASE WHEN lifted_by = $1 THEN NULL ELSE lifted_by END,
+             updated_at = utc_now_iso()
+         WHERE (moderator_id = $1 OR lifted_by = $1) AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
     let anon_staff_actor_refs = anon_member_notes_author
         + anon_ask_mod_staff
         + anon_case_comments
         + anon_qa_q_staff
         + anon_qa_a_staff
         + anon_sug_staff
-        + anon_appeal_reviewer;
+        + anon_appeal_reviewer
+        + anon_flag_restriction_staff;
 
     // Count legal-exempt moderation records (retained per GDPR Art. 17(3)(e))
     let exempt_warnings = count_guilds_rows_in_tx(
@@ -2153,6 +2216,14 @@ pub(crate) async fn execute_member_erasure_in_tx(
         tx,
         "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1",
         "SELECT COUNT(*) FROM temp_bans WHERE user_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    let exempt_flag_restrictions = count_guilds_rows_in_tx(
+        tx,
+        "SELECT COUNT(*) FROM safety_flag_restrictions WHERE user_id = $1",
+        "SELECT COUNT(*) FROM safety_flag_restrictions WHERE user_id = $1 AND guild_id = ANY($2)",
         uid,
         guild_filter,
     )
@@ -2426,6 +2497,13 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "Appeal reason redacted and appellant ID removed while preserving case outcome",
         ),
         step(
+            "safety_flag_abuse_events",
+            "Safety Flag Anti-Abuse Telemetry",
+            "anonymize",
+            anon_flag_abuse_events,
+            "Member ID and summary redacted while preserving aggregate anti-abuse telemetry",
+        ),
+        step(
             "warnings",
             "Safety Flags & Warnings",
             "exempt",
@@ -2445,6 +2523,13 @@ pub(crate) async fn execute_member_erasure_in_tx(
             "exempt",
             exempt_temp_bans,
             "Retained for community safety and active ban enforcement",
+        ),
+        step(
+            "safety_flag_restrictions",
+            "Safety Flag Restriction Records",
+            "exempt",
+            exempt_flag_restrictions,
+            "Retained for community safety and flag abuse prevention",
         ),
     ];
 
