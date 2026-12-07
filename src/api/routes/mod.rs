@@ -32,6 +32,7 @@ mod qa;
 mod roles;
 mod roles_audit;
 mod roles_member;
+mod roles_studio;
 mod sam;
 mod suggestions;
 mod warnings;
@@ -282,6 +283,20 @@ pub use roles_member::{
     RoleMemberLookupDto, RoleMemberSearchQuery, RoleMemberSearchResponse,
     compute_member_channel_cascade, evaluate_and_audit_member, get_member_permissions,
     search_roles_members, timeout_stripped_permissions,
+};
+pub use roles_studio::{
+    CloneOverwriteFailureDto, CloneRoleRequest, CloneRoleResponse, CreateRoleRequest,
+    CreateRoleResponse, DANGEROUS_ROLE_PERMS, DeleteRoleQuery, DeleteRoleResponse,
+    LiveActorRoleAccess, MAX_AUDIT_PERM_NAMES, MAX_CLONE_OVERWRITE_CHANNELS,
+    MAX_DISCORD_GUILD_ROLES, RoleBotUsageDto, RoleGuardSnapshot, RolePermGroupSummaryDto,
+    RoleSummaryDto, UpdateRoleRequest, UpdateRoleResponse, ValidatedCloneRole, ValidatedCreateRole,
+    ValidatedUpdateRole, bounded_permission_names, check_permission_ceiling,
+    classify_managed_source, clone_role, collect_guild_role_usages, create_role,
+    default_clone_name, delete_role, evaluate_actor_role_access, extract_dangerous_perms,
+    format_role_color_hex, parse_strict_permissions, summarize_permission_groups, update_role,
+    validate_clone_role_guard, validate_create_role_guard, validate_delete_role_guard,
+    validate_guild_role_limit, validate_role_color, validate_role_name, validate_target_position,
+    validate_update_role_guard,
 };
 pub use sam::{
     SamChannelHistoryResponse, SamChannelReportDto, SamHistoryQuery, SamHistoryResponse,

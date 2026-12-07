@@ -9,7 +9,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use axum_extra::extract::cookie::Key;
 use serde::Serialize;
@@ -273,6 +273,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/overview", get(routes::get_overview))
         .route("/guild/metadata", get(routes::get_guild_metadata))
         // Roles, Priority Hierarchy & Channel Permissions Matrix
+        .route("/roles", post(routes::create_role))
+        .route(
+            "/roles/{role_id}",
+            patch(routes::update_role).delete(routes::delete_role),
+        )
+        .route("/roles/{role_id}/clone", post(routes::clone_role))
         .route("/roles/matrix", get(routes::get_roles_matrix))
         .route("/roles/members", get(routes::search_roles_members))
         .route(

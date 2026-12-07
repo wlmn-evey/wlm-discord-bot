@@ -80,6 +80,8 @@ export default function ChannelAccessMatrix({
   conflicts = [],
   focusedRoleId,
   onClearFocusedRole,
+  focusedChannelId = null,
+  onClearFocusedChannel,
   onSelectRoleHeader,
   onSelectCell,
 }) {
@@ -124,6 +126,11 @@ export default function ChannelAccessMatrix({
     return roles;
   }, [roles, roleFilter, focusedRoleId]);
 
+  const focusedChannel = useMemo(
+    () => (focusedChannelId ? channels.find((c) => c.id === focusedChannelId) || null : null),
+    [channels, focusedChannelId]
+  );
+
   // Group channels by category while preserving Discord order
   const groupedSections = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -138,7 +145,17 @@ export default function ChannelAccessMatrix({
       }
     }
 
+    const matchesFocusedChannel = (ch) => {
+      if (!focusedChannelId) return true;
+      if (ch.id === focusedChannelId) return true;
+      if (focusedChannel?.kind === 'category' && ch.parent_id === focusedChannelId) {
+        return true;
+      }
+      return false;
+    };
+
     const matchesChannel = (ch) => {
+      if (!matchesFocusedChannel(ch)) return false;
       if (
         q &&
         !ch.name.toLowerCase().includes(q) &&
@@ -185,10 +202,16 @@ export default function ChannelAccessMatrix({
     for (const ch of channels) {
       if (ch.kind !== 'category') continue;
       const items = byParent.get(ch.id) || [];
+      const isFocusedCat = Boolean(focusedChannelId && ch.id === focusedChannelId);
       const catMatchesQuery = !q || ch.name.toLowerCase().includes(q);
       if (
         items.length > 0 ||
-        (channelKindFilter === 'all' && !onlyOverwrites && !onlyRestricted && catMatchesQuery)
+        isFocusedCat ||
+        (!focusedChannelId &&
+          channelKindFilter === 'all' &&
+          !onlyOverwrites &&
+          !onlyRestricted &&
+          catMatchesQuery)
       ) {
         sections.push({
           id: ch.id,
@@ -199,7 +222,16 @@ export default function ChannelAccessMatrix({
       }
     }
     return sections;
-  }, [channels, visibleRoles, search, channelKindFilter, onlyOverwrites, onlyRestricted]);
+  }, [
+    channels,
+    visibleRoles,
+    search,
+    channelKindFilter,
+    onlyOverwrites,
+    onlyRestricted,
+    focusedChannelId,
+    focusedChannel,
+  ]);
 
   const toggleCategory = (catId) => {
     setCollapsedCategories((prev) => {
@@ -250,6 +282,36 @@ export default function ChannelAccessMatrix({
             ))}
           </div>
         </div>
+
+        {focusedChannelId && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-accent-soft/75 border border-accent-border text-xs text-accent-ink">
+            <span>
+              {focusedChannel ? (
+                <>
+                  Focused on channel{' '}
+                  <strong>
+                    {focusedChannel.kind === 'category'
+                      ? focusedChannel.name
+                      : `#${focusedChannel.name}`}
+                  </strong>
+                  {focusedChannel.kind === 'category' ? ' (category and child channels)' : ''}
+                </>
+              ) : (
+                <>
+                  Focused channel ID <strong className="font-mono">{focusedChannelId}</strong> is
+                  not visible to the bot or no longer exists.
+                </>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => onClearFocusedChannel?.()}
+              className="underline hover:text-ink font-semibold"
+            >
+              Show all channels
+            </button>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-line">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -413,7 +475,7 @@ export default function ChannelAccessMatrix({
             </thead>
             <tbody className="divide-y divide-line">
               {groupedSections.map((section) => {
-                const isCollapsed = collapsedCategories.has(section.id);
+                const isCollapsed = !focusedChannelId && collapsedCategories.has(section.id);
                 return (
                   <React.Fragment key={section.id}>
                     {/* Category Header Row */}
@@ -485,7 +547,11 @@ export default function ChannelAccessMatrix({
                       section.items.map((ch) => (
                         <tr
                           key={ch.id}
-                          className="bg-card hover:bg-hover/45 transition-colors"
+                          className={`transition-colors ${
+                            focusedChannelId === ch.id
+                              ? 'bg-accent-soft/30 hover:bg-accent-soft/45'
+                              : 'bg-card hover:bg-hover/45'
+                          }`}
                         >
                           <td className="sticky left-0 z-10 bg-card px-4 py-2 border-r border-line">
                             <div className="flex items-center justify-between gap-2 min-w-0">
