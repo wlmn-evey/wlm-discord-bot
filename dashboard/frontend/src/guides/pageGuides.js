@@ -3,6 +3,27 @@
  * Kept warm, jargon-free, and focused on what actually happens in Discord.
  */
 export const PAGE_GUIDES = {
+  channels: {
+    title: 'How Channels & Categories Studio Works',
+    tagline: 'Organize Discord categories and channels, adjust topics, slowmode, voice limits, and forum tags, and keep permissions safely synced.',
+    whatYouCanDo: [
+      'Reorder categories and move channels between categories using either drag-and-drop or the keyboard-friendly Up, Down, and Category controls.',
+      'Click any channel or category to edit its name, topic or forum guidelines, slowmode, auto-archive duration, voice bitrate and region, or up to 20 forum tags without untagging existing posts.',
+      'Sync a channel with its parent category overwrites, clone a channel into any category, or select multiple channels to run previewed bulk updates.',
+      'Jump straight to the Role Permissions Matrix for any selected channel with the Manage Role Overwrites link.',
+    ],
+    safetyNotes: [
+      'Deleting a category never deletes its child channels: Discord moves those channels to Uncategorized and keeps their existing permission overwrites.',
+      'Channels with an active /lock cannot have permissions synced or copied until unlocked so stored pre-lock snapshots are never bypassed.',
+      'Discord Community Rules and Community Updates channels are protected and cannot be deleted; channels linked to bot features require typing the channel name before deletion.',
+      'Every live change checks both your Discord permissions and the bot permissions and logs an entry to the Unified Admin Audit Log.',
+    ],
+    discordCommands: [
+      { cmd: '/lock', desc: 'Temporarily lock a channel while saving pre-lock permission snapshots' },
+      { cmd: '/unlock', desc: 'Restore pre-lock permissions and clear the active lock snapshot' },
+      { cmd: '/locks', desc: 'List all channels currently locked in this server' },
+    ],
+  },
   announcements: {
     title: 'How Scheduled Announcements, Birthdays & Profiles Work',
     tagline: 'Compose scheduled Discord posts backed directly by PostgreSQL, run timezone-aware daily birthday wishes, and inspect member profiles with PII guardrails.',

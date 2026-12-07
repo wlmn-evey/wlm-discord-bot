@@ -56,6 +56,7 @@ const CommunityQa = lazy(() => import('./pages/CommunityQa'));
 const SuggestionBox = lazy(() => import('./pages/SuggestionBox'));
 const AskAMod = lazy(() => import('./pages/AskAMod'));
 const RolesPermissions = lazy(() => import('./pages/RolesPermissions'));
+const ChannelsStudio = lazy(() => import('./pages/ChannelsStudio'));
 const Configuration = lazy(() => import('./pages/Configuration'));
 const PrivacyAdmin = lazy(() => import('./pages/PrivacyAdmin'));
 const AuditLog = lazy(() => import('./pages/AuditLog'));
@@ -137,6 +138,7 @@ const LEGACY_STAFF_SUBPATHS = [
   '/suggestions',
   '/ask-a-mod',
   '/roles-permissions',
+  '/channels',
   '/announcements',
   '/donations',
   '/privacy-admin',
@@ -267,6 +269,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [hasUnsavedConfig, setHasUnsavedConfig] = useState(false);
   const [hasUnsavedRoles, setHasUnsavedRoles] = useState(false);
+  const [hasUnsavedChannels, setHasUnsavedChannels] = useState(false);
   const [pendingHref, setPendingHref] = useState(null);
   const mainRef = useRef(null);
   const { guildName, error: metadataError, loading: metadataLoading, refreshMetadata } = useGuildMetadata();
@@ -308,11 +311,15 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
     if (subPath !== '/roles-permissions') {
       setHasUnsavedRoles(false);
     }
+    if (subPath !== '/channels') {
+      setHasUnsavedChannels(false);
+    }
   }, [subPath, activeGuild?.name, guildName]);
 
   const isDirty =
     (hasUnsavedConfig && subPath === '/configuration') ||
-    (hasUnsavedRoles && subPath === '/roles-permissions');
+    (hasUnsavedRoles && subPath === '/roles-permissions') ||
+    (hasUnsavedChannels && subPath === '/channels');
 
   useEffect(() => {
     if (!isDirty) return undefined;
@@ -334,6 +341,10 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
       subPath === '/roles-permissions' &&
       href !== `/g/${guildId}/roles-permissions`
     ) {
+      setPendingHref(href);
+      return false;
+    }
+    if (hasUnsavedChannels && subPath === '/channels' && href !== `/g/${guildId}/channels`) {
       setPendingHref(href);
       return false;
     }
@@ -487,6 +498,16 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
                 }
               />
               <Route
+                path="/channels"
+                element={
+                  isAdmin ? (
+                    <ChannelsStudio user={effectiveUser} onDirtyChange={setHasUnsavedChannels} />
+                  ) : (
+                    <Navigate to={guildHome} replace />
+                  )
+                }
+              />
+              <Route
                 path="/announcements"
                 element={
                   canModerate ? (
@@ -586,7 +607,9 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
         description={
           subPath === '/roles-permissions'
             ? 'You have unsaved role priority changes. If you leave now, those changes will be discarded.'
-            : 'You have unsaved changes in Setup & Settings. If you leave now, those edits will be discarded.'
+            : subPath === '/channels'
+              ? 'You have unsaved channel changes. If you leave now, those edits or order changes will be discarded.'
+              : 'You have unsaved changes in Setup & Settings. If you leave now, those edits will be discarded.'
         }
         confirmLabel="Discard Changes"
         cancelLabel="Stay Here"
@@ -595,6 +618,7 @@ function GuildScopedInner({ guildId, status, user, activeGuild, onLogout, onSign
           setPendingHref(null);
           setHasUnsavedConfig(false);
           setHasUnsavedRoles(false);
+          setHasUnsavedChannels(false);
           setMobileMenuOpen(false);
           if (dest) navigate(dest);
         }}
