@@ -45,23 +45,23 @@ export function GraduateConfirmModal({
     >
       <div className="space-y-3">
         {underCount > 0 && (
-          <div className="rounded-lg bg-amber-950/60 border border-amber-600/60 p-3 text-xs text-amber-100">
+          <div className="rounded-xl bg-ochre-bg border border-ochre-border p-3 text-xs text-ochre-ink">
             {isBatch
               ? `${underCount} of these members are still under the ${threshold}-message goal. Make sure you meant to graduate them early.`
               : `Heads up: ${members[0].display_name} is still below the ${threshold}-message goal.`}
           </div>
         )}
 
-        <label className="flex items-start gap-2.5 rounded-lg bg-gray-900 border border-gray-700 p-3 text-xs text-gray-200 cursor-pointer">
+        <label className="flex items-start gap-2.5 rounded-xl bg-inset border border-line p-3 text-xs text-ink-secondary cursor-pointer hover:bg-hover/60 transition-colors">
           <input
             type="checkbox"
             checked={announce}
             onChange={(e) => setAnnounce(e.target.checked)}
-            className="mt-0.5 rounded border-gray-600 bg-gray-800 accent-indigo-500"
+            className="mt-0.5 rounded border-line-strong bg-card accent-accent"
           />
           <span>
-            <strong className="text-white block">Post a celebration card in Discord</strong>
-            <span className="text-gray-400">
+            <strong className="text-ink font-semibold block">Post a celebration card in Discord</strong>
+            <span className="text-ink-muted">
               {isBatch
                 ? 'Sends one grouped congratulation card mentioning all newly graduated members.'
                 : 'Posts a warm congratulation card welcoming them as a full member.'}
@@ -112,7 +112,7 @@ export function QuickApproveModal({ open, member, busy, onConfirm, onCancel }) {
     >
       <div className="space-y-3">
         <div>
-          <label htmlFor="approve-pronouns" className="block text-xs font-medium text-gray-300 mb-1">
+          <label htmlFor="approve-pronouns" className="block text-xs font-medium text-ink-secondary mb-1">
             Pronouns (optional, recommended if missing from nickname)
           </label>
           <input
@@ -122,11 +122,11 @@ export function QuickApproveModal({ open, member, busy, onConfirm, onCancel }) {
             value={pronouns}
             onChange={(e) => setPronouns(e.target.value)}
             placeholder="e.g. she/her, they/them, any, none, or she/her, they/them"
-            className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+            className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
           />
         </div>
         <div>
-          <label htmlFor="approve-pref" className="block text-xs font-medium text-gray-300 mb-1">
+          <label htmlFor="approve-pref" className="block text-xs font-medium text-ink-secondary mb-1">
             Shorter Preferred Name (optional)
           </label>
           <input
@@ -136,7 +136,7 @@ export function QuickApproveModal({ open, member, busy, onConfirm, onCancel }) {
             value={preferredName}
             onChange={(e) => setPreferredName(e.target.value)}
             placeholder="Leave blank to keep their current name"
-            className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+            className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
           />
         </div>
       </div>

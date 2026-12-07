@@ -9,9 +9,9 @@ import ConfirmDialog from '../ConfirmDialog';
 import { xpSourceBadge } from '../../utils/xp';
 
 const PLAY_MODE_LABELS = {
-  full: { label: '🍅 Full Game', classes: 'bg-red-900/50 text-red-200 border-red-700/70' },
-  basil_only: { label: '🌿 Basil Only', classes: 'bg-emerald-900/50 text-emerald-200 border-emerald-700/70' },
-  opted_out: { label: '🛡️ Opted Out', classes: 'bg-gray-700 text-gray-300 border-gray-600' },
+  full: { label: '🍅 Full Game', classes: 'bg-clay-bg text-clay-ink border-clay-border' },
+  basil_only: { label: '🌿 Basil Only', classes: 'bg-sage-bg text-sage-ink border-sage-border' },
+  opted_out: { label: '🛡️ Opted Out', classes: 'bg-inset text-ink-secondary border-line' },
 };
 
 export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild = null, onSuccess }) {
@@ -228,15 +228,15 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
   return (
     <div className="space-y-5">
       {/* Tomato Snapshot */}
-      <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+      <section className="rounded-xl bg-inset/45 border border-line p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+          <h3 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
             Tomato Game Profile &amp; Bag
           </h3>
           <div className="flex flex-wrap items-center gap-1.5">
             {tomatoShared && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border bg-indigo-900/50 text-indigo-200 border-indigo-600/60">
-                <GlobeAltIcon className="h-3 w-3" />
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border bg-accent-soft text-accent-ink border-accent-border">
+                <GlobeAltIcon className="h-3 w-3" aria-hidden="true" />
                 Shared across {tomatoNetworkName}
               </span>
             )}
@@ -247,39 +247,47 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
         </div>
 
         {tomatoShared && (
-          <p className="text-[11px] text-indigo-200/80 bg-indigo-950/35 border border-indigo-700/40 rounded-lg px-2.5 py-1.5">
+          <p className="text-[11px] text-accent-ink bg-accent-soft/60 border border-accent-border rounded-lg px-2.5 py-1.5">
             Tomato coins, inventory items, and play mode are shared across all linked servers in{' '}
-            <strong className="text-indigo-100">{tomatoNetworkName}</strong>. Server XP below remains isolated to this server.
+            <strong className="font-semibold text-ink">{tomatoNetworkName}</strong>. Server XP below remains isolated to this server.
           </p>
         )}
 
-        <div className="grid grid-cols-3 gap-2.5 text-xs">
-          <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2.5">
-            <p className="text-[10px] uppercase tracking-wider text-gray-400">Tomato Coins</p>
-            <p className="text-base font-bold text-amber-300 mt-0.5">
+        <div className="grid grid-cols-3 divide-x divide-line rounded-xl border border-line bg-card overflow-hidden text-xs">
+          <div className="p-2.5">
+            <p className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
+              Tomato Coins
+            </p>
+            <p className="font-display font-mono tabular-nums text-base font-bold text-ochre-ink mt-0.5">
               {formatNumber(tomato?.coins ?? 0)}c
             </p>
           </div>
-          <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2.5">
-            <p className="text-[10px] uppercase tracking-wider text-gray-400">Daily Streak</p>
-            <p className="text-base font-bold text-white mt-0.5">
+          <div className="p-2.5">
+            <p className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
+              Daily Streak
+            </p>
+            <p className="font-display font-mono tabular-nums text-base font-bold text-ink mt-0.5">
               {tomato?.effective_daily_streak ?? 0}d
             </p>
-            <p className="text-[10px] text-gray-400">Best {tomato?.best_daily_streak ?? 0}d</p>
+            <p className="font-mono tabular-nums text-[10px] text-ink-muted">
+              Best {tomato?.best_daily_streak ?? 0}d
+            </p>
           </div>
-          <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2.5">
-            <p className="text-[10px] uppercase tracking-wider text-gray-400">Golden Pity</p>
-            <p className="text-base font-bold text-yellow-200 mt-0.5">
+          <div className="p-2.5">
+            <p className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
+              Golden Pity
+            </p>
+            <p className="font-display font-mono tabular-nums text-base font-bold text-sunbeam-ink mt-0.5">
               {tomato?.lootbox_pity ?? 0}/{tomato?.golden_pity_threshold ?? 15}
             </p>
-            <p className="text-[10px] text-gray-400">
+            <p className="font-mono tabular-nums text-[10px] text-ink-muted">
               {tomato?.duels_won ?? 0}W / {tomato?.duels_lost ?? 0}L duels
             </p>
           </div>
         </div>
 
         {tomato?.splatted_until && (
-          <div className="rounded-lg bg-red-950/50 border border-red-700/70 px-3 py-2 text-xs text-red-200 flex items-center justify-between">
+          <div className="rounded-lg bg-clay-bg border border-clay-border px-3 py-2 text-xs text-clay-ink flex items-center justify-between">
             <span>
               🍅 Currently Splatted · expires <TimeDisplay value={tomato.splatted_until} />
             </span>
@@ -290,12 +298,16 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
           {inventory.map((it) => (
             <div
               key={it.item_name}
-              className="flex items-center justify-between rounded-lg bg-gray-800/70 border border-gray-700/70 px-2.5 py-1.5 text-xs"
+              className="flex items-center justify-between rounded-lg bg-card border border-line px-2.5 py-1.5 text-xs"
             >
-              <span className="text-gray-200 truncate">
+              <span className="text-ink-secondary truncate">
                 {it.emoji} {it.item_name.replace(' Tomato', '')}
               </span>
-              <span className={`font-bold ml-1 ${it.quantity > 0 ? 'text-white' : 'text-gray-500'}`}>
+              <span
+                className={`font-mono tabular-nums font-bold ml-1 ${
+                  it.quantity > 0 ? 'text-ink' : 'text-ink-muted'
+                }`}
+              >
                 ×{formatNumber(it.quantity)}
               </span>
             </div>
@@ -308,9 +320,9 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
           {/* Give / Adjust Tomatoes & Items */}
           <form
             onSubmit={handleAdjustItem}
-            className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3"
+            className="rounded-xl bg-inset/45 border border-line p-4 space-y-3"
           >
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+            <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
               Give or Adjust Tomatoes &amp; Items
             </h4>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -318,7 +330,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 value={itemName}
                 onChange={(e) => setItemName(e.target.value)}
                 aria-label="Tomato item"
-                className="rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-xs text-white"
+                className="rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
               >
                 {inventory.map((it) => (
                   <option key={it.item_name} value={it.item_name}>
@@ -335,11 +347,12 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                   <button
                     key={m.id}
                     type="button"
+                    aria-pressed={itemMode === m.id}
                     onClick={() => setItemMode(m.id)}
-                    className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
+                    className={`wlm-pressable flex-1 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                       itemMode === m.id
-                        ? 'bg-indigo-600/30 border-indigo-500 text-indigo-200'
-                        : 'bg-gray-800 border-gray-700 text-gray-400'
+                        ? 'bg-accent-soft border-accent-border text-accent-ink font-semibold'
+                        : 'bg-card border-line text-ink-muted hover:text-ink hover:bg-hover'
                     }`}
                   >
                     {m.label}
@@ -357,7 +370,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 value={itemQty}
                 onChange={(e) => setItemQty(e.target.value)}
                 aria-label="Item quantity"
-                className="w-28 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white"
+                className="w-28 rounded-lg bg-card border border-line px-3 py-1.5 font-mono tabular-nums text-sm text-ink"
               />
               <input
                 type="text"
@@ -366,33 +379,33 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 value={itemReason}
                 onChange={(e) => setItemReason(e.target.value)}
                 placeholder="Reason (optional)"
-                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+                className="flex-1 rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted"
               />
             </div>
             {itemName === 'Tomato Umbrella' && (
-              <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
                 <input
                   type="checkbox"
                   checked={bypassCap}
                   onChange={(e) => setBypassCap(e.target.checked)}
-                  className="rounded border-gray-600 bg-gray-800 accent-indigo-500"
+                  className="rounded border-line-strong bg-card accent-accent"
                 />
                 Override normal 3-umbrella inventory cap
               </label>
             )}
-            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+            <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
               <input
                 type="checkbox"
                 checked={itemDm}
                 onChange={(e) => setItemDm(e.target.checked)}
-                className="rounded border-gray-600 bg-gray-800 accent-amber-500"
+                className="rounded border-line-strong bg-card accent-ochre-fill"
               />
               Send a friendly gift DM to {displayName}
             </label>
             <button
               type="submit"
               disabled={busy || itemQty === ''}
-              className="w-full py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-500 text-white disabled:opacity-50"
+              className="wlm-pressable w-full py-2 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent disabled:opacity-50"
             >
               {busy ? 'Updating Bag...' : 'Update Tomato Inventory'}
             </button>
@@ -401,9 +414,9 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
           {/* Adjust Tomato Coins */}
           <form
             onSubmit={handleAdjustCoins}
-            className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3"
+            className="rounded-xl bg-inset/45 border border-line p-4 space-y-3"
           >
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+            <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
               Adjust Tomato Coins
             </h4>
             <div className="flex gap-2">
@@ -415,11 +428,12 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 <button
                   key={m.id}
                   type="button"
+                  aria-pressed={coinMode === m.id}
                   onClick={() => setCoinMode(m.id)}
-                  className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
+                  className={`wlm-pressable flex-1 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                     coinMode === m.id
-                      ? 'bg-amber-600/30 border-amber-500 text-amber-200'
-                      : 'bg-gray-800 border-gray-700 text-gray-400'
+                      ? 'bg-ochre-bg border-ochre-border text-ochre-ink font-semibold'
+                      : 'bg-card border-line text-ink-muted hover:text-ink hover:bg-hover'
                   }`}
                 >
                   {m.label}
@@ -437,7 +451,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                   onChange={(e) => setCoinAmount(e.target.value)}
                   placeholder={coinMode === 'add' ? 'e.g. 250 or -50' : 'Exact coins'}
                   aria-label="Coin amount"
-                  className="w-36 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white"
+                  className="w-36 rounded-lg bg-card border border-line px-3 py-1.5 font-mono tabular-nums text-sm text-ink placeholder:text-ink-muted"
                 />
               )}
               <input
@@ -447,15 +461,15 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 value={coinReason}
                 onChange={(e) => setCoinReason(e.target.value)}
                 placeholder="Reason (optional)"
-                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+                className="flex-1 rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted"
               />
             </div>
-            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+            <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
               <input
                 type="checkbox"
                 checked={coinDm}
                 onChange={(e) => setCoinDm(e.target.checked)}
-                className="rounded border-gray-600 bg-gray-800 accent-amber-500"
+                className="rounded border-line-strong bg-card accent-ochre-fill"
               />
               Send a gift DM notice
             </label>
@@ -468,7 +482,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                     (coinMode === 'add' && Number(coinAmount) === 0) ||
                     (coinMode === 'set' && Number(coinAmount) < 0)))
               }
-              className="w-full py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50"
+              className="wlm-pressable w-full py-2 rounded-lg text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent disabled:opacity-50"
             >
               {busy ? 'Saving Coins...' : coinMode === 'reset' ? 'Reset Coins to 0...' : 'Save Tomato Coins'}
             </button>
@@ -477,9 +491,9 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
           {/* Drop Bonus Lootboxes */}
           <form
             onSubmit={handleDropLootboxes}
-            className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3"
+            className="rounded-xl bg-inset/45 border border-line p-4 space-y-3"
           >
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+            <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
               Drop Bonus Lootboxes (With Golden Pity)
             </h4>
             <div className="flex gap-2">
@@ -492,7 +506,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 value={boxCount}
                 onChange={(e) => setBoxCount(e.target.value)}
                 aria-label="Lootbox count"
-                className="w-24 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white"
+                className="w-24 rounded-lg bg-card border border-line px-3 py-1.5 font-mono tabular-nums text-sm text-ink"
               />
               <input
                 type="text"
@@ -501,36 +515,36 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 value={boxReason}
                 onChange={(e) => setBoxReason(e.target.value)}
                 placeholder="Event / reward note (optional)"
-                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+                className="flex-1 rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted"
               />
             </div>
-            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+            <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
               <input
                 type="checkbox"
                 checked={boxDm}
                 onChange={(e) => setBoxDm(e.target.checked)}
-                className="rounded border-gray-600 bg-gray-800 accent-amber-500"
+                className="rounded border-line-strong bg-card accent-accent"
               />
               DM {displayName} with what they pulled
             </label>
             <button
               type="submit"
               disabled={busy || !Number(boxCount)}
-              className="w-full py-2 rounded-lg text-xs font-semibold bg-purple-600 hover:bg-purple-500 text-white disabled:opacity-50"
+              className="wlm-pressable w-full py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
             >
               {busy ? 'Rolling Lootboxes...' : `Drop ${boxCount || 0} Free Lootbox(es)`}
             </button>
             {lastPulls && lastPulls.length > 0 && (
-              <div className="rounded-lg bg-purple-950/40 border border-purple-700/60 p-2.5 text-xs text-purple-100">
-                <p className="font-semibold mb-1">Latest Drop Pulls:</p>
+              <div className="rounded-xl bg-accent-soft/60 border border-accent-border p-3 text-xs text-ink">
+                <p className="font-semibold text-accent-ink mb-1.5">Latest Drop Pulls:</p>
                 <div className="flex flex-wrap gap-1.5">
                   {lastPulls.map((p) => (
                     <span
                       key={p.item_name}
-                      className={`px-2 py-0.5 rounded-full border ${
+                      className={`px-2 py-0.5 rounded-full border font-mono tabular-nums ${
                         p.item_name === 'Golden Tomato'
-                          ? 'bg-yellow-500/20 border-yellow-400 text-yellow-200 font-semibold'
-                          : 'bg-gray-900 border-gray-700 text-gray-200'
+                          ? 'bg-sunbeam-bg border-ochre-border text-sunbeam-ink font-semibold'
+                          : 'bg-card border-line text-ink-secondary'
                       }`}
                     >
                       {p.emoji} {p.quantity}× {p.item_name}
@@ -542,8 +556,8 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
           </form>
 
           {/* Player Support Controls */}
-          <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+          <section className="rounded-xl bg-inset/45 border border-line p-4 space-y-3">
+            <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
               Tomato Support Controls
             </h4>
             <div className="flex flex-wrap gap-2">
@@ -552,7 +566,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                   type="button"
                   disabled={busy}
                   onClick={() => handleToggleSplat(false)}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border border-emerald-600/60"
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-bg hover:opacity-90 text-sage-ink border border-sage-border"
                 >
                   🧽 Clear Splatted Early
                 </button>
@@ -561,7 +575,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                   type="button"
                   disabled={busy || !dossier.in_guild}
                   onClick={() => handleToggleSplat(true)}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 hover:bg-red-600/30 text-red-200 border border-red-600/60 disabled:opacity-40"
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-bg hover:opacity-90 text-clay-ink border border-clay-border disabled:opacity-40"
                 >
                   🍅 Apply 30m Splatted
                 </button>
@@ -573,7 +587,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 value={playMode}
                 onChange={(e) => setPlayMode(e.target.value)}
                 aria-label="Tomato play mode"
-                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white"
+                className="flex-1 rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink"
               >
                 <option value="full">🍅 Full Tomato Game</option>
                 <option value="basil_only">🌿 Basil Only (Cozy Mode)</option>
@@ -583,7 +597,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 type="button"
                 disabled={busy || playMode === tomato?.play_mode}
                 onClick={handleSetPlayMode}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
               >
                 Save Mode
               </button>
@@ -599,12 +613,12 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 onChange={(e) => setRestoreStreak(e.target.value)}
                 placeholder="Restore streak days (optional)"
                 aria-label="Restore daily streak"
-                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+                className="flex-1 rounded-lg bg-card border border-line px-3 py-1.5 font-mono tabular-nums text-xs text-ink placeholder:text-ink-muted"
               />
               <button
                 type="submit"
                 disabled={busy}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-40"
+                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover border border-line text-ink disabled:opacity-40"
               >
                 Reset /daily
               </button>
@@ -612,19 +626,19 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
           </section>
         </>
       ) : (
-        <div className="rounded-xl bg-gray-900/60 border border-gray-700 p-3 text-xs text-gray-400">
+        <div className="rounded-xl bg-inset/60 border border-line p-3 text-xs text-ink-muted">
           Only Server Admins can grant Tomato Game coins, items, or lootboxes.
         </div>
       )}
 
       {/* XP Engine Insights, UTC Daily Caps & Immutable Ledger */}
-      <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+      <section className="rounded-xl bg-inset/45 border border-line p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+          <h3 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-accent-ink">
             XP Engine Insights &amp; Audit Ledger
           </h3>
           {xpDetail && (
-            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium border bg-indigo-900/50 text-indigo-200 border-indigo-700/70">
+            <span className="px-2 py-0.5 rounded-full font-mono tabular-nums text-[11px] font-medium border bg-accent-soft text-accent-ink border-accent-border">
               ⚡ {Number(xpDetail.active_multiplier ?? 1).toFixed(2)}× Role Multiplier
             </span>
           )}
@@ -633,41 +647,47 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
         {xpDetailError && (
           <div
             role="alert"
-            className="rounded-lg bg-red-950/50 border border-red-700/70 px-3 py-2 text-xs text-red-200"
+            className="rounded-lg bg-clay-bg border border-clay-border px-3 py-2 text-xs text-clay-ink"
           >
             Couldn&apos;t load XP ledger details: {xpDetailError}
           </div>
         )}
 
         {xpDetailLoading && !xpDetail ? (
-          <p className="text-xs text-gray-400">Loading member XP caps &amp; ledger...</p>
+          <p className="text-xs text-ink-muted">Loading member XP caps &amp; ledger...</p>
         ) : xpDetail ? (
           <div className="space-y-3">
-            <div className="grid grid-cols-3 gap-2 text-xs">
-              <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2">
-                <p className="text-[10px] uppercase tracking-wider text-gray-400">All-Time Rank</p>
-                <p className="text-sm font-bold text-white mt-0.5">
+            <div className="grid grid-cols-3 divide-x divide-line rounded-xl border border-line bg-card overflow-hidden text-xs">
+              <div className="p-2.5">
+                <p className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
+                  All-Time Rank
+                </p>
+                <p className="font-display font-mono tabular-nums text-sm font-bold text-ink mt-0.5">
                   {xpDetail.rank ? `#${formatNumber(xpDetail.rank)}` : 'Unranked'}
                 </p>
-                <p className="text-[10px] text-gray-400">
+                <p className="font-mono tabular-nums text-[10px] text-ink-muted">
                   Lv {xpDetail.level} · {formatNumber(xpDetail.xp)} XP
                 </p>
               </div>
-              <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2">
-                <p className="text-[10px] uppercase tracking-wider text-gray-400">Last 7 Days</p>
-                <p className="text-sm font-bold text-emerald-300 mt-0.5">
+              <div className="p-2.5">
+                <p className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
+                  Last 7 Days
+                </p>
+                <p className="font-display font-mono tabular-nums text-sm font-bold text-sage-ink mt-0.5">
                   +{formatNumber(xpDetail.period_xp_7d)} XP
                 </p>
-                <p className="text-[10px] text-gray-400">
+                <p className="font-mono tabular-nums text-[10px] text-ink-muted">
                   {xpDetail.rank_7d ? `Rank #${formatNumber(xpDetail.rank_7d)}` : 'No 7d rank'}
                 </p>
               </div>
-              <div className="rounded-lg bg-gray-800/80 border border-gray-700/80 p-2">
-                <p className="text-[10px] uppercase tracking-wider text-gray-400">Last 30 Days</p>
-                <p className="text-sm font-bold text-indigo-300 mt-0.5">
+              <div className="p-2.5">
+                <p className="font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
+                  Last 30 Days
+                </p>
+                <p className="font-display font-mono tabular-nums text-sm font-bold text-accent-ink mt-0.5">
                   +{formatNumber(xpDetail.period_xp_30d)} XP
                 </p>
-                <p className="text-[10px] text-gray-400">
+                <p className="font-mono tabular-nums text-[10px] text-ink-muted">
                   {xpDetail.rank_30d ? `Rank #${formatNumber(xpDetail.rank_30d)}` : 'No 30d rank'}
                 </p>
               </div>
@@ -675,7 +695,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
 
             {xpDetail.daily_usage && (
               <div className="space-y-1.5">
-                <p className="text-[10px] uppercase tracking-wider text-gray-400">
+                <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
                   UTC Daily Cap Usage ({xpDetail.daily_usage.utc_date})
                 </p>
                 <div className="grid grid-cols-2 gap-2 text-xs">
@@ -684,25 +704,25 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                       label: 'Message',
                       used: xpDetail.daily_usage.message_used,
                       cap: xpDetail.daily_usage.message_cap,
-                      bar: 'bg-indigo-500',
+                      bar: 'bg-accent',
                     },
                     {
                       label: 'Voice',
                       used: xpDetail.daily_usage.voice_used,
                       cap: xpDetail.daily_usage.voice_cap,
-                      bar: 'bg-emerald-500',
+                      bar: 'bg-sage-fill',
                     },
                     {
                       label: 'Reaction',
                       used: xpDetail.daily_usage.reaction_used,
                       cap: xpDetail.daily_usage.reaction_cap,
-                      bar: 'bg-amber-500',
+                      bar: 'bg-ochre-fill',
                     },
                     {
                       label: 'Admin Award',
                       used: xpDetail.daily_usage.admin_used,
                       cap: xpDetail.daily_usage.admin_cap,
-                      bar: 'bg-purple-500',
+                      bar: 'bg-sky-ink',
                     },
                   ].map((item) => {
                     const pct =
@@ -710,16 +730,16 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                     return (
                       <div
                         key={item.label}
-                        className="rounded-lg bg-gray-800/70 border border-gray-700/70 p-2 space-y-1"
+                        className="rounded-lg bg-card border border-line p-2 space-y-1"
                       >
                         <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-gray-300">{item.label}</span>
-                          <span className="text-gray-400">
+                          <span className="text-ink-secondary">{item.label}</span>
+                          <span className="font-mono tabular-nums text-ink-muted">
                             {formatNumber(item.used)} / {item.cap > 0 ? formatNumber(item.cap) : '∞'}
                           </span>
                         </div>
                         {item.cap > 0 && (
-                          <div className="h-1.5 rounded-full bg-gray-900 overflow-hidden">
+                          <div className="h-1.5 rounded-full bg-inset overflow-hidden">
                             <div
                               className={`h-full rounded-full ${item.bar}`}
                               style={{ width: `${pct}%` }}
@@ -734,19 +754,21 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
             )}
 
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-gray-400">
+              <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
                 <span>Recent Immutable XP Ledger</span>
-                <span>{formatNumber(xpDetail.total_ledger_entries || 0)} total</span>
+                <span className="tabular-nums">
+                  {formatNumber(xpDetail.total_ledger_entries || 0)} total
+                </span>
               </div>
               {xpDetail.ledger?.length ? (
-                <div className="max-h-48 overflow-y-auto divide-y divide-gray-800 rounded-lg border border-gray-800 bg-gray-950/50">
+                <div className="max-h-48 overflow-y-auto divide-y divide-line rounded-xl border border-line bg-card">
                   {xpDetail.ledger.map((row) => {
                     const badge = xpSourceBadge(row.source);
                     const positive = row.amount >= 0;
                     return (
                       <div
                         key={row.id}
-                        className="px-2.5 py-2 flex items-center justify-between gap-2 text-xs"
+                        className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
                       >
                         <div className="min-w-0 flex items-center gap-1.5">
                           <span
@@ -754,19 +776,19 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                           >
                             {badge.label}
                           </span>
-                          <span className="text-gray-200 truncate" title={row.reason}>
-                            {row.reason || '—'}
+                          <span className="text-ink-secondary truncate" title={row.reason}>
+                            {row.reason || 'No note'}
                           </span>
                         </div>
                         <div className="text-right shrink-0">
                           <p
-                            className={`font-semibold ${
-                              positive ? 'text-emerald-300' : 'text-red-300'
+                            className={`font-mono tabular-nums font-semibold ${
+                              positive ? 'text-sage-ink' : 'text-clay-ink'
                             }`}
                           >
                             {positive ? `+${formatNumber(row.amount)}` : formatNumber(row.amount)} XP
                           </p>
-                          <p className="text-[10px] text-gray-500">
+                          <p className="text-[10px] text-ink-muted">
                             <TimeDisplay value={row.created_at} />
                           </p>
                         </div>
@@ -775,7 +797,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                   })}
                 </div>
               ) : (
-                <p className="text-xs text-gray-400">No ledger entries recorded yet.</p>
+                <p className="text-xs text-ink-muted">No ledger entries recorded yet.</p>
               )}
             </div>
           </div>
@@ -786,11 +808,15 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
       {perms.can_manage_xp && (
         <form
           onSubmit={handleSaveXp}
-          className="rounded-xl bg-gray-900/80 border border-indigo-500/40 p-4 space-y-3"
+          className="rounded-xl bg-inset/45 border border-accent-border p-4 space-y-3"
         >
           <div className="flex items-center justify-between">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
-              Adjust Server XP (Lv {dossier.level} · {formatNumber(dossier.xp)} XP)
+            <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-accent-ink">
+              Adjust Server XP (
+              <span className="tabular-nums">
+                Lv {dossier.level} · {formatNumber(dossier.xp)} XP
+              </span>
+              )
             </h4>
           </div>
           <div className="flex gap-2">
@@ -804,10 +830,10 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                 type="button"
                 aria-pressed={xpAction === opt.id}
                 onClick={() => setXpAction(opt.id)}
-                className={`flex-1 py-1.5 rounded-lg text-xs font-medium border ${
+                className={`wlm-pressable flex-1 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                   xpAction === opt.id
-                    ? 'bg-indigo-600/30 border-indigo-500 text-indigo-200'
-                    : 'bg-gray-800 border-gray-700 text-gray-400'
+                    ? 'bg-accent-soft border-accent-border text-accent-ink font-semibold'
+                    : 'bg-card border-line text-ink-muted hover:text-ink hover:bg-hover'
                 }`}
               >
                 {opt.label}
@@ -824,7 +850,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
               value={xpAmount}
               onChange={(e) => setXpAmount(e.target.value)}
               placeholder={xpAction === 'add' ? 'Amount (e.g. 250 or -100)' : 'Exact total XP'}
-              className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white"
+              className="w-full rounded-lg bg-card border border-line px-3 py-1.5 font-mono tabular-nums text-sm text-ink placeholder:text-ink-muted"
             />
           )}
           <input
@@ -834,7 +860,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
             value={xpReason}
             onChange={(e) => setXpReason(e.target.value)}
             placeholder="Reason for the audit log (optional)"
-            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+            className="w-full rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted"
           />
           <button
             type="submit"
@@ -846,7 +872,7 @@ export function DossierTomatoXpTab({ dossier, userId, displayName, activeGuild =
                   (xpAction === 'add' && Number(xpAmount) === 0) ||
                   (xpAction === 'set' && Number(xpAmount) < 0)))
             }
-            className="w-full py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+            className="wlm-pressable w-full py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
           >
             {busy ? 'Saving XP...' : xpAction === 'reset' ? 'Reset XP to 0...' : 'Save XP Change'}
           </button>

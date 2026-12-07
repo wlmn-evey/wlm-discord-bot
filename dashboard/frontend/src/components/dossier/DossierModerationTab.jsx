@@ -11,11 +11,11 @@ import ConfirmDialog from '../ConfirmDialog';
 
 const TEMP_BAN_OPTIONS = [
   { label: 'Permanent Ban', minutes: '' },
-  { label: 'Temporary — 1 Day', minutes: '1440' },
-  { label: 'Temporary — 3 Days', minutes: '4320' },
-  { label: 'Temporary — 7 Days', minutes: '10080' },
-  { label: 'Temporary — 14 Days', minutes: '20160' },
-  { label: 'Temporary — 30 Days', minutes: '43200' },
+  { label: 'Temporary: 1 Day', minutes: '1440' },
+  { label: 'Temporary: 3 Days', minutes: '4320' },
+  { label: 'Temporary: 7 Days', minutes: '10080' },
+  { label: 'Temporary: 14 Days', minutes: '20160' },
+  { label: 'Temporary: 30 Days', minutes: '43200' },
 ];
 
 function formatMinutesDuration(minutesRaw) {
@@ -280,24 +280,32 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
     <div className="space-y-5">
       {dossier.escalation &&
         (dossier.escalation.content?.score > 0 || dossier.escalation.conduct?.score > 0) && (
-          <div className="rounded-xl bg-amber-950/35 border border-amber-600/40 p-3.5 text-xs space-y-1.5">
-            <p className="font-semibold text-amber-200">Advisory Escalation Score</p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-gray-200">
+          <div className="rounded-xl bg-ochre-bg border border-ochre-border p-3.5 text-xs space-y-1.5">
+            <p className="font-display font-semibold text-ochre-ink">Advisory Escalation Score</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-ink">
               <div>
-                Content (90d): <strong>{dossier.escalation.content.score}</strong> (
-                {dossier.escalation.content.infraction_count} cases)
+                Content (90d):{' '}
+                <strong className="font-mono tabular-nums">{dossier.escalation.content.score}</strong> (
+                <span className="font-mono tabular-nums">
+                  {dossier.escalation.content.infraction_count}
+                </span>{' '}
+                cases)
                 {dossier.escalation.content.matched_tier && (
-                  <span className="block text-amber-300">
+                  <span className="block text-ochre-ink mt-0.5">
                     Suggested: {dossier.escalation.content.matched_tier.label} (
                     {dossier.escalation.content.matched_tier.recommended_action})
                   </span>
                 )}
               </div>
               <div>
-                Conduct (180d): <strong>{dossier.escalation.conduct.score}</strong> (
-                {dossier.escalation.conduct.infraction_count} cases)
+                Conduct (180d):{' '}
+                <strong className="font-mono tabular-nums">{dossier.escalation.conduct.score}</strong> (
+                <span className="font-mono tabular-nums">
+                  {dossier.escalation.conduct.infraction_count}
+                </span>{' '}
+                cases)
                 {dossier.escalation.conduct.matched_tier && (
-                  <span className="block text-amber-300">
+                  <span className="block text-ochre-ink mt-0.5">
                     Suggested: {dossier.escalation.conduct.matched_tier.label} (
                     {dossier.escalation.conduct.matched_tier.recommended_action})
                   </span>
@@ -307,8 +315,8 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
           </div>
         )}
       {availableTemplates.length > 0 && (
-        <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-3 flex items-center gap-2">
-          <label htmlFor="dossier-template-fill" className="text-xs text-gray-400 shrink-0">
+        <div className="rounded-xl bg-inset/60 border border-line p-3 flex items-center gap-2.5">
+          <label htmlFor="dossier-template-fill" className="text-xs font-medium text-ink-muted shrink-0">
             Quick template:
           </label>
           <select
@@ -318,7 +326,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
               if (e.target.value) applyTemplate(e.target.value);
               e.target.value = '';
             }}
-            className="flex-1 rounded-lg bg-gray-800 border border-gray-600 px-2.5 py-1.5 text-xs text-white"
+            className="flex-1 rounded-lg bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
           >
             <option value="">Choose a reason template to prefill...</option>
             {availableTemplates.map((t) => (
@@ -330,10 +338,13 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
         </div>
       )}
       {/* Issue Warning */}
-      <form onSubmit={submitWarn} className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+      <form
+        onSubmit={submitWarn}
+        className="rounded-xl bg-inset/45 border border-line p-4 space-y-3"
+      >
         <div className="flex items-center gap-2">
-          <ExclamationTriangleIcon className="h-4 w-4 text-amber-400" />
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-300">
+          <ExclamationTriangleIcon className="h-4 w-4 text-ochre-ink" aria-hidden="true" />
+          <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
             Issue Warning
           </h4>
         </div>
@@ -342,10 +353,10 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
             type="button"
             aria-pressed={severity === 'yellow'}
             onClick={() => setSeverity('yellow')}
-            className={`flex-1 py-1.5 rounded-lg text-xs font-semibold border transition ${
+            className={`wlm-pressable flex-1 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
               severity === 'yellow'
-                ? 'bg-amber-600/30 border-amber-500 text-amber-200'
-                : 'bg-gray-800 border-gray-700 text-gray-400'
+                ? 'bg-ochre-bg border-ochre-border text-ochre-ink'
+                : 'bg-card border-line text-ink-muted hover:text-ink hover:bg-hover'
             }`}
           >
             Yellow Warning
@@ -354,10 +365,10 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
             type="button"
             aria-pressed={severity === 'red'}
             onClick={() => setSeverity('red')}
-            className={`flex-1 py-1.5 rounded-lg text-xs font-semibold border transition ${
+            className={`wlm-pressable flex-1 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
               severity === 'red'
-                ? 'bg-red-600/30 border-red-500 text-red-200'
-                : 'bg-gray-800 border-gray-700 text-gray-400'
+                ? 'bg-clay-bg border-clay-border text-clay-ink'
+                : 'bg-card border-line text-ink-muted hover:text-ink hover:bg-hover'
             }`}
           >
             Red Warning
@@ -371,21 +382,23 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
           value={warnReason}
           onChange={(e) => setWarnReason(e.target.value)}
           placeholder="Explain what happened clearly so staff and the member understand..."
-          className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+          className="w-full rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
         />
-        <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+        <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
           <input
             type="checkbox"
             checked={warnDm}
             onChange={(e) => setWarnDm(e.target.checked)}
-            className="rounded border-gray-600 bg-gray-800"
+            className="rounded border-line-strong bg-card accent-accent"
           />
           Send a polite private DM notice to this member
         </label>
         <button
           type="submit"
           disabled={busy || !warnReason.trim()}
-          className="w-full py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50"
+          className={`wlm-pressable w-full py-2 rounded-lg text-xs font-semibold text-on-accent hover:opacity-90 disabled:opacity-50 ${
+            severity === 'red' ? 'bg-clay-fill' : 'bg-ochre-fill'
+          }`}
         >
           {busy ? 'Issuing Warning...' : 'Issue Warning'}
         </button>
@@ -393,23 +406,23 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
 
       {/* Timeout */}
       {dossier.in_guild && perms.can_timeout && (
-        <div className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+        <div className="rounded-xl bg-inset/45 border border-line p-4 space-y-3">
           <div className="flex items-center gap-2">
-            <ClockIcon className="h-4 w-4 text-orange-400" />
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-300">
+            <ClockIcon className="h-4 w-4 text-ochre-ink" aria-hidden="true" />
+            <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
               {isTimedOut ? 'Manage Active Timeout' : 'Time Out Member'}
             </h4>
           </div>
           {isTimedOut && (
-            <div className="rounded-lg bg-emerald-950/40 border border-emerald-700/50 p-3 space-y-2">
-              <p className="text-xs text-emerald-200">
+            <div className="rounded-xl bg-sage-bg border border-sage-border p-3 space-y-2">
+              <p className="text-xs text-sage-ink">
                 This member is currently timed out. You can lift their timeout right away below.
               </p>
               <button
                 type="button"
                 disabled={busy}
                 onClick={handleLiftTimeout}
-                className="w-full py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                className="wlm-pressable w-full py-1.5 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
               >
                 {busy ? 'Lifting...' : 'Lift Timeout Early'}
               </button>
@@ -423,10 +436,10 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                   type="button"
                   aria-pressed={Number(durationMinutes) === p.minutes}
                   onClick={() => setDurationMinutes(String(p.minutes))}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium border ${
+                  className={`wlm-pressable px-2.5 py-1 rounded-md font-mono tabular-nums text-xs font-medium border transition-colors ${
                     Number(durationMinutes) === p.minutes
-                      ? 'bg-indigo-600/30 border-indigo-500 text-indigo-200'
-                      : 'bg-gray-800 border-gray-700 text-gray-300'
+                      ? 'bg-accent-soft border-accent-border text-accent-ink'
+                      : 'bg-card border-line text-ink-secondary hover:bg-hover hover:text-ink'
                   }`}
                 >
                   {p.label}
@@ -434,7 +447,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
               ))}
             </div>
             <div className="flex items-center gap-2">
-              <label className="text-xs text-gray-400 shrink-0" htmlFor="dossier-timeout-mins">
+              <label className="text-xs text-ink-muted shrink-0" htmlFor="dossier-timeout-mins">
                 Minutes:
               </label>
               <input
@@ -444,7 +457,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                 max={40320}
                 value={durationMinutes}
                 onChange={(e) => setDurationMinutes(e.target.value)}
-                className="w-28 rounded-lg bg-gray-800 border border-gray-700 px-2.5 py-1 text-sm text-white"
+                className="w-28 rounded-lg bg-card border border-line px-2.5 py-1 font-mono tabular-nums text-sm text-ink"
               />
             </div>
             <textarea
@@ -455,21 +468,21 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
               value={timeoutReason}
               onChange={(e) => setTimeoutReason(e.target.value)}
               placeholder="Reason for the timeout..."
-              className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+              className="w-full rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
             />
-            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+            <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
               <input
                 type="checkbox"
                 checked={timeoutDm}
                 onChange={(e) => setTimeoutDm(e.target.checked)}
-                className="rounded border-gray-600 bg-gray-800"
+                className="rounded border-line-strong bg-card accent-accent"
               />
               Send a private DM letting them know when their timeout ends
             </label>
             <button
               type="submit"
               disabled={busy || !timeoutReason.trim() || !Number(durationMinutes)}
-              className="w-full py-2 rounded-lg text-xs font-semibold bg-orange-600 hover:bg-orange-500 text-white disabled:opacity-50"
+              className="wlm-pressable w-full py-2 rounded-lg text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent disabled:opacity-50"
             >
               {busy ? 'Applying Timeout...' : 'Apply Timeout'}
             </button>
@@ -479,12 +492,12 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
 
       {/* Danger Zone: Kick, Ban / Softban, Unban */}
       {(perms.can_kick || perms.can_ban) && (
-        <section className="rounded-xl bg-red-950/20 border border-red-800/70 p-4 space-y-4">
-          <div className="flex items-center justify-between">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-red-300">
+        <section className="rounded-xl bg-clay-bg/55 border border-clay-border p-4 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-clay-ink">
               Danger Zone · Server Removals
             </h4>
-            <span className="text-[11px] text-red-300/80">Logged to Discord &amp; #mod-log</span>
+            <span className="text-[11px] text-clay-ink/80">Logged to Discord &amp; #mod-log</span>
           </div>
 
           {/* Kick */}
@@ -494,10 +507,10 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                 e.preventDefault();
                 if (kickReason.trim()) setConfirmKick(true);
               }}
-              className="space-y-2.5 pb-4 border-b border-red-900/50"
+              className="space-y-2.5 pb-4 border-b border-clay-border/60"
             >
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-orange-200">
-                <UserMinusIcon className="h-4 w-4" />
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-clay-ink">
+                <UserMinusIcon className="h-4 w-4" aria-hidden="true" />
                 Kick Member
               </div>
               <input
@@ -508,21 +521,21 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                 onChange={(e) => setKickReason(e.target.value)}
                 placeholder="Reason for kicking (required)..."
                 aria-label="Kick reason"
-                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+                className="w-full rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted"
               />
-              <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
                 <input
                   type="checkbox"
                   checked={kickDm}
                   onChange={(e) => setKickDm(e.target.checked)}
-                  className="rounded border-gray-600 bg-gray-900"
+                  className="rounded border-line-strong bg-card accent-ochre-fill"
                 />
                 Send a DM explaining why they were removed before kicking
               </label>
               <button
                 type="submit"
                 disabled={busy || !kickReason.trim()}
-                className="w-full py-2 rounded-lg text-xs font-semibold bg-orange-700 hover:bg-orange-600 text-on-accent disabled:opacity-50"
+                className="wlm-pressable w-full py-2 rounded-lg text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent disabled:opacity-50"
               >
                 Kick {displayName}
               </button>
@@ -532,10 +545,10 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
           {/* Unban (when currently banned) */}
           {isBanned && perms.can_ban && (
             <div className="space-y-2.5">
-              <div className="rounded-lg bg-red-950/60 border border-red-700 p-3 text-xs text-red-100">
+              <div className="rounded-lg bg-clay-bg border border-clay-border p-3 text-xs text-clay-ink">
                 <p className="font-semibold">This user is currently banned from the server.</p>
                 {dossier.ban_info?.reason && (
-                  <p className="text-red-200/90 mt-1">Ban reason: {dossier.ban_info.reason}</p>
+                  <p className="text-ink mt-1">Ban reason: {dossier.ban_info.reason}</p>
                 )}
               </div>
               <input
@@ -545,13 +558,13 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                 onChange={(e) => setUnbanReason(e.target.value)}
                 placeholder="Optional reason for unbanning..."
                 aria-label="Unban reason"
-                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+                className="w-full rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted"
               />
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => setConfirmUnban(true)}
-                className="w-full py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                className="wlm-pressable w-full py-2 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
               >
                 Unban {displayName}
               </button>
@@ -567,8 +580,8 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
               }}
               className="space-y-2.5"
             >
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-red-200">
-                <NoSymbolIcon className="h-4 w-4" />
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-clay-ink">
+                <NoSymbolIcon className="h-4 w-4" aria-hidden="true" />
                 Ban or Softban User
               </div>
               <textarea
@@ -579,17 +592,17 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                 onChange={(e) => setBanReason(e.target.value)}
                 placeholder="Reason for ban (required)..."
                 aria-label="Ban reason"
-                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white placeholder-gray-500"
+                className="w-full rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted"
               />
               <div className="flex items-center gap-2">
-                <label className="text-xs text-gray-400 shrink-0" htmlFor="dossier-ban-purge">
+                <label className="text-xs text-ink-muted shrink-0" htmlFor="dossier-ban-purge">
                   Delete messages:
                 </label>
                 <select
                   id="dossier-ban-purge"
                   value={banPurgeSecs}
                   onChange={(e) => setBanPurgeSecs(Number(e.target.value))}
-                  className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-xs text-white"
+                  className="flex-1 rounded-lg bg-card border border-line px-2.5 py-1.5 text-xs text-ink"
                 >
                   {PURGE_OPTIONS.map((opt) => (
                     <option key={opt.seconds} value={opt.seconds}>
@@ -599,7 +612,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                 </select>
               </div>
               <div className="flex items-center gap-2">
-                <label className="text-xs text-gray-400 shrink-0" htmlFor="dossier-ban-duration">
+                <label className="text-xs text-ink-muted shrink-0" htmlFor="dossier-ban-duration">
                   Ban duration:
                 </label>
                 <select
@@ -607,7 +620,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                   value={softban ? '' : tempBanMinutes}
                   disabled={softban}
                   onChange={(e) => setTempBanMinutes(e.target.value)}
-                  className="flex-1 rounded-lg bg-gray-900 border border-gray-700 px-2.5 py-1.5 text-xs text-white disabled:opacity-50"
+                  className="flex-1 rounded-lg bg-card border border-line px-2.5 py-1.5 text-xs text-ink disabled:opacity-50"
                 >
                   {TEMP_BAN_OPTIONS.map((opt) => (
                     <option key={opt.label} value={opt.minutes}>
@@ -616,12 +629,12 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                   ))}
                   {isCustomTempBan && (
                     <option value={tempBanMinutes}>
-                      Temporary — {tempBanDurationText} (from template)
+                      Temporary: {tempBanDurationText} (from template)
                     </option>
                   )}
                 </select>
               </div>
-              <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
                 <input
                   type="checkbox"
                   checked={softban}
@@ -629,17 +642,17 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
                     setSoftban(e.target.checked);
                     if (e.target.checked) setTempBanMinutes('');
                   }}
-                  className="rounded border-gray-600 bg-gray-900 accent-orange-500"
+                  className="rounded border-line-strong bg-card accent-clay-fill"
                 />
                 Softban (ban &amp; immediately unban to purge spam without a permanent ban)
               </label>
               {dossier.in_guild && (
-                <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
                   <input
                     type="checkbox"
                     checked={banDm}
                     onChange={(e) => setBanDm(e.target.checked)}
-                    className="rounded border-gray-600 bg-gray-900"
+                    className="rounded border-line-strong bg-card accent-accent"
                   />
                   Send a private DM notice before banning
                 </label>
@@ -647,7 +660,7 @@ export function DossierModerationTab({ dossier, userId, displayName, isTimedOut,
               <button
                 type="submit"
                 disabled={busy || !banReason.trim()}
-                className="w-full py-2 rounded-lg text-xs font-semibold bg-red-600 hover:bg-red-500 text-white disabled:opacity-50"
+                className="wlm-pressable w-full py-2 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent disabled:opacity-50"
               >
                 {softban
                   ? `Softban ${displayName}`

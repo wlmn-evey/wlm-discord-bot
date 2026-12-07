@@ -234,7 +234,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
 
   if (!dossier.in_guild) {
     return (
-      <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-4 text-sm text-gray-400">
+      <div className="rounded-xl bg-inset/60 border border-line p-4 text-sm text-ink-muted">
         This user is not currently in the server, so live roles and promotions cannot be edited.
       </div>
     );
@@ -243,12 +243,12 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
   return (
     <div className="space-y-5">
       {/* Member Lifecycle Progression */}
-      <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+      <section className="rounded-xl bg-inset/45 border border-line p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+          <h3 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
             Community Lifecycle
           </h3>
-          <span className="text-[11px] text-gray-400">
+          <span className="text-[11px] font-medium text-ink-secondary">
             {lifecycleStage === 'waiting_room'
               ? 'Waiting Room'
               : lifecycleStage === 'new_in_town'
@@ -257,7 +257,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
           </span>
         </div>
 
-        <div className="grid grid-cols-3 gap-2 text-center text-xs">
+        <div className="grid grid-cols-3 divide-x divide-line rounded-xl border border-line overflow-hidden text-center text-xs">
           {[
             { key: 'waiting_room', label: '1. Waiting Room' },
             { key: 'new_in_town', label: '2. New In Town' },
@@ -270,12 +270,12 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
             return (
               <div
                 key={step.key}
-                className={`rounded-lg px-2 py-2 border font-medium ${
+                className={`px-2 py-2 ${
                   active
-                    ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200'
+                    ? 'bg-accent-soft text-accent-ink font-semibold'
                     : completed
-                      ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-300'
-                      : 'bg-gray-800/70 border-gray-700 text-gray-500'
+                      ? 'bg-sage-bg text-sage-ink font-medium'
+                      : 'bg-card text-ink-muted font-medium'
                 }`}
               >
                 {step.label}
@@ -289,9 +289,9 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
             <button
               type="button"
               onClick={() => setShowApprove((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border border-emerald-600/60"
+              className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-bg hover:opacity-90 text-sage-ink border border-sage-border"
             >
-              <CheckCircleIcon className="h-4 w-4" />
+              <CheckCircleIcon className="h-4 w-4" aria-hidden="true" />
               Approve Member
             </button>
           )}
@@ -299,9 +299,9 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
             <button
               type="button"
               onClick={() => setShowGraduate((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border border-emerald-600/60"
+              className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-bg hover:opacity-90 text-sage-ink border border-sage-border"
             >
-              <AcademicCapIcon className="h-4 w-4" />
+              <AcademicCapIcon className="h-4 w-4" aria-hidden="true" />
               Graduate Member
             </button>
           )}
@@ -310,7 +310,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
               type="button"
               disabled={busy}
               onClick={() => setConfirmUngrad(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600/20 hover:bg-amber-600/30 text-amber-200 border border-amber-600/60 disabled:opacity-50"
+              className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-ochre-bg hover:opacity-90 text-ochre-ink border border-ochre-border disabled:opacity-50"
             >
               Return to New In Town
             </button>
@@ -318,8 +318,8 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
         </div>
 
         {showApprove && !dossier.is_approved && (
-          <form onSubmit={handleApprove} className="space-y-2.5 pt-2 border-t border-gray-800">
-            <p className="text-xs text-gray-400">
+          <form onSubmit={handleApprove} className="space-y-2.5 pt-3 border-t border-line">
+            <p className="text-xs text-ink-muted">
               Optionally add pronouns now so hourly checks do not return them to the waiting room.
             </p>
             <input
@@ -329,7 +329,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
               value={pronouns}
               onChange={(e) => setPronouns(e.target.value)}
               placeholder="Pronouns (optional, e.g. she/her, none)"
-              className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white placeholder-gray-500"
+              className="w-full rounded-lg bg-card border border-line px-3 py-1.5 text-sm text-ink placeholder:text-ink-muted"
             />
             <input
               type="text"
@@ -338,20 +338,20 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
               value={preferredName}
               onChange={(e) => setPreferredName(e.target.value)}
               placeholder="Shorter preferred name (optional)"
-              className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-sm text-white placeholder-gray-500"
+              className="w-full rounded-lg bg-card border border-line px-3 py-1.5 text-sm text-ink placeholder:text-ink-muted"
             />
             <div className="flex gap-2">
               <button
                 type="submit"
                 disabled={busy}
-                className="flex-1 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                className="wlm-pressable flex-1 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
               >
                 {busy ? 'Approving...' : 'Confirm Approval'}
               </button>
               <button
                 type="button"
                 onClick={() => setShowApprove(false)}
-                className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 border border-gray-700 text-gray-300"
+                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-medium bg-card hover:bg-hover border border-line text-ink-secondary"
               >
                 Cancel
               </button>
@@ -360,13 +360,13 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
         )}
 
         {showGraduate && dossier.is_new_in_town && (
-          <form onSubmit={handleGraduate} className="space-y-2.5 pt-2 border-t border-gray-800">
-            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+          <form onSubmit={handleGraduate} className="space-y-2.5 pt-3 border-t border-line">
+            <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
               <input
                 type="checkbox"
                 checked={gradAnnounce}
                 onChange={(e) => setGradAnnounce(e.target.checked)}
-                className="rounded border-gray-600 bg-gray-800 accent-emerald-500"
+                className="rounded border-line-strong bg-card accent-sage-fill"
               />
               Post a graduation celebration card in Discord
             </label>
@@ -375,7 +375,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                 value={gradChannelId}
                 onChange={(e) => setGradChannelId(e.target.value)}
                 aria-label="Celebration channel"
-                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white"
+                className="w-full rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink"
               >
                 <option value="">Default celebration / Welcome Wagon report channel</option>
                 {textChannels.map((ch) => (
@@ -389,14 +389,14 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
               <button
                 type="submit"
                 disabled={busy}
-                className="flex-1 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                className="wlm-pressable flex-1 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
               >
                 {busy ? 'Graduating...' : 'Confirm Graduation'}
               </button>
               <button
                 type="button"
                 onClick={() => setShowGraduate(false)}
-                className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 border border-gray-700 text-gray-300"
+                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-medium bg-card hover:bg-hover border border-line text-ink-secondary"
               >
                 Cancel
               </button>
@@ -407,20 +407,22 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
 
       {/* Staff & Role Promotions (Admin) */}
       {(promotionTargets.length > 0 || perms.can_promote_staff) && (
-        <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+        <section className="rounded-xl bg-inset/45 border border-line p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
+            <h3 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
               Staff &amp; Role Promotions
             </h3>
-            <span className="text-[11px] text-indigo-300">Admin only</span>
+            <span className="font-mono text-[10px] uppercase tracking-[0.06em] px-2 py-0.5 rounded-full bg-accent-soft text-accent-ink border border-accent-border">
+              Admin only
+            </span>
           </div>
 
           {promotionTargets.length > 0 && (
-            <div className="space-y-2">
+            <div className="rounded-xl border border-line divide-y divide-line bg-card overflow-hidden">
               {promotionTargets.map((pt) => (
                 <div
                   key={pt.role_id}
-                  className="flex items-center justify-between gap-2 rounded-lg bg-gray-800/80 border border-gray-700 px-3 py-2"
+                  className="flex items-center justify-between gap-2 px-3 py-2.5"
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <span
@@ -428,8 +430,8 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                       style={{ backgroundColor: roleColorHex(pt.color) }}
                     />
                     <div className="min-w-0">
-                      <p className="text-sm font-medium text-white truncate">@{pt.role_name}</p>
-                      <p className="text-[11px] text-gray-400">
+                      <p className="text-sm font-medium text-ink truncate">@{pt.role_name}</p>
+                      <p className="text-[11px] text-ink-muted">
                         {STAFF_TAG_LABELS[pt.staff_tag] || 'Staff Role'}
                         {pt.has_role ? ' · Currently Assigned' : ''}
                       </p>
@@ -448,20 +450,20 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                         setPromoAnnounce(false);
                         setPromoReason('');
                       }}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border shrink-0 ${
+                      className={`wlm-pressable inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border shrink-0 ${
                         pt.has_role
-                          ? 'bg-amber-600/20 hover:bg-amber-600/30 text-amber-200 border-amber-600/60'
-                          : 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border-emerald-600/60'
+                          ? 'bg-ochre-bg hover:opacity-90 text-ochre-ink border-ochre-border'
+                          : 'bg-sage-bg hover:opacity-90 text-sage-ink border-sage-border'
                       }`}
                     >
                       {pt.has_role ? (
                         <>
-                          <ArrowDownCircleIcon className="h-3.5 w-3.5" />
+                          <ArrowDownCircleIcon className="h-3.5 w-3.5" aria-hidden="true" />
                           Demote
                         </>
                       ) : (
                         <>
-                          <ArrowUpCircleIcon className="h-3.5 w-3.5" />
+                          <ArrowUpCircleIcon className="h-3.5 w-3.5" aria-hidden="true" />
                           Promote
                         </>
                       )}
@@ -469,9 +471,9 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                   ) : (
                     <span
                       title={pt.disabled_reason || 'Unavailable'}
-                      className="inline-flex items-center gap-1 text-[11px] text-gray-500 shrink-0"
+                      className="inline-flex items-center gap-1 text-[11px] text-ink-muted shrink-0"
                     >
-                      <LockClosedIcon className="h-3.5 w-3.5" />
+                      <LockClosedIcon className="h-3.5 w-3.5" aria-hidden="true" />
                       Locked
                     </span>
                   )}
@@ -486,7 +488,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                 value={customPromoRoleId}
                 onChange={(e) => setCustomPromoRoleId(e.target.value)}
                 aria-label="Promote to another server role"
-                className="flex-1 rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white"
+                className="flex-1 rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink"
               >
                 <option value="">Promote to another server role...</option>
                 {customPromotableRoles.map((r) => (
@@ -507,7 +509,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                   setPromoReason('');
                   setCustomPromoRoleId('');
                 }}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+                className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
               >
                 Promote
               </button>
@@ -517,10 +519,10 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
           {promoTarget && (
             <form
               onSubmit={handleSubmitPromote}
-              className="rounded-lg bg-gray-800/90 border border-indigo-500/50 p-3 space-y-2.5"
+              className="rounded-xl bg-card border border-accent-border p-3.5 space-y-2.5"
             >
-              <div className="flex items-center justify-between">
-                <p className="text-xs font-semibold text-white">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-ink">
                   {promoTarget.direction === 'promote'
                     ? `Promote ${displayName} to @${promoTarget.roleName}`
                     : `Remove @${promoTarget.roleName} from ${displayName}`}
@@ -528,7 +530,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                 <button
                   type="button"
                   onClick={() => setPromoTarget(null)}
-                  className="text-xs text-gray-400 hover:text-white"
+                  className="text-xs text-ink-muted hover:text-ink"
                 >
                   Cancel
                 </button>
@@ -540,25 +542,25 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                 value={promoReason}
                 onChange={(e) => setPromoReason(e.target.value)}
                 placeholder="Optional note / reason (recorded in mod log)"
-                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+                className="w-full rounded-lg bg-inset border border-line px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted"
               />
               {promoTarget.direction === 'promote' && (
                 <>
-                  <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                  <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
                     <input
                       type="checkbox"
                       checked={promoDm}
                       onChange={(e) => setPromoDm(e.target.checked)}
-                      className="rounded border-gray-600 bg-gray-900 accent-emerald-500"
+                      className="rounded border-line-strong bg-card accent-sage-fill"
                     />
                     Send a congratulatory DM to this member
                   </label>
-                  <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                  <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
                     <input
                       type="checkbox"
                       checked={promoAnnounce}
                       onChange={(e) => setPromoAnnounce(e.target.checked)}
-                      className="rounded border-gray-600 bg-gray-900 accent-indigo-500"
+                      className="rounded border-line-strong bg-card accent-accent"
                     />
                     Announce promotion in a Discord channel
                   </label>
@@ -568,7 +570,7 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                       required
                       value={promoChannelId}
                       onChange={(e) => setPromoChannelId(e.target.value)}
-                      className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-1.5 text-xs text-white"
+                      className="w-full rounded-lg bg-inset border border-line px-3 py-1.5 text-xs text-ink"
                     >
                       <option value="">Select announcement channel...</option>
                       {textChannels.map((ch) => (
@@ -583,10 +585,8 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
               <button
                 type="submit"
                 disabled={busy || (promoTarget.direction === 'promote' && promoAnnounce && !promoChannelId)}
-                className={`w-full py-1.5 rounded-lg text-xs font-semibold text-white disabled:opacity-50 ${
-                  promoTarget.direction === 'promote'
-                    ? 'bg-emerald-600 hover:bg-emerald-500'
-                    : 'bg-amber-600 hover:bg-amber-500'
+                className={`wlm-pressable w-full py-1.5 rounded-lg text-xs font-semibold text-on-accent hover:opacity-90 disabled:opacity-50 ${
+                  promoTarget.direction === 'promote' ? 'bg-sage-fill' : 'bg-ochre-fill'
                 }`}
               >
                 {busy
@@ -601,29 +601,36 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
       )}
 
       {/* Server Role Editor */}
-      <section className="rounded-xl bg-gray-900/80 border border-gray-700 p-4 space-y-3">
+      <section className="rounded-xl bg-inset/45 border border-line p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-400">
-            Manage Server Roles ({manageableRoles.filter((r) => r.assigned).length} assigned)
+          <h3 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+            Manage Server Roles (
+            <span className="tabular-nums">{manageableRoles.filter((r) => r.assigned).length}</span>{' '}
+            assigned)
           </h3>
           {!perms.can_manage_roles && (
-            <span className="text-[11px] text-amber-300">Read-only (needs Manage Roles)</span>
+            <span className="text-[11px] font-medium text-ochre-ink">
+              Read-only (needs Manage Roles)
+            </span>
           )}
         </div>
 
         <div className="relative">
-          <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-2" />
+          <MagnifyingGlassIcon
+            className="h-4 w-4 text-ink-muted absolute left-3 top-2"
+            aria-hidden="true"
+          />
           <input
             type="text"
             value={roleSearch}
             onChange={(e) => setRoleSearch(e.target.value)}
             placeholder="Filter server roles..."
             aria-label="Filter server roles"
-            className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-gray-800 border border-gray-700 text-xs text-white placeholder-gray-500"
+            className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-card border border-line text-xs text-ink placeholder:text-ink-muted"
           />
         </div>
 
-        <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1">
+        <div className="max-h-64 overflow-y-auto rounded-xl border border-line divide-y divide-line bg-card">
           {filteredRoles.map((r) => {
             const effectiveAssigned = r.assigned ? !pendingRemoves.has(r.id) : pendingAdds.has(r.id);
             const isPendingAdd = pendingAdds.has(r.id);
@@ -632,18 +639,18 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
               <label
                 key={r.id}
                 title={r.disabled_reason || undefined}
-                className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 border text-xs transition ${
+                className={`flex items-center justify-between gap-2 px-3 py-2 text-xs transition-colors ${
                   r.can_toggle
-                    ? 'cursor-pointer hover:bg-gray-800'
+                    ? 'cursor-pointer hover:bg-hover/60'
                     : 'opacity-55 cursor-not-allowed'
                 } ${
                   isPendingAdd
-                    ? 'bg-emerald-950/40 border-emerald-600/70'
+                    ? 'bg-sage-bg/70'
                     : isPendingRemove
-                      ? 'bg-red-950/40 border-red-600/70'
+                      ? 'bg-clay-bg/70'
                       : effectiveAssigned
-                        ? 'bg-gray-800/80 border-gray-600'
-                        : 'bg-gray-900/60 border-gray-800'
+                        ? 'bg-inset/50'
+                        : 'bg-card'
                 }`}
               >
                 <div className="flex items-center gap-2 min-w-0">
@@ -652,45 +659,61 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
                     disabled={!r.can_toggle}
                     checked={effectiveAssigned}
                     onChange={() => toggleRole(r)}
-                    className="rounded border-gray-600 bg-gray-900 accent-indigo-500 shrink-0"
+                    className="rounded border-line-strong bg-card accent-accent shrink-0"
                   />
                   <span
                     className="h-2 w-2 rounded-full shrink-0"
                     style={{ backgroundColor: roleColorHex(r.color) }}
                   />
-                  <span className="text-gray-200 truncate">{r.name}</span>
+                  <span className="text-ink truncate">{r.name}</span>
                   {r.is_privileged && (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-700/70 text-[10px] shrink-0">
-                      <ShieldCheckIcon className="h-3 w-3" />
+                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-accent-soft text-accent-ink border border-accent-border text-[10px] font-medium shrink-0">
+                      <ShieldCheckIcon className="h-3 w-3" aria-hidden="true" />
                       Staff
                     </span>
                   )}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  {isPendingAdd && <span className="text-[10px] font-semibold text-emerald-300">+Adding</span>}
-                  {isPendingRemove && <span className="text-[10px] font-semibold text-red-300">-Removing</span>}
-                  {!r.can_toggle && <LockClosedIcon className="h-3.5 w-3.5 text-gray-500" />}
+                  {isPendingAdd && (
+                    <span className="font-mono text-[10px] font-semibold text-sage-ink">+Adding</span>
+                  )}
+                  {isPendingRemove && (
+                    <span className="font-mono text-[10px] font-semibold text-clay-ink">
+                      -Removing
+                    </span>
+                  )}
+                  {!r.can_toggle && (
+                    <LockClosedIcon className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                  )}
                 </div>
               </label>
             );
           })}
           {filteredRoles.length === 0 && (
-            <p className="text-xs text-gray-500 text-center py-4">No roles matched that filter.</p>
+            <p className="text-xs text-ink-muted text-center py-4">No roles matched that filter.</p>
           )}
         </div>
 
         {(pendingAdds.size > 0 || pendingRemoves.size > 0) && (
-          <form onSubmit={handleApplyRoles} className="pt-2 border-t border-gray-800 space-y-2">
+          <form onSubmit={handleApplyRoles} className="pt-3 border-t border-line space-y-2">
             <div className="flex items-center justify-between text-xs">
-              <span className="text-gray-300">
+              <span className="text-ink-secondary">
                 Pending:{' '}
-                {pendingAdds.size > 0 && <strong className="text-emerald-300">+{pendingAdds.size} add </strong>}
-                {pendingRemoves.size > 0 && <strong className="text-red-300">-{pendingRemoves.size} remove</strong>}
+                {pendingAdds.size > 0 && (
+                  <strong className="font-mono tabular-nums text-sage-ink">
+                    +{pendingAdds.size} add{' '}
+                  </strong>
+                )}
+                {pendingRemoves.size > 0 && (
+                  <strong className="font-mono tabular-nums text-clay-ink">
+                    -{pendingRemoves.size} remove
+                  </strong>
+                )}
               </span>
               <button
                 type="button"
                 onClick={resetRoleDiff}
-                className="text-gray-400 hover:text-white underline"
+                className="text-ink-muted hover:text-ink underline"
               >
                 Reset
               </button>
@@ -702,12 +725,12 @@ export function DossierRolesTab({ dossier, userId, displayName, onSuccess }) {
               value={roleReason}
               onChange={(e) => setRoleReason(e.target.value)}
               placeholder="Optional reason for audit log..."
-              className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-1.5 text-xs text-white placeholder-gray-500"
+              className="w-full rounded-lg bg-card border border-line px-3 py-1.5 text-xs text-ink placeholder:text-ink-muted"
             />
             <button
               type="submit"
               disabled={busy}
-              className="w-full py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+              className="wlm-pressable w-full py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
             >
               {busy ? 'Applying Role Changes...' : 'Apply Role Changes'}
             </button>

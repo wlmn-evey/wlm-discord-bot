@@ -63,24 +63,24 @@ export function IssueWarningModal({ open, busy, onSubmit, onCancel }) {
     >
       <div className="space-y-3">
         <div>
-          <label htmlFor="warn-member-search" className="block text-xs font-medium text-gray-300 mb-1">
+          <label htmlFor="warn-member-search" className="block text-xs font-medium text-ink-secondary mb-1">
             Find Member
           </label>
           {selectedMember ? (
-            <div className="flex items-center justify-between rounded-lg bg-gray-900 border border-indigo-500/60 px-3 py-2 text-sm">
+            <div className="flex items-center justify-between rounded-xl bg-accent-soft/60 border border-accent-border px-3 py-2 text-sm">
               <div className="flex items-center gap-2 min-w-0">
                 <img
                   src={selectedMember.avatar_url}
                   alt={selectedMember.display_name}
-                  className="h-6 w-6 rounded-full"
+                  className="h-6 w-6 rounded-full border border-line"
                 />
-                <span className="text-white font-medium truncate">{selectedMember.display_name}</span>
-                <span className="text-xs text-gray-400">@{selectedMember.username}</span>
+                <span className="text-ink font-medium truncate">{selectedMember.display_name}</span>
+                <span className="font-mono text-xs text-ink-muted">@{selectedMember.username}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedMember(null)}
-                className="text-xs text-indigo-300 hover:text-indigo-200 ml-2 shrink-0"
+                className="text-xs font-semibold text-accent-ink hover:underline ml-2 shrink-0"
               >
                 Change
               </button>
@@ -93,20 +93,24 @@ export function IssueWarningModal({ open, busy, onSubmit, onCancel }) {
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Type a member's nickname or username..."
-                className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+                className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
               />
               {matches.length > 0 && (
-                <div className="max-h-40 overflow-y-auto rounded-lg bg-gray-900 border border-gray-700 divide-y divide-gray-800">
+                <div className="max-h-40 overflow-y-auto rounded-xl bg-card border border-line divide-y divide-line">
                   {matches.map((m) => (
                     <button
                       key={m.id}
                       type="button"
                       onClick={() => setSelectedMember(m)}
-                      className="w-full px-3 py-2 text-left hover:bg-gray-800 flex items-center gap-2 text-xs"
+                      className="w-full px-3 py-2 text-left hover:bg-hover flex items-center gap-2 text-xs transition-colors"
                     >
-                      <img src={m.avatar_url} alt={m.display_name} className="h-5 w-5 rounded-full" />
-                      <span className="text-white font-medium truncate">{m.display_name}</span>
-                      <span className="text-gray-400">@{m.username}</span>
+                      <img
+                        src={m.avatar_url}
+                        alt={m.display_name}
+                        className="h-5 w-5 rounded-full border border-line"
+                      />
+                      <span className="text-ink font-medium truncate">{m.display_name}</span>
+                      <span className="font-mono text-ink-muted">@{m.username}</span>
                     </button>
                   ))}
                 </div>
@@ -120,10 +124,10 @@ export function IssueWarningModal({ open, busy, onSubmit, onCancel }) {
             type="button"
             aria-pressed={severity === 'yellow'}
             onClick={() => setSeverity('yellow')}
-            className={`flex-1 py-2 rounded-lg text-xs font-semibold border transition ${
+            className={`wlm-pressable flex-1 py-2 rounded-lg text-xs font-semibold border transition-colors ${
               severity === 'yellow'
-                ? 'bg-amber-600/30 border-amber-500 text-amber-200'
-                : 'bg-gray-900 border-gray-700 text-gray-400'
+                ? 'bg-ochre-bg border-ochre-border text-ochre-ink'
+                : 'bg-inset border-line text-ink-muted hover:text-ink hover:bg-hover'
             }`}
           >
             Yellow Warning (Heads-up)
@@ -132,10 +136,10 @@ export function IssueWarningModal({ open, busy, onSubmit, onCancel }) {
             type="button"
             aria-pressed={severity === 'red'}
             onClick={() => setSeverity('red')}
-            className={`flex-1 py-2 rounded-lg text-xs font-semibold border transition ${
+            className={`wlm-pressable flex-1 py-2 rounded-lg text-xs font-semibold border transition-colors ${
               severity === 'red'
-                ? 'bg-red-600/30 border-red-500 text-red-200'
-                : 'bg-gray-900 border-gray-700 text-gray-400'
+                ? 'bg-clay-bg border-clay-border text-clay-ink'
+                : 'bg-inset border-line text-ink-muted hover:text-ink hover:bg-hover'
             }`}
           >
             Red Warning (Serious)
@@ -143,7 +147,7 @@ export function IssueWarningModal({ open, busy, onSubmit, onCancel }) {
         </div>
 
         <div>
-          <label htmlFor="warn-reason-box" className="block text-xs font-medium text-gray-300 mb-1">
+          <label htmlFor="warn-reason-box" className="block text-xs font-medium text-ink-secondary mb-1">
             Reason
           </label>
           <textarea
@@ -153,16 +157,16 @@ export function IssueWarningModal({ open, busy, onSubmit, onCancel }) {
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             placeholder="Describe what happened clearly..."
-            className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+            className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
           />
         </div>
 
-        <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+        <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
           <input
             type="checkbox"
             checked={dmUser}
             onChange={(e) => setDmUser(e.target.checked)}
-            className="rounded border-gray-600 bg-gray-900 accent-indigo-500"
+            className="rounded border-line-strong bg-card accent-accent"
           />
           Send the member a polite private DM notice
         </label>
@@ -190,7 +194,7 @@ export function ResolveFlagModal({ flag, busy, onSubmit, onCancel }) {
       onCancel={onCancel}
     >
       <div>
-        <label htmlFor="resolve-note" className="block text-xs font-medium text-gray-300 mb-1">
+        <label htmlFor="resolve-note" className="block text-xs font-medium text-ink-secondary mb-1">
           Resolution Note (optional)
         </label>
         <textarea
@@ -200,7 +204,7 @@ export function ResolveFlagModal({ flag, busy, onSubmit, onCancel }) {
           value={note}
           onChange={(e) => setNote(e.target.value)}
           placeholder="e.g. Talked it through in chat and everyone cooled down."
-          className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+          className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
         />
       </div>
     </ConfirmDialog>
@@ -233,7 +237,7 @@ export function UnlockChannelModal({ lock, busy, onSubmit, onCancel }) {
     >
       <div className="space-y-3">
         <div>
-          <label htmlFor="unlock-reason" className="block text-xs font-medium text-gray-300 mb-1">
+          <label htmlFor="unlock-reason" className="block text-xs font-medium text-ink-secondary mb-1">
             Note (optional)
           </label>
           <input
@@ -243,15 +247,15 @@ export function UnlockChannelModal({ lock, busy, onSubmit, onCancel }) {
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             placeholder="e.g. Ready to reopen chat!"
-            className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+            className="w-full rounded-lg bg-inset border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
           />
         </div>
-        <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+        <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
           <input
             type="checkbox"
             checked={announce}
             onChange={(e) => setAnnounce(e.target.checked)}
-            className="rounded border-gray-600 bg-gray-900 accent-indigo-500"
+            className="rounded border-line-strong bg-card accent-accent"
           />
           Post an &quot;open again&quot; notice inside {lock?.channel_name}
         </label>
