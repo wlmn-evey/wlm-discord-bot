@@ -99,8 +99,13 @@ export default function RoleStudioTab({
   onSavePositions,
   onDirtyChange,
 }) {
+  const requestedFilterId =
+    typeof initialFilter === 'string' ? initialFilter : initialFilter?.id || null;
+  const requestedFilterSeq =
+    typeof initialFilter === 'object' && initialFilter !== null ? initialFilter.seq : initialFilter;
+
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState(initialFilter || 'all');
+  const [filter, setFilter] = useState(requestedFilterId || 'all');
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteNameInput, setDeleteNameInput] = useState('');
   const [deleting, setDeleting] = useState(false);
@@ -108,10 +113,10 @@ export default function RoleStudioTab({
   const [deleteBotUsageConflict, setDeleteBotUsageConflict] = useState(null);
 
   useEffect(() => {
-    if (initialFilter) {
-      setFilter(initialFilter);
+    if (requestedFilterId) {
+      setFilter(requestedFilterId);
     }
-  }, [initialFilter]);
+  }, [requestedFilterId, requestedFilterSeq]);
 
   const filterCounts = useMemo(() => {
     const counts = {};

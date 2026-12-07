@@ -1,5 +1,5 @@
 import React from 'react';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -247,7 +247,18 @@ const SAMPLE_CHANNELS = [
 
 function LocationProbe() {
   const location = useLocation();
-  return <div data-testid="location-search">{location.search}</div>;
+  const navigate = useNavigate();
+  return (
+    <>
+      <div data-testid="location-search">{location.search}</div>
+      <button
+        type="button"
+        onClick={() => navigate('/roles-permissions?tab=matrix&channel=5001')}
+      >
+        Simulate Matrix Deep-Link
+      </button>
+    </>
+  );
 }
 
 describe('RoleStudioTab, RoleEditorDrawer, RoleCloneModal, and RolesPermissions deep-links', () => {
@@ -580,5 +591,105 @@ describe('RoleStudioTab, RoleEditorDrawer, RoleCloneModal, and RolesPermissions 
     // Verify pageGuides roles-permissions entry contains zero em/en dashes
     const guideText = JSON.stringify(PAGE_GUIDES['roles-permissions']);
     expect(guideText).not.toMatch(/[—–]/);
+  });
+
+  it('re-applies KPI telemetry filters on repeat clicks and clears ?tab & ?channel cleanly on dirty-reorder cancel', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'apiFetch').mockResolvedValue({
+      bot_connected: true,
+      guild_id: '100000000000000000',
+      guild_name: 'Test Guild',
+      bot_top_role_id: '100000000000000010',
+      bot_top_position: 10,
+      bot_is_admin: false,
+      bot_can_manage_roles: true,
+      bot_can_manage_channels: true,
+      actor_can_edit: true,
+      actor_top_position: 15,
+      actor_can_manage_roles: true,
+      actor_is_discord_admin: true,
+      actor_is_guild_owner: true,
+      actor_effective_permissions: DISCORD_PERMS.VIEW_CHANNEL.toString(),
+      bot_effective_permissions: DISCORD_PERMS.VIEW_CHANNEL.toString(),
+      grantable_permissions: DISCORD_PERMS.VIEW_CHANNEL.toString(),
+      role_limit_max: 250,
+      splatted_role_id: null,
+      recommended_splatted_position: null,
+      has_tied_positions: false,
+      bot_ceiling_compressed: false,
+      available_manageable_slots: 9,
+      manageable_role_count: 2,
+      recommended_role_order: [],
+      hidden_channel_count: 0,
+      roles: SAMPLE_ROLES,
+      channels: SAMPLE_CHANNELS,
+      conflicts: [],
+      role_combos: [],
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/roles-permissions']}>
+        <PreferencesProvider>
+          <ToastProvider>
+            <DossierContext.Provider value={{ openDossier: vi.fn() }}>
+              <GuildMetadataContext.Provider value={{ refreshMetadata: vi.fn() }}>
+                <Routes>
+                  <Route
+                    path="/roles-permissions"
+                    element={
+                      <>
+                        <RolesPermissions
+                          user={{ capabilities: { is_admin: true, is_moderator: true } }}
+                        />
+                        <LocationProbe />
+                      </>
+                    }
+                  />
+                </Routes>
+              </GuildMetadataContext.Provider>
+            </DossierContext.Provider>
+          </ToastProvider>
+        </PreferencesProvider>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Community Mod')).toBeInTheDocument();
+    });
+
+    // 1. Repeat KPI filter click: Bot-Linked -> Custom chip -> Bot-Linked KPI tile again
+    const overview = screen.getByLabelText('Roles and permissions overview');
+    const botLinkedKpi = within(overview).getByRole('button', { name: /Bot-Linked/i });
+
+    await user.click(botLinkedKpi);
+    expect(screen.queryByText('Spare Cosmetic')).not.toBeInTheDocument();
+
+    const filterGroup = screen.getByRole('group', { name: 'Role filters' });
+    await user.click(within(filterGroup).getByRole('button', { name: /Custom/i }));
+    expect(screen.getByText('Spare Cosmetic')).toBeInTheDocument();
+
+    // Clicking Bot-Linked KPI tile a second time must re-apply the Bot-Used filter!
+    await user.click(botLinkedKpi);
+    expect(screen.queryByText('Spare Cosmetic')).not.toBeInTheDocument();
+    expect(screen.getByText('Community Mod')).toBeInTheDocument();
+
+    // 2. Dirty Reorder & Priority: cancel ?tab=matrix&channel=5001 clears BOTH params without re-opening dialog
+    await user.click(screen.getByRole('button', { name: /Reorder & Priority/i }));
+    const moveDownBtn = screen.getByRole('button', { name: /Move Community Mod down/i });
+    await user.click(moveDownBtn);
+
+    // Navigate to ?tab=matrix&channel=5001 while reorder has unsaved edits
+    await user.click(screen.getByRole('button', { name: /Simulate Matrix Deep-Link/i }));
+    expect(await screen.findByText(/Discard unsaved role priority edits\?/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Stay Here/i }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Discard unsaved role priority edits\?/i)).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('location-search')).toHaveTextContent('');
+    expect(screen.getByRole('tab', { name: /Role Studio/i })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
   });
 });

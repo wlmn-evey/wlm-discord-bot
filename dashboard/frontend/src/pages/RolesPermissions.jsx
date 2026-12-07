@@ -150,6 +150,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     if (urlUserId) {
       guardTabActionRef.current('user', () => setDebugUserId(urlUserId), {
         clearUserParamOnCancel: true,
+        clearTabParamOnCancel: Boolean(urlTab),
         keepUrlParams: true,
       });
       return;
@@ -163,6 +164,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
         },
         {
           clearChannelParamOnCancel: true,
+          clearTabParamOnCancel: Boolean(urlTab),
           keepUrlParams: true,
         }
       );
@@ -171,12 +173,16 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     if (urlTab === 'priorities') {
       guardTabActionRef.current('studio', () => setStudioMode('reorder'), {
         targetStudioMode: 'reorder',
+        clearTabParamOnCancel: true,
         keepUrlParams: true,
       });
       return;
     }
     if (urlTab && VALID_TABS.has(urlTab)) {
-      guardTabActionRef.current(urlTab, undefined, { keepUrlParams: true });
+      guardTabActionRef.current(urlTab, undefined, {
+        clearTabParamOnCancel: true,
+        keepUrlParams: true,
+      });
     }
   }, [urlTab, urlUserId, urlChannelId]);
 
@@ -417,7 +423,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
       'studio',
       () => {
         setStudioMode('inventory');
-        setStudioFilterRequest(filterId);
+        setStudioFilterRequest((prev) => ({ id: filterId, seq: (prev?.seq || 0) + 1 }));
       },
       { targetStudioMode: 'inventory' }
     );
@@ -493,7 +499,8 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     data?.bot_connected && data?.actor_can_manage_roles && data?.bot_can_manage_roles
   );
   const actorUnrestricted = Boolean(
-    data?.actor_is_guild_owner || (data?.actor_can_manage_roles && data?.actor_top_position == null)
+    data?.actor_is_guild_owner ||
+      (data?.actor_is_discord_admin && data?.actor_top_position == null)
   );
 
   const ribbonMetrics = useMemo(() => {
@@ -1085,6 +1092,10 @@ export default function RolesPermissions({ user, onDirtyChange }) {
           }
           if (cancelled?.clearChannelParamOnCancel && next.has('channel')) {
             next.delete('channel');
+            mutated = true;
+          }
+          if (cancelled?.clearTabParamOnCancel && next.has('tab')) {
+            next.delete('tab');
             mutated = true;
           }
           if (mutated) {

@@ -583,7 +583,11 @@ pub fn validate_create_role_guard(
     .map_err(|msg| (StatusCode::FORBIDDEN, msg))?;
 
     if let Some(pos) = req.position {
-        let actor_top_pos = actor_access.actor_top_rank.map(|(p, _)| p);
+        let actor_top_pos = if actor_access.actor_unrestricted {
+            None
+        } else {
+            Some(actor_access.actor_top_rank.map_or(0, |(p, _)| p))
+        };
         validate_target_position(pos, bot_top_pos, actor_top_pos)
             .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
     }
@@ -852,7 +856,11 @@ pub fn validate_clone_role_guard(
     .map_err(|msg| (StatusCode::FORBIDDEN, msg))?;
 
     if let Some(pos) = req.position {
-        let actor_top_pos = actor_access.actor_top_rank.map(|(p, _)| p);
+        let actor_top_pos = if actor_access.actor_unrestricted {
+            None
+        } else {
+            Some(actor_access.actor_top_rank.map_or(0, |(p, _)| p))
+        };
         validate_target_position(pos, bot_top_pos, actor_top_pos)
             .map_err(|msg| (StatusCode::BAD_REQUEST, msg.to_string()))?;
     }
@@ -2719,5 +2727,59 @@ mod tests {
             .0,
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[test]
+    fn restricted_actor_without_custom_roles_fails_closed_on_target_position() {
+        let guild_id = 1_000u64;
+        // Restricted actor who holds MANAGE_ROLES via @everyone only (no custom roles => actor_top_rank = None).
+        let roleless_actor = evaluate_actor_role_access(
+            false,
+            false,
+            false,
+            Some(Permissions::MANAGE_ROLES | Permissions::VIEW_CHANNEL),
+            None,
+        );
+        assert!(roleless_actor.actor_can_manage_roles);
+        assert!(!roleless_actor.actor_unrestricted);
+        assert!(roleless_actor.actor_top_rank.is_none());
+
+        let create_req = CreateRoleRequest {
+            name: "Positioned".to_string(),
+            color: Some(0),
+            hoist: Some(false),
+            mentionable: Some(false),
+            permissions: Some(Permissions::VIEW_CHANNEL.bits().to_string()),
+            position: Some(1),
+            confirm_administrator: false,
+        };
+        let create_err = validate_create_role_guard(
+            &create_req,
+            10,
+            true,
+            Permissions::all(),
+            Some(20),
+            roleless_actor,
+        )
+        .unwrap_err();
+        assert_eq!(create_err.0, StatusCode::BAD_REQUEST);
+
+        let src_role = sample_role(2_000, 1, Permissions::VIEW_CHANNEL, false);
+        let clone_req = CloneRoleRequest {
+            position: Some(1),
+            ..Default::default()
+        };
+        let clone_err = validate_clone_role_guard(
+            guild_id,
+            &src_role,
+            &clone_req,
+            10,
+            true,
+            Permissions::all(),
+            Some(20),
+            roleless_actor,
+        )
+        .unwrap_err();
+        assert_eq!(clone_err.0, StatusCode::BAD_REQUEST);
     }
 }
