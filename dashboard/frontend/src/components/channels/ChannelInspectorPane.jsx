@@ -221,6 +221,13 @@ function InspectorBody({
     onDirtyChange?.(isDirty);
   }, [isDirty, onDirtyChange]);
 
+  useEffect(
+    () => () => {
+      onDirtyChange?.(false);
+    },
+    [onDirtyChange]
+  );
+
   if (!channel || !form) {
     return (
       <div className="wlm-ledger rounded-2xl p-8 text-center space-y-2">

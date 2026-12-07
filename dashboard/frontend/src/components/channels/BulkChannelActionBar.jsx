@@ -53,8 +53,8 @@ function computeBulkPreview(selectedChannels, pendingAction, categories) {
         break;
       }
       case 'set_slowmode': {
-        if (ch.kind === 'news') {
-          skipped.push({ channel: ch, reason: 'Announcement channels do not support slowmode.' });
+        if (!['text', 'forum', 'voice', 'stage'].includes(ch.kind)) {
+          skipped.push({ channel: ch, reason: 'Slowmode is not supported on this channel type.' });
         } else if (Number(ch.rate_limit_per_user || 0) === pendingAction.rate_limit_per_user) {
           skipped.push({ channel: ch, reason: 'Already set to this slowmode.' });
         } else {
@@ -71,8 +71,8 @@ function computeBulkPreview(selectedChannels, pendingAction, categories) {
         break;
       }
       case 'set_auto_archive': {
-        if (ch.kind === 'voice' || ch.kind === 'stage') {
-          skipped.push({ channel: ch, reason: 'Voice and Stage channels do not support auto-archive.' });
+        if (!['text', 'news', 'forum'].includes(ch.kind)) {
+          skipped.push({ channel: ch, reason: 'Auto-archive is only supported on Text, Announcement, and Forum channels.' });
         } else if (Number(ch.default_auto_archive_duration || 1440) === pendingAction.default_auto_archive_duration) {
           skipped.push({ channel: ch, reason: 'Already set to this auto-archive duration.' });
         } else {

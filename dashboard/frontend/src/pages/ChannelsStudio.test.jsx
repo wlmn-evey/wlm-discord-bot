@@ -731,6 +731,80 @@ describe('ChannelsStudio', { timeout: 15000 }, () => {
     expect(screen.getByRole('button', { name: '+ New Channel' })).toBeDisabled();
   });
 
+  it('guards unsaved edits when closing the <xl mobile inspector drawer and clears dirty state on discard', async () => {
+    window.matchMedia = vi.fn().mockImplementation((query) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    apiFetchSpy.mockResolvedValueOnce(makeStudioSnapshot());
+
+    const user = userEvent.setup();
+    const { onDirtyChange } = renderStudio();
+
+    await screen.findByText('general-chat');
+
+    // Open mobile inspector slide-over drawer.
+    await user.click(screen.getByRole('button', { name: 'general-chat' }));
+    const drawer = await screen.findByRole('dialog', { name: 'Channel inspector drawer' });
+
+    // Edit channel topic to mark inspector dirty.
+    const topicInput = within(drawer).getByLabelText('Channel Topic');
+    await user.type(topicInput, ' updated');
+    await waitFor(() => {
+      expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    });
+
+    // Attempting to close drawer opens Discard confirmation dialog.
+    await user.click(within(drawer).getByRole('button', { name: 'Close inspector' }));
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: 'Discard unsaved channel edits?',
+    });
+    expect(
+      within(confirmDialog).getByText(/Closing the inspector now will discard those edits/i)
+    ).toBeInTheDocument();
+
+    // Stay Here keeps the drawer open with edits intact.
+    await user.click(within(confirmDialog).getByRole('button', { name: 'Stay Here' }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: 'Discard unsaved channel edits?' })
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('dialog', { name: 'Channel inspector drawer' })).toBeInTheDocument();
+
+    // Confirming Discard Edits closes the drawer and resets dirty state to false.
+    await user.click(within(drawer).getByRole('button', { name: 'Close inspector' }));
+    const confirmAgain = await screen.findByRole('dialog', {
+      name: 'Discard unsaved channel edits?',
+    });
+    await user.click(within(confirmAgain).getByRole('button', { name: 'Discard Edits' }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: 'Channel inspector drawer' })
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('dialog', { name: 'Discard unsaved channel edits?' })
+      ).not.toBeInTheDocument();
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    });
+
+    // Subsequent channel selection opens cleanly with no phantom discard prompt.
+    await user.click(screen.getByRole('button', { name: 'mod-log' }));
+    expect(
+      await screen.findByRole('dialog', { name: 'Channel inspector drawer' })
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('dialog', { name: 'Discard unsaved channel edits?' })
+    ).not.toBeInTheDocument();
+  });
+
   it('contains zero legacy Tailwind numeric palette classes and zero em or en dashes in Channels Studio files', () => {
     const srcRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
     const filesToCheck = [

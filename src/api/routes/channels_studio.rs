@@ -1061,17 +1061,22 @@ pub fn validate_edit_channel(
         actual_kind
     };
 
-    if let PatchField::Value(ref pid) = req.parent_id {
-        if !pid.trim().is_empty() {
-            parse_snowflake(pid.trim())
-                .map_err(|_| "Parent category ID must be a valid Discord snowflake.")?;
+    match &req.parent_id {
+        PatchField::Missing => {}
+        PatchField::Null => {
+            if target_kind == Some(ChannelType::Category) {
+                return Err("Categories do not have a parent category.");
+            }
         }
-        if target_kind == Some(ChannelType::Category) && !pid.trim().is_empty() {
-            return Err("Categories cannot be placed inside another category.");
+        PatchField::Value(pid) => {
+            if target_kind == Some(ChannelType::Category) {
+                return Err("Categories do not have a parent category.");
+            }
+            if !pid.trim().is_empty() {
+                parse_snowflake(pid.trim())
+                    .map_err(|_| "Parent category ID must be a valid Discord snowflake.")?;
+            }
         }
-    }
-    if matches!(req.parent_id, PatchField::Null) && target_kind == Some(ChannelType::Category) {
-        return Err("Categories do not have a parent category.");
     }
 
     match &req.topic {
@@ -1889,6 +1894,46 @@ impl LiveStudioGuildContext {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn partition_viewable_channels(
+    live_channels: HashMap<ChannelId, GuildChannel>,
+    bot_is_admin: bool,
+    bot_has_member: bool,
+    guild_owner_id: UserId,
+    everyone_role_id: RoleId,
+    everyone_perms: Permissions,
+    roles_map: &HashMap<RoleId, serenity::model::guild::Role>,
+    bot_uid: UserId,
+    bot_role_ids: &[RoleId],
+) -> (HashMap<ChannelId, GuildChannel>, usize) {
+    let total_live = live_channels.len();
+    if bot_is_admin {
+        return (live_channels, 0);
+    }
+    if !bot_has_member {
+        return (HashMap::new(), total_live);
+    }
+    let mut viewable = HashMap::with_capacity(total_live);
+    let mut hidden = 0usize;
+    for (cid, ch) in live_channels {
+        let perms = compute_live_member_channel_perms(
+            guild_owner_id,
+            everyone_role_id,
+            everyone_perms,
+            roles_map,
+            bot_uid,
+            bot_role_ids,
+            &ch.permission_overwrites,
+        );
+        if perms.administrator() || perms.contains(Permissions::VIEW_CHANNEL) {
+            viewable.insert(cid, ch);
+        } else {
+            hidden += 1;
+        }
+    }
+    (viewable, hidden)
+}
+
 /// Loads live Discord channels + bot member (with cache fallback) and extracts lightweight guild
 /// metadata, dropping the Serenity `DashMap` read guard immediately before returning.
 async fn load_live_studio_context(
@@ -1994,7 +2039,7 @@ async fn load_live_studio_context(
         guild_owner_id,
         premium_tier,
         features,
-        hidden_channel_count,
+        cached_hidden_channel_count,
         system_refs,
         emojis,
         roles_map,
@@ -2007,7 +2052,6 @@ async fn load_live_studio_context(
         return Ok(None);
     };
 
-    let channels = live_channels_opt.unwrap_or(fallback_channels);
     let everyone_role_id = RoleId::new(gid);
     let everyone_perms = roles_map
         .get(&everyone_role_id)
@@ -2034,6 +2078,21 @@ async fn load_live_studio_context(
     let bot_can_manage_channels =
         bot_is_admin || bot_guild_perms.contains(Permissions::MANAGE_CHANNELS);
     let bot_can_manage_roles = bot_is_admin || bot_guild_perms.contains(Permissions::MANAGE_ROLES);
+
+    let (channels, hidden_channel_count) = match live_channels_opt {
+        Some(all_live) => partition_viewable_channels(
+            all_live,
+            bot_is_admin,
+            bot_has_member,
+            guild_owner_id,
+            everyone_role_id,
+            everyone_perms,
+            &roles_map,
+            bot_uid,
+            &bot_role_ids,
+        ),
+        None => (fallback_channels, cached_hidden_channel_count),
+    };
 
     let actor_is_guild_owner = actor_uid.is_some_and(|uid| uid == guild_owner_id);
     // Fallback to live Discord REST lookup if the acting admin is not cached in `guild.members`
@@ -4472,5 +4531,135 @@ mod tests {
         assert!(!obj.contains_key("rtc_region"));
         assert_eq!(obj["available_tags"][0]["id"], "123456789012345678");
         assert!(obj["available_tags"][1].get("id").is_none());
+    }
+
+    #[test]
+    fn partition_viewable_channels_filters_hidden_and_avoids_double_count() {
+        let gid = 1_000_000_000_000_000_000u64;
+        let everyone_role = RoleId::new(gid);
+        let owner_uid = UserId::new(10);
+        let bot_uid = UserId::new(20);
+        let roles_map: HashMap<RoleId, serenity::model::guild::Role> = HashMap::new();
+
+        let mut ch_public = GuildChannel::default();
+        ch_public.id = ChannelId::new(100);
+        ch_public.base.kind = ChannelType::Text;
+        ch_public.base.name = FixedString::from_str_trunc("general");
+
+        let mut ch_private = GuildChannel::default();
+        ch_private.id = ChannelId::new(200);
+        ch_private.base.kind = ChannelType::Text;
+        ch_private.base.name = FixedString::from_str_trunc("secret-admin");
+        ch_private.permission_overwrites = [role_ow(
+            gid,
+            Permissions::empty(),
+            Permissions::VIEW_CHANNEL,
+        )]
+        .into();
+
+        let mut live = HashMap::new();
+        live.insert(ch_public.id, ch_public.clone());
+        live.insert(ch_private.id, ch_private.clone());
+
+        // Non-admin bot with default VIEW_CHANNEL sees only ch_public; hidden_count == 1; total == 2.
+        let (viewable, hidden_count) = partition_viewable_channels(
+            live.clone(),
+            false,
+            true,
+            owner_uid,
+            everyone_role,
+            Permissions::VIEW_CHANNEL | Permissions::MANAGE_CHANNELS,
+            &roles_map,
+            bot_uid,
+            &[],
+        );
+        assert_eq!(viewable.len(), 1);
+        assert!(viewable.contains_key(&ch_public.id));
+        assert!(!viewable.contains_key(&ch_private.id));
+        assert_eq!(hidden_count, 1);
+        assert_eq!(viewable.len() + hidden_count, 2);
+
+        // Admin bot sees all channels; hidden_count == 0.
+        let (admin_viewable, admin_hidden) = partition_viewable_channels(
+            live.clone(),
+            true,
+            true,
+            owner_uid,
+            everyone_role,
+            Permissions::VIEW_CHANNEL,
+            &roles_map,
+            bot_uid,
+            &[],
+        );
+        assert_eq!(admin_viewable.len(), 2);
+        assert_eq!(admin_hidden, 0);
+
+        // Missing bot member record fails closed (no private channel leakage).
+        let (missing_viewable, missing_hidden) = partition_viewable_channels(
+            live,
+            false,
+            false,
+            owner_uid,
+            everyone_role,
+            Permissions::VIEW_CHANNEL,
+            &roles_map,
+            bot_uid,
+            &[],
+        );
+        assert!(missing_viewable.is_empty());
+        assert_eq!(missing_hidden, 2);
+    }
+
+    #[test]
+    fn validate_edit_channel_rejects_empty_string_and_null_parent_id_on_category() {
+        let base_req = |parent_id: PatchField<String>| UpdateChannelRequest {
+            name: None,
+            kind: None,
+            parent_id,
+            topic: PatchField::Missing,
+            nsfw: None,
+            rate_limit_per_user: None,
+            default_auto_archive_duration: None,
+            default_thread_rate_limit_per_user: None,
+            bitrate: None,
+            user_limit: None,
+            rtc_region: PatchField::Missing,
+            video_quality_mode: None,
+            available_tags: None,
+            default_sort_order: PatchField::Missing,
+            default_forum_layout: None,
+            default_reaction_emoji: PatchField::Missing,
+            require_tag: None,
+        };
+
+        for bad_parent in [
+            PatchField::Null,
+            PatchField::Value(String::new()),
+            PatchField::Value("   ".to_string()),
+            PatchField::Value("123456789012345678".to_string()),
+        ] {
+            assert!(
+                validate_edit_channel(
+                    &base_req(bad_parent),
+                    Some(ChannelType::Category),
+                    None,
+                    None,
+                    None
+                )
+                .is_err()
+            );
+        }
+
+        // Clearing parent_id with empty string on a non-category text channel remains valid.
+        assert!(
+            validate_edit_channel(
+                &base_req(PatchField::Value(String::new())),
+                Some(ChannelType::Text),
+                None,
+                None,
+                None
+            )
+            .is_ok()
+        );
     }
 }

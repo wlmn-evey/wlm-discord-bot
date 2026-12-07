@@ -45,7 +45,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
   const [selectedChannelId, setSelectedChannelId] = useState(null);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [inspectorDirty, setInspectorDirty] = useState(false);
-  const [pendingSelectChannelId, setPendingSelectChannelId] = useState(null);
+  const [pendingInspectorAction, setPendingInspectorAction] = useState(null);
 
   const [selectedBulkIds, setSelectedBulkIds] = useState(() => new Set());
 
@@ -205,7 +205,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
         return;
       }
       if (inspectorDirty) {
-        setPendingSelectChannelId(channelId);
+        setPendingInspectorAction({ type: 'select', channelId });
         return;
       }
       setSelectedChannelId(channelId);
@@ -213,6 +213,14 @@ function ChannelsStudio({ user, onDirtyChange }) {
     },
     [selectedChannelId, inspectorDirty]
   );
+
+  const handleCloseMobileInspector = useCallback(() => {
+    if (inspectorDirty) {
+      setPendingInspectorAction({ type: 'closeMobile' });
+      return;
+    }
+    setMobileInspectorOpen(false);
+  }, [inspectorDirty]);
 
   const handleToggleBulkChannel = useCallback((channelId) => {
     setSelectedBulkIds((prev) => {
@@ -668,7 +676,7 @@ function ChannelsStudio({ user, onDirtyChange }) {
               saving={savingInspector}
               syncing={syncingChannel}
               mobileOpen={mobileInspectorOpen}
-              onCloseMobile={() => setMobileInspectorOpen(false)}
+              onCloseMobile={handleCloseMobileInspector}
               onDirtyChange={setInspectorDirty}
               onSave={handleSaveChannelSettings}
               onRequestSync={(ch) => setSyncTarget(ch)}
@@ -731,22 +739,30 @@ function ChannelsStudio({ user, onDirtyChange }) {
         onCancel={() => setSyncTarget(null)}
       />
 
-      {/* Unsaved Inspector Switch Guard */}
+      {/* Unsaved Inspector Switch / Mobile Drawer Close Guard */}
       <ConfirmDialog
-        open={Boolean(pendingSelectChannelId)}
+        open={Boolean(pendingInspectorAction)}
         variant="warning"
         title="Discard unsaved channel edits?"
-        description="You have unsaved edits in the current channel inspector. Switching channels now will discard those edits."
+        description={
+          pendingInspectorAction?.type === 'closeMobile'
+            ? 'You have unsaved edits in the current channel inspector. Closing the inspector now will discard those edits.'
+            : 'You have unsaved edits in the current channel inspector. Switching channels now will discard those edits.'
+        }
         confirmLabel="Discard Edits"
         cancelLabel="Stay Here"
         onConfirm={() => {
-          const nextId = pendingSelectChannelId;
-          setPendingSelectChannelId(null);
+          const action = pendingInspectorAction;
+          setPendingInspectorAction(null);
           setInspectorDirty(false);
-          setSelectedChannelId(nextId);
-          setMobileInspectorOpen(true);
+          if (action?.type === 'closeMobile') {
+            setMobileInspectorOpen(false);
+          } else if (action?.type === 'select' && action.channelId) {
+            setSelectedChannelId(action.channelId);
+            setMobileInspectorOpen(true);
+          }
         }}
-        onCancel={() => setPendingSelectChannelId(null)}
+        onCancel={() => setPendingInspectorAction(null)}
       />
 
       {/* Delete Channel / Category Confirmation */}
