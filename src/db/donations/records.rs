@@ -559,6 +559,43 @@ pub async fn list_reconciliation_runs(
     Ok(rows)
 }
 
+/// Returns `true` if another `drift_detected` reconciliation run for `guild_id` already recorded a
+/// pagination-ceiling truncation warning within the last `within_hours` hours (excluding
+/// `exclude_run_id`). Used to suppress duplicate hourly `#mod-log` truncation notices while still
+/// persisting every run's warning for the Staff Dashboard.
+pub async fn has_recent_truncation_alert_run(
+    pool: &PgPool,
+    guild_id: u64,
+    exclude_run_id: i64,
+    within_hours: i64,
+) -> DonationResult<bool> {
+    if within_hours <= 0 {
+        return Ok(false);
+    }
+    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(within_hours))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let exists: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS(
+            SELECT 1
+            FROM donation_reconciliation_runs
+            WHERE guild_id = $1
+              AND id <> $2
+              AND status = 'drift_detected'
+              AND error_message LIKE 'Pagination reached the %-page ceiling%'
+              AND COALESCE(completed_at, started_at) >= $3
+        )
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(exclude_run_id)
+    .bind(&cutoff)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
 pub async fn get_overview_stats(
     pool: &PgPool,
     guild_id: u64,

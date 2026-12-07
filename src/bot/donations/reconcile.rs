@@ -17,7 +17,65 @@ use crate::state::AppState;
 
 const RECONCILE_INTERVAL_SECS: u64 = 3600;
 const RECONCILE_STARTUP_DELAY_SECS: u64 = 45;
-const RECONCILE_MAX_PAGES: usize = 25;
+pub const RECONCILE_MAX_PAGES: usize = 250;
+pub const TRUNCATION_ALERT_COOLDOWN_HOURS: i64 = 24;
+
+/// Format a structured warning when Givebutter transaction pagination hits the configured page
+/// ceiling, including total pages / total transactions whenever reported by Givebutter's `meta`.
+pub fn format_truncation_warning(
+    pages_fetched: usize,
+    max_pages: usize,
+    provider_count: i64,
+    last_page: Option<usize>,
+    total_transactions: Option<u64>,
+) -> String {
+    let scope = match (last_page, total_transactions) {
+        (Some(lp), Some(total)) => {
+            format!(
+                "{pages_fetched} of {lp} pages, {provider_count} of {total} transactions fetched"
+            )
+        }
+        (Some(lp), None) => {
+            format!("{pages_fetched} of {lp} pages, {provider_count} transactions fetched")
+        }
+        (None, Some(total)) => {
+            format!("{provider_count} of {total} transactions fetched")
+        }
+        (None, None) => {
+            format!("{provider_count} transactions fetched")
+        }
+    };
+    format!(
+        "Pagination reached the {max_pages}-page ceiling ({scope}); older Givebutter transactions or refunds may not have been scanned."
+    )
+}
+
+/// Decide whether a completed reconciliation run should post a Discord alert card to `#mod-log`.
+///
+/// - Always alerts when `status == "failed"`, `roles_revoked > 0`, or
+///   `(status == "drift_detected" && refunds_processed > 0)`.
+/// - When `truncated` is the only alertable condition (`roles_revoked == 0 && refunds_processed == 0`),
+///   non-scheduler triggers (e.g., `"manual"`) always alert, while `"scheduler"` suppresses
+///   duplicate alerts when another truncation warning was already recorded within the cooldown window.
+pub fn should_notify_reconciliation_alert(
+    trigger: &str,
+    status: &str,
+    truncated: bool,
+    refunds_processed: i64,
+    roles_revoked: i64,
+    recent_truncation_alert: bool,
+) -> bool {
+    if status == "failed"
+        || roles_revoked > 0
+        || (status == "drift_detected" && refunds_processed > 0)
+    {
+        return true;
+    }
+    if truncated {
+        return trigger != "scheduler" || !recent_truncation_alert;
+    }
+    false
+}
 
 /// Mark a started reconciliation run as `"failed"` so no error path after `create_reconciliation_run`
 /// ever leaves an uncompleted row behind.
@@ -162,12 +220,17 @@ pub async fn run_donation_reconciliation(
             let completed =
                 finalize_failed_reconciliation_run(&state.pool, run.id, initial_ledger_count, &err)
                     .await?;
-            notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
+            if should_notify_reconciliation_alert(trigger, &completed.status, false, 0, 0, false) {
+                notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
+            }
             return Ok(completed);
         }
     };
 
     let truncated = fetch_result.truncated;
+    let pages_fetched = fetch_result.pages_fetched;
+    let last_page = fetch_result.last_page;
+    let total_transactions = fetch_result.total_transactions;
     let transactions = fetch_result.transactions;
     let provider_count = transactions.len() as i64;
     let mut records_upserted = 0i64;
@@ -323,8 +386,12 @@ pub async fn run_donation_reconciliation(
         .unwrap_or(initial_ledger_count);
 
     let truncation_warning = if truncated {
-        Some(format!(
-            "Pagination reached the {RECONCILE_MAX_PAGES}-page ceiling ({provider_count} transactions fetched); older Givebutter transactions or refunds may not have been scanned."
+        Some(format_truncation_warning(
+            pages_fetched,
+            RECONCILE_MAX_PAGES,
+            provider_count,
+            last_page,
+            total_transactions,
         ))
     } else {
         None
@@ -362,6 +429,9 @@ pub async fn run_donation_reconciliation(
         guild_id,
         trigger,
         status,
+        pages_fetched,
+        last_page = ?last_page,
+        total_transactions = ?total_transactions,
         provider_count,
         final_ledger_count,
         drift_count,
@@ -371,8 +441,44 @@ pub async fn run_donation_reconciliation(
         "Givebutter donation reconciliation finished"
     );
 
-    if truncated || roles_revoked > 0 || (status == "drift_detected" && refunds_processed > 0) {
+    let recent_truncation_alert =
+        if truncated && trigger == "scheduler" && roles_revoked == 0 && refunds_processed == 0 {
+            db::donations::has_recent_truncation_alert_run(
+                &state.pool,
+                guild_id,
+                completed.id,
+                TRUNCATION_ALERT_COOLDOWN_HOURS,
+            )
+            .await
+            .unwrap_or_else(|err| {
+                warn!(
+                    guild_id,
+                    run_id = completed.id,
+                    error = %err,
+                    "Failed to check recent truncation alert runs; defaulting to sending alert"
+                );
+                false
+            })
+        } else {
+            false
+        };
+
+    if should_notify_reconciliation_alert(
+        trigger,
+        status,
+        truncated,
+        refunds_processed,
+        roles_revoked,
+        recent_truncation_alert,
+    ) {
         notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
+    } else if truncated && trigger == "scheduler" {
+        info!(
+            guild_id,
+            run_id = completed.id,
+            cooldown_hours = TRUNCATION_ALERT_COOLDOWN_HOURS,
+            "Suppressing duplicate scheduled Givebutter truncation alert in Discord (already alerted within cooldown window)"
+        );
     }
 
     Ok(completed)
@@ -490,4 +596,125 @@ pub fn spawn_donation_reconciliation_task(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_warning_formats_known_and_unknown_scope() {
+        let both = format_truncation_warning(250, 250, 25_000, Some(312), Some(31_140));
+        assert!(both.starts_with("Pagination reached the 250-page ceiling ("));
+        assert!(both.contains("250 of 312 pages"));
+        assert!(both.contains("25000 of 31140 transactions fetched"));
+
+        let pages_only = format_truncation_warning(250, 250, 25_000, Some(312), None);
+        assert!(pages_only.starts_with("Pagination reached the 250-page ceiling ("));
+        assert!(pages_only.contains("250 of 312 pages, 25000 transactions fetched"));
+
+        let total_only = format_truncation_warning(250, 250, 25_000, None, Some(31_140));
+        assert!(total_only.starts_with("Pagination reached the 250-page ceiling ("));
+        assert!(total_only.contains("25000 of 31140 transactions fetched"));
+
+        let neither = format_truncation_warning(250, 250, 25_000, None, None);
+        assert!(neither.starts_with("Pagination reached the 250-page ceiling ("));
+        assert!(neither.contains("(25000 transactions fetched)"));
+    }
+
+    #[test]
+    fn should_notify_reconciliation_alert_enforces_cooldown_and_priority_rules() {
+        // Failures, role revocations, and drift_detected + refunds ALWAYS notify regardless of
+        // trigger or truncation cooldown state.
+        assert!(should_notify_reconciliation_alert(
+            "scheduler",
+            "failed",
+            false,
+            0,
+            0,
+            true
+        ));
+        assert!(should_notify_reconciliation_alert(
+            "scheduler",
+            "ok",
+            false,
+            0,
+            1,
+            true
+        ));
+        assert!(should_notify_reconciliation_alert(
+            "scheduler",
+            "drift_detected",
+            true,
+            0,
+            1,
+            true
+        ));
+        assert!(should_notify_reconciliation_alert(
+            "scheduler",
+            "drift_detected",
+            true,
+            1,
+            0,
+            true
+        ));
+
+        // Truncation-only (`roles_revoked == 0 && refunds_processed == 0`):
+        // - Scheduler alerts on first occurrence, suppresses duplicates within cooldown window.
+        assert!(should_notify_reconciliation_alert(
+            "scheduler",
+            "drift_detected",
+            true,
+            0,
+            0,
+            false
+        ));
+        assert!(!should_notify_reconciliation_alert(
+            "scheduler",
+            "drift_detected",
+            true,
+            0,
+            0,
+            true
+        ));
+
+        // - Non-scheduler triggers (manual, claim_sync) always alert even during cooldown.
+        assert!(should_notify_reconciliation_alert(
+            "manual",
+            "drift_detected",
+            true,
+            0,
+            0,
+            true
+        ));
+        assert!(should_notify_reconciliation_alert(
+            "claim_sync",
+            "drift_detected",
+            true,
+            0,
+            0,
+            true
+        ));
+
+        // Non-truncated runs without refunds/revocations/failure do not notify.
+        assert!(!should_notify_reconciliation_alert(
+            "scheduler",
+            "drift_detected",
+            false,
+            0,
+            0,
+            false
+        ));
+        assert!(!should_notify_reconciliation_alert(
+            "scheduler",
+            "ok",
+            false,
+            0,
+            0,
+            false
+        ));
+        assert!(!should_notify_reconciliation_alert(
+            "manual", "ok", false, 0, 0, false
+        ));
+    }
 }

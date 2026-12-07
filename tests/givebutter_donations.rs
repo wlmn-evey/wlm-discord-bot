@@ -1072,3 +1072,275 @@ async fn givebutter_failed_webhook_retry_partial_refund_unknown_status_snowflake
     let search_json: Value = serde_json::from_str(&body_search).unwrap();
     assert_eq!(search_json["total"], 1);
 }
+
+#[tokio::test]
+async fn givebutter_reconciliation_handles_over_25_pages_and_deduplicates_truncation_alerts() {
+    use wlm_discord_bot::bot::donations::givebutter::fetch_givebutter_transactions_with_meta;
+    use wlm_discord_bot::bot::donations::reconcile::{
+        RECONCILE_MAX_PAGES, TRUNCATION_ALERT_COOLDOWN_HOURS, format_truncation_warning,
+        run_donation_reconciliation, should_notify_reconciliation_alert,
+    };
+
+    const TOTAL_PAGES: usize = 28;
+    let mock_gb = Router::new().route(
+        "/transactions",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+            let next = if page < TOTAL_PAGES {
+                json!(format!("http://mock/transactions?page={}", page + 1))
+            } else {
+                Value::Null
+            };
+            Json(json!({
+                "data": [{
+                    "id": format!("gb_multipage_tx_{page:03}"),
+                    "amount": 15.0,
+                    "currency": "USD",
+                    "status": "succeeded",
+                    "created_at": "2026-12-01T12:00:00Z",
+                    "contact": { "email": format!("supporter{page}@example.org") }
+                }],
+                "links": { "next": next },
+                "meta": {
+                    "current_page": page,
+                    "last_page": TOTAL_PAGES,
+                    "total": TOTAL_PAGES
+                }
+            }))
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let _mock_server = AbortOnDrop(tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_gb).await;
+    }));
+
+    let mut extra = HashMap::new();
+    extra.insert("GIVEBUTTER_API_KEY".into(), "gb_test_api_key".into());
+    extra.insert(
+        "GIVEBUTTER_API_BASE_URL".into(),
+        format!("http://{mock_addr}"),
+    );
+
+    let mut state = test_state_with_overrides(extra).await;
+    state.http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Direct fetch against >25 pages completes without truncation under RECONCILE_MAX_PAGES.
+    let fetch = fetch_givebutter_transactions_with_meta(
+        &state.http_client,
+        &format!("http://{mock_addr}"),
+        "gb_test_api_key",
+        RECONCILE_MAX_PAGES,
+    )
+    .await
+    .unwrap();
+    assert!(!fetch.truncated);
+    assert_eq!(fetch.pages_fetched, TOTAL_PAGES);
+    assert_eq!(fetch.transactions.len(), TOTAL_PAGES);
+    assert_eq!(fetch.last_page, Some(TOTAL_PAGES));
+    assert_eq!(fetch.total_transactions, Some(TOTAL_PAGES as u64));
+
+    // 2. Full reconciliation across 28 pages populates all 28 records without truncation warning;
+    // the subsequent hourly scheduler run reports status == "ok" with 0 drift.
+    let first_run = run_donation_reconciliation(&state, GUILD_ID, "scheduler")
+        .await
+        .unwrap();
+    assert_eq!(first_run.provider_count, TOTAL_PAGES as i64);
+    assert_eq!(first_run.ledger_count, TOTAL_PAGES as i64);
+    assert_eq!(first_run.records_upserted, TOTAL_PAGES as i64);
+    assert!(
+        first_run.error_message.is_none(),
+        "28-page sync must not record a truncation warning: {:?}",
+        first_run.error_message
+    );
+
+    let second_run = run_donation_reconciliation(&state, GUILD_ID, "scheduler")
+        .await
+        .unwrap();
+    assert_eq!(second_run.status, "ok");
+    assert_eq!(second_run.provider_count, TOTAL_PAGES as i64);
+    assert_eq!(second_run.ledger_count, TOTAL_PAGES as i64);
+    assert_eq!(second_run.drift_count, 0);
+    assert!(second_run.error_message.is_none());
+
+    // 3. Truncation alert dedup helper against PostgreSQL:
+    // Prior non-truncation runs (including `drift_detected` with error_message=NULL and `ok`)
+    // must NOT suppress a future truncation alert.
+    assert!(
+        !db::donations::has_recent_truncation_alert_run(
+            &state.pool,
+            GUILD_ID,
+            0,
+            TRUNCATION_ALERT_COOLDOWN_HOURS,
+        )
+        .await
+        .unwrap()
+    );
+
+    // A `failed` run also must NOT suppress truncation alerts.
+    let failed_run =
+        db::donations::create_reconciliation_run(&state.pool, GUILD_ID, "scheduler", 28)
+            .await
+            .unwrap();
+    db::donations::complete_reconciliation_run(
+        &state.pool,
+        failed_run.id,
+        "failed",
+        0,
+        28,
+        0,
+        0,
+        0,
+        0,
+        Some("Pagination reached the 250-page ceiling (failed)"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !db::donations::has_recent_truncation_alert_run(
+            &state.pool,
+            GUILD_ID,
+            0,
+            TRUNCATION_ALERT_COOLDOWN_HOURS,
+        )
+        .await
+        .unwrap()
+    );
+
+    // Record a real truncated `drift_detected` run.
+    let trunc_run_1 =
+        db::donations::create_reconciliation_run(&state.pool, GUILD_ID, "scheduler", 25_000)
+            .await
+            .unwrap();
+    let warning = format_truncation_warning(250, 250, 25_000, Some(280), Some(27_950));
+    db::donations::complete_reconciliation_run(
+        &state.pool,
+        trunc_run_1.id,
+        "drift_detected",
+        25_000,
+        25_000,
+        25_000,
+        0,
+        0,
+        0,
+        Some(&warning),
+    )
+    .await
+    .unwrap();
+
+    // Excluding `trunc_run_1.id` itself sees no prior truncation alert (so the first run alerts).
+    let recent_for_first = db::donations::has_recent_truncation_alert_run(
+        &state.pool,
+        GUILD_ID,
+        trunc_run_1.id,
+        TRUNCATION_ALERT_COOLDOWN_HOURS,
+    )
+    .await
+    .unwrap();
+    assert!(!recent_for_first);
+    assert!(should_notify_reconciliation_alert(
+        "scheduler",
+        "drift_detected",
+        true,
+        0,
+        0,
+        recent_for_first
+    ));
+
+    // A second run within 24 hours sees `trunc_run_1` and suppresses duplicate scheduler alerts,
+    // while manual triggers and refund/revocation runs still alert immediately.
+    let trunc_run_2 =
+        db::donations::create_reconciliation_run(&state.pool, GUILD_ID, "scheduler", 25_000)
+            .await
+            .unwrap();
+    let recent_for_second = db::donations::has_recent_truncation_alert_run(
+        &state.pool,
+        GUILD_ID,
+        trunc_run_2.id,
+        TRUNCATION_ALERT_COOLDOWN_HOURS,
+    )
+    .await
+    .unwrap();
+    assert!(recent_for_second);
+    assert!(!should_notify_reconciliation_alert(
+        "scheduler",
+        "drift_detected",
+        true,
+        0,
+        0,
+        recent_for_second
+    ));
+    assert!(should_notify_reconciliation_alert(
+        "manual",
+        "drift_detected",
+        true,
+        0,
+        0,
+        recent_for_second
+    ));
+    assert!(should_notify_reconciliation_alert(
+        "scheduler",
+        "drift_detected",
+        true,
+        1,
+        0,
+        recent_for_second
+    ));
+    assert!(should_notify_reconciliation_alert(
+        "scheduler",
+        "drift_detected",
+        true,
+        0,
+        1,
+        recent_for_second
+    ));
+
+    // Guild isolation & zero-hour window check.
+    assert!(
+        !db::donations::has_recent_truncation_alert_run(
+            &state.pool,
+            GUILD_ID + 1,
+            0,
+            TRUNCATION_ALERT_COOLDOWN_HOURS,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !db::donations::has_recent_truncation_alert_run(&state.pool, GUILD_ID, trunc_run_2.id, 0)
+            .await
+            .unwrap()
+    );
+
+    // Backdate `trunc_run_1` past the 24-hour window -> cooldown expires and alert resumes.
+    let aged_ts = (Utc::now() - Duration::hours(TRUNCATION_ALERT_COOLDOWN_HOURS + 1))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    sqlx::query(
+        "UPDATE donation_reconciliation_runs SET started_at = $2, completed_at = $2 WHERE id = $1",
+    )
+    .bind(trunc_run_1.id)
+    .bind(&aged_ts)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let recent_after_expiry = db::donations::has_recent_truncation_alert_run(
+        &state.pool,
+        GUILD_ID,
+        trunc_run_2.id,
+        TRUNCATION_ALERT_COOLDOWN_HOURS,
+    )
+    .await
+    .unwrap();
+    assert!(!recent_after_expiry);
+    assert!(should_notify_reconciliation_alert(
+        "scheduler",
+        "drift_detected",
+        true,
+        0,
+        0,
+        recent_after_expiry
+    ));
+}
