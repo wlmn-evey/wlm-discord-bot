@@ -13,6 +13,7 @@ use crate::bot::announcements::{
     run_birthday_announcements_sweep,
 };
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::announcements::{
     AnnouncementError, ProfileBirthdaySettingsRow, ScheduledCounts, ScheduledMessageInput,
     ScheduledMessageRow, ScheduledStatusFilter, UpdateProfileBirthdaySettings,
@@ -23,6 +24,7 @@ use crate::db::profiles::{
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
 
+use super::audit_log::staff_audit_entry;
 use super::entities::resolve_guild_entities;
 use super::{
     AllowedChannelKinds, internal_db_error, parse_optional_snowflake, validate_guild_channel_strict,
@@ -278,6 +280,34 @@ pub async fn update_announcement_settings(
         ),
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Announcements,
+            "announcements.settings_updated",
+            format!(
+                "Updated announcement & birthday settings (scheduled={}, birthdays={}, tz={})",
+                settings.scheduled_announcements_enabled,
+                settings.birthday_announcements_enabled,
+                settings.guild_timezone
+            ),
+        )
+        .target(
+            AuditTargetType::Settings,
+            "announcements",
+            "Announcement Settings",
+        )
+        .details(serde_json::json!({
+            "scheduled_announcements_enabled": settings.scheduled_announcements_enabled,
+            "birthday_announcements_enabled": settings.birthday_announcements_enabled,
+            "birthday_channel_id": birthday_channel_id.map(|c| c.to_string()),
+            "guild_timezone": settings.guild_timezone,
+            "birthday_announce_hour": settings.birthday_announce_hour,
+        })),
+    )
+    .await;
 
     get_announcement_settings(AdminAuth(staff), State(state)).await
 }
@@ -359,6 +389,31 @@ pub async fn create_scheduled_message_api(
         ),
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Announcements,
+            "announcements.scheduled_created",
+            format!(
+                "Scheduled announcement #{} for {}",
+                row.id, row.scheduled_at
+            ),
+        )
+        .target(
+            AuditTargetType::ScheduledMessage,
+            row.id.to_string(),
+            format!("Scheduled #{}", row.id),
+        )
+        .details(serde_json::json!({
+            "scheduled_id": row.id,
+            "channel_id": channel_nz.get().to_string(),
+            "scheduled_at": row.scheduled_at,
+            "mention_mode": row.mention_mode,
+        })),
+    )
+    .await;
 
     info!(
         scheduled_id = row.id,
@@ -424,6 +479,31 @@ pub async fn update_scheduled_message_api(
         ),
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Announcements,
+            "announcements.scheduled_updated",
+            format!(
+                "Updated scheduled announcement #{} (scheduled for {})",
+                row.id, row.scheduled_at
+            ),
+        )
+        .target(
+            AuditTargetType::ScheduledMessage,
+            row.id.to_string(),
+            format!("Scheduled #{}", row.id),
+        )
+        .details(serde_json::json!({
+            "scheduled_id": row.id,
+            "channel_id": channel_nz.get().to_string(),
+            "scheduled_at": row.scheduled_at,
+            "mention_mode": row.mention_mode,
+        })),
+    )
+    .await;
 
     let enriched = enrich_scheduled_rows(&state, gid, vec![row])
         .await
@@ -453,6 +533,26 @@ pub async fn cancel_scheduled_message_api(
         from_db_id(deleted.channel_id).map(|nz| nz.get()),
         staff_uid,
         &format!("Cancelled scheduled announcement #{}", deleted.id),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Announcements,
+            "announcements.scheduled_cancelled",
+            format!("Cancelled scheduled announcement #{}", deleted.id),
+        )
+        .target(
+            AuditTargetType::ScheduledMessage,
+            deleted.id.to_string(),
+            format!("Scheduled #{}", deleted.id),
+        )
+        .details(serde_json::json!({
+            "scheduled_id": deleted.id,
+            "channel_id": from_db_id(deleted.channel_id).map(|nz| nz.get().to_string()),
+        })),
     )
     .await;
 
@@ -490,6 +590,27 @@ pub async fn run_birthdays_now_api(
             "Triggered birthday check for {} ({}): announced {} of {} eligible",
             summary.local_date, summary.timezone, summary.announced_count, summary.eligible_count
         ),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Announcements,
+            "announcements.birthdays_triggered",
+            format!(
+                "Triggered birthday announcements ({}): announced {} of {} eligible",
+                summary.local_date, summary.announced_count, summary.eligible_count
+            ),
+        )
+        .target(AuditTargetType::Guild, gid.to_string(), "Birthday Sweep")
+        .details(serde_json::json!({
+            "local_date": summary.local_date,
+            "timezone": summary.timezone,
+            "announced_count": summary.announced_count,
+            "eligible_count": summary.eligible_count,
+        })),
     )
     .await;
 

@@ -340,6 +340,16 @@ pub async fn graduate_member(
     AxumPath(user_id_str): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<GraduateResponse>, ApiError> {
+    graduate_member_inner(staff, state, user_id_str, body, true).await
+}
+
+async fn graduate_member_inner(
+    staff: StaffSession,
+    state: AppState,
+    user_id_str: String,
+    body: Bytes,
+    record_audit: bool,
+) -> Result<Json<GraduateResponse>, ApiError> {
     let payload: GraduateMemberRequest = if body.is_empty() {
         GraduateMemberRequest::default()
     } else {
@@ -465,6 +475,21 @@ pub async fn graduate_member(
             &reason,
         )
         .await;
+        if record_audit {
+            db::admin_audit::record(
+                &state.pool,
+                super::audit_log::staff_audit_entry(
+                    &staff,
+                    guild_id_raw,
+                    db::admin_audit::AuditCategory::Onboarding,
+                    "onboarding.member_graduated",
+                    format!("Graduated {display_name} from New In Town"),
+                )
+                .target_member(user_id, &display_name)
+                .details(serde_json::json!({ "announced": payload.announce })),
+            )
+            .await;
+        }
 
         let mut announced = false;
         if let Some(cid) = announce_channel {
@@ -498,6 +523,21 @@ pub async fn graduate_member(
         db::graduations::enqueue_graduation(&state.pool, guild_id_raw, user_id, staff_uid)
             .await
             .map_err(|err| internal_db_error("enqueue_graduation", err))?;
+    if record_audit && inserted {
+        db::admin_audit::record(
+            &state.pool,
+            super::audit_log::staff_audit_entry(
+                &staff,
+                guild_id_raw,
+                db::admin_audit::AuditCategory::Onboarding,
+                "onboarding.member_graduated",
+                format!("Queued graduation for user {user_id}"),
+            )
+            .target_member(user_id, format!("User {user_id}"))
+            .details(serde_json::json!({ "queued": true })),
+        )
+        .await;
+    }
 
     Ok(Json(GraduateResponse {
         status: if inserted { "queued" } else { "already_queued" }.to_string(),
@@ -557,11 +597,12 @@ pub async fn graduate_members_batch(
             skipped.push(canonical);
             continue;
         }
-        match graduate_member(
-            WelcomeWagonAuth(staff.clone()),
-            State(state.clone()),
-            AxumPath(canonical.clone()),
+        match graduate_member_inner(
+            staff.clone(),
+            state.clone(),
+            canonical.clone(),
             Bytes::new(),
+            false,
         )
         .await
         {
@@ -617,6 +658,38 @@ pub async fn graduate_members_batch(
                 }
             }
         }
+    }
+
+    if !graduated.is_empty() || !queued.is_empty() {
+        db::admin_audit::record(
+            &state.pool,
+            super::audit_log::staff_audit_entry(
+                &staff,
+                gid,
+                db::admin_audit::AuditCategory::Onboarding,
+                "onboarding.batch_graduated",
+                format!(
+                    "Batch graduated {} member(s) (queued={}, skipped={}, failed={})",
+                    graduated.len(),
+                    queued.len(),
+                    skipped.len(),
+                    failed.len()
+                ),
+            )
+            .target(
+                db::admin_audit::AuditTargetType::Guild,
+                gid,
+                "Welcome Wagon",
+            )
+            .details(serde_json::json!({
+                "graduated_count": graduated.len(),
+                "queued_count": queued.len(),
+                "skipped_count": skipped.len(),
+                "failed_count": failed.len(),
+                "announced": announced,
+            })),
+        )
+        .await;
     }
 
     Ok(Json(BatchGraduateResponse {
@@ -724,6 +797,18 @@ pub async fn ungraduate_member(
         None,
         staff_uid,
         &reason,
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            guild_id_raw,
+            db::admin_audit::AuditCategory::Onboarding,
+            "onboarding.member_ungraduated",
+            format!("Returned {} to New In Town", member.display_name()),
+        )
+        .target_member(user_id, member.display_name()),
     )
     .await;
 

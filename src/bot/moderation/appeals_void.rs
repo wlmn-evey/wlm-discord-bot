@@ -6,8 +6,9 @@ use serenity::{Color, CreateAllowedMentions, EditMember, GuildId, Permissions, U
 use tracing::{info, warn};
 
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::moderation_cases::{self, APPEAL_WINDOW_HOURS, ModCaseError, ReversalEligibility};
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 use crate::state::AppState;
@@ -754,6 +755,30 @@ pub async fn modundo(
     } else {
         "No target user on this case".to_string()
     };
+
+    let mut audit = audit_entry(
+        ctx,
+        guild_id.get(),
+        AuditCategory::Moderation,
+        "moderation.case_voided",
+        format!("Voided case #{case_id} (`{}`) via /modundo", voided.action),
+    )
+    .target(
+        AuditTargetType::Case,
+        case_id.to_string(),
+        format!("Case #{case_id}"),
+    )
+    .details(serde_json::json!({
+        "case_id": case_id,
+        "original_action": voided.action,
+        "reverse": should_reverse,
+        "reversal_status": reversal_status,
+        "reason": voided.void_reason.as_deref().unwrap_or(&reason),
+    }));
+    if let Some(tid) = voided.target_user_id.and_then(from_db_id) {
+        audit = audit.target_user_ref(tid.get());
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
 
     let mut log_card = ModLogCard::new(format!("↩️ Case #{case_id} Voided"), Color::TEAL)
         .field("Original Action", format!("`{}`", voided.action))

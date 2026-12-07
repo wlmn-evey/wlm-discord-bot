@@ -10,8 +10,9 @@ use crate::bot::ui::{
     ModalValues, container, defer_modal_ephemeral, divider, modal_checkbox, modal_note,
     open_command_modal, reply_modal_ephemeral, safe_v2_text, send_v2_deferred, text,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::levels::{MAX_USER_XP, XpAdjustment};
 use crate::db::xp_ledger::XpError;
 use crate::serde_snowflake::normalize_reason;
@@ -124,6 +125,29 @@ async fn audit_xp_change(
 
     let actor = invoker_display_name(ctx).await;
     let target_name = resolve_target_name(ctx, guild_id, user).await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Xp,
+            "xp.member_adjusted",
+            format!(
+                "Adjusted XP for {target_name} ({action_label}): {} -> {}",
+                adj.old_xp, adj.new_xp
+            ),
+        )
+        .target_member(user.id.get(), &target_name)
+        .details(serde_json::json!({
+            "action_label": action_label,
+            "old_xp": adj.old_xp,
+            "new_xp": adj.new_xp,
+            "old_level": adj.old_level,
+            "new_level": adj.new_level,
+            "reason": reason,
+        })),
+    )
+    .await;
     let card = ModLogCard::new("✨ XP Adjusted", Color::from_rgb(99, 102, 241))
         .field("Member", format!("{target_name} (<@{}>)", user.id.get()))
         .field("Admin", format!("{actor} (<@{}>)", ctx.author().id.get()))
@@ -752,6 +776,29 @@ pub async fn xp_multipliers(
                 ),
             )
             .await;
+            let _ = db::admin_audit::record(
+                &ctx.data().pool,
+                audit_entry(
+                    ctx,
+                    guild_id.get(),
+                    AuditCategory::Xp,
+                    "xp.multiplier_upserted",
+                    format!(
+                        "Set XP multiplier for role @{} to {:.2}x",
+                        role.name, saved.multiplier
+                    ),
+                )
+                .target(
+                    AuditTargetType::Role,
+                    role.id.get().to_string(),
+                    role.name.as_str(),
+                )
+                .details(serde_json::json!({
+                    "role_id": role.id.get().to_string(),
+                    "multiplier": saved.multiplier,
+                })),
+            )
+            .await;
 
             let actor_name = invoker_display_name(ctx).await;
             let log_card = ModLogCard::new(
@@ -809,6 +856,25 @@ pub async fn xp_multipliers(
                         role.name,
                         role.id.get()
                     ),
+                )
+                .await;
+                let _ = db::admin_audit::record(
+                    &ctx.data().pool,
+                    audit_entry(
+                        ctx,
+                        guild_id.get(),
+                        AuditCategory::Xp,
+                        "xp.multiplier_deleted",
+                        format!("Removed XP multiplier for role @{}", role.name),
+                    )
+                    .target(
+                        AuditTargetType::Role,
+                        role.id.get().to_string(),
+                        role.name.as_str(),
+                    )
+                    .details(serde_json::json!({
+                        "role_id": role.id.get().to_string(),
+                    })),
                 )
                 .await;
                 let actor_name = invoker_display_name(ctx).await;

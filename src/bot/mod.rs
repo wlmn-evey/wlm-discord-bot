@@ -39,6 +39,36 @@ use crate::state::{AppState, DiscordHandle};
 pub type BotError = anyhow::Error;
 pub type BotContext<'a> = poise::Context<'a, AppState, BotError>;
 
+/// Build a Discord slash-command [`AuditEntry`] pre-populated with the invoking user and `AuditSource::Discord`.
+pub fn audit_entry(
+    ctx: BotContext<'_>,
+    guild_id: u64,
+    category: crate::db::admin_audit::AuditCategory,
+    action: impl Into<String>,
+    summary: impl Into<String>,
+) -> crate::db::admin_audit::AuditEntry {
+    audit_entry_for_user(ctx.author(), guild_id, category, action, summary)
+}
+
+/// Build a Discord interaction [`AuditEntry`] for a given [`serenity::User`].
+pub fn audit_entry_for_user(
+    user: &serenity::User,
+    guild_id: u64,
+    category: crate::db::admin_audit::AuditCategory,
+    action: impl Into<String>,
+    summary: impl Into<String>,
+) -> crate::db::admin_audit::AuditEntry {
+    let actor_name = user
+        .global_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&user.name)
+        .to_string();
+    crate::db::admin_audit::AuditEntry::new(guild_id, category, action, summary)
+        .actor(Some(user.id.get()), actor_name)
+        .source(crate::db::admin_audit::AuditSource::Discord)
+}
+
 const FULL_SYNC_CHUNK_NONCE: &str = "wlm_full_member_sync";
 
 struct BotEventHandler {

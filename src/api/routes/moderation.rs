@@ -4,18 +4,19 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
 use poise::serenity_prelude as serenity;
 use serde::{Deserialize, Serialize};
 use serenity::{ChannelId, ChannelType, GuildId, Permissions, UserId};
 use tracing::info;
 
+use super::audit_log::staff_audit_entry;
 use super::entities::{ModerationLogDto, enrich_mod_log_rows, resolve_guild_entities};
 use super::flags::format_staff_actor;
-use super::{default_true, internal_db_error, parse_optional_snowflake};
+use super::{default_true, internal_db_error, parse_date_bound, parse_optional_snowflake};
 use crate::api::auth::{ApiError, ModeratorAuth};
 use crate::bot::moderation::{UnlockChannelError, unlock_channel_with_handle};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::moderation::ModerationLogFilter;
 use crate::serde_snowflake::{from_db_id, normalize_reason, parse_snowflake};
 use crate::state::AppState;
@@ -40,56 +41,6 @@ pub struct ModerationLogsResponse {
     pub total_count: i64,
     pub available_actions: Vec<String>,
     pub logs: Vec<ModerationLogDto>,
-}
-
-/// Parse an optional date/timestamp boundary (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, or RFC 3339)
-/// and normalize it into SQLite's canonical UTC `YYYY-MM-DDTHH:MM:SSZ` format.
-fn parse_date_bound(
-    raw: Option<&str>,
-    label: &str,
-    is_upper: bool,
-) -> Result<Option<(DateTime<Utc>, String)>, ApiError> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        let raw_utc = dt.with_timezone(&Utc);
-        let mut bound_utc = raw_utc.with_nanosecond(0).unwrap_or(raw_utc);
-        if !is_upper && raw_utc.nanosecond() > 0 {
-            bound_utc += Duration::seconds(1);
-        }
-        let formatted = bound_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        return Ok(Some((raw_utc, formatted)));
-    }
-
-    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        let utc = naive.and_utc();
-        let formatted = utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        return Ok(Some((utc, formatted)));
-    }
-
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        let naive = if is_upper {
-            date.and_hms_opt(23, 59, 59)
-        } else {
-            date.and_hms_opt(0, 0, 0)
-        }
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                format!("Invalid {label} date boundary."),
-            )
-        })?;
-        let utc = naive.and_utc();
-        let formatted = utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        return Ok(Some((utc, formatted)));
-    }
-
-    Err(ApiError::new(
-        StatusCode::BAD_REQUEST,
-        format!("Invalid {label} timestamp (use YYYY-MM-DD or RFC 3339 UTC)."),
-    ))
 }
 
 pub async fn get_moderation_logs(
@@ -497,6 +448,23 @@ pub async fn unlock_channel(
         ),
         UnlockChannelError::Database(e) => internal_db_error("unlock_channel", e),
     })?;
+
+    db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Moderation,
+            "moderation.channel_unlocked",
+            format!("Unlocked channel {channel_name}"),
+        )
+        .target(AuditTargetType::Channel, target_id.get(), &channel_name)
+        .details(serde_json::json!({
+            "announce": payload.announce,
+            "has_reason": payload.reason.as_deref().is_some_and(|r| !r.trim().is_empty()),
+        })),
+    )
+    .await;
 
     info!(channel_id = target_id.get(), by = %staff.username, "Unlocked channel via dashboard");
     Ok(Json(UnlockChannelResponse {

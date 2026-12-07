@@ -1290,6 +1290,23 @@ pub async fn update_role_positions(
     {
         warn!(guild_id = gid, error = %err, "Failed to record role_priority_updated audit log");
     }
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &actor,
+            gid,
+            db::admin_audit::AuditCategory::Roles,
+            "roles.positions_reordered",
+            &detail,
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Guild,
+            gid,
+            "Role Hierarchy",
+        )
+        .details(serde_json::json!({ "updated_count": updated_count })),
+    )
+    .await;
     info!(
         guild_id = gid,
         actor = %actor.username,
@@ -1407,6 +1424,33 @@ pub async fn update_channel_role_overwrite(
             "Failed to record channel_permissions_updated audit log"
         );
     }
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &actor,
+            gid,
+            db::admin_audit::AuditCategory::Roles,
+            if deleted {
+                "roles.channel_overwrite_deleted"
+            } else {
+                "roles.channel_overwrite_updated"
+            },
+            &detail,
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Channel,
+            channel_id.get(),
+            format!("#{channel_name}"),
+        )
+        .details(serde_json::json!({
+            "role_id": role_id.get().to_string(),
+            "role_name": role_name,
+            "allow_bits": allow.bits().to_string(),
+            "deny_bits": deny.bits().to_string(),
+            "deleted": deleted,
+        })),
+    )
+    .await;
     info!(
         guild_id = gid,
         actor = %actor.username,
@@ -1495,6 +1539,26 @@ pub async fn delete_channel_role_overwrite(
             "Failed to record channel_permissions_updated audit log"
         );
     }
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &actor,
+            gid,
+            db::admin_audit::AuditCategory::Roles,
+            "roles.channel_overwrite_deleted",
+            &detail,
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Channel,
+            channel_id.get(),
+            format!("#{channel_name}"),
+        )
+        .details(serde_json::json!({
+            "role_id": role_id.get().to_string(),
+            "role_name": role_name,
+        })),
+    )
+    .await;
 
     Ok(Json(UpdateChannelOverwriteResponse {
         ok: true,

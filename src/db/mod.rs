@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod admin_audit;
 pub mod announcements;
 pub mod ask_mod;
 pub mod automod;
@@ -181,6 +182,7 @@ pub const BACKUP_TABLES: &[&str] = &[
     "safety_flag_settings",
     "safety_flag_restrictions",
     "safety_flag_abuse_events",
+    "admin_audit_logs",
 ];
 
 /// Tables intentionally excluded from logical JSON backups because they store live

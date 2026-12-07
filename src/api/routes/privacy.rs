@@ -857,6 +857,31 @@ pub async fn export_admin_dsr_data(
             "Audit log write failed; export aborted.",
         )
     })?;
+    db::admin_audit::record_strict(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &admin,
+            guild_id,
+            db::admin_audit::AuditCategory::Privacy,
+            "privacy.dsr_data_exported",
+            format!("Exported personal data for verified DSR #{dsr_id} ({fmt})"),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Dsr,
+            dsr_id,
+            format!("DSR #{dsr_id}"),
+        )
+        .target_user_ref(uid)
+        .details(serde_json::json!({ "dsr_id": dsr_id, "format": fmt })),
+    )
+    .await
+    .map_err(|err| {
+        error!(error = %err, dsr_id, "Fail-closed: failed to write unified admin audit log for DSR export");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Audit log write failed; export aborted.",
+        )
+    })?;
 
     let scope = PrivacyScope::for_guild(&state.pool, guild_id)
         .await
@@ -1076,6 +1101,30 @@ pub async fn update_admin_privacy_settings(
         ),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &admin,
+            guild_id,
+            db::admin_audit::AuditCategory::Privacy,
+            "privacy.settings_updated",
+            format!(
+                "Updated privacy settings (retention={}d, archive={}d)",
+                updated.retention_days, updated.dsr_archive_days
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Settings,
+            guild_id,
+            "Privacy Settings",
+        )
+        .details(serde_json::json!({
+            "retention_days": updated.retention_days,
+            "dsr_archive_days": updated.dsr_archive_days,
+            "has_public_dsr_url": updated.public_dsr_url.is_some(),
+        })),
+    )
+    .await;
 
     Ok(Json(updated))
 }
@@ -1115,6 +1164,31 @@ pub async fn run_admin_privacy_retention(
             "Manual retention sweep (archived={}, skipped={}, sessions={})",
             report.dsrs_archived, report.dsrs_skipped_integrity, report.stale_sessions_pruned
         ),
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &admin,
+            guild_id,
+            db::admin_audit::AuditCategory::Privacy,
+            "privacy.retention_run",
+            format!(
+                "Ran manual privacy retention sweep (archived={}, audit_pruned={})",
+                report.dsrs_archived, report.admin_audit_logs_pruned
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Guild,
+            guild_id,
+            "Retention Cleanup",
+        )
+        .details(serde_json::json!({
+            "dsrs_archived": report.dsrs_archived,
+            "dsrs_skipped_integrity": report.dsrs_skipped_integrity,
+            "stale_sessions_pruned": report.stale_sessions_pruned,
+            "admin_audit_logs_pruned": report.admin_audit_logs_pruned,
+        })),
     )
     .await;
 

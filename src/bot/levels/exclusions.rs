@@ -17,8 +17,9 @@ use crate::bot::ui::{
     modal_select_menu, open_command_modal, reply_modal_ephemeral, safe_v2_text, send_v2_deferred,
     text,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::settings::{GuildSettingsRow, SamExclusionTarget};
 
 use super::admin::is_admin_or_owner;
@@ -272,6 +273,27 @@ pub async fn xp_exclude(
                 ),
             )
             .await;
+            let _ = db::admin_audit::record(
+                &ctx.data().pool,
+                audit_entry(
+                    ctx,
+                    guild_id.get(),
+                    AuditCategory::Xp,
+                    "xp.exclusion_updated",
+                    format!("{verb} XP exclusion {kind_label} #{}", ch.base.name),
+                )
+                .target(
+                    AuditTargetType::Channel,
+                    ch.id.get().to_string(),
+                    format!("#{}", ch.base.name),
+                )
+                .details(serde_json::json!({
+                    "op": if add { "add" } else { "remove" },
+                    "kind": kind_label,
+                    "channel_id": ch.id.get().to_string(),
+                })),
+            )
+            .await;
             let actor_name = invoker_display_name(ctx).await;
             let log_card =
                 ModLogCard::new("🚫 XP Exclusions Updated", Color::from_rgb(99, 102, 241))
@@ -476,6 +498,27 @@ pub async fn xp_exclude(
             &format!("{verb} XP exclusion {kind_label} ({target_id})"),
         )
         .await;
+        let _ = db::admin_audit::record(
+            &state.pool,
+            audit_entry(
+                ctx,
+                guild_id.get(),
+                AuditCategory::Xp,
+                "xp.exclusion_updated",
+                format!("{verb} XP exclusion {kind_label} {target_id}"),
+            )
+            .target(
+                AuditTargetType::Channel,
+                target_id.to_string(),
+                format!("#{target_id}"),
+            )
+            .details(serde_json::json!({
+                "op": if add { "add" } else { "remove" },
+                "kind": kind_label,
+                "channel_id": target_id.to_string(),
+            })),
+        )
+        .await;
         let actor_name = invoker_display_name(ctx).await;
         let log_card = ModLogCard::new("🚫 XP Exclusions Updated", Color::from_rgb(99, 102, 241))
             .field(
@@ -595,6 +638,25 @@ pub async fn xp_settings(
         db::settings::update_level_up_settings(&ctx.data().pool, guild_id.get(), next_ann, next_ch)
             .await?;
         ctx.data().invalidate_guild_config(guild_id.get());
+        let _ = db::admin_audit::record(
+            &ctx.data().pool,
+            audit_entry(
+                ctx,
+                guild_id.get(),
+                AuditCategory::Xp,
+                "xp.settings_updated",
+                format!(
+                    "Updated level-up announcement settings (announcements={})",
+                    if next_ann { "on" } else { "off" }
+                ),
+            )
+            .target(AuditTargetType::Settings, "xp", "Leveling Settings")
+            .details(serde_json::json!({
+                "announcements": next_ann,
+                "channel_id": next_ch.map(|c| c.to_string()),
+            })),
+        )
+        .await;
 
         let actor_name = invoker_display_name(ctx).await;
         let ch_desc = next_ch

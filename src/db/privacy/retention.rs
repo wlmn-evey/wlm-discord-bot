@@ -24,6 +24,7 @@ pub struct RetentionRunReport {
     pub checkin_dms_pruned: i64,
     pub welcome_queue_pruned: i64,
     pub flag_abuse_events_pruned: i64,
+    pub admin_audit_logs_pruned: i64,
 }
 
 /// Daily GDPR data-retention sweep:
@@ -482,5 +483,53 @@ pub async fn run_retention_cleanup(
     .rows_affected() as i64;
     report.lifted_restrictions_anonymized += scrubbed_flag_restrictions;
 
+    // 12. Prune guild-scoped admin_audit_logs older than max(retention_days, 365) days
+    //     (enforces a 1-year minimum compliance accountability floor).
+    let admin_audit_cutoff = (Utc::now() - Duration::days(settings.retention_days.max(365)))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mut audit_tx = pool.begin().await?;
+    sqlx::query("SET LOCAL wlm.allow_admin_audit_purge = 'on'")
+        .execute(&mut *audit_tx)
+        .await?;
+    report.admin_audit_logs_pruned = sqlx::query(
+        r#"
+        DELETE FROM admin_audit_logs
+        WHERE guild_id = $1
+          AND created_at < $2
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(&admin_audit_cutoff)
+    .execute(&mut *audit_tx)
+    .await?
+    .rows_affected() as i64;
+    audit_tx.commit().await?;
+
     Ok(report)
+}
+
+/// Prune platform-global (`guild_id = 0`) `admin_audit_logs` rows older than 365 days.
+/// Invoked solely by the background daily retention task (never by a single-guild admin click).
+pub async fn prune_global_admin_audit_logs(pool: &PgPool) -> PrivacyResult<i64> {
+    let cutoff = (Utc::now() - Duration::days(365))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL wlm.allow_admin_audit_purge = 'on'")
+        .execute(&mut *tx)
+        .await?;
+    let pruned = sqlx::query(
+        r#"
+        DELETE FROM admin_audit_logs
+        WHERE guild_id = 0
+          AND created_at < $1
+        "#,
+    )
+    .bind(&cutoff)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as i64;
+    tx.commit().await?;
+    Ok(pruned)
 }

@@ -2,8 +2,9 @@ use poise::serenity_prelude as serenity;
 use serenity::{Color, CreateAllowedMentions, Member, Permissions, Role};
 use tracing::{error, info};
 
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::normalize_reason;
 
 use super::auth::{check_hierarchy, invoker_display_name};
@@ -243,6 +244,29 @@ async fn apply_single_role_change(
         &db_detail,
     )
     .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Roles,
+            "roles.member_roles_updated",
+            format!(
+                "{verb} role @{} {} {}",
+                role.name,
+                if add { "for" } else { "from" },
+                live_member.display_name()
+            ),
+        )
+        .target_member(member.user.id.get(), live_member.display_name())
+        .details(serde_json::json!({
+            "op": if add { "add" } else { "remove" },
+            "role_id": role.id.get().to_string(),
+            "role_name": role.name,
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let actor_name = invoker_display_name(ctx).await;
     let card = ModLogCard::new(
@@ -437,6 +461,27 @@ pub async fn promote(
         Some(ctx.channel_id().get()),
         ctx.author().id.get(),
         &db_detail,
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Roles,
+            "roles.member_promoted",
+            format!(
+                "Promoted {} to @{} via /promote",
+                live_member.display_name(),
+                role.name
+            ),
+        )
+        .target_member(member.user.id.get(), live_member.display_name())
+        .details(serde_json::json!({
+            "role_id": role.id.get().to_string(),
+            "role_name": role.name,
+            "reason": safe_reason,
+        })),
     )
     .await;
 

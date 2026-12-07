@@ -7,8 +7,9 @@ use serenity::{
 use tracing::{error, info, warn};
 
 use crate::bot::ui::{container, divider, safe_v2_text, text, v2_channel_message};
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::channel_locks::NewChannelLockEntry;
 use crate::serde_snowflake::{normalize_reason, parse_snowflake};
 
@@ -305,6 +306,31 @@ async fn finish_lock_reporting(
             "Failed to record lock audit action after locking channel/thread"
         );
     }
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.channel_locked",
+            format!(
+                "Locked {} {}",
+                if is_thread { "thread" } else { "channel" },
+                target_id.get()
+            ),
+        )
+        .target(
+            AuditTargetType::Channel,
+            target_id.get().to_string(),
+            format!("#{}", target_id.get()),
+        )
+        .details(serde_json::json!({
+            "is_thread": is_thread,
+            "auto_unlock_minutes": auto_unlock.map(|(m, _)| m),
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     if announce {
         let heading = if is_thread {
@@ -471,6 +497,22 @@ pub async fn unlock(
     .await
     {
         Ok(()) => {
+            let _ = db::admin_audit::record(
+                &ctx.data().pool,
+                audit_entry(
+                    ctx,
+                    guild_id.get(),
+                    AuditCategory::Moderation,
+                    "moderation.channel_unlocked",
+                    format!("Unlocked channel {} via /unlock", target_id.get()),
+                )
+                .target(
+                    AuditTargetType::Channel,
+                    target_id.get().to_string(),
+                    format!("#{}", target_id.get()),
+                ),
+            )
+            .await;
             info!(channel_id = target_id.get(), by = %ctx.author().name, "Unlocked channel");
             ctx.say(format!(
                 "🔓 Unlocked <#{}> and restored its previous permissions.",

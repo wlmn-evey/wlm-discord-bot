@@ -796,6 +796,30 @@ pub async fn update_public_leaderboard_settings_api(
     )
     .await
     .map_err(|err| internal_db_error("upsert_public_leaderboard_settings", err))?;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Config,
+            "config.public_leaderboard_updated",
+            format!(
+                "Updated public leaderboard settings (enabled={})",
+                row.enabled
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Settings,
+            gid,
+            "Public Leaderboards",
+        )
+        .details(serde_json::json!({
+            "enabled": row.enabled,
+            "show_xp": row.show_xp,
+            "show_tomato": row.show_tomato,
+        })),
+    )
+    .await;
     Ok(Json(row))
 }
 

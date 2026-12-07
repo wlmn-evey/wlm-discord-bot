@@ -796,6 +796,19 @@ pub async fn add_member_note(
         &format!("Staff note #{} added", row.id),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.note_added",
+            format!("Added staff note #{}", row.id),
+        )
+        .target_member(uid_nz.get(), format!("User {}", uid_nz.get()))
+        .details(serde_json::json!({ "note_id": row.id })),
+    )
+    .await;
 
     Ok((StatusCode::CREATED, Json(row)))
 }
@@ -833,6 +846,19 @@ pub async fn delete_member_note(
         None,
         staff_uid,
         &format!("Staff note #{note_id} deleted"),
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.note_deleted",
+            format!("Deleted staff note #{note_id}"),
+        )
+        .target_member(uid_nz.get(), format!("User {}", uid_nz.get()))
+        .details(serde_json::json!({ "note_id": note_id })),
     )
     .await;
 

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serenity::{Color, GuildId, UserId};
 use tracing::info;
 
+use super::audit_log::staff_audit_entry;
 use super::flags::format_staff_actor;
 use super::internal_db_error;
 use crate::api::auth::{AdminAuth, ApiError};
@@ -19,6 +20,7 @@ use crate::bot::tomato_game::{
     roll_unit,
 };
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::db::tomato::{
     ALL_TOMATO_ITEMS, CoinAdjustMode, GOLDEN_PITY_THRESHOLD, ITEM_FRESH_BASIL,
     ITEM_TOMATO_UMBRELLA, InventoryAdjustMode, MAX_ADMIN_ITEM_QUANTITY, MAX_TOMATO_COINS,
@@ -532,6 +534,22 @@ pub async fn manage_member_tomato(
         None,
         staff_uid,
         &audit_detail,
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Community,
+            "community.tomato_adjusted",
+            format!("Adjusted Tomato Game state for member {uid}: {summary}"),
+        )
+        .target_member(uid, format!("User {uid}"))
+        .details(serde_json::json!({
+            "reason": safe_reason,
+            "dm_user": payload.dm_user,
+        })),
     )
     .await;
 

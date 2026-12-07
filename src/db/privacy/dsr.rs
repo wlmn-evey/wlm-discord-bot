@@ -1,5 +1,6 @@
 use sqlx::{PgPool, Postgres, Transaction};
 
+use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditSource, AuditTargetType};
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 
 use super::erasure::{ErasureSummary, PrivacyScope, execute_member_erasure_in_tx};
@@ -268,15 +269,34 @@ async fn verify_dsr_identity_inner(
     })?;
 
     if write_audit {
+        let target_uid = from_db_id(updated.discord_user_id).map(|n| n.get());
         record_privacy_audit_in_tx(
             &mut tx,
             guild_id,
             "privacy_dsr_verify_identity",
-            from_db_id(updated.discord_user_id).map(|n| n.get()),
+            target_uid,
             admin_id,
             &format!("Verified identity for DSR #{dsr_id}"),
         )
         .await?;
+        let mut entry = AuditEntry::new(
+            guild_id,
+            AuditCategory::Privacy,
+            "privacy.dsr_identity_verified",
+            format!("Verified identity for DSR #{dsr_id}"),
+        )
+        .actor(Some(admin_id), "")
+        .target(AuditTargetType::Dsr, dsr_id, format!("DSR #{dsr_id}"))
+        .details(serde_json::json!({
+            "dsr_id": dsr_id,
+            "request_type": updated.request_type,
+            "status": updated.status,
+        }))
+        .source(AuditSource::Dashboard);
+        if let Some(uid) = target_uid {
+            entry = entry.target_user_ref(uid);
+        }
+        crate::db::admin_audit::record_in_tx(&mut tx, entry).await?;
     }
 
     tx.commit().await?;
@@ -423,15 +443,36 @@ async fn update_dsr_inner(
     };
 
     if write_audit {
+        let target_uid = from_db_id(updated.discord_user_id).map(|n| n.get());
         record_privacy_audit_in_tx(
             &mut tx,
             guild_id,
             "privacy_dsr_updated",
-            from_db_id(updated.discord_user_id).map(|n| n.get()),
+            target_uid,
             admin_id,
             &format!("Updated DSR #{dsr_id} (status={})", updated.status),
         )
         .await?;
+        let mut entry = AuditEntry::new(
+            guild_id,
+            AuditCategory::Privacy,
+            "privacy.dsr_updated",
+            format!("Updated DSR #{dsr_id} (status: {})", updated.status),
+        )
+        .actor(Some(admin_id), "")
+        .target(AuditTargetType::Dsr, dsr_id, format!("DSR #{dsr_id}"))
+        .details(serde_json::json!({
+            "dsr_id": dsr_id,
+            "request_type": updated.request_type,
+            "previous_status": existing.status,
+            "status": updated.status,
+            "has_notes": !updated.admin_notes.is_empty(),
+        }))
+        .source(AuditSource::Dashboard);
+        if let Some(uid) = target_uid {
+            entry = entry.target_user_ref(uid);
+        }
+        crate::db::admin_audit::record_in_tx(&mut tx, entry).await?;
     }
 
     tx.commit().await?;
@@ -631,6 +672,28 @@ pub async fn execute_dsr_erasure_with_audit(
         Some(uid),
         admin_id,
         &format!("DSR #{dsr_id}: {summary_note}"),
+    )
+    .await?;
+    crate::db::admin_audit::record_in_tx(
+        &mut tx,
+        AuditEntry::new(
+            guild_id,
+            AuditCategory::Privacy,
+            "privacy.dsr_erasure_executed",
+            format!("Executed {} erasure for DSR #{dsr_id}", summary.scope),
+        )
+        .actor(Some(admin_id), "")
+        .target(AuditTargetType::Dsr, dsr_id, format!("DSR #{dsr_id}"))
+        .target_user_ref(uid)
+        .details(serde_json::json!({
+            "dsr_id": dsr_id,
+            "scope": summary.scope,
+            "deleted": summary.total_deleted,
+            "anonymized": summary.total_anonymized,
+            "exempt": summary.total_exempt,
+            "retained_shared": summary.total_retained_shared,
+        }))
+        .source(AuditSource::Dashboard),
     )
     .await?;
 

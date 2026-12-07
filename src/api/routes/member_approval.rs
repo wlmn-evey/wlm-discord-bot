@@ -198,6 +198,22 @@ pub async fn approve_member_api(
         None
     };
 
+    if status == "approved" {
+        crate::db::admin_audit::record(
+            &state.pool,
+            super::audit_log::staff_audit_entry(
+                &staff,
+                gid,
+                crate::db::admin_audit::AuditCategory::Onboarding,
+                "onboarding.member_approved",
+                format!("Approved member {final_display}"),
+            )
+            .target_member(uid_nz.get(), &final_display)
+            .details(serde_json::json!({ "granted_new_in_town": granted_new_in_town })),
+        )
+        .await;
+    }
+
     info!(
         user_id = uid_nz.get(),
         status,

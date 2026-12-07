@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 
+use crate::db::admin_audit::{AuditCategory, AuditEntry, AuditSource, AuditTargetType};
 use crate::db::networks;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 
@@ -1342,6 +1343,48 @@ pub async fn preview_member_erasure_scoped(
             .await?,
             "Retained for community safety and flag abuse prevention",
         ),
+        step(
+            "admin_audit_actor_refs",
+            "Admin Audit Log Staff Actor References",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE actor_id = $1",
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE actor_id = $1 AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Staff actor ID and display name scrubbed while preserving immutable audit trail",
+        ),
+        step(
+            "admin_audit_target_non_exempt",
+            "Admin Audit Log Non-Exempt Target References",
+            "anonymize",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category NOT IN ('moderation', 'automod', 'privacy')",
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category NOT IN ('moderation', 'automod', 'privacy') AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Member identifiers scrubbed from non-exempt administrative audit entries",
+        ),
+        step(
+            "admin_audit_target_exempt",
+            "Admin Audit Log Safety & Privacy Compliance Entries",
+            "exempt",
+            count_guilds_rows(
+                pool,
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category IN ('moderation', 'automod', 'privacy')",
+                "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category IN ('moderation', 'automod', 'privacy') AND guild_id = ANY($2)",
+                uid,
+                guild_filter,
+            )
+            .await?,
+            "Retained for community safety and legal compliance accountability",
+        ),
     ];
 
     Ok(finalize_summary(scope.label(), true, steps))
@@ -2229,6 +2272,51 @@ pub(crate) async fn execute_member_erasure_in_tx(
     )
     .await?;
 
+    sqlx::query("SET LOCAL wlm.allow_admin_audit_purge = 'on'")
+        .execute(&mut **tx)
+        .await?;
+    let anon_admin_audit_actors = exec_guilds(
+        tx,
+        "UPDATE admin_audit_logs SET actor_id = NULL, actor_name = '[erased]' WHERE actor_id = $1",
+        "UPDATE admin_audit_logs SET actor_id = NULL, actor_name = '[erased]' WHERE actor_id = $1 AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    let anon_admin_audit_targets = exec_guilds(
+        tx,
+        "UPDATE admin_audit_logs
+         SET target_user_id = NULL,
+             target_id = CASE WHEN target_type = 'member' THEN NULL ELSE target_id END,
+             target_label = '[erased]',
+             details = ((details || '{\"_target_erased\":true}'::jsonb) - 'member_id' - 'user_id' - 'username' - 'masked_email')
+         WHERE target_user_id = $1
+           AND category NOT IN ('moderation', 'automod', 'privacy')",
+        "UPDATE admin_audit_logs
+         SET target_user_id = NULL,
+             target_id = CASE WHEN target_type = 'member' THEN NULL ELSE target_id END,
+             target_label = '[erased]',
+             details = ((details || '{\"_target_erased\":true}'::jsonb) - 'member_id' - 'user_id' - 'username' - 'masked_email')
+         WHERE target_user_id = $1
+           AND category NOT IN ('moderation', 'automod', 'privacy')
+           AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+    sqlx::query("SET LOCAL wlm.allow_admin_audit_purge = 'off'")
+        .execute(&mut **tx)
+        .await?;
+
+    let exempt_admin_audit = count_guilds_rows_in_tx(
+        tx,
+        "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category IN ('moderation', 'automod', 'privacy')",
+        "SELECT COUNT(*) FROM admin_audit_logs WHERE target_user_id = $1 AND category IN ('moderation', 'automod', 'privacy') AND guild_id = ANY($2)",
+        uid,
+        guild_filter,
+    )
+    .await?;
+
     let steps = vec![
         step(
             "users",
@@ -2531,6 +2619,27 @@ pub(crate) async fn execute_member_erasure_in_tx(
             exempt_flag_restrictions,
             "Retained for community safety and flag abuse prevention",
         ),
+        step(
+            "admin_audit_actor_refs",
+            "Admin Audit Log Staff Actor References",
+            "anonymize",
+            anon_admin_audit_actors,
+            "Staff actor ID and display name scrubbed while preserving immutable audit trail",
+        ),
+        step(
+            "admin_audit_target_non_exempt",
+            "Admin Audit Log Non-Exempt Target References",
+            "anonymize",
+            anon_admin_audit_targets,
+            "Member identifiers scrubbed from non-exempt administrative audit entries",
+        ),
+        step(
+            "admin_audit_target_exempt",
+            "Admin Audit Log Safety & Privacy Compliance Entries",
+            "exempt",
+            exempt_admin_audit,
+            "Retained for community safety and legal compliance accountability",
+        ),
     ];
 
     Ok((
@@ -2589,6 +2698,31 @@ pub async fn execute_network_member_erasure(
             Some(user_id),
             actor_id,
             &note,
+        )
+        .await?;
+        crate::db::admin_audit::record_in_tx(
+            &mut tx,
+            AuditEntry::new(
+                gid,
+                AuditCategory::Privacy,
+                "privacy.network_erasure_executed",
+                format!("Executed network #{network_id} erasure"),
+            )
+            .actor(Some(actor_id), "")
+            .target(
+                AuditTargetType::Network,
+                network_id,
+                format!("Network #{network_id}"),
+            )
+            .target_user_ref(user_id)
+            .details(serde_json::json!({
+                "network_id": network_id,
+                "deleted": summary.total_deleted,
+                "anonymized": summary.total_anonymized,
+                "exempt": summary.total_exempt,
+                "retained_shared": summary.total_retained_shared,
+            }))
+            .source(AuditSource::Dashboard),
         )
         .await?;
     }

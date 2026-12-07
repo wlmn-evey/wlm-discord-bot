@@ -12,8 +12,9 @@ use crate::bot::ui::{
     button_row, container, divider, edit_v2_deferred, safe_v2_text, send_v2_deferred,
     spawn_ephemeral_click_notice, text, update_v2_component,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry_for_user};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::{from_db_id, truncate_chars};
 
 use super::auth::{
@@ -138,6 +139,19 @@ pub(super) async fn delete_note_and_log(
             "Failed to record note_deleted audit action after deleting staff note"
         );
     }
+    // Metadata only — never persist private staff note content in admin_audit_logs.
+    let mut audit = audit_entry_for_user(
+        &actor.user,
+        guild_id.get(),
+        AuditCategory::Moderation,
+        "moderation.note_deleted",
+        format!("Deleted staff note #{note_id}"),
+    )
+    .details(serde_json::json!({ "note_id": note_id }));
+    if let Some(uid) = target_uid {
+        audit = audit.target_member(uid, format!("User {uid}"));
+    }
+    let _ = db::admin_audit::record(&ctx.data().pool, audit).await;
 
     let mut log_card = ModLogCard::new(
         format!("🗑️ Staff Note #{note_id} Deleted"),

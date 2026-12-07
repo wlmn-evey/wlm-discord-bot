@@ -284,6 +284,23 @@ pub async fn resolve_flag(
         &audit_msg,
     )
     .await;
+    let mut entry = super::audit_log::staff_audit_entry(
+        &staff,
+        gid,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.flag_resolved",
+        format!("Resolved {kind_lower} #{flag_id}"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        flag_id,
+        format!("{kind} #{flag_id}"),
+    )
+    .details(serde_json::json!({ "flag_id": flag_id, "kind": kind_lower, "has_note": cleaned_note.is_some() }));
+    if let Some(uid) = target_uid {
+        entry = entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, entry).await;
 
     crate::bot::flag_abuse::on_channel_flag_resolved(&state, gid, &existing, outcome_key).await;
 
@@ -371,6 +388,23 @@ pub async fn reopen_flag(
         &format!("Reopened {kind_lower} #{flag_id} via dashboard"),
     )
     .await;
+    let mut entry = super::audit_log::staff_audit_entry(
+        &staff,
+        gid,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.flag_reopened",
+        format!("Reopened {kind_lower} #{flag_id}"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        flag_id,
+        format!("{kind} #{flag_id}"),
+    )
+    .details(serde_json::json!({ "flag_id": flag_id, "kind": kind_lower }));
+    if let Some(uid) = target_uid {
+        entry = entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, entry).await;
 
     if let Some((ch_id, msg_id)) = post_dashboard_flag_log(
         &state,
@@ -443,6 +477,27 @@ pub async fn delete_flag(
         &format!("Deleted {kind_lower} #{flag_id} via dashboard"),
     )
     .await;
+    let mut entry = super::audit_log::staff_audit_entry(
+        &staff,
+        gid,
+        db::admin_audit::AuditCategory::Moderation,
+        if deleted.user_id.is_some() {
+            "moderation.warning_deleted"
+        } else {
+            "moderation.flag_deleted"
+        },
+        format!("Deleted {kind_lower} #{flag_id}"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        flag_id,
+        format!("{kind} #{flag_id}"),
+    )
+    .details(serde_json::json!({ "flag_id": flag_id, "kind": kind_lower }));
+    if let Some(uid) = target_uid {
+        entry = entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, entry).await;
 
     post_dashboard_flag_log(
         &state,

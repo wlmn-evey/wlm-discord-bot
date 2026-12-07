@@ -21,8 +21,9 @@ use crate::bot::moderation::{
 use crate::bot::ui::{
     container, divider, safe_v2_text, send_v2_deferred, text, v2_channel_message,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::automod::{self, AutomodError, EscalationTrackPreview};
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::truncate_chars;
@@ -1327,6 +1328,26 @@ pub async fn on(
         ),
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Automod,
+            "automod.raid_mode_activated",
+            format!("Activated Raid Mode for {mins}m via /raidmode on"),
+        )
+        .target(
+            AuditTargetType::Guild,
+            guild_id.get().to_string(),
+            "Raid Mode",
+        )
+        .details(serde_json::json!({
+            "duration_minutes": mins,
+            "reason": updated.reason.as_deref().unwrap_or("Emergency protection"),
+        })),
+    )
+    .await;
 
     let expires_label = updated
         .expires_at
@@ -1395,6 +1416,23 @@ pub async fn off(
         Some(ctx.channel_id().get()),
         actor,
         note,
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Automod,
+            "automod.raid_mode_deactivated",
+            "Deactivated Raid Mode via /raidmode off",
+        )
+        .target(
+            AuditTargetType::Guild,
+            guild_id.get().to_string(),
+            "Raid Mode",
+        )
+        .details(serde_json::json!({ "reason": note })),
     )
     .await;
 

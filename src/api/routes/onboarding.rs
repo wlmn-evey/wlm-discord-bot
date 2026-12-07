@@ -15,6 +15,7 @@ use crate::bot::approval::{
 };
 use crate::bot::welcome_wagon::{post_welcome_escalation_card, run_falling_off_sweep_once};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::onboarding::{
     OnboardingError,
     census::{
@@ -35,6 +36,7 @@ use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
 
 use super::admin::ActionResultResponse;
+use super::audit_log::staff_audit_entry;
 use super::entities::resolve_guild_entities;
 use super::{
     AllowedChannelKinds, internal_db_error, parse_optional_snowflake, validate_guild_channel_strict,
@@ -212,6 +214,28 @@ pub async fn create_self_role_group_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.self_role_group_created",
+            format!("Created self-role group `{}`", row.name),
+        )
+        .target(
+            AuditTargetType::SelfRoleGroup,
+            row.id.to_string(),
+            &row.name,
+        )
+        .details(serde_json::json!({
+            "group_id": row.id,
+            "selection_mode": row.selection_mode,
+            "max_selections": row.max_selections,
+            "is_enabled": row.is_enabled,
+        })),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -237,6 +261,28 @@ pub async fn update_self_role_group_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.self_role_group_updated",
+            format!("Updated self-role group #{group_id} (`{}`)", row.name),
+        )
+        .target(
+            AuditTargetType::SelfRoleGroup,
+            group_id.to_string(),
+            &row.name,
+        )
+        .details(serde_json::json!({
+            "group_id": group_id,
+            "selection_mode": row.selection_mode,
+            "max_selections": row.max_selections,
+            "is_enabled": row.is_enabled,
+        })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -255,6 +301,23 @@ pub async fn delete_self_role_group_api(
             "Self-role group not found.",
         ));
     }
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.self_role_group_deleted",
+            format!("Deleted self-role group #{group_id}"),
+        )
+        .target(
+            AuditTargetType::SelfRoleGroup,
+            group_id.to_string(),
+            format!("Group #{group_id}"),
+        )
+        .details(serde_json::json!({ "group_id": group_id })),
+    )
+    .await;
     Ok(Json(ActionResultResponse {
         ok: true,
         message: "Self-role group deleted.".into(),
@@ -287,6 +350,30 @@ pub async fn add_self_role_option_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.self_role_option_added",
+            format!(
+                "Added self-role option `{}` to group #{group_id}",
+                row.label
+            ),
+        )
+        .target(
+            AuditTargetType::SelfRoleGroup,
+            group_id.to_string(),
+            &row.label,
+        )
+        .details(serde_json::json!({
+            "group_id": group_id,
+            "option_id": row.id,
+            "role_id": role_id.to_string(),
+        })),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -316,6 +403,27 @@ pub async fn update_self_role_option_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.self_role_option_updated",
+            format!("Updated self-role option #{option_id} (`{}`)", row.label),
+        )
+        .target(
+            AuditTargetType::SelfRoleGroup,
+            row.group_id.to_string(),
+            &row.label,
+        )
+        .details(serde_json::json!({
+            "group_id": row.group_id,
+            "option_id": option_id,
+            "role_id": role_id.to_string(),
+        })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -334,6 +442,23 @@ pub async fn delete_self_role_option_api(
             "Self-role option not found.",
         ));
     }
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.self_role_option_deleted",
+            format!("Deleted self-role option #{option_id}"),
+        )
+        .target(
+            AuditTargetType::SelfRoleGroup,
+            option_id.to_string(),
+            format!("Option #{option_id}"),
+        )
+        .details(serde_json::json!({ "option_id": option_id })),
+    )
+    .await;
     Ok(Json(ActionResultResponse {
         ok: true,
         message: "Self-role option deleted.".into(),
@@ -399,6 +524,24 @@ pub async fn action_setup_roles_panel(
             "Discord rejected posting to that channel. Check bot View/Send Messages permissions.",
         )
     })?;
+
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.self_role_panel_posted",
+            format!("Posted self-assignable role picker panel in {channel_label}"),
+        )
+        .target(
+            AuditTargetType::Channel,
+            target_cid.to_string(),
+            &channel_label,
+        )
+        .details(serde_json::json!({ "channel_id": target_cid.to_string() })),
+    )
+    .await;
 
     info!(by = %staff.username, guild_id = gid, channel_id = target_cid, "Posted self-roles panel via dashboard");
     Ok(Json(ActionResultResponse {
@@ -495,6 +638,25 @@ pub async fn update_census_settings_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.census_settings_updated",
+            format!(
+                "Updated Onboarding Census settings (enabled={}, prompt_in_welcome_dm={})",
+                row.enabled, row.prompt_in_welcome_dm
+            ),
+        )
+        .target(AuditTargetType::Settings, "census", "Onboarding Census")
+        .details(serde_json::json!({
+            "enabled": row.enabled,
+            "prompt_in_welcome_dm": row.prompt_in_welcome_dm,
+        })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -520,6 +682,27 @@ pub async fn create_census_category_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.census_category_created",
+            format!("Created census category `{}`", row.name),
+        )
+        .target(
+            AuditTargetType::CensusCategory,
+            row.id.to_string(),
+            &row.name,
+        )
+        .details(serde_json::json!({
+            "category_id": row.id,
+            "selection_mode": row.selection_mode,
+            "is_enabled": row.is_enabled,
+        })),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -545,6 +728,27 @@ pub async fn update_census_category_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.census_category_updated",
+            format!("Updated census category #{category_id} (`{}`)", row.name),
+        )
+        .target(
+            AuditTargetType::CensusCategory,
+            category_id.to_string(),
+            &row.name,
+        )
+        .details(serde_json::json!({
+            "category_id": category_id,
+            "selection_mode": row.selection_mode,
+            "is_enabled": row.is_enabled,
+        })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -563,6 +767,23 @@ pub async fn delete_census_category_api(
             "Census category not found.",
         ));
     }
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.census_category_deleted",
+            format!("Deleted census category #{category_id}"),
+        )
+        .target(
+            AuditTargetType::CensusCategory,
+            category_id.to_string(),
+            format!("Category #{category_id}"),
+        )
+        .details(serde_json::json!({ "category_id": category_id })),
+    )
+    .await;
     Ok(Json(ActionResultResponse {
         ok: true,
         message: "Census category deleted.".into(),
@@ -594,6 +815,30 @@ pub async fn add_census_option_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.census_option_added",
+            format!(
+                "Added census option `{}` to category #{category_id}",
+                row.label
+            ),
+        )
+        .target(
+            AuditTargetType::CensusCategory,
+            category_id.to_string(),
+            &row.label,
+        )
+        .details(serde_json::json!({
+            "category_id": category_id,
+            "option_id": row.id,
+            "role_id": role_id.map(|r| r.to_string()),
+        })),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -622,6 +867,27 @@ pub async fn update_census_option_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.census_option_updated",
+            format!("Updated census option #{option_id} (`{}`)", row.label),
+        )
+        .target(
+            AuditTargetType::CensusCategory,
+            row.category_id.to_string(),
+            &row.label,
+        )
+        .details(serde_json::json!({
+            "category_id": row.category_id,
+            "option_id": option_id,
+            "role_id": role_id.map(|r| r.to_string()),
+        })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -640,6 +906,23 @@ pub async fn delete_census_option_api(
             "Census option not found.",
         ));
     }
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.census_option_deleted",
+            format!("Deleted census option #{option_id}"),
+        )
+        .target(
+            AuditTargetType::CensusCategory,
+            option_id.to_string(),
+            format!("Option #{option_id}"),
+        )
+        .details(serde_json::json!({ "option_id": option_id })),
+    )
+    .await;
     Ok(Json(ActionResultResponse {
         ok: true,
         message: "Census option deleted.".into(),
@@ -703,6 +986,24 @@ pub async fn action_setup_census_panel(
             "Discord rejected posting to that channel. Check bot View/Send Messages permissions.",
         )
     })?;
+
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.census_panel_posted",
+            format!("Posted Onboarding Census panel in {channel_label}"),
+        )
+        .target(
+            AuditTargetType::Channel,
+            target_cid.to_string(),
+            &channel_label,
+        )
+        .details(serde_json::json!({ "channel_id": target_cid.to_string() })),
+    )
+    .await;
 
     info!(by = %staff.username, guild_id = gid, channel_id = target_cid, "Posted Onboarding Census panel via dashboard");
     Ok(Json(ActionResultResponse {
@@ -1030,6 +1331,19 @@ pub async fn claim_welcome_queue_item_api(
     let row = welcome_queue::claim_welcome_item(&state.pool, gid, target_uid, actor_uid, force)
         .await
         .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.welcome_queue_claimed",
+            format!("Claimed welcome queue member {target_uid}"),
+        )
+        .target_member(target_uid, format!("User {target_uid}"))
+        .details(serde_json::json!({ "force": force })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -1052,6 +1366,18 @@ pub async fn unclaim_welcome_queue_item_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.welcome_queue_unclaimed",
+            format!("Unclaimed welcome queue member {target_uid}"),
+        )
+        .target_member(target_uid, format!("User {target_uid}")),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -1068,6 +1394,18 @@ pub async fn engage_welcome_queue_item_api(
     let row = welcome_queue::mark_welcome_engaged(&state.pool, gid, target_uid, actor_uid)
         .await
         .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.welcome_queue_engaged",
+            format!("Marked welcome queue member {target_uid} as engaged"),
+        )
+        .target_member(target_uid, format!("User {target_uid}")),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -1083,6 +1421,18 @@ pub async fn revert_welcome_queue_item_api(
     let row = welcome_queue::revert_welcome_engaged(&state.pool, gid, target_uid)
         .await
         .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.welcome_queue_reverted",
+            format!("Reverted welcome queue engaged state for member {target_uid}"),
+        )
+        .target_member(target_uid, format!("User {target_uid}")),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -1115,6 +1465,19 @@ pub async fn escalate_welcome_queue_item_api(
         None,
         actor_uid.unwrap_or(0),
         payload.reason.trim(),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.welcome_queue_escalated",
+            format!("Escalated welcome queue member {target_uid}"),
+        )
+        .target_member(target_uid, format!("User {target_uid}"))
+        .details(serde_json::json!({ "reason": payload.reason.trim() })),
     )
     .await;
 
@@ -1164,6 +1527,22 @@ pub async fn resolve_welcome_escalation_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.welcome_queue_resolved",
+            format!(
+                "Resolved welcome queue escalation for member {target_uid} -> {}",
+                row.status
+            ),
+        )
+        .target_member(target_uid, format!("User {target_uid}"))
+        .details(serde_json::json!({ "next_status": row.status })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -1180,6 +1559,24 @@ pub async fn update_welcome_queue_note_api(
     let row = welcome_queue::update_welcome_notes(&state.pool, gid, target_uid, &payload.notes)
         .await
         .map_err(map_onboarding_err)?;
+    // Metadata only — never persist private welcome queue note text in admin_audit_logs.
+    let note_len = payload.notes.trim().chars().count();
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.welcome_queue_note_updated",
+            format!("Updated welcome queue note for member {target_uid}"),
+        )
+        .target_member(target_uid, format!("User {target_uid}"))
+        .details(serde_json::json!({
+            "has_note": note_len > 0,
+            "note_len": note_len,
+        })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -1307,6 +1704,27 @@ pub async fn update_checkin_settings_api(
     )
     .await
     .map_err(map_onboarding_err)?;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.checkin_settings_updated",
+            format!(
+                "Updated check-in & falling-off settings (checkins={}, falling_off={})",
+                updated.checkin_dms_enabled, updated.falling_off_enabled
+            ),
+        )
+        .target(AuditTargetType::Settings, "checkins", "Check-in Settings")
+        .details(serde_json::json!({
+            "checkin_dms_enabled": updated.checkin_dms_enabled,
+            "falling_off_enabled": updated.falling_off_enabled,
+            "falling_off_days": updated.falling_off_days,
+            "falling_off_channel_id": falling_off_channel_id.map(|c| c.to_string()),
+        })),
+    )
+    .await;
     Ok(Json(updated))
 }
 
@@ -1326,6 +1744,26 @@ pub async fn run_falling_off_sweep_api(
         .map_err(|msg| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg))?;
     let _ =
         db::jobs::record_run(&state.pool, gid, crate::bot::welcome_wagon::JOB_FALLING_OFF).await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Onboarding,
+            "onboarding.falling_off_run",
+            format!(
+                "Ran falling-off sweep (flagged={}, departed_cleaned={})",
+                result.flagged_count, result.departed_cleaned
+            ),
+        )
+        .target(AuditTargetType::Guild, gid.to_string(), "Falling-Off Sweep")
+        .details(serde_json::json!({
+            "flagged_count": result.flagged_count,
+            "departed_cleaned": result.departed_cleaned,
+            "posted_channel_id": result.posted_channel_id.map(|id| id.to_string()),
+        })),
+    )
+    .await;
     Ok(Json(FallingOffRunResponse {
         flagged_count: result.flagged_count,
         departed_cleaned: result.departed_cleaned,

@@ -6,8 +6,9 @@ use serenity::{
 use tracing::{error, info};
 
 use crate::bot::ui::{container, divider, safe_v2_text, section_thumb, text, v2_channel_message};
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::truncate_chars;
 use crate::state::AppState;
 
@@ -279,6 +280,18 @@ pub async fn graduate(
         "Graduated via /graduate command",
     )
     .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            member.guild_id.get(),
+            AuditCategory::Onboarding,
+            "onboarding.member_graduated",
+            format!("Graduated {} via /graduate", member.display_name()),
+        )
+        .target_member(member.user.id.get(), member.display_name()),
+    )
+    .await;
 
     info!(
         graduated = %member.display_name(),
@@ -475,6 +488,21 @@ pub async fn ungraduate(
         Some(ctx.channel_id().get()),
         ctx.author().id.get(),
         "Restored New In Town role via /ungraduate",
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            member.guild_id.get(),
+            AuditCategory::Onboarding,
+            "onboarding.member_ungraduated",
+            format!(
+                "Restored {} to New In Town via /ungraduate",
+                member.display_name()
+            ),
+        )
+        .target_member(member.user.id.get(), member.display_name()),
     )
     .await;
 

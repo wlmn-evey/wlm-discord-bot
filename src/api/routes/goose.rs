@@ -11,6 +11,7 @@ use tracing::info;
 use crate::api::auth::{AdminAuth, ApiError, StaffAuth};
 use crate::bot::goose::{force_end_rampage, force_spawn_rampage};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::goose::{
     GooseActionRow, GooseAmmoType, GooseArsenalRow, GooseChaosLevel, GooseError, GooseGazetteData,
     GoosePlayerStats, GooseRampageRow, GooseSettingsRow, UpdateGooseSettings,
@@ -18,6 +19,7 @@ use crate::db::goose::{
 use crate::serde_snowflake::{from_db_id, parse_snowflake};
 use crate::state::AppState;
 
+use super::audit_log::staff_audit_entry;
 use super::entities::{ResolvedEntities, resolve_guild_entities};
 use super::{AllowedChannelKinds, internal_db_error, validate_guild_channel_strict};
 
@@ -460,6 +462,25 @@ pub async fn update_goose_settings_api(
         &detail,
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Community,
+            "community.goose_settings_updated",
+            &detail,
+        )
+        .target(AuditTargetType::Settings, "goose", "Goose Event Settings")
+        .details(serde_json::json!({
+            "enabled": saved.enabled,
+            "channel_id": saved.channel_id.and_then(from_db_id).map(|n| n.get().to_string()),
+            "spawn_chance": saved.spawn_chance,
+            "base_duration_minutes": saved.base_duration_minutes,
+            "max_duration_minutes": saved.max_duration_minutes,
+        })),
+    )
+    .await;
 
     info!(guild_id = gid, by = %staff.username, "Updated Goose settings via dashboard");
     Ok(Json(saved))
@@ -545,6 +566,27 @@ pub async fn force_spawn_goose_api(
         &detail,
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Community,
+            "community.goose_force_spawned",
+            &detail,
+        )
+        .target(
+            AuditTargetType::Rampage,
+            rampage.id.to_string(),
+            &rampage.goose_name,
+        )
+        .details(serde_json::json!({
+            "rampage_id": rampage.id,
+            "goose_name": rampage.goose_name,
+            "channel_id": rampage.channel_id.and_then(from_db_id).map(|n| n.get().to_string()),
+        })),
+    )
+    .await;
 
     let mut user_ids = HashSet::new();
     collect_rampage_user_ids(&rampage, &mut user_ids);
@@ -605,6 +647,27 @@ pub async fn force_end_goose_api(
             .map(|n| n.get()),
         staff_uid,
         &detail,
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            gid,
+            AuditCategory::Community,
+            "community.goose_force_ended",
+            &detail,
+        )
+        .target(
+            AuditTargetType::Rampage,
+            gazette.rampage.id.to_string(),
+            &gazette.rampage.goose_name,
+        )
+        .details(serde_json::json!({
+            "rampage_id": gazette.rampage.id,
+            "goose_name": gazette.rampage.goose_name,
+            "post_gazette": post_gazette,
+        })),
     )
     .await;
 

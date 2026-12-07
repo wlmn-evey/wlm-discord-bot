@@ -6,8 +6,9 @@ use crate::bot::levels::format_with_commas;
 use crate::bot::moderation::{
     ModLogCard, invoker_display_name, send_mod_log_v2, send_tomato_gift_dm_v2,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::db::tomato::{
     ALL_TOMATO_ITEMS, CoinAdjustMode, ITEM_FRESH_BASIL, ITEM_TOMATO_UMBRELLA, InventoryAdjustMode,
     MAX_TOMATO_COINS, normalize_tomato_item_name,
@@ -240,6 +241,22 @@ pub async fn give_item(
         &log_detail,
     )
     .await;
+    let _ = db::admin_audit::record(
+        pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Community,
+            "community.tomato_adjusted",
+            format!(
+                "Adjusted Tomato Game asset for {}: {log_detail}",
+                member.display_name()
+            ),
+        )
+        .target_member(member.user.id.get(), member.display_name())
+        .details(serde_json::json!({ "op": "give", "reason": safe_reason })),
+    )
+    .await;
 
     let guild_name = ctx
         .cache()
@@ -413,6 +430,29 @@ pub async fn coins(
         &detail,
     )
     .await;
+    let _ = db::admin_audit::record(
+        pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Community,
+            "community.tomato_adjusted",
+            format!(
+                "Adjusted Tomato Coins for {}: {} -> {}",
+                member.display_name(),
+                adj.old_coins,
+                adj.new_coins
+            ),
+        )
+        .target_member(member.user.id.get(), member.display_name())
+        .details(serde_json::json!({
+            "op": "coins",
+            "old_coins": adj.old_coins,
+            "new_coins": adj.new_coins,
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let actor_name = invoker_display_name(ctx).await;
     let card = ModLogCard::new("🪙 Tomato Coins Adjusted", Color::GOLD)
@@ -510,6 +550,26 @@ pub async fn lootbox(
         Some(ctx.channel_id().get()),
         ctx.author().id.get(),
         &format!("lootboxes x{count} ({pulls_text}): {safe_reason}"),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Community,
+            "community.tomato_adjusted",
+            format!(
+                "Granted {count} bonus Tomato lootbox(es) to {}",
+                member.display_name()
+            ),
+        )
+        .target_member(member.user.id.get(), member.display_name())
+        .details(serde_json::json!({
+            "op": "lootbox",
+            "count": count,
+            "reason": safe_reason,
+        })),
     )
     .await;
 
@@ -665,6 +725,22 @@ pub async fn splat(
         Some(ctx.channel_id().get()),
         ctx.author().id.get(),
         &detail,
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Community,
+            "community.tomato_adjusted",
+            format!(
+                "Updated Tomato Splatted status for {}: {detail}",
+                member.display_name()
+            ),
+        )
+        .target_member(member.user.id.get(), member.display_name())
+        .details(serde_json::json!({ "op": "splat", "reason": safe_reason })),
     )
     .await;
 

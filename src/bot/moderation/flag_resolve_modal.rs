@@ -578,6 +578,27 @@ pub(super) async fn execute_resolve_flag_modal(
         &format!("Resolved {kind_lower} #{flag_id}: {formatted_note}"),
     )
     .await;
+    let mut audit = crate::bot::audit_entry_for_user(
+        &actor.user,
+        guild_id_raw,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.flag_resolved",
+        format!("Resolved {kind_lower} #{flag_id} ({outcome_label})"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        flag_id.to_string(),
+        format!("{kind} #{flag_id}"),
+    )
+    .details(serde_json::json!({
+        "flag_id": flag_id,
+        "kind": kind_lower,
+        "outcome": outcome_label,
+    }));
+    if let Some(uid) = target_uid {
+        audit = audit.target_user_ref(uid);
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
 
     crate::bot::flag_abuse::on_channel_flag_resolved(
         state,
