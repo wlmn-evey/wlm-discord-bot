@@ -384,6 +384,133 @@ describe('AuditLog page', () => {
     const guideText = JSON.stringify(guide);
     expect(guideText).not.toMatch(/[—–]/);
   });
+
+  it('displays GDPR-erased actors cleanly as anonymized staff instead of Automated / System', async () => {
+    const user = userEvent.setup();
+    const erasedEntry = {
+      id: 103,
+      guild_id: '111111111111111111',
+      actor_id: null,
+      actor_name: '[erased]',
+      actor_avatar_url: null,
+      category: 'roles',
+      action: 'roles.member_roles_updated',
+      target_type: 'member',
+      target_id: '555555555555555555',
+      target_user_id: '555555555555555555',
+      target_label: 'Jordan',
+      target_avatar_url: null,
+      summary: 'Updated member roles',
+      details: { added: ['Helper'] },
+      source: 'dashboard',
+      created_at: '2026-12-07T13:00:00Z',
+    };
+    fetchSpy.mockResolvedValueOnce(
+      makeResponse({
+        total_count: 1,
+        entries: [erasedEntry],
+      })
+    );
+
+    renderAuditLog();
+
+    await waitFor(() => {
+      expect(screen.getByText('Updated member roles')).toBeInTheDocument();
+    });
+
+    const ledgerList = screen.getByRole('list', { name: /Audit log rows/i });
+    expect(within(ledgerList).getByText('[erased]')).toBeInTheDocument();
+    expect(within(ledgerList).queryByRole('button', { name: '[erased]' })).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole('button', {
+        name: /View details for event #103: roles\.member_roles_updated/i,
+      })
+    );
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Anonymized (GDPR erased)')).toBeInTheDocument();
+    expect(within(dialog).queryByText('Automated / System')).not.toBeInTheDocument();
+  });
+
+  it('deep-links directly to an event via ?entry=<id> using GET /api/audit-log/{id}', async () => {
+    window.history.replaceState({}, '', '/g/111111111111111111/audit-log?entry=101');
+    fetchSpy.mockImplementation(async (path) => {
+      if (path === '/api/audit-log/101') {
+        return { entry: SAMPLE_ENTRIES[1] };
+      }
+      return makeResponse();
+    });
+
+    renderAuditLog();
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Event #101')).toBeInTheDocument();
+    expect(within(dialog).getByText('Executed verified GDPR erasure request #42')).toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/audit-log/101',
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+  });
+
+  it('reports clipboard error and avoids false-positive copied state when navigator.clipboard is unavailable', async () => {
+    const user = userEvent.setup();
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    });
+
+    try {
+      renderAuditLog();
+      await waitFor(() => {
+        expect(screen.getByText('Updated server settings (mod_log_channel_id)')).toBeInTheDocument();
+      });
+
+      await user.click(
+        screen.getByRole('button', {
+          name: /View details for event #102: config\.settings_updated/i,
+        })
+      );
+
+      const dialog = await screen.findByRole('dialog');
+      const copyIdBtn = within(dialog).getAllByRole('button', { name: 'Copy ID' })[0];
+      await user.click(copyIdBtn);
+      expect(within(dialog).queryByRole('button', { name: 'Copied ID' })).not.toBeInTheDocument();
+
+      await user.click(within(dialog).getByRole('button', { name: /Copy Event JSON/i }));
+      expect(
+        await screen.findByText(/Clipboard access is unavailable in this browser context/i)
+      ).toBeInTheDocument();
+      expect(within(dialog).queryByRole('button', { name: /Copied JSON/i })).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: originalClipboard,
+        configurable: true,
+      });
+    }
+  });
+
+  it('marks From (UTC) and To (UTC) inputs aria-invalid when start date is after end date', async () => {
+    const user = userEvent.setup();
+    renderAuditLog();
+
+    await waitFor(() => {
+      expect(screen.getByText('Updated server settings (mod_log_channel_id)')).toBeInTheDocument();
+    });
+
+    const fromInput = screen.getByLabelText('From (UTC)');
+    const toInput = screen.getByLabelText('To (UTC)');
+    expect(fromInput).toHaveAttribute('aria-invalid', 'false');
+    expect(toInput).toHaveAttribute('aria-invalid', 'false');
+
+    await user.type(fromInput, '2026-12-10');
+    await user.type(toInput, '2026-12-01');
+
+    expect(fromInput).toHaveAttribute('aria-invalid', 'true');
+    expect(toInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByText(/Start date must be on or before end date/i)).toBeInTheDocument();
+  });
 });
 
 describe('apiDownload returnMeta X-WLM-Truncated support', () => {

@@ -290,8 +290,11 @@ function CopyButton({ value, label, copiedLabel = 'Copied' }) {
 
   const handleCopy = async () => {
     if (!value) return;
+    if (!navigator.clipboard?.writeText) {
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText(String(value));
+      await navigator.clipboard.writeText(String(value));
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -343,7 +346,10 @@ function AuditDetailDrawer({
   const handleCopyEventJson = async () => {
     if (!entry) return;
     try {
-      await navigator.clipboard?.writeText(JSON.stringify(entry, null, 2));
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(JSON.stringify(entry, null, 2));
       setCopiedJson(true);
       toast.success(`Copied event #${entry.id} JSON to clipboard.`);
       window.setTimeout(() => setCopiedJson(false), 1800);
@@ -364,6 +370,7 @@ function AuditDetailDrawer({
   const actorHasSnowflake = entry ? isDiscordSnowflake(entry.actor_id) : false;
   const targetHasSnowflake = entry ? isDiscordSnowflake(entry.target_user_id) : false;
   const hasActorId = entry && entry.actor_id !== null && entry.actor_id !== undefined && String(entry.actor_id) !== '';
+  const isErasedActor = Boolean(entry && entry.actor_name === '[erased]');
 
   const panelMotionProps = isCalmMotion
     ? {
@@ -497,7 +504,7 @@ function AuditDetailDrawer({
                         alt={entry.actor_name || 'Actor avatar'}
                         className="h-10 w-10 rounded-full border border-line object-cover shrink-0"
                       />
-                    ) : entry.source === 'system' || !hasActorId ? (
+                    ) : !isErasedActor && (entry.source === 'system' || !hasActorId) ? (
                       <CpuChipIcon className="h-9 w-9 text-ink-muted shrink-0" aria-hidden="true" />
                     ) : (
                       <UserCircleIcon
@@ -510,7 +517,11 @@ function AuditDetailDrawer({
                         {entry.actor_name || (hasActorId ? `User ${entry.actor_id}` : 'System')}
                       </p>
                       <p className="font-mono text-xs text-ink-muted truncate">
-                        {hasActorId ? `ID ${entry.actor_id}` : 'Automated / System'}
+                        {isErasedActor
+                          ? 'Anonymized (GDPR erased)'
+                          : hasActorId
+                            ? `ID ${entry.actor_id}`
+                            : 'Automated / System'}
                       </p>
                     </div>
                   </div>
@@ -1367,6 +1378,7 @@ export default function AuditLog({ user = null, activeGuild = null }) {
                       id={`${fieldId}-from`}
                       type="date"
                       value={fromDate}
+                      aria-invalid={dateRangeInvalid}
                       onChange={(e) => {
                         setFromDate(e.target.value);
                         setOffset(0);
@@ -1385,6 +1397,7 @@ export default function AuditLog({ user = null, activeGuild = null }) {
                       id={`${fieldId}-to`}
                       type="date"
                       value={toDate}
+                      aria-invalid={dateRangeInvalid}
                       onChange={(e) => {
                         setToDate(e.target.value);
                         setOffset(0);
@@ -1656,6 +1669,7 @@ export default function AuditLog({ user = null, activeGuild = null }) {
                   const targetAvatar = safeHttpsUrl(entry.target_avatar_url);
                   const actorClickable = isDiscordSnowflake(entry.actor_id);
                   const targetClickable = isDiscordSnowflake(entry.target_user_id);
+                  const isErasedActor = entry.actor_name === '[erased]';
                   const isSelected = selectedEntry?.id === entry.id;
                   const targetTypeLabel = formatTargetType(entry.target_type);
 
@@ -1707,7 +1721,7 @@ export default function AuditLog({ user = null, activeGuild = null }) {
                               aria-hidden="true"
                               className="h-5 w-5 rounded-full border border-line object-cover shrink-0"
                             />
-                          ) : entry.source === 'system' || !entry.actor_id ? (
+                          ) : !isErasedActor && (entry.source === 'system' || !entry.actor_id) ? (
                             <CpuChipIcon
                               className="h-4 w-4 text-ink-muted shrink-0"
                               aria-hidden="true"
