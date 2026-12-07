@@ -21,11 +21,22 @@ const CHANNEL_KIND_FILTERS = [
   { id: 'forum', label: 'Forums' },
 ];
 
+const ROLE_KIND_BADGE = {
+  staff: 'bg-accent-soft text-accent-ink border-accent-border',
+  bot: 'bg-sky-bg text-sky-ink border-sky-border',
+  splatted: 'bg-clay-bg text-clay-ink border-clay-border',
+  onboarding: 'bg-sky-bg text-sky-ink border-sky-border',
+  reward: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+  booster: 'bg-sunbeam-bg text-sunbeam-ink border-ochre-border',
+  cosmetic: 'bg-sage-bg text-sage-ink border-sage-border',
+  everyone: 'bg-inset text-ink-muted border-line',
+};
+
 function accessCellVisual(cell, channelKind) {
   if (!cell) {
     return {
-      text: '—',
-      cls: 'bg-gray-900/50 text-gray-600 border-gray-800',
+      text: '-',
+      cls: 'bg-inset/60 text-ink-muted border-line',
       title: 'No access data',
     };
   }
@@ -33,14 +44,14 @@ function accessCellVisual(cell, channelKind) {
   if (cell.level === 'admin') {
     return {
       text: 'Admin',
-      cls: 'bg-purple-500/20 text-purple-200 border-purple-500/40 hover:bg-purple-500/30',
+      cls: 'bg-accent-soft text-accent-ink border-accent-border hover:bg-accent-soft-hover',
       title: 'Administrator bypass (full access)',
     };
   }
   if (cell.level === 'read_write') {
     return {
       text: channelKind === 'category' ? '✓ Access' : isVoiceLike ? '✓ Voice' : '✓ Chat',
-      cls: 'bg-emerald-500/15 text-emerald-200 border-emerald-500/35 hover:bg-emerald-500/25',
+      cls: 'bg-sage-bg text-sage-ink border-sage-border hover:opacity-90',
       title: isVoiceLike ? 'Can view, connect, and speak' : 'Can view and send messages',
     };
   }
@@ -48,7 +59,7 @@ function accessCellVisual(cell, channelKind) {
     const label = isVoiceLike ? (cell.can_connect ? '🎧 Listen' : '👁 View') : '👁 Read';
     return {
       text: label,
-      cls: 'bg-amber-500/15 text-amber-200 border-amber-500/35 hover:bg-amber-500/25',
+      cls: 'bg-ochre-bg text-ochre-ink border-ochre-border hover:opacity-90',
       title: isVoiceLike
         ? cell.can_connect
           ? 'Can connect and listen (cannot speak)'
@@ -58,7 +69,7 @@ function accessCellVisual(cell, channelKind) {
   }
   return {
     text: '✕ None',
-    cls: 'bg-gray-900/70 text-gray-500 border-gray-800 hover:bg-gray-800 hover:text-gray-300',
+    cls: 'bg-inset/75 text-ink-muted border-line hover:bg-hover hover:text-ink',
     title: 'Cannot view this channel',
   };
 }
@@ -128,7 +139,11 @@ export default function ChannelAccessMatrix({
     }
 
     const matchesChannel = (ch) => {
-      if (q && !ch.name.toLowerCase().includes(q) && !(ch.parent_name || '').toLowerCase().includes(q)) {
+      if (
+        q &&
+        !ch.name.toLowerCase().includes(q) &&
+        !(ch.parent_name || '').toLowerCase().includes(q)
+      ) {
         return false;
       }
       if (channelKindFilter === 'text' && !['text', 'news'].includes(ch.kind)) return false;
@@ -171,7 +186,10 @@ export default function ChannelAccessMatrix({
       if (ch.kind !== 'category') continue;
       const items = byParent.get(ch.id) || [];
       const catMatchesQuery = !q || ch.name.toLowerCase().includes(q);
-      if (items.length > 0 || (channelKindFilter === 'all' && !onlyOverwrites && !onlyRestricted && catMatchesQuery)) {
+      if (
+        items.length > 0 ||
+        (channelKindFilter === 'all' && !onlyOverwrites && !onlyRestricted && catMatchesQuery)
+      ) {
         sections.push({
           id: ch.id,
           category: ch,
@@ -195,32 +213,36 @@ export default function ChannelAccessMatrix({
   const focusedRole = focusedRoleId ? roles.find((r) => r.id === focusedRoleId) || null : null;
 
   return (
-    <div className="space-y-4">
-      {/* Filter & Search Bar */}
-      <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4 space-y-3">
+    <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+      {/* Filter & Search Toolbar */}
+      <div className="bg-inset/40 px-4 sm:px-5 py-4 space-y-3">
         <div className="flex flex-wrap items-center gap-3">
           <div className="relative flex-1 min-w-[220px]">
-            <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <MagnifyingGlassIcon
+              className="h-4 w-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              aria-label="Filter channels or categories"
               placeholder="Filter channels or categories..."
-              className="w-full pl-9 pr-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-sm text-white placeholder-gray-500 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent"
+              className="w-full pl-9 pr-3 py-2 rounded-lg bg-card border border-line-strong text-sm text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
             />
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <FunnelIcon className="h-4 w-4 text-gray-400 mr-0.5" aria-hidden="true" />
+            <FunnelIcon className="h-4 w-4 text-ink-muted mr-0.5" aria-hidden="true" />
             {CHANNEL_KIND_FILTERS.map((opt) => (
               <button
                 key={opt.id}
                 type="button"
                 onClick={() => setChannelKindFilter(opt.id)}
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                className={`wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                   channelKindFilter === opt.id
-                    ? 'bg-indigo-600/25 text-indigo-200 border-indigo-500/50'
-                    : 'bg-gray-900 text-gray-400 border-gray-700 hover:text-white'
+                    ? 'bg-accent-soft text-accent-ink border-accent-border'
+                    : 'bg-card text-ink-secondary border-line hover:bg-hover hover:text-ink'
                 }`}
               >
                 {opt.label}
@@ -229,18 +251,20 @@ export default function ChannelAccessMatrix({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-700/70">
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-line">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-xs text-gray-400 mr-1">Roles:</span>
+            <span className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted mr-1">
+              Roles
+            </span>
             {focusedRole ? (
-              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-indigo-600/20 border border-indigo-500/50 text-xs text-indigo-200">
+              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-accent-soft border border-accent-border text-xs text-accent-ink">
                 <span>
                   Focused on <strong>@{focusedRole.name}</strong> (+ @everyone)
                 </span>
                 <button
                   type="button"
                   onClick={onClearFocusedRole}
-                  className="underline hover:text-white font-semibold"
+                  className="underline hover:text-ink font-semibold"
                 >
                   Show all
                 </button>
@@ -251,10 +275,10 @@ export default function ChannelAccessMatrix({
                   key={opt.id}
                   type="button"
                   onClick={() => setRoleFilter(opt.id)}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition ${
+                  className={`wlm-pressable px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
                     roleFilter === opt.id
-                      ? 'bg-indigo-600/25 text-indigo-200 border-indigo-500/50'
-                      : 'bg-gray-900 text-gray-400 border-gray-700 hover:text-white'
+                      ? 'bg-accent-soft text-accent-ink border-accent-border'
+                      : 'bg-card text-ink-secondary border-line hover:bg-hover hover:text-ink'
                   }`}
                 >
                   {opt.label}
@@ -263,13 +287,13 @@ export default function ChannelAccessMatrix({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-4 text-xs text-gray-300">
+          <div className="flex flex-wrap items-center gap-4 text-xs text-ink-secondary">
             <label className="inline-flex items-center gap-2 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={onlyOverwrites}
                 onChange={(e) => setOnlyOverwrites(e.target.checked)}
-                className="rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500"
+                className="rounded border-line-strong bg-card accent-accent"
               />
               Explicit overwrites only
             </label>
@@ -278,7 +302,7 @@ export default function ChannelAccessMatrix({
                 type="checkbox"
                 checked={onlyRestricted}
                 onChange={(e) => setOnlyRestricted(e.target.checked)}
-                className="rounded border-gray-600 bg-gray-900 text-indigo-500 focus:ring-indigo-500"
+                className="rounded border-line-strong bg-card accent-accent"
               />
               Hidden / read-only channels
             </label>
@@ -286,255 +310,264 @@ export default function ChannelAccessMatrix({
         </div>
       </div>
 
-      {/* Legend */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-400 px-1">
+      {/* Legend Strip */}
+      <div className="bg-canvas/75 px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
         <div className="flex flex-wrap items-center gap-3">
           <span className="inline-flex items-center gap-1.5">
-            <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-200 border border-purple-500/40 font-medium">
+            <span className="px-1.5 py-0.5 rounded bg-accent-soft text-accent-ink border border-accent-border font-semibold text-[11px]">
               Admin
             </span>
             Full bypass
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-200 border border-emerald-500/35 font-medium">
+            <span className="px-1.5 py-0.5 rounded bg-sage-bg text-sage-ink border border-sage-border font-semibold text-[11px]">
               ✓ Chat
             </span>
             View &amp; send / speak
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-500/35 font-medium">
+            <span className="px-1.5 py-0.5 rounded bg-ochre-bg text-ochre-ink border border-ochre-border font-semibold text-[11px]">
               👁 Read
             </span>
             View only
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="px-1.5 py-0.5 rounded bg-gray-900 text-gray-500 border border-gray-800 font-medium">
+            <span className="px-1.5 py-0.5 rounded bg-inset text-ink-muted border border-line font-semibold text-[11px]">
               ✕ None
             </span>
             No access
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-indigo-400 inline-block" />
+            <span className="w-2 h-2 rounded-full bg-accent inline-block" />
             Explicit channel overwrite
           </span>
           {cellConflictMap.size > 0 && (
             <span className="inline-flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-red-400 inline-block" />
+              <span className="w-2 h-2 rounded-full bg-clay-fill inline-block" />
               Permission conflict
             </span>
           )}
         </div>
-        <span className="text-gray-400">
+        <span className="text-ink-muted">
           Click any cell to inspect or edit channel overwrites · Roles ordered highest → lowest
         </span>
       </div>
 
       {/* Matrix Table */}
       {groupedSections.length === 0 || visibleRoles.length === 0 ? (
-        <div className="bg-gray-800/70 border border-gray-700 rounded-xl p-10 text-center text-sm text-gray-400">
+        <div className="bg-card p-10 text-center text-sm text-ink-muted">
           No channels or roles match your current filter.
         </div>
       ) : (
-        <div className="bg-gray-900 border border-gray-700 rounded-xl overflow-hidden shadow-lg">
-          <div className="overflow-auto max-h-[68vh]">
-            <table className="w-full border-collapse text-left">
-              <thead>
-                <tr className="bg-gray-800/95 border-b border-gray-700">
-                  <th
-                    scope="col"
-                    className="sticky top-0 left-0 z-30 bg-gray-800 px-4 py-3 text-xs font-semibold uppercase tracking-wider text-gray-300 border-r border-gray-700 min-w-[230px]"
-                  >
-                    Channel / Category
-                  </th>
-                  {visibleRoles.map((role, idx) => {
-                    const hex = roleColorHex(role.color);
-                    const kindMeta = ROLE_KIND_META[role.role_kind] || ROLE_KIND_META.cosmetic;
-                    return (
-                      <th
-                        key={role.id}
-                        scope="col"
-                        className="sticky top-0 z-20 bg-gray-800/95 px-2.5 py-2.5 border-r border-gray-700/60 min-w-[118px] align-bottom"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onSelectRoleHeader?.(role.id)}
-                          title={`Priority #${role.position} · ${role.member_count} members · Click to focus`}
-                          className="w-full text-left group space-y-1"
-                        >
-                          <div className="flex items-center justify-between gap-1 text-[10px] text-gray-400">
-                            <span className="font-mono">
-                              {role.is_everyone ? 'Base' : `#${idx + 1} (p${role.position})`}
-                            </span>
-                            <span
-                              className={`px-1.5 py-0.2 rounded border text-[9px] font-semibold ${kindMeta.badgeClass}`}
-                            >
-                              {kindMeta.label}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/15"
-                              style={{ backgroundColor: hex || '#6b7280' }}
-                            />
-                            <span className="text-xs font-semibold text-white group-hover:text-indigo-300 truncate max-w-[115px]">
-                              {role.is_everyone ? '@everyone' : role.name}
-                            </span>
-                          </div>
-                        </button>
-                      </th>
-                    );
-                  })}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-800/80">
-                {groupedSections.map((section) => {
-                  const isCollapsed = collapsedCategories.has(section.id);
+        <div className="bg-card overflow-auto max-h-[68vh]">
+          <table className="w-full border-collapse text-left">
+            <thead>
+              <tr className="bg-inset border-b border-line">
+                <th
+                  scope="col"
+                  className="sticky top-0 left-0 z-30 bg-inset px-4 py-3 font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted border-r border-line min-w-[230px]"
+                >
+                  Channel / Category
+                </th>
+                {visibleRoles.map((role, idx) => {
+                  const hex = roleColorHex(role.color);
+                  const kindMeta = ROLE_KIND_META[role.role_kind] || ROLE_KIND_META.cosmetic;
+                  const kindBadge =
+                    ROLE_KIND_BADGE[role.role_kind] || ROLE_KIND_BADGE.cosmetic;
                   return (
-                    <React.Fragment key={section.id}>
-                      {/* Category Header Row */}
-                      <tr className="bg-gray-800/60 border-t border-gray-700/80">
-                        <td className="sticky left-0 z-10 bg-gray-800/95 px-3 py-2 border-r border-gray-700">
-                          <div className="flex items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => toggleCategory(section.id)}
-                              className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-gray-200 hover:text-white min-w-0"
-                            >
-                              {isCollapsed ? (
-                                <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-gray-400" />
-                              ) : (
-                                <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-gray-400" />
-                              )}
-                              <span className="truncate">{section.name}</span>
-                              <span className="text-[10px] font-normal text-gray-400">
-                                ({section.items.length})
-                              </span>
-                            </button>
-                          </div>
-                        </td>
-                        {visibleRoles.map((role) => {
-                          if (!section.category) {
-                            return (
-                              <td
-                                key={role.id}
-                                className="px-2 py-2 border-r border-gray-800/60 text-center text-[10px] text-gray-600"
-                              >
-                                —
-                              </td>
-                            );
-                          }
-                          const cell = section.category.access?.[role.id];
-                          const vis = accessCellVisual(cell, 'category');
+                    <th
+                      key={role.id}
+                      scope="col"
+                      className="sticky top-0 z-20 bg-inset px-2.5 py-2.5 border-r border-line min-w-[118px] align-bottom"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectRoleHeader?.(role.id)}
+                        title={`Priority #${role.position} · ${role.member_count} members · Click to focus`}
+                        className="w-full text-left group space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-1 text-[10px] text-ink-muted">
+                          <span className="font-mono tabular-nums">
+                            {role.is_everyone ? 'Base' : `#${idx + 1} (p${role.position})`}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border font-mono text-[9px] font-semibold leading-none ${kindBadge}`}
+                          >
+                            {kindMeta.label}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0 border border-line-strong"
+                            style={{ backgroundColor: hex || 'var(--ink-muted)' }}
+                          />
+                          <span className="text-xs font-semibold text-ink group-hover:text-accent-ink truncate max-w-[115px] transition-colors">
+                            {role.is_everyone ? '@everyone' : role.name}
+                          </span>
+                        </div>
+                      </button>
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {groupedSections.map((section) => {
+                const isCollapsed = collapsedCategories.has(section.id);
+                return (
+                  <React.Fragment key={section.id}>
+                    {/* Category Header Row */}
+                    <tr className="bg-inset/75 border-t border-line">
+                      <td className="sticky left-0 z-10 bg-inset px-3 py-2 border-r border-line">
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => toggleCategory(section.id)}
+                            className="flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase tracking-[0.06em] text-ink hover:text-accent-ink min-w-0 transition-colors"
+                          >
+                            {isCollapsed ? (
+                              <ChevronRightIcon
+                                className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <ChevronDownIcon
+                                className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="truncate">{section.name}</span>
+                            <span className="font-mono text-[10px] font-normal text-ink-muted tabular-nums">
+                              ({section.items.length})
+                            </span>
+                          </button>
+                        </div>
+                      </td>
+                      {visibleRoles.map((role) => {
+                        if (!section.category) {
                           return (
                             <td
                               key={role.id}
-                              className="px-1.5 py-1.5 border-r border-gray-800/60 text-center"
+                              className="px-2 py-2 border-r border-line text-center font-mono text-[10px] text-ink-muted"
                             >
-                              <button
-                                type="button"
-                                onClick={() => onSelectCell(section.category, role, cell)}
-                                title={`${section.category.name} (Category) · ${role.name}: ${vis.title}`}
-                                className={`relative w-full px-2 py-1 rounded-md border text-[11px] font-medium transition ${vis.cls}`}
-                              >
-                                {vis.text}
-                                {cell?.has_explicit_overwrite && (
-                                  <span
-                                    className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-indigo-400"
-                                    aria-label="Explicit overwrite"
-                                  />
-                                )}
-                              </button>
+                              -
                             </td>
                           );
-                        })}
-                      </tr>
+                        }
+                        const cell = section.category.access?.[role.id];
+                        const vis = accessCellVisual(cell, 'category');
+                        return (
+                          <td
+                            key={role.id}
+                            className="px-1.5 py-1.5 border-r border-line text-center"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onSelectCell(section.category, role, cell)}
+                              title={`${section.category.name} (Category) · ${role.name}: ${vis.title}`}
+                              className={`wlm-pressable relative w-full px-2 py-1 rounded-md border text-[11px] font-semibold transition-colors ${vis.cls}`}
+                            >
+                              {vis.text}
+                              {cell?.has_explicit_overwrite && (
+                                <span
+                                  className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-accent"
+                                  aria-label="Explicit overwrite"
+                                />
+                              )}
+                            </button>
+                          </td>
+                        );
+                      })}
+                    </tr>
 
-                      {/* Child Channel Rows */}
-                      {!isCollapsed &&
-                        section.items.map((ch) => (
-                          <tr key={ch.id} className="hover:bg-gray-800/35 transition-colors">
-                            <td className="sticky left-0 z-10 bg-gray-900 px-4 py-2 border-r border-gray-700/80">
-                              <div className="flex items-center justify-between gap-2 min-w-0">
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <span className="text-gray-400 text-xs shrink-0">
-                                    {channelKindIcon(ch.kind)}
-                                  </span>
-                                  <span className="text-xs font-medium text-gray-100 truncate">
-                                    {ch.name}
-                                  </span>
-                                </div>
-                                <div className="flex items-center gap-1 shrink-0">
-                                  {ch.synced_with_parent === false && (
-                                    <span
-                                      title="Channel permissions differ from its parent category"
-                                      className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30"
-                                    >
-                                      Custom
-                                    </span>
-                                  )}
-                                  {!ch.bot_can_manage && (
-                                    <span
-                                      title="Bot lacks Manage Roles in this channel (view-only)"
-                                      className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-400 border border-gray-700"
-                                    >
-                                      RO
-                                    </span>
-                                  )}
-                                </div>
+                    {/* Child Channel Rows */}
+                    {!isCollapsed &&
+                      section.items.map((ch) => (
+                        <tr
+                          key={ch.id}
+                          className="bg-card hover:bg-hover/45 transition-colors"
+                        >
+                          <td className="sticky left-0 z-10 bg-card px-4 py-2 border-r border-line">
+                            <div className="flex items-center justify-between gap-2 min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-ink-muted text-xs shrink-0">
+                                  {channelKindIcon(ch.kind)}
+                                </span>
+                                <span className="text-xs font-medium text-ink truncate">
+                                  {ch.name}
+                                </span>
                               </div>
-                            </td>
-                            {visibleRoles.map((role) => {
-                              const cell = ch.access?.[role.id];
-                              const vis = accessCellVisual(cell, ch.kind);
-                              const cellConflict = cellConflictMap.get(`${ch.id}:${role.id}`);
-                              return (
-                                <td
-                                  key={role.id}
-                                  className="px-1.5 py-1.5 border-r border-gray-800/60 text-center"
-                                >
-                                  <button
-                                    type="button"
-                                    onClick={() => onSelectCell(ch, role, cell)}
-                                    title={`#${ch.name} · ${role.name}: ${vis.title}${
-                                      cell?.has_explicit_overwrite ? ' (explicit overwrite)' : ''
-                                    }${cellConflict ? ` · ⚠ ${cellConflict.title}` : ''}`}
-                                    className={`relative w-full px-2 py-1 rounded-md border text-[11px] font-medium transition ${vis.cls} ${
-                                      cellConflict?.severity === 'error'
-                                        ? 'ring-1 ring-red-400/70'
-                                        : cellConflict
-                                        ? 'ring-1 ring-amber-400/60'
-                                        : ''
-                                    }`}
+                              <div className="flex items-center gap-1 shrink-0">
+                                {ch.synced_with_parent === false && (
+                                  <span
+                                    title="Channel permissions differ from its parent category"
+                                    className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-ochre-bg text-ochre-ink border border-ochre-border font-semibold"
                                   >
-                                    {vis.text}
-                                    {cellConflict && (
-                                      <span
-                                        className={`absolute top-1 left-1 w-1.5 h-1.5 rounded-full ${
-                                          cellConflict.severity === 'error'
-                                            ? 'bg-red-400'
-                                            : 'bg-amber-400'
-                                        }`}
-                                        aria-label="Permission conflict"
-                                      />
-                                    )}
-                                    {cell?.has_explicit_overwrite && (
-                                      <span
-                                        className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-indigo-400"
-                                        aria-label="Explicit overwrite"
-                                      />
-                                    )}
-                                  </button>
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        ))}
-                    </React.Fragment>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                                    Custom
+                                  </span>
+                                )}
+                                {!ch.bot_can_manage && (
+                                  <span
+                                    title="Bot lacks Manage Roles in this channel (view-only)"
+                                    className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-inset text-ink-muted border border-line font-semibold"
+                                  >
+                                    RO
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          {visibleRoles.map((role) => {
+                            const cell = ch.access?.[role.id];
+                            const vis = accessCellVisual(cell, ch.kind);
+                            const cellConflict = cellConflictMap.get(`${ch.id}:${role.id}`);
+                            return (
+                              <td
+                                key={role.id}
+                                className="px-1.5 py-1.5 border-r border-line text-center"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectCell(ch, role, cell)}
+                                  title={`#${ch.name} · ${role.name}: ${vis.title}${
+                                    cell?.has_explicit_overwrite ? ' (explicit overwrite)' : ''
+                                  }${cellConflict ? ` · ⚠ ${cellConflict.title}` : ''}`}
+                                  className={`wlm-pressable relative w-full px-2 py-1 rounded-md border text-[11px] font-semibold transition-colors ${vis.cls} ${
+                                    cellConflict?.severity === 'error'
+                                      ? 'ring-1 ring-clay-fill'
+                                      : cellConflict
+                                        ? 'ring-1 ring-ochre-fill'
+                                        : ''
+                                  }`}
+                                >
+                                  {vis.text}
+                                  {cellConflict && (
+                                    <span
+                                      className={`absolute top-1 left-1 w-1.5 h-1.5 rounded-full ${
+                                        cellConflict.severity === 'error'
+                                          ? 'bg-clay-fill'
+                                          : 'bg-ochre-fill'
+                                      }`}
+                                      aria-label="Permission conflict"
+                                    />
+                                  )}
+                                  {cell?.has_explicit_overwrite && (
+                                    <span
+                                      className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-accent"
+                                      aria-label="Explicit overwrite"
+                                    />
+                                  )}
+                                </button>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       )}
     </div>

@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   ArrowLeftIcon,
+  ArrowPathIcon,
   ArrowRightIcon,
+  ArrowUturnLeftIcon,
   CheckCircleIcon,
+  CheckIcon,
   ExclamationTriangleIcon,
   ListBulletIcon,
   Squares2X2Icon,
@@ -14,7 +17,9 @@ import { useGuilds } from '../context/GuildContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { usePreferences } from '../context/PreferencesContext';
 import { useToast } from '../context/ToastContext';
+import { handleRovingKeyDown } from '../utils/a11y';
 import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import BotIdentityCard from '../components/setup/BotIdentityCard';
 import DiscordPreviewCard from '../components/setup/DiscordPreviewCard';
 import AdminOpsPanel from '../components/setup/AdminOpsPanel';
@@ -71,8 +76,10 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   const [searchParams] = useSearchParams();
 
   const [config, setConfig] = useState(null);
+  const configRef = useRef(null);
   const [form, setForm] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
@@ -84,6 +91,9 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
   const [sampleNick, setSampleNick] = useState('Alex (she/her)');
   const [botNamePreview, setBotNamePreview] = useState('');
   const configGuard = useAbortableRequest();
+  const tabPrefix = useId();
+  const tabRefs = useRef([]);
+  const stepIds = useMemo(() => SETUP_STEPS.map((s) => s.id), []);
 
   useEffect(() => {
     if (urlStep && SETUP_STEPS.some((s) => s.id === urlStep)) {
@@ -91,28 +101,47 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     }
   }, [urlStep]);
 
-  const loadConfig = useCallback(async () => {
-    const { signal, isCurrent } = configGuard.begin();
-    try {
-      setLoading(true);
-      setError(null);
-      const data = await apiFetch('/api/config', { signal });
-      if (!isCurrent()) return;
-      setConfig(data);
-      setForm(formFromConfig(data));
-    } catch (err) {
-      if (isAbortError(err) || !isCurrent()) return;
-      setError(err.message);
-    } finally {
-      if (isCurrent()) setLoading(false);
-    }
-  }, [configGuard]);
+  const loadConfig = useCallback(
+    async ({ silent = false } = {}) => {
+      const { signal, isCurrent } = configGuard.begin();
+      const hasConfig = Boolean(configRef.current);
+      try {
+        if (silent && hasConfig) setRefreshing(true);
+        else {
+          setLoading(true);
+          setError(null);
+        }
+        const data = await apiFetch('/api/config', { signal });
+        if (!isCurrent()) return;
+        configRef.current = data;
+        setConfig(data);
+        setForm(formFromConfig(data));
+        setError(null);
+      } catch (err) {
+        if (isAbortError(err) || !isCurrent()) return;
+        if (silent && hasConfig) {
+          toast.error(err.message || 'Could not refresh server settings.');
+        } else {
+          setError(err.message);
+        }
+      } finally {
+        if (isCurrent()) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [configGuard, toast]
+  );
 
   useEffect(() => {
     loadConfig();
   }, [loadConfig]);
 
-  const initialFormJson = useMemo(() => (config ? JSON.stringify(formFromConfig(config)) : ''), [config]);
+  const initialFormJson = useMemo(
+    () => (config ? JSON.stringify(formFromConfig(config)) : ''),
+    [config]
+  );
   const isDirty = Boolean(form && initialFormJson && JSON.stringify(form) !== initialFormJson);
 
   useEffect(() => {
@@ -134,14 +163,30 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     setForm((prev) => ({ ...prev, [key]: value }));
   };
 
-  const handleReset = () => {
+  const handleReset = useCallback(() => {
     if (config) {
       setForm(formFromConfig(config));
       toast.info('Reverted unsaved changes.');
     }
-  };
+  }, [config, toast]);
 
-  const handleSave = async () => {
+  const handleRefresh = useCallback(async () => {
+    try {
+      setRefreshing(true);
+      if (isDirty) {
+        await guildMeta.refreshMetadata?.();
+        toast.info('Refreshed live Discord channels and roles. Unsaved edits were kept.');
+      } else {
+        await Promise.all([loadConfig({ silent: true }), guildMeta.refreshMetadata?.()]);
+      }
+    } catch (err) {
+      toast.error(err?.message || 'Could not refresh server settings.');
+    } finally {
+      setRefreshing(false);
+    }
+  }, [isDirty, guildMeta, loadConfig, toast]);
+
+  const handleSave = useCallback(async () => {
     if (!form) return;
     const thresholdNum = Number(form.welcome_graduation_threshold);
     if (!Number.isInteger(thresholdNum) || thresholdNum < 1 || thresholdNum > 10000) {
@@ -188,6 +233,7 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
+      configRef.current = updated;
       setConfig(updated);
       setForm(formFromConfig(updated));
       refreshGuilds();
@@ -197,10 +243,85 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     } finally {
       setSaving(false);
     }
-  };
+  }, [form, refreshGuilds, toast]);
 
   const stepIndex = SETUP_STEPS.findIndex((s) => s.id === activeStepId);
   const currentStep = SETUP_STEPS[stepIndex] || SETUP_STEPS[0];
+
+  const stepStates = useMemo(() => {
+    if (!form) return [];
+    return SETUP_STEPS.map((step) => ({
+      step,
+      readiness: evaluateStepReadiness(step.id, form, config, guildMeta),
+    }));
+  }, [form, config, guildMeta]);
+
+  const setupStats = useMemo(() => {
+    let readyCount = 0;
+    let attentionCount = 0;
+    let optionalCount = 0;
+    let firstAttentionStepId = null;
+    for (const item of stepStates) {
+      if (item.readiness.status === 'ready') readyCount += 1;
+      else if (item.readiness.status === 'attention') {
+        attentionCount += 1;
+        if (!firstAttentionStepId) firstAttentionStepId = item.step.id;
+      } else {
+        optionalCount += 1;
+      }
+    }
+    return { readyCount, attentionCount, optionalCount, firstAttentionStepId };
+  }, [stepStates]);
+
+  const currentReadiness =
+    stepStates.find((item) => item.step.id === currentStep.id)?.readiness || null;
+
+  const ribbonMetrics = useMemo(() => {
+    if (!form) {
+      return [
+        {
+          id: 'bot',
+          label: 'Discord',
+          value: guildMeta.botConnected ? 'Connected' : 'Offline',
+          tone: guildMeta.botConnected ? 'success' : 'danger',
+        },
+      ];
+    }
+    const items = [
+      {
+        id: 'progress',
+        label: 'Steps Ready',
+        value: `${setupStats.readyCount}/${SETUP_STEPS.length}`,
+        tone:
+          setupStats.attentionCount > 0
+            ? 'warning'
+            : setupStats.readyCount === SETUP_STEPS.length
+              ? 'success'
+              : 'accent',
+      },
+      {
+        id: 'changes',
+        label: 'Status',
+        value: isDirty ? 'Unsaved' : 'Saved',
+        tone: isDirty ? 'warning' : 'success',
+      },
+      {
+        id: 'bot',
+        label: 'Discord',
+        value: guildMeta.botConnected ? 'Connected' : 'Offline',
+        tone: guildMeta.botConnected ? 'success' : 'danger',
+      },
+    ];
+    if (setupStats.attentionCount > 0) {
+      items.splice(1, 0, {
+        id: 'attention',
+        label: 'Attention',
+        value: String(setupStats.attentionCount),
+        tone: 'warning',
+      });
+    }
+    return items;
+  }, [form, setupStats, isDirty, guildMeta.botConnected]);
 
   const renderStepBody = (stepId) => {
     const focus = () => setActiveStepId(stepId);
@@ -245,73 +366,71 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
     );
   };
 
-  const handleSelectStep = (stepId) => {
-    setActiveStepId(stepId);
-    if (showAllSettings) {
-      window.setTimeout(() => {
-        document.getElementById(`setup-step-${stepId}`)?.scrollIntoView({
-          behavior: isCalmMotion ? 'auto' : 'smooth',
-          block: 'start',
-        });
-      }, 30);
-    }
-  };
-
-  if (loading && !form) {
-    return (
-      <div className="p-6 text-sm text-gray-400">Loading your server setup configurator...</div>
-    );
-  }
-
-  if (error && !form) {
-    return (
-      <div className="p-6">
-        <div
-          role="alert"
-          className="rounded-xl bg-clay-bg border border-clay-border p-5 text-sm text-clay-ink max-w-xl flex flex-wrap items-center justify-between gap-3"
-        >
-          <span>Couldn&apos;t load server settings: {error}</span>
-          <button
-            type="button"
-            onClick={loadConfig}
-            className="wlm-pressable px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
-          >
-            Try Again
-          </button>
-        </div>
-      </div>
-    );
-  }
+  const handleSelectStep = useCallback(
+    (stepId) => {
+      setActiveStepId(stepId);
+      if (showAllSettings) {
+        window.setTimeout(() => {
+          document.getElementById(`setup-step-${stepId}`)?.scrollIntoView({
+            behavior: isCalmMotion ? 'auto' : 'smooth',
+            block: 'start',
+          });
+        }, 30);
+      }
+    },
+    [showAllSettings, isCalmMotion]
+  );
 
   return (
     <PageGuideLayout
       pageKey="configuration"
-      title="Setup & Settings Configurator"
-      subtitle={
-        config?.updated_at
-          ? 'Step through each feature with live Discord previews and permission checks.'
-          : 'Walk through each step below to get your bot configured safely.'
-      }
       rightPaneTitle="Live Setup Guide & Discord Preview"
-      actions={
-        <button
-          type="button"
-          onClick={() => setShowAllSettings((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 transition"
-        >
-          {showAllSettings ? (
-            <>
-              <Squares2X2Icon className="h-4 w-4" />
-              Guided Wizard View
-            </>
-          ) : (
-            <>
-              <ListBulletIcon className="h-4 w-4" />
-              Show All Settings
-            </>
-          )}
-        </button>
-      }
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Setup & Settings"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              {form && (
+                <>
+                  <button
+                    type="button"
+                    disabled={!isDirty || saving}
+                    onClick={handleReset}
+                    className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-45"
+                  >
+                    <ArrowUturnLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isDirty || saving}
+                    onClick={handleSave}
+                    className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-45"
+                  >
+                    <CheckIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                    {saving ? 'Saving...' : 'Save Changes'}
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                disabled={loading || refreshing}
+                onClick={handleRefresh}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+              {guideButton}
+            </div>
+          }
+        />
+      )}
       customRightPane={
         form ? (
           <DiscordPreviewCard
@@ -324,188 +443,437 @@ function Configuration({ user, onDirtyChange, onBeforeNavigate }) {
         ) : null
       }
     >
-      <div className="space-y-6">
-        {/* Per-Server Bot Identity (Immediate Discord Nickname Control) */}
-        <BotIdentityCard
-          config={config}
-          onDraftChange={setBotNamePreview}
-          onUpdated={(res) => {
-            setConfig((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    bot_nickname: res.bot_nickname,
-                    bot_display_name: res.bot_display_name,
-                    bot_global_name: res.bot_global_name,
-                  }
-                : prev
-            );
-            refreshGuilds();
-          }}
-        />
+      {loading && !form ? (
+        <div className="wlm-ledger rounded-xl p-10 text-center text-sm text-ink-muted">
+          Loading your server setup configurator...
+        </div>
+      ) : error && !form ? (
+        <div
+          role="alert"
+          className="rounded-xl bg-clay-bg border border-clay-border p-5 text-sm text-clay-ink max-w-xl flex flex-wrap items-center justify-between gap-3"
+        >
+          <span>Couldn&apos;t load server settings: {error}</span>
+          <button
+            type="button"
+            onClick={() => loadConfig()}
+            className="wlm-pressable px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill hover:opacity-90 text-on-accent"
+          >
+            Try Again
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-5">
+          <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+            {/* Asymmetric Synthesis Dispatch Header */}
+            <section
+              aria-label="Configuration setup summary"
+              className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card"
+            >
+              <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-3">
+                <div>
+                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
+                    STAFF OPERATIONS / SERVER CONFIGURATION
+                  </p>
+                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                    Setup &amp; Settings Configurator
+                  </h1>
+                  <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
+                    {config?.updated_at
+                      ? 'Step through each feature with live Discord previews and permission checks.'
+                      : 'Walk through each step below to get your bot configured safely.'}
+                  </p>
+                </div>
 
-        {/* Step Progress Strip */}
-        <div className="bg-gray-800 border border-gray-700 rounded-xl p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-400">
-            <span>
-              {showAllSettings
-                ? 'Showing all 6 setup sections (click any card to update the live Discord preview)'
-                : `Step ${currentStep.number} of ${SETUP_STEPS.length}: ${currentStep.title}`}
-            </span>
-            {config?.updated_at && (
-              <span>
-                Last saved <TimeDisplay value={config.updated_at} />
-              </span>
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllSettings((v) => !v)}
+                    className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line"
+                  >
+                    {showAllSettings ? (
+                      <>
+                        <Squares2X2Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                        Guided Wizard View
+                      </>
+                    ) : (
+                      <>
+                        <ListBulletIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                        Show All Settings
+                      </>
+                    )}
+                  </button>
+                  {config?.updated_at && (
+                    <span className="text-xs text-ink-muted">
+                      Last saved <TimeDisplay value={config.updated_at} />
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSelectStep(setupStats.firstAttentionStepId || SETUP_STEPS[0].id)
+                  }
+                  className="text-left px-4 py-4 hover:bg-hover/70 transition-colors flex flex-col justify-between gap-1.5"
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Steps Ready
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                    {setupStats.readyCount}/{SETUP_STEPS.length}
+                  </span>
+                  <span
+                    className={`text-xs font-medium ${
+                      setupStats.attentionCount > 0 ? 'text-ochre-ink' : 'text-sage-ink'
+                    }`}
+                  >
+                    {setupStats.attentionCount > 0
+                      ? `${setupStats.attentionCount} need review`
+                      : setupStats.optionalCount > 0
+                        ? `${setupStats.optionalCount} optional`
+                        : 'All configured'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleSelectStep(setupStats.firstAttentionStepId || activeStepId)
+                  }
+                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                    setupStats.attentionCount > 0
+                      ? 'bg-ochre-bg/55 hover:bg-ochre-bg/80'
+                      : 'hover:bg-hover/70'
+                  }`}
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Setup Checks
+                  </span>
+                  <span
+                    className={`font-mono text-2xl font-bold tabular-nums ${
+                      setupStats.attentionCount > 0 ? 'text-ochre-ink' : 'text-sage-ink'
+                    }`}
+                  >
+                    {setupStats.attentionCount === 0 ? 'Clear' : setupStats.attentionCount}
+                  </span>
+                  <span className="text-xs font-medium text-ink-secondary">
+                    {setupStats.attentionCount > 0 ? 'Jump to issue' : 'Permissions healthy'}
+                  </span>
+                </button>
+
+                <div
+                  className={`px-4 py-4 flex flex-col justify-between gap-1.5 ${
+                    isDirty ? 'bg-ochre-bg/45' : ''
+                  }`}
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Config State
+                  </span>
+                  <span
+                    className={`font-mono text-2xl font-bold ${
+                      isDirty ? 'text-ochre-ink' : 'text-ink'
+                    }`}
+                  >
+                    {isDirty ? 'Unsaved' : 'Saved'}
+                  </span>
+                  <span
+                    className={`text-xs font-medium ${
+                      isDirty ? 'text-ochre-ink' : 'text-sage-ink'
+                    }`}
+                  >
+                    {isDirty
+                      ? 'Save to apply live'
+                      : config?.updated_at
+                        ? 'Synced with Discord'
+                        : 'Server defaults'}
+                  </span>
+                </div>
+
+                <div className="px-4 py-4 flex flex-col justify-between gap-1.5">
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Discord Link
+                  </span>
+                  <span
+                    className={`font-mono text-2xl font-bold ${
+                      guildMeta.botConnected ? 'text-sage-ink' : 'text-clay-ink'
+                    }`}
+                  >
+                    {guildMeta.botConnected ? 'Online' : 'Offline'}
+                  </span>
+                  <span className="text-xs text-ink-muted tabular-nums">
+                    {guildMeta.botConnected
+                      ? `${guildMeta.textChannels.length} ch · ${guildMeta.roles.length} roles`
+                      : 'Waiting for gateway'}
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            {/* Per-Server Bot Identity (Immediate Discord Nickname Control) */}
+            <BotIdentityCard
+              embedded
+              config={config}
+              onDraftChange={setBotNamePreview}
+              onUpdated={(res) => {
+                setConfig((prev) => {
+                  const next = prev
+                    ? {
+                        ...prev,
+                        bot_nickname: res.bot_nickname,
+                        bot_display_name: res.bot_display_name,
+                        bot_global_name: res.bot_global_name,
+                      }
+                    : prev;
+                  configRef.current = next;
+                  return next;
+                });
+                refreshGuilds();
+              }}
+            />
+
+            {/* Architectural Hairline Step/Tab Strip */}
+            <div className="bg-card">
+              <div
+                className="px-4 sm:px-5 flex items-center gap-1 overflow-x-auto wlm-no-scrollbar"
+                role="tablist"
+                aria-label="Setup configuration steps"
+              >
+                {stepStates.map(({ step, readiness }, idx) => {
+                  const active = activeStepId === step.id;
+                  return (
+                    <button
+                      key={step.id}
+                      id={`${tabPrefix}-tab-${step.id}`}
+                      ref={(el) => {
+                        tabRefs.current[idx] = el;
+                      }}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      aria-current={active ? 'step' : undefined}
+                      aria-controls={
+                        showAllSettings ? `setup-step-${step.id}` : `${tabPrefix}-panel-${step.id}`
+                      }
+                      tabIndex={active ? 0 : -1}
+                      onKeyDown={(e) =>
+                        handleRovingKeyDown(e, stepIds, idx, handleSelectStep, tabRefs)
+                      }
+                      onClick={() => handleSelectStep(step.id)}
+                      className={`inline-flex items-center gap-2 px-3 py-3 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
+                        active
+                          ? 'border-accent text-accent-ink'
+                          : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
+                      }`}
+                    >
+                      <span className="font-mono text-[11px] tabular-nums opacity-75">
+                        0{step.number}
+                      </span>
+                      <span>{step.shortTitle}</span>
+                      {readiness.status === 'ready' ? (
+                        <CheckCircleIcon
+                          className="h-3.5 w-3.5 text-sage-ink shrink-0"
+                          aria-label={`${step.shortTitle}: ${readiness.label}`}
+                        />
+                      ) : readiness.status === 'attention' ? (
+                        <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded bg-ochre-bg text-ochre-ink border border-ochre-border">
+                          <ExclamationTriangleIcon className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          FIX
+                        </span>
+                      ) : (
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-inset text-ink-muted">
+                          OPT
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {!showAllSettings && (
+                <div aria-hidden="true" className="h-[2px] w-full bg-line/60 overflow-hidden">
+                  <div
+                    className={`h-full bg-accent ${
+                      isCalmMotion ? '' : 'transition-all duration-300'
+                    }`}
+                    style={{ width: `${((stepIndex + 1) / SETUP_STEPS.length) * 100}%` }}
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Either single guided step panel OR all 6 steps separated by hairlines */}
+            {showAllSettings ? (
+              <div className="divide-y divide-line bg-card">
+                <div className="px-5 sm:px-6 py-2.5 bg-inset/35 text-xs text-ink-muted flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Showing all {SETUP_STEPS.length} setup sections. Click any section to update the
+                    live Discord preview.
+                  </span>
+                  <span className="font-mono text-[11px] text-accent-ink">
+                    Previewing Step {currentStep.number}: {currentStep.shortTitle}
+                  </span>
+                </div>
+                {stepStates.map(({ step, readiness }) => {
+                  const active = activeStepId === step.id;
+                  return (
+                    <section
+                      id={`setup-step-${step.id}`}
+                      key={step.id}
+                      onClick={() => setActiveStepId(step.id)}
+                      onFocus={() => setActiveStepId(step.id)}
+                      className={`scroll-mt-20 px-5 sm:px-6 py-6 transition-colors ${
+                        active ? 'bg-card' : 'bg-card hover:bg-inset/15'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3 mb-5 pb-4 border-b border-line">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
+                              Step 0{step.number} of 0{SETUP_STEPS.length}
+                            </p>
+                            {active && (
+                              <span className="font-mono text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-accent-soft text-accent-ink border border-accent-border">
+                                Active Preview
+                              </span>
+                            )}
+                          </div>
+                          <h2 className="font-display text-lg font-bold text-ink mt-0.5">
+                            {step.title}
+                          </h2>
+                          <p className="text-xs text-ink-secondary mt-0.5">{step.subtitle}</p>
+                        </div>
+                        <span
+                          className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-mono text-[11px] font-semibold border ${
+                            readiness.status === 'ready'
+                              ? 'bg-sage-bg text-sage-ink border-sage-border'
+                              : readiness.status === 'attention'
+                                ? 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                                : 'bg-inset text-ink-secondary border-line'
+                          }`}
+                        >
+                          {readiness.label}
+                        </span>
+                      </div>
+                      {renderStepBody(step.id)}
+                    </section>
+                  );
+                })}
+              </div>
+            ) : (
+              <div
+                id={`${tabPrefix}-panel-${currentStep.id}`}
+                role="tabpanel"
+                aria-labelledby={`${tabPrefix}-tab-${currentStep.id}`}
+                className="divide-y divide-line bg-card"
+              >
+                <div className="px-5 sm:px-6 py-4 bg-inset/30 flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
+                      Step 0{currentStep.number} of 0{SETUP_STEPS.length}
+                    </p>
+                    <h2 className="font-display text-xl font-bold text-ink mt-0.5">
+                      {currentStep.title}
+                    </h2>
+                    <p className="text-sm text-ink-secondary mt-1">{currentStep.subtitle}</p>
+                  </div>
+                  {currentReadiness && (
+                    <span
+                      className={`shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-mono text-[11px] font-semibold border ${
+                        currentReadiness.status === 'ready'
+                          ? 'bg-sage-bg text-sage-ink border-sage-border'
+                          : currentReadiness.status === 'attention'
+                            ? 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                            : 'bg-inset text-ink-secondary border-line'
+                      }`}
+                    >
+                      {currentReadiness.status === 'ready' ? (
+                        <CheckCircleIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : currentReadiness.status === 'attention' ? (
+                        <ExclamationTriangleIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : null}
+                      {currentReadiness.label}
+                    </span>
+                  )}
+                </div>
+
+                <div className="px-5 sm:px-6 py-5 bg-card">{renderStepBody(currentStep.id)}</div>
+
+                <div className="px-5 sm:px-6 py-3.5 bg-inset/30 flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    disabled={stepIndex <= 0}
+                    onClick={() => setActiveStepId(SETUP_STEPS[stepIndex - 1].id)}
+                    className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-40"
+                  >
+                    <ArrowLeftIcon className="h-4 w-4" aria-hidden="true" />
+                    Back
+                  </button>
+                  <div className="flex items-center gap-2">
+                    {stepIndex < SETUP_STEPS.length - 1 ? (
+                      <button
+                        type="button"
+                        onClick={() => setActiveStepId(SETUP_STEPS[stepIndex + 1].id)}
+                        className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent"
+                      >
+                        Next: {SETUP_STEPS[stepIndex + 1].shortTitle}
+                        <ArrowRightIcon className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!isDirty || saving}
+                        onClick={handleSave}
+                        className="wlm-pressable px-4 py-2 rounded-lg text-sm font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-40"
+                      >
+                        {saving ? 'Saving...' : isDirty ? 'Save All Settings' : 'All Changes Saved'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
             )}
           </div>
 
-          {!showAllSettings && (
-            <div className="h-1.5 rounded-full bg-gray-900 overflow-hidden">
-              <div
-                className="h-full bg-indigo-500 transition-all duration-300"
-                style={{ width: `${((stepIndex + 1) / SETUP_STEPS.length) * 100}%` }}
-              />
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-            {SETUP_STEPS.map((step) => {
-              const readiness = evaluateStepReadiness(step.id, form, config, guildMeta);
-              const active = activeStepId === step.id;
-              return (
-                <button
-                  key={step.id}
-                  type="button"
-                  aria-current={active ? 'step' : undefined}
-                  onClick={() => handleSelectStep(step.id)}
-                  className={`text-left rounded-lg border px-2.5 py-2 transition ${
-                    active
-                      ? 'bg-indigo-600/20 border-indigo-500 text-white'
-                      : 'bg-gray-900/60 border-gray-700/80 text-gray-300 hover:border-gray-600'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-[11px] font-semibold truncate">
-                      {step.number}. {step.shortTitle}
-                    </span>
-                    {readiness.status === 'ready' ? (
-                      <CheckCircleIcon className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                    ) : readiness.status === 'attention' ? (
-                      <ExclamationTriangleIcon className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                    ) : null}
-                  </div>
-                  <span className="block text-[10px] text-gray-400 truncate mt-0.5">
-                    {readiness.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Either single guided step card OR all 6 cards stacked for power users */}
-        {showAllSettings ? (
-          <div className="space-y-5">
-            {SETUP_STEPS.map((step) => {
-              const active = activeStepId === step.id;
-              return (
-                <section
-                  id={`setup-step-${step.id}`}
-                  key={step.id}
-                  onClick={() => setActiveStepId(step.id)}
-                  onFocus={() => setActiveStepId(step.id)}
-                  className={`scroll-mt-6 bg-gray-800 rounded-xl border p-5 md:p-6 transition ${
-                    active ? 'border-indigo-500/70 shadow-lg' : 'border-gray-700 hover:border-gray-600'
-                  }`}
-                >
-                  <div className="mb-4">
-                    <p className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
-                      Step {step.number}
-                    </p>
-                    <h3 className="text-lg font-bold text-white">{step.title}</h3>
-                    <p className="text-xs text-gray-400 mt-0.5">{step.subtitle}</p>
-                  </div>
-                  {renderStepBody(step.id)}
-                </section>
-              );
-            })}
-          </div>
-        ) : (
-          <section className="bg-gray-800 rounded-xl border border-gray-700 p-5 md:p-6 shadow-lg">
-            <div className="mb-5 pb-4 border-b border-gray-700/80">
-              <p className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
-                Step {currentStep.number} of {SETUP_STEPS.length}
-              </p>
-              <h3 className="text-xl font-bold text-white mt-0.5">{currentStep.title}</h3>
-              <p className="text-sm text-gray-400 mt-1">{currentStep.subtitle}</p>
-            </div>
-
-            {renderStepBody(currentStep.id)}
-
-            <div className="mt-6 pt-4 border-t border-gray-700/80 flex items-center justify-between gap-3">
-              <button
-                type="button"
-                disabled={stepIndex <= 0}
-                onClick={() => setActiveStepId(SETUP_STEPS[stepIndex - 1].id)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-40"
-              >
-                <ArrowLeftIcon className="h-4 w-4" />
-                Back
-              </button>
+          {/* Sticky Unsaved Changes Bar */}
+          {isDirty && (
+            <div
+              role="status"
+              className="sticky bottom-4 z-30 rounded-xl bg-elevated border border-accent-border px-5 py-3.5 flex flex-wrap items-center justify-between gap-3"
+              style={{ boxShadow: 'var(--shadow-popover)' }}
+            >
+              <div className="flex items-center gap-2.5 text-sm">
+                <span className="h-2.5 w-2.5 rounded-full bg-ochre-fill shrink-0" aria-hidden="true" />
+                <div>
+                  <p className="font-semibold text-ink">You have unsaved setting changes</p>
+                  <p className="text-xs text-ink-muted">
+                    Changes take effect in Discord as soon as you save.
+                  </p>
+                </div>
+              </div>
               <div className="flex items-center gap-2">
-                {stepIndex < SETUP_STEPS.length - 1 ? (
-                  <button
-                    type="button"
-                    onClick={() => setActiveStepId(SETUP_STEPS[stepIndex + 1].id)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
-                  >
-                    Next: {SETUP_STEPS[stepIndex + 1].shortTitle}
-                    <ArrowRightIcon className="h-4 w-4" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!isDirty || saving}
-                    onClick={handleSave}
-                    className="px-4 py-2 rounded-lg text-sm font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40"
-                  >
-                    {saving ? 'Saving...' : isDirty ? 'Save All Settings' : 'All Changes Saved'}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleReset}
+                  className="wlm-pressable px-3.5 py-2 rounded-lg text-xs font-semibold bg-inset hover:bg-hover text-ink-secondary hover:text-ink border border-line"
+                >
+                  Reset
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleSave}
+                  className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                >
+                  {saving ? 'Saving...' : 'Save Changes'}
+                </button>
               </div>
             </div>
-          </section>
-        )}
-        {/* Sticky Unsaved Changes Bar */}
-        {isDirty && (
-          <div className="sticky bottom-4 z-30 rounded-xl bg-elevated/95 border border-accent-border shadow-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 backdrop-blur">
-            <div className="text-sm">
-              <p className="font-semibold text-ink">You have unsaved setting changes</p>
-              <p className="text-xs text-ink-muted">
-                Changes take effect in Discord as soon as you save.
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={saving}
-                onClick={handleReset}
-                className="wlm-pressable px-3.5 py-2 rounded-lg text-xs font-medium bg-inset hover:bg-hover text-ink-secondary border border-line"
-              >
-                Reset
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={handleSave}
-                className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
-              >
-                {saving ? 'Saving...' : 'Save Changes'}
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </PageGuideLayout>
   );
 }

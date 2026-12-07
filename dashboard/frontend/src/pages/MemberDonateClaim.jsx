@@ -300,56 +300,64 @@ export default function MemberDonateClaim() {
           filterGivebutter
         />
 
-        <div className="wlm-surface p-6 sm:p-8 space-y-6">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="flex items-start gap-3.5">
-              <div className="p-3 rounded-xl bg-ochre-bg border border-ochre-border text-ochre-ink">
-                <HeartIcon className="h-7 w-7" aria-hidden="true" />
-              </div>
-              <div>
-                <h1 className="font-display text-2xl font-bold text-ink">Support WLMN</h1>
-                <p className="text-sm text-ink-secondary mt-1">
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <header className="wlm-band-apricot px-6 py-7 sm:px-8 sm:py-8 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-2 max-w-xl">
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-apricot-accent flex items-center gap-1.5">
+                  <HeartIcon className="h-4 w-4" aria-hidden="true" />
+                  WLMN / COMMUNITY SUPPORTERS
+                </p>
+                <h1 className="font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight text-band-apricot-ink">
+                  Support WLMN
+                </h1>
+                <p className="text-sm text-band-apricot-muted leading-relaxed">
                   Donate via Givebutter to sustain community programs, and optionally claim your Discord{' '}
-                  <strong className="text-ochre-ink">Supporter</strong> role.
+                  <strong className="text-band-apricot-ink">Supporter</strong> role.
                 </p>
               </div>
+              {member && (
+                <div className="flex items-center gap-3 shrink-0">
+                  <span className="text-xs text-band-apricot-muted">
+                    Signed in as{' '}
+                    <strong className="text-band-apricot-ink">
+                      {member.display_name || member.username}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    className="wlm-pressable rounded-lg bg-band-apricot-surface hover:opacity-90 border border-band-apricot-line px-3 py-1.5 text-xs font-semibold text-band-apricot-ink transition-opacity"
+                  >
+                    Sign Out
+                  </button>
+                </div>
+              )}
             </div>
-            {member && (
-              <div className="flex items-center gap-3">
-                <span className="text-sm text-ink-secondary">
-                  Signed in as <strong className="text-ink">{member.display_name || member.username}</strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  className="wlm-pressable rounded-lg bg-inset hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink transition-colors"
-                >
-                  Sign Out
-                </button>
-              </div>
-            )}
-          </div>
 
-          <div className="rounded-xl bg-ochre-bg border border-ochre-border p-4 flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1 max-w-xl">
-              <p className="text-sm font-semibold text-ochre-ink">
-                Anonymous donations are always welcome
-              </p>
-              <p className="text-xs text-ink-secondary">
-                Claiming your Supporter role is 100% optional. When you do claim, we immediately hash your email with
-                HMAC-SHA256 and never store your plaintext email address.
-              </p>
+            <div className="pt-4 border-t border-band-apricot-line flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1 max-w-xl">
+                <p className="text-sm font-semibold text-band-apricot-ink">
+                  Anonymous donations are always welcome
+                </p>
+                <p className="text-xs text-band-apricot-muted leading-relaxed">
+                  Claiming your Supporter role is 100% optional. When you do claim, we immediately hash your email with
+                  HMAC-SHA256 and never store your plaintext email address.
+                </p>
+              </div>
+              <a
+                href={donationUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl bg-band-apricot-fill hover:opacity-90 text-on-accent font-semibold text-sm px-4 py-2.5 transition-opacity shrink-0"
+              >
+                Donate via Givebutter
+                <ArrowTopRightOnSquareIcon className="h-4 w-4" aria-hidden="true" />
+              </a>
             </div>
-            <a
-              href={donationUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="wlm-pressable inline-flex items-center gap-1.5 rounded-xl bg-ochre-fill hover:opacity-90 text-on-accent font-semibold text-sm px-4 py-2.5 transition-opacity shrink-0"
-            >
-              Donate via Givebutter
-              <ArrowTopRightOnSquareIcon className="h-4 w-4" aria-hidden="true" />
-            </a>
-          </div>
+          </header>
+
+          <div className="bg-card p-6 sm:p-8 space-y-6">
 
           {authErrorParam && !member && (
             <div
@@ -629,6 +637,7 @@ export default function MemberDonateClaim() {
               )}
             </div>
           ) : null}
+          </div>
         </div>
       </div>
 

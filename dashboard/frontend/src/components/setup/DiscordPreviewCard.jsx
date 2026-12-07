@@ -10,18 +10,59 @@ import { useGuildMetadata } from '../../context/GuildMetadataContext';
 import { DEFAULT_BOT_NAME, pluralize } from '../../utils/format';
 import { SETUP_STEPS, evaluateStepReadiness } from './setupSteps';
 
-function DiscordFrame({ channelName, botName = DEFAULT_BOT_NAME, botAvatarUrl = null, accentColor = '#5865f2', children }) {
+const DISCORD_COLORS = {
+  shellBg: '#313338',
+  headerBg: '#2b2d31',
+  embedBg: '#2b2d31',
+  insetBg: '#1e1f22',
+  borderOuter: '#1e1f22',
+  borderInner: '#3f4147',
+  textPrimary: '#f2f3f5',
+  textBody: '#dbdee1',
+  textMuted: '#949ba4',
+  mention: '#a3b1ff',
+  blurple: '#5865f2',
+  btnSecondary: '#4e5058',
+  success: '#57f287',
+  successBtn: '#248046',
+  warning: '#fee75c',
+  danger: '#f38688',
+};
+
+function DiscordFrame({
+  channelName,
+  botName = DEFAULT_BOT_NAME,
+  botAvatarUrl = null,
+  accentColor = '#5865f2',
+  children,
+}) {
   return (
     <div
       data-theme="dark"
-      className="rounded-xl bg-[#313338] border border-[#1e1f22] text-[#dbdee1] shadow-inner overflow-hidden"
+      className="rounded-xl overflow-hidden border"
+      style={{
+        backgroundColor: DISCORD_COLORS.shellBg,
+        borderColor: DISCORD_COLORS.borderOuter,
+        color: DISCORD_COLORS.textBody,
+      }}
     >
-      <div className="px-3.5 py-2 bg-[#2b2d31] border-b border-[#1e1f22] flex items-center justify-between text-xs">
-        <span className="font-semibold text-[#f2f3f5] truncate">
-          <span className="text-[#949ba4] mr-1">#</span>
+      <div
+        className="px-3.5 py-2 border-b flex items-center justify-between text-xs"
+        style={{
+          backgroundColor: DISCORD_COLORS.headerBg,
+          borderColor: DISCORD_COLORS.borderOuter,
+        }}
+      >
+        <span className="font-semibold truncate" style={{ color: DISCORD_COLORS.textPrimary }}>
+          <span className="mr-1" style={{ color: DISCORD_COLORS.textMuted }}>
+            #
+          </span>
           {channelName}
         </span>
-        <span className="text-[10px] uppercase tracking-wider text-[#949ba4]">
+        <span
+          className="font-mono text-[10px] uppercase tracking-wider shrink-0"
+          style={{ color: DISCORD_COLORS.textMuted }}
+        >
           Live Discord Preview
         </span>
       </div>
@@ -30,10 +71,14 @@ function DiscordFrame({ channelName, botName = DEFAULT_BOT_NAME, botAvatarUrl = 
           <img
             src={botAvatarUrl}
             alt={botName}
-            className="h-9 w-9 rounded-full object-cover shrink-0 border border-[#3f4147]"
+            className="h-9 w-9 rounded-full object-cover shrink-0 border"
+            style={{ borderColor: DISCORD_COLORS.borderInner }}
           />
         ) : (
-          <div className="h-9 w-9 rounded-full bg-[#5865f2] flex items-center justify-center shrink-0 overflow-hidden p-1.5">
+          <div
+            className="h-9 w-9 rounded-full flex items-center justify-center shrink-0 overflow-hidden p-1.5"
+            style={{ backgroundColor: DISCORD_COLORS.blurple }}
+          >
             <img
               src="/wlmn-mark-white.png"
               alt={botName}
@@ -43,15 +88,34 @@ function DiscordFrame({ channelName, botName = DEFAULT_BOT_NAME, botAvatarUrl = 
         )}
         <div className="flex-1 min-w-0 space-y-2">
           <div className="flex items-center gap-1.5">
-            <span className="text-sm font-semibold text-[#ffffff] truncate">{botName}</span>
-            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-[#5865f2] text-[#ffffff]">
+            <span
+              className="text-sm font-semibold truncate"
+              style={{ color: DISCORD_COLORS.textPrimary }}
+            >
+              {botName}
+            </span>
+            <span
+              className="px-1.5 py-0.5 rounded font-mono text-[10px] font-bold uppercase"
+              style={{
+                backgroundColor: DISCORD_COLORS.blurple,
+                color: DISCORD_COLORS.textPrimary,
+              }}
+            >
               APP
             </span>
-            <span className="text-[11px] text-[#949ba4]">Today at 2:15 PM</span>
+            <span className="text-[11px]" style={{ color: DISCORD_COLORS.textMuted }}>
+              Today at 2:15 PM
+            </span>
           </div>
           <div
-            className="rounded-lg bg-[#2b2d31] border border-[#3f4147] p-3 text-xs text-[#dbdee1] space-y-2"
-            style={{ borderLeftWidth: '4px', borderLeftColor: accentColor }}
+            className="rounded-lg border p-3 text-xs space-y-2"
+            style={{
+              backgroundColor: DISCORD_COLORS.embedBg,
+              borderColor: DISCORD_COLORS.borderInner,
+              color: DISCORD_COLORS.textBody,
+              borderLeftWidth: '4px',
+              borderLeftColor: accentColor,
+            }}
           >
             {children}
           </div>
@@ -70,7 +134,10 @@ function DiscordPreviewCard({
 }) {
   const guildMeta = useGuildMetadata();
   const resolvedBotName =
-    (botName || '').trim() || guildMeta.botDisplayName || config?.bot_display_name || DEFAULT_BOT_NAME;
+    (botName || '').trim() ||
+    guildMeta.botDisplayName ||
+    config?.bot_display_name ||
+    DEFAULT_BOT_NAME;
   const botAvatarUrl = guildMeta.botAvatarUrl || null;
   const step = SETUP_STEPS.find((s) => s.id === activeStepId) || SETUP_STEPS[0];
   const readiness = evaluateStepReadiness(step.id, form, config, guildMeta);
@@ -127,24 +194,24 @@ function DiscordPreviewCard({
 
   return (
     <div className="space-y-4">
-      <div className="bg-gray-800/95 border border-indigo-500/30 rounded-xl shadow-lg overflow-hidden">
-        <div className="px-5 py-4 bg-indigo-950/50 border-b border-indigo-500/20 flex items-start justify-between gap-2">
-          <div className="flex items-start gap-2.5">
-            <LightBulbIcon className="h-5 w-5 text-indigo-300 shrink-0 mt-0.5" aria-hidden="true" />
-            <div>
-              <p className="text-[11px] uppercase tracking-wider text-indigo-300 font-semibold">
+      <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        <div className="px-5 py-4 bg-accent-soft/75 flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <LightBulbIcon className="h-5 w-5 text-accent-ink shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0">
+              <p className="font-mono text-[11px] uppercase tracking-[0.1em] text-accent-ink font-semibold">
                 Step {step.number} of {SETUP_STEPS.length} Guide
               </p>
-              <h3 className="text-sm font-semibold text-white mt-0.5">{step.title}</h3>
+              <h3 className="font-display text-sm font-bold text-ink mt-0.5">{step.title}</h3>
             </div>
           </div>
           <span
-            className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+            className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold border ${
               readiness.status === 'ready'
-                ? 'bg-emerald-900/60 text-emerald-200 border-emerald-700'
+                ? 'bg-sage-bg text-sage-ink border-sage-border'
                 : readiness.status === 'attention'
-                  ? 'bg-amber-900/60 text-amber-200 border-amber-600'
-                  : 'bg-gray-700 text-gray-300 border-gray-600'
+                  ? 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                  : 'bg-inset text-ink-secondary border-line'
             }`}
           >
             {readiness.status === 'ready' ? (
@@ -156,8 +223,8 @@ function DiscordPreviewCard({
           </span>
         </div>
 
-        <div className="p-5 space-y-4">
-          <p className="text-xs text-gray-200 leading-relaxed">{step.whatItDoes}</p>
+        <div className="p-5 space-y-4 bg-card">
+          <p className="text-xs text-ink-secondary leading-relaxed">{step.whatItDoes}</p>
 
           {step.id === 'onboarding' && (
             <DiscordFrame
@@ -169,41 +236,59 @@ function DiscordPreviewCard({
               botAvatarUrl={botAvatarUrl}
               accentColor="#5865f2"
             >
-              <p className="text-sm font-bold text-white">
+              <p className="text-sm font-bold" style={{ color: DISCORD_COLORS.textPrimary }}>
                 👋 Welcome to {guildMeta.guildName || 'Our Community'}!
               </p>
-              <p className="text-gray-300 leading-relaxed">
-                Pick your pronouns below and we&apos;ll update your server nickname and unlock all channels right away.
+              <p className="leading-relaxed" style={{ color: DISCORD_COLORS.textBody }}>
+                Pick your pronouns below and we&apos;ll update your server nickname and unlock all
+                channels right away.
               </p>
-              <p className="text-[11px] text-indigo-300">
+              <p className="text-[11px]" style={{ color: DISCORD_COLORS.mention }}>
                 Format: {form.pronoun_format_hint?.trim() || 'Name (pronoun/pronoun)'}
               </p>
               <div className="flex flex-wrap gap-1.5 pt-1">
                 {['she/her', 'he/him', 'they/them', 'she/they', '✨ Choose / Custom'].map((btn) => (
                   <span
                     key={btn}
-                    className={`px-2 py-1 rounded text-[11px] font-medium ${
-                      btn.includes('Custom')
-                        ? 'bg-[#5865f2] text-[#ffffff]'
-                        : 'bg-[#4e5058] text-[#f2f3f5]'
-                    }`}
+                    className="px-2 py-1 rounded text-[11px] font-medium"
+                    style={{
+                      backgroundColor: btn.includes('Custom')
+                        ? DISCORD_COLORS.blurple
+                        : DISCORD_COLORS.btnSecondary,
+                      color: DISCORD_COLORS.textPrimary,
+                    }}
                   >
                     {btn}
                   </span>
                 ))}
               </div>
-              <div className="mt-2 pt-2 border-t border-[#3f4147] text-[11px] flex items-center justify-between gap-2">
-                <span className="text-gray-400 truncate">Sample check: {sampleNick}</span>
+              <div
+                className="mt-2 pt-2 border-t text-[11px] flex items-center justify-between gap-2"
+                style={{ borderColor: DISCORD_COLORS.borderInner }}
+              >
+                <span className="truncate" style={{ color: DISCORD_COLORS.textMuted }}>
+                  Sample check: {sampleNick}
+                </span>
                 {sampleMatchState === 'checking' ? (
-                  <span className="text-gray-400 font-medium shrink-0">Checking...</span>
+                  <span className="font-medium shrink-0" style={{ color: DISCORD_COLORS.textMuted }}>
+                    Checking...
+                  </span>
                 ) : sampleMatchState === 'match' ? (
-                  <span className="text-emerald-400 font-semibold shrink-0">✓ Matches</span>
+                  <span className="font-semibold shrink-0" style={{ color: DISCORD_COLORS.success }}>
+                    ✓ Matches
+                  </span>
                 ) : sampleMatchState === 'fail' ? (
-                  <span className="text-red-400 font-semibold shrink-0">✗ Would fail</span>
+                  <span className="font-semibold shrink-0" style={{ color: DISCORD_COLORS.danger }}>
+                    ✗ Would fail
+                  </span>
                 ) : sampleMatchState === 'invalid' ? (
-                  <span className="text-amber-300 font-semibold shrink-0">Invalid pattern</span>
+                  <span className="font-semibold shrink-0" style={{ color: DISCORD_COLORS.warning }}>
+                    Invalid pattern
+                  </span>
                 ) : (
-                  <span className="text-indigo-300 font-medium shrink-0">Click Test to check</span>
+                  <span className="font-medium shrink-0" style={{ color: DISCORD_COLORS.mention }}>
+                    Click Test to check
+                  </span>
                 )}
               </div>
             </DiscordFrame>
@@ -216,16 +301,31 @@ function DiscordPreviewCard({
               botAvatarUrl={botAvatarUrl}
               accentColor="#f59e0b"
             >
-              <p className="text-sm font-bold text-white">🎓 Daily Graduation Suggestions</p>
-              <p className="text-gray-300">
-                These New In Town members hit at least{' '}
-                <strong className="text-white">{pluralize(thresholdNum, 'message')}</strong>:
+              <p className="text-sm font-bold" style={{ color: DISCORD_COLORS.textPrimary }}>
+                🎓 Daily Graduation Suggestions
               </p>
-              <div className="rounded bg-[#1e1f22]/70 px-2.5 py-2 space-y-1 text-[11px]">
-                <p>• <strong className="text-white">Maya (she/her)</strong> · {thresholdNum + 14} msgs</p>
-                <p>• <strong className="text-white">Jordan (they/them)</strong> · {thresholdNum + 3} msgs</p>
+              <p style={{ color: DISCORD_COLORS.textBody }}>
+                These New In Town members hit at least{' '}
+                <strong style={{ color: DISCORD_COLORS.textPrimary }}>
+                  {pluralize(thresholdNum, 'message')}
+                </strong>
+                :
+              </p>
+              <div
+                className="rounded px-2.5 py-2 space-y-1 text-[11px]"
+                style={{ backgroundColor: DISCORD_COLORS.insetBg }}
+              >
+                <p>
+                  • <strong style={{ color: DISCORD_COLORS.textPrimary }}>Maya (she/her)</strong> ·{' '}
+                  {thresholdNum + 14} msgs
+                </p>
+                <p>
+                  •{' '}
+                  <strong style={{ color: DISCORD_COLORS.textPrimary }}>Jordan (they/them)</strong>{' '}
+                  · {thresholdNum + 3} msgs
+                </p>
               </div>
-              <p className="text-[11px] text-gray-400">
+              <p className="text-[11px]" style={{ color: DISCORD_COLORS.textMuted }}>
                 {form.welcome_wagon_report_channel_id
                   ? `Posted daily in #${channelLabel(form.welcome_wagon_report_channel_id, 'welcome-wagon')}.`
                   : 'No report channel selected yet, so daily posts are paused.'}
@@ -243,25 +343,45 @@ function DiscordPreviewCard({
               botAvatarUrl={botAvatarUrl}
               accentColor="#f59e0b"
             >
-              <p className="text-sm font-bold text-white">⚠️ Member Warned (#42)</p>
+              <p className="text-sm font-bold" style={{ color: DISCORD_COLORS.textPrimary }}>
+                ⚠️ Member Warned (#42)
+              </p>
               <div className="grid grid-cols-2 gap-2 text-[11px]">
                 <div>
-                  <span className="text-gray-400 block">Member</span>
-                  <span className="text-indigo-300">@Alex (she/her)</span>
+                  <span className="block" style={{ color: DISCORD_COLORS.textMuted }}>
+                    Member
+                  </span>
+                  <span style={{ color: DISCORD_COLORS.mention }}>@Alex (she/her)</span>
                 </div>
                 <div>
-                  <span className="text-gray-400 block">Severity</span>
-                  <span className="text-amber-300 font-semibold">YELLOW</span>
+                  <span className="block" style={{ color: DISCORD_COLORS.textMuted }}>
+                    Severity
+                  </span>
+                  <span className="font-semibold" style={{ color: DISCORD_COLORS.warning }}>
+                    YELLOW
+                  </span>
                 </div>
               </div>
-              <div className="rounded bg-[#1e1f22]/70 px-2.5 py-1.5 text-[11px] text-gray-300">
+              <div
+                className="rounded px-2.5 py-1.5 text-[11px]"
+                style={{
+                  backgroundColor: DISCORD_COLORS.insetBg,
+                  color: DISCORD_COLORS.textBody,
+                }}
+              >
                 Reason: Friendly reminder to keep spoilers inside spoiler tags.
               </div>
-              <div className="flex items-center justify-between pt-1">
-                <span className="px-2.5 py-1 rounded bg-emerald-600 text-white text-[11px] font-medium">
+              <div className="flex items-center justify-between pt-1 gap-2">
+                <span
+                  className="px-2.5 py-1 rounded text-[11px] font-medium"
+                  style={{
+                    backgroundColor: DISCORD_COLORS.successBtn,
+                    color: DISCORD_COLORS.textPrimary,
+                  }}
+                >
                   ✅ Mark Resolved
                 </span>
-                <span className="text-[11px] text-gray-400">
+                <span className="text-[11px]" style={{ color: DISCORD_COLORS.textMuted }}>
                   Flags → #{channelLabel(form.flag_alert_channel_id, 'not set')}
                 </span>
               </div>
@@ -269,7 +389,7 @@ function DiscordPreviewCard({
           )}
 
           {step.id === 'leveling' && (
-            <div className="space-y-2.5">
+            <div className="space-y-3">
               <DiscordFrame
                 channelName={
                   form.level_up_announcements
@@ -281,16 +401,22 @@ function DiscordPreviewCard({
                 }
                 botName={resolvedBotName}
                 botAvatarUrl={botAvatarUrl}
-                accentColor={form.level_up_announcements ? '#6366f1' : '#6b7280'}
+                accentColor={form.level_up_announcements ? '#5865f2' : '#6b7280'}
               >
                 {form.level_up_announcements ? (
                   <>
-                    <p className="text-sm font-bold text-white">✨ Level Up!</p>
-                    <p className="text-gray-200">
-                      Way to go, <span className="text-indigo-300 font-medium">@Sam (they/them)</span>!
-                      You just reached <strong className="text-white">Level 5</strong>!
+                    <p className="text-sm font-bold" style={{ color: DISCORD_COLORS.textPrimary }}>
+                      ✨ Level Up!
                     </p>
-                    <p className="text-[11px] text-gray-400">
+                    <p style={{ color: DISCORD_COLORS.textBody }}>
+                      Way to go,{' '}
+                      <span className="font-medium" style={{ color: DISCORD_COLORS.mention }}>
+                        @Sam (they/them)
+                      </span>
+                      ! You just reached{' '}
+                      <strong style={{ color: DISCORD_COLORS.textPrimary }}>Level 5</strong>!
+                    </p>
+                    <p className="text-[11px]" style={{ color: DISCORD_COLORS.textMuted }}>
                       {form.level_up_channel_id &&
                       form.level_up_overflow_only &&
                       form.busy_mode !== 'off'
@@ -301,24 +427,39 @@ function DiscordPreviewCard({
                     </p>
                   </>
                 ) : (
-                  <p className="text-gray-400 italic">
-                    Level-up announcements are turned off. Members still earn XP and can check /rank anytime.
+                  <p className="italic" style={{ color: DISCORD_COLORS.textMuted }}>
+                    Level-up announcements are turned off. Members still earn XP and can check /rank
+                    anytime.
                   </p>
                 )}
               </DiscordFrame>
-              <div className="rounded-lg bg-gray-900/80 border border-gray-700 p-3 text-[11px] text-gray-300 space-y-1">
-                <p className="font-semibold text-white">
-                  🌊 Busy-Awareness: <span className="capitalize text-indigo-300">{form.busy_mode || 'balanced'}</span>
+              <div className="rounded-lg bg-inset/45 border border-line p-3 text-[11px] text-ink-secondary space-y-1">
+                <p className="font-semibold text-ink">
+                  🌊 Busy-Awareness:{' '}
+                  <span className="capitalize text-accent-ink">{form.busy_mode || 'balanced'}</span>
                 </p>
                 {form.busy_mode === 'off' ? (
-                  <p className="text-gray-400">
-                    Full cards post regardless of channel speed. Solo screens (/rank, leaderboards) still open privately with a Share button.
+                  <p className="text-ink-muted">
+                    Full cards post regardless of channel speed. Solo screens (/rank, leaderboards)
+                    still open privately with a Share button.
                   </p>
                 ) : (
                   <>
-                    <p>• <strong className="text-emerald-300">Quiet:</strong> Full cards right where people chat</p>
-                    <p>• <strong className="text-amber-300">Busy:</strong> Sleek 1-line auto-tidying toasts &amp; compact game recaps</p>
-                    <p>• <strong className="text-rose-300">Very Busy:</strong> Silent 🎉 / 🪙 reactions on messages{form.level_up_channel_id && form.level_up_overflow_only ? ' + level-up overflow' : ''}</p>
+                    <p>
+                      • <strong className="text-sage-ink">Quiet:</strong> Full cards right where
+                      people chat
+                    </p>
+                    <p>
+                      • <strong className="text-ochre-ink">Busy:</strong> Sleek 1-line auto-tidying
+                      toasts &amp; compact game recaps
+                    </p>
+                    <p>
+                      • <strong className="text-clay-ink">Very Busy:</strong> Silent 🎉 / 🪙
+                      reactions on messages
+                      {form.level_up_channel_id && form.level_up_overflow_only
+                        ? ' + level-up overflow'
+                        : ''}
+                    </p>
                   </>
                 )}
               </div>
@@ -336,50 +477,69 @@ function DiscordPreviewCard({
               botAvatarUrl={botAvatarUrl}
               accentColor="#10b981"
             >
-              <p className="text-sm font-bold text-white">🛡️ Channel Health Summary</p>
-              <p className="text-gray-300">
+              <p className="text-sm font-bold" style={{ color: DISCORD_COLORS.textPrimary }}>
+                🛡️ Channel Health Summary
+              </p>
+              <p style={{ color: DISCORD_COLORS.textBody }}>
                 Skipping{' '}
-                <strong className="text-white">
+                <strong style={{ color: DISCORD_COLORS.textPrimary }}>
                   {pluralize(form.sam_excluded_channel_ids?.length || 0, 'channel')}
                 </strong>{' '}
                 and{' '}
-                <strong className="text-white">
-                  {pluralize(form.sam_excluded_category_ids?.length || 0, 'category', 'categories')}
+                <strong style={{ color: DISCORD_COLORS.textPrimary }}>
+                  {pluralize(
+                    form.sam_excluded_category_ids?.length || 0,
+                    'category',
+                    'categories'
+                  )}
                 </strong>
                 .
               </p>
               <div className="space-y-1 text-[11px]">
-                <p className="text-emerald-300">✅ #introductions · 100/100</p>
-                <p className="text-amber-300">⚠️ #book-club · 85/100 (missing pins, quiet)</p>
-                <p className="text-gray-400">🚫 Skipped channels won&apos;t appear here</p>
+                <p style={{ color: DISCORD_COLORS.success }}>✅ #introductions · 100/100</p>
+                <p style={{ color: DISCORD_COLORS.warning }}>
+                  ⚠️ #book-club · 85/100 (missing pins, quiet)
+                </p>
+                <p style={{ color: DISCORD_COLORS.textMuted }}>
+                  🚫 Skipped channels won&apos;t appear here
+                </p>
               </div>
-              <p className="text-[11px] text-gray-400 pt-1">
+              <p className="text-[11px] pt-1" style={{ color: DISCORD_COLORS.textMuted }}>
                 {form.sam_digest_cadence && form.sam_digest_cadence !== 'off'
                   ? form.sam_report_channel_id
                     ? `Automated digest (${form.sam_digest_cadence.replace('_', ' ')}) posts to #${channelLabel(form.sam_report_channel_id, 'digest')}.`
-                    : `Digest schedule is "${form.sam_digest_cadence.replace('_', ' ')}" — pick a Digest Channel to enable posting.`
+                    : `Digest schedule is "${form.sam_digest_cadence.replace('_', ' ')}". Pick a Digest Channel to enable posting.`
                   : 'Automated digest posts are off (reports still update in the dashboard).'}
               </p>
             </DiscordFrame>
           )}
 
           {step.id === 'ops' && (
-            <div className="rounded-lg bg-gray-900/80 border border-gray-700 p-3.5 space-y-2 text-xs">
-              <p className="font-semibold text-white">Dashboard Access Quick Reference</p>
-              <p className="text-gray-300">
-                • <strong className="text-emerald-300">Welcome Wagon:</strong> Overview, Members (view &amp; graduate New In Town), Welcome Wagon, Channel Health, Community Q&amp;A (view), Suggestion Box (view), Community &amp; Games, Goose Events (view), and Roles &amp; Permissions (read-only)
+            <div className="rounded-lg bg-inset/45 border border-line p-3.5 space-y-2 text-xs">
+              <p className="font-display font-bold text-ink">Dashboard Access Quick Reference</p>
+              <p className="text-ink-secondary leading-relaxed">
+                • <strong className="text-sage-ink">Welcome Wagon:</strong> Overview, Members (view
+                &amp; graduate New In Town), Welcome Wagon, Channel Health, Community Q&amp;A
+                (view), Suggestion Box (view), Community &amp; Games, Goose Events (view), and Roles
+                &amp; Permissions (read-only)
               </p>
-              <p className="text-gray-300">
-                • <strong className="text-amber-300">Moderators:</strong> Everything above (except Welcome Wagon unless also assigned), plus Member Dossiers &amp; Bulk Roles, Flags &amp; Moderation, Automod &amp; Raid Shield, Ask a Mod, and Q&amp;A / Suggestion Box moderation
+              <p className="text-ink-secondary leading-relaxed">
+                • <strong className="text-ochre-ink">Moderators:</strong> Everything above (except
+                Welcome Wagon unless also assigned), plus Member Dossiers &amp; Bulk Roles, Flags
+                &amp; Moderation, Automod &amp; Raid Shield, Ask a Mod, and Q&amp;A / Suggestion Box
+                moderation
               </p>
-              <p className="text-gray-300">
-                • <strong className="text-indigo-300">Admins:</strong> Full access to every section, plus Supporters &amp; Donations, Privacy &amp; Data Requests, Roles &amp; Permissions editing, Goose/Q&amp;A/Suggestion settings, XP/Tomato adjustments, Setup &amp; Settings, Sessions, Commands &amp; Backups
+              <p className="text-ink-secondary leading-relaxed">
+                • <strong className="text-accent-ink">Admins:</strong> Full access to every section,
+                plus Supporters &amp; Donations, Privacy &amp; Data Requests, Roles &amp;
+                Permissions editing, Goose/Q&amp;A/Suggestion settings, XP/Tomato adjustments, Setup
+                &amp; Settings, Sessions, Commands &amp; Backups
               </p>
             </div>
           )}
 
-          <div className="rounded-lg bg-emerald-950/40 border border-emerald-700/40 p-3 text-xs text-emerald-100/90 flex items-start gap-2">
-            <ShieldCheckIcon className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="rounded-lg bg-sage-bg border border-sage-border p-3 text-xs text-sage-ink flex items-start gap-2">
+            <ShieldCheckIcon className="h-4 w-4 text-sage-ink shrink-0 mt-0.5" aria-hidden="true" />
             <span className="leading-relaxed">{step.safetyNote}</span>
           </div>
         </div>

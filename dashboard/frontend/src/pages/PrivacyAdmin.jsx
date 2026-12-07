@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArchiveBoxIcon,
   ArrowDownTrayIcon,
@@ -11,20 +11,23 @@ import {
 } from '@heroicons/react/24/outline';
 import { apiDownload, apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
 import TimeDisplay from '../components/TimeDisplay';
 import { useModalEscape } from '../components/modalStack';
 import { handleRovingKeyDown } from '../utils/a11y';
+import { formatNumber } from '../utils/format';
 
 const PAGE_SIZE = 50;
 
 const STATUS_BADGES = {
-  pending: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
-  in_progress: 'bg-sky-500/15 text-sky-300 border-sky-500/40',
-  completed: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40',
-  rejected: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
+  pending: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+  in_progress: 'bg-sky-bg text-sky-ink border-sky-border',
+  completed: 'bg-sage-bg text-sage-ink border-sage-border',
+  rejected: 'bg-clay-bg text-clay-ink border-clay-border',
 };
 
 function formatSteps(steps, actions) {
@@ -39,6 +42,9 @@ export default function PrivacyAdmin() {
   const [statusFilter, setStatusFilter] = useState('');
   const [dsrs, setDsrs] = useState([]);
   const [dsrTotal, setDsrTotal] = useState(0);
+  const [allDsrTotal, setAllDsrTotal] = useState(0);
+  const [pendingTotal, setPendingTotal] = useState(0);
+  const [inProgressTotal, setInProgressTotal] = useState(0);
   const [dsrOffset, setDsrOffset] = useState(0);
   const [archive, setArchive] = useState([]);
   const [archiveTotal, setArchiveTotal] = useState(0);
@@ -60,23 +66,64 @@ export default function PrivacyAdmin() {
   const [confirmRetention, setConfirmRetention] = useState(false);
   const [busy, setBusy] = useState(false);
 
+  const modalRef = useRef(null);
+
   const closeDsrModal = useCallback(() => {
     if (busy) return;
     setSelectedDsr(null);
     setErasurePreview(null);
   }, [busy]);
 
+  useFocusTrap(modalRef, Boolean(selectedDsr));
   useModalEscape(Boolean(selectedDsr), closeDsrModal, busy);
 
   const tabGuard = useAbortableRequest();
   const dsrDetailGuard = useAbortableRequest();
+  const summaryGuard = useAbortableRequest();
   const fieldId = useId();
   const tabRefs = useRef([]);
-  const privacyTabs = [
-    { id: 'dsrs', label: `Data Requests (${dsrTotal})`, icon: ShieldCheckIcon },
-    { id: 'archive', label: `Compliance Archive (${archiveTotal})`, icon: ArchiveBoxIcon },
-    { id: 'settings', label: 'Settings & Retention', icon: Cog6ToothIcon },
-  ];
+
+  const privacyTabs = useMemo(
+    () => [
+      {
+        id: 'dsrs',
+        label: 'Data Requests',
+        count: allDsrTotal,
+        urgent: pendingTotal > 0,
+        icon: ShieldCheckIcon,
+      },
+      {
+        id: 'archive',
+        label: 'Compliance Archive',
+        count: archiveTotal,
+        urgent: false,
+        icon: ArchiveBoxIcon,
+      },
+      {
+        id: 'settings',
+        label: 'Settings & Retention',
+        count: null,
+        urgent: false,
+        icon: Cog6ToothIcon,
+      },
+    ],
+    [allDsrTotal, pendingTotal, archiveTotal]
+  );
+
+  const refreshSummaryCounts = useCallback(async () => {
+    const { signal, isCurrent } = summaryGuard.begin();
+    const [allRes, pendingRes, inProgRes, archRes] = await Promise.allSettled([
+      apiFetch('/api/admin/privacy/dsrs?limit=1&offset=0', { signal }),
+      apiFetch('/api/admin/privacy/dsrs?status=pending&limit=1&offset=0', { signal }),
+      apiFetch('/api/admin/privacy/dsrs?status=in_progress&limit=1&offset=0', { signal }),
+      apiFetch('/api/admin/privacy/dsr-archive?limit=1&offset=0', { signal }),
+    ]);
+    if (!isCurrent()) return;
+    if (allRes.status === 'fulfilled') setAllDsrTotal(allRes.value.total || 0);
+    if (pendingRes.status === 'fulfilled') setPendingTotal(pendingRes.value.total || 0);
+    if (inProgRes.status === 'fulfilled') setInProgressTotal(inProgRes.value.total || 0);
+    if (archRes.status === 'fulfilled') setArchiveTotal(archRes.value.total || 0);
+  }, [summaryGuard]);
 
   const loadDsrs = useCallback(
     async (signal) => {
@@ -95,6 +142,9 @@ export default function PrivacyAdmin() {
       }
       setDsrs(res.requests || []);
       setDsrTotal(total);
+      if (!statusFilter) setAllDsrTotal(total);
+      if (statusFilter === 'pending') setPendingTotal(total);
+      if (statusFilter === 'in_progress') setInProgressTotal(total);
     },
     [statusFilter, dsrOffset]
   );
@@ -144,18 +194,42 @@ export default function PrivacyAdmin() {
     }
   }, [tab, loadDsrs, loadArchive, loadSettings, toast, tabGuard]);
 
+  const handleManualRefresh = useCallback(async () => {
+    await Promise.all([refreshCurrent(), refreshSummaryCounts()]);
+  }, [refreshCurrent, refreshSummaryCounts]);
+
   useEffect(() => {
     refreshCurrent();
   }, [refreshCurrent]);
 
-  // Preload Compliance Archive count on initial mount so the tab badge is accurate before switching tabs.
+  // Preload Compliance Archive, pending/in-progress counts, and retention settings on initial mount
+  // so ribbon telemetry and tab badges are accurate before switching tabs.
   useEffect(() => {
     const controller = new AbortController();
-    apiFetch('/api/admin/privacy/dsr-archive?limit=1&offset=0', { signal: controller.signal })
-      .then((res) => {
-        if (!controller.signal.aborted) setArchiveTotal(res.total || 0);
-      })
-      .catch(() => {});
+    Promise.allSettled([
+      apiFetch('/api/admin/privacy/dsr-archive?limit=1&offset=0', { signal: controller.signal }),
+      apiFetch('/api/admin/privacy/dsrs?status=pending&limit=1&offset=0', {
+        signal: controller.signal,
+      }),
+      apiFetch('/api/admin/privacy/dsrs?status=in_progress&limit=1&offset=0', {
+        signal: controller.signal,
+      }),
+      apiFetch('/api/admin/privacy/settings', { signal: controller.signal }),
+    ]).then(([archRes, pendingRes, inProgRes, cfgRes]) => {
+      if (controller.signal.aborted) return;
+      if (archRes.status === 'fulfilled') setArchiveTotal(archRes.value.total || 0);
+      if (pendingRes.status === 'fulfilled') setPendingTotal(pendingRes.value.total || 0);
+      if (inProgRes.status === 'fulfilled') setInProgressTotal(inProgRes.value.total || 0);
+      if (cfgRes.status === 'fulfilled') {
+        const cfg = cfgRes.value;
+        setSettings(cfg);
+        setSettingsForm({
+          public_dsr_url: cfg.public_dsr_url || '',
+          retention_days: cfg.retention_days ?? 365,
+          dsr_archive_days: cfg.dsr_archive_days ?? 90,
+        });
+      }
+    });
     return () => controller.abort();
   }, []);
 
@@ -187,7 +261,7 @@ export default function PrivacyAdmin() {
       setSelectedDsr(updated);
       setStatusDraft(updated.status);
       toast.success(`Identity verified for request #${updated.id}.`);
-      await loadDsrs();
+      await Promise.all([loadDsrs(), refreshSummaryCounts()]);
     } catch (err) {
       toast.error(err.message || 'Failed to verify identity.');
     } finally {
@@ -208,7 +282,7 @@ export default function PrivacyAdmin() {
       });
       setSelectedDsr(updated);
       toast.success(`Updated request #${updated.id}.`);
-      await loadDsrs();
+      await Promise.all([loadDsrs(), refreshSummaryCounts()]);
     } catch (err) {
       toast.error(err.message || 'Could not update request.');
     } finally {
@@ -260,7 +334,7 @@ export default function PrivacyAdmin() {
       );
       setErasurePreview(null);
       await openDsrDetail(selectedDsr.id);
-      await loadDsrs();
+      await Promise.all([loadDsrs(), refreshSummaryCounts()]);
     } catch (err) {
       toast.error(err.message || 'Erasure failed.');
     } finally {
@@ -296,7 +370,11 @@ export default function PrivacyAdmin() {
       setConfirmRetention(false);
       setRetentionReport(report);
       toast.success('Retention cleanup sweep finished.');
-      await Promise.all([loadDsrs().catch(() => {}), loadArchive().catch(() => {})]);
+      await Promise.all([
+        loadDsrs().catch(() => {}),
+        loadArchive().catch(() => {}),
+        refreshSummaryCounts().catch(() => {}),
+      ]);
     } catch (err) {
       toast.error(err.message || 'Retention sweep failed.');
     } finally {
@@ -307,60 +385,211 @@ export default function PrivacyAdmin() {
   const isCompletedErasure =
     selectedDsr?.request_type === 'erasure' && selectedDsr?.status === 'completed';
 
+  const retentionDays = settings?.retention_days ?? settingsForm.retention_days;
+  const archiveDays = settings?.dsr_archive_days ?? settingsForm.dsr_archive_days;
+
+  const ribbonMetrics = useMemo(
+    () => [
+      {
+        id: 'pending',
+        label: 'Pending',
+        value: formatNumber(pendingTotal),
+        tone: pendingTotal > 0 ? 'warning' : 'success',
+      },
+      {
+        id: 'in_progress',
+        label: 'In Progress',
+        value: formatNumber(inProgressTotal),
+        tone: inProgressTotal > 0 ? 'accent' : 'neutral',
+      },
+      {
+        id: 'dsrs',
+        label: 'Requests',
+        value: formatNumber(allDsrTotal),
+        tone: 'neutral',
+      },
+      {
+        id: 'archive',
+        label: 'Archived',
+        value: formatNumber(archiveTotal),
+        tone: 'neutral',
+      },
+    ],
+    [pendingTotal, inProgressTotal, allDsrTotal, archiveTotal]
+  );
+
   return (
     <PageGuideLayout
       pageKey="privacy-admin"
-      title="Privacy & Data Requests"
-      subtitle="Verify and fulfill member data requests, inspect the privacy compliance archive, and manage retention schedules."
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Privacy & Data Requests"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleManualRefresh}
+                disabled={loading}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+              {guideButton}
+            </div>
+          }
+        />
+      )}
     >
-      <div className="space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-800 pb-3">
-          <div className="flex flex-wrap gap-2" role="tablist" aria-label="Privacy administration sections">
-            {privacyTabs.map((item, idx) => {
-              const selected = tab === item.id;
-              return (
+      <div className="space-y-5">
+        {/* Asymmetric Synthesis Dispatch Header */}
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <section
+            aria-label="Privacy compliance summary"
+            className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card"
+          >
+            <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
+              <div>
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
+                  GOVERNANCE / PRIVACY &amp; COMPLIANCE
+                </p>
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                  Privacy &amp; Data Requests
+                </h1>
+                <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
+                  Verify and fulfill member data requests, inspect the privacy compliance archive,
+                  and manage retention schedules.
+                </p>
+              </div>
+            </div>
+
+            <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+              {[
+                {
+                  id: 'pending',
+                  label: 'Pending Review',
+                  value: formatNumber(pendingTotal),
+                  hint: pendingTotal > 0 ? 'Needs verification' : 'Queue clear',
+                  toneClass: pendingTotal > 0 ? 'text-ochre-ink' : 'text-sage-ink',
+                  active: tab === 'dsrs' && statusFilter === 'pending',
+                  onClick: () => {
+                    setTab('dsrs');
+                    setStatusFilter('pending');
+                    setDsrOffset(0);
+                  },
+                },
+                {
+                  id: 'in_progress',
+                  label: 'In Progress',
+                  value: formatNumber(inProgressTotal),
+                  hint: inProgressTotal > 0 ? 'Active handling' : 'None active',
+                  toneClass: inProgressTotal > 0 ? 'text-sky-ink' : 'text-ink-muted',
+                  active: tab === 'dsrs' && statusFilter === 'in_progress',
+                  onClick: () => {
+                    setTab('dsrs');
+                    setStatusFilter('in_progress');
+                    setDsrOffset(0);
+                  },
+                },
+                {
+                  id: 'archive',
+                  label: 'Compliance Archive',
+                  value: formatNumber(archiveTotal),
+                  hint: 'Salted SHA-256',
+                  toneClass: 'text-ink-muted',
+                  active: tab === 'archive',
+                  onClick: () => setTab('archive'),
+                },
+                {
+                  id: 'settings',
+                  label: 'Retention Window',
+                  value: `${formatNumber(retentionDays)}d`,
+                  hint: `Archive at ${formatNumber(archiveDays)}d`,
+                  toneClass: 'text-accent-ink',
+                  active: tab === 'settings',
+                  onClick: () => setTab('settings'),
+                },
+              ].map((cell) => (
                 <button
-                  key={item.id}
-                  id={`${fieldId}-tab-${item.id}`}
-                  ref={(el) => {
-                    tabRefs.current[idx] = el;
-                  }}
+                  key={cell.id}
                   type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  aria-controls={`${fieldId}-panel-${item.id}`}
-                  tabIndex={selected ? 0 : -1}
-                  onKeyDown={(e) =>
-                    handleRovingKeyDown(
-                      e,
-                      privacyTabs,
-                      idx,
-                      (next) => setTab(next.id),
-                      tabRefs
-                    )
-                  }
-                  onClick={() => setTab(item.id)}
-                  className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                    selected
-                      ? 'bg-indigo-600/20 text-indigo-200 border border-indigo-500/40'
-                      : 'bg-gray-800/70 text-gray-300 border border-gray-700 hover:text-white'
+                  onClick={cell.onClick}
+                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                    cell.active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
                   }`}
                 >
-                  <item.icon className="h-4 w-4" aria-hidden="true" />
-                  {item.label}
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    {cell.label}
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                    {cell.value}
+                  </span>
+                  <span className={`text-xs font-medium ${cell.toneClass}`}>{cell.hint}</span>
                 </button>
-              );
-            })}
-          </div>
-          <button
-            type="button"
-            onClick={refreshCurrent}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 text-xs font-semibold text-gray-200 transition"
-          >
-            <ArrowPathIcon className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
+              ))}
+            </div>
+          </section>
+        </div>
+
+        {/* Architectural Bottom-Border Hairline Tab Strip */}
+        <div
+          className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
+          role="tablist"
+          aria-label="Privacy administration sections"
+        >
+          {privacyTabs.map((item, idx) => {
+            const selected = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                id={`${fieldId}-tab-${item.id}`}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`${fieldId}-panel-${item.id}`}
+                tabIndex={selected ? 0 : -1}
+                onKeyDown={(e) =>
+                  handleRovingKeyDown(
+                    e,
+                    privacyTabs,
+                    idx,
+                    (next) => setTab(next.id),
+                    tabRefs
+                  )
+                }
+                onClick={() => setTab(item.id)}
+                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
+                  selected
+                    ? 'border-accent text-accent-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
+                }`}
+              >
+                <item.icon className="h-4 w-4" aria-hidden="true" />
+                <span>{item.label}</span>
+                {item.count !== null && (
+                  <span
+                    className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
+                      item.urgent
+                        ? 'bg-ochre-bg text-ochre-ink border border-ochre-border'
+                        : selected
+                          ? 'bg-accent-soft text-accent-ink'
+                          : 'bg-inset text-ink-muted'
+                    }`}
+                  >
+                    {formatNumber(item.count)}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {tab === 'dsrs' && (
@@ -368,32 +597,36 @@ export default function PrivacyAdmin() {
             id={`${fieldId}-panel-dsrs`}
             role="tabpanel"
             aria-labelledby={`${fieldId}-tab-dsrs`}
-            className="space-y-4"
           >
-            <div className="flex flex-wrap items-center gap-2">
-              {['', 'pending', 'in_progress', 'completed', 'rejected'].map((st) => (
-                <button
-                  key={st || 'all'}
-                  type="button"
-                  onClick={() => {
-                    setStatusFilter(st);
-                    setDsrOffset(0);
-                  }}
-                  className={`rounded-full px-3 py-1 text-xs font-semibold border transition ${
-                    statusFilter === st
-                      ? 'bg-indigo-600/25 border-indigo-500 text-indigo-200'
-                      : 'bg-gray-800 border-gray-700 text-gray-300 hover:text-white'
-                  }`}
-                >
-                  {st ? st.replace(/_/g, ' ') : 'All Statuses'}
-                </button>
-              ))}
-            </div>
+            <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+              <div className="bg-inset/40 px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {['', 'pending', 'in_progress', 'completed', 'rejected'].map((st) => (
+                    <button
+                      key={st || 'all'}
+                      type="button"
+                      onClick={() => {
+                        setStatusFilter(st);
+                        setDsrOffset(0);
+                      }}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold border capitalize transition-colors ${
+                        statusFilter === st
+                          ? 'bg-accent-soft border-accent-border text-accent-ink'
+                          : 'bg-card border-line text-ink-secondary hover:bg-hover hover:text-ink'
+                      }`}
+                    >
+                      {st ? st.replace(/_/g, ' ') : 'All Statuses'}
+                    </button>
+                  ))}
+                </div>
+                <span className="font-mono text-xs text-ink-muted tabular-nums">
+                  {formatNumber(dsrTotal)} {dsrTotal === 1 ? 'request' : 'requests'}
+                </span>
+              </div>
 
-            <div className="bg-gray-800 border border-gray-700 rounded-xl overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-700 text-sm">
-                  <thead className="bg-gray-900/60 text-xs uppercase text-gray-400">
+              <div className="bg-card overflow-x-auto">
+                <table className="min-w-full divide-y divide-line text-sm">
+                  <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
                     <tr>
                       <th className="px-4 py-3 text-left">ID</th>
                       <th className="px-4 py-3 text-left">Requester (Masked)</th>
@@ -404,59 +637,62 @@ export default function PrivacyAdmin() {
                       <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-700/70">
+                  <tbody className="divide-y divide-line">
                     {loading && dsrs.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="px-4 py-10 text-center text-gray-400">
-                          Loading data requests…
+                        <td colSpan={7} className="px-4 py-10 text-center text-ink-muted">
+                          Loading data requests...
                         </td>
                       </tr>
                     ) : dsrs.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="px-4 py-10 text-center text-gray-400">
+                        <td colSpan={7} className="px-4 py-10 text-center text-ink-muted">
                           No data requests found for this filter.
                         </td>
                       </tr>
                     ) : (
                       dsrs.map((r) => (
-                        <tr key={r.id} className="hover:bg-gray-700/30">
-                          <td className="px-4 py-3 font-mono text-xs text-gray-300">#{r.id}</td>
+                        <tr key={r.id} className="hover:bg-hover/60 transition-colors">
+                          <td className="px-4 py-3 font-mono text-xs text-ink-secondary tabular-nums">
+                            #{r.id}
+                          </td>
                           <td className="px-4 py-3">
-                            <div className="font-mono text-xs text-gray-200">{r.masked_user_id}</div>
+                            <div className="font-mono text-xs text-ink">{r.masked_user_id}</div>
                             {r.discord_username && (
-                              <div className="text-xs text-gray-400">@{r.discord_username}</div>
+                              <div className="text-xs text-ink-muted">@{r.discord_username}</div>
                             )}
                           </td>
-                          <td className="px-4 py-3 text-gray-200">{r.request_type_label}</td>
+                          <td className="px-4 py-3 text-ink font-medium">{r.request_type_label}</td>
                           <td className="px-4 py-3">
                             {r.identity_verified ? (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-                                <CheckBadgeIcon className="h-3.5 w-3.5" />
+                              <span className="inline-flex items-center gap-1 rounded-md bg-sage-bg border border-sage-border px-2 py-0.5 text-xs font-semibold text-sage-ink">
+                                <CheckBadgeIcon className="h-3.5 w-3.5" aria-hidden="true" />
                                 Verified
                               </span>
                             ) : (
-                              <span className="inline-flex rounded-full bg-gray-700 px-2.5 py-0.5 text-xs text-gray-300">
+                              <span className="inline-flex rounded-md bg-inset border border-line px-2 py-0.5 text-xs font-medium text-ink-muted">
                                 Unverified
                               </span>
                             )}
                           </td>
                           <td className="px-4 py-3">
                             <span
-                              className={`inline-flex rounded-full border px-2.5 py-0.5 text-xs font-semibold capitalize ${
-                                STATUS_BADGES[r.status] || 'bg-gray-700 text-gray-200 border-gray-600'
+                              className={`inline-flex rounded-md border px-2 py-0.5 text-xs font-semibold capitalize ${
+                                STATUS_BADGES[r.status] ||
+                                'bg-inset text-ink-secondary border-line'
                               }`}
                             >
                               {r.status.replace(/_/g, ' ')}
                             </span>
                           </td>
-                          <td className="px-4 py-3 text-xs text-gray-400">
+                          <td className="px-4 py-3 text-xs text-ink-muted">
                             <TimeDisplay value={r.created_at} />
                           </td>
                           <td className="px-4 py-3 text-right">
                             <button
                               type="button"
                               onClick={() => openDsrDetail(r.id)}
-                              className="rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 px-3 py-1.5 text-xs font-semibold text-indigo-200 transition"
+                              className="wlm-pressable rounded-lg bg-accent-soft hover:bg-accent-soft-hover border border-accent-border px-3 py-1.5 text-xs font-semibold text-accent-ink"
                             >
                               Inspect
                             </button>
@@ -467,17 +703,20 @@ export default function PrivacyAdmin() {
                   </tbody>
                 </table>
               </div>
+
               {dsrTotal > PAGE_SIZE && (
-                <div className="flex items-center justify-between px-4 py-3 bg-gray-900/50 border-t border-gray-700 text-xs text-gray-400">
-                  <span>
-                    Showing {dsrOffset + 1}–{Math.min(dsrOffset + PAGE_SIZE, dsrTotal)} of {dsrTotal}
+                <div className="flex items-center justify-between px-4 sm:px-5 py-3 bg-inset/35 text-xs text-ink-muted">
+                  <span className="font-mono tabular-nums">
+                    Showing {formatNumber(dsrOffset + 1)} to{' '}
+                    {formatNumber(Math.min(dsrOffset + PAGE_SIZE, dsrTotal))} of{' '}
+                    {formatNumber(dsrTotal)}
                   </span>
                   <div className="flex gap-2">
                     <button
                       type="button"
                       disabled={dsrOffset === 0 || loading}
                       onClick={() => setDsrOffset((o) => Math.max(0, o - PAGE_SIZE))}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                      className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-3 py-1.5 font-semibold text-ink"
                     >
                       Previous
                     </button>
@@ -485,7 +724,7 @@ export default function PrivacyAdmin() {
                       type="button"
                       disabled={dsrOffset + PAGE_SIZE >= dsrTotal || loading}
                       onClick={() => setDsrOffset((o) => o + PAGE_SIZE)}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                      className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-3 py-1.5 font-semibold text-ink"
                     >
                       Next
                     </button>
@@ -501,15 +740,22 @@ export default function PrivacyAdmin() {
             id={`${fieldId}-panel-archive`}
             role="tabpanel"
             aria-labelledby={`${fieldId}-tab-archive`}
-            className="space-y-3"
           >
-            <p className="text-xs text-gray-400">
-              Finalized requests older than the archive threshold are moved here with a one-way salted SHA-256 user hash (no plaintext Discord IDs, usernames, or free-text notes).
-            </p>
-            <div className="bg-gray-800 border border-gray-700 rounded-xl overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-700 text-sm">
-                  <thead className="bg-gray-900/60 text-xs uppercase text-gray-400">
+            <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+              <div className="bg-inset/40 px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-ink-secondary leading-relaxed max-w-3xl">
+                  Finalized requests older than the archive threshold are moved here with a one-way
+                  salted SHA-256 user hash (no plaintext Discord IDs, usernames, or free-text
+                  notes).
+                </p>
+                <span className="font-mono text-xs text-ink-muted tabular-nums shrink-0">
+                  {formatNumber(archiveTotal)} {archiveTotal === 1 ? 'entry' : 'entries'}
+                </span>
+              </div>
+
+              <div className="bg-card overflow-x-auto">
+                <table className="min-w-full divide-y divide-line text-sm">
+                  <thead className="bg-inset/55 font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted">
                     <tr>
                       <th className="px-4 py-3 text-left">Original ID</th>
                       <th className="px-4 py-3 text-left">User Hash (SHA-256)</th>
@@ -519,32 +765,38 @@ export default function PrivacyAdmin() {
                       <th className="px-4 py-3 text-left">Archived</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-700/70">
+                  <tbody className="divide-y divide-line">
                     {loading && archive.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="px-4 py-10 text-center text-gray-400">
-                          Loading archived compliance entries…
+                        <td colSpan={6} className="px-4 py-10 text-center text-ink-muted">
+                          Loading archived compliance entries...
                         </td>
                       </tr>
                     ) : archive.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="px-4 py-10 text-center text-gray-400">
+                        <td colSpan={6} className="px-4 py-10 text-center text-ink-muted">
                           No archived compliance entries yet.
                         </td>
                       </tr>
                     ) : (
                       archive.map((row) => (
-                        <tr key={row.id}>
-                          <td className="px-4 py-3 font-mono text-xs text-gray-300">#{row.original_dsr_id}</td>
-                          <td className="px-4 py-3 font-mono text-xs text-gray-400">
-                            {row.user_id_hash.slice(0, 16)}…
+                        <tr key={row.id} className="hover:bg-hover/60 transition-colors">
+                          <td className="px-4 py-3 font-mono text-xs text-ink-secondary tabular-nums">
+                            #{row.original_dsr_id}
                           </td>
-                          <td className="px-4 py-3 text-gray-200 capitalize">{row.request_type}</td>
-                          <td className="px-4 py-3 text-gray-200 capitalize">{row.final_status}</td>
-                          <td className="px-4 py-3 text-xs text-gray-300">
+                          <td className="px-4 py-3 font-mono text-xs text-ink-muted">
+                            {row.user_id_hash.slice(0, 16)}...
+                          </td>
+                          <td className="px-4 py-3 text-ink font-medium capitalize">
+                            {row.request_type}
+                          </td>
+                          <td className="px-4 py-3 text-ink-secondary capitalize">
+                            {row.final_status}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-ink-secondary">
                             {row.identity_verified ? 'Yes' : 'No'}
                           </td>
-                          <td className="px-4 py-3 text-xs text-gray-400">
+                          <td className="px-4 py-3 text-xs text-ink-muted">
                             <TimeDisplay value={row.archived_at} />
                           </td>
                         </tr>
@@ -553,18 +805,20 @@ export default function PrivacyAdmin() {
                   </tbody>
                 </table>
               </div>
+
               {archiveTotal > PAGE_SIZE && (
-                <div className="flex items-center justify-between px-4 py-3 bg-gray-900/50 border-t border-gray-700 text-xs text-gray-400">
-                  <span>
-                    Showing {archiveOffset + 1}–{Math.min(archiveOffset + PAGE_SIZE, archiveTotal)} of{' '}
-                    {archiveTotal}
+                <div className="flex items-center justify-between px-4 sm:px-5 py-3 bg-inset/35 text-xs text-ink-muted">
+                  <span className="font-mono tabular-nums">
+                    Showing {formatNumber(archiveOffset + 1)} to{' '}
+                    {formatNumber(Math.min(archiveOffset + PAGE_SIZE, archiveTotal))} of{' '}
+                    {formatNumber(archiveTotal)}
                   </span>
                   <div className="flex gap-2">
                     <button
                       type="button"
                       disabled={archiveOffset === 0 || loading}
                       onClick={() => setArchiveOffset((o) => Math.max(0, o - PAGE_SIZE))}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                      className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-3 py-1.5 font-semibold text-ink"
                     >
                       Previous
                     </button>
@@ -572,7 +826,7 @@ export default function PrivacyAdmin() {
                       type="button"
                       disabled={archiveOffset + PAGE_SIZE >= archiveTotal || loading}
                       onClick={() => setArchiveOffset((o) => o + PAGE_SIZE)}
-                      className="rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-40 px-3 py-1 text-gray-200"
+                      className="wlm-pressable rounded-lg bg-card hover:bg-hover border border-line disabled:opacity-40 px-3 py-1.5 font-semibold text-ink"
                     >
                       Next
                     </button>
@@ -588,111 +842,153 @@ export default function PrivacyAdmin() {
             id={`${fieldId}-panel-settings`}
             role="tabpanel"
             aria-labelledby={`${fieldId}-tab-settings`}
-            className="grid grid-cols-1 lg:grid-cols-2 gap-6"
           >
-            <form
-              onSubmit={handleSaveSettings}
-              className="bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-4"
-            >
-              <h2 className="text-lg font-semibold text-white">Privacy &amp; Retention Settings</h2>
-              <div>
-                <label
-                  htmlFor={`${fieldId}-dsr-url`}
-                  className="block text-sm font-medium text-gray-200 mb-1"
-                >
-                  Public Data Request URL (shown in moderation DMs)
-                </label>
-                <input
-                  id={`${fieldId}-dsr-url`}
-                  type="url"
-                  value={settingsForm.public_dsr_url}
-                  onChange={(e) =>
-                    setSettingsForm((prev) => ({ ...prev, public_dsr_url: e.target.value }))
-                  }
-                  placeholder="https://bot.example.com/privacy/request"
-                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white placeholder-gray-500"
-                />
-                <p className="text-xs text-gray-400 mt-1">
-                  Included as a plain-English &ldquo;Your data rights&rdquo; footer on timeout, kick, and ban DMs.
-                </p>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="wlm-ledger rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card">
+              <form onSubmit={handleSaveSettings} className="p-6 space-y-5">
                 <div>
-                  <label
-                    htmlFor={`${fieldId}-retention-days`}
-                    className="block text-sm font-medium text-gray-200 mb-1"
-                  >
-                    General Retention Window (days)
-                  </label>
-                  <input
-                    id={`${fieldId}-retention-days`}
-                    type="number"
-                    min={30}
-                    max={3650}
-                    value={settingsForm.retention_days}
-                    onChange={(e) =>
-                      setSettingsForm((prev) => ({ ...prev, retention_days: e.target.value }))
-                    }
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
-                  />
+                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
+                    POLICY CONFIGURATION
+                  </p>
+                  <h2 className="font-display text-lg font-bold text-ink mt-0.5">
+                    Privacy &amp; Retention Settings
+                  </h2>
                 </div>
-                <div>
-                  <label
-                    htmlFor={`${fieldId}-archive-days`}
-                    className="block text-sm font-medium text-gray-200 mb-1"
-                  >
-                    Archive Finalized DSRs After (days)
-                  </label>
-                  <input
-                    id={`${fieldId}-archive-days`}
-                    type="number"
-                    min={7}
-                    max={3650}
-                    value={settingsForm.dsr_archive_days}
-                    onChange={(e) =>
-                      setSettingsForm((prev) => ({ ...prev, dsr_archive_days: e.target.value }))
-                    }
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white"
-                  />
-                </div>
-              </div>
-              <button
-                type="submit"
-                disabled={busy}
-                className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-white transition"
-              >
-                {busy ? 'Saving...' : 'Save Privacy Settings'}
-              </button>
-              {settings?.updated_at && (
-                <p className="text-xs text-gray-400">
-                  Last saved <TimeDisplay value={settings.updated_at} />
-                </p>
-              )}
-            </form>
 
-            <div className="bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-4">
-              <h2 className="text-lg font-semibold text-white">Daily Retention Sweep</h2>
-              <p className="text-sm text-gray-300 leading-relaxed">
-                Runs automatically once every 24 hours to archive old finalized DSRs (with fail-closed archive verification before deleting live rows), anonymize old lifted opt-outs and revoked consents, and prune expired sessions and old channel-health snapshots.
-              </p>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setConfirmRetention(true)}
-                className="rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-on-accent transition"
-              >
-                {busy ? 'Running Sweep...' : 'Run Retention Sweep Now'}
-              </button>
-              {retentionReport && (
-                <div className="rounded-lg bg-gray-900 border border-gray-700 p-4 text-xs text-gray-200 space-y-1">
-                  <p>DSRs archived: <strong>{retentionReport.dsrs_archived}</strong></p>
-                  <p>DSRs skipped (archive integrity mismatch): <strong>{retentionReport.dsrs_skipped_integrity}</strong></p>
-                  <p>Old lifted restrictions anonymized: <strong>{retentionReport.lifted_restrictions_anonymized}</strong></p>
-                  <p>Old revoked consents anonymized: <strong>{retentionReport.revoked_consents_scrubbed}</strong></p>
-                  <p>Stale sessions pruned: <strong>{retentionReport.stale_sessions_pruned}</strong></p>
-                  <p>Old SAM history rows pruned: <strong>{retentionReport.sam_history_pruned}</strong></p>
+                <div>
+                  <label
+                    htmlFor={`${fieldId}-dsr-url`}
+                    className="block text-sm font-medium text-ink mb-1.5"
+                  >
+                    Public Data Request URL (shown in moderation DMs)
+                  </label>
+                  <input
+                    id={`${fieldId}-dsr-url`}
+                    type="url"
+                    value={settingsForm.public_dsr_url}
+                    onChange={(e) =>
+                      setSettingsForm((prev) => ({ ...prev, public_dsr_url: e.target.value }))
+                    }
+                    placeholder="https://bot.example.com/privacy/request"
+                    className="w-full rounded-lg bg-canvas border border-line-strong px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
+                  />
+                  <p className="text-xs text-ink-muted mt-1.5 leading-relaxed">
+                    Included as a plain-English &ldquo;Your data rights&rdquo; footer on timeout,
+                    kick, and ban DMs.
+                  </p>
                 </div>
-              )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor={`${fieldId}-retention-days`}
+                      className="block text-sm font-medium text-ink mb-1.5"
+                    >
+                      General Retention Window (days)
+                    </label>
+                    <input
+                      id={`${fieldId}-retention-days`}
+                      type="number"
+                      min={30}
+                      max={3650}
+                      value={settingsForm.retention_days}
+                      onChange={(e) =>
+                        setSettingsForm((prev) => ({ ...prev, retention_days: e.target.value }))
+                      }
+                      className="w-full rounded-lg bg-canvas border border-line-strong px-3 py-2 text-sm font-mono text-ink"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor={`${fieldId}-archive-days`}
+                      className="block text-sm font-medium text-ink mb-1.5"
+                    >
+                      Archive Finalized DSRs After (days)
+                    </label>
+                    <input
+                      id={`${fieldId}-archive-days`}
+                      type="number"
+                      min={7}
+                      max={3650}
+                      value={settingsForm.dsr_archive_days}
+                      onChange={(e) =>
+                        setSettingsForm((prev) => ({ ...prev, dsr_archive_days: e.target.value }))
+                      }
+                      className="w-full rounded-lg bg-canvas border border-line-strong px-3 py-2 text-sm font-mono text-ink"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="wlm-pressable rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-60 px-4 py-2 text-sm font-semibold text-on-accent"
+                  >
+                    {busy ? 'Saving...' : 'Save Privacy Settings'}
+                  </button>
+                  {settings?.updated_at && (
+                    <p className="text-xs text-ink-muted">
+                      Last saved <TimeDisplay value={settings.updated_at} />
+                    </p>
+                  )}
+                </div>
+              </form>
+
+              <div className="p-6 space-y-5 bg-inset/25">
+                <div>
+                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-ochre-ink">
+                    SCHEDULED MAINTENANCE
+                  </p>
+                  <h2 className="font-display text-lg font-bold text-ink mt-0.5">
+                    Daily Retention Sweep
+                  </h2>
+                </div>
+
+                <p className="text-sm text-ink-secondary leading-relaxed">
+                  Runs automatically once every 24 hours to archive old finalized DSRs (with
+                  fail-closed archive verification before deleting live rows), anonymize old lifted
+                  opt-outs and revoked consents, and prune expired sessions and old channel-health
+                  snapshots.
+                </p>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmRetention(true)}
+                  className="wlm-pressable rounded-lg bg-ochre-fill hover:opacity-90 disabled:opacity-60 px-4 py-2 text-sm font-semibold text-on-accent"
+                >
+                  {busy ? 'Running Sweep...' : 'Run Retention Sweep Now'}
+                </button>
+
+                {retentionReport && (
+                  <dl className="rounded-xl bg-card border border-line divide-y divide-line text-xs">
+                    {[
+                      ['DSRs archived', retentionReport.dsrs_archived],
+                      [
+                        'DSRs skipped (archive integrity mismatch)',
+                        retentionReport.dsrs_skipped_integrity,
+                      ],
+                      [
+                        'Old lifted restrictions anonymized',
+                        retentionReport.lifted_restrictions_anonymized,
+                      ],
+                      [
+                        'Old revoked consents anonymized',
+                        retentionReport.revoked_consents_scrubbed,
+                      ],
+                      ['Stale sessions pruned', retentionReport.stale_sessions_pruned],
+                      ['Old SAM history rows pruned', retentionReport.sam_history_pruned],
+                    ].map(([label, val]) => (
+                      <div key={label} className="px-4 py-2.5 flex items-center justify-between gap-3">
+                        <dt className="text-ink-secondary">{label}</dt>
+                        <dd className="font-mono font-bold text-ink tabular-nums">
+                          {formatNumber(val ?? 0)}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -701,7 +997,8 @@ export default function PrivacyAdmin() {
       {/* DSR Detail Modal */}
       {selectedDsr && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-[2px]"
+          style={{ backgroundColor: 'var(--scrim)' }}
           role="dialog"
           aria-modal="true"
           aria-labelledby="privacy-dsr-modal-title"
@@ -709,13 +1006,23 @@ export default function PrivacyAdmin() {
             if (e.target === e.currentTarget) closeDsrModal();
           }}
         >
-          <div className="bg-gray-800 border border-gray-700 rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5 shadow-2xl">
-            <div className="flex items-start justify-between gap-4">
+          <div
+            ref={modalRef}
+            tabIndex={-1}
+            className="wlm-popover rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto divide-y divide-line focus:outline-none"
+          >
+            <div className="px-6 py-4 flex items-start justify-between gap-4 bg-card">
               <div>
-                <h2 id="privacy-dsr-modal-title" className="text-lg font-bold text-white">
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-accent-ink">
+                  DATA SUBJECT REQUEST / #{selectedDsr.id}
+                </p>
+                <h2
+                  id="privacy-dsr-modal-title"
+                  className="font-display text-lg font-bold text-ink mt-0.5"
+                >
                   Data Request #{selectedDsr.id} · {selectedDsr.request_type_label}
                 </h2>
-                <p className="text-xs text-gray-400 font-mono mt-0.5">
+                <p className="text-xs text-ink-muted font-mono mt-0.5">
                   User ID: {selectedDsr.discord_user_id}
                   {selectedDsr.discord_username ? ` (@${selectedDsr.discord_username})` : ''}
                 </p>
@@ -724,33 +1031,37 @@ export default function PrivacyAdmin() {
                 type="button"
                 disabled={busy}
                 onClick={closeDsrModal}
-                className="text-gray-400 hover:text-white p-1 disabled:opacity-40"
+                className="wlm-pressable text-ink-muted hover:text-ink hover:bg-hover p-1.5 rounded-lg disabled:opacity-40"
                 aria-label="Close modal"
               >
-                <XMarkIcon className="h-5 w-5" />
+                <XMarkIcon className="h-5 w-5" aria-hidden="true" />
               </button>
             </div>
 
             {selectedDsr.requester_notes && (
-              <div className="rounded-lg bg-gray-900 border border-gray-700 p-3.5 text-sm text-gray-200">
-                <p className="text-xs uppercase text-gray-400 mb-1">Requester Notes</p>
-                <p className="whitespace-pre-wrap">{selectedDsr.requester_notes}</p>
+              <div className="px-6 py-4 bg-inset/35 text-sm text-ink">
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted mb-1">
+                  Requester Notes
+                </p>
+                <p className="whitespace-pre-wrap text-ink-secondary leading-relaxed">
+                  {selectedDsr.requester_notes}
+                </p>
               </div>
             )}
 
             {/* Step 1: Identity Verification */}
-            <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="px-6 py-4 bg-card flex flex-wrap items-center justify-between gap-3">
               <div>
-                <p className="text-sm font-semibold text-white">1. Identity Verification</p>
-                <p className="text-xs text-gray-400">
+                <p className="text-sm font-semibold text-ink">1. Identity Verification</p>
+                <p className="text-xs text-ink-muted mt-0.5">
                   {selectedDsr.identity_verified
-                    ? 'Verified — exports and erasure actions are unlocked.'
+                    ? 'Verified. Exports and erasure actions are unlocked.'
                     : 'Confirm the requester owns this Discord account before exporting or deleting data.'}
                 </p>
               </div>
               {selectedDsr.identity_verified ? (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 px-3 py-1 text-xs font-semibold text-emerald-300">
-                  <CheckBadgeIcon className="h-4 w-4" />
+                <span className="inline-flex items-center gap-1.5 rounded-md bg-sage-bg border border-sage-border px-3 py-1 text-xs font-semibold text-sage-ink">
+                  <CheckBadgeIcon className="h-4 w-4" aria-hidden="true" />
                   Verified
                 </span>
               ) : (
@@ -758,7 +1069,7 @@ export default function PrivacyAdmin() {
                   type="button"
                   disabled={busy}
                   onClick={handleVerifyIdentity}
-                  className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-3.5 py-2 text-xs font-semibold text-white transition"
+                  className="wlm-pressable rounded-lg bg-sage-fill hover:opacity-90 disabled:opacity-60 px-3.5 py-2 text-xs font-semibold text-on-accent"
                 >
                   Mark Identity Verified
                 </button>
@@ -766,11 +1077,12 @@ export default function PrivacyAdmin() {
             </div>
 
             {/* Step 2: Export */}
-            <div className="rounded-xl bg-gray-900/70 border border-gray-700 p-4 space-y-3">
+            <div className="px-6 py-4 bg-card space-y-3">
               <div>
-                <p className="text-sm font-semibold text-white">2. Subject Data Export</p>
-                <p className="text-xs text-gray-400">
-                  Downloads a member-safe export (internal staff notes omitted) and writes an accountability log entry.
+                <p className="text-sm font-semibold text-ink">2. Subject Data Export</p>
+                <p className="text-xs text-ink-muted mt-0.5">
+                  Downloads a member-safe export (internal staff notes omitted) and writes an
+                  accountability log entry.
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -778,18 +1090,18 @@ export default function PrivacyAdmin() {
                   type="button"
                   disabled={busy || !selectedDsr.identity_verified}
                   onClick={() => handleAdminExport('json')}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-white"
+                  className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-on-accent"
                 >
-                  <ArrowDownTrayIcon className="h-4 w-4" />
+                  <ArrowDownTrayIcon className="h-4 w-4" aria-hidden="true" />
                   Export JSON
                 </button>
                 <button
                   type="button"
                   disabled={busy || !selectedDsr.identity_verified}
                   onClick={() => handleAdminExport('csv')}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-gray-100"
+                  className="wlm-pressable inline-flex items-center gap-1.5 rounded-lg bg-canvas hover:bg-hover border border-line disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-ink"
                 >
-                  <ArrowDownTrayIcon className="h-4 w-4" />
+                  <ArrowDownTrayIcon className="h-4 w-4" aria-hidden="true" />
                   Export CSV
                 </button>
               </div>
@@ -799,43 +1111,50 @@ export default function PrivacyAdmin() {
             {selectedDsr.request_type === 'erasure' &&
               selectedDsr.status !== 'completed' &&
               selectedDsr.status !== 'rejected' && (
-                <div className="rounded-xl bg-red-950/30 border border-red-700/60 p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-3">
+                <div className="px-6 py-4 bg-clay-bg/50 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <p className="text-sm font-semibold text-red-200">3. Execute Erasure</p>
-                      <p className="text-xs text-red-100/80">
-                        Erasure requests can only be completed by running this atomic erasure workflow.
+                      <p className="text-sm font-semibold text-clay-ink">3. Execute Erasure</p>
+                      <p className="text-xs text-ink-secondary mt-0.5">
+                        Erasure requests can only be completed by running this atomic erasure
+                        workflow.
                       </p>
                     </div>
                     <button
                       type="button"
                       disabled={busy || !selectedDsr.identity_verified}
                       onClick={handlePreviewErasure}
-                      className="rounded-lg bg-clay-fill hover:opacity-90 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-on-accent"
+                      className="wlm-pressable rounded-lg bg-clay-fill hover:opacity-90 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-on-accent"
                     >
                       Preview Impact
                     </button>
                   </div>
                   {erasurePreview && (
-                    <div className="rounded-lg bg-gray-900 border border-red-600/40 p-3 text-xs text-gray-200 space-y-1.5">
+                    <div className="rounded-xl bg-card border border-clay-border p-4 text-xs text-ink-secondary space-y-2">
                       <p>
-                        <strong>Delete ({erasurePreview.total_deleted}):</strong>{' '}
+                        <strong className="text-ink">
+                          Delete ({formatNumber(erasurePreview.total_deleted)}):
+                        </strong>{' '}
                         {formatSteps(erasurePreview.steps, ['hard_delete'])}
                       </p>
                       <p>
-                        <strong>Anonymize ({erasurePreview.total_anonymized}):</strong>{' '}
+                        <strong className="text-ink">
+                          Anonymize ({formatNumber(erasurePreview.total_anonymized)}):
+                        </strong>{' '}
                         {formatSteps(erasurePreview.steps, ['anonymize', 'sentinel'])}
                       </p>
                       <p>
-                        <strong>Exempt Safety Records ({erasurePreview.total_exempt}):</strong>{' '}
+                        <strong className="text-ink">
+                          Exempt Safety Records ({formatNumber(erasurePreview.total_exempt)}):
+                        </strong>{' '}
                         {formatSteps(erasurePreview.steps, ['exempt'])}
                       </p>
                       {(erasurePreview.steps || []).some(
                         (s) => s.action === 'retained_shared_network' && s.row_count > 0
                       ) && (
-                        <p className="text-indigo-200">
+                        <p className="text-accent-ink">
                           <strong>Retained (Shared Community Network):</strong>{' '}
-                          {formatSteps(erasurePreview.steps, ['retained_shared_network'])} — use the
+                          {formatSteps(erasurePreview.steps, ['retained_shared_network'])}. Use the
                           Bot Owner Network Erasure tool or member all-servers deletion to erase
                           shared network records.
                         </p>
@@ -844,9 +1163,9 @@ export default function PrivacyAdmin() {
                         type="button"
                         disabled={busy}
                         onClick={() => setConfirmExecute(true)}
-                        className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-red-600 hover:bg-red-500 px-3.5 py-2 text-xs font-semibold text-white"
+                        className="wlm-pressable mt-1 inline-flex items-center gap-1.5 rounded-lg bg-clay-fill hover:opacity-90 px-3.5 py-2 text-xs font-semibold text-on-accent"
                       >
-                        <TrashIcon className="h-4 w-4" />
+                        <TrashIcon className="h-4 w-4" aria-hidden="true" />
                         Execute Permanent Erasure
                       </button>
                     </div>
@@ -855,17 +1174,18 @@ export default function PrivacyAdmin() {
               )}
 
             {/* Status & Admin Notes */}
-            <div className="space-y-3 border-t border-gray-700 pt-4">
+            <div className="px-6 py-4 bg-card space-y-4">
               {isCompletedErasure && (
-                <div className="rounded-lg bg-emerald-950/40 border border-emerald-700/50 px-3.5 py-2.5 text-xs text-emerald-200">
-                  This erasure request has been finalized via the Execute Erasure workflow and is now read-only.
+                <div className="rounded-lg bg-sage-bg border border-sage-border px-3.5 py-2.5 text-xs text-sage-ink">
+                  This erasure request has been finalized via the Execute Erasure workflow and is
+                  now read-only.
                 </div>
               )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label
                     htmlFor={`${fieldId}-dsr-status`}
-                    className="block text-xs font-medium text-gray-300 mb-1"
+                    className="block text-xs font-semibold text-ink-secondary mb-1.5"
                   >
                     Status
                   </label>
@@ -873,12 +1193,15 @@ export default function PrivacyAdmin() {
                     id={`${fieldId}-dsr-status`}
                     value={statusDraft}
                     onChange={(e) => setStatusDraft(e.target.value)}
-                    disabled={selectedDsr.status === 'completed' || selectedDsr.status === 'rejected'}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white disabled:opacity-60"
+                    disabled={
+                      selectedDsr.status === 'completed' || selectedDsr.status === 'rejected'
+                    }
+                    className="w-full rounded-lg bg-canvas border border-line-strong px-3 py-2 text-sm text-ink disabled:opacity-60"
                   >
                     <option value="pending">Pending</option>
                     <option value="in_progress">In Progress</option>
-                    {(selectedDsr.request_type !== 'erasure' || selectedDsr.status === 'completed') && (
+                    {(selectedDsr.request_type !== 'erasure' ||
+                      selectedDsr.status === 'completed') && (
                       <option value="completed">Completed</option>
                     )}
                     <option value="rejected">Rejected</option>
@@ -888,7 +1211,7 @@ export default function PrivacyAdmin() {
               <div>
                 <label
                   htmlFor={`${fieldId}-dsr-notes`}
-                  className="block text-xs font-medium text-gray-300 mb-1"
+                  className="block text-xs font-semibold text-ink-secondary mb-1.5"
                 >
                   Internal Admin Notes (never exported to members)
                 </label>
@@ -898,15 +1221,15 @@ export default function PrivacyAdmin() {
                   value={noteDraft}
                   disabled={isCompletedErasure}
                   onChange={(e) => setNoteDraft(e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-sm text-white disabled:opacity-60"
+                  className="w-full rounded-lg bg-canvas border border-line-strong px-3 py-2 text-sm text-ink disabled:opacity-60"
                 />
               </div>
-              <div className="flex justify-end gap-2">
+              <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
                   disabled={busy}
                   onClick={closeDsrModal}
-                  className="rounded-lg bg-gray-700 hover:bg-gray-600 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-gray-100"
+                  className="wlm-pressable rounded-lg bg-inset hover:bg-hover border border-line disabled:opacity-50 px-4 py-2 text-xs font-semibold text-ink"
                 >
                   Close
                 </button>
@@ -915,7 +1238,7 @@ export default function PrivacyAdmin() {
                     type="button"
                     disabled={busy}
                     onClick={handleSaveDsr}
-                    className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 px-4 py-2 text-xs font-semibold text-white"
+                    className="wlm-pressable rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-60 px-4 py-2 text-xs font-semibold text-on-accent"
                   >
                     Save Changes
                   </button>

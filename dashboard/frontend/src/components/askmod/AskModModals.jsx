@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   ArrowTopRightOnSquareIcon,
   CheckCircleIcon,
@@ -13,15 +13,16 @@ import {
 } from '@heroicons/react/24/outline';
 import TimeDisplay from '../TimeDisplay';
 import { useModalEscape } from '../modalStack';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { safeHttpsUrl } from '../../utils/format';
 import { topicLabel } from './constants';
 
 export function AskModStatusBadge({ status }) {
   const styles = {
-    open: 'bg-sky-500/20 text-sky-200 border-sky-500/40',
-    claimed: 'bg-indigo-500/20 text-indigo-200 border-indigo-500/40',
-    resolved: 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40',
-    closed: 'bg-gray-600/30 text-gray-300 border-gray-500/40',
+    open: 'bg-sky-bg text-sky-ink border-sky-border',
+    claimed: 'bg-accent-soft text-accent-ink border-accent-border',
+    resolved: 'bg-sage-bg text-sage-ink border-sage-border',
+    closed: 'bg-inset text-ink-muted border-line',
   };
   const labels = {
     open: 'Open',
@@ -31,7 +32,7 @@ export function AskModStatusBadge({ status }) {
   };
   return (
     <span
-      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${
+      className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border ${
         styles[status] || styles.closed
       }`}
     >
@@ -41,6 +42,7 @@ export function AskModStatusBadge({ status }) {
 }
 
 export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
+  const dialogRef = useRef(null);
   const [resolved, setResolved] = useState(true);
   const [summary, setSummary] = useState('');
 
@@ -49,6 +51,7 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
     setSummary('');
   }, [inquiry?.id]);
 
+  useFocusTrap(dialogRef, Boolean(inquiry));
   useModalEscape(Boolean(inquiry), onCancel, busy);
 
   if (!inquiry) return null;
@@ -61,17 +64,23 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
       aria-labelledby="askmod-close-title"
     >
       <div
-        className="fixed inset-0 bg-black/75"
+        className="fixed inset-0 backdrop-blur-[2px]"
+        style={{ backgroundColor: 'var(--scrim)' }}
         onClick={() => !busy && onCancel?.()}
         aria-hidden="true"
       />
-      <div className="relative z-10 bg-gray-900 border border-gray-700 rounded-xl max-w-lg w-full p-6 shadow-2xl space-y-4">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h3 id="askmod-close-title" className="text-lg font-semibold text-white">
-              Close Ask a Mod #{inquiry.id}
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="relative z-10 bg-card border border-line rounded-2xl max-w-lg w-full overflow-hidden focus:outline-none"
+        style={{ boxShadow: 'var(--shadow-dialog)' }}
+      >
+        <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-line bg-card">
+          <div className="min-w-0">
+            <h3 id="askmod-close-title" className="font-display text-lg font-bold text-ink">
+              Close Ask a Mod <span className="font-mono tabular-nums">#{inquiry.id}</span>
             </h3>
-            <p className="text-xs text-gray-400 mt-1">
+            <p className="text-xs text-ink-muted mt-1">
               {inquiry.subject} · Locks and archives the private Discord thread.
             </p>
           </div>
@@ -79,60 +88,64 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
             type="button"
             disabled={busy}
             onClick={() => !busy && onCancel?.()}
-            className="text-gray-400 hover:text-white p-1 disabled:opacity-50"
+            className="wlm-pressable text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover disabled:opacity-50"
             aria-label="Close modal"
           >
             <XMarkIcon className="h-5 w-5" />
           </button>
         </div>
 
-        <div className="space-y-2">
-          <p className="text-xs font-medium text-gray-300">Outcome</p>
-          <div className="flex flex-wrap gap-3">
-            <label className="inline-flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
-              <input
-                type="radio"
-                name="askmod-outcome"
-                checked={resolved}
-                onChange={() => setResolved(true)}
-                className="text-emerald-500 bg-gray-900 border-gray-600"
-              />
-              Resolved (question answered)
+        <div className="p-5 space-y-4">
+          <div className="space-y-2">
+            <p className="text-xs font-semibold uppercase tracking-[0.06em] text-ink-muted">
+              Outcome
+            </p>
+            <div className="flex flex-wrap gap-4">
+              <label className="inline-flex items-center gap-2 text-sm text-ink cursor-pointer">
+                <input
+                  type="radio"
+                  name="askmod-outcome"
+                  checked={resolved}
+                  onChange={() => setResolved(true)}
+                  className="accent-accent border-line bg-card"
+                />
+                Resolved (question answered)
+              </label>
+              <label className="inline-flex items-center gap-2 text-sm text-ink cursor-pointer">
+                <input
+                  type="radio"
+                  name="askmod-outcome"
+                  checked={!resolved}
+                  onChange={() => setResolved(false)}
+                  className="accent-accent border-line bg-card"
+                />
+                Closed (no further action)
+              </label>
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="askmod-close-summary" className="block text-xs font-semibold text-ink-secondary mb-1.5">
+              Closing summary (optional)
             </label>
-            <label className="inline-flex items-center gap-2 text-sm text-gray-200 cursor-pointer">
-              <input
-                type="radio"
-                name="askmod-outcome"
-                checked={!resolved}
-                onChange={() => setResolved(false)}
-                className="text-gray-400 bg-gray-900 border-gray-600"
-              />
-              Closed (no further action)
-            </label>
+            <textarea
+              id="askmod-close-summary"
+              rows={3}
+              maxLength={1000}
+              value={summary}
+              onChange={(e) => setSummary(e.target.value)}
+              placeholder="Posted inside the thread (and sent via DM if close DMs are enabled)..."
+              className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
+            />
           </div>
         </div>
 
-        <div>
-          <label htmlFor="askmod-close-summary" className="block text-sm font-medium text-gray-200 mb-1">
-            Closing summary (optional)
-          </label>
-          <textarea
-            id="askmod-close-summary"
-            rows={3}
-            maxLength={1000}
-            value={summary}
-            onChange={(e) => setSummary(e.target.value)}
-            placeholder="Posted inside the thread (and sent via DM if close DMs are enabled)…"
-            className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
-          />
-        </div>
-
-        <div className="flex justify-end gap-2 pt-2">
+        <div className="flex justify-end gap-2 px-5 py-3.5 bg-inset/35 border-t border-line">
           <button
             type="button"
             disabled={busy}
             onClick={onCancel}
-            className="px-4 py-2 rounded-lg text-sm bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-50"
+            className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-50"
           >
             Cancel
           </button>
@@ -140,9 +153,9 @@ export function AskModCloseModal({ inquiry, busy, onCancel, onSubmit }) {
             type="button"
             disabled={busy}
             onClick={() => onSubmit(resolved, summary.trim() || null)}
-            className="px-4 py-2 rounded-lg text-sm font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+            className="wlm-pressable px-4 py-2 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
           >
-            {busy ? 'Closing…' : resolved ? 'Mark Resolved & Archive' : 'Close & Archive'}
+            {busy ? 'Closing...' : resolved ? 'Mark Resolved & Archive' : 'Close & Archive'}
           </button>
         </div>
       </div>
@@ -163,6 +176,7 @@ export function AskModDetailModal({
   onSaveInternalNote,
 }) {
   const fieldId = useId();
+  const dialogRef = useRef(null);
   const [replyText, setReplyText] = useState('');
   const [internalNote, setInternalNote] = useState('');
 
@@ -179,6 +193,7 @@ export function AskModDetailModal({
     setInternalNote(inquiry?.internal_note || '');
   }, [inquiry?.id, inquiry?.internal_note]);
 
+  useFocusTrap(dialogRef, Boolean(inquiry));
   useModalEscape(Boolean(inquiry), onClose, busy);
 
   if (!inquiry) return null;
@@ -206,41 +221,47 @@ export function AskModDetailModal({
       aria-labelledby="askmod-detail-title"
     >
       <div
-        className="fixed inset-0 bg-black/75"
+        className="fixed inset-0 backdrop-blur-[2px]"
+        style={{ backgroundColor: 'var(--scrim)' }}
         onClick={() => !busy && onClose?.()}
         aria-hidden="true"
       />
-      <div className="relative z-10 bg-gray-900 border border-gray-700 rounded-xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="relative z-10 bg-card border border-line rounded-2xl max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden focus:outline-none"
+        style={{ boxShadow: 'var(--shadow-dialog)' }}
+      >
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 p-5 border-b border-gray-800">
+        <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-line bg-card">
           <div className="min-w-0 space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-mono text-gray-400">#{inquiry.id}</span>
+              <span className="text-xs font-mono text-ink-muted tabular-nums">#{inquiry.id}</span>
               <AskModStatusBadge status={inquiry.status} />
-              <span className="text-xs px-2 py-0.5 rounded-full bg-gray-800 border border-gray-700 text-gray-300">
+              <span className="text-xs px-2 py-0.5 rounded-md bg-inset border border-line text-ink-secondary">
                 {topicLabel(inquiry.topic)}
               </span>
               {inquiry.awaiting_staff && (
-                <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-500/40 font-medium">
+                <span className="text-xs px-2 py-0.5 rounded-md bg-ochre-bg text-ochre-ink border border-ochre-border font-semibold">
                   Awaiting Staff Reply
                 </span>
               )}
             </div>
-            <h3 id="askmod-detail-title" className="text-lg font-semibold text-white break-words">
+            <h3 id="askmod-detail-title" className="font-display text-lg font-bold text-ink break-words">
               {inquiry.subject}
             </h3>
-            <div className="flex flex-wrap items-center gap-3 text-xs text-gray-400">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-ink-muted">
               <button
                 type="button"
                 onClick={() => onOpenDossier(inquiry.author_id)}
-                className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 font-medium"
+                className="inline-flex items-center gap-1 text-accent-ink hover:underline font-semibold"
               >
-                <UserCircleIcon className="h-4 w-4" />
+                <UserCircleIcon className="h-4 w-4" aria-hidden="true" />
                 {inquiry.author_name}
               </button>
               {inquiry.author_active_warnings > 0 && (
-                <span className="inline-flex items-center gap-1 text-amber-300">
-                  <ExclamationTriangleIcon className="h-3.5 w-3.5" />
+                <span className="inline-flex items-center gap-1 text-ochre-ink font-semibold font-mono tabular-nums">
+                  <ExclamationTriangleIcon className="h-3.5 w-3.5" aria-hidden="true" />
                   {inquiry.author_active_warnings} active warning
                   {inquiry.author_active_warnings === 1 ? '' : 's'}
                 </span>
@@ -250,7 +271,9 @@ export function AskModDetailModal({
               {inquiry.claimed_by_name && (
                 <>
                   <span>·</span>
-                  <span className="text-indigo-300">Claimed by {inquiry.claimed_by_name}</span>
+                  <span className="text-accent-ink font-medium">
+                    Claimed by {inquiry.claimed_by_name}
+                  </span>
                 </>
               )}
               {safeThreadUrl && (
@@ -260,10 +283,10 @@ export function AskModDetailModal({
                     href={safeThreadUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200"
+                    className="inline-flex items-center gap-1 text-sky-ink hover:underline font-medium"
                   >
                     Open Discord Thread
-                    <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
+                    <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
                   </a>
                 </>
               )}
@@ -273,7 +296,7 @@ export function AskModDetailModal({
             type="button"
             disabled={busy}
             onClick={() => !busy && onClose?.()}
-            className="text-gray-400 hover:text-white p-1 disabled:opacity-50"
+            className="wlm-pressable text-ink-muted hover:text-ink p-1 rounded-lg hover:bg-hover disabled:opacity-50"
             aria-label="Close modal"
           >
             <XMarkIcon className="h-5 w-5" />
@@ -281,25 +304,25 @@ export function AskModDetailModal({
         </div>
 
         {/* Action Bar */}
-        <div className="flex flex-wrap items-center gap-2 px-5 py-3 bg-gray-800/40 border-b border-gray-800">
+        <div className="flex flex-wrap items-center gap-2 px-5 py-3 bg-inset/40 border-b border-line">
           {isActive ? (
             <>
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => onClaimToggle(inquiry.id, !claimedByMe)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600/25 hover:bg-indigo-600/40 text-indigo-200 border border-indigo-500/40 disabled:opacity-50"
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent-soft hover:bg-accent-soft-hover text-accent-ink border border-accent-border disabled:opacity-50"
               >
-                <HandRaisedIcon className="h-4 w-4" />
+                <HandRaisedIcon className="h-4 w-4" aria-hidden="true" />
                 {claimedByMe ? 'Unclaim' : inquiry.claimed_by ? 'Take Over Claim' : 'Claim Thread'}
               </button>
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => onOpenCloseModal(inquiry)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
               >
-                <CheckCircleIcon className="h-4 w-4" /> Resolve / Close Thread
+                <CheckCircleIcon className="h-4 w-4" aria-hidden="true" /> Resolve / Close Thread
               </button>
             </>
           ) : (
@@ -307,24 +330,24 @@ export function AskModDetailModal({
               type="button"
               disabled={busy}
               onClick={() => onReopen(inquiry.id)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50"
+              className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
             >
-              <LockOpenIcon className="h-4 w-4" /> Reopen Thread
+              <LockOpenIcon className="h-4 w-4" aria-hidden="true" /> Reopen Thread
             </button>
           )}
         </div>
 
         {/* Transcript & Staff Controls */}
-        <div className="overflow-y-auto p-5 space-y-5 flex-1">
+        <div className="overflow-y-auto divide-y divide-line flex-1 bg-card">
           {inquiry.close_summary && (
-            <div className="rounded-lg bg-emerald-950/30 border border-emerald-500/35 p-3 text-xs text-emerald-100">
-              <strong className="text-emerald-300">Closing Summary:</strong> {inquiry.close_summary}
+            <div className="bg-sage-bg px-5 py-3.5 text-xs text-sage-ink">
+              <strong className="font-semibold">Closing Summary:</strong> {inquiry.close_summary}
             </div>
           )}
 
           {/* Thread Transcript */}
-          <div className="space-y-3">
-            <h4 className="text-xs font-semibold uppercase tracking-wide text-gray-400">
+          <div className="p-5 space-y-3">
+            <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted tabular-nums">
               Private Thread Transcript ({messages.length} message{messages.length === 1 ? '' : 's'})
             </h4>
             <div className="space-y-2.5">
@@ -333,36 +356,36 @@ export function AskModDetailModal({
                   key={m.id}
                   className={`rounded-xl p-3.5 border ${
                     m.is_staff
-                      ? 'bg-indigo-950/35 border-indigo-500/35 ml-4'
-                      : 'bg-gray-800/60 border-gray-700/80 mr-4'
+                      ? 'bg-accent-soft/45 border-accent-border ml-4'
+                      : 'bg-inset/45 border-line mr-4'
                   } ${m.deleted_at ? 'opacity-65' : ''}`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-1.5">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-white">{m.author_name}</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-ink">{m.author_name}</span>
                       {m.is_staff ? (
-                        <span className="px-1.5 py-0.5 rounded bg-indigo-500/25 text-indigo-200 border border-indigo-500/40 text-[10px] font-medium">
+                        <span className="px-1.5 py-0.5 rounded bg-accent-soft text-accent-ink border border-accent-border text-[10px] font-semibold">
                           Staff
                         </span>
                       ) : (
-                        <span className="px-1.5 py-0.5 rounded bg-gray-700/70 text-gray-300 text-[10px] font-medium">
+                        <span className="px-1.5 py-0.5 rounded bg-card text-ink-secondary border border-line text-[10px] font-semibold">
                           Member
                         </span>
                       )}
                       {m.via_dashboard && (
-                        <span className="text-[10px] text-indigo-300/80">via Dashboard</span>
+                        <span className="text-[10px] text-accent-ink font-medium">via Dashboard</span>
                       )}
-                      {m.edited_at && <span className="text-[10px] text-gray-400">(edited)</span>}
+                      {m.edited_at && <span className="text-[10px] text-ink-muted">(edited)</span>}
                       {m.deleted_at && (
-                        <span className="text-[10px] text-rose-300">(deleted in Discord)</span>
+                        <span className="text-[10px] text-clay-ink font-medium">(deleted in Discord)</span>
                       )}
                     </div>
-                    <span className="text-gray-400">
+                    <span className="text-ink-muted">
                       <TimeDisplay value={m.created_at} />
                     </span>
                   </div>
                   {m.content && (
-                    <p className="text-sm text-gray-100 whitespace-pre-wrap break-words leading-relaxed">
+                    <p className="text-sm text-ink whitespace-pre-wrap break-words leading-relaxed">
                       {m.content}
                     </p>
                   )}
@@ -374,9 +397,9 @@ export function AskModDetailModal({
                           return (
                             <span
                               key={`${m.id}-att-${idx}`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-gray-900/80 border border-gray-700 text-xs text-gray-400"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-card border border-line text-xs text-ink-muted"
                             >
-                              <PaperClipIcon className="h-3.5 w-3.5" />
+                              <PaperClipIcon className="h-3.5 w-3.5" aria-hidden="true" />
                               {att.filename}
                             </span>
                           );
@@ -387,9 +410,9 @@ export function AskModDetailModal({
                             href={attHref}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-gray-900/80 border border-gray-700 text-xs text-sky-300 hover:text-sky-200"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-card hover:bg-hover border border-line text-xs text-sky-ink font-medium"
                           >
-                            <PaperClipIcon className="h-3.5 w-3.5" />
+                            <PaperClipIcon className="h-3.5 w-3.5" aria-hidden="true" />
                             {att.filename}
                           </a>
                         );
@@ -402,41 +425,43 @@ export function AskModDetailModal({
           </div>
 
           {/* Reply box */}
-          {isActive ? (
-            <form onSubmit={handleReplySubmit} className="space-y-2 pt-2 border-t border-gray-800">
-              <label htmlFor={`${fieldId}-reply`} className="block text-xs font-medium text-gray-300">
-                Reply into Private Discord Thread
-              </label>
-              <textarea
-                id={`${fieldId}-reply`}
-                rows={3}
-                maxLength={2000}
-                value={replyText}
-                onChange={(e) => setReplyText(e.target.value)}
-                placeholder="Write a moderator reply — it posts straight into the private Discord thread under your staff name…"
-                className="w-full rounded-lg bg-gray-800 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
-              />
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={busy || !replyText.trim()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
-                >
-                  <PaperAirplaneIcon className="h-4 w-4" />
-                  {busy ? 'Sending…' : 'Send Reply to Thread'}
-                </button>
+          <div className="p-5">
+            {isActive ? (
+              <form onSubmit={handleReplySubmit} className="space-y-2.5">
+                <label htmlFor={`${fieldId}-reply`} className="block text-xs font-semibold text-ink-secondary">
+                  Reply into Private Discord Thread
+                </label>
+                <textarea
+                  id={`${fieldId}-reply`}
+                  rows={3}
+                  maxLength={2000}
+                  value={replyText}
+                  onChange={(e) => setReplyText(e.target.value)}
+                  placeholder="Write a moderator reply. It posts straight into the private Discord thread under your staff name..."
+                  className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={busy || !replyText.trim()}
+                    className="wlm-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-40"
+                  >
+                    <PaperAirplaneIcon className="h-4 w-4" aria-hidden="true" />
+                    {busy ? 'Sending...' : 'Send Reply to Thread'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="rounded-lg bg-inset border border-line px-4 py-3 text-xs text-ink-muted flex items-center gap-2">
+                <LockClosedIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                This thread is archived. Reopen it above if you need to send another reply.
               </div>
-            </form>
-          ) : (
-            <div className="rounded-lg bg-gray-800/50 border border-gray-700 p-3 text-xs text-gray-400 flex items-center gap-2">
-              <LockClosedIcon className="h-4 w-4 shrink-0" />
-              This thread is archived. Reopen it above if you need to send another reply.
-            </div>
-          )}
+            )}
+          </div>
 
           {/* Private Internal Note */}
-          <div className="bg-gray-800/40 border border-gray-700/70 rounded-xl p-4 space-y-2.5">
-            <label htmlFor={`${fieldId}-internal-note`} className="block text-xs font-medium text-gray-300">
+          <div className="bg-inset/35 p-5 space-y-2.5">
+            <label htmlFor={`${fieldId}-internal-note`} className="block text-xs font-semibold text-ink-secondary">
               Staff-Only Internal Note (never posted in Discord or DMs)
             </label>
             <textarea
@@ -445,15 +470,15 @@ export function AskModDetailModal({
               maxLength={1500}
               value={internalNote}
               onChange={(e) => setInternalNote(e.target.value)}
-              placeholder="Handoff notes, context for other mods, or links to related incidents…"
-              className="w-full rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white placeholder-gray-500"
+              placeholder="Handoff notes, context for other mods, or links to related incidents..."
+              className="w-full rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
             />
             <div className="flex justify-end">
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => onSaveInternalNote(inquiry.id, internalNote)}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-50"
+                className="wlm-pressable px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-50"
               >
                 Save Internal Note
               </button>

@@ -12,8 +12,9 @@ import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import TimeDisplay from '../components/TimeDisplay';
-import { safeHttpsUrl } from '../utils/format';
+import { formatNumber, safeHttpsUrl } from '../utils/format';
 import { handleRovingKeyDown } from '../utils/a11y';
 import { ASK_MOD_TOPICS, topicLabel } from '../components/askmod/constants';
 import {
@@ -280,100 +281,173 @@ export default function AskAMod({ user }) {
   const totalItems = listData?.total || 0;
   const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const archivedCount = (counts?.resolved ?? 0) + (counts?.closed ?? 0);
+
+  const ribbonMetrics = useMemo(
+    () => [
+      {
+        id: 'active',
+        label: 'Active',
+        value: formatNumber(counts?.active ?? 0),
+        tone: (counts?.active ?? 0) > 0 ? 'accent' : 'neutral',
+      },
+      {
+        id: 'awaiting',
+        label: 'Awaiting Staff',
+        value: formatNumber(counts?.awaiting_staff ?? 0),
+        tone: (counts?.awaiting_staff ?? 0) > 0 ? 'warning' : 'success',
+      },
+      {
+        id: 'open',
+        label: 'Unclaimed',
+        value: formatNumber(counts?.open ?? 0),
+        tone: (counts?.open ?? 0) > 0 ? 'warning' : 'neutral',
+      },
+      {
+        id: 'archived',
+        label: 'Resolved',
+        value: formatNumber(archivedCount),
+        tone: 'success',
+      },
+    ],
+    [counts?.active, counts?.awaiting_staff, counts?.open, archivedCount]
+  );
 
   return (
     <PageGuideLayout
       pageKey="ask-a-mod"
-      title="Ask a Mod"
-      subtitle="Track private member-to-moderator threads, reply from the dashboard, coordinate claims, and keep transcripts archived."
-      actions={
-        <button
-          type="button"
-          disabled={refreshing}
-          onClick={refreshAll}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
-        >
-          <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      }
-    >
-      <div className="space-y-6">
-        {/* Missing Host Channel Setup Banner */}
-        {settings && !settings.parent_channel_id && (
-          <div className="rounded-xl bg-amber-950/40 border border-amber-500/50 p-4 flex flex-wrap items-center justify-between gap-3">
-            <p className="text-sm text-amber-200">
-              <strong>Setup needed:</strong> Choose a <strong>Private Thread Host Channel</strong> in{' '}
-              <em>Settings &amp; Panel</em> before members can open Ask a Mod threads.
-            </p>
-            {isAdmin && (
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Ask a Mod"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => setTab('settings')}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 border border-amber-400/40"
+                disabled={refreshing}
+                onClick={refreshAll}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
               >
-                Configure Now →
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
               </button>
-            )}
-          </div>
-        )}
+              {guideButton}
+            </div>
+          }
+        />
+      )}
+    >
+      <div className="space-y-5">
+        {/* Dispatch Summary Ledger */}
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <section className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-line bg-card">
+            <div className="xl:col-span-5 p-5 sm:p-6 space-y-1.5">
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
+                STAFF OPERATIONS / PRIVATE MODMAIL DESK
+              </p>
+              <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
+                Ask a Mod
+              </h1>
+              <p className="text-sm text-ink-secondary leading-relaxed">
+                Track private member-to-moderator threads, reply from the dashboard, coordinate claims, and keep transcripts archived.
+              </p>
+            </div>
 
-        {/* KPI Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <button
-            type="button"
-            onClick={() => {
-              setTab('active');
-              setActiveSubfilter('active');
-              setOffset(0);
-            }}
-            className="text-left rounded-xl bg-gray-800/70 hover:bg-gray-800 border border-gray-700/80 p-4 transition"
-          >
-            <p className="text-xs text-gray-400">Active Threads</p>
-            <p className="text-2xl font-bold mt-1 text-sky-300">{counts?.active ?? 0}</p>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTab('active');
-              setActiveSubfilter('awaiting_staff');
-              setOffset(0);
-            }}
-            className="text-left rounded-xl bg-gray-800/70 hover:bg-gray-800 border border-gray-700/80 p-4 transition"
-          >
-            <p className="text-xs text-gray-400">Awaiting Staff Reply</p>
-            <p className="text-2xl font-bold mt-1 text-amber-300">{counts?.awaiting_staff ?? 0}</p>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTab('active');
-              setActiveSubfilter('open');
-              setOffset(0);
-            }}
-            className="text-left rounded-xl bg-gray-800/70 hover:bg-gray-800 border border-gray-700/80 p-4 transition"
-          >
-            <p className="text-xs text-gray-400">Unclaimed (Open)</p>
-            <p className="text-2xl font-bold mt-1 text-indigo-300">{counts?.open ?? 0}</p>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setTab('archive');
-              setOffset(0);
-            }}
-            className="text-left rounded-xl bg-gray-800/70 hover:bg-gray-800 border border-gray-700/80 p-4 transition"
-          >
-            <p className="text-xs text-gray-400">Resolved &amp; Closed</p>
-            <p className="text-2xl font-bold mt-1 text-emerald-300">
-              {(counts?.resolved ?? 0) + (counts?.closed ?? 0)}
-            </p>
-          </button>
+            <div className="xl:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+              {[
+                {
+                  key: 'active',
+                  label: 'Active Threads',
+                  value: formatNumber(counts?.active ?? 0),
+                  cls: 'text-sky-ink',
+                  active: tab === 'active' && activeSubfilter === 'active',
+                  onClick: () => {
+                    setTab('active');
+                    setActiveSubfilter('active');
+                    setOffset(0);
+                  },
+                },
+                {
+                  key: 'awaiting',
+                  label: 'Awaiting Staff',
+                  value: formatNumber(counts?.awaiting_staff ?? 0),
+                  cls: (counts?.awaiting_staff ?? 0) > 0 ? 'text-ochre-ink' : 'text-sage-ink',
+                  active: tab === 'active' && activeSubfilter === 'awaiting_staff',
+                  onClick: () => {
+                    setTab('active');
+                    setActiveSubfilter('awaiting_staff');
+                    setOffset(0);
+                  },
+                },
+                {
+                  key: 'open',
+                  label: 'Unclaimed',
+                  value: formatNumber(counts?.open ?? 0),
+                  cls: 'text-accent-ink',
+                  active: tab === 'active' && activeSubfilter === 'open',
+                  onClick: () => {
+                    setTab('active');
+                    setActiveSubfilter('open');
+                    setOffset(0);
+                  },
+                },
+                {
+                  key: 'archive',
+                  label: 'Resolved & Closed',
+                  value: formatNumber(archivedCount),
+                  cls: 'text-sage-ink',
+                  active: tab === 'archive',
+                  onClick: () => {
+                    setTab('archive');
+                    setOffset(0);
+                  },
+                },
+              ].map((cell) => (
+                <button
+                  key={cell.key}
+                  type="button"
+                  onClick={cell.onClick}
+                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                    cell.active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
+                  }`}
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    {cell.label}
+                  </span>
+                  <span className={`font-mono text-2xl font-bold tabular-nums ${cell.cls}`}>
+                    {cell.value}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {settings && !settings.parent_channel_id && (
+            <div className="bg-ochre-bg px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-ochre-ink">
+              <p>
+                <strong>Setup needed:</strong> Choose a <strong>Private Thread Host Channel</strong> in{' '}
+                <em>Settings &amp; Panel</em> before members can open Ask a Mod threads.
+              </p>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setTab('settings')}
+                  className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-ochre-border"
+                >
+                  Configure Now →
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Tab Bar */}
+        {/* Architectural Hairline Tab Bar */}
         <div
-          className="flex flex-wrap gap-2 border-b border-gray-800 pb-3"
+          className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
           role="tablist"
           aria-label="Ask a Mod views"
         >
@@ -407,39 +481,45 @@ export default function AskAMod({ user }) {
                   setTab(t.id);
                   if (t.id !== 'settings') setOffset(0);
                 }}
-                className={`px-4 py-2 rounded-lg text-sm font-medium transition inline-flex items-center gap-2 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors inline-flex items-center gap-2 ${
                   selected
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                    ? 'border-accent text-accent-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
                 }`}
               >
                 {t.id === 'active' && (
                   <>
-                    Active Threads
+                    <span>Active Threads</span>
                     {(counts?.active ?? 0) > 0 && (
-                      <span className="px-2 py-0.5 text-xs rounded-full bg-sky-500/25 text-sky-200 border border-sky-400/40">
-                        {counts.active}
+                      <span className="font-mono px-1.5 py-0.5 text-[11px] rounded bg-sky-bg text-sky-ink border border-sky-border tabular-nums">
+                        {formatNumber(counts.active)}
                       </span>
                     )}
                   </>
                 )}
-                {t.id === 'archive' &&
-                  `Archive (${(counts?.resolved ?? 0) + (counts?.closed ?? 0)})`}
+                {t.id === 'archive' && (
+                  <>
+                    <span>Archive</span>
+                    <span className="font-mono px-1.5 py-0.5 text-[11px] rounded bg-inset text-ink-muted tabular-nums">
+                      {formatNumber(archivedCount)}
+                    </span>
+                  </>
+                )}
                 {t.id === 'settings' && 'Settings & Panel'}
               </button>
             );
           })}
         </div>
 
-        {/* Active / Archive List */}
+        {/* Active / Archive Ledger */}
         {tab !== 'settings' && (
           <div
             id={`${tabPrefix}-panel-${tab}`}
             role="tabpanel"
             aria-labelledby={`${tabPrefix}-tab-${tab}`}
-            className="space-y-4"
+            className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line"
           >
-            <div className="flex flex-wrap items-center gap-3 bg-gray-800/50 border border-gray-700/80 rounded-xl p-4">
+            <div className="flex flex-wrap items-center gap-3 bg-inset/40 px-4 sm:px-5 py-3.5">
               {tab === 'active' && (
                 <div className="flex flex-wrap gap-1.5">
                   {[
@@ -458,10 +538,10 @@ export default function AskAMod({ user }) {
                         setActiveSubfilter(chip.key);
                         setOffset(0);
                       }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                         activeSubfilter === chip.key
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-gray-900 text-gray-300 hover:bg-gray-700 border border-gray-700'
+                          ? 'bg-accent-soft border-accent text-accent-ink'
+                          : 'bg-card border-line text-ink-secondary hover:bg-hover hover:text-ink'
                       }`}
                     >
                       {chip.label}
@@ -471,7 +551,10 @@ export default function AskAMod({ user }) {
               )}
 
               <div className="relative flex-1 min-w-[200px]">
-                <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                <MagnifyingGlassIcon
+                  className="h-4 w-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2"
+                  aria-hidden="true"
+                />
                 <input
                   type="text"
                   aria-label="Search Ask a Mod threads"
@@ -480,8 +563,8 @@ export default function AskAMod({ user }) {
                     setSearchText(e.target.value);
                     setOffset(0);
                   }}
-                  placeholder="Search subject, question, or #ID…"
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 pl-9 pr-3 py-2 text-sm text-white placeholder-gray-500"
+                  placeholder="Search subject, question, or #ID..."
+                  className="w-full rounded-lg bg-card border border-line pl-9 pr-3 py-2 text-sm text-ink placeholder:text-ink-muted"
                 />
               </div>
 
@@ -492,7 +575,7 @@ export default function AskAMod({ user }) {
                   setTopicFilter(e.target.value);
                   setOffset(0);
                 }}
-                className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+                className="rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink"
               >
                 <option value="">All Topics</option>
                 {ASK_MOD_TOPICS.map((t) => (
@@ -504,17 +587,17 @@ export default function AskAMod({ user }) {
             </div>
 
             {!listData ? (
-              <p className="text-sm text-gray-400 py-6">Loading Ask a Mod threads…</p>
+              <p className="bg-card text-sm text-ink-muted p-6">Loading Ask a Mod threads...</p>
             ) : (listData.inquiries || []).length === 0 ? (
-              <div className="rounded-xl bg-gray-800/50 border border-gray-700/80 p-8 text-center">
-                <p className="text-sm text-gray-300 font-medium">
+              <div className="bg-card p-8 text-center">
+                <p className="text-sm text-ink-muted font-medium">
                   {tab === 'active'
-                    ? 'All caught up — no active Ask a Mod threads match this view!'
+                    ? 'All caught up. No active Ask a Mod threads match this view.'
                     : 'No archived Ask a Mod threads match your filters.'}
                 </p>
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="divide-y divide-line bg-card">
                 {listData.inquiries.map((item) => {
                   const isActive = item.status === 'open' || item.status === 'claimed';
                   const claimedByMe =
@@ -524,21 +607,23 @@ export default function AskAMod({ user }) {
                   return (
                     <div
                       key={item.id}
-                      className={`rounded-xl bg-gray-800/60 hover:bg-gray-800 border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition ${
+                      className={`px-4 sm:px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
                         item.awaiting_staff
-                          ? 'border-amber-500/45'
-                          : 'border-gray-700/80'
+                          ? 'bg-ochre-bg/25 hover:bg-ochre-bg/40'
+                          : 'hover:bg-hover/60'
                       }`}
                     >
                       <div className="min-w-0 space-y-1 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-mono text-gray-400">#{item.id}</span>
+                          <span className="text-xs font-mono text-ink-muted tabular-nums">
+                            #{item.id}
+                          </span>
                           <AskModStatusBadge status={item.status} />
-                          <span className="text-xs px-2 py-0.5 rounded-full bg-gray-900 border border-gray-700 text-gray-300">
+                          <span className="text-xs px-2 py-0.5 rounded-md bg-inset border border-line text-ink-secondary">
                             {topicLabel(item.topic)}
                           </span>
                           {item.awaiting_staff && (
-                            <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-500/40 font-medium">
+                            <span className="text-xs px-2 py-0.5 rounded-md bg-ochre-bg text-ochre-ink border border-ochre-border font-semibold">
                               Needs Reply
                             </span>
                           )}
@@ -547,19 +632,21 @@ export default function AskAMod({ user }) {
                         <button
                           type="button"
                           onClick={() => openDetail(item.id)}
-                          className="text-left text-base font-semibold text-white hover:text-indigo-300 transition block truncate max-w-full"
+                          className="text-left text-base font-semibold text-ink hover:text-accent-ink transition-colors block truncate max-w-full"
                         >
                           {item.subject}
                         </button>
-                        <p className="text-xs text-gray-400 line-clamp-2">{item.initial_message}</p>
+                        <p className="text-xs text-ink-secondary line-clamp-2">
+                          {item.initial_message}
+                        </p>
 
-                        <div className="flex flex-wrap items-center gap-3 text-xs text-gray-400 pt-1">
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-ink-muted pt-1">
                           <span>
                             From{' '}
                             <button
                               type="button"
                               onClick={() => openDossier(item.author_id)}
-                              className="text-indigo-300 hover:underline font-medium"
+                              className="text-accent-ink hover:underline font-semibold"
                             >
                               {item.author_name}
                             </button>
@@ -567,14 +654,14 @@ export default function AskAMod({ user }) {
                           {item.claimed_by_name && (
                             <>
                               <span>·</span>
-                              <span className="text-indigo-300">
+                              <span className="text-accent-ink font-medium">
                                 Claimed by {item.claimed_by_name}
                               </span>
                             </>
                           )}
                           <span>·</span>
-                          <span className="inline-flex items-center gap-1">
-                            <ChatBubbleLeftEllipsisIcon className="h-3.5 w-3.5" />
+                          <span className="inline-flex items-center gap-1 font-mono tabular-nums">
+                            <ChatBubbleLeftEllipsisIcon className="h-3.5 w-3.5" aria-hidden="true" />
                             {item.message_count} msg{item.message_count === 1 ? '' : 's'}
                           </span>
                           <span>·</span>
@@ -590,10 +677,10 @@ export default function AskAMod({ user }) {
                             href={safeHttpsUrl(item.thread_url)}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-gray-900 hover:bg-gray-700 text-sky-300 border border-gray-700"
+                            className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-sky-ink border border-line"
                           >
                             Discord
-                            <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
+                            <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
                           </a>
                         )}
                         {isActive && (
@@ -601,16 +688,16 @@ export default function AskAMod({ user }) {
                             type="button"
                             disabled={busy}
                             onClick={() => handleClaimToggle(item.id, !claimedByMe)}
-                            className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-gray-100 disabled:opacity-50"
+                            className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
                           >
-                            <HandRaisedIcon className="h-3.5 w-3.5" />
+                            <HandRaisedIcon className="h-3.5 w-3.5" aria-hidden="true" />
                             {claimedByMe ? 'Unclaim' : 'Claim'}
                           </button>
                         )}
                         <button
                           type="button"
                           onClick={() => openDetail(item.id)}
-                          className="px-3 py-2 rounded-lg text-xs font-medium bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-200 border border-indigo-500/40"
+                          className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                         >
                           Open Thread
                         </button>
@@ -618,32 +705,32 @@ export default function AskAMod({ user }) {
                     </div>
                   );
                 })}
+              </div>
+            )}
 
-                {totalPages > 1 && (
-                  <div className="flex items-center justify-between pt-2">
-                    <span className="text-xs text-gray-400">
-                      Page {currentPage} of {totalPages} ({totalItems} total)
-                    </span>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        disabled={offset === 0}
-                        onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
-                        className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
-                      >
-                        Previous
-                      </button>
-                      <button
-                        type="button"
-                        disabled={offset + PAGE_SIZE >= totalItems}
-                        onClick={() => setOffset(offset + PAGE_SIZE)}
-                        className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
-                      >
-                        Next
-                      </button>
-                    </div>
-                  </div>
-                )}
+            {totalPages > 1 && (
+              <div className="bg-inset/35 px-4 sm:px-5 py-3 flex items-center justify-between text-xs text-ink-muted">
+                <span className="font-mono tabular-nums">
+                  Page {currentPage} of {totalPages} ({formatNumber(totalItems)} total)
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={offset === 0}
+                    onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={offset + PAGE_SIZE >= totalItems}
+                    onClick={() => setOffset(offset + PAGE_SIZE)}
+                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
               </div>
             )}
           </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   ArrowsRightLeftIcon,
@@ -17,6 +17,7 @@ import {
 import { evaluateChannelCascade } from './permissionCascade';
 import ConfirmDialog from '../ConfirmDialog';
 import { useModalEscape } from '../modalStack';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
 
 function stateForBit(allowBits, denyBits, bit) {
   if ((allowBits & bit) !== 0n) return 'allow';
@@ -37,6 +38,7 @@ export default function ChannelOverwriteModal({
   onReset,
   onInspectCascade,
 }) {
+  const dialogRef = useRef(null);
   const isVoiceLike = channel?.kind === 'voice' || channel?.kind === 'stage';
   const permList = isVoiceLike ? VOICE_OVERWRITE_PERMS : TEXT_OVERWRITE_PERMS;
 
@@ -54,6 +56,7 @@ export default function ChannelOverwriteModal({
     setConfirmReset(false);
   }, [initialAllow, initialDeny, channel?.id, role?.id]);
 
+  useFocusTrap(dialogRef, open);
   useModalEscape(open, onClose, saving);
 
   // Live cascade evaluation for the current draft overwrite
@@ -92,7 +95,11 @@ export default function ChannelOverwriteModal({
       }
 
       const thisDenyVsOtherAllow = denyBits & otherAllow;
-      if (thisDenyVsOtherAllow !== 0n && other.role_kind !== 'staff' && other.role_kind !== 'bot') {
+      if (
+        thisDenyVsOtherAllow !== 0n &&
+        other.role_kind !== 'staff' &&
+        other.role_kind !== 'bot'
+      ) {
         const labels = permList
           .filter((p) => (thisDenyVsOtherAllow & p.bit) !== 0n)
           .map((p) => p.label);
@@ -193,342 +200,366 @@ export default function ChannelOverwriteModal({
         aria-label={`Permissions for ${role.name} in ${channel.name}`}
       >
         <div
-          className="fixed inset-0 bg-black/70"
+          className="fixed inset-0 backdrop-blur-[2px]"
+          style={{ backgroundColor: 'var(--scrim)' }}
           onClick={() => !saving && onClose()}
           aria-hidden="true"
         />
-      <div className="relative z-10 w-full max-w-2xl max-h-[90vh] flex flex-col bg-gray-900 border border-gray-700 rounded-2xl shadow-2xl overflow-hidden">
-        <div className="flex items-start justify-between gap-4 px-5 py-4 bg-gray-800/90 border-b border-gray-700">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-gray-900 border border-gray-700 text-white">
-                <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0"
-                  style={{ backgroundColor: hex || '#6b7280' }}
-                />
-                {role.is_everyone ? '@everyone' : `@${role.name}`}
-              </span>
-              <span className="text-xs text-gray-500">in</span>
-              <span className="inline-flex items-center gap-1 text-sm font-semibold text-indigo-200 truncate">
-                <span>{channelKindIcon(channel.kind)}</span>
-                <span>{channel.name}</span>
-              </span>
-            </div>
-            <p className="text-xs text-gray-400 mt-1">
-              {channel.parent_name ? `Category: ${channel.parent_name} · ` : ''}
-              Role priority position #{role.position}
-              {access.has_explicit_overwrite
-                ? ' · Has explicit channel overwrite'
-                : ' · Currently inheriting'}
-            </p>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {onInspectCascade && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onInspectCascade({
-                    channelId: channel.id,
-                    roleIds: role.is_everyone ? [] : [role.id],
-                  });
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-gray-900 border border-gray-700 text-indigo-200 hover:bg-indigo-600/25 hover:text-white"
-                title="Open this role and channel in the Rules Cascade Visualizer"
-              >
-                <ArrowsRightLeftIcon className="h-3.5 w-3.5" />
-                Cascade
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => !saving && onClose()}
-              className="text-gray-400 hover:text-white p-1 rounded-lg disabled:opacity-50"
-              aria-label="Close permission inspector"
-            >
-              <XMarkIcon className="h-5 w-5" />
-            </button>
-          </div>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
-          {/* Suggested Fix Helper Banner */}
-          {suggestedFix && editable && (
-            <div className="rounded-xl bg-indigo-950/50 border border-indigo-500/50 p-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-start gap-2 min-w-0 flex-1">
-                <WrenchScrewdriverIcon className="h-4 w-4 text-indigo-300 shrink-0 mt-0.5" />
-                <div className="text-xs space-y-0.5">
-                  <p className="font-semibold text-indigo-100">
-                    Suggested Fix: {suggestedFix.label}
-                  </p>
-                  {suggestedFix.detail && (
-                    <p className="text-indigo-200/80">{suggestedFix.detail}</p>
-                  )}
-                </div>
+        <div
+          ref={dialogRef}
+          tabIndex={-1}
+          className="wlm-popover relative z-10 w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl overflow-hidden focus:outline-none"
+        >
+          <div className="flex items-start justify-between gap-4 px-5 py-4 bg-inset/60 border-b border-line">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-card border border-line-strong text-ink">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0 border border-line-strong"
+                    style={{ backgroundColor: hex || 'var(--ink-muted)' }}
+                  />
+                  {role.is_everyone ? '@everyone' : `@${role.name}`}
+                </span>
+                <span className="text-xs text-ink-muted">in</span>
+                <span className="inline-flex items-center gap-1 font-display text-sm font-bold text-accent-ink truncate">
+                  <span>{channelKindIcon(channel.kind)}</span>
+                  <span>{channel.name}</span>
+                </span>
               </div>
-              {hasUnappliedSuggestion ? (
+              <p className="text-xs text-ink-muted mt-1">
+                {channel.parent_name ? `Category: ${channel.parent_name} · ` : ''}
+                Role priority position{' '}
+                <span className="font-mono tabular-nums text-ink-secondary">
+                  #{role.position}
+                </span>
+                {access.has_explicit_overwrite
+                  ? ' · Has explicit channel overwrite'
+                  : ' · Currently inheriting'}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onInspectCascade && (
                 <button
                   type="button"
-                  onClick={handleLoadSuggestedFix}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shrink-0"
+                  onClick={() => {
+                    onClose();
+                    onInspectCascade({
+                      channelId: channel.id,
+                      roleIds: role.is_everyone ? [] : [role.id],
+                    });
+                  }}
+                  className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-card border border-line-strong text-accent-ink hover:bg-accent-soft"
+                  title="Open this role and channel in the Rules Cascade Visualizer"
                 >
-                  Load Suggested Changes
+                  <ArrowsRightLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                  Cascade
                 </button>
-              ) : (
-                <span className="text-[11px] font-semibold text-emerald-300 shrink-0">
-                  ✓ Loaded in draft — click Save Overwrite
-                </span>
               )}
-            </div>
-          )}
-
-          {/* Effective Access Summary (Live Draft Preview) */}
-          <div className="rounded-xl bg-gray-800/70 border border-gray-700 p-3.5 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-semibold uppercase tracking-wider text-gray-400">
-                {isDirty ? 'Live Preview (Unsaved Draft)' : 'Effective Access Right Now'}
-              </div>
-              {isDirty && (
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-500/40 font-semibold">
-                  Previewing changes
-                </span>
-              )}
-            </div>
-            <div className="flex flex-wrap gap-2 text-xs">
-              <span
-                className={`px-2.5 py-1 rounded-lg border font-medium ${
-                  effectiveSummary.canView
-                    ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
-                    : 'bg-red-500/15 text-red-200 border-red-500/40'
-                }`}
-              >
-                {effectiveSummary.canView ? '✓ Can View Channel' : '✕ Hidden (Cannot View)'}
-              </span>
-              {isVoiceLike ? (
-                <>
-                  <span
-                    className={`px-2.5 py-1 rounded-lg border font-medium ${
-                      effectiveSummary.canConnect
-                        ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
-                        : 'bg-gray-800 text-gray-400 border-gray-700'
-                    }`}
-                  >
-                    {effectiveSummary.canConnect ? '✓ Can Connect' : '✕ Cannot Connect'}
-                  </span>
-                  <span
-                    className={`px-2.5 py-1 rounded-lg border font-medium ${
-                      effectiveSummary.canSpeak
-                        ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
-                        : 'bg-gray-800 text-gray-400 border-gray-700'
-                    }`}
-                  >
-                    {effectiveSummary.canSpeak ? '✓ Can Speak' : '✕ Cannot Speak'}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span
-                    className={`px-2.5 py-1 rounded-lg border font-medium ${
-                      effectiveSummary.canSend
-                        ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
-                        : 'bg-amber-500/15 text-amber-200 border-amber-500/40'
-                    }`}
-                  >
-                    {effectiveSummary.canSend ? '✓ Can Send Messages' : '✕ Read-Only / No Send'}
-                  </span>
-                  <span
-                    className={`px-2.5 py-1 rounded-lg border font-medium ${
-                      effectiveSummary.canReadHistory
-                        ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
-                        : 'bg-gray-800 text-gray-400 border-gray-700'
-                    }`}
-                  >
-                    {effectiveSummary.canReadHistory ? '✓ Read History' : '✕ No History'}
-                  </span>
-                  <span
-                    className={`px-2.5 py-1 rounded-lg border font-medium ${
-                      effectiveSummary.canReact
-                        ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/40'
-                        : 'bg-gray-800 text-gray-400 border-gray-700'
-                    }`}
-                  >
-                    {effectiveSummary.canReact ? '✓ Reactions' : '✕ No Reactions'}
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Live Conflict & Prerequisite Warnings */}
-          {!isAdminRole &&
-            ((liveCascade?.mixIssues?.length || 0) > 0 || draftClashes.length > 0) && (
-              <div className="rounded-xl bg-amber-950/45 border border-amber-500/50 p-3.5 space-y-1.5 text-xs text-amber-100">
-                <div className="flex items-center gap-1.5 font-semibold text-amber-200">
-                  <ExclamationTriangleIcon className="h-4 w-4 text-amber-400 shrink-0" />
-                  Cascade Warnings for This Overwrite
-                </div>
-                <ul className="space-y-1 list-disc list-inside text-amber-100/90">
-                  {liveCascade?.mixIssues?.map((issue) => (
-                    <li key={issue.id}>{issue.summary}</li>
-                  ))}
-                  {draftClashes.map((w) => (
-                    <li key={w.id}>{w.text}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-          {isAdminRole && (
-            <div className="rounded-xl bg-purple-950/50 border border-purple-500/40 p-3.5 text-xs text-purple-200 flex items-start gap-2.5">
-              <ShieldExclamationIcon className="h-5 w-5 text-purple-300 shrink-0 mt-0.5" />
-              <div>
-                <p className="font-semibold">Administrator Bypass</p>
-                <p className="text-purple-200/80 mt-0.5">
-                  This role has Discord&apos;s <strong>Administrator</strong> permission, so it
-                  automatically has full access to every channel regardless of channel overwrites.
-                </p>
-              </div>
-            </div>
-          )}
-
-          {!isAdminRole && canEdit && !channel.bot_can_manage && (
-            <div className="rounded-xl bg-amber-950/50 border border-amber-600/40 p-3.5 text-xs text-amber-200">
-              The bot needs <strong>View Channel + Manage Roles</strong> in this channel before you
-              can edit overwrites from the dashboard.
-            </div>
-          )}
-
-          {!isAdminRole && !canEdit && (
-            <div className="rounded-xl bg-gray-800/80 border border-gray-700 p-3 text-xs text-gray-300">
-              Viewing in read-only mode. Server Admins can modify channel overwrites here.
-            </div>
-          )}
-
-          {/* 3-Way Overwrite Controls */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs text-gray-400 px-1">
-              <span className="font-semibold uppercase tracking-wider">Channel Overwrite Rules</span>
-              <span>Deny / Inherit / Allow</span>
-            </div>
-            <div className="divide-y divide-gray-800 rounded-xl border border-gray-800 bg-gray-950/50 overflow-hidden">
-              {permList.map((perm) => {
-                const state = stateForBit(allowBits, denyBits, perm.bit);
-                const trace = traceByKey.get(perm.key);
-                const currentlyGranted = isAdminRole || (liveEffectiveBits & perm.bit) !== 0n;
-                return (
-                  <div
-                    key={perm.key}
-                    className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-medium text-gray-100">{perm.label}</span>
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                            trace?.prereqBlock
-                              ? 'bg-amber-500/20 text-amber-200'
-                              : currentlyGranted
-                              ? 'bg-emerald-500/15 text-emerald-300'
-                              : 'bg-gray-800 text-gray-400'
-                          }`}
-                        >
-                          {trace?.prereqBlock
-                            ? `Blocked (${trace.prereqBlock.missingLabel})`
-                            : currentlyGranted
-                            ? 'Active'
-                            : 'Off'}
-                        </span>
-                      </div>
-                      <p className="text-xs text-gray-400 mt-0.5">
-                        {perm.desc}
-                        {trace?.decidingFactor && (
-                          <span className="text-gray-500"> · {trace.decidingFactor}</span>
-                        )}
-                      </p>
-                    </div>
-                    <div className="inline-flex rounded-lg border border-gray-700 bg-gray-900 p-0.5 shrink-0">
-                      {[
-                        {
-                          val: 'deny',
-                          label: '✕',
-                          title: 'Explicitly Deny',
-                          active: 'bg-red-600 text-white',
-                        },
-                        {
-                          val: 'inherit',
-                          label: '/',
-                          title: 'Inherit from role / @everyone',
-                          active: 'bg-gray-600 text-white',
-                        },
-                        {
-                          val: 'allow',
-                          label: '✓',
-                          title: 'Explicitly Allow',
-                          active: 'bg-emerald-600 text-white',
-                        },
-                      ].map((opt) => (
-                        <button
-                          key={opt.val}
-                          type="button"
-                          disabled={!editable || saving}
-                          onClick={() => setPermState(perm.bit, opt.val)}
-                          title={`${opt.title}: ${perm.label}`}
-                          aria-label={`${opt.title} ${perm.label}`}
-                          aria-pressed={state === opt.val}
-                          className={`w-8 h-7 rounded-md text-xs font-bold transition ${
-                            state === opt.val
-                              ? opt.active
-                              : 'text-gray-400 hover:text-white hover:bg-gray-800'
-                          } ${!editable ? 'opacity-50 cursor-not-allowed' : ''}`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 bg-gray-800/90 border-t border-gray-700">
-          <div>
-            {editable && access.has_explicit_overwrite && (
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => setConfirmReset(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-900 border border-gray-600 text-gray-200 hover:bg-gray-700 disabled:opacity-50"
+                onClick={() => !saving && onClose()}
+                className="wlm-pressable text-ink-muted hover:text-ink hover:bg-hover p-1 rounded-lg disabled:opacity-50"
+                aria-label="Close permission inspector"
               >
-                <ArrowPathIcon className="h-3.5 w-3.5" />
-                Reset Overwrite to Inherit
+                <XMarkIcon className="h-5 w-5" />
               </button>
-            )}
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => !saving && onClose()}
-              className="px-3.5 py-2 rounded-lg text-sm font-medium bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
-            >
-              Close
-            </button>
-            {editable && (
+
+          <div className="flex-1 overflow-y-auto bg-card p-5 space-y-4">
+            {/* Suggested Fix Helper Banner */}
+            {suggestedFix && editable && (
+              <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <WrenchScrewdriverIcon
+                    className="h-4 w-4 text-accent-ink shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <div className="text-xs space-y-0.5">
+                    <p className="font-semibold text-ink">
+                      Suggested Fix: {suggestedFix.label}
+                    </p>
+                    {suggestedFix.detail && (
+                      <p className="text-ink-secondary">{suggestedFix.detail}</p>
+                    )}
+                  </div>
+                </div>
+                {hasUnappliedSuggestion ? (
+                  <button
+                    type="button"
+                    onClick={handleLoadSuggestedFix}
+                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent shrink-0"
+                  >
+                    Load Suggested Changes
+                  </button>
+                ) : (
+                  <span className="text-[11px] font-semibold text-sage-ink shrink-0">
+                    ✓ Loaded in draft. Click Save Overwrite.
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Effective Access Summary (Live Draft Preview) */}
+            <div className="rounded-xl bg-canvas border border-line p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                  {isDirty ? 'Live Preview (Unsaved Draft)' : 'Effective Access Right Now'}
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                    bits {liveEffectiveBits.toString()}
+                  </span>
+                  {isDirty && (
+                    <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-ochre-bg text-ochre-ink border border-ochre-border font-semibold">
+                      Previewing changes
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2 text-xs">
+                <span
+                  className={`px-2.5 py-1 rounded-lg border font-semibold ${
+                    effectiveSummary.canView
+                      ? 'bg-sage-bg text-sage-ink border-sage-border'
+                      : 'bg-clay-bg text-clay-ink border-clay-border'
+                  }`}
+                >
+                  {effectiveSummary.canView ? '✓ Can View Channel' : '✕ Hidden (Cannot View)'}
+                </span>
+                {isVoiceLike ? (
+                  <>
+                    <span
+                      className={`px-2.5 py-1 rounded-lg border font-semibold ${
+                        effectiveSummary.canConnect
+                          ? 'bg-sage-bg text-sage-ink border-sage-border'
+                          : 'bg-inset text-ink-muted border-line'
+                      }`}
+                    >
+                      {effectiveSummary.canConnect ? '✓ Can Connect' : '✕ Cannot Connect'}
+                    </span>
+                    <span
+                      className={`px-2.5 py-1 rounded-lg border font-semibold ${
+                        effectiveSummary.canSpeak
+                          ? 'bg-sage-bg text-sage-ink border-sage-border'
+                          : 'bg-inset text-ink-muted border-line'
+                      }`}
+                    >
+                      {effectiveSummary.canSpeak ? '✓ Can Speak' : '✕ Cannot Speak'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span
+                      className={`px-2.5 py-1 rounded-lg border font-semibold ${
+                        effectiveSummary.canSend
+                          ? 'bg-sage-bg text-sage-ink border-sage-border'
+                          : 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                      }`}
+                    >
+                      {effectiveSummary.canSend ? '✓ Can Send Messages' : '✕ Read-Only / No Send'}
+                    </span>
+                    <span
+                      className={`px-2.5 py-1 rounded-lg border font-semibold ${
+                        effectiveSummary.canReadHistory
+                          ? 'bg-sage-bg text-sage-ink border-sage-border'
+                          : 'bg-inset text-ink-muted border-line'
+                      }`}
+                    >
+                      {effectiveSummary.canReadHistory ? '✓ Read History' : '✕ No History'}
+                    </span>
+                    <span
+                      className={`px-2.5 py-1 rounded-lg border font-semibold ${
+                        effectiveSummary.canReact
+                          ? 'bg-sage-bg text-sage-ink border-sage-border'
+                          : 'bg-inset text-ink-muted border-line'
+                      }`}
+                    >
+                      {effectiveSummary.canReact ? '✓ Reactions' : '✕ No Reactions'}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Live Conflict & Prerequisite Warnings */}
+            {!isAdminRole &&
+              ((liveCascade?.mixIssues?.length || 0) > 0 || draftClashes.length > 0) && (
+                <div className="rounded-xl bg-ochre-bg border border-ochre-border p-3.5 space-y-1.5 text-xs text-ochre-ink">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <ExclamationTriangleIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    Cascade Warnings for This Overwrite
+                  </div>
+                  <ul className="space-y-1 list-disc list-inside text-ink-secondary">
+                    {liveCascade?.mixIssues?.map((issue) => (
+                      <li key={issue.id}>{issue.summary}</li>
+                    ))}
+                    {draftClashes.map((w) => (
+                      <li key={w.id}>{w.text}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+            {isAdminRole && (
+              <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 text-xs text-ink flex items-start gap-2.5">
+                <ShieldExclamationIcon
+                  className="h-5 w-5 text-accent-ink shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div>
+                  <p className="font-semibold text-accent-ink">Administrator Bypass</p>
+                  <p className="text-ink-secondary mt-0.5">
+                    This role has Discord&apos;s <strong>Administrator</strong> permission, so it
+                    automatically has full access to every channel regardless of channel overwrites.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {!isAdminRole && canEdit && !channel.bot_can_manage && (
+              <div className="rounded-xl bg-ochre-bg border border-ochre-border p-3.5 text-xs text-ochre-ink">
+                The bot needs <strong>View Channel + Manage Roles</strong> in this channel before
+                you can edit overwrites from the dashboard.
+              </div>
+            )}
+
+            {!isAdminRole && !canEdit && (
+              <div className="rounded-xl bg-inset border border-line p-3 text-xs text-ink-secondary">
+                Viewing in read-only mode. Server Admins can modify channel overwrites here.
+              </div>
+            )}
+
+            {/* 3-Way Overwrite Controls */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between font-mono text-[11px] text-ink-muted px-1">
+                <span className="font-semibold uppercase tracking-[0.08em]">
+                  Channel Overwrite Rules
+                </span>
+                <span className="tabular-nums">
+                  Deny / Inherit / Allow · allow {allowBits.toString()} / deny{' '}
+                  {denyBits.toString()}
+                </span>
+              </div>
+              <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+                {permList.map((perm) => {
+                  const state = stateForBit(allowBits, denyBits, perm.bit);
+                  const trace = traceByKey.get(perm.key);
+                  const currentlyGranted = isAdminRole || (liveEffectiveBits & perm.bit) !== 0n;
+                  return (
+                    <div
+                      key={perm.key}
+                      className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 bg-card hover:bg-hover/40 transition-colors"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-ink">{perm.label}</span>
+                          <span
+                            className={`font-mono text-[10px] px-1.5 py-0.5 rounded border font-semibold ${
+                              trace?.prereqBlock
+                                ? 'bg-ochre-bg text-ochre-ink border-ochre-border'
+                                : currentlyGranted
+                                  ? 'bg-sage-bg text-sage-ink border-sage-border'
+                                  : 'bg-inset text-ink-muted border-line'
+                            }`}
+                          >
+                            {trace?.prereqBlock
+                              ? `Blocked (${trace.prereqBlock.missingLabel})`
+                              : currentlyGranted
+                                ? 'Active'
+                                : 'Off'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-ink-secondary mt-0.5">
+                          {perm.desc}
+                          {trace?.decidingFactor && (
+                            <span className="text-ink-muted"> · {trace.decidingFactor}</span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="inline-flex rounded-lg border border-line-strong bg-inset p-0.5 shrink-0">
+                        {[
+                          {
+                            val: 'deny',
+                            label: '✕',
+                            title: 'Explicitly Deny',
+                            active: 'bg-clay-fill text-on-accent',
+                          },
+                          {
+                            val: 'inherit',
+                            label: '/',
+                            title: 'Inherit from role / @everyone',
+                            active: 'bg-card text-ink border border-line-strong',
+                          },
+                          {
+                            val: 'allow',
+                            label: '✓',
+                            title: 'Explicitly Allow',
+                            active: 'bg-sage-fill text-on-accent',
+                          },
+                        ].map((opt) => (
+                          <button
+                            key={opt.val}
+                            type="button"
+                            disabled={!editable || saving}
+                            onClick={() => setPermState(perm.bit, opt.val)}
+                            title={`${opt.title}: ${perm.label}`}
+                            aria-label={`${opt.title} ${perm.label}`}
+                            aria-pressed={state === opt.val}
+                            className={`w-8 h-7 rounded-md font-mono text-xs font-bold transition-colors ${
+                              state === opt.val
+                                ? opt.active
+                                : 'text-ink-muted hover:text-ink hover:bg-hover'
+                            } ${!editable ? 'opacity-50 cursor-not-allowed' : ''}`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 bg-inset/60 border-t border-line">
+            <div>
+              {editable && access.has_explicit_overwrite && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setConfirmReset(true)}
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-card border border-line-strong text-ink-secondary hover:bg-hover hover:text-ink disabled:opacity-50"
+                >
+                  <ArrowPathIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                  Reset Overwrite to Inherit
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={!isDirty || saving}
-                onClick={handleSave}
-                className="px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                disabled={saving}
+                onClick={() => !saving && onClose()}
+                className="wlm-pressable px-3.5 py-2 rounded-lg text-sm font-medium bg-card border border-line-strong text-ink hover:bg-hover disabled:opacity-50"
               >
-                {saving ? 'Saving...' : 'Save Overwrite'}
+                Close
               </button>
-            )}
+              {editable && (
+                <button
+                  type="button"
+                  disabled={!isDirty || saving}
+                  onClick={handleSave}
+                  className="wlm-pressable px-4 py-2 rounded-lg text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {saving ? 'Saving...' : 'Save Overwrite'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
-      </div>
       </div>
 
       <ConfirmDialog

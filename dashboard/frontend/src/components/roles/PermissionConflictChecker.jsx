@@ -15,26 +15,26 @@ const SEVERITY_META = {
   error: {
     label: 'Conflict / Broken',
     short: 'Errors',
-    badgeClass: 'bg-red-500/20 text-red-200 border-red-500/45',
-    cardBorder: 'border-red-500/45 bg-red-950/15',
+    badgeClass: 'bg-clay-bg text-clay-ink border-clay-border',
+    rowTint: 'bg-clay-bg/25',
     Icon: ExclamationCircleIcon,
-    iconClass: 'text-red-400',
+    iconClass: 'text-clay-ink',
   },
   warning: {
     label: 'Likely Unintended',
     short: 'Warnings',
-    badgeClass: 'bg-amber-500/20 text-amber-200 border-amber-500/45',
-    cardBorder: 'border-amber-500/40 bg-amber-950/10',
+    badgeClass: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+    rowTint: 'bg-ochre-bg/20',
     Icon: ExclamationTriangleIcon,
-    iconClass: 'text-amber-400',
+    iconClass: 'text-ochre-ink',
   },
   info: {
     label: 'Hygiene / Latent',
     short: 'Hygiene',
-    badgeClass: 'bg-sky-500/15 text-sky-200 border-sky-500/35',
-    cardBorder: 'border-gray-700 bg-gray-900',
+    badgeClass: 'bg-sky-bg text-sky-ink border-sky-border',
+    rowTint: 'bg-card',
     Icon: InformationCircleIcon,
-    iconClass: 'text-sky-400',
+    iconClass: 'text-sky-ink',
   },
 };
 
@@ -102,7 +102,8 @@ export default function PermissionConflictChecker({
         const roleNames = (c.role_ids || [])
           .map((id) => roleById.get(id)?.name || '')
           .join(' ');
-        const haystack = `${c.title} ${c.summary} ${c.channel_name || ''} ${roleNames} ${(c.permission_names || []).join(' ')}`.toLowerCase();
+        const haystack =
+          `${c.title} ${c.summary} ${c.channel_name || ''} ${roleNames} ${(c.permission_names || []).join(' ')}`.toLowerCase();
         if (!haystack.includes(q)) return false;
       }
       return true;
@@ -122,9 +123,9 @@ export default function PermissionConflictChecker({
               permName: conflict.permission_names?.[0] || null,
             })
           }
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-800 border border-indigo-500/45 text-indigo-200 hover:bg-indigo-600/25 hover:text-white transition"
+          className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-card border border-accent-border text-accent-ink hover:bg-accent-soft transition-colors"
         >
-          <ArrowsRightLeftIcon className="h-3.5 w-3.5" />
+          <ArrowsRightLeftIcon className="h-3.5 w-3.5" aria-hidden="true" />
           {fix.label}
         </button>
       );
@@ -136,9 +137,9 @@ export default function PermissionConflictChecker({
           key={idx}
           type="button"
           onClick={() => onApplyFixAction?.(fix)}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition"
+          className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent transition-colors"
         >
-          <WrenchScrewdriverIcon className="h-3.5 w-3.5" />
+          <WrenchScrewdriverIcon className="h-3.5 w-3.5" aria-hidden="true" />
           {actorCanEdit ? fix.label : `Inspect Overwrite (${fix.label})`}
         </button>
       );
@@ -150,9 +151,9 @@ export default function PermissionConflictChecker({
           key={idx}
           type="button"
           onClick={() => onOpenPriorities?.()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition"
+          className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent transition-colors"
         >
-          <BarsArrowUpIcon className="h-3.5 w-3.5" />
+          <BarsArrowUpIcon className="h-3.5 w-3.5" aria-hidden="true" />
           {fix.label}
         </button>
       );
@@ -162,117 +163,120 @@ export default function PermissionConflictChecker({
   };
 
   return (
-    <div className="space-y-4">
-      {/* Audit Overview + Filters */}
-      <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-0.5">
-            <h2 className="text-sm font-semibold text-white">
-              Automated Permission &amp; Role Conflict Audit
-            </h2>
-            <p className="text-xs text-gray-400">
-              Scans live roles, channel overwrites, hierarchy positions, and real member role mixes
-              for combinations that silently cancel each other out or expose restricted channels.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+    <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+      {/* Audit Overview + Severity Filters */}
+      <div className="bg-card px-4 sm:px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-0.5">
+          <h2 className="font-display text-base font-bold text-ink">
+            Automated Permission &amp; Role Conflict Audit
+          </h2>
+          <p className="text-xs text-ink-secondary">
+            Scans live roles, channel overwrites, hierarchy positions, and real member role mixes
+            for combinations that silently cancel each other out or expose restricted channels.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => setSeverityFilter('all')}
+            className={`wlm-pressable px-2.5 py-1 rounded-lg border font-semibold transition-colors ${
+              severityFilter === 'all'
+                ? 'bg-accent-soft border-accent-border text-accent-ink'
+                : 'bg-canvas border-line text-ink-secondary hover:bg-hover hover:text-ink'
+            }`}
+          >
+            All <span className="font-mono tabular-nums">({counts.total})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSeverityFilter('error')}
+            className={`wlm-pressable px-2.5 py-1 rounded-lg border font-semibold transition-colors ${
+              severityFilter === 'error'
+                ? 'bg-clay-bg border-clay-border text-clay-ink'
+                : 'bg-canvas border-line text-clay-ink hover:bg-clay-bg/60'
+            }`}
+          >
+            Errors <span className="font-mono tabular-nums">({counts.error})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSeverityFilter('warning')}
+            className={`wlm-pressable px-2.5 py-1 rounded-lg border font-semibold transition-colors ${
+              severityFilter === 'warning'
+                ? 'bg-ochre-bg border-ochre-border text-ochre-ink'
+                : 'bg-canvas border-line text-ochre-ink hover:bg-ochre-bg/60'
+            }`}
+          >
+            Warnings <span className="font-mono tabular-nums">({counts.warning})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSeverityFilter('info')}
+            className={`wlm-pressable px-2.5 py-1 rounded-lg border font-semibold transition-colors ${
+              severityFilter === 'info'
+                ? 'bg-sky-bg border-sky-border text-sky-ink'
+                : 'bg-canvas border-line text-sky-ink hover:bg-sky-bg/60'
+            }`}
+          >
+            Hygiene <span className="font-mono tabular-nums">({counts.info})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Category Filter Strip + Search */}
+      <div className="bg-inset/40 px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {CATEGORY_FILTERS.map((cat) => (
             <button
+              key={cat.id}
               type="button"
-              onClick={() => setSeverityFilter('all')}
-              className={`px-2.5 py-1 rounded-lg border font-semibold transition ${
-                severityFilter === 'all'
-                  ? 'bg-indigo-600/30 border-indigo-500/60 text-white'
-                  : 'bg-gray-900 border-gray-700 text-gray-300 hover:text-white'
+              onClick={() => setCategoryFilter(cat.id)}
+              className={`wlm-pressable px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                categoryFilter === cat.id
+                  ? 'bg-accent-soft text-accent-ink border-accent-border'
+                  : 'bg-card text-ink-secondary border-line hover:bg-hover hover:text-ink'
               }`}
             >
-              All ({counts.total})
+              {cat.label}
             </button>
-            <button
-              type="button"
-              onClick={() => setSeverityFilter('error')}
-              className={`px-2.5 py-1 rounded-lg border font-semibold transition ${
-                severityFilter === 'error'
-                  ? 'bg-red-600/30 border-red-500/70 text-red-100'
-                  : 'bg-gray-900 border-gray-700 text-red-300 hover:border-red-500/50'
-              }`}
-            >
-              Errors ({counts.error})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSeverityFilter('warning')}
-              className={`px-2.5 py-1 rounded-lg border font-semibold transition ${
-                severityFilter === 'warning'
-                  ? 'bg-amber-600/30 border-amber-500/70 text-amber-100'
-                  : 'bg-gray-900 border-gray-700 text-amber-300 hover:border-amber-500/50'
-              }`}
-            >
-              Warnings ({counts.warning})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSeverityFilter('info')}
-              className={`px-2.5 py-1 rounded-lg border font-semibold transition ${
-                severityFilter === 'info'
-                  ? 'bg-sky-600/30 border-sky-500/70 text-sky-100'
-                  : 'bg-gray-900 border-gray-700 text-sky-300 hover:border-sky-500/50'
-              }`}
-            >
-              Hygiene ({counts.info})
-            </button>
-          </div>
+          ))}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-700/70">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {CATEGORY_FILTERS.map((cat) => (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => setCategoryFilter(cat.id)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition ${
-                  categoryFilter === cat.id
-                    ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
-                    : 'bg-gray-900 text-gray-400 border-gray-700 hover:text-white'
-                }`}
-              >
-                {cat.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="relative min-w-[210px] flex-1 max-w-xs">
-            <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter by role, channel, rule..."
-              className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-gray-900 border border-gray-700 text-xs text-white placeholder-gray-500 focus:border-indigo-500 focus-visible:ring-2 focus-visible:ring-accent"
-            />
-          </div>
+        <div className="relative min-w-[210px] flex-1 max-w-xs">
+          <MagnifyingGlassIcon
+            className="h-4 w-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+            aria-hidden="true"
+          />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            aria-label="Filter conflicts by role, channel, or rule"
+            placeholder="Filter by role, channel, rule..."
+            className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-card border border-line-strong text-xs text-ink placeholder:text-ink-muted focus:border-accent focus-visible:ring-2 focus-visible:ring-accent"
+          />
         </div>
       </div>
 
       {/* Results List */}
       {counts.total === 0 ? (
-        <div className="rounded-xl bg-emerald-950/30 border border-emerald-600/50 p-10 text-center space-y-2">
-          <CheckCircleIcon className="h-10 w-10 text-emerald-400 mx-auto" />
-          <p className="text-base font-semibold text-emerald-100">
+        <div className="bg-sage-bg/50 p-10 text-center space-y-2">
+          <CheckCircleIcon className="h-10 w-10 text-sage-ink mx-auto" aria-hidden="true" />
+          <p className="font-display text-base font-bold text-sage-ink">
             No permission conflicts detected
           </p>
-          <p className="text-xs text-emerald-200/80 max-w-lg mx-auto">
+          <p className="text-xs text-ink-secondary max-w-lg mx-auto">
             All visible channels, role overwrites, onboarding gates, and role priorities look
             consistent. You can still test specific multi-role mixes in the{' '}
-            <strong>Rules Cascade Visualizer</strong> tab.
+            <strong className="text-ink">Rules Cascade Visualizer</strong> tab.
           </p>
         </div>
       ) : filteredConflicts.length === 0 ? (
-        <div className="bg-gray-800/70 border border-gray-700 rounded-xl p-8 text-center text-sm text-gray-400">
+        <div className="bg-card p-8 text-center text-sm text-ink-muted">
           No findings match your current severity or category filter.
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className="divide-y divide-line">
           {filteredConflicts.map((conflict) => {
             const sev = SEVERITY_META[conflict.severity] || SEVERITY_META.info;
             const SevIcon = sev.Icon;
@@ -283,31 +287,38 @@ export default function PermissionConflictChecker({
             return (
               <div
                 key={conflict.id}
-                className={`rounded-xl border p-4 space-y-3 transition ${sev.cardBorder}`}
+                className={`px-4 sm:px-5 py-4 space-y-3 transition-colors ${sev.rowTint}`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                    <SevIcon className={`h-5 w-5 shrink-0 mt-0.5 ${sev.iconClass}`} />
+                    <SevIcon
+                      className={`h-5 w-5 shrink-0 mt-0.5 ${sev.iconClass}`}
+                      aria-hidden="true"
+                    />
                     <div className="space-y-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-sm font-semibold text-white">{conflict.title}</h3>
+                        <h3 className="font-display text-sm font-bold text-ink">
+                          {conflict.title}
+                        </h3>
                         <span
-                          className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${sev.badgeClass}`}
+                          className={`font-mono text-[10px] px-2 py-0.5 rounded-full border font-semibold ${sev.badgeClass}`}
                         >
                           {sev.label}
                         </span>
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-gray-800 border border-gray-700 text-gray-300 font-medium">
+                        <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-inset border border-line text-ink-secondary font-semibold">
                           {CATEGORY_LABELS[conflict.category] || conflict.category}
                         </span>
                         {conflict.affected_member_count != null &&
                           conflict.affected_member_count > 0 && (
-                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-gray-900 border border-gray-700 text-gray-200 font-mono">
+                            <span className="font-mono tabular-nums text-[10px] px-2 py-0.5 rounded-full bg-canvas border border-line text-ink font-semibold">
                               {conflict.affected_member_count}{' '}
                               {conflict.affected_member_count === 1 ? 'member' : 'members'} affected
                             </span>
                           )}
                       </div>
-                      <p className="text-xs text-gray-200 leading-relaxed">{conflict.summary}</p>
+                      <p className="text-xs text-ink-secondary leading-relaxed">
+                        {conflict.summary}
+                      </p>
                     </div>
                   </div>
                 </div>
@@ -315,7 +326,7 @@ export default function PermissionConflictChecker({
                 {/* Context chips: Channel, Roles, Permissions */}
                 <div className="flex flex-wrap items-center gap-1.5 pl-7 text-[11px]">
                   {conflict.channel_name && (
-                    <span className="px-2 py-0.5 rounded-md bg-gray-900 border border-gray-700 text-indigo-200 font-medium">
+                    <span className="font-mono px-2 py-0.5 rounded-md bg-accent-soft border border-accent-border text-accent-ink font-semibold">
                       #{conflict.channel_name}
                     </span>
                   )}
@@ -324,11 +335,11 @@ export default function PermissionConflictChecker({
                     return (
                       <span
                         key={role.id}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gray-900 border border-gray-700 text-gray-200"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-card border border-line text-ink font-medium"
                       >
                         <span
-                          className="w-2 h-2 rounded-full"
-                          style={{ backgroundColor: hex || '#6b7280' }}
+                          className="w-2 h-2 rounded-full border border-line-strong"
+                          style={{ backgroundColor: hex || 'var(--ink-muted)' }}
                         />
                         {role.is_everyone ? '@everyone' : `@${role.name}`}
                       </span>
@@ -337,7 +348,7 @@ export default function PermissionConflictChecker({
                   {conflict.permission_names?.map((pname) => (
                     <span
                       key={pname}
-                      className="px-2 py-0.5 rounded bg-gray-800/90 border border-gray-700/80 text-gray-300"
+                      className="font-mono px-2 py-0.5 rounded bg-inset border border-line text-ink-secondary"
                     >
                       {pname}
                     </span>
@@ -346,20 +357,20 @@ export default function PermissionConflictChecker({
 
                 {/* Why Discord does this + Actionable Fixes */}
                 <div className="pl-7 space-y-2.5">
-                  <div className="rounded-lg bg-gray-950/70 border border-gray-800 px-3 py-2 text-[11px] text-gray-300">
-                    <span className="font-semibold text-gray-200">Why this happens: </span>
+                  <div className="rounded-lg bg-canvas border border-line px-3 py-2 text-[11px] text-ink-secondary">
+                    <span className="font-semibold text-ink">Why this happens: </span>
                     {conflict.why_discord_does_this}
                   </div>
 
                   {conflict.fixes?.length > 0 && (
                     <div className="space-y-2">
-                      <div className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+                      <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
                         How to Fix
                       </div>
-                      <ul className="space-y-1 text-xs text-gray-300 list-disc list-inside">
+                      <ul className="space-y-1 text-xs text-ink-secondary list-disc list-inside">
                         {conflict.fixes.map((fix, idx) => (
                           <li key={idx}>
-                            <strong className="text-gray-100">{fix.label}:</strong> {fix.detail}
+                            <strong className="text-ink">{fix.label}:</strong> {fix.detail}
                           </li>
                         ))}
                       </ul>

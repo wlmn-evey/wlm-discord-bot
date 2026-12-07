@@ -3,13 +3,17 @@ import { formatLocalDateTime, formatRelativeTime, formatUtcTooltip } from '../ut
 
 function TimeDisplay({ value, mode = 'relative', fallback = 'Never', className = '' }) {
   if (!value) {
-    return <span className={`text-gray-400 ${className}`}>{fallback}</span>;
+    return <span className={`text-ink-muted ${className}`.trim()}>{fallback}</span>;
   }
   const label = mode === 'local' ? formatLocalDateTime(value) : formatRelativeTime(value);
   const tooltip = formatUtcTooltip(value);
 
   return (
-    <time dateTime={String(value)} title={tooltip} className={className}>
+    <time
+      dateTime={String(value)}
+      title={tooltip}
+      className={`tabular-nums ${className}`.trim()}
+    >
       {label}
     </time>
   );

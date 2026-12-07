@@ -55,10 +55,10 @@ export function humanizeAction(action) {
 export function actionBadgeClasses(action) {
   const key = String(action || '').toLowerCase();
   if (key.includes('red') || key === 'ban' || key === 'tempban' || key === 'softban' || key === 'kick' || key === 'lock') {
-    return 'bg-red-900/60 text-red-200 border border-red-700/70';
+    return 'bg-clay-bg text-clay-ink border border-clay-border';
   }
   if (key.includes('yellow') || key === 'timeout' || key === 'pronoun_revert' || key === 'purge' || key === 'demote') {
-    return 'bg-amber-900/60 text-amber-200 border border-amber-700/70';
+    return 'bg-ochre-bg text-ochre-ink border border-ochre-border';
   }
   if (
     key === 'graduate' ||
@@ -69,12 +69,12 @@ export function actionBadgeClasses(action) {
     key === 'unlock' ||
     key === 'unban'
   ) {
-    return 'bg-emerald-900/60 text-emerald-200 border border-emerald-700/70';
+    return 'bg-sage-bg text-sage-ink border border-sage-border';
   }
   if (key.startsWith('note') || key === 'xp_adjust' || key === 'role_update' || key === 'tomato_adjust') {
-    return 'bg-indigo-900/60 text-indigo-200 border border-indigo-700/70';
+    return 'bg-accent-soft text-accent-ink border border-accent-border';
   }
-  return 'bg-gray-700/80 text-gray-200 border border-gray-600';
+  return 'bg-inset text-ink-secondary border border-line';
 }
 
 export function parseTimestamp(value) {

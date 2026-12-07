@@ -13,6 +13,17 @@ import {
 } from '@heroicons/react/24/outline';
 import { ROLE_KIND_META, roleColorHex } from './permissionDefs';
 
+const ROLE_KIND_BADGE = {
+  staff: 'bg-accent-soft text-accent-ink border-accent-border',
+  bot: 'bg-sky-bg text-sky-ink border-sky-border',
+  splatted: 'bg-clay-bg text-clay-ink border-clay-border',
+  onboarding: 'bg-sky-bg text-sky-ink border-sky-border',
+  reward: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+  booster: 'bg-sunbeam-bg text-sunbeam-ink border-ochre-border',
+  cosmetic: 'bg-sage-bg text-sage-ink border-sage-border',
+  everyone: 'bg-inset text-ink-muted border-line',
+};
+
 /**
  * Compute Discord position numbers for reorderable roles given their new top-to-bottom draft order.
  *
@@ -34,9 +45,7 @@ function buildPositionUpdates(originalRoles, draftIds, ceilingPos, forceNormaliz
     return { updates: [], nextPosById, normalizedTies: false, slotError: null };
   }
 
-  const orderChanged = draftReorderableIds.some(
-    (id, i) => id !== reorderableOriginal[i]?.id
-  );
+  const orderChanged = draftReorderableIds.some((id, i) => id !== reorderableOriginal[i]?.id);
   if (!orderChanged && !forceNormalize) {
     for (const r of reorderableOriginal) {
       nextPosById.set(r.id, r.position);
@@ -71,8 +80,8 @@ function buildPositionUpdates(originalRoles, draftIds, ceilingPos, forceNormaliz
       normalizedTies: false,
       slotError:
         maxTarget <= 0
-          ? 'The bot’s top role is tied at position #1 — drag it above managed roles once in Discord Server Settings → Roles to unlock reordering.'
-          : `Only ${maxTarget} unique position slot(s) exist below the ceiling role for ${count} managed roles — drag the bot’s top role higher once in Discord Server Settings → Roles.`,
+          ? 'The bot’s top role is tied at position #1. Drag it above managed roles once in Discord Server Settings → Roles to unlock reordering.'
+          : `Only ${maxTarget} unique position slot(s) exist below the ceiling role for ${count} managed roles. Drag the bot’s top role higher once in Discord Server Settings → Roles.`,
     };
   }
 
@@ -279,406 +288,419 @@ export default function RolePriorityManager({
     splattedRole?.can_reorder && recommendedSplattedPosition != null && !isDirty
   );
 
-  // Preview roles for the compressed-ceiling helper card
+  // Preview roles for the compressed-ceiling helper banner
   const recommendedPreviewRoles = useMemo(
-    () =>
-      recommendedRoleOrder
-        .map((id) => roleById.get(id))
-        .filter(Boolean),
+    () => recommendedRoleOrder.map((id) => roleById.get(id)).filter(Boolean),
     [recommendedRoleOrder, roleById]
   );
 
   return (
     <div className="space-y-4">
-      {/* Banner / Actions */}
-      <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="space-y-1">
-          <p className="text-sm font-semibold text-white">
-            Discord Role Priority Ladder (Highest → Lowest)
-          </p>
-          <p className="text-xs text-gray-400">
-            Higher roles win username display color and outrank lower roles for moderation actions
-            (channel visibility is controlled by channel overwrites, not role order). Drag roles,
-            use arrows, or apply the recommended hierarchy below the bot&apos;s ceiling.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {canNormalizeCleanly && manageableHasTies && !isDirty && (
-            <button
-              type="button"
-              onClick={handleNormalizeTies}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-amber-500/20 border border-amber-500/45 text-amber-200 hover:bg-amber-500/30 transition"
-            >
-              <WrenchScrewdriverIcon className="h-4 w-4" />
-              Normalize Tied Positions
-            </button>
-          )}
-          {canNormalizeCleanly && recommendedDiffersFromCurrent && !isDirty && (
-            <button
-              type="button"
-              onClick={handleApplyRecommendedOrder}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-indigo-600/25 border border-indigo-400/50 text-indigo-100 hover:bg-indigo-600/35 transition"
-              title="Stage Staff → Bots → 🍅 Splatted → Level Rewards → Supporters → Cosmetics → Member → New In Town → Unapproved"
-            >
-              <SparklesIcon className="h-4 w-4" />
-              Apply Recommended Order
-            </button>
-          )}
-          {canAutoPlaceSplatted && (
-            <button
-              type="button"
-              onClick={handleAutoPositionSplatted}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-red-600/20 border border-red-500/40 text-red-200 hover:bg-red-600/30 transition"
-            >
-              <SparklesIcon className="h-4 w-4" />
-              Auto-Position 🍅 Splatted Above Cosmetics
-            </button>
-          )}
-        </div>
-      </div>
-
-      {!actorCanEdit && (
-        <div className="rounded-xl bg-gray-800/70 border border-gray-700 px-4 py-3 text-xs text-gray-300">
-          Viewing in read-only mode. Server Admins can reorder role priorities below the bot&apos;s
-          highest role.
-        </div>
-      )}
-
-      {actorCanEdit && !botCanManageRoles && (
-        <div className="rounded-xl bg-amber-950/50 border border-amber-600/40 px-4 py-3 text-xs text-amber-200">
-          The bot does not currently have the <strong>Manage Roles</strong> permission in Discord,
-          so reordering is locked until you grant it.
-        </div>
-      )}
-
-      {/* Bot Ceiling Compressed Warning (e.g., all roles tied at position #1) */}
-      {botCanManageRoles && botCeilingCompressed && (
-        <div className="rounded-xl bg-amber-950/45 border border-amber-500/50 p-4 space-y-3 text-xs text-amber-100">
-          <div className="flex items-start gap-2.5">
-            <ExclamationTriangleIcon className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
-            <div className="space-y-1.5">
-              <p className="text-sm font-semibold text-amber-200">
-                {botTopPosition != null && botTopPosition <= 1
-                  ? `Action needed in Discord: @${botTopRole?.name || 'Bot'} is tied at position #1`
-                  : `Bot role ceiling is compressed (${availableManageableSlots} slot${
-                      availableManageableSlots === 1 ? '' : 's'
-                    } for ${manageableRoleCount} managed roles)`}
-              </p>
-              <p className="text-amber-100/90 leading-relaxed">
-                Discord creates new roles at <strong>position #1</strong> without renumbering
-                existing ones, and forbids bots from moving any role to a position{' '}
-                <code>&gt;=</code> the bot&apos;s own highest role position. Because{' '}
-                <strong>@{botTopRole?.name || 'Bot'}</strong> is at{' '}
-                <strong>pos #{botTopPosition ?? 1}</strong>, older roles (like{' '}
-                <code>@Member</code>) currently outrank newer roles (like <code>@Moderator</code>{' '}
-                and <code>@🍅 Splatted</code>) by creation-order tie-breaking.
-              </p>
-              <div className="rounded-lg bg-gray-950/60 border border-amber-500/30 p-3 space-y-1">
-                <p className="font-semibold text-amber-200">How to unlock reordering (10 seconds):</p>
-                <ol className="list-decimal list-inside space-y-0.5 text-amber-100/90">
-                  <li>
-                    Open Discord <strong>Server Settings → Roles</strong>.
-                  </li>
-                  <li>
-                    Drag <strong>@{botTopRole?.name || 'Bot'}</strong> to the top above all managed
-                    roles and click <strong>Save Changes</strong>.
-                  </li>
-                  <li>
-                    Click <strong>Refresh</strong> here — Discord will have assigned unique
-                    positions <code>1..N</code>, unlocking drag-and-drop,{' '}
-                    <strong>Apply Recommended Order</strong>, and <code>/role move</code> /{' '}
-                    <code>/role organize</code>.
-                  </li>
-                </ol>
-              </div>
-              {recommendedPreviewRoles.length > 0 && (
-                <div className="pt-1">
-                  <span className="font-semibold text-amber-200">
-                    Recommended order once unlocked:{' '}
-                  </span>
-                  <span className="text-amber-100/90">
-                    {recommendedPreviewRoles.map((r) => `@${r.name}`).join(' → ')}
-                  </span>
-                </div>
-              )}
-            </div>
+      <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        {/* Header / Actions */}
+        <div className="bg-card px-4 sm:px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <h2 className="font-display text-base font-bold text-ink">
+              Discord Role Priority Ladder (Highest → Lowest)
+            </h2>
+            <p className="text-xs text-ink-secondary">
+              Higher roles win username display color and outrank lower roles for moderation actions
+              (channel visibility is controlled by channel overwrites, not role order). Drag roles,
+              use arrows, or apply the recommended hierarchy below the bot&apos;s ceiling.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {canNormalizeCleanly && manageableHasTies && !isDirty && (
+              <button
+                type="button"
+                onClick={handleNormalizeTies}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-ochre-bg border border-ochre-border text-ochre-ink hover:opacity-90 transition-colors"
+              >
+                <WrenchScrewdriverIcon className="h-4 w-4" aria-hidden="true" />
+                Normalize Tied Positions
+              </button>
+            )}
+            {canNormalizeCleanly && recommendedDiffersFromCurrent && !isDirty && (
+              <button
+                type="button"
+                onClick={handleApplyRecommendedOrder}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-accent-soft border border-accent-border text-accent-ink hover:bg-accent-soft-hover transition-colors"
+                title="Stage Staff → Bots → 🍅 Splatted → Level Rewards → Supporters → Cosmetics → Member → New In Town → Unapproved"
+              >
+                <SparklesIcon className="h-4 w-4" aria-hidden="true" />
+                Apply Recommended Order
+              </button>
+            )}
+            {canAutoPlaceSplatted && (
+              <button
+                type="button"
+                onClick={handleAutoPositionSplatted}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-clay-bg border border-clay-border text-clay-ink hover:opacity-90 transition-colors"
+              >
+                <SparklesIcon className="h-4 w-4" aria-hidden="true" />
+                Auto-Position 🍅 Splatted Above Cosmetics
+              </button>
+            )}
           </div>
         </div>
-      )}
 
-      {/* Tied Positions Notice (when bot DOES have room to normalize!) */}
-      {!botCeilingCompressed && hasTiedPositions && !isDirty && (
-        <div className="rounded-xl bg-amber-950/35 border border-amber-600/40 px-4 py-3 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
-          <span>
-            <strong>Tied Discord positions detected:</strong> Multiple roles share the same{' '}
-            <code>pos</code> number, so Discord breaks ties by creation order (oldest role wins
-            username color and moderation rank).{' '}
-            {canNormalizeCleanly
-              ? 'Click Normalize Tied Positions or drag any role to assign clean unique positions.'
-              : 'Ask a Server Admin to normalize these positions.'}
-          </span>
-          {canNormalizeCleanly && manageableHasTies && (
-            <button
-              type="button"
-              onClick={handleNormalizeTies}
-              className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-amber-500/25 border border-amber-400/50 text-amber-100 hover:bg-amber-500/35 shrink-0"
-            >
-              Normalize Now
-            </button>
-          )}
-        </div>
-      )}
+        {!actorCanEdit && (
+          <div className="bg-inset/50 px-4 sm:px-5 py-3 text-xs text-ink-secondary">
+            Viewing in read-only mode. Server Admins can reorder role priorities below the
+            bot&apos;s highest role.
+          </div>
+        )}
 
-      {slotError && (
-        <div className="rounded-xl bg-red-950/50 border border-red-600/50 px-4 py-3 text-xs text-red-200">
-          {slotError}
-        </div>
-      )}
+        {actorCanEdit && !botCanManageRoles && (
+          <div className="bg-ochre-bg px-4 sm:px-5 py-3 text-xs text-ochre-ink">
+            The bot does not currently have the <strong>Manage Roles</strong> permission in Discord,
+            so reordering is locked until you grant it.
+          </div>
+        )}
 
-      {/* Priority List */}
-      <div className="bg-gray-900 border border-gray-700 rounded-xl overflow-hidden divide-y divide-gray-800">
-        {orderedRoles.map((role, index) => {
-          const hex = roleColorHex(role.color);
-          const kindMeta = ROLE_KIND_META[role.role_kind] || ROLE_KIND_META.cosmetic;
-          const nextPos = nextPosById.get(role.id) ?? role.position;
-          const delta = nextPos - role.position;
-          const rIndex = reorderableList.findIndex((r) => r.id === role.id);
-          const isBotTop = role.id === botTopRoleId;
-          const showTiedBadge =
-            !role.is_everyone && role.is_position_tied && !(isDirty && normalizedTies && role.can_reorder);
-
-          return (
-            <React.Fragment key={role.id}>
-              <div
-                draggable={role.can_reorder && !saving}
-                onDragStart={() => role.can_reorder && setDraggedId(role.id)}
-                onDragOver={(e) => {
-                  if (role.can_reorder && draggedId && draggedId !== role.id) {
-                    e.preventDefault();
-                  }
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  if (role.can_reorder && draggedId) {
-                    moveReorderableToIndex(draggedId, role.id);
-                  }
-                  setDraggedId(null);
-                }}
-                onDragEnd={() => setDraggedId(null)}
-                className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition ${
-                  draggedId === role.id
-                    ? 'bg-indigo-950/50 opacity-75'
-                    : delta !== 0
-                    ? 'bg-amber-950/25'
-                    : 'hover:bg-gray-800/50'
-                }`}
-              >
-                <div className="flex items-center gap-3 min-w-0 flex-1">
-                  {/* Drag / Lock Handle */}
-                  {role.can_reorder ? (
-                    <span
-                      title="Drag to reorder"
-                      className="cursor-grab active:cursor-grabbing text-gray-500 hover:text-gray-200 p-1"
-                    >
-                      <Bars3Icon className="h-4 w-4" />
-                    </span>
-                  ) : (
-                    <span
-                      title={role.reorder_blocked_reason || 'Locked'}
-                      className="text-gray-600 p-1"
-                    >
-                      <LockClosedIcon className="h-4 w-4" />
-                    </span>
-                  )}
-
-                  {/* Rank + Position */}
-                  <div className="w-20 shrink-0 text-right font-mono text-xs">
-                    <div className="text-gray-300 font-semibold">#{index + 1}</div>
-                    <div className="text-[10px] text-gray-500 flex items-center justify-end gap-1">
-                      <span>pos {nextPos}</span>
-                      {delta !== 0 && (
-                        <span
-                          className={`font-bold ${
-                            delta > 0 ? 'text-emerald-400' : 'text-amber-400'
-                          }`}
-                        >
-                          ({delta > 0 ? `+${delta}` : delta})
-                        </span>
-                      )}
-                      {showTiedBadge && (
-                        <span
-                          title="Multiple roles share this Discord position — older roles win display color & moderation rank until normalized"
-                          className="px-1 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 font-sans text-[9px] font-semibold"
-                        >
-                          tied
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Color Swatch */}
-                  <div className="flex flex-col items-center w-12 shrink-0">
-                    <span
-                      className="w-5 h-5 rounded-full border border-white/20 shadow-sm"
-                      style={{ backgroundColor: hex || 'transparent' }}
-                      title={hex ? `Color: ${hex}` : 'No color (transparent)'}
-                    />
-                    <span className="text-[9px] text-gray-500 font-mono mt-0.5">
-                      {hex || 'none'}
-                    </span>
-                  </div>
-
-                  {/* Role Name & Badges */}
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className="text-sm font-semibold truncate"
-                        style={{ color: hex || '#f3f4f6' }}
-                      >
-                        {role.is_everyone ? '@everyone' : `@${role.name}`}
-                      </span>
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold ${kindMeta.badgeClass}`}
-                      >
-                        {kindMeta.label}
-                      </span>
-                      {role.hoist && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 border border-gray-700 text-gray-300">
-                          Hoisted
-                        </span>
-                      )}
-                      {role.managed && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 border border-gray-700 text-gray-400">
-                          Managed
-                        </span>
-                      )}
-                      {role.bot_badges?.map((badge) => (
-                        <span
-                          key={badge}
-                          className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-medium"
-                        >
-                          {badge}
-                        </span>
-                      ))}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-400">
-                      <span>
-                        {role.member_count} {role.member_count === 1 ? 'member' : 'members'}
-                      </span>
-                      <span>·</span>
-                      <span>
-                        Can view {role.viewable_channels_count}/{totalContentChannels} channels (
-                        {role.writable_channels_count} writable)
-                      </span>
-                      {role.permission_tags?.length > 0 && (
-                        <>
-                          <span>·</span>
-                          <div className="flex flex-wrap gap-1">
-                            {role.permission_tags.slice(0, 4).map((tag) => (
-                              <span
-                                key={tag}
-                                className="text-[10px] px-1.5 py-0.2 rounded bg-gray-800 text-gray-300 border border-gray-700"
-                              >
-                                {tag}
-                              </span>
-                            ))}
-                            {role.permission_tags.length > 4 && (
-                              <span className="text-[10px] text-gray-400">
-                                +{role.permission_tags.length - 4} more
-                              </span>
-                            )}
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  </div>
+        {/* Bot Ceiling Compressed Warning (e.g., all roles tied at position #1) */}
+        {botCanManageRoles && botCeilingCompressed && (
+          <div className="bg-ochre-bg/80 px-4 sm:px-5 py-4 space-y-3 text-xs text-ochre-ink">
+            <div className="flex items-start gap-2.5">
+              <ExclamationTriangleIcon
+                className="h-5 w-5 text-ochre-ink shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="space-y-1.5">
+                <p className="font-display text-sm font-bold text-ochre-ink">
+                  {botTopPosition != null && botTopPosition <= 1
+                    ? `Action needed in Discord: @${botTopRole?.name || 'Bot'} is tied at position #1`
+                    : `Bot role ceiling is compressed (${availableManageableSlots} slot${
+                        availableManageableSlots === 1 ? '' : 's'
+                      } for ${manageableRoleCount} managed roles)`}
+                </p>
+                <p className="text-ink-secondary leading-relaxed">
+                  Discord creates new roles at{' '}
+                  <strong className="font-mono text-ink">position #1</strong> without renumbering
+                  existing ones, and forbids bots from moving any role to a position{' '}
+                  <code className="font-mono text-ink">&gt;=</code> the bot&apos;s own highest role
+                  position. Because <strong className="text-ink">@{botTopRole?.name || 'Bot'}</strong>{' '}
+                  is at{' '}
+                  <strong className="font-mono text-ink">pos #{botTopPosition ?? 1}</strong>, older
+                  roles (like <code className="font-mono text-ink">@Member</code>) currently outrank
+                  newer roles (like <code className="font-mono text-ink">@Moderator</code> and{' '}
+                  <code className="font-mono text-ink">@🍅 Splatted</code>) by creation-order
+                  tie-breaking.
+                </p>
+                <div className="rounded-lg bg-card border border-ochre-border p-3 space-y-1">
+                  <p className="font-semibold text-ochre-ink">
+                    How to unlock reordering (10 seconds):
+                  </p>
+                  <ol className="list-decimal list-inside space-y-0.5 text-ink-secondary">
+                    <li>
+                      Open Discord <strong className="text-ink">Server Settings → Roles</strong>.
+                    </li>
+                    <li>
+                      Drag <strong className="text-ink">@{botTopRole?.name || 'Bot'}</strong> to the
+                      top above all managed roles and click{' '}
+                      <strong className="text-ink">Save Changes</strong>.
+                    </li>
+                    <li>
+                      Click <strong className="text-ink">Refresh</strong> here. Discord will have
+                      assigned unique positions <code className="font-mono text-ink">1..N</code>,
+                      unlocking drag-and-drop,{' '}
+                      <strong className="text-ink">Apply Recommended Order</strong>, and{' '}
+                      <code className="font-mono text-ink">/role move</code> /{' '}
+                      <code className="font-mono text-ink">/role organize</code>.
+                    </li>
+                  </ol>
                 </div>
-
-                {/* Row Controls */}
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onInspectRoleInMatrix(role.id)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-gray-800 border border-gray-700 text-gray-200 hover:bg-gray-700 hover:text-white"
-                    title="Filter the Channel Access Matrix to this role"
-                  >
-                    <TableCellsIcon className="h-3.5 w-3.5" />
-                    Channels
-                  </button>
-
-                  {role.can_reorder && (
-                    <div className="inline-flex items-center rounded-lg border border-gray-700 bg-gray-800 overflow-hidden">
-                      <button
-                        type="button"
-                        disabled={saving || rIndex <= 0}
-                        onClick={() => moveReorderableToEdge(role.id, 'top')}
-                        className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
-                        title="Move to top (just below ceiling)"
-                        aria-label={`Move ${role.name} to top`}
-                      >
-                        <ChevronDoubleUpIcon className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={saving || rIndex <= 0}
-                        onClick={() => moveReorderable(role.id, -1)}
-                        className="p-1.5 text-gray-300 hover:text-white hover:bg-gray-700 border-l border-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
-                        title="Move priority up"
-                        aria-label={`Move ${role.name} up`}
-                      >
-                        <ArrowUpIcon className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={saving || rIndex >= reorderableList.length - 1}
-                        onClick={() => moveReorderable(role.id, 1)}
-                        className="p-1.5 text-gray-300 hover:text-white hover:bg-gray-700 border-l border-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
-                        title="Move priority down"
-                        aria-label={`Move ${role.name} down`}
-                      >
-                        <ArrowDownIcon className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={saving || rIndex >= reorderableList.length - 1}
-                        onClick={() => moveReorderableToEdge(role.id, 'bottom')}
-                        className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-700 border-l border-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
-                        title="Move to bottom (just above @everyone)"
-                        aria-label={`Move ${role.name} to bottom`}
-                      >
-                        <ChevronDoubleDownIcon className="h-4 w-4" />
-                      </button>
-                    </div>
-                  )}
-                </div>
+                {recommendedPreviewRoles.length > 0 && (
+                  <div className="pt-1 text-ink-secondary">
+                    <span className="font-semibold text-ochre-ink">
+                      Recommended order once unlocked:{' '}
+                    </span>
+                    <span>
+                      {recommendedPreviewRoles.map((r) => `@${r.name}`).join(' → ')}
+                    </span>
+                  </div>
+                )}
               </div>
+            </div>
+          </div>
+        )}
 
-              {/* Bot Ceiling Divider directly below the bot's top role */}
-              {isBotTop && (
-                <div className="px-4 py-1.5 bg-indigo-950/60 border-y border-indigo-500/40 flex items-center justify-between text-[11px] text-indigo-200">
-                  <span className="font-semibold">
-                    ▲ Bot Hierarchy Ceiling — roles at or above this line cannot be assigned or
-                    reordered by the bot (even with Administrator)
-                  </span>
-                  <span className="text-indigo-300/80">Manageable roles sit below ▼</span>
+        {/* Tied Positions Notice (when bot DOES have room to normalize) */}
+        {!botCeilingCompressed && hasTiedPositions && !isDirty && (
+          <div className="bg-ochre-bg/70 px-4 sm:px-5 py-3 text-xs text-ochre-ink flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>Tied Discord positions detected:</strong> Multiple roles share the same{' '}
+              <code className="font-mono">pos</code> number, so Discord breaks ties by creation
+              order (oldest role wins username color and moderation rank).{' '}
+              {canNormalizeCleanly
+                ? 'Click Normalize Tied Positions or drag any role to assign clean unique positions.'
+                : 'Ask a Server Admin to normalize these positions.'}
+            </span>
+            {canNormalizeCleanly && manageableHasTies && (
+              <button
+                type="button"
+                onClick={handleNormalizeTies}
+                className="wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-ochre-fill hover:opacity-90 text-on-accent shrink-0"
+              >
+                Normalize Now
+              </button>
+            )}
+          </div>
+        )}
+
+        {slotError && (
+          <div className="bg-clay-bg px-4 sm:px-5 py-3 text-xs text-clay-ink">{slotError}</div>
+        )}
+
+        {/* Priority List */}
+        <div className="divide-y divide-line bg-card">
+          {orderedRoles.map((role, index) => {
+            const hex = roleColorHex(role.color);
+            const kindMeta = ROLE_KIND_META[role.role_kind] || ROLE_KIND_META.cosmetic;
+            const kindBadge = ROLE_KIND_BADGE[role.role_kind] || ROLE_KIND_BADGE.cosmetic;
+            const nextPos = nextPosById.get(role.id) ?? role.position;
+            const delta = nextPos - role.position;
+            const rIndex = reorderableList.findIndex((r) => r.id === role.id);
+            const isBotTop = role.id === botTopRoleId;
+            const showTiedBadge =
+              !role.is_everyone &&
+              role.is_position_tied &&
+              !(isDirty && normalizedTies && role.can_reorder);
+
+            return (
+              <React.Fragment key={role.id}>
+                <div
+                  draggable={role.can_reorder && !saving}
+                  onDragStart={() => role.can_reorder && setDraggedId(role.id)}
+                  onDragOver={(e) => {
+                    if (role.can_reorder && draggedId && draggedId !== role.id) {
+                      e.preventDefault();
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (role.can_reorder && draggedId) {
+                      moveReorderableToIndex(draggedId, role.id);
+                    }
+                    setDraggedId(null);
+                  }}
+                  onDragEnd={() => setDraggedId(null)}
+                  className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors ${
+                    draggedId === role.id
+                      ? 'bg-accent-soft/75 opacity-75'
+                      : delta !== 0
+                        ? 'bg-ochre-bg/45'
+                        : 'hover:bg-hover/50'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    {/* Drag / Lock Handle */}
+                    {role.can_reorder ? (
+                      <span
+                        title="Drag to reorder"
+                        className="cursor-grab active:cursor-grabbing text-ink-muted hover:text-ink p-1"
+                      >
+                        <Bars3Icon className="h-4 w-4" aria-hidden="true" />
+                      </span>
+                    ) : (
+                      <span
+                        title={role.reorder_blocked_reason || 'Locked'}
+                        className="text-ink-muted/60 p-1"
+                      >
+                        <LockClosedIcon className="h-4 w-4" aria-hidden="true" />
+                      </span>
+                    )}
+
+                    {/* Rank + Position */}
+                    <div className="w-20 shrink-0 text-right font-mono tabular-nums text-xs">
+                      <div className="text-ink font-semibold">#{index + 1}</div>
+                      <div className="text-[10px] text-ink-muted flex items-center justify-end gap-1">
+                        <span>pos {nextPos}</span>
+                        {delta !== 0 && (
+                          <span
+                            className={`font-bold ${
+                              delta > 0 ? 'text-sage-ink' : 'text-ochre-ink'
+                            }`}
+                          >
+                            ({delta > 0 ? `+${delta}` : delta})
+                          </span>
+                        )}
+                        {showTiedBadge && (
+                          <span
+                            title="Multiple roles share this Discord position. Older roles win display color and moderation rank until normalized."
+                            className="px-1 rounded bg-ochre-bg text-ochre-ink border border-ochre-border font-sans text-[9px] font-semibold"
+                          >
+                            tied
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Color Swatch */}
+                    <div className="flex flex-col items-center w-12 shrink-0">
+                      <span
+                        className="w-5 h-5 rounded-full border border-line-strong"
+                        style={{ backgroundColor: hex || 'transparent' }}
+                        title={hex ? `Color: ${hex}` : 'No color (transparent)'}
+                      />
+                      <span className="text-[9px] text-ink-muted font-mono tabular-nums mt-0.5">
+                        {hex || 'none'}
+                      </span>
+                    </div>
+
+                    {/* Role Name & Badges */}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-sm font-semibold text-ink truncate">
+                          {role.is_everyone ? '@everyone' : `@${role.name}`}
+                        </span>
+                        <span
+                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded border font-semibold ${kindBadge}`}
+                        >
+                          {kindMeta.label}
+                        </span>
+                        {role.hoist && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-inset border border-line text-ink-secondary">
+                            Hoisted
+                          </span>
+                        )}
+                        {role.managed && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-inset border border-line text-ink-muted">
+                            Managed
+                          </span>
+                        )}
+                        {role.bot_badges?.map((badge) => (
+                          <span
+                            key={badge}
+                            className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-accent-soft border border-accent-border text-accent-ink font-semibold"
+                          >
+                            {badge}
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-muted">
+                        <span className="font-mono tabular-nums">
+                          {role.member_count} {role.member_count === 1 ? 'member' : 'members'}
+                        </span>
+                        <span>·</span>
+                        <span className="font-mono tabular-nums">
+                          Can view {role.viewable_channels_count}/{totalContentChannels} channels (
+                          {role.writable_channels_count} writable)
+                        </span>
+                        {role.permission_tags?.length > 0 && (
+                          <>
+                            <span>·</span>
+                            <div className="flex flex-wrap gap-1">
+                              {role.permission_tags.slice(0, 4).map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-canvas text-ink-secondary border border-line"
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                              {role.permission_tags.length > 4 && (
+                                <span className="font-mono text-[10px] text-ink-muted tabular-nums">
+                                  +{role.permission_tags.length - 4} more
+                                </span>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Row Controls */}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onInspectRoleInMatrix(role.id)}
+                      className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-canvas border border-line-strong text-ink-secondary hover:bg-hover hover:text-ink"
+                      title="Filter the Channel Access Matrix to this role"
+                    >
+                      <TableCellsIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                      Channels
+                    </button>
+
+                    {role.can_reorder && (
+                      <div className="inline-flex items-center rounded-lg border border-line-strong bg-canvas overflow-hidden">
+                        <button
+                          type="button"
+                          disabled={saving || rIndex <= 0}
+                          onClick={() => moveReorderableToEdge(role.id, 'top')}
+                          className="p-1.5 text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                          title="Move to top (just below ceiling)"
+                          aria-label={`Move ${role.name} to top`}
+                        >
+                          <ChevronDoubleUpIcon className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving || rIndex <= 0}
+                          onClick={() => moveReorderable(role.id, -1)}
+                          className="p-1.5 text-ink-secondary hover:text-ink hover:bg-hover border-l border-line disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                          title="Move priority up"
+                          aria-label={`Move ${role.name} up`}
+                        >
+                          <ArrowUpIcon className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving || rIndex >= reorderableList.length - 1}
+                          onClick={() => moveReorderable(role.id, 1)}
+                          className="p-1.5 text-ink-secondary hover:text-ink hover:bg-hover border-l border-line disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                          title="Move priority down"
+                          aria-label={`Move ${role.name} down`}
+                        >
+                          <ArrowDownIcon className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving || rIndex >= reorderableList.length - 1}
+                          onClick={() => moveReorderableToEdge(role.id, 'bottom')}
+                          className="p-1.5 text-ink-muted hover:text-ink hover:bg-hover border-l border-line disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                          title="Move to bottom (just above @everyone)"
+                          aria-label={`Move ${role.name} to bottom`}
+                        >
+                          <ChevronDoubleDownIcon className="h-4 w-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
-              )}
-            </React.Fragment>
-          );
-        })}
+
+                {/* Bot Ceiling Divider directly below the bot's top role */}
+                {isBotTop && (
+                  <div className="px-4 py-2 bg-accent-soft border-y border-accent-border flex flex-wrap items-center justify-between gap-2 text-[11px] text-accent-ink">
+                    <span className="font-semibold">
+                      ▲ Bot Hierarchy Ceiling: roles at or above this line cannot be assigned or
+                      reordered by the bot (even with Administrator)
+                    </span>
+                    <span className="font-mono text-[10px] uppercase tracking-[0.06em]">
+                      Manageable roles sit below ▼
+                    </span>
+                  </div>
+                )}
+              </React.Fragment>
+            );
+          })}
+        </div>
       </div>
 
       {/* Sticky Unsaved Changes Bar */}
       {isDirty && (
-        <div className="sticky bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-gray-800/95 border border-indigo-500/60 px-5 py-3.5 shadow-2xl backdrop-blur">
+        <div className="wlm-popover sticky bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border-accent-border px-5 py-3.5">
           <div className="space-y-0.5">
-            <div className="text-sm text-gray-100">
-              <span className="font-semibold text-indigo-300">{updates.length}</span>{' '}
+            <div className="text-sm text-ink">
+              <span className="font-mono font-bold text-accent-ink tabular-nums">
+                {updates.length}
+              </span>{' '}
               {updates.length === 1 ? 'role priority' : 'role priorities'} changed (unsaved)
             </div>
             {normalizedTies && (
-              <div className="text-[11px] text-amber-300">
+              <div className="text-[11px] text-ochre-ink font-medium">
                 Includes normalizing tied Discord positions into clean unique slots.
               </div>
             )}
@@ -688,7 +710,7 @@ export default function RolePriorityManager({
               type="button"
               disabled={saving}
               onClick={handleDiscard}
-              className="px-3.5 py-2 rounded-lg text-sm font-medium bg-gray-700 text-gray-200 hover:bg-gray-600 disabled:opacity-50"
+              className="wlm-pressable px-3.5 py-2 rounded-lg text-sm font-medium bg-canvas border border-line-strong text-ink hover:bg-hover disabled:opacity-50"
             >
               Discard
             </button>
@@ -696,7 +718,7 @@ export default function RolePriorityManager({
               type="button"
               disabled={saving}
               onClick={handleSave}
-              className="px-4 py-2 rounded-lg text-sm font-semibold bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
+              className="wlm-pressable px-4 py-2 rounded-lg text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
             >
               {saving ? 'Saving to Discord...' : 'Save Priority Order'}
             </button>

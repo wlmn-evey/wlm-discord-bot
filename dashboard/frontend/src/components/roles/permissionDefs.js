@@ -140,14 +140,14 @@ export const VOICE_OVERWRITE_PERMS = [
 ];
 
 export const ROLE_KIND_META = {
-  staff: { label: 'Staff', badgeClass: 'bg-purple-500/20 text-purple-200 border-purple-500/40' },
-  bot: { label: 'Bot', badgeClass: 'bg-indigo-500/20 text-indigo-200 border-indigo-500/40' },
-  splatted: { label: 'Splatted', badgeClass: 'bg-red-500/20 text-red-200 border-red-500/40' },
-  onboarding: { label: 'Onboarding', badgeClass: 'bg-sky-500/20 text-sky-200 border-sky-500/40' },
-  reward: { label: 'Level Reward', badgeClass: 'bg-amber-500/20 text-amber-200 border-amber-500/40' },
-  booster: { label: 'Booster', badgeClass: 'bg-pink-500/20 text-pink-200 border-pink-500/40' },
-  cosmetic: { label: 'Cosmetic', badgeClass: 'bg-emerald-500/15 text-emerald-200 border-emerald-500/30' },
-  everyone: { label: 'Default', badgeClass: 'bg-gray-700/70 text-gray-300 border-gray-600' },
+  staff: { label: 'Staff', badgeClass: 'bg-accent-soft text-accent-ink border-accent-border' },
+  bot: { label: 'Bot', badgeClass: 'bg-sky-bg text-sky-ink border-sky-border' },
+  splatted: { label: 'Splatted', badgeClass: 'bg-clay-bg text-clay-ink border-clay-border' },
+  onboarding: { label: 'Onboarding', badgeClass: 'bg-sky-bg text-sky-ink border-sky-border' },
+  reward: { label: 'Level Reward', badgeClass: 'bg-ochre-bg text-ochre-ink border-ochre-border' },
+  booster: { label: 'Booster', badgeClass: 'bg-sunbeam-bg text-sunbeam-ink border-ochre-border' },
+  cosmetic: { label: 'Cosmetic', badgeClass: 'bg-sage-bg text-sage-ink border-sage-border' },
+  everyone: { label: 'Default', badgeClass: 'bg-inset text-ink-secondary border-line' },
 };
 
 export function roleColorHex(colorInt) {

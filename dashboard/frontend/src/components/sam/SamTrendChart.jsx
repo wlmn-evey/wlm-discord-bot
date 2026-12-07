@@ -7,7 +7,7 @@ import TimeDisplay from '../TimeDisplay';
 function SamTrendChart({ runs }) {
   if (!runs || runs.length < 2) {
     return (
-      <div className="rounded-xl bg-gray-800 border border-gray-700 p-4 text-xs text-gray-400">
+      <div className="wlm-ledger rounded-xl p-4 text-xs text-ink-muted">
         Run at least two channel health checks to see your server&apos;s score trend over time.
       </div>
     );
@@ -36,21 +36,22 @@ function SamTrendChart({ runs }) {
   const diff = Number((latest.avg_score - oldest.avg_score).toFixed(1));
 
   return (
-    <div className="rounded-xl bg-gray-800 border border-gray-700 p-4 space-y-3">
+    <div className="wlm-ledger rounded-xl p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 className="text-sm font-semibold text-white">Server Health Trend</h3>
-          <p className="text-xs text-gray-400">
-            Last {ordered.length} health checks (latest <TimeDisplay value={latest.created_at} />)
+          <h3 className="font-display text-sm font-semibold text-ink">Server Health Trend</h3>
+          <p className="text-xs text-ink-muted">
+            Last <span className="font-mono tabular-nums">{ordered.length}</span> health checks
+            (latest <TimeDisplay value={latest.created_at} />)
           </p>
         </div>
         <span
-          className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+          className={`px-2.5 py-0.5 rounded-full font-mono tabular-nums text-xs font-semibold border ${
             diff > 0
-              ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-700'
+              ? 'bg-sage-bg text-sage-ink border-sage-border'
               : diff < 0
-                ? 'bg-red-900/60 text-red-300 border border-red-700'
-                : 'bg-gray-700 text-gray-300'
+                ? 'bg-clay-bg text-clay-ink border-clay-border'
+                : 'bg-inset text-ink-secondary border-line'
           }`}
         >
           {diff > 0 ? `+${diff}` : diff} pts over {ordered.length} checks
@@ -76,7 +77,13 @@ function SamTrendChart({ runs }) {
                 strokeDasharray="3 3"
                 strokeWidth="1"
               />
-              <text x={2} y={y + 3} fill="var(--ink-muted)" fontSize="9">
+              <text
+                x={2}
+                y={y + 3}
+                fill="var(--ink-muted)"
+                fontSize="10"
+                fontFamily="var(--font-mono)"
+              >
                 {val}
               </text>
             </g>
