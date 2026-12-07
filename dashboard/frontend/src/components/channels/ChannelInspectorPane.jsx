@@ -975,7 +975,8 @@ function useIsDesktopXl() {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
       return true;
     }
-    return window.matchMedia('(min-width: 1280px)').matches;
+    const mq = window.matchMedia('(min-width: 1280px)');
+    return mq ? Boolean(mq.matches) : true;
   });
 
   useEffect(() => {
@@ -983,7 +984,10 @@ function useIsDesktopXl() {
       return undefined;
     }
     const mq = window.matchMedia('(min-width: 1280px)');
-    const sync = () => setIsDesktop(mq.matches);
+    if (!mq) {
+      return undefined;
+    }
+    const sync = () => setIsDesktop(Boolean(mq.matches));
     sync();
     if (typeof mq.addEventListener === 'function') {
       mq.addEventListener('change', sync);

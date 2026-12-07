@@ -367,21 +367,25 @@ function renderStudio({
   };
 }
 
+function createMatchMedia(matchesFn) {
+  return (query) => ({
+    matches: Boolean(matchesFn(query)),
+    media: query,
+    onchange: null,
+    addListener: () => {},
+    removeListener: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: () => false,
+  });
+}
+
 describe('ChannelsStudio', { timeout: 15000 }, () => {
   let apiFetchSpy;
 
   beforeEach(() => {
     window.localStorage.clear();
-    window.matchMedia = vi.fn().mockImplementation((query) => ({
-      matches: query === '(min-width: 1280px)',
-      media: query,
-      onchange: null,
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    }));
+    window.matchMedia = createMatchMedia((query) => query === '(min-width: 1280px)');
     apiFetchSpy = vi.spyOn(api, 'apiFetch');
   });
 
@@ -732,16 +736,7 @@ describe('ChannelsStudio', { timeout: 15000 }, () => {
   });
 
   it('guards unsaved edits when closing the <xl mobile inspector drawer and clears dirty state on discard', async () => {
-    window.matchMedia = vi.fn().mockImplementation((query) => ({
-      matches: false,
-      media: query,
-      onchange: null,
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    }));
+    window.matchMedia = createMatchMedia(() => false);
     apiFetchSpy.mockResolvedValueOnce(makeStudioSnapshot());
 
     const user = userEvent.setup();
