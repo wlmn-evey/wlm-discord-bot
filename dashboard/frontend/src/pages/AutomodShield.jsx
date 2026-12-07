@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   ArrowTrendingUpIcon,
@@ -12,9 +12,11 @@ import {
 import { apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
 import { handleRovingKeyDown } from '../utils/a11y';
+import { formatNumber } from '../utils/format';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import TimeDisplay from '../components/TimeDisplay';
 import ConfirmDialog from '../components/ConfirmDialog';
 
@@ -44,9 +46,9 @@ function formatRuleSummary(rule) {
 }
 
 const TIER_BADGES = {
-  shadow: 'bg-gray-700 text-gray-200 border-gray-600',
-  soft: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
-  enforce: 'bg-rose-500/15 text-rose-300 border-rose-500/40',
+  shadow: 'bg-inset text-ink-secondary border-line-strong',
+  soft: 'bg-ochre-bg text-ochre-ink border-ochre-border',
+  enforce: 'bg-clay-bg text-clay-ink border-clay-border',
 };
 
 const EMPTY_RULE = {
@@ -109,6 +111,7 @@ export default function AutomodShield() {
   const [deleteTierTarget, setDeleteTierTarget] = useState(null);
   const fieldId = useId();
   const tabRefs = useRef([]);
+  const raidSectionRef = useRef(null);
   const loadGuard = useAbortableRequest();
 
   const loadAll = useCallback(async () => {
@@ -336,157 +339,347 @@ export default function AutomodShield() {
     }
   };
 
+  const raidActive = Boolean(raidMode?.active);
+
+  const stats = useMemo(() => {
+    let enabledCount = 0;
+    let enforceCount = 0;
+    let totalHits = 0;
+    for (const r of rules) {
+      if (r.enabled) {
+        enabledCount += 1;
+        if (r.tier === 'enforce') enforceCount += 1;
+      }
+      totalHits += Number(r.hit_count) || 0;
+    }
+    return {
+      totalRules: rules.length,
+      enabledCount,
+      enforceCount,
+      totalHits,
+      totalTiers: tiers.length,
+    };
+  }, [rules, tiers]);
+
+  const ribbonMetrics = useMemo(
+    () => [
+      {
+        id: 'raid',
+        label: 'Raid Mode',
+        value: raidActive ? 'ACTIVE' : 'Standby',
+        tone: raidActive ? 'danger' : 'success',
+      },
+      {
+        id: 'rules',
+        label: 'Enabled Rules',
+        value: `${formatNumber(stats.enabledCount)}/${formatNumber(stats.totalRules)}`,
+        tone: stats.enabledCount > 0 ? 'accent' : 'neutral',
+      },
+      {
+        id: 'enforce',
+        label: 'Enforce',
+        value: formatNumber(stats.enforceCount),
+        tone: stats.enforceCount > 0 ? 'warning' : 'neutral',
+      },
+      {
+        id: 'tiers',
+        label: 'Ladder Tiers',
+        value: formatNumber(stats.totalTiers),
+        tone: 'neutral',
+      },
+    ],
+    [raidActive, stats]
+  );
+
+  const automodTabs = useMemo(
+    () => [
+      { id: 'rules', label: 'Automod Rules', count: rules.length, urgent: false },
+      { id: 'tester', label: 'Live Rule Tester', count: null, urgent: false },
+      { id: 'escalation', label: 'Escalation Ladder', count: tiers.length, urgent: false },
+    ],
+    [rules.length, tiers.length]
+  );
+
+  const focusRaidControls = () => {
+    raidSectionRef.current?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+    const firstControl = raidSectionRef.current?.querySelector('input, button');
+    if (firstControl && typeof firstControl.focus === 'function') {
+      firstControl.focus();
+    }
+  };
+
   return (
     <PageGuideLayout
       pageKey="automod"
-      title="Automod & Raid Shield"
-      subtitle="Configure anti-evasion automod rules with shadow/soft/enforce rollout, advisory escalation ladders, and timed Raid Mode."
-      actions={
-        <button
-          type="button"
-          onClick={loadAll}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-2 text-xs font-semibold text-gray-200"
-        >
-          <ArrowPathIcon className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      }
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Automod & Raid Shield"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              {raidActive && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleDeactivateRaid}
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill hover:opacity-90 text-on-accent disabled:opacity-50"
+                >
+                  End Raid Mode
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={loadAll}
+                disabled={loading}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+              {guideButton}
+            </div>
+          }
+        />
+      )}
     >
-      <div className="space-y-6">
-        {/* Raid Mode Banner & Controls */}
-        <section
-          className={`rounded-xl border p-5 space-y-4 ${
-            raidMode?.active
-              ? 'bg-red-950/45 border-red-600/70'
-              : 'bg-gray-800 border-gray-700'
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <ShieldExclamationIcon
-                className={`h-7 w-7 ${raidMode?.active ? 'text-red-400' : 'text-emerald-400'}`}
-              />
+      <div className="space-y-5">
+        {/* Synthesis Dispatch Header + Integrated Raid Mode Strip */}
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <section
+            aria-label="Automod and Raid Shield summary"
+            className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card"
+          >
+            <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
               <div>
-                <h3 className="text-base font-bold text-white">
-                  {raidMode?.active ? 'Raid Mode is ACTIVE' : 'Raid Mode is Inactive'}
-                </h3>
-                <p className="text-xs text-gray-300">
-                  {raidMode?.active ? (
-                    <>
-                      Auto-expires <TimeDisplay value={raidMode.expires_at} mode="local" /> ·{' '}
-                      {raidMode.reason || 'Emergency protection'}
-                    </>
-                  ) : (
-                    'Normal server operations. Activate timed Raid Mode during coordinated spam or join floods.'
-                  )}
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
+                  STAFF OPERATIONS / SAFETY &amp; AUTOMOD
+                </p>
+                <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                  Automod &amp; Raid Shield
+                </h1>
+                <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
+                  Configure anti-evasion automod rules with shadow, soft, and enforce rollout, advisory escalation ladders, and timed Raid Mode.
                 </p>
               </div>
             </div>
-            {raidMode?.active && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleDeactivateRaid}
-                className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
-              >
-                End Raid Mode Early
-              </button>
-            )}
-          </div>
 
-          {!raidMode?.active && (
-            <form onSubmit={handleActivateRaid} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
-              <div>
-                <label htmlFor={`${fieldId}-raid-dur`} className="block text-xs text-gray-300 mb-1">Duration (minutes)</label>
-                <input
-                  id={`${fieldId}-raid-dur`}
-                  type="number"
-                  min={5}
-                  max={360}
-                  value={raidDuration}
-                  onChange={(e) => setRaidDuration(e.target.value)}
-                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
-                />
-              </div>
-              <div className="md:col-span-2">
-                <label htmlFor={`${fieldId}-raid-reason`} className="block text-xs text-gray-300 mb-1">Reason (logged to #mod-log)</label>
-                <input
-                  id={`${fieldId}-raid-reason`}
-                  type="text"
-                  maxLength={300}
-                  value={raidReason}
-                  onChange={(e) => setRaidReason(e.target.value)}
-                  placeholder="e.g. Sudden wave of newly-created spam accounts"
-                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
-                />
-              </div>
-              <div className="flex flex-col gap-2">
-                <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={raidAlertOnJoin}
-                    onChange={(e) => setRaidAlertOnJoin(e.target.checked)}
-                    className="rounded border-gray-600 bg-gray-900 accent-red-500"
-                  />
-                  Alert on new joins
-                </label>
+            <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+              {[
+                {
+                  id: 'raid',
+                  label: 'Raid Shield',
+                  value: raidActive ? 'ACTIVE' : 'Clear',
+                  hint: raidActive ? 'Emergency active' : 'Normal ops',
+                  toneClass: raidActive ? 'text-clay-ink' : 'text-sage-ink',
+                  active: raidActive,
+                  onClick: focusRaidControls,
+                },
+                {
+                  id: 'rules',
+                  label: 'Automod Rules',
+                  value: formatNumber(stats.totalRules),
+                  hint: `${formatNumber(stats.enabledCount)} enabled`,
+                  toneClass: stats.enforceCount > 0 ? 'text-accent-ink' : 'text-ink-muted',
+                  active: tab === 'rules',
+                  onClick: () => setTab('rules'),
+                },
+                {
+                  id: 'tester',
+                  label: 'Rule Hits',
+                  value: formatNumber(stats.totalHits),
+                  hint: 'Open dry-run',
+                  toneClass: stats.totalHits > 0 ? 'text-ochre-ink' : 'text-ink-muted',
+                  active: tab === 'tester',
+                  onClick: () => setTab('tester'),
+                },
+                {
+                  id: 'escalation',
+                  label: 'Escalation Tiers',
+                  value: formatNumber(stats.totalTiers),
+                  hint: 'Content & Conduct',
+                  toneClass: stats.totalTiers > 0 ? 'text-sage-ink' : 'text-ink-muted',
+                  active: tab === 'escalation',
+                  onClick: () => setTab('escalation'),
+                },
+              ].map((cell) => (
                 <button
-                  type="submit"
-                  disabled={busy}
-                  className="rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
+                  key={cell.id}
+                  type="button"
+                  onClick={cell.onClick}
+                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                    cell.active
+                      ? cell.id === 'raid' && raidActive
+                        ? 'bg-clay-bg'
+                        : 'bg-accent-soft/75'
+                      : 'hover:bg-hover/70'
+                  }`}
                 >
-                  Activate Raid Mode
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    {cell.label}
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                    {cell.value}
+                  </span>
+                  <span className={`text-xs font-medium ${cell.toneClass}`}>{cell.hint}</span>
                 </button>
-              </div>
-            </form>
-          )}
-        </section>
+              ))}
+            </div>
+          </section>
 
-        {/* Tabs */}
-        {(() => {
-          const automodTabs = [
-            { id: 'rules', label: `Automod Rules (${rules.length})` },
-            { id: 'tester', label: 'Live Rule Tester' },
-            { id: 'escalation', label: `Escalation Ladder (${tiers.length})` },
-          ];
-          return (
-            <div
-              className="flex flex-wrap gap-2 border-b border-gray-800 pb-3"
-              role="tablist"
-              aria-label="Automod sections"
-            >
-              {automodTabs.map((t, idx) => {
-                const selected = tab === t.id;
-                return (
+          {/* Raid Mode Banner & Controls */}
+          <section
+            ref={raidSectionRef}
+            aria-label="Raid Mode controls"
+            className={`p-5 space-y-4 ${raidActive ? 'bg-clay-bg' : 'bg-inset/35'}`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <ShieldExclamationIcon
+                  className={`h-6 w-6 shrink-0 ${raidActive ? 'text-clay-ink' : 'text-sage-ink'}`}
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-display text-sm font-bold text-ink">
+                      {raidActive ? 'Raid Mode is ACTIVE' : 'Raid Mode is Inactive'}
+                    </h2>
+                    <span
+                      className={`px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold uppercase tracking-wide border ${
+                        raidActive
+                          ? 'bg-clay-fill text-on-accent border-clay-border'
+                          : 'bg-sage-bg text-sage-ink border-sage-border'
+                      }`}
+                    >
+                      {raidActive ? 'Emergency' : 'Standby'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-ink-secondary mt-0.5">
+                    {raidActive ? (
+                      <>
+                        Auto-expires <TimeDisplay value={raidMode.expires_at} mode="local" /> ·{' '}
+                        {raidMode.reason || 'Emergency protection'}
+                      </>
+                    ) : (
+                      'Normal server operations. Activate timed Raid Mode during coordinated spam or join floods.'
+                    )}
+                  </p>
+                </div>
+              </div>
+              {raidActive && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleDeactivateRaid}
+                  className="wlm-pressable rounded-lg bg-sage-fill hover:opacity-90 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-on-accent"
+                >
+                  End Raid Mode Early
+                </button>
+              )}
+            </div>
+
+            {!raidActive && (
+              <form onSubmit={handleActivateRaid} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+                <div>
+                  <label htmlFor={`${fieldId}-raid-dur`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Duration (minutes)
+                  </label>
+                  <input
+                    id={`${fieldId}-raid-dur`}
+                    type="number"
+                    min={5}
+                    max={360}
+                    value={raidDuration}
+                    onChange={(e) => setRaidDuration(e.target.value)}
+                    className="w-full rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
+                  />
+                </div>
+                <div className="md:col-span-2">
+                  <label htmlFor={`${fieldId}-raid-reason`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Reason (logged to #mod-log)
+                  </label>
+                  <input
+                    id={`${fieldId}-raid-reason`}
+                    type="text"
+                    maxLength={300}
+                    value={raidReason}
+                    onChange={(e) => setRaidReason(e.target.value)}
+                    placeholder="e.g. Sudden wave of newly-created spam accounts"
+                    className="w-full rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted"
+                  />
+                </div>
+                <div className="flex flex-col gap-2">
+                  <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={raidAlertOnJoin}
+                      onChange={(e) => setRaidAlertOnJoin(e.target.checked)}
+                      className="rounded border-line bg-card accent-clay-fill"
+                    />
+                    Alert on new joins
+                  </label>
                   <button
-                    key={t.id}
-                    id={`${fieldId}-tab-${t.id}`}
-                    ref={(el) => {
-                      tabRefs.current[idx] = el;
-                    }}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    aria-controls={`${fieldId}-panel-${t.id}`}
-                    tabIndex={selected ? 0 : -1}
-                    onKeyDown={(e) =>
-                      handleRovingKeyDown(e, automodTabs, idx, (next) => setTab(next.id), tabRefs)
-                    }
-                    onClick={() => setTab(t.id)}
-                    className={`rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                    type="submit"
+                    disabled={busy}
+                    className="wlm-pressable rounded-lg bg-clay-fill hover:opacity-90 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-on-accent"
+                  >
+                    Activate Raid Mode
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
+        </div>
+
+        {/* Architectural Hairline Tab Strip */}
+        <div
+          className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
+          role="tablist"
+          aria-label="Automod sections"
+        >
+          {automodTabs.map((t, idx) => {
+            const selected = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                id={`${fieldId}-tab-${t.id}`}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`${fieldId}-panel-${t.id}`}
+                tabIndex={selected ? 0 : -1}
+                onKeyDown={(e) =>
+                  handleRovingKeyDown(e, automodTabs, idx, (next) => setTab(next.id), tabRefs)
+                }
+                onClick={() => setTab(t.id)}
+                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
+                  selected
+                    ? 'border-accent text-accent-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
+                }`}
+              >
+                <span>{t.label}</span>
+                {t.count !== null && (
+                  <span
+                    className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
                       selected
-                        ? 'bg-indigo-600 text-white'
-                        : 'bg-gray-800 text-gray-300 hover:bg-gray-700 border border-gray-700'
+                        ? 'bg-accent-soft text-accent-ink'
+                        : 'bg-inset text-ink-muted'
                     }`}
                   >
-                    {t.label}
-                  </button>
-                );
-              })}
-            </div>
-          );
-        })()}
+                    {formatNumber(t.count)}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
 
         {/* Tab 1: Automod Rules */}
         {tab === 'rules' && (
@@ -494,18 +687,26 @@ export default function AutomodShield() {
             id={`${fieldId}-panel-rules`}
             role="tabpanel"
             aria-labelledby={`${fieldId}-tab-rules`}
-            className="grid grid-cols-1 lg:grid-cols-5 gap-6"
+            className="wlm-ledger rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line"
           >
             <form
               onSubmit={handleSaveRule}
-              className="lg:col-span-2 bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3.5 h-fit"
+              className="lg:col-span-5 bg-card p-5 space-y-3.5"
             >
-              <h3 className="text-sm font-semibold text-white flex items-center gap-1.5">
-                <PlusIcon className="h-4 w-4 text-indigo-400" />
-                {ruleForm.id ? `Edit Rule #${ruleForm.id}` : 'Create Automod Rule'}
-              </h3>
+              <div className="border-b border-line pb-3">
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-muted">
+                  RULE BUILDER
+                </p>
+                <h3 className="font-display text-sm font-bold text-ink flex items-center gap-1.5 mt-0.5">
+                  <PlusIcon className="h-4 w-4 text-accent-ink" aria-hidden="true" />
+                  {ruleForm.id ? `Edit Rule #${ruleForm.id}` : 'Create Automod Rule'}
+                </h3>
+              </div>
+
               <div>
-                <label htmlFor={`${fieldId}-rule-name`} className="block text-xs text-gray-300 mb-1">Rule Name</label>
+                <label htmlFor={`${fieldId}-rule-name`} className="block text-xs font-medium text-ink-secondary mb-1">
+                  Rule Name
+                </label>
                 <input
                   id={`${fieldId}-rule-name`}
                   type="text"
@@ -514,17 +715,20 @@ export default function AutomodShield() {
                   value={ruleForm.name}
                   onChange={(e) => setRuleForm((p) => ({ ...p, name: e.target.value }))}
                   placeholder="e.g. Scam Nitro Link Blocker"
-                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                  className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted"
                 />
               </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor={`${fieldId}-rule-type`} className="block text-xs text-gray-300 mb-1">Rule Type</label>
+                  <label htmlFor={`${fieldId}-rule-type`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Rule Type
+                  </label>
                   <select
                     id={`${fieldId}-rule-type`}
                     value={ruleForm.rule_type}
                     onChange={(e) => setRuleForm((p) => ({ ...p, rule_type: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink"
                   >
                     <option value="keyword">Keyword / Phrase</option>
                     <option value="regex">Regex (linear-time)</option>
@@ -534,12 +738,14 @@ export default function AutomodShield() {
                   </select>
                 </div>
                 <div>
-                  <label htmlFor={`${fieldId}-rule-tier`} className="block text-xs text-gray-300 mb-1">Rollout Tier</label>
+                  <label htmlFor={`${fieldId}-rule-tier`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Rollout Tier
+                  </label>
                   <select
                     id={`${fieldId}-rule-tier`}
                     value={ruleForm.tier}
                     onChange={(e) => setRuleForm((p) => ({ ...p, tier: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink"
                   >
                     <option value="shadow">Shadow (log only)</option>
                     <option value="soft">Soft (delete + DM)</option>
@@ -552,7 +758,7 @@ export default function AutomodShield() {
                 ruleForm.rule_type === 'regex' ||
                 ruleForm.rule_type === 'link_filter') && (
                 <div>
-                  <label htmlFor={`${fieldId}-rule-pattern`} className="block text-xs text-gray-300 mb-1">
+                  <label htmlFor={`${fieldId}-rule-pattern`} className="block text-xs font-medium text-ink-secondary mb-1">
                     {ruleForm.rule_type === 'regex'
                       ? 'Regex Pattern (max 200 chars)'
                       : ruleForm.rule_type === 'link_filter'
@@ -572,19 +778,21 @@ export default function AutomodShield() {
                           ? 'discord.gg, bit.ly'
                           : 'scam, phishing phrase'
                     }
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white font-mono"
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted font-mono"
                   />
                 </div>
               )}
 
               {ruleForm.rule_type === 'link_filter' && (
                 <div>
-                  <label htmlFor={`${fieldId}-link-mode`} className="block text-xs text-gray-300 mb-1">Link Filter Mode</label>
+                  <label htmlFor={`${fieldId}-link-mode`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Link Filter Mode
+                  </label>
                   <select
                     id={`${fieldId}-link-mode`}
                     value={ruleForm.link_mode}
                     onChange={(e) => setRuleForm((p) => ({ ...p, link_mode: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink"
                   >
                     <option value="blocklist">Blocklist (block listed domains)</option>
                     <option value="allowlist">Allowlist (block all links except listed)</option>
@@ -595,7 +803,9 @@ export default function AutomodShield() {
               {ruleForm.rule_type === 'spam_rate' && (
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label htmlFor={`${fieldId}-max-msgs`} className="block text-xs text-gray-300 mb-1">Max Messages</label>
+                    <label htmlFor={`${fieldId}-max-msgs`} className="block text-xs font-medium text-ink-secondary mb-1">
+                      Max Messages
+                    </label>
                     <input
                       id={`${fieldId}-max-msgs`}
                       type="number"
@@ -603,11 +813,13 @@ export default function AutomodShield() {
                       max={50}
                       value={ruleForm.max_messages}
                       onChange={(e) => setRuleForm((p) => ({ ...p, max_messages: e.target.value }))}
-                      className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                      className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                     />
                   </div>
                   <div>
-                    <label htmlFor={`${fieldId}-win-secs`} className="block text-xs text-gray-300 mb-1">Window (seconds)</label>
+                    <label htmlFor={`${fieldId}-win-secs`} className="block text-xs font-medium text-ink-secondary mb-1">
+                      Window (seconds)
+                    </label>
                     <input
                       id={`${fieldId}-win-secs`}
                       type="number"
@@ -617,7 +829,7 @@ export default function AutomodShield() {
                       onChange={(e) =>
                         setRuleForm((p) => ({ ...p, window_seconds: e.target.value }))
                       }
-                      className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                      className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                     />
                   </div>
                 </div>
@@ -625,7 +837,9 @@ export default function AutomodShield() {
 
               {ruleForm.rule_type === 'mention_limit' && (
                 <div>
-                  <label htmlFor={`${fieldId}-max-mentions`} className="block text-xs text-gray-300 mb-1">Max Mentions per Message</label>
+                  <label htmlFor={`${fieldId}-max-mentions`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Max Mentions per Message
+                  </label>
                   <input
                     id={`${fieldId}-max-mentions`}
                     type="number"
@@ -633,19 +847,21 @@ export default function AutomodShield() {
                     max={50}
                     value={ruleForm.max_mentions}
                     onChange={(e) => setRuleForm((p) => ({ ...p, max_mentions: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                   />
                 </div>
               )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor={`${fieldId}-enforce-action`} className="block text-xs text-gray-300 mb-1">Enforce Action</label>
+                  <label htmlFor={`${fieldId}-enforce-action`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Enforce Action
+                  </label>
                   <select
                     id={`${fieldId}-enforce-action`}
                     value={ruleForm.action}
                     onChange={(e) => setRuleForm((p) => ({ ...p, action: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink"
                   >
                     <option value="warn">Formal Warning</option>
                     <option value="timeout">Timeout</option>
@@ -654,12 +870,14 @@ export default function AutomodShield() {
                   </select>
                 </div>
                 <div>
-                  <label htmlFor={`${fieldId}-esc-track`} className="block text-xs text-gray-300 mb-1">Escalation Track</label>
+                  <label htmlFor={`${fieldId}-esc-track`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Escalation Track
+                  </label>
                   <select
                     id={`${fieldId}-esc-track`}
                     value={ruleForm.track}
                     onChange={(e) => setRuleForm((p) => ({ ...p, track: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink"
                   >
                     <option value="content">Content (90d)</option>
                     <option value="conduct">Conduct (180d)</option>
@@ -669,7 +887,9 @@ export default function AutomodShield() {
 
               {ruleForm.action === 'timeout' && (
                 <div>
-                  <label htmlFor={`${fieldId}-timeout-dur`} className="block text-xs text-gray-300 mb-1">Timeout Duration (minutes)</label>
+                  <label htmlFor={`${fieldId}-timeout-dur`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Timeout Duration (minutes)
+                  </label>
                   <input
                     id={`${fieldId}-timeout-dur`}
                     type="number"
@@ -679,14 +899,16 @@ export default function AutomodShield() {
                     onChange={(e) =>
                       setRuleForm((p) => ({ ...p, action_duration_minutes: e.target.value }))
                     }
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                   />
                 </div>
               )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor={`${fieldId}-exempt-ch`} className="block text-xs text-gray-300 mb-1">Exempt Channels</label>
+                  <label htmlFor={`${fieldId}-exempt-ch`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Exempt Channels
+                  </label>
                   <select
                     id={`${fieldId}-exempt-ch`}
                     multiple
@@ -698,7 +920,7 @@ export default function AutomodShield() {
                         exempt_channel_ids: Array.from(e.target.selectedOptions, (o) => o.value),
                       }))
                     }
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2 py-1 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-2 py-1 text-xs text-ink"
                   >
                     {textChannels.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -706,12 +928,14 @@ export default function AutomodShield() {
                       </option>
                     ))}
                   </select>
-                  <p className="text-[10px] text-gray-500 mt-1">
+                  <p className="text-[11px] text-ink-muted mt-1">
                     Hold Ctrl/Cmd to pick multiple ({ruleForm.exempt_channel_ids.length} selected)
                   </p>
                 </div>
                 <div>
-                  <label htmlFor={`${fieldId}-exempt-roles`} className="block text-xs text-gray-300 mb-1">Exempt Roles</label>
+                  <label htmlFor={`${fieldId}-exempt-roles`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Exempt Roles
+                  </label>
                   <select
                     id={`${fieldId}-exempt-roles`}
                     multiple
@@ -723,7 +947,7 @@ export default function AutomodShield() {
                         exempt_role_ids: Array.from(e.target.selectedOptions, (o) => o.value),
                       }))
                     }
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2 py-1 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-2 py-1 text-xs text-ink"
                   >
                     {roles.map((r) => (
                       <option key={r.id} value={r.id}>
@@ -731,27 +955,27 @@ export default function AutomodShield() {
                       </option>
                     ))}
                   </select>
-                  <p className="text-[10px] text-gray-500 mt-1">
+                  <p className="text-[11px] text-ink-muted mt-1">
                     Hold Ctrl/Cmd to pick multiple ({ruleForm.exempt_role_ids.length} selected)
                   </p>
                 </div>
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-ink-secondary cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={ruleForm.enabled}
                   onChange={(e) => setRuleForm((p) => ({ ...p, enabled: e.target.checked }))}
-                  className="rounded border-gray-600 bg-gray-900 accent-indigo-500"
+                  className="rounded border-line bg-card accent-accent"
                 />
                 Rule enabled
               </label>
 
-              <div className="flex gap-2">
+              <div className="flex gap-2 pt-1">
                 <button
                   type="submit"
                   disabled={busy}
-                  className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
+                  className="wlm-pressable rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-50 px-4 py-2 text-xs font-semibold text-on-accent"
                 >
                   {busy ? 'Saving...' : ruleForm.id ? 'Update Rule' : 'Create Rule'}
                 </button>
@@ -759,7 +983,7 @@ export default function AutomodShield() {
                   <button
                     type="button"
                     onClick={() => setRuleForm(EMPTY_RULE)}
-                    className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-2 text-xs font-semibold text-gray-100"
+                    className="wlm-pressable rounded-lg bg-canvas hover:bg-hover border border-line px-3 py-2 text-xs font-semibold text-ink"
                   >
                     Cancel
                   </button>
@@ -767,109 +991,123 @@ export default function AutomodShield() {
               </div>
             </form>
 
-            <div className="lg:col-span-3 bg-gray-800 border border-gray-700 rounded-xl divide-y divide-gray-700/70">
+            <div className="lg:col-span-7 bg-card flex flex-col">
+              <div className="px-5 py-3.5 bg-inset/40 border-b border-line flex items-center justify-between gap-2">
+                <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                  Configured Automod Rules
+                </span>
+                <span className="font-mono text-xs text-ink-muted tabular-nums">
+                  {formatNumber(stats.enabledCount)} active / {formatNumber(rules.length)} total
+                </span>
+              </div>
+
               {rules.length === 0 ? (
-                <p className="p-8 text-center text-sm text-gray-400">
-                  No automod rules yet. Start new rules in <strong>Shadow</strong> mode, verify hits in{' '}
-                  <code className="text-indigo-300">#mod-log</code>, and promote to Soft or Enforce when confident.
+                <p className="p-8 text-center text-sm text-ink-muted">
+                  No automod rules yet. Start new rules in <strong className="text-ink">Shadow</strong> mode, verify hits in{' '}
+                  <code className="font-mono text-accent-ink">#mod-log</code>, and promote to Soft or Enforce when confident.
                 </p>
               ) : (
-                rules.map((r) => (
-                  <div key={r.id} className="p-4 flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1 min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-sm font-semibold text-white">{r.name}</p>
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold uppercase ${
-                            TIER_BADGES[r.tier] || 'bg-gray-700 text-gray-200 border-gray-600'
+                <div className="divide-y divide-line">
+                  {rules.map((r) => (
+                    <div
+                      key={r.id}
+                      className="px-5 py-4 flex flex-wrap items-start justify-between gap-3 hover:bg-hover/50 transition-colors"
+                    >
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-semibold text-ink">{r.name}</p>
+                          <span
+                            className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-wide ${
+                              TIER_BADGES[r.tier] || 'bg-inset text-ink-secondary border-line'
+                            }`}
+                          >
+                            {r.tier}
+                          </span>
+                          <span className="rounded-md bg-inset border border-line px-2 py-0.5 font-mono text-[11px] text-ink-secondary">
+                            {RULE_TYPE_LABELS[r.rule_type] || r.rule_type}
+                          </span>
+                          {!r.enabled && (
+                            <span className="rounded-md bg-canvas border border-line px-2 py-0.5 font-mono text-[11px] text-ink-muted">
+                              Paused
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className={`text-xs text-ink-secondary break-all ${
+                            r.rule_type === 'regex' || r.rule_type === 'keyword' ? 'font-mono' : ''
                           }`}
                         >
-                          {r.tier}
-                        </span>
-                        <span className="rounded-full bg-gray-700 px-2 py-0.5 text-[11px] text-gray-200">
-                          {RULE_TYPE_LABELS[r.rule_type] || r.rule_type}
-                        </span>
-                        {!r.enabled && (
-                          <span className="rounded-full bg-gray-900 border border-gray-700 px-2 py-0.5 text-[11px] text-gray-400">
-                            Paused
-                          </span>
-                        )}
+                          {formatRuleSummary(r)}
+                        </p>
+                        <p className="text-xs text-ink-muted">
+                          Action: <strong className="text-ink">{r.action}</strong>
+                          {r.action_duration_minutes ? ` (${r.action_duration_minutes}m)` : ''} · Track:{' '}
+                          <span className="capitalize">{r.track}</span> · Hits:{' '}
+                          <strong className="font-mono text-ink tabular-nums">{formatNumber(r.hit_count)}</strong>
+                          {r.last_triggered_at && (
+                            <>
+                              {' '}
+                              (last <TimeDisplay value={r.last_triggered_at} />)
+                            </>
+                          )}
+                        </p>
                       </div>
-                      <p
-                        className={`text-xs text-gray-300 break-all ${
-                          r.rule_type === 'regex' || r.rule_type === 'keyword' ? 'font-mono' : ''
-                        }`}
-                      >
-                        {formatRuleSummary(r)}
-                      </p>
-                      <p className="text-[11px] text-gray-400">
-                        Action: <strong className="text-gray-200">{r.action}</strong>
-                        {r.action_duration_minutes ? ` (${r.action_duration_minutes}m)` : ''} · Track:{' '}
-                        <span className="capitalize">{r.track}</span> · Hits:{' '}
-                        <strong className="text-gray-200">{r.hit_count}</strong>
-                        {r.last_triggered_at && (
-                          <>
-                            {' '}
-                            (last <TimeDisplay value={r.last_triggered_at} />)
-                          </>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {r.tier !== 'enforce' && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setPromoteTarget(r)}
+                            title={`Promote from ${r.tier} to ${r.tier === 'shadow' ? 'soft' : 'enforce'}`}
+                            className="wlm-pressable inline-flex items-center gap-1 rounded-lg bg-ochre-fill hover:opacity-90 disabled:opacity-50 px-2.5 py-1.5 text-xs font-semibold text-on-accent"
+                          >
+                            <ArrowTrendingUpIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                            Promote
+                          </button>
                         )}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {r.tier !== 'enforce' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRuleForm({
+                              id: r.id,
+                              name: r.name,
+                              rule_type: r.rule_type,
+                              pattern: r.pattern || '',
+                              tier: r.tier,
+                              action: r.action,
+                              action_duration_minutes: r.action_duration_minutes
+                                ? String(r.action_duration_minutes)
+                                : '10',
+                              track: r.track,
+                              max_messages: String(r.config?.max_messages ?? 5),
+                              window_seconds: String(r.config?.window_seconds ?? 10),
+                              max_mentions: String(r.config?.max_mentions ?? 5),
+                              link_mode: r.config?.mode || 'blocklist',
+                              exempt_channel_ids: r.exempt_channel_ids || [],
+                              exempt_role_ids: r.exempt_role_ids || [],
+                              enabled: r.enabled,
+                            })
+                          }
+                          className="wlm-pressable p-1.5 rounded-lg bg-canvas hover:bg-hover border border-line text-ink-secondary hover:text-ink"
+                          title="Edit rule"
+                          aria-label={`Edit rule ${r.name}`}
+                        >
+                          <PencilSquareIcon className="h-4 w-4" aria-hidden="true" />
+                        </button>
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => setPromoteTarget(r)}
-                          title={`Promote from ${r.tier} to ${r.tier === 'shadow' ? 'soft' : 'enforce'}`}
-                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 hover:bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-on-accent"
+                          onClick={() => setDeleteRuleTarget(r)}
+                          className="wlm-pressable p-1.5 rounded-lg bg-clay-bg hover:opacity-90 border border-clay-border text-clay-ink disabled:opacity-50"
+                          title="Delete rule"
+                          aria-label={`Delete rule ${r.name}`}
                         >
-                          <ArrowTrendingUpIcon className="h-3.5 w-3.5" />
-                          Promote
+                          <TrashIcon className="h-4 w-4" aria-hidden="true" />
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setRuleForm({
-                            id: r.id,
-                            name: r.name,
-                            rule_type: r.rule_type,
-                            pattern: r.pattern || '',
-                            tier: r.tier,
-                            action: r.action,
-                            action_duration_minutes: r.action_duration_minutes
-                              ? String(r.action_duration_minutes)
-                              : '10',
-                            track: r.track,
-                            max_messages: String(r.config?.max_messages ?? 5),
-                            window_seconds: String(r.config?.window_seconds ?? 10),
-                            max_mentions: String(r.config?.max_mentions ?? 5),
-                            link_mode: r.config?.mode || 'blocklist',
-                            exempt_channel_ids: r.exempt_channel_ids || [],
-                            exempt_role_ids: r.exempt_role_ids || [],
-                            enabled: r.enabled,
-                          })
-                        }
-                        className="p-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-200"
-                        title="Edit rule"
-                        aria-label={`Edit rule ${r.name}`}
-                      >
-                        <PencilSquareIcon className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => setDeleteRuleTarget(r)}
-                        className="p-1.5 rounded-lg bg-rose-900/50 hover:bg-rose-800/70 text-rose-200"
-                        title="Delete rule"
-                        aria-label={`Delete rule ${r.name}`}
-                      >
-                        <TrashIcon className="h-4 w-4" />
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  ))}
+                </div>
               )}
             </div>
           </div>
@@ -881,24 +1119,29 @@ export default function AutomodShield() {
             id={`${fieldId}-panel-tester`}
             role="tabpanel"
             aria-labelledby={`${fieldId}-tab-tester`}
-            className="bg-gray-800 border border-gray-700 rounded-xl p-6 space-y-4"
+            className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line"
           >
-            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-              <BeakerIcon className="h-5 w-5 text-indigo-400" />
-              Dry-Run Message Against Enabled Rules
-            </h3>
-            <form onSubmit={handleRunTest} className="space-y-3">
+            <div className="bg-inset/40 px-5 py-3.5 flex items-center gap-2">
+              <BeakerIcon className="h-4 w-4 text-accent-ink shrink-0" aria-hidden="true" />
+              <h3 className="font-display text-sm font-bold text-ink">
+                Dry-Run Message Against Enabled Rules
+              </h3>
+            </div>
+
+            <form onSubmit={handleRunTest} className="bg-card p-5 space-y-4">
               <textarea
                 aria-label="Sample message for dry-run check"
                 rows={3}
                 value={testContent}
                 onChange={(e) => setTestContent(e.target.value)}
                 placeholder="Paste a sample message (including Unicode homoglyphs, spaced-out letters, or links)..."
-                className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3.5 py-2.5 text-sm text-white"
+                className="w-full rounded-lg bg-canvas border border-line px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-muted"
               />
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label htmlFor={`${fieldId}-test-mentions`} className="block text-xs text-gray-300 mb-1">Simulated Mentions</label>
+                  <label htmlFor={`${fieldId}-test-mentions`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Simulated Mentions
+                  </label>
                   <input
                     id={`${fieldId}-test-mentions`}
                     type="number"
@@ -906,11 +1149,13 @@ export default function AutomodShield() {
                     max={100}
                     value={testMentions}
                     onChange={(e) => setTestMentions(e.target.value)}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                   />
                 </div>
                 <div>
-                  <label htmlFor={`${fieldId}-test-msgs`} className="block text-xs text-gray-300 mb-1">Simulated Recent Messages</label>
+                  <label htmlFor={`${fieldId}-test-msgs`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Simulated Recent Messages
+                  </label>
                   <input
                     id={`${fieldId}-test-msgs`}
                     type="number"
@@ -918,16 +1163,18 @@ export default function AutomodShield() {
                     max={100}
                     value={testSimMsgs}
                     onChange={(e) => setTestSimMsgs(e.target.value)}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                   />
                 </div>
                 <div>
-                  <label htmlFor={`${fieldId}-test-ch`} className="block text-xs text-gray-300 mb-1">Channel (tests exemptions)</label>
+                  <label htmlFor={`${fieldId}-test-ch`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Channel (tests exemptions)
+                  </label>
                   <select
                     id={`${fieldId}-test-ch`}
                     value={testChannel}
                     onChange={(e) => setTestChannel(e.target.value)}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink"
                   >
                     <option value="">Any non-exempt channel</option>
                     {textChannels.map((c) => (
@@ -941,41 +1188,50 @@ export default function AutomodShield() {
               <button
                 type="submit"
                 disabled={busy}
-                className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
+                className="wlm-pressable rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-50 px-4 py-2 text-xs font-semibold text-on-accent"
               >
                 {busy ? 'Testing...' : 'Run Dry-Run Check'}
               </button>
             </form>
 
             {testResult && (
-              <div className="space-y-3 border-t border-gray-700 pt-4">
-                <div className="rounded-lg bg-gray-900 border border-gray-700 p-3 text-xs space-y-1">
-                  <p className="text-gray-400">
+              <div className="divide-y divide-line">
+                <div className="bg-inset/40 px-5 py-3.5 text-xs space-y-1.5">
+                  <p className="text-ink-muted">
                     Normalized text:{' '}
-                    <code className="text-indigo-300">{testResult.normalized.normalized || '(empty)'}</code>
+                    <code className="font-mono text-accent-ink break-all">
+                      {testResult.normalized.normalized || '(empty)'}
+                    </code>
                   </p>
-                  <p className="text-gray-400">
+                  <p className="text-ink-muted">
                     Space-collapsed:{' '}
-                    <code className="text-indigo-300">{testResult.normalized.collapsed || '(empty)'}</code>
+                    <code className="font-mono text-accent-ink break-all">
+                      {testResult.normalized.collapsed || '(empty)'}
+                    </code>
                   </p>
                 </div>
+
                 {testResult.matches.length === 0 ? (
-                  <p className="text-sm text-emerald-300">No enabled rules matched this message.</p>
+                  <p className="bg-card px-5 py-4 text-sm font-medium text-sage-ink">
+                    No enabled rules matched this message.
+                  </p>
                 ) : (
-                  <div className="space-y-2">
+                  <div className="divide-y divide-line bg-card">
                     {testResult.matches.map((m) => (
                       <div
                         key={m.rule_id}
-                        className="rounded-lg bg-amber-950/40 border border-amber-600/50 p-3 text-xs flex flex-wrap items-center justify-between gap-2"
+                        className="px-5 py-3.5 bg-ochre-bg/55 flex flex-wrap items-center justify-between gap-3 text-xs"
                       >
-                        <div>
-                          <p className="font-semibold text-amber-200">
-                            <ExclamationTriangleIcon className="h-4 w-4 inline mr-1" />
-                            {m.rule_name} ({m.rule_type})
+                        <div className="min-w-0">
+                          <p className="font-semibold text-ochre-ink flex items-center gap-1.5">
+                            <ExclamationTriangleIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span>
+                              {m.rule_name} ({m.rule_type})
+                            </span>
                           </p>
-                          <p className="text-gray-200 mt-0.5">{m.matched_detail}</p>
+                          <p className="text-ink-secondary mt-0.5">{m.matched_detail}</p>
                         </div>
-                        <span className="rounded-full bg-gray-900 border border-gray-700 px-2.5 py-0.5 uppercase font-semibold text-amber-200">
+                        <span className="rounded-md bg-card border border-ochre-border px-2.5 py-0.5 font-mono uppercase font-semibold text-ochre-ink shrink-0">
                           {m.tier} → {m.action}
                         </span>
                       </div>
@@ -993,33 +1249,43 @@ export default function AutomodShield() {
             id={`${fieldId}-panel-escalation`}
             role="tabpanel"
             aria-labelledby={`${fieldId}-tab-escalation`}
-            className="grid grid-cols-1 lg:grid-cols-5 gap-6"
+            className="wlm-ledger rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line"
           >
             <form
               onSubmit={handleSaveTier}
-              className="lg:col-span-2 bg-gray-800 border border-gray-700 rounded-xl p-5 space-y-3.5 h-fit"
+              className="lg:col-span-5 bg-card p-5 space-y-3.5"
             >
-              <h3 className="text-sm font-semibold text-white">
-                {tierForm.id ? `Edit Tier #${tierForm.id}` : 'Add Escalation Tier'}
-              </h3>
-              <p className="text-xs text-gray-400">
-                Advisory thresholds help staff stay consistent. Content track decays over 90 days; Conduct track decays over 180 days (full weight for 30 days, 50% thereafter).
-              </p>
+              <div className="border-b border-line pb-3 space-y-1">
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-muted">
+                  LADDER CONFIGURATION
+                </p>
+                <h3 className="font-display text-sm font-bold text-ink">
+                  {tierForm.id ? `Edit Tier #${tierForm.id}` : 'Add Escalation Tier'}
+                </h3>
+                <p className="text-xs text-ink-muted leading-relaxed">
+                  Advisory thresholds help staff stay consistent. Content track decays over 90 days; Conduct track decays over 180 days (full weight for 30 days, 50% thereafter).
+                </p>
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor={`${fieldId}-tier-track`} className="block text-xs text-gray-300 mb-1">Track</label>
+                  <label htmlFor={`${fieldId}-tier-track`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Track
+                  </label>
                   <select
                     id={`${fieldId}-tier-track`}
                     value={tierForm.track}
                     onChange={(e) => setTierForm((p) => ({ ...p, track: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink"
                   >
                     <option value="content">Content (90d)</option>
                     <option value="conduct">Conduct (180d)</option>
                   </select>
                 </div>
                 <div>
-                  <label htmlFor={`${fieldId}-tier-order`} className="block text-xs text-gray-300 mb-1">Tier Order</label>
+                  <label htmlFor={`${fieldId}-tier-order`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Tier Order
+                  </label>
                   <input
                     id={`${fieldId}-tier-order`}
                     type="number"
@@ -1028,13 +1294,16 @@ export default function AutomodShield() {
                     required
                     value={tierForm.tier_order}
                     onChange={(e) => setTierForm((p) => ({ ...p, tier_order: e.target.value }))}
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                   />
                 </div>
               </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor={`${fieldId}-tier-sev`} className="block text-xs text-gray-300 mb-1">Severity Threshold</label>
+                  <label htmlFor={`${fieldId}-tier-sev`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Severity Threshold
+                  </label>
                   <input
                     id={`${fieldId}-tier-sev`}
                     type="number"
@@ -1046,18 +1315,20 @@ export default function AutomodShield() {
                     onChange={(e) =>
                       setTierForm((p) => ({ ...p, severity_threshold: e.target.value }))
                     }
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                   />
                 </div>
                 <div>
-                  <label htmlFor={`${fieldId}-tier-action`} className="block text-xs text-gray-300 mb-1">Recommended Action</label>
+                  <label htmlFor={`${fieldId}-tier-action`} className="block text-xs font-medium text-ink-secondary mb-1">
+                    Recommended Action
+                  </label>
                   <select
                     id={`${fieldId}-tier-action`}
                     value={tierForm.recommended_action}
                     onChange={(e) =>
                       setTierForm((p) => ({ ...p, recommended_action: e.target.value }))
                     }
-                    className="w-full rounded-lg bg-gray-900 border border-gray-600 px-2.5 py-2 text-xs text-white"
+                    className="w-full rounded-lg bg-canvas border border-line px-2.5 py-2 text-xs text-ink"
                   >
                     <option value="warn">Warn</option>
                     <option value="timeout">Timeout</option>
@@ -1066,8 +1337,11 @@ export default function AutomodShield() {
                   </select>
                 </div>
               </div>
+
               <div>
-                <label htmlFor={`${fieldId}-tier-label`} className="block text-xs text-gray-300 mb-1">Label</label>
+                <label htmlFor={`${fieldId}-tier-label`} className="block text-xs font-medium text-ink-secondary mb-1">
+                  Label
+                </label>
                 <input
                   id={`${fieldId}-tier-label`}
                   type="text"
@@ -1075,12 +1349,13 @@ export default function AutomodShield() {
                   maxLength={80}
                   value={tierForm.label}
                   onChange={(e) => setTierForm((p) => ({ ...p, label: e.target.value }))}
-                  placeholder="e.g. Tier 2 — 1-Hour Cooldown"
-                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                  placeholder="e.g. Tier 2: 1-Hour Cooldown"
+                  className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink placeholder:text-ink-muted"
                 />
               </div>
+
               <div>
-                <label htmlFor={`${fieldId}-tier-dur`} className="block text-xs text-gray-300 mb-1">
+                <label htmlFor={`${fieldId}-tier-dur`} className="block text-xs font-medium text-ink-secondary mb-1">
                   Suggested Duration (minutes, optional)
                 </label>
                 <input
@@ -1092,14 +1367,15 @@ export default function AutomodShield() {
                   onChange={(e) =>
                     setTierForm((p) => ({ ...p, duration_minutes: e.target.value }))
                   }
-                  className="w-full rounded-lg bg-gray-900 border border-gray-600 px-3 py-2 text-xs text-white"
+                  className="w-full rounded-lg bg-canvas border border-line px-3 py-2 text-xs text-ink font-mono tabular-nums"
                 />
               </div>
-              <div className="flex gap-2">
+
+              <div className="flex gap-2 pt-1">
                 <button
                   type="submit"
                   disabled={busy}
-                  className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
+                  className="wlm-pressable rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-50 px-4 py-2 text-xs font-semibold text-on-accent"
                 >
                   {busy ? 'Saving...' : tierForm.id ? 'Update Tier' : 'Add Tier'}
                 </button>
@@ -1107,7 +1383,7 @@ export default function AutomodShield() {
                   <button
                     type="button"
                     onClick={() => setTierForm(EMPTY_TIER)}
-                    className="rounded-lg bg-gray-700 hover:bg-gray-600 px-3 py-2 text-xs font-semibold text-gray-100"
+                    className="wlm-pressable rounded-lg bg-canvas hover:bg-hover border border-line px-3 py-2 text-xs font-semibold text-ink"
                   >
                     Cancel
                   </button>
@@ -1115,42 +1391,53 @@ export default function AutomodShield() {
               </div>
             </form>
 
-            <div className="lg:col-span-3 space-y-4">
+            <div className="lg:col-span-7 bg-card divide-y divide-line">
               {['content', 'conduct'].map((track) => {
                 const trackTiers = tiers.filter((t) => t.track === track);
                 return (
-                  <div
-                    key={track}
-                    className="bg-gray-800 border border-gray-700 rounded-xl overflow-hidden"
-                  >
-                    <div className="px-4 py-3 bg-gray-900/70 border-b border-gray-700 flex items-center justify-between">
-                      <h4 className="text-xs font-semibold uppercase tracking-wider text-gray-300">
-                        {track === 'content' ? 'Content Track (90-day decay)' : 'Conduct Track (180-day decay)'}
+                  <div key={track}>
+                    <div className="px-5 py-3 bg-inset/45 border-b border-line flex items-center justify-between gap-2">
+                      <h4 className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-secondary">
+                        {track === 'content'
+                          ? 'Content Track (90-day decay)'
+                          : 'Conduct Track (180-day decay)'}
                       </h4>
-                      <span className="text-xs text-gray-400">{trackTiers.length} tier(s)</span>
+                      <span className="font-mono text-xs text-ink-muted tabular-nums">
+                        {formatNumber(trackTiers.length)}{' '}
+                        {trackTiers.length === 1 ? 'tier' : 'tiers'}
+                      </span>
                     </div>
                     {trackTiers.length === 0 ? (
-                      <p className="p-4 text-xs text-gray-400">
+                      <p className="px-5 py-4 text-xs text-ink-muted">
                         No escalation tiers configured for the {track} track yet.
                       </p>
                     ) : (
-                      <div className="divide-y divide-gray-700/70">
+                      <div className="divide-y divide-line">
                         {trackTiers.map((t) => (
                           <div
                             key={t.id}
-                            className="px-4 py-3 flex items-center justify-between gap-3 text-xs"
+                            className="px-5 py-3.5 flex items-center justify-between gap-3 text-xs hover:bg-hover/50 transition-colors"
                           >
-                            <div>
-                              <p className="font-semibold text-white">
-                                #{t.tier_order} · {t.label}
+                            <div className="min-w-0">
+                              <p className="font-semibold text-ink">
+                                <span className="font-mono text-ink-muted tabular-nums">
+                                  #{t.tier_order}
+                                </span>{' '}
+                                · {t.label}
                               </p>
-                              <p className="text-gray-400">
-                                Score ≥ <strong className="text-amber-300">{t.severity_threshold}</strong> →{' '}
-                                <strong className="text-indigo-300 uppercase">{t.recommended_action}</strong>
+                              <p className="text-ink-muted mt-0.5">
+                                Score ≥{' '}
+                                <strong className="font-mono text-ochre-ink tabular-nums">
+                                  {t.severity_threshold}
+                                </strong>{' '}
+                                →{' '}
+                                <strong className="font-mono text-accent-ink uppercase">
+                                  {t.recommended_action}
+                                </strong>
                                 {t.duration_minutes ? ` (${t.duration_minutes}m)` : ''}
                               </p>
                             </div>
-                            <div className="flex gap-1.5">
+                            <div className="flex gap-1.5 shrink-0">
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1160,15 +1447,17 @@ export default function AutomodShield() {
                                     tier_order: String(t.tier_order),
                                     severity_threshold: String(t.severity_threshold),
                                     recommended_action: t.recommended_action,
-                                    duration_minutes: t.duration_minutes ? String(t.duration_minutes) : '',
+                                    duration_minutes: t.duration_minutes
+                                      ? String(t.duration_minutes)
+                                      : '',
                                     label: t.label,
                                   })
                                 }
                                 title={`Edit escalation tier ${t.label}`}
                                 aria-label={`Edit escalation tier ${t.label}`}
-                                className="p-1.5 rounded bg-gray-700 hover:bg-gray-600 text-gray-200"
+                                className="wlm-pressable p-1.5 rounded-lg bg-canvas hover:bg-hover border border-line text-ink-secondary hover:text-ink"
                               >
-                                <PencilSquareIcon className="h-4 w-4" />
+                                <PencilSquareIcon className="h-4 w-4" aria-hidden="true" />
                               </button>
                               <button
                                 type="button"
@@ -1176,9 +1465,9 @@ export default function AutomodShield() {
                                 onClick={() => setDeleteTierTarget(t)}
                                 title={`Delete escalation tier ${t.label}`}
                                 aria-label={`Delete escalation tier ${t.label}`}
-                                className="p-1.5 rounded bg-rose-900/50 hover:bg-rose-800/70 text-rose-200 disabled:opacity-50"
+                                className="wlm-pressable p-1.5 rounded-lg bg-clay-bg hover:opacity-90 border border-clay-border text-clay-ink disabled:opacity-50"
                               >
-                                <TrashIcon className="h-4 w-4" />
+                                <TrashIcon className="h-4 w-4" aria-hidden="true" />
                               </button>
                             </div>
                           </div>
@@ -1199,7 +1488,7 @@ export default function AutomodShield() {
         title={`Promote "${promoteTarget?.name}" to ${promoteTarget?.tier === 'shadow' ? 'Soft' : 'Enforce'} tier?`}
         description={
           promoteTarget?.tier === 'shadow'
-            ? `Promoting this rule from Shadow to Soft means matching messages will immediately be deleted and members will receive a gentle DM notice.`
+            ? 'Promoting this rule from Shadow to Soft means matching messages will immediately be deleted and members will receive a gentle DM notice.'
             : `Promoting this rule from Soft to Enforce means matching messages will be deleted and the live "${promoteTarget?.action}" moderation action will execute automatically.`
         }
         confirmLabel={`Promote to ${promoteTarget?.tier === 'shadow' ? 'Soft' : 'Enforce'}`}
