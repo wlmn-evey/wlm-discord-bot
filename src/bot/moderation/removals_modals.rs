@@ -5,9 +5,10 @@ use serenity::{
 };
 use tracing::{error, warn};
 
-use crate::bot::BotContext;
 use crate::bot::ui::{ModalValues, modal_checkbox, modal_note, modal_radio, modal_text_input};
+use crate::bot::{BotContext, audit_entry_for_user};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::normalize_reason;
 
 use super::auth::check_hierarchy_for_actor;
@@ -291,6 +292,24 @@ pub(super) async fn execute_kick(
         .ok(),
     };
 
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry_for_user(
+            &actor.user,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.member_kicked",
+            format!("Kicked {target_name} via /kick"),
+        )
+        .target_member(live_target.user.id.get(), &target_name)
+        .details(serde_json::json!({
+            "case_id": case_id,
+            "reason": safe_reason,
+            "dm_status": dm_status,
+        })),
+    )
+    .await;
+
     let mut log_card = ModLogCard::new("👢 Member Kicked", Color::DARK_ORANGE)
         .field(
             "Member",
@@ -551,6 +570,33 @@ pub(super) async fn execute_ban(
         )
         .await;
     }
+
+    let audit_action = if softban && !unban_failed {
+        "moderation.member_softbanned"
+    } else if duration_minutes.is_some() {
+        "moderation.member_tempbanned"
+    } else {
+        "moderation.member_banned"
+    };
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry_for_user(
+            &actor.user,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            audit_action,
+            format!("{} {display_name} via /ban", action_name),
+        )
+        .target_member(user.id.get(), &display_name)
+        .details(serde_json::json!({
+            "case_id": case_id,
+            "action_type": action_name,
+            "duration_minutes": duration_minutes,
+            "delete_secs": delete_secs,
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let (title, color) = if temp_ban_db_failed {
         (

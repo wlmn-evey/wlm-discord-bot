@@ -18,8 +18,9 @@ use crate::bot::ui::{
     revoked_access_card, safe_v2_text, select_row, send_text_followup, send_v2_deferred,
     spawn_ephemeral_click_notice, text, unicode_emoji,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry, audit_entry_for_user};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::settings::SamExclusionTarget;
 use crate::serde_snowflake::{parse_snowflake, truncate_chars};
 
@@ -132,6 +133,30 @@ pub async fn sam_exclude_add(
             channel.base.name,
             channel.id.get()
         ),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Config,
+            "config.sam_exclusion_updated",
+            format!(
+                "Excluded {kind_label} #{} from SAM checks",
+                channel.base.name
+            ),
+        )
+        .target(
+            AuditTargetType::Channel,
+            channel.id.get().to_string(),
+            format!("#{}", channel.base.name),
+        )
+        .details(serde_json::json!({
+            "op": "add",
+            "kind": kind_label,
+            "channel_id": channel.id.get().to_string(),
+        })),
     )
     .await;
 
@@ -332,6 +357,23 @@ pub async fn sam_exclude_remove(
                 Some(target_id),
                 ctx.author().id.get(),
                 &format!("Re-included {kind_label} {audit_name} in SAM checks"),
+            )
+            .await;
+            let _ = db::admin_audit::record(
+                &ctx.data().pool,
+                audit_entry(
+                    ctx,
+                    guild_id.get(),
+                    AuditCategory::Config,
+                    "config.sam_exclusion_updated",
+                    format!("Re-included {kind_label} {audit_name} in SAM checks"),
+                )
+                .target(AuditTargetType::Channel, target_id.to_string(), &audit_name)
+                .details(serde_json::json!({
+                    "op": "remove",
+                    "kind": kind_label,
+                    "channel_id": target_id.to_string(),
+                })),
             )
             .await;
         }
@@ -668,6 +710,31 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                                         ),
                                     )
                                     .await;
+                                    let _ = db::admin_audit::record(
+                                        &state.pool,
+                                        audit_entry(
+                                            ctx,
+                                            guild_id.get(),
+                                            AuditCategory::Config,
+                                            "config.sam_exclusion_updated",
+                                            format!(
+                                                "Re-included {kind_label} {raw_id} in SAM checks"
+                                            ),
+                                        )
+                                        .target(
+                                            AuditTargetType::Channel,
+                                            raw_id.to_string(),
+                                            format!("#{raw_id}"),
+                                        )
+                                        .details(
+                                            serde_json::json!({
+                                                "op": "remove",
+                                                "kind": kind_label,
+                                                "channel_id": raw_id.to_string(),
+                                            }),
+                                        ),
+                                    )
+                                    .await;
                                     format!(
                                         "✅ Removed {kind_label} `{raw_id}` from the SAM skip list."
                                     )
@@ -820,6 +887,27 @@ pub async fn sam_exclude_list(ctx: BotContext<'_>) -> Result<(), BotError> {
                                 &format!(
                                     "{verb} {kind_label} #{name} ({raw_id}) {prep} SAM checks"
                                 ),
+                            )
+                            .await;
+                            let _ = db::admin_audit::record(
+                                &state.pool,
+                                audit_entry_for_user(
+                                    &actor.user,
+                                    guild_id.get(),
+                                    AuditCategory::Config,
+                                    "config.sam_exclusion_updated",
+                                    format!("{verb} {kind_label} #{name} {prep} SAM checks"),
+                                )
+                                .target(
+                                    AuditTargetType::Channel,
+                                    raw_id.to_string(),
+                                    format!("#{name}"),
+                                )
+                                .details(serde_json::json!({
+                                    "op": if add { "add" } else { "remove" },
+                                    "kind": kind_label,
+                                    "channel_id": raw_id.to_string(),
+                                })),
                             )
                             .await;
                         }

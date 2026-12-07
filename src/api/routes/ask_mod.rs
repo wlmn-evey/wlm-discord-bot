@@ -408,6 +408,27 @@ pub async fn update_ask_mod_settings(
         "Updated Ask a Mod settings via dashboard",
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            guild_id,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.ask_mod_settings_updated",
+            "Updated Ask a Mod settings",
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Settings,
+            guild_id,
+            "Ask a Mod Settings",
+        )
+        .details(serde_json::json!({
+            "enabled": saved.enabled,
+            "max_open_per_user": saved.max_open_per_user,
+            "cooldown_minutes": saved.cooldown_minutes,
+        })),
+    )
+    .await;
 
     Ok(Json(to_settings_response(&state, guild_id, saved).await))
 }
@@ -479,6 +500,23 @@ pub async fn action_setup_ask_mod_panel(
             "Posted Ask a Mod panel in {channel_label} (message {})",
             msg.id.get()
         ),
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            guild_id,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.ask_mod_panel_posted",
+            format!("Posted Ask a Mod panel in {channel_label}"),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Channel,
+            target_cid,
+            &channel_label,
+        )
+        .details(serde_json::json!({ "message_id": msg.id.get().to_string() })),
     )
     .await;
 
@@ -600,6 +638,36 @@ pub async fn claim_ask_mod_inquiry(
         }
     }
 
+    let mut claim_entry = super::audit_log::staff_audit_entry(
+        &staff,
+        guild_id,
+        db::admin_audit::AuditCategory::Moderation,
+        if payload.claim {
+            "moderation.ask_mod_claimed"
+        } else {
+            "moderation.ask_mod_unclaimed"
+        },
+        format!(
+            "{} Ask a Mod inquiry #{}",
+            if payload.claim {
+                "Claimed"
+            } else {
+                "Unclaimed"
+            },
+            updated.id
+        ),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Inquiry,
+        updated.id,
+        format!("Inquiry #{}", updated.id),
+    )
+    .details(serde_json::json!({ "inquiry_id": updated.id, "claimed": payload.claim }));
+    if let Some(uid) = from_db_id(updated.author_id).map(|nz| nz.get()) {
+        claim_entry = claim_entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, claim_entry).await;
+
     Ok(Json(enrich_inquiry(&state, guild_id, updated).await))
 }
 
@@ -687,6 +755,35 @@ pub async fn close_ask_mod_inquiry(
             .unwrap_or("Closed Ask a Mod inquiry via dashboard"),
     )
     .await;
+    let mut close_entry = super::audit_log::staff_audit_entry(
+        &staff,
+        guild_id,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.ask_mod_closed",
+        format!(
+            "{} Ask a Mod inquiry #{}",
+            if payload.resolved {
+                "Resolved"
+            } else {
+                "Closed"
+            },
+            closed.id
+        ),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Inquiry,
+        closed.id,
+        format!("Inquiry #{}", closed.id),
+    )
+    .details(serde_json::json!({
+        "inquiry_id": closed.id,
+        "resolved": payload.resolved,
+        "has_summary": closed.close_summary.as_deref().is_some_and(|s| !s.trim().is_empty()),
+    }));
+    if let Some(uid) = from_db_id(closed.author_id).map(|nz| nz.get()) {
+        close_entry = close_entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, close_entry).await;
 
     Ok(Json(enrich_inquiry(&state, guild_id, closed).await))
 }
@@ -725,6 +822,23 @@ pub async fn reopen_ask_mod_inquiry(
         &format!("Reopened Ask a Mod #{} via dashboard", reopened.id),
     )
     .await;
+    let mut reopen_entry = super::audit_log::staff_audit_entry(
+        &staff,
+        guild_id,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.ask_mod_reopened",
+        format!("Reopened Ask a Mod inquiry #{}", reopened.id),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Inquiry,
+        reopened.id,
+        format!("Inquiry #{}", reopened.id),
+    )
+    .details(serde_json::json!({ "inquiry_id": reopened.id }));
+    if let Some(uid) = from_db_id(reopened.author_id).map(|nz| nz.get()) {
+        reopen_entry = reopen_entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, reopen_entry).await;
 
     Ok(Json(enrich_inquiry(&state, guild_id, reopened).await))
 }
@@ -740,5 +854,25 @@ pub async fn update_ask_mod_note(
         ask_mod::update_internal_note(&state.pool, guild_id, id, payload.internal_note.as_deref())
             .await
             .map_err(map_ask_mod_error)?;
+    let mut note_entry = super::audit_log::staff_audit_entry(
+        &staff,
+        guild_id,
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.ask_mod_note_updated",
+        format!("Updated internal note on Ask a Mod inquiry #{id}"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Inquiry,
+        id,
+        format!("Inquiry #{id}"),
+    )
+    .details(serde_json::json!({
+        "inquiry_id": id,
+        "has_note": payload.internal_note.as_deref().is_some_and(|s| !s.trim().is_empty()),
+    }));
+    if let Some(uid) = from_db_id(updated.author_id).map(|nz| nz.get()) {
+        note_entry = note_entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, note_entry).await;
     Ok(Json(enrich_inquiry(&state, guild_id, updated).await))
 }

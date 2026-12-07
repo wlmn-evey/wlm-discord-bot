@@ -278,6 +278,39 @@ pub async fn bulk_update_member_roles(
         send_mod_log_v2(&handle.http, &state, guild_id, card).await;
     }
 
+    if !updated.is_empty() {
+        db::admin_audit::record(
+            &state.pool,
+            super::audit_log::staff_audit_entry(
+                &staff,
+                gid,
+                db::admin_audit::AuditCategory::Roles,
+                "roles.bulk_roles_updated",
+                format!(
+                    "Bulk {} @{role_name} on {} member(s) (skipped={}, failed={})",
+                    if is_add { "added" } else { "removed" },
+                    updated.len(),
+                    skipped.len(),
+                    failed.len()
+                ),
+            )
+            .target(
+                db::admin_audit::AuditTargetType::Role,
+                role_id.get(),
+                format!("@{role_name}"),
+            )
+            .details(serde_json::json!({
+                "mode": mode,
+                "role_id": role_id.get().to_string(),
+                "role_name": role_name,
+                "updated_count": updated.len(),
+                "skipped_count": skipped.len(),
+                "failed_count": failed.len(),
+            })),
+        )
+        .await;
+    }
+
     info!(
         role_id = role_id.get(),
         mode = %mode,

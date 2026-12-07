@@ -5,9 +5,10 @@ use serenity::{
 };
 use tracing::error;
 
-use crate::bot::BotContext;
 use crate::bot::ui::{ModalValues, modal_checkbox, modal_note, modal_radio, modal_text_input};
+use crate::bot::{BotContext, audit_entry_for_user};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::db::warnings::FlagType;
 use crate::serde_snowflake::normalize_reason;
 
@@ -139,6 +140,28 @@ pub(crate) async fn execute_warn_modal(
     )
     .await
     .ok();
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry_for_user(
+            &live_actor.user,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.warning_created",
+            format!(
+                "Issued {} warning #{warn_id} to {}",
+                flag_type.as_str(),
+                member.display_name()
+            ),
+        )
+        .target_member(member.user.id.get(), member.display_name())
+        .details(serde_json::json!({
+            "warning_id": warn_id,
+            "case_id": case_id,
+            "severity": flag_type.as_str(),
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let guild_name = ctx
         .cache()

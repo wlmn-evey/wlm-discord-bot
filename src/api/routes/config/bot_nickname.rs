@@ -209,6 +209,23 @@ pub async fn update_bot_nickname(
     {
         warn!(guild_id = gid, error = %err, "Failed to record bot_nickname_updated audit log");
     }
+    db::admin_audit::record(
+        &state.pool,
+        super::super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Config,
+            "config.bot_nickname_updated",
+            &audit_detail,
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Guild,
+            gid,
+            &bot_display_name,
+        )
+        .details(serde_json::json!({ "bot_nickname": confirmed_nick })),
+    )
+    .await;
 
     info!(
         by = %staff.username,

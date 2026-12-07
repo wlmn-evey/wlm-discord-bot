@@ -12,6 +12,7 @@ use crate::bot::suggestions::{
     sync_suggestion_mod_alert,
 };
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::suggestions::{
     self, SuggestionCounts, SuggestionError, SuggestionFilter, SuggestionRow,
     SuggestionSettingsRow, SuggestionSettingsUpdate, SuggestionSort,
@@ -19,6 +20,7 @@ use crate::db::suggestions::{
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
 
+use super::audit_log::staff_audit_entry;
 use super::{
     ActionResultResponse, AllowedChannelKinds, default_true, parse_optional_snowflake,
     validate_guild_channel_strict,
@@ -257,6 +259,32 @@ pub async fn update_suggestion_settings(
         "Updated Suggestion Box settings via dashboard",
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.suggestion_settings_updated",
+            format!(
+                "Updated Suggestion Box settings (enabled={}, require_approval={})",
+                saved.enabled, saved.require_approval
+            ),
+        )
+        .target(
+            AuditTargetType::Settings,
+            "suggestions",
+            "Suggestion Box Settings",
+        )
+        .details(serde_json::json!({
+            "enabled": saved.enabled,
+            "require_approval": saved.require_approval,
+            "allow_anonymous": saved.allow_anonymous,
+            "board_channel_id": board_channel_id.map(|c| c.to_string()),
+            "mod_alert_channel_id": mod_alert_channel_id.map(|c| c.to_string()),
+        })),
+    )
+    .await;
 
     Ok(Json(saved))
 }
@@ -328,6 +356,26 @@ pub async fn action_setup_suggestion_panel(
             "Posted Suggestion Box Hub panel in {channel_label} (message {})",
             msg.id.get()
         ),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.suggestion_panel_posted",
+            format!("Posted Suggestion Box panel in {channel_label}"),
+        )
+        .target(
+            AuditTargetType::Channel,
+            target_cid.to_string(),
+            &channel_label,
+        )
+        .details(serde_json::json!({
+            "channel_id": target_cid.to_string(),
+            "message_id": msg.id.get().to_string(),
+        })),
     )
     .await;
 
@@ -496,6 +544,39 @@ pub async fn moderate_suggestion(
             }),
     )
     .await;
+    let mut audit = staff_audit_entry(
+        &staff,
+        guild_id,
+        AuditCategory::Community,
+        if payload.approve {
+            "community.suggestion_approved"
+        } else {
+            "community.suggestion_rejected"
+        },
+        format!(
+            "{} suggestion #{}",
+            if payload.approve {
+                "Approved"
+            } else {
+                "Rejected"
+            },
+            final_row.id
+        ),
+    )
+    .target(
+        AuditTargetType::Suggestion,
+        final_row.id.to_string(),
+        format!("Suggestion #{}", final_row.id),
+    )
+    .details(serde_json::json!({
+        "suggestion_id": final_row.id,
+        "approved": payload.approve,
+        "board_synced": board_synced,
+    }));
+    if let Some(author_uid) = from_db_id(final_row.author_id) {
+        audit = audit.target_user_ref(author_uid.get());
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
 
     let mut dto = enrich_suggestion(&state, guild_id, final_row, true).await;
     dto.board_synced = Some(board_synced);
@@ -570,6 +651,31 @@ pub async fn update_suggestion_status(
         ),
     )
     .await;
+    let mut audit = staff_audit_entry(
+        &staff,
+        guild_id,
+        AuditCategory::Community,
+        "community.suggestion_status_updated",
+        format!(
+            "Updated suggestion #{} status to {}",
+            final_row.id, final_row.status
+        ),
+    )
+    .target(
+        AuditTargetType::Suggestion,
+        final_row.id.to_string(),
+        format!("Suggestion #{}", final_row.id),
+    )
+    .details(serde_json::json!({
+        "suggestion_id": final_row.id,
+        "status": final_row.status,
+        "notify_author": payload.notify_author,
+        "has_internal_note": payload.internal_note.as_deref().is_some_and(|s| !s.trim().is_empty()),
+    }));
+    if let Some(author_uid) = from_db_id(final_row.author_id) {
+        audit = audit.target_user_ref(author_uid.get());
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
 
     let mut dto = enrich_suggestion(&state, guild_id, final_row, true).await;
     dto.board_synced = Some(board_synced);
@@ -591,6 +697,33 @@ pub async fn update_suggestion_note(
     )
     .await
     .map_err(map_suggestion_error)?;
+    // Metadata only — never persist private suggestion internal notes in admin_audit_logs.
+    let note_len = payload
+        .internal_note
+        .as_deref()
+        .map(|s| s.trim().chars().count())
+        .unwrap_or(0);
+    let mut audit = staff_audit_entry(
+        &staff,
+        guild_id,
+        AuditCategory::Community,
+        "community.suggestion_note_updated",
+        format!("Updated internal note on suggestion #{id}"),
+    )
+    .target(
+        AuditTargetType::Suggestion,
+        id.to_string(),
+        format!("Suggestion #{id}"),
+    )
+    .details(serde_json::json!({
+        "suggestion_id": id,
+        "has_note": note_len > 0,
+        "note_len": note_len,
+    }));
+    if let Some(author_uid) = from_db_id(updated.author_id) {
+        audit = audit.target_user_ref(author_uid.get());
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
     Ok(Json(
         enrich_suggestion(&state, guild_id, updated, true).await,
     ))
@@ -623,6 +756,27 @@ pub async fn delete_suggestion(
         &format!("Deleted Suggestion #{}: {}", deleted.id, deleted.title),
     )
     .await;
+    let mut audit = staff_audit_entry(
+        &staff,
+        guild_id,
+        AuditCategory::Community,
+        "community.suggestion_deleted",
+        format!("Deleted suggestion #{}", deleted.id),
+    )
+    .target(
+        AuditTargetType::Suggestion,
+        deleted.id.to_string(),
+        format!("Suggestion #{}", deleted.id),
+    )
+    .details(serde_json::json!({
+        "suggestion_id": deleted.id,
+        "category": deleted.category,
+        "status": deleted.status,
+    }));
+    if let Some(author_uid) = from_db_id(deleted.author_id) {
+        audit = audit.target_user_ref(author_uid.get());
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
 
     Ok(Json(ActionResultResponse {
         ok: true,

@@ -298,6 +298,25 @@ pub async fn create_automod_rule(
         &summary,
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Automod,
+            "automod.rule_created",
+            &summary,
+        )
+        .target(db::admin_audit::AuditTargetType::Rule, row.id, &row.name)
+        .details(serde_json::json!({
+            "rule_id": row.id,
+            "rule_type": row.rule_type,
+            "tier": row.tier,
+            "action": row.action,
+            "enabled": row.enabled,
+        })),
+    )
+    .await;
 
     Ok((StatusCode::CREATED, Json(AutomodRuleDto::from(row))))
 }
@@ -361,6 +380,25 @@ pub async fn update_automod_rule(
         &summary,
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Automod,
+            "automod.rule_updated",
+            &summary,
+        )
+        .target(db::admin_audit::AuditTargetType::Rule, row.id, &row.name)
+        .details(serde_json::json!({
+            "rule_id": row.id,
+            "rule_type": row.rule_type,
+            "tier": row.tier,
+            "action": row.action,
+            "enabled": row.enabled,
+        })),
+    )
+    .await;
 
     Ok(Json(AutomodRuleDto::from(row)))
 }
@@ -409,6 +447,27 @@ pub async fn delete_automod_rule(
         "🗑️ Automod Rule Deleted (Dashboard)",
         Color::DARK_GREY,
         &summary,
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Automod,
+            "automod.rule_deleted",
+            &summary,
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Rule,
+            rule_id,
+            &existing.name,
+        )
+        .details(serde_json::json!({
+            "rule_id": rule_id,
+            "tier": existing.tier,
+            "action": existing.action,
+        })),
     )
     .await;
 
@@ -471,6 +530,24 @@ pub async fn promote_automod_rule(
             Color::BLURPLE
         },
         &summary,
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Automod,
+            "automod.rule_promoted",
+            &summary,
+        )
+        .target(db::admin_audit::AuditTargetType::Rule, row.id, &row.name)
+        .details(serde_json::json!({
+            "rule_id": row.id,
+            "previous_tier": existing.tier,
+            "tier": row.tier,
+            "action": row.action,
+        })),
     )
     .await;
 
@@ -619,6 +696,25 @@ pub async fn create_escalation_tier_api(
         &summary,
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Automod,
+            "automod.escalation_tier_created",
+            &summary,
+        )
+        .target(db::admin_audit::AuditTargetType::Tier, row.id, &row.label)
+        .details(serde_json::json!({
+            "tier_id": row.id,
+            "track": row.track,
+            "tier_order": row.tier_order,
+            "severity_threshold": row.severity_threshold,
+            "recommended_action": row.recommended_action,
+        })),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -665,6 +761,25 @@ pub async fn update_escalation_tier_api(
         &summary,
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Automod,
+            "automod.escalation_tier_updated",
+            &summary,
+        )
+        .target(db::admin_audit::AuditTargetType::Tier, row.id, &row.label)
+        .details(serde_json::json!({
+            "tier_id": row.id,
+            "track": row.track,
+            "tier_order": row.tier_order,
+            "severity_threshold": row.severity_threshold,
+            "recommended_action": row.recommended_action,
+        })),
+    )
+    .await;
     Ok(Json(row))
 }
 
@@ -695,6 +810,22 @@ pub async fn delete_escalation_tier_api(
         "🗑️ Escalation Tier Deleted (Dashboard)",
         Color::DARK_GREY,
         &summary,
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Automod,
+            "automod.escalation_tier_deleted",
+            &summary,
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Tier,
+            tier_id,
+            format!("Tier #{tier_id}"),
+        ),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
@@ -783,6 +914,26 @@ pub async fn activate_raid_mode_api(
         ),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Automod,
+            "automod.raid_mode_activated",
+            format!(
+                "Activated Raid Mode for {} minutes",
+                payload.duration_minutes
+            ),
+        )
+        .target(db::admin_audit::AuditTargetType::Guild, gid, "Raid Mode")
+        .details(serde_json::json!({
+            "duration_minutes": payload.duration_minutes,
+            "slowmode_seconds": payload.slowmode_seconds,
+            "alert_on_join": updated.alert_on_join,
+        })),
+    )
+    .await;
 
     if let Some(handle) = state.discord_handle().await {
         let card = ModLogCard::new("🚨 Raid Mode ACTIVATED (Dashboard)", Color::DARK_RED)
@@ -842,6 +993,19 @@ pub async fn deactivate_raid_mode_api(
         None,
         staff_uid,
         &note,
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Automod,
+            "automod.raid_mode_deactivated",
+            "Deactivated Raid Mode",
+        )
+        .target(db::admin_audit::AuditTargetType::Guild, gid, "Raid Mode")
+        .details(serde_json::json!({ "reason": note })),
     )
     .await;
 

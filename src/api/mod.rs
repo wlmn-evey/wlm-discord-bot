@@ -132,7 +132,10 @@ fn build_cors_layer(origins: Vec<String>) -> CorsLayer {
             HeaderName::from_static("x-wlm-user-id"),
             HeaderName::from_static("x-wlm-guild-id"),
         ])
-        .expose_headers([header::CONTENT_DISPOSITION])
+        .expose_headers([
+            header::CONTENT_DISPOSITION,
+            HeaderName::from_static("x-wlm-truncated"),
+        ])
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -699,6 +702,10 @@ pub fn build_router(state: AppState) -> Router {
             delete(auth::revoke_admin_user_sessions),
         )
         .route("/admin/backup", post(routes::download_sqlite_backup))
+        // Unified Admin Audit Log (AdminAuth)
+        .route("/audit-log", get(routes::list_audit_log))
+        .route("/audit-log/export.csv", get(routes::export_audit_log_csv))
+        .route("/audit-log/{id}", get(routes::get_audit_log_entry))
         // Admin Privacy & GDPR Data Subject Request Queue
         .route(
             "/admin/privacy/settings",
@@ -827,6 +834,7 @@ pub fn build_router(state: AppState) -> Router {
             delete(auth::revoke_owner_user_sessions),
         )
         .route("/owner/backup", post(routes::download_sqlite_backup))
+        .route("/owner/audit-log", get(routes::list_owner_audit_log))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_staff_middleware,

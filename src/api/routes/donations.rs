@@ -1588,6 +1588,28 @@ pub async fn update_admin_donation_settings(
         ),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &admin,
+            guild_id,
+            db::admin_audit::AuditCategory::Donations,
+            "donations.settings_updated",
+            "Updated Givebutter donation settings",
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Settings,
+            guild_id,
+            "Donation Settings",
+        )
+        .details(serde_json::json!({
+            "enabled": saved.enabled,
+            "self_service_claim_enabled": saved.self_service_claim_enabled,
+            "auto_revoke_on_refund": saved.auto_revoke_on_refund,
+            "send_confirmation_dm": saved.send_confirmation_dm,
+        })),
+    )
+    .await;
 
     Ok(Json(DonationSettingsDto::from(saved)))
 }
@@ -1764,6 +1786,32 @@ pub async fn create_admin_donor_link(
         ),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &admin,
+            guild_id,
+            db::admin_audit::AuditCategory::Donations,
+            "donations.link_created",
+            format!(
+                "Created donor link #{} (status={}, role_synced={})",
+                result.link.id, result.link.status, role_synced
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::DonorLink,
+            result.link.id,
+            &result.link.masked_email,
+        )
+        .target_user_ref(member_uid)
+        .details(serde_json::json!({
+            "link_id": result.link.id,
+            "masked_email": result.link.masked_email,
+            "status": result.link.status,
+            "role_synced": role_synced,
+        })),
+    )
+    .await;
 
     let dto = enrich_donor_links(&state, guild_id, vec![result.link])
         .await
@@ -1863,6 +1911,30 @@ pub async fn verify_admin_donor_link(
         ),
     )
     .await;
+    let mut verify_entry = super::audit_log::staff_audit_entry(
+        &admin,
+        guild_id,
+        db::admin_audit::AuditCategory::Donations,
+        "donations.link_verified",
+        format!(
+            "Verified donor link #{} (role_synced={})",
+            link.id, role_synced
+        ),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::DonorLink,
+        link.id,
+        &link.masked_email,
+    )
+    .details(serde_json::json!({
+        "link_id": link.id,
+        "masked_email": link.masked_email,
+        "role_synced": role_synced,
+    }));
+    if let Some(uid) = from_db_id(link.member_id).map(|nz| nz.get()) {
+        verify_entry = verify_entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, verify_entry).await;
 
     let dto = enrich_donor_links(&state, guild_id, vec![link])
         .await
@@ -1957,6 +2029,31 @@ pub async fn revoke_admin_donor_link(
         ),
     )
     .await;
+    let mut revoke_entry = super::audit_log::staff_audit_entry(
+        &admin,
+        guild_id,
+        db::admin_audit::AuditCategory::Donations,
+        "donations.link_revoked",
+        format!(
+            "Revoked donor link #{} (role_removed={})",
+            link.id, role_removed
+        ),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::DonorLink,
+        link.id,
+        &link.masked_email,
+    )
+    .details(serde_json::json!({
+        "link_id": link.id,
+        "masked_email": link.masked_email,
+        "role_removed": role_removed,
+        "still_has_other_verified": still_has_other_verified,
+    }));
+    if let Some(uid) = from_db_id(link.member_id).map(|nz| nz.get()) {
+        revoke_entry = revoke_entry.target_user_ref(uid);
+    }
+    db::admin_audit::record(&state.pool, revoke_entry).await;
 
     let dto = enrich_donor_links(&state, guild_id, vec![link])
         .await
@@ -2062,6 +2159,32 @@ pub async fn run_admin_donation_reconciliation(
             "Triggered Givebutter reconciliation (status={}, fetched={}, updated={}, roles_revoked={})",
             run.status, run.provider_count, run.drift_count, run.roles_revoked
         ),
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &admin,
+            guild_id,
+            db::admin_audit::AuditCategory::Donations,
+            "donations.reconciliation_run",
+            format!(
+                "Ran manual Givebutter reconciliation (status={})",
+                run.status
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Guild,
+            guild_id,
+            "Donation Reconciliation",
+        )
+        .details(serde_json::json!({
+            "run_id": run.id,
+            "status": run.status,
+            "provider_count": run.provider_count,
+            "drift_count": run.drift_count,
+            "roles_revoked": run.roles_revoked,
+        })),
     )
     .await;
 

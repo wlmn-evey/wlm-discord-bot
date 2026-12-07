@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod admin_audit;
 pub mod announcements;
 pub mod ask_mod;
 pub mod automod;
@@ -177,6 +178,7 @@ pub const BACKUP_TABLES: &[&str] = &[
     "onboarding_checkin_settings",
     "onboarding_checkin_dms",
     "public_leaderboard_settings",
+    "admin_audit_logs",
 ];
 
 /// Tables intentionally excluded from logical JSON backups because they store live

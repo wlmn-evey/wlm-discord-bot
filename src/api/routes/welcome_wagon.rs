@@ -220,6 +220,18 @@ pub async fn cancel_queued_graduation(
             "No queued graduation found for that user.",
         ));
     }
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Onboarding,
+            "onboarding.graduation_queue_cancelled",
+            format!("Cancelled queued graduation for user {}", uid_nz.get()),
+        )
+        .target_member(uid_nz.get(), format!("User {}", uid_nz.get())),
+    )
+    .await;
     Ok(Json(
         serde_json::json!({ "cancelled": true, "user_id": uid_nz.get().to_string() }),
     ))
@@ -402,5 +414,22 @@ pub async fn send_graduation_report(
                 )
             }
         })?;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Onboarding,
+            "onboarding.graduation_report_sent",
+            format!("Posted Welcome Wagon graduation report ({suggested_count} suggested)"),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Guild,
+            gid,
+            "Graduation Report",
+        )
+        .details(serde_json::json!({ "suggested_count": suggested_count })),
+    )
+    .await;
     Ok(Json(SendReportResponse { suggested_count }))
 }

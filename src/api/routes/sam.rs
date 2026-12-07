@@ -238,6 +238,30 @@ pub async fn refresh_sam_reports(
         }
     })?;
 
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Config,
+            "config.sam_appraisal_refreshed",
+            format!(
+                "Refreshed SAM channel appraisal ({} channels)",
+                outcome.reports.len()
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Guild,
+            gid,
+            "SAM Appraisal",
+        )
+        .details(serde_json::json!({
+            "run_id": outcome.run_id,
+            "channel_count": outcome.reports.len(),
+        })),
+    )
+    .await;
+
     Ok(Json(SamRefreshResponse {
         reports: outcome.reports,
         run_id: outcome.run_id,

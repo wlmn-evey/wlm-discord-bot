@@ -15,8 +15,9 @@ use crate::bot::ui::{
     button_row, container, divider, edit_v2_deferred, revoked_access_card, safe_v2_text,
     send_v2_deferred, spawn_ephemeral_click_notice, text,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::{from_db_id, normalize_reason};
 
@@ -627,6 +628,27 @@ pub async fn role_move(
         &format!("{detail} (/role move)"),
     )
     .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Roles,
+            "roles.positions_reordered",
+            format!("{detail} (/role move)"),
+        )
+        .target(
+            AuditTargetType::Role,
+            role.id.get().to_string(),
+            role.name.as_str(),
+        )
+        .details(serde_json::json!({
+            "role_id": role.id.get().to_string(),
+            "updated_count": alloc.changes.len(),
+            "mode": "move",
+        })),
+    )
+    .await;
 
     let old_pos = snap.pos_by_id.get(&role.id.get()).copied().unwrap_or(0);
     let new_pos = alloc
@@ -1075,6 +1097,26 @@ async fn apply_organized_positions(
         Some(ctx.channel_id().get()),
         ctx.author().id.get(),
         &format!("{detail} (/role organize)"),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Roles,
+            "roles.positions_reordered",
+            format!("{detail} (/role organize)"),
+        )
+        .target(
+            AuditTargetType::Guild,
+            guild_id.get().to_string(),
+            "Role Hierarchy",
+        )
+        .details(serde_json::json!({
+            "updated_count": changes.len(),
+            "mode": "organize",
+        })),
     )
     .await;
 

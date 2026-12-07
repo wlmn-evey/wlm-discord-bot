@@ -154,6 +154,24 @@ pub async fn create_warning(
     )
     .await
     .ok();
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.warning_created",
+            format!("Issued {} warning #{warn_id}", flag_type.as_str()),
+        )
+        .target_member(uid_nz.get(), format!("User {}", uid_nz.get()))
+        .details(serde_json::json!({
+            "warning_id": warn_id,
+            "case_id": case_id,
+            "severity": flag_type.as_str(),
+            "reason": safe_reason,
+        })),
+    )
+    .await;
 
     let mut dm_sent = false;
     if let Some(handle) = handle {

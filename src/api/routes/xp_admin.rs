@@ -344,6 +344,28 @@ pub async fn update_xp_settings_api(
         ),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Xp,
+            "xp.settings_updated",
+            "Updated XP engine settings",
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Settings,
+            gid,
+            "XP Settings",
+        )
+        .details(serde_json::json!({
+            "message_xp_enabled": settings.message_xp_enabled,
+            "voice_xp_enabled": settings.voice_xp_enabled,
+            "reaction_xp_enabled": settings.reaction_xp_enabled,
+            "admin_daily_award_cap": settings.admin_daily_award_cap,
+        })),
+    )
+    .await;
 
     let mult_rows = db::xp_ledger::list_role_multipliers(&state.pool, gid)
         .await
@@ -399,6 +421,27 @@ pub async fn upsert_xp_multiplier_api(
         ),
     )
     .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Xp,
+            "xp.multiplier_upserted",
+            format!(
+                "Set XP multiplier for role {} to {:.2}x",
+                role_nz.get(),
+                saved.multiplier
+            ),
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Role,
+            role_nz.get(),
+            format!("Role {}", role_nz.get()),
+        )
+        .details(serde_json::json!({ "multiplier": saved.multiplier })),
+    )
+    .await;
 
     if let Some(handle) = state.discord_handle().await {
         let card = ModLogCard::new(
@@ -451,6 +494,22 @@ pub async fn delete_xp_multiplier_api(
             &format!(
                 "Removed XP role multiplier for role {} (Dashboard)",
                 role_nz.get()
+            ),
+        )
+        .await;
+        db::admin_audit::record(
+            &state.pool,
+            super::audit_log::staff_audit_entry(
+                &staff,
+                gid,
+                db::admin_audit::AuditCategory::Xp,
+                "xp.multiplier_deleted",
+                format!("Removed XP multiplier for role {}", role_nz.get()),
+            )
+            .target(
+                db::admin_audit::AuditTargetType::Role,
+                role_nz.get(),
+                format!("Role {}", role_nz.get()),
             ),
         )
         .await;
@@ -679,6 +738,26 @@ pub async fn execute_guild_xp_reset_api(
         None,
         staff_uid,
         &detail,
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Xp,
+            "xp.guild_reset_executed",
+            format!(
+                "Executed guild-wide XP reset ({} members, {} XP cleared)",
+                result.users_reset, result.total_xp_cleared
+            ),
+        )
+        .target(db::admin_audit::AuditTargetType::Guild, gid, "Guild XP")
+        .details(serde_json::json!({
+            "users_reset": result.users_reset,
+            "total_xp_cleared": result.total_xp_cleared,
+            "reason": safe_reason,
+        })),
     )
     .await;
 

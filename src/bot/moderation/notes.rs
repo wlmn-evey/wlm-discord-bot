@@ -16,8 +16,9 @@ use crate::bot::ui::{
     revoked_access_card, safe_v2_text, section_thumb, select_row, send_v2_deferred,
     spawn_ephemeral_click_notice, text, unicode_emoji, update_v2_component,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::serde_snowflake::{format_discord_timestamp, tail_chars, truncate_chars};
 
 use super::auth::{
@@ -111,6 +112,20 @@ pub async fn note(
             &format!("Staff note #{} added", inserted.id),
         )
         .await?;
+        // Metadata only — never persist private staff note content in admin_audit_logs.
+        let _ = db::admin_audit::record(
+            &ctx.data().pool,
+            audit_entry(
+                ctx,
+                guild_id.get(),
+                AuditCategory::Moderation,
+                "moderation.note_added",
+                format!("Added staff note #{} to {target_name}", inserted.id),
+            )
+            .target_member(user.id.get(), &target_name)
+            .details(serde_json::json!({ "note_id": inserted.id })),
+        )
+        .await;
 
         ctx.say(format!(
             "📝 Added staff note **#{}** to **{target_name}**.",

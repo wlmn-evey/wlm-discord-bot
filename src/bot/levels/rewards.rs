@@ -4,8 +4,9 @@ use tracing::{info, warn};
 
 use crate::bot::moderation::{ModLogCard, invoker_display_name, send_mod_log_v2};
 use crate::bot::ui::{container, divider, safe_v2_text, send_v2_deferred, text};
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::guilds::ResolvedGuildConfig;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
@@ -587,6 +588,27 @@ pub async fn xp_reward_add(
         &detail,
     )
     .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Xp,
+            "xp.reward_added",
+            &detail,
+        )
+        .target(
+            AuditTargetType::Role,
+            role.id.get().to_string(),
+            role.name.as_str(),
+        )
+        .details(serde_json::json!({
+            "level": level,
+            "role_id": role.id.get().to_string(),
+            "bonus_coins": coins,
+        })),
+    )
+    .await;
 
     let actor_name = invoker_display_name(ctx).await;
     let card = ModLogCard::new("🎁 Level Reward Saved", Color::GOLD)
@@ -663,6 +685,23 @@ pub async fn xp_reward_remove(
         None,
         ctx.author().id.get(),
         &format!("Removed Level {level} role reward"),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry(
+            ctx,
+            guild_id.get(),
+            AuditCategory::Xp,
+            "xp.reward_removed",
+            format!("Removed Level {level} milestone reward"),
+        )
+        .target(
+            AuditTargetType::Settings,
+            format!("level_reward:{level}"),
+            format!("Level {level} Reward"),
+        )
+        .details(serde_json::json!({ "level": level })),
     )
     .await;
 

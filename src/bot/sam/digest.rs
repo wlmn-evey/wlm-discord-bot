@@ -11,8 +11,9 @@ use tracing::{info, warn};
 use crate::bot::ui::{
     container, divider, safe_v2_text, send_v2_deferred, text, v2_channel_message,
 };
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::sam::SamChannelReport;
 use crate::serde_snowflake::from_db_id;
 use crate::state::AppState;
@@ -386,6 +387,26 @@ pub async fn sam_digest(
             target_ch,
             ctx.author().id.get(),
             &format!("Updated SAM digest schedule to {target_cadence}"),
+        )
+        .await;
+        let _ = db::admin_audit::record(
+            pool,
+            audit_entry(
+                ctx,
+                guild_id.get(),
+                AuditCategory::Config,
+                "config.sam_digest_updated",
+                format!("Updated SAM digest schedule to {target_cadence}"),
+            )
+            .target(
+                AuditTargetType::Settings,
+                "sam_digest",
+                "SAM Digest Settings",
+            )
+            .details(serde_json::json!({
+                "cadence": target_cadence,
+                "channel_id": target_ch.map(|c| c.to_string()),
+            })),
         )
         .await;
     }

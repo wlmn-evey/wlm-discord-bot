@@ -305,6 +305,24 @@ pub async fn kick_member(
         .ok(),
     };
 
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.member_kicked",
+            format!("Kicked {target_name}"),
+        )
+        .target_member(target_id.get(), &target_name)
+        .details(serde_json::json!({
+            "case_id": case_id,
+            "reason": safe_reason,
+            "dm_sent": dm_sent,
+        })),
+    )
+    .await;
+
     let mut log_card = ModLogCard::new("👢 Member Kicked (Dashboard)", Color::DARK_ORANGE)
         .field("Member", format!("{target_name} (`{}`)", target_id.get()))
         .field(
@@ -646,6 +664,31 @@ pub async fn ban_member(
         None
     };
 
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            if action_name == "tempban" {
+                "moderation.member_tempbanned"
+            } else {
+                "moderation.member_banned"
+            },
+            format!("Executed {action_name} on {display_name}"),
+        )
+        .target_member(target_id.get(), &display_name)
+        .details(serde_json::json!({
+            "case_id": case_id,
+            "mode": action_name,
+            "softban": payload.softban,
+            "duration_minutes": payload.duration_minutes,
+            "delete_message_seconds": payload.delete_message_seconds,
+            "reason": safe_reason,
+        })),
+    )
+    .await;
+
     let (title, color) = if temp_ban_warning.is_some() {
         (
             "⚠️ Temp Ban Executed — Auto-Unban Schedule FAILED (Dashboard)",
@@ -775,6 +818,19 @@ pub async fn unban_member(
         None,
         staff_uid,
         &format!("{safe_reason} (Dashboard)"),
+    )
+    .await;
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.member_unbanned",
+            format!("Unbanned user {}", target_id.get()),
+        )
+        .target_member(target_id.get(), format!("User {}", target_id.get()))
+        .details(serde_json::json!({ "reason": safe_reason })),
     )
     .await;
 

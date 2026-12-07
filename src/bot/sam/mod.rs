@@ -7,7 +7,8 @@ mod history_commands;
 use poise::serenity_prelude::{Color, GuildId, Member};
 use tracing::error;
 
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry};
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::state::AppState;
 
 pub use appraisal::{
@@ -89,6 +90,32 @@ pub async fn sam_update(ctx: BotContext<'_>) -> Result<(), BotError> {
         &triggered_by,
     )
     .await;
+    if let Ok(ref outcome) = res {
+        let _ = crate::db::admin_audit::record(
+            &ctx.data().pool,
+            audit_entry(
+                ctx,
+                guild_id.get(),
+                AuditCategory::Config,
+                "config.sam_appraisal_refreshed",
+                format!(
+                    "Ran SAM channel health appraisal #{} ({} channels)",
+                    outcome.run_id,
+                    outcome.reports.len()
+                ),
+            )
+            .target(
+                AuditTargetType::Guild,
+                guild_id.get().to_string(),
+                "SAM Appraisal",
+            )
+            .details(serde_json::json!({
+                "run_id": outcome.run_id,
+                "channels_checked": outcome.reports.len(),
+            })),
+        )
+        .await;
+    }
     ctx.say(format_sam_run_result(res, false)).await?;
     Ok(())
 }

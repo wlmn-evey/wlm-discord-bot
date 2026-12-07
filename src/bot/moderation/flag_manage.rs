@@ -197,6 +197,27 @@ pub async fn resolve_flag(
         &audit_reason,
     )
     .await?;
+    let mut audit = crate::bot::audit_entry(
+        ctx,
+        guild_id.get(),
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.flag_resolved",
+        format!("Resolved {kind_lower} #{id}"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        id.to_string(),
+        format!("{kind} #{id}"),
+    )
+    .details(serde_json::json!({
+        "flag_id": id,
+        "kind": kind_lower,
+        "has_note": cleaned_note.is_some(),
+    }));
+    if let Some(uid) = target_uid {
+        audit = audit.target_user_ref(uid);
+    }
+    db::admin_audit::record(&ctx.data().pool, audit).await;
 
     let mut log_card = ModLogCard::new(format!("✅ {kind} #{id} Resolved"), Color::DARK_GREEN)
         .field("Resolved By", format!("<@{}>", ctx.author().id.get()));
@@ -314,6 +335,27 @@ pub async fn reopen_flag(
         &note,
     )
     .await?;
+    let mut audit = crate::bot::audit_entry(
+        ctx,
+        guild_id.get(),
+        db::admin_audit::AuditCategory::Moderation,
+        "moderation.flag_reopened",
+        format!("Reopened {kind_lower} #{id}"),
+    )
+    .target(
+        db::admin_audit::AuditTargetType::Flag,
+        id.to_string(),
+        format!("{kind} #{id}"),
+    )
+    .details(serde_json::json!({
+        "flag_id": id,
+        "kind": kind_lower,
+        "has_reason": reason.as_deref().is_some_and(|s| !s.trim().is_empty()),
+    }));
+    if let Some(uid) = target_uid {
+        audit = audit.target_user_ref(uid);
+    }
+    db::admin_audit::record(&ctx.data().pool, audit).await;
 
     let mut log_card = ModLogCard::new(format!("🔁 {kind} #{id} Reopened"), Color::ORANGE)
         .field("Reopened By", format!("<@{}>", ctx.author().id.get()));

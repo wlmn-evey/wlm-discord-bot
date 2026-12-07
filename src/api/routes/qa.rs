@@ -19,6 +19,7 @@ use crate::bot::qa::{
     sync_question_and_answers_forum, sync_question_forum_post, sync_question_mod_alert,
 };
 use crate::db;
+use crate::db::admin_audit::{AuditCategory, AuditTargetType};
 use crate::db::qa::{
     self, MOD_REASON_MAX_LEN, QaAnswerRow, QaCategoryRow, QaError, QaEscalationLogRow,
     QaPendingAnswerRow, QaPendingCounts, QaQuestionRow, QaSettingsRow, QaSettingsUpdate, QaTagRow,
@@ -27,6 +28,7 @@ use crate::db::qa::{
 use crate::serde_snowflake::{from_db_id, normalize_reason, truncate_chars};
 use crate::state::AppState;
 
+use super::audit_log::staff_audit_entry;
 use super::flags::format_staff_actor;
 use super::{
     ActionResultResponse, AllowedChannelKinds, batch_active_warning_counts,
@@ -552,6 +554,28 @@ pub async fn update_qa_settings(
         "Updated Community Q&A settings via dashboard",
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_settings_updated",
+            format!(
+                "Updated Community Q&A settings (enabled={}, forum_sync={})",
+                saved.enabled, saved.forum_sync_enabled
+            ),
+        )
+        .target(AuditTargetType::Settings, "qa", "Q&A Settings")
+        .details(serde_json::json!({
+            "enabled": saved.enabled,
+            "public_web_enabled": saved.public_web_enabled,
+            "forum_sync_enabled": saved.forum_sync_enabled,
+            "escalation_enabled": saved.escalation_enabled,
+            "xp_awards_enabled": saved.xp_awards_enabled,
+        })),
+    )
+    .await;
 
     Ok(Json(saved))
 }
@@ -615,6 +639,23 @@ pub async fn action_setup_qa_panel(
         Some(target_cid),
         staff_actor_id(&staff),
         &format!("Posted Q&A Hub panel in {channel_label} via dashboard"),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_panel_posted",
+            format!("Posted Q&A Hub panel in {channel_label}"),
+        )
+        .target(
+            AuditTargetType::Channel,
+            target_cid.to_string(),
+            &channel_label,
+        )
+        .details(serde_json::json!({ "channel_id": target_cid.to_string() })),
     )
     .await;
 
@@ -870,6 +911,31 @@ pub async fn moderate_qa_question(
         ),
     )
     .await;
+    let mut audit = staff_audit_entry(
+        &staff,
+        guild_id,
+        AuditCategory::Community,
+        if updated.status == "approved" {
+            "community.qa_question_approved"
+        } else {
+            "community.qa_question_rejected"
+        },
+        format!("Marked Q&A question #{question_id} as {}", updated.status),
+    )
+    .target(
+        AuditTargetType::Question,
+        question_id.to_string(),
+        format!("Question #{question_id}"),
+    )
+    .details(serde_json::json!({
+        "question_id": question_id,
+        "status": updated.status,
+        "reason": payload.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    }));
+    if let Some(author_uid) = from_db_id(updated.author_id) {
+        audit = audit.target_user_ref(author_uid.get());
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
 
     let tags = qa::list_tags_for_question(&state.pool, guild_id, question_id)
         .await
@@ -954,6 +1020,27 @@ pub async fn close_qa_question(
         ),
     )
     .await;
+    let mut audit = staff_audit_entry(
+        &staff,
+        guild_id,
+        AuditCategory::Community,
+        "community.qa_question_closed",
+        format!("Closed Q&A question #{question_id}"),
+    )
+    .target(
+        AuditTargetType::Question,
+        question_id.to_string(),
+        format!("Question #{question_id}"),
+    )
+    .details(serde_json::json!({
+        "question_id": question_id,
+        "reason": payload.reason.trim(),
+        "has_internal_note": payload.internal_note.as_deref().is_some_and(|s| !s.trim().is_empty()),
+    }));
+    if let Some(author_uid) = from_db_id(updated.author_id) {
+        audit = audit.target_user_ref(author_uid.get());
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
 
     let tags = qa::list_tags_for_question(&state.pool, guild_id, question_id)
         .await
@@ -1020,6 +1107,29 @@ pub async fn update_qa_question_tags(
             "Updated tags on Q&A question #{question_id} ({} tags)",
             tags.len()
         ),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_question_tags_updated",
+            format!(
+                "Updated tags on Q&A question #{question_id} ({} tags)",
+                tags.len()
+            ),
+        )
+        .target(
+            AuditTargetType::Question,
+            question_id.to_string(),
+            format!("Question #{question_id}"),
+        )
+        .details(serde_json::json!({
+            "question_id": question_id,
+            "tag_count": tags.len(),
+        })),
     )
     .await;
 
@@ -1103,6 +1213,26 @@ pub async fn sync_qa_question_forum(
         &format!("Synced Q&A question #{question_id} to Discord Forum thread {thread_id}"),
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_forum_synced",
+            format!("Synced Q&A question #{question_id} to Forum thread {thread_id}"),
+        )
+        .target(
+            AuditTargetType::Question,
+            question_id.to_string(),
+            format!("Question #{question_id}"),
+        )
+        .details(serde_json::json!({
+            "question_id": question_id,
+            "thread_id": thread_id.to_string(),
+        })),
+    )
+    .await;
 
     let refreshed = qa::get_question(&state.pool, guild_id, question_id)
         .await
@@ -1172,6 +1302,32 @@ pub async fn sync_all_qa_forum_replies(
         )
         .await;
     }
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_forum_reconciled",
+            format!(
+                "Reconciled Q&A Forum replies across {} thread(s) ({} updated)",
+                summary.threads_checked, summary.threads_updated
+            ),
+        )
+        .target(
+            AuditTargetType::Guild,
+            guild_id.to_string(),
+            "Q&A Forum Sync",
+        )
+        .details(serde_json::json!({
+            "threads_checked": summary.threads_checked,
+            "threads_updated": summary.threads_updated,
+            "replies_added": summary.replies_added,
+            "replies_updated": summary.replies_updated,
+            "replies_deleted": summary.replies_deleted,
+        })),
+    )
+    .await;
 
     Ok(Json(summary))
 }
@@ -1221,6 +1377,35 @@ pub async fn moderate_qa_answer(
         ),
     )
     .await;
+    let mut audit = staff_audit_entry(
+        &staff,
+        guild_id,
+        AuditCategory::Community,
+        if updated.status == "approved" {
+            "community.qa_answer_approved"
+        } else {
+            "community.qa_answer_rejected"
+        },
+        format!(
+            "Marked Q&A answer #{answer_id} on question #{} as {}",
+            updated.question_id, updated.status
+        ),
+    )
+    .target(
+        AuditTargetType::Answer,
+        answer_id.to_string(),
+        format!("Answer #{answer_id}"),
+    )
+    .details(serde_json::json!({
+        "answer_id": answer_id,
+        "question_id": updated.question_id,
+        "status": updated.status,
+        "reason": payload.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    }));
+    if let Some(author_uid) = from_db_id(updated.author_id) {
+        audit = audit.target_user_ref(author_uid.get());
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
 
     let mut final_answer = updated;
     if let Some(handle) = state.discord_handle().await
@@ -1436,6 +1621,32 @@ pub async fn delete_qa_answer(
         ),
     )
     .await;
+    let mut audit = staff_audit_entry(
+        &staff,
+        guild_id,
+        AuditCategory::Community,
+        "community.qa_answer_deleted",
+        format!(
+            "Deleted Q&A answer #{} on question #{}",
+            deleted.id, deleted.question_id
+        ),
+    )
+    .target(
+        AuditTargetType::Answer,
+        deleted.id.to_string(),
+        format!("Answer #{}", deleted.id),
+    )
+    .details(serde_json::json!({
+        "answer_id": deleted.id,
+        "question_id": deleted.question_id,
+        "source": deleted.source,
+        "discord_message_deleted": discord_message_deleted,
+        "reason": clean_reason,
+    }));
+    if let Some(author_uid) = from_db_id(deleted.author_id) {
+        audit = audit.target_user_ref(author_uid.get());
+    }
+    let _ = db::admin_audit::record(&state.pool, audit).await;
 
     info!(
         guild_id,
@@ -1509,6 +1720,26 @@ pub async fn create_qa_category(
         &format!("Created Q&A category `{}`", created.name),
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_category_created",
+            format!("Created Q&A category `{}`", created.name),
+        )
+        .target(
+            AuditTargetType::Settings,
+            created.id.to_string(),
+            &created.name,
+        )
+        .details(serde_json::json!({
+            "category_id": created.id,
+            "forum_channel_id": forum_channel_id.map(|c| c.to_string()),
+        })),
+    )
+    .await;
 
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -1571,6 +1802,26 @@ pub async fn update_qa_category(
         &format!("Updated Q&A category #{category_id} (`{}`)", updated.name),
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_category_updated",
+            format!("Updated Q&A category #{category_id} (`{}`)", updated.name),
+        )
+        .target(
+            AuditTargetType::Settings,
+            category_id.to_string(),
+            &updated.name,
+        )
+        .details(serde_json::json!({
+            "category_id": category_id,
+            "enabled": updated.enabled,
+        })),
+    )
+    .await;
 
     Ok(Json(updated))
 }
@@ -1593,6 +1844,23 @@ pub async fn delete_qa_category(
         None,
         staff_actor_id(&staff),
         &format!("Deleted Q&A category #{category_id}"),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_category_deleted",
+            format!("Deleted Q&A category #{category_id}"),
+        )
+        .target(
+            AuditTargetType::Settings,
+            category_id.to_string(),
+            format!("Q&A Category #{category_id}"),
+        )
+        .details(serde_json::json!({ "category_id": category_id })),
     )
     .await;
 
@@ -1630,6 +1898,23 @@ pub async fn create_qa_tag(
         &format!("Created Q&A tag `{}`", created.name),
     )
     .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_tag_created",
+            format!("Created Q&A tag `{}`", created.name),
+        )
+        .target(
+            AuditTargetType::Settings,
+            created.id.to_string(),
+            &created.name,
+        )
+        .details(serde_json::json!({ "tag_id": created.id })),
+    )
+    .await;
 
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -1652,6 +1937,23 @@ pub async fn delete_qa_tag(
         None,
         staff_actor_id(&staff),
         &format!("Deleted Q&A tag #{tag_id}"),
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &state.pool,
+        staff_audit_entry(
+            &staff,
+            guild_id,
+            AuditCategory::Community,
+            "community.qa_tag_deleted",
+            format!("Deleted Q&A tag #{tag_id}"),
+        )
+        .target(
+            AuditTargetType::Settings,
+            tag_id.to_string(),
+            format!("Q&A Tag #{tag_id}"),
+        )
+        .details(serde_json::json!({ "tag_id": tag_id })),
     )
     .await;
 

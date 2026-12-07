@@ -7,8 +7,9 @@ use tracing::error;
 
 use crate::bot::approval::{ApprovalOutcome, approve_member_with_handle};
 use crate::bot::ui::{ModalValues, divider, modal_note, modal_text_input, safe_v2_text, text};
-use crate::bot::{BotContext, BotError};
+use crate::bot::{BotContext, BotError, audit_entry_for_user};
 use crate::db;
+use crate::db::admin_audit::AuditCategory;
 use crate::db::moderation::ModerationLogFilter;
 use crate::db::warnings::{WarningFilter, WarningRow};
 use crate::serde_snowflake::{format_discord_timestamp, tail_chars, truncate_chars};
@@ -393,6 +394,21 @@ pub(super) async fn handle_dossier_approve(
         Ok(ApprovalOutcome::Approved {
             granted_new_in_town,
         }) => {
+            let _ = db::admin_audit::record(
+                &ctx.data().pool,
+                audit_entry_for_user(
+                    &actor.user,
+                    guild_id.get(),
+                    AuditCategory::Onboarding,
+                    "onboarding.member_approved",
+                    format!("Approved member {} from /dossier", member.display_name()),
+                )
+                .target_member(member.user.id.get(), member.display_name())
+                .details(serde_json::json!({
+                    "granted_new_in_town": granted_new_in_town,
+                })),
+            )
+            .await;
             let nit = if granted_new_in_town {
                 " and added to **New In Town**"
             } else {
@@ -454,6 +470,18 @@ pub(super) async fn handle_dossier_graduate(
         Some(ctx.channel_id().get()),
         actor.user.id.get(),
         "Graduated from /dossier",
+    )
+    .await;
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry_for_user(
+            &actor.user,
+            guild_id.get(),
+            AuditCategory::Onboarding,
+            "onboarding.member_graduated",
+            format!("Graduated {} from /dossier", member.display_name()),
+        )
+        .target_member(member.user.id.get(), member.display_name()),
     )
     .await;
     format!(
@@ -527,6 +555,24 @@ pub(crate) async fn save_note_from_modal(
         None,
         live_actor.user.id.get(),
         &format!("Staff note #{} added", inserted.id),
+    )
+    .await;
+    // Metadata only — never persist private staff note content in admin_audit_logs.
+    let _ = db::admin_audit::record(
+        &ctx.data().pool,
+        audit_entry_for_user(
+            &live_actor.user,
+            guild_id.get(),
+            AuditCategory::Moderation,
+            "moderation.note_added",
+            format!(
+                "Added staff note #{} to {}",
+                inserted.id,
+                user.display_name()
+            ),
+        )
+        .target_member(user.id.get(), user.display_name())
+        .details(serde_json::json!({ "note_id": inserted.id })),
     )
     .await;
 
