@@ -13,9 +13,9 @@ This document describes the runtime architecture, multi-server tenant model, aut
                         │        wlm-discord-bot (Tokio Runtime)       │
                         │                                              │
   Discord Gateway ◄────►│  Serenity + Poise Bot (src/bot/)             │
-  (9 Gateway Intents)   │  • 82 slash commands + 6 context menus       │
+  (9 Gateway Intents)   │  • 83 slash commands + 6 context menus       │
                         │  • Components V2 / Modals V2 UI              │
-                        │  • 23 background workers (spawned on Ready)  │
+                        │  • 24 background workers (spawned on Ready)  │
                         │                      │                       │
                         │                Shared AppState               │
                         │       (PgPool, DashMap caches, Locks,        │
@@ -30,13 +30,13 @@ This document describes the runtime architecture, multi-server tenant model, aut
                                                │ sqlx 0.9 (Rustls TLS)
                                                ▼
                                     PostgreSQL 17 Database
-                                  (migrations/0001..0021.sql)
+                                  (migrations/0001..0023.sql)
 ```
 
 ### Core Components
 
 - **Startup & Degraded Mode (`src/main.rs`)**: Loads `.env` via `dotenvy`, builds `AppConfig`, initializes dual-sink `tracing` (stdout + 14-day daily rolling `bot.log` in `LOG_DIR`), opens the `sqlx` PostgreSQL pool (`max_connections = 16`, `min_connections = 1`, `acquire_timeout = 10s`, `test_before_acquire = true`), runs embedded migrations (`sqlx::migrate!("./migrations")`), bootstraps the primary guild from legacy `.env` keys if applicable, and prunes stale sessions. If required config (such as `DISCORD_BOT_TOKEN`) is missing or invalid, the Discord client skips login while the Axum HTTP server stays online so staff can view `ConfigError` and `/api/health` remains reachable.
-- **Bot Framework (`src/bot/mod.rs`)**: Uses `serenity` + `poise` with automatic exponential-backoff reconnect (5s up to 60s), global slash command registration (`all_commands()` = **82 slash commands + 6 context menus**) with guild-command deduplication, and 9 gateway intents (`GUILDS`, `GUILD_MEMBERS`, `GUILD_MODERATION`, `GUILD_PRESENCES`, `GUILD_VOICE_STATES`, `GUILD_MESSAGES`, `GUILD_MESSAGE_REACTIONS`, `DIRECT_MESSAGES`, `MESSAGE_CONTENT`).
+- **Bot Framework (`src/bot/mod.rs`)**: Uses `serenity` + `poise` with automatic exponential-backoff reconnect (5s up to 60s), global slash command registration (`all_commands()` = **83 slash commands + 6 context menus**) with guild-command deduplication, and 9 gateway intents (`GUILDS`, `GUILD_MEMBERS`, `GUILD_MODERATION`, `GUILD_PRESENCES`, `GUILD_VOICE_STATES`, `GUILD_MESSAGES`, `GUILD_MESSAGE_REACTIONS`, `DIRECT_MESSAGES`, `MESSAGE_CONTENT`).
 - **HTTP Server & Embedded SPA (`src/api/mod.rs`)**: Serves all JSON/CSV API endpoints under `/api` and optionally serves the built React 19 + Vite 6 + Tailwind v4 SPA (`ServeDir` with `index.html` fallback) when `STATIC_FRONTEND_DIR` points to a built `dist/` directory. Outer security headers (`CSP`, `X-Frame-Options`, `nosniff`, `Referrer-Policy`, conditional `HSTS`) wrap both `/api/*` and SPA responses.
 
 ---
@@ -80,16 +80,16 @@ Authentication uses Discord OAuth2 (`identify guilds guilds.members.read`) backe
 | **Member** | `MemberAuth` | Discord OAuth2 (`mode=member` or staff session) | `/portal`, `/profile`, `/privacy`, `/appeals`, `/donate`, and authenticated `/api/public/qa/*` writes *(external backends can also use `PUBLIC_QA_API_KEY` + `X-WLM-User-Id`)* |
 | **Welcome Wagon** | `WelcomeWagonAuth` / `StaffAuth` | `WELCOME_WAGON_ROLE_ID` in target guild (or Admin) | `/welcome-wagon`, graduation & Welcome Queue actions, plus read/shared staff views (`Overview`, `Members`, `Q&A`, `Suggestions`, `Community`, `Goose`, `SAM`, `Roles & Permissions`) |
 | **Moderator** | `ModeratorAuth` | Discord `MODERATE_MEMBERS` permission or `FLAG_MODERATOR_ROLE_IDS` in target guild (or Admin) | `/moderation`, `/automod` (shadow/soft rules), `/ask-a-mod`, `/announcements`, member warnings/notes/timeouts/kicks/bans/appeals |
-| **Admin** | `AdminAuth` | Guild Owner, Discord `ADMINISTRATOR` or `MANAGE_GUILD` permission (or Bot Owner) | `/configuration` (Setup Wizard), `/privacy-admin`, `/donations`, automod `enforce` promotion, XP settings/resets, guild session revocation |
-| **Bot Owner** | `BotOwnerAuth` | Discord user ID in `BOT_OWNER_IDS` | `/owner/networks`, `/api/owner/*`, global command sync (`/sync`), `/shutdown`, cross-server sessions, logical JSON backups (`/api/owner/backup`, `/api/admin/backup`) |
+| **Admin** | `AdminAuth` | Guild Owner, Discord `ADMINISTRATOR` or `MANAGE_GUILD` permission (or Bot Owner) | `/configuration` (Setup Wizard), `/audit-log` (Unified Admin Audit Log + CSV export), `/privacy-admin`, `/donations`, flag abuse policy settings, automod `enforce` promotion, XP settings/resets, guild session revocation |
+| **Bot Owner** | `BotOwnerAuth` | Discord user ID in `BOT_OWNER_IDS` | `/owner/networks`, `/api/owner/*` (including `/api/owner/audit-log`), global command sync (`/sync`), `/shutdown`, cross-server sessions, logical JSON backups (`/api/owner/backup`, `/api/admin/backup`) |
 
 Live guild capabilities are verified against Serenity's guild cache with bounded concurrent Discord REST fallback (`buffered(4)`) and durable per-guild revocation records (`session_guild_revocations`).
 
 ---
 
-## 4. PostgreSQL Schema Evolution (`migrations/0001..0021`)
+## 4. PostgreSQL Schema Evolution (`migrations/0001..0023`)
 
-All 21 migrations in [`migrations/`](../migrations/) run automatically on startup via `sqlx::migrate!("./migrations")`:
+All 23 migrations in [`migrations/`](../migrations/) run automatically on startup via `sqlx::migrate!("./migrations")`:
 
 | Migration(s) | Scope |
 | ------------ | ----- |
@@ -111,18 +111,20 @@ All 21 migrations in [`migrations/`](../migrations/) run automatically on startu
 | `0019` | Onboarding & Welcome Wagon upgrades: self-assignable role groups/options, Onboarding Census categories/options/responses, Welcome Queue items, check-in DM settings/history |
 | `0020` | Per-guild opt-in Public Web Leaderboard settings (`public_leaderboard_settings`) |
 | `0021` | Wave 2 audit hardening: XP ledger GDPR redaction trigger update, GDPR/hot-path indexes, and index cleanup |
+| `0022` | Safety Flag Advanced Abuse Controls: `warnings.resolution_outcome` + backfill/partial indexes, `safety_flag_settings`, `safety_flag_restrictions` (unique active-per-user index), and `safety_flag_abuse_events` |
+| `0023` | Unified Admin Audit Log: append-only `admin_audit_logs` table, 8 filter/GDPR indexes, and `prevent_admin_audit_log_mutation()` immutability trigger |
 
 ---
 
 ## 5. Background Workers & Graceful Shutdown
 
-### 23 Background Workers (`src/bot/mod.rs`)
+### 24 Background Workers (`src/bot/mod.rs`)
 
 Spawned exactly once on Discord `Ready` (`spawn_background.swap(false, Ordering::SeqCst)`):
 
 - **Approval & Onboarding (2)**: `approval::spawn_onboarding_reconcile_task`, `approval::spawn_enforce_pronouns_task`
 - **Welcome Wagon (4)**: `welcome_wagon::spawn_suggest_graduates_task`, `welcome_wagon::spawn_graduation_queue_task`, `welcome_wagon::spawn_checkin_dm_task`, `welcome_wagon::spawn_falling_off_task`
-- **Moderation & Automod (4)**: `moderation::spawn_auto_unlock_task`, `moderation::spawn_temp_ban_expiry_task`, `moderation::spawn_appeal_timeout_task`, `automod::spawn_raid_mode_expiry_task`
+- **Moderation, Safety Flags & Automod (5)**: `moderation::spawn_auto_unlock_task`, `moderation::spawn_temp_ban_expiry_task`, `flag_abuse::spawn_flag_restriction_expiry_task` (`flag_restriction_expiry`, 60s auto-restore sweep), `moderation::spawn_appeal_timeout_task`, `automod::spawn_raid_mode_expiry_task`
 - **Community Q&A (4)**: `qa::spawn_qa_xp_award_task`, `qa::spawn_qa_stale_escalation_task`, `qa::spawn_qa_counter_reconciliation_task`, `qa::spawn_qa_forum_reply_reconcile_task`
 - **SAM Channel Health (1)**: `sam::spawn_daily_appraisal_task`
 - **Privacy / GDPR (1)**: `privacy::spawn_privacy_retention_task`

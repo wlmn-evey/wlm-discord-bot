@@ -836,6 +836,38 @@ async fn apply_auto_restriction(
         created.case_id = Some(case_id);
     }
 
+    let target_label = handle
+        .and_then(|h| {
+            h.cache.guild(GuildId::new(guild_id)).and_then(|g| {
+                g.members
+                    .get(&UserId::new(user_id))
+                    .map(|m| m.display_name().to_string())
+            })
+        })
+        .unwrap_or_else(|| format!("User {user_id}"));
+    db::admin_audit::record(
+        &state.pool,
+        db::admin_audit::AuditEntry::new(
+            guild_id,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.flag_restriction_imposed",
+            format!(
+                "Automatically imposed {}h safety flag restriction on {target_label}",
+                settings.auto_restrict_duration_hours
+            ),
+        )
+        .system_actor()
+        .target_member(user_id, &target_label)
+        .details(serde_json::json!({
+            "restriction_id": created.id,
+            "case_id": created.case_id,
+            "duration_hours": settings.auto_restrict_duration_hours,
+            "automatic": true,
+            "source": source,
+        })),
+    )
+    .await;
+
     if let Some(handle) = handle {
         let guild_name = guild_name_from_cache(Some(handle), guild_id);
         let dm_sent = if settings.dm_on_restriction_change {
@@ -1551,7 +1583,33 @@ pub async fn impose_manual_restriction(
         created.case_id = Some(case_id);
     }
 
-    // Hook point for Unified Admin Audit Log (category: "moderation", action: "flag_restriction_imposed", source: "discord")
+    let target_label = cache
+        .guild(guild_id)
+        .and_then(|g| {
+            g.members
+                .get(&target_user_id)
+                .map(|m| m.display_name().to_string())
+        })
+        .unwrap_or_else(|| format!("User {tid}"));
+    db::admin_audit::record(
+        &state.pool,
+        crate::bot::audit_entry_for_user(
+            &actor.user,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.flag_restriction_imposed",
+            format!("Imposed {duration_hours}h safety flag restriction on {target_label}"),
+        )
+        .target_member(tid, &target_label)
+        .details(serde_json::json!({
+            "restriction_id": created.id,
+            "case_id": created.case_id,
+            "duration_hours": duration_hours,
+            "automatic": false,
+            "source": SOURCE_MANUAL,
+        })),
+    )
+    .await;
 
     let guild_name = cache
         .guild(guild_id)
@@ -1637,7 +1695,34 @@ pub async fn lift_manual_restriction(
     )
     .await;
 
-    // Hook point for Unified Admin Audit Log (category: "moderation", action: "flag_restriction_lifted", source: "discord")
+    let target_label = cache
+        .guild(guild_id)
+        .and_then(|g| {
+            g.members
+                .get(&target_user_id)
+                .map(|m| m.display_name().to_string())
+        })
+        .unwrap_or_else(|| format!("User {tid}"));
+    db::admin_audit::record(
+        &state.pool,
+        crate::bot::audit_entry_for_user(
+            &actor.user,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.flag_restriction_lifted",
+            format!(
+                "Lifted safety flag restriction #{} for {target_label}",
+                lifted.id
+            ),
+        )
+        .target_member(tid, &target_label)
+        .details(serde_json::json!({
+            "restriction_id": lifted.id,
+            "case_id": lifted.case_id,
+            "automatic": false,
+        })),
+    )
+    .await;
 
     let guild_name = cache
         .guild(guild_id)
@@ -1721,6 +1806,38 @@ pub async fn sweep_expired_restrictions_for_guild(
             "conduct",
             0,
             None,
+        )
+        .await;
+
+        let target_label = handle
+            .as_ref()
+            .and_then(|h| {
+                h.cache.guild(GuildId::new(guild_id)).and_then(|g| {
+                    g.members
+                        .get(&UserId::new(uid))
+                        .map(|m| m.display_name().to_string())
+                })
+            })
+            .unwrap_or_else(|| format!("User {uid}"));
+        db::admin_audit::record(
+            &state.pool,
+            db::admin_audit::AuditEntry::new(
+                guild_id,
+                db::admin_audit::AuditCategory::Moderation,
+                "moderation.flag_restriction_expired",
+                format!(
+                    "Safety flag restriction #{} expired automatically for {target_label}",
+                    row.id
+                ),
+            )
+            .system_actor()
+            .target_member(uid, &target_label)
+            .details(serde_json::json!({
+                "restriction_id": row.id,
+                "case_id": row.case_id,
+                "automatic": true,
+                "source": row.source,
+            })),
         )
         .await;
 

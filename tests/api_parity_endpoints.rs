@@ -375,7 +375,7 @@ async fn parity_endpoints_enforce_rbac_validation_and_persist_state() {
     assert_eq!(ov_json["active_locks_count"].as_i64(), Some(1));
     assert_eq!(ov_json["waiting_room_count"].as_u64(), Some(0));
     let jobs = ov_json["scheduled_jobs"].as_array().unwrap();
-    assert_eq!(jobs.len(), 11);
+    assert_eq!(jobs.len(), 12);
     assert!(
         jobs.iter()
             .any(|j| j["name"] == "daily_sam_appraisal" && j["last_run_at"].is_string())
@@ -391,4 +391,5 @@ async fn parity_endpoints_enforce_rbac_validation_and_persist_state() {
     assert!(jobs.iter().any(|j| j["name"] == "birthday_announcements"));
     assert!(jobs.iter().any(|j| j["name"] == "onboarding_checkin_dms"));
     assert!(jobs.iter().any(|j| j["name"] == "falling_off_detection"));
+    assert!(jobs.iter().any(|j| j["name"] == "flag_restriction_expiry"));
 }

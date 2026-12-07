@@ -281,7 +281,31 @@ pub async fn update_flag_abuse_settings(
         .await
         .map_err(map_flag_abuse_error)?;
 
-    // Hook point for Unified Admin Audit Log (category: "config", action: "flag_abuse_settings_updated", source: "dashboard")
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Config,
+            "config.flag_abuse_settings_updated",
+            "Updated safety flag abuse controls settings",
+        )
+        .target(
+            db::admin_audit::AuditTargetType::Settings,
+            gid,
+            "Safety Flag Abuse Settings",
+        )
+        .details(serde_json::json!({
+            "daily_flag_cap": updated.daily_flag_cap,
+            "velocity_escalation_enabled": updated.velocity_escalation_enabled,
+            "repeat_pattern_enabled": updated.repeat_pattern_enabled,
+            "auto_restrict_enabled": updated.auto_restrict_enabled,
+            "auto_restrict_duration_hours": updated.auto_restrict_duration_hours,
+            "default_manual_restriction_hours": updated.default_manual_restriction_hours,
+            "dm_on_restriction_change": updated.dm_on_restriction_change,
+        })),
+    )
+    .await;
 
     Ok(Json(updated))
 }
@@ -355,6 +379,8 @@ pub async fn create_flag_restriction(
         ));
     }
 
+    let mut target_label = format!("User {uid}");
+
     if let Some(ref handle) = handle
         && staff_uid > 0
     {
@@ -386,6 +412,7 @@ pub async fn create_flag_restriction(
         };
 
         if let Some(target_member) = resolved_member {
+            target_label = target_member.display_name().to_string();
             if target_member.user.bot() {
                 return Err(ApiError::with_code(
                     StatusCode::BAD_REQUEST,
@@ -471,7 +498,25 @@ pub async fn create_flag_restriction(
         created.case_id = Some(case_id);
     }
 
-    // Hook point for Unified Admin Audit Log (category: "moderation", action: "flag_restriction_imposed", source: "dashboard")
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.flag_restriction_imposed",
+            format!("Imposed {duration_hours}h safety flag restriction on {target_label}"),
+        )
+        .target_member(uid, &target_label)
+        .details(serde_json::json!({
+            "restriction_id": created.id,
+            "case_id": created.case_id,
+            "duration_hours": duration_hours,
+            "automatic": false,
+            "source": SOURCE_MANUAL,
+        })),
+    )
+    .await;
 
     let mut dm_sent = false;
     if let Some(ref handle) = handle {
@@ -596,10 +641,41 @@ pub async fn lift_flag_restriction(
     )
     .await;
 
-    // Hook point for Unified Admin Audit Log (category: "moderation", action: "flag_restriction_lifted", source: "dashboard")
+    let handle = state.discord_handle().await;
+    let target_label = handle
+        .as_ref()
+        .and_then(|h| {
+            h.cache.guild(GuildId::new(gid)).and_then(|g| {
+                g.members
+                    .get(&UserId::new(uid))
+                    .map(|m| m.display_name().to_string())
+            })
+        })
+        .unwrap_or_else(|| format!("User {uid}"));
+
+    db::admin_audit::record(
+        &state.pool,
+        super::audit_log::staff_audit_entry(
+            &staff,
+            gid,
+            db::admin_audit::AuditCategory::Moderation,
+            "moderation.flag_restriction_lifted",
+            format!(
+                "Lifted safety flag restriction #{} for {target_label}",
+                lifted.id
+            ),
+        )
+        .target_member(uid, &target_label)
+        .details(serde_json::json!({
+            "restriction_id": lifted.id,
+            "case_id": lifted.case_id,
+            "automatic": false,
+        })),
+    )
+    .await;
 
     let mut dm_sent = false;
-    if let Some(handle) = state.discord_handle().await {
+    if let Some(handle) = handle {
         let guild_id = GuildId::new(gid);
         let guild_name = handle
             .cache

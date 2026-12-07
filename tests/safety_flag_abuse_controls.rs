@@ -1111,3 +1111,237 @@ async fn gdpr_export_erasure_and_retention_compliance() {
         "retention sweep must scrub lifted_by on lifted safety_flag_restrictions older than 365 days"
     );
 }
+
+#[tokio::test]
+async fn flag_abuse_endpoints_and_workers_emit_unified_admin_audit_logs_and_backup_covers_0022_0023()
+ {
+    for table in [
+        "safety_flag_settings",
+        "safety_flag_restrictions",
+        "safety_flag_abuse_events",
+        "admin_audit_logs",
+    ] {
+        assert!(
+            wlm_discord_bot::db::BACKUP_TABLES.contains(&table),
+            "BACKUP_TABLES must include {table}"
+        );
+    }
+
+    let pool = test_pool().await;
+    let state = build_test_state(pool.clone(), GUILD_A, false);
+    let admin_cookie =
+        create_signed_session_cookie(&state, "sess-audit-admin", ADMIN_ID, true, true, false).await;
+    let mod_cookie =
+        create_signed_session_cookie(&state, "sess-audit-mod", MOD_ID, false, true, false).await;
+    let app = build_router(state.clone());
+
+    // 1. PUT /api/flags/abuse/settings -> config.flag_abuse_settings_updated
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/flags/abuse/settings",
+        &admin_cookie,
+        Some(json!({
+            "daily_flag_cap": 8,
+            "velocity_escalation_enabled": true,
+            "velocity_window_minutes": 10,
+            "velocity_threshold": 3,
+            "velocity_distinct_reporters_min": 2,
+            "velocity_cooldown_minutes": 15,
+            "repeat_pattern_enabled": true,
+            "burst_window_minutes": 30,
+            "burst_threshold": 3,
+            "cross_channel_window_minutes": 60,
+            "cross_channel_threshold": 3,
+            "false_alarm_window_days": 14,
+            "false_alarm_threshold": 2,
+            "pattern_alert_cooldown_minutes": 60,
+            "auto_restrict_enabled": true,
+            "auto_restrict_false_alarm_threshold": 2,
+            "auto_restrict_burst_threshold": 5,
+            "auto_restrict_duration_hours": 12,
+            "default_manual_restriction_hours": 24,
+            "dm_on_restriction_change": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. POST /api/flags/abuse/restrictions -> moderation.flag_restriction_imposed (dashboard)
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/flags/abuse/restrictions",
+        &mod_cookie,
+        Some(json!({
+            "user_id": MEMBER_ID.to_string(),
+            "duration_hours": 18,
+            "reason": "Cross-feature audit log test restriction"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let restriction_id = created["restriction"]["id"].as_i64().unwrap();
+
+    // 3. DELETE /api/flags/abuse/restrictions/{user_id} -> moderation.flag_restriction_lifted (dashboard)
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/flags/abuse/restrictions/{MEMBER_ID}"),
+        &mod_cookie,
+        Some(json!({ "reason": "Resolved after conversation" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Verify all 3 dashboard audit entries through GET /api/audit-log.
+    let (st, settings_audit) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit-log?action=config.flag_abuse_settings_updated",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(settings_audit["total_count"], 1);
+    let settings_entry = &settings_audit["entries"][0];
+    assert_eq!(settings_entry["category"], "config");
+    assert_eq!(
+        settings_entry["action"],
+        "config.flag_abuse_settings_updated"
+    );
+    assert_eq!(settings_entry["source"], "dashboard");
+    assert_eq!(settings_entry["actor_id"], ADMIN_ID.to_string());
+    assert_eq!(settings_entry["target_type"], "settings");
+    assert_eq!(settings_entry["details"]["daily_flag_cap"], 8);
+
+    let (st, imposed_audit) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit-log?action=moderation.flag_restriction_imposed&source=dashboard",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(imposed_audit["total_count"], 1);
+    let imposed_entry = &imposed_audit["entries"][0];
+    assert_eq!(imposed_entry["category"], "moderation");
+    assert_eq!(
+        imposed_entry["action"],
+        "moderation.flag_restriction_imposed"
+    );
+    assert_eq!(imposed_entry["source"], "dashboard");
+    assert_eq!(imposed_entry["actor_id"], MOD_ID.to_string());
+    assert_eq!(imposed_entry["target_type"], "member");
+    assert_eq!(imposed_entry["target_user_id"], MEMBER_ID.to_string());
+    assert_eq!(imposed_entry["details"]["restriction_id"], restriction_id);
+    assert_eq!(imposed_entry["details"]["duration_hours"], 18);
+    assert_eq!(imposed_entry["details"]["automatic"], false);
+
+    let (st, lifted_audit) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit-log?action=moderation.flag_restriction_lifted&source=dashboard",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(lifted_audit["total_count"], 1);
+    let lifted_entry = &lifted_audit["entries"][0];
+    assert_eq!(lifted_entry["category"], "moderation");
+    assert_eq!(lifted_entry["action"], "moderation.flag_restriction_lifted");
+    assert_eq!(lifted_entry["source"], "dashboard");
+    assert_eq!(lifted_entry["actor_id"], MOD_ID.to_string());
+    assert_eq!(lifted_entry["target_type"], "member");
+    assert_eq!(lifted_entry["target_user_id"], MEMBER_ID.to_string());
+    assert_eq!(lifted_entry["details"]["restriction_id"], restriction_id);
+    assert_eq!(lifted_entry["details"]["automatic"], false);
+
+    // 4. Trigger system auto-restriction via 2 false alarms on MEMBER_TWO -> system audit entry.
+    for i in 1..=2 {
+        let fid = warnings::add_channel_warning(
+            &pool,
+            GUILD_A,
+            CHANNEL_1,
+            MEMBER_TWO,
+            &format!("false alarm trigger #{i}"),
+            FlagType::Yellow,
+        )
+        .await
+        .unwrap();
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/flags/{fid}/resolve"),
+            &mod_cookie,
+            Some(json!({ "outcome": "false_alarm" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let auto_row = flag_abuse::get_active_restriction(&pool, GUILD_A, MEMBER_TWO)
+        .await
+        .unwrap()
+        .expect("auto-restriction should be active for MEMBER_TWO");
+
+    let (st, auto_imposed_audit) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit-log?action=moderation.flag_restriction_imposed&source=system",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(auto_imposed_audit["total_count"], 1);
+    let auto_entry = &auto_imposed_audit["entries"][0];
+    assert_eq!(auto_entry["category"], "moderation");
+    assert_eq!(auto_entry["source"], "system");
+    assert!(auto_entry["actor_id"].is_null());
+    assert_eq!(auto_entry["actor_name"], "System");
+    assert_eq!(auto_entry["target_type"], "member");
+    assert_eq!(auto_entry["target_user_id"], MEMBER_TWO.to_string());
+    assert_eq!(auto_entry["details"]["restriction_id"], auto_row.id);
+    assert_eq!(auto_entry["details"]["automatic"], true);
+    assert_eq!(auto_entry["details"]["source"], SOURCE_AUTO_FALSE_ALARM);
+
+    // 5. Backdate expiry and run sweep_expired_restrictions_for_guild -> system expiry audit entry.
+    let past_iso = (Utc::now() - Duration::minutes(10))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    sqlx::query("UPDATE safety_flag_restrictions SET expires_at = $1 WHERE id = $2")
+        .bind(&past_iso)
+        .bind(auto_row.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let swept = sweep_expired_restrictions_for_guild(&state, GUILD_A)
+        .await
+        .unwrap();
+    assert_eq!(swept.len(), 1);
+
+    let (st, expired_audit) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit-log?action=moderation.flag_restriction_expired&source=system",
+        &admin_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(expired_audit["total_count"], 1);
+    let expired_entry = &expired_audit["entries"][0];
+    assert_eq!(expired_entry["category"], "moderation");
+    assert_eq!(expired_entry["source"], "system");
+    assert!(expired_entry["actor_id"].is_null());
+    assert_eq!(expired_entry["actor_name"], "System");
+    assert_eq!(expired_entry["target_type"], "member");
+    assert_eq!(expired_entry["target_user_id"], MEMBER_TWO.to_string());
+    assert_eq!(expired_entry["details"]["restriction_id"], auto_row.id);
+    assert_eq!(expired_entry["details"]["automatic"], true);
+}
