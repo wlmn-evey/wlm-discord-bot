@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
 use chrono::Utc;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -81,6 +84,22 @@ fn read_str(obj: &Value, keys: &[&str]) -> Option<String> {
                 return Some(n.to_string());
             } else if let Some(n) = val.as_u64() {
                 return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
+    for &k in keys {
+        if let Some(val) = obj.get(k) {
+            if let Some(n) = val.as_u64() {
+                return Some(n);
+            }
+            if let Some(s) = val.as_str()
+                && let Ok(n) = s.trim().parse::<u64>()
+            {
+                return Some(n);
             }
         }
     }
@@ -407,9 +426,19 @@ pub struct GivebutterTransactionFetchResult {
     pub transactions: Vec<ParsedGivebutterTransaction>,
     pub pages_fetched: usize,
     pub truncated: bool,
+    pub stopped_on_duplicate_page: bool,
+    pub last_page: Option<usize>,
+    pub total_transactions: Option<u64>,
 }
 
 const MAX_RATE_LIMIT_RETRIES: usize = 4;
+const MAX_FETCH_PAGES_CEILING: usize = 500;
+const LARGE_SCAN_PACING_START_PAGE: usize = 25;
+const LARGE_SCAN_PACING_DELAY_MS: u64 = 125;
+
+fn clamp_max_pages(max_pages: usize) -> usize {
+    max_pages.clamp(1, MAX_FETCH_PAGES_CEILING)
+}
 
 fn parse_retry_after_delay(
     header_val: Option<&reqwest::header::HeaderValue>,
@@ -445,9 +474,13 @@ pub async fn fetch_givebutter_transactions_with_meta(
 ) -> Result<GivebutterTransactionFetchResult, String> {
     let base = api_base_url.trim_end_matches('/');
     let mut all = Vec::new();
-    let page_cap = max_pages.clamp(1, 50);
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let page_cap = clamp_max_pages(max_pages);
     let mut pages_fetched = 0usize;
     let mut truncated = false;
+    let mut stopped_on_duplicate_page = false;
+    let mut last_page: Option<usize> = None;
+    let mut total_transactions: Option<u64> = None;
 
     for page in 1..=page_cap {
         let url = format!("{base}/transactions?page={page}&per_page=100");
@@ -499,6 +532,18 @@ pub async fn fetch_givebutter_transactions_with_meta(
             .map_err(|e| format!("Failed to parse Givebutter API response JSON: {e}"))?;
 
         pages_fetched = page;
+
+        let meta = body.get("meta");
+        let page_last_page = meta
+            .and_then(|m| read_u64(m, &["last_page"]))
+            .and_then(|lp| usize::try_from(lp).ok());
+        if page_last_page.is_some() {
+            last_page = page_last_page;
+        }
+        if let Some(total) = meta.and_then(|m| read_u64(m, &["total", "total_count"])) {
+            total_transactions = Some(total);
+        }
+
         let items = body
             .get("data")
             .and_then(Value::as_array)
@@ -509,9 +554,15 @@ pub async fn fetch_givebutter_transactions_with_meta(
             break;
         }
 
+        let mut parsed_on_page = 0usize;
+        let mut unseen_on_page = 0usize;
         for item in &items {
             if let Some(parsed) = parse_transaction_value(item, None) {
-                all.push(parsed);
+                parsed_on_page += 1;
+                if seen_ids.insert(parsed.external_transaction_id.clone()) {
+                    unseen_on_page += 1;
+                    all.push(parsed);
+                }
             }
         }
 
@@ -521,13 +572,35 @@ pub async fn fetch_givebutter_transactions_with_meta(
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
 
-        let last_page = body
-            .get("meta")
-            .and_then(|m| m.get("last_page"))
-            .and_then(Value::as_u64)
-            .map(|lp| lp as usize);
+        // When `meta.last_page` is present, treat it as authoritative so a malformed/stale
+        // `links.next` cannot push pagination past the final page.
+        let has_more_pages = match last_page {
+            Some(lp) => page < lp,
+            None => has_next_link,
+        };
 
-        let has_more_pages = has_next_link || last_page.is_some_and(|lp| page < lp);
+        // Guard against misbehaving/looping pagination that keeps returning already-seen pages.
+        if parsed_on_page == items.len() && unseen_on_page == 0 {
+            if has_more_pages {
+                truncated = true;
+                stopped_on_duplicate_page = true;
+                tracing::warn!(
+                    page,
+                    item_count = items.len(),
+                    last_page = ?last_page,
+                    total_transactions = ?total_transactions,
+                    "Givebutter transaction pagination returned zero unseen transaction IDs while more pages remained; aborting loop as truncated"
+                );
+            } else {
+                tracing::info!(
+                    page,
+                    item_count = items.len(),
+                    "Givebutter transaction pagination returned zero unseen transaction IDs on final page; finishing cleanly"
+                );
+            }
+            break;
+        }
+
         if !has_more_pages {
             break;
         }
@@ -537,8 +610,13 @@ pub async fn fetch_givebutter_transactions_with_meta(
                 page_cap,
                 fetched = all.len(),
                 last_page = ?last_page,
+                total_transactions = ?total_transactions,
                 "Givebutter transaction pagination reached the {page_cap}-page ceiling; older transactions/refunds may be truncated"
             );
+        } else if page >= LARGE_SCAN_PACING_START_PAGE {
+            // Pace large multi-page scans (< 480 req/min) to stay comfortably under Givebutter's
+            // 500 req/min rate limit without slowing small scans or unit/integration tests.
+            tokio::time::sleep(Duration::from_millis(LARGE_SCAN_PACING_DELAY_MS)).await;
         }
     }
 
@@ -546,6 +624,9 @@ pub async fn fetch_givebutter_transactions_with_meta(
         transactions: all,
         pages_fetched,
         truncated,
+        stopped_on_duplicate_page,
+        last_page,
+        total_transactions,
     })
 }
 
@@ -693,5 +774,327 @@ mod tests {
         let parsed_a = parse_webhook_payload(raw_a).unwrap();
         let parsed_b = parse_webhook_payload(raw_b).unwrap();
         assert_ne!(parsed_a.event_id, parsed_b.event_id);
+    }
+
+    #[test]
+    fn clamp_max_pages_respects_1_to_500_bounds() {
+        assert_eq!(clamp_max_pages(0), 1);
+        assert_eq!(clamp_max_pages(2), 2);
+        assert_eq!(clamp_max_pages(250), 250);
+        assert_eq!(clamp_max_pages(500), 500);
+        assert_eq!(clamp_max_pages(1_200), 500);
+    }
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn fetches_over_25_pages_without_truncation_using_reconcile_max_pages() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        const TOTAL_PAGES: usize = 28;
+        let mock = Router::new().route(
+            "/transactions",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                let next = if page < TOTAL_PAGES {
+                    json!(format!("http://mock/transactions?page={}", page + 1))
+                } else {
+                    Value::Null
+                };
+                Json(json!({
+                    "data": [{
+                        "id": format!("gb_tx_page_{page}"),
+                        "amount": 10.0,
+                        "currency": "USD",
+                        "status": "succeeded",
+                        "created_at": "2026-12-01T10:00:00Z",
+                        "contact": { "email": format!("donor{page}@example.org") }
+                    }],
+                    "links": { "next": next },
+                    "meta": {
+                        "current_page": page,
+                        "last_page": TOTAL_PAGES,
+                        "total": TOTAL_PAGES
+                    }
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = fetch_givebutter_transactions_with_meta(
+            &client,
+            &format!("http://{addr}"),
+            "test-key",
+            crate::bot::donations::reconcile::RECONCILE_MAX_PAGES,
+        )
+        .await
+        .expect("28-page fetch should succeed");
+
+        assert_eq!(result.pages_fetched, TOTAL_PAGES);
+        assert_eq!(result.transactions.len(), TOTAL_PAGES);
+        assert!(!result.truncated);
+        assert!(!result.stopped_on_duplicate_page);
+        assert_eq!(result.last_page, Some(TOTAL_PAGES));
+        assert_eq!(result.total_transactions, Some(TOTAL_PAGES as u64));
+    }
+
+    #[tokio::test]
+    async fn truncation_reports_meta_last_page_and_total_transactions() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let mock = Router::new().route(
+            "/transactions",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                Json(json!({
+                    "data": [{
+                        "id": format!("gb_trunc_tx_{page}"),
+                        "amount": 25.0,
+                        "currency": "USD",
+                        "status": "succeeded",
+                        "created_at": "2026-12-01T10:00:00Z",
+                        "contact": { "email": format!("trunc{page}@example.org") }
+                    }],
+                    "links": { "next": format!("http://mock/transactions?page={}", page + 1) },
+                    "meta": {
+                        "current_page": page,
+                        "last_page": 42,
+                        "total": 4123
+                    }
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{addr}"), "key", 2)
+                .await
+                .expect("truncated fetch should succeed");
+
+        assert!(result.truncated);
+        assert!(!result.stopped_on_duplicate_page);
+        assert_eq!(result.pages_fetched, 2);
+        assert_eq!(result.transactions.len(), 2);
+        assert_eq!(result.last_page, Some(42));
+        assert_eq!(result.total_transactions, Some(4123));
+    }
+
+    #[tokio::test]
+    async fn stops_cleanly_at_meta_last_page_even_with_malformed_next_link() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let mock = Router::new().route(
+            "/transactions",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                    Json(json!({
+                        "data": [{
+                            "id": format!("gb_malformed_next_{page}"),
+                            "amount": 15.0,
+                            "currency": "USD",
+                            "status": "succeeded",
+                            "created_at": "2026-12-01T10:00:00Z",
+                            "contact": { "email": format!("m{page}@example.org") }
+                        }],
+                        // Malformed: still non-empty on page 2 even though last_page == 2.
+                        "links": { "next": "http://mock/transactions?page=999" },
+                        "meta": {
+                            "current_page": page,
+                            "last_page": 2,
+                            "total": 2
+                        }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{addr}"), "key", 10)
+                .await
+                .expect("should stop cleanly at meta.last_page");
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(result.pages_fetched, 2);
+        assert_eq!(result.transactions.len(), 2);
+        assert!(!result.truncated);
+        assert!(!result.stopped_on_duplicate_page);
+    }
+
+    #[tokio::test]
+    async fn stops_on_identical_page_loop_and_deduplicates_shifted_items() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let mock = Router::new().route(
+            "/transactions",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                    // Page 1 returns [tx_1, tx_2].
+                    // Page 2 simulates pagination shift: [tx_2, tx_3] (1 overlap, 1 new) -> must continue!
+                    // Page 3+ simulates broken infinite loop returning [tx_2, tx_3] again -> must stop!
+                    let data = if page == 1 {
+                        json!([
+                            { "id": "tx_loop_1", "amount": 10.0, "status": "succeeded" },
+                            { "id": "tx_loop_2", "amount": 20.0, "status": "succeeded" }
+                        ])
+                    } else {
+                        json!([
+                            { "id": "tx_loop_2", "amount": 20.0, "status": "succeeded" },
+                            { "id": "tx_loop_3", "amount": 30.0, "status": "succeeded" }
+                        ])
+                    };
+                    Json(json!({
+                        "data": data,
+                        "links": { "next": format!("http://mock/transactions?page={}", page + 1) }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{addr}"), "key", 10)
+                .await
+                .expect("should break out of identical-page loop");
+
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(result.pages_fetched, 3);
+        assert!(
+            result.truncated,
+            "aborting a duplicate-page loop while links.next indicates more pages must flag truncated=true"
+        );
+        assert!(result.stopped_on_duplicate_page);
+        let ids: Vec<&str> = result
+            .transactions
+            .iter()
+            .map(|t| t.external_transaction_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["tx_loop_1", "tx_loop_2", "tx_loop_3"]);
+    }
+
+    #[tokio::test]
+    async fn duplicate_final_page_without_more_pages_is_not_truncated() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let mock = Router::new().route(
+            "/transactions",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                    if page == 1 {
+                        Json(json!({
+                            "data": [
+                                { "id": "tx_fin_1", "amount": 10.0, "status": "succeeded" },
+                                { "id": "tx_fin_2", "amount": 20.0, "status": "succeeded" }
+                            ],
+                            "links": { "next": "http://mock/transactions?page=2" },
+                            "meta": { "current_page": 1, "last_page": 2, "total": 2 }
+                        }))
+                    } else {
+                        // Final page (`last_page == 2`, `next == null`) only repeats tx_fin_2 due
+                        // to a mid-scan insertion shift: no more pages remain, so NOT truncated.
+                        Json(json!({
+                            "data": [
+                                { "id": "tx_fin_2", "amount": 20.0, "status": "succeeded" }
+                            ],
+                            "links": { "next": null },
+                            "meta": { "current_page": 2, "last_page": 2, "total": 2 }
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{addr}"), "key", 10)
+                .await
+                .expect("duplicate final page should complete cleanly");
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(result.pages_fetched, 2);
+        assert!(!result.truncated);
+        assert!(!result.stopped_on_duplicate_page);
+        let ids: Vec<&str> = result
+            .transactions
+            .iter()
+            .map(|t| t.external_transaction_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["tx_fin_1", "tx_fin_2"]);
     }
 }

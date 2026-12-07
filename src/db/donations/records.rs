@@ -559,6 +559,36 @@ pub async fn list_reconciliation_runs(
     Ok(rows)
 }
 
+/// Persistent per-guild watermark key in `scheduled_job_runs` tracking the last time a Givebutter
+/// pagination-truncation Discord alert card was actually delivered to `#mod-log`.
+pub const JOB_DONATION_TRUNCATION_ALERT: &str = "donation_truncation_alert";
+
+/// Record that a Givebutter pagination-truncation Discord alert card was delivered to `#mod-log`
+/// for `guild_id`. Stored separately from `donation_reconciliation_runs` so suppressed hourly runs
+/// do not reset the 24-hour reminder window.
+pub async fn record_truncation_alert_sent(pool: &PgPool, guild_id: u64) -> DonationResult<()> {
+    crate::db::jobs::record_run(pool, guild_id, JOB_DONATION_TRUNCATION_ALERT).await?;
+    Ok(())
+}
+
+/// Returns `true` if a Givebutter pagination-truncation Discord alert card was delivered for
+/// `guild_id` within the last `within_hours` hours.
+pub async fn has_recent_truncation_alert(
+    pool: &PgPool,
+    guild_id: u64,
+    within_hours: i64,
+) -> DonationResult<bool> {
+    if within_hours <= 0 {
+        return Ok(false);
+    }
+    let Some(last_sent) =
+        crate::db::jobs::get_last_run(pool, guild_id, JOB_DONATION_TRUNCATION_ALERT).await?
+    else {
+        return Ok(false);
+    };
+    Ok(chrono::Utc::now().signed_duration_since(last_sent) < chrono::Duration::hours(within_hours))
+}
+
 pub async fn get_overview_stats(
     pool: &PgPool,
     guild_id: u64,
