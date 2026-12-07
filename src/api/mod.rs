@@ -9,7 +9,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use axum_extra::extract::cookie::Key;
 use serde::Serialize;
@@ -273,6 +273,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/overview", get(routes::get_overview))
         .route("/guild/metadata", get(routes::get_guild_metadata))
         // Roles, Priority Hierarchy & Channel Permissions Matrix
+        .route("/roles", post(routes::create_role))
+        .route(
+            "/roles/{role_id}",
+            patch(routes::update_role).delete(routes::delete_role),
+        )
+        .route("/roles/{role_id}/clone", post(routes::clone_role))
         .route("/roles/matrix", get(routes::get_roles_matrix))
         .route("/roles/members", get(routes::search_roles_members))
         .route(
@@ -806,6 +812,26 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/admin/member-profiles/{user_id}",
             get(routes::get_admin_member_profile_detail),
+        )
+        // Channels & Categories Studio (AdminAuth)
+        .route("/channels/studio", get(routes::get_channels_studio))
+        .route("/channels", post(routes::create_channel_api))
+        .route(
+            "/channels/positions",
+            put(routes::update_channel_positions_api),
+        )
+        .route("/channels/bulk", post(routes::bulk_update_channels_api))
+        .route(
+            "/channels/{channel_id}",
+            patch(routes::update_channel_api).delete(routes::delete_channel_api),
+        )
+        .route(
+            "/channels/{channel_id}/sync-permissions",
+            post(routes::sync_channel_permissions_api),
+        )
+        .route(
+            "/channels/{channel_id}/clone",
+            post(routes::clone_channel_api),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
