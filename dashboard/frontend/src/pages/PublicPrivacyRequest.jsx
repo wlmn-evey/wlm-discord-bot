@@ -88,21 +88,22 @@ export default function PublicPrivacyRequest() {
       <div className="max-w-3xl mx-auto space-y-6 wlm-page-enter">
         <MemberPortalHeader activePortal="request" selectedGuildId={selectedGuildId} />
 
-        <div className="wlm-surface p-6 sm:p-8 space-y-6">
-          <div className="flex items-start gap-4">
-            <div className="p-3 rounded-xl bg-accent-soft border border-accent-border text-accent-ink shrink-0">
-              <ShieldCheckIcon className="h-7 w-7" aria-hidden="true" />
-            </div>
-            <div>
-              <h1 className="font-display text-2xl font-bold text-ink">
-                {schema?.title || 'Submit a Data Rights Request'}
-              </h1>
-              <p className="text-sm text-ink-secondary mt-1">
-                {schema?.intro ||
-                  'Use this form to ask for a copy of your data, request deletion, or update how we use your data, with no login required.'}
-              </p>
-            </div>
-          </div>
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <header className="wlm-band-sage px-6 py-7 sm:px-8 sm:py-8 space-y-2">
+            <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-sage-accent flex items-center gap-1.5">
+              <ShieldCheckIcon className="h-4 w-4" aria-hidden="true" />
+              WLMN / DATA RIGHTS
+            </p>
+            <h1 className="font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight text-band-sage-ink">
+              {schema?.title || 'Submit a Data Rights Request'}
+            </h1>
+            <p className="text-sm text-band-sage-muted max-w-2xl leading-relaxed">
+              {schema?.intro ||
+                'Use this form to ask for a copy of your data, request deletion, or update how we use your data, with no login required.'}
+            </p>
+          </header>
+
+          <div className="bg-card p-6 sm:p-8 space-y-6">
 
           {loading && (
             <div className="py-10 text-center text-ink-muted text-sm">Loading request options...</div>
@@ -260,6 +261,7 @@ export default function PublicPrivacyRequest() {
               </form>
             )
           )}
+          </div>
         </div>
       </div>
     </div>

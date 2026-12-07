@@ -360,35 +360,40 @@ export default function MemberPrivacySettings() {
           onSelectGuild={handleSelectGuild}
         />
 
-        <div className="wlm-surface p-6 sm:p-8 space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5">
-              <div className="p-3 rounded-xl bg-accent-soft border border-accent-border text-accent-ink">
-                <ShieldCheckIcon className="h-7 w-7" aria-hidden="true" />
-              </div>
-              <div>
-                <h1 className="font-display text-2xl font-bold text-ink">Your Privacy Settings</h1>
-                <p className="text-sm text-ink-muted">
-                  Manage feature opt-outs, consents, data exports, and personal data deletion.
-                </p>
-              </div>
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <header className="wlm-band-sage px-6 py-7 sm:px-8 sm:py-8 flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-2 max-w-xl">
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-sage-accent flex items-center gap-1.5">
+                <ShieldCheckIcon className="h-4 w-4" aria-hidden="true" />
+                WLMN / PRIVACY CONTROLS
+              </p>
+              <h1 className="font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight text-band-sage-ink">
+                Your Privacy Settings
+              </h1>
+              <p className="text-sm text-band-sage-muted leading-relaxed">
+                Manage feature opt-outs, consents, data exports, and personal data deletion.
+              </p>
             </div>
             {member && (
-              <div className="flex items-center gap-3">
-                <span className="text-sm text-ink-secondary">
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="text-xs text-band-sage-muted">
                   Signed in as{' '}
-                  <strong className="text-ink">{member.display_name || member.username}</strong>
+                  <strong className="text-band-sage-ink">
+                    {member.display_name || member.username}
+                  </strong>
                 </span>
                 <button
                   type="button"
                   onClick={handleSignOut}
-                  className="wlm-pressable rounded-lg bg-inset hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink transition-colors"
+                  className="wlm-pressable rounded-lg bg-band-sage-surface hover:opacity-90 border border-band-sage-line px-3 py-1.5 text-xs font-semibold text-band-sage-ink transition-opacity"
                 >
                   Sign Out
                 </button>
               </div>
             )}
-          </div>
+          </header>
+
+          <div className="bg-card p-6 sm:p-8 space-y-6">
 
           {authErrorParam && !member && (
             <div
@@ -798,6 +803,7 @@ export default function MemberPrivacySettings() {
               </div>
             )
           )}
+          </div>
         </div>
       </div>
 

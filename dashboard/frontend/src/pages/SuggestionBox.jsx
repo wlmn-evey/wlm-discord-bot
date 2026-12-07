@@ -13,7 +13,9 @@ import { useDossier } from '../context/DossierContext';
 import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import TimeDisplay from '../components/TimeDisplay';
+import { formatNumber } from '../utils/format';
 import { SUGGESTION_CATEGORIES, categoryLabel } from '../components/suggestions/constants';
 import { handleRovingKeyDown } from '../utils/a11y';
 import {
@@ -308,56 +310,124 @@ export default function SuggestionBox({ user }) {
   const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
 
+  const ribbonMetrics = useMemo(
+    () => [
+      {
+        id: 'pending',
+        label: 'Pending',
+        value: formatNumber(counts?.pending ?? 0),
+        tone: (counts?.pending ?? 0) > 0 ? 'warning' : 'success',
+      },
+      {
+        id: 'open',
+        label: 'Open',
+        value: formatNumber(counts?.open ?? 0),
+        tone: 'accent',
+      },
+      {
+        id: 'planned',
+        label: 'Planned',
+        value: formatNumber(counts?.planned ?? 0),
+        tone: 'neutral',
+      },
+      {
+        id: 'implemented',
+        label: 'Shipped',
+        value: formatNumber(counts?.implemented ?? 0),
+        tone: 'success',
+      },
+    ],
+    [counts?.pending, counts?.open, counts?.planned, counts?.implemented]
+  );
+
   return (
     <PageGuideLayout
       pageKey="suggestions"
-      title="Suggestion Box"
-      subtitle="Review community ideas, track votes, update public status badges, and manage your Discord Suggestion Box."
-      actions={
-        <button
-          type="button"
-          disabled={refreshing}
-          onClick={refreshAll}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 disabled:opacity-50"
-        >
-          <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      }
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Suggestion Box"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={refreshAll}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+              {guideButton}
+            </div>
+          }
+        />
+      )}
     >
-      <div className="space-y-6">
-        {/* KPI Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-          {[
-            { label: 'Pending Review', value: counts?.pending ?? 0, accent: 'text-amber-300', filter: 'pending' },
-            { label: 'Open', value: counts?.open ?? 0, accent: 'text-sky-300', filter: 'open' },
-            { label: 'Under Review', value: counts?.under_review ?? 0, accent: 'text-yellow-300', filter: 'under_review' },
-            { label: 'Planned', value: counts?.planned ?? 0, accent: 'text-indigo-300', filter: 'planned' },
-            { label: 'Implemented', value: counts?.implemented ?? 0, accent: 'text-emerald-300', filter: 'implemented' },
-          ].map((kpi) => (
-            <button
-              key={kpi.label}
-              type="button"
-              onClick={() => {
-                if (kpi.filter === 'pending' && canModerate) {
-                  setTab('pending');
-                } else {
-                  setTab('all');
-                  setStatusFilter(kpi.filter);
-                  setOffset(0);
-                }
-              }}
-              className="text-left rounded-xl bg-gray-800/70 hover:bg-gray-800 border border-gray-700/80 p-4 transition"
-            >
-              <p className="text-xs text-gray-400">{kpi.label}</p>
-              <p className={`text-2xl font-bold mt-1 ${kpi.accent}`}>{kpi.value}</p>
-            </button>
-          ))}
+      <div className="space-y-5">
+        {/* Dispatch Header + 5-Zone Hairline Telemetry */}
+        <div className="wlm-ledger rounded-xl overflow-hidden">
+          <section className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-line bg-card">
+            <div className="xl:col-span-4 p-5 sm:p-6 space-y-1.5">
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
+                STAFF OPERATIONS / COMMUNITY IDEAS
+              </p>
+              <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink">
+                Suggestion Box
+              </h1>
+              <p className="text-sm text-ink-secondary leading-relaxed">
+                Review community ideas, track votes, update public status badges, and manage your Discord Suggestion Box.
+              </p>
+            </div>
+
+            <div className="xl:col-span-8 grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+              {[
+                { label: 'Pending Review', value: counts?.pending ?? 0, accent: 'text-ochre-ink', filter: 'pending' },
+                { label: 'Open', value: counts?.open ?? 0, accent: 'text-sky-ink', filter: 'open' },
+                { label: 'Under Review', value: counts?.under_review ?? 0, accent: 'text-ochre-ink', filter: 'under_review' },
+                { label: 'Planned', value: counts?.planned ?? 0, accent: 'text-accent-ink', filter: 'planned' },
+                { label: 'Implemented', value: counts?.implemented ?? 0, accent: 'text-sage-ink', filter: 'implemented' },
+              ].map((kpi) => {
+                const active =
+                  (kpi.filter === 'pending' && tab === 'pending') ||
+                  (tab === 'all' && statusFilter === kpi.filter);
+                return (
+                  <button
+                    key={kpi.label}
+                    type="button"
+                    onClick={() => {
+                      if (kpi.filter === 'pending' && canModerate) {
+                        setTab('pending');
+                      } else {
+                        setTab('all');
+                        setStatusFilter(kpi.filter);
+                        setOffset(0);
+                      }
+                    }}
+                    className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                      active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
+                    }`}
+                  >
+                    <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                      {kpi.label}
+                    </span>
+                    <span className={`font-mono text-2xl font-bold tabular-nums ${kpi.accent}`}>
+                      {formatNumber(kpi.value)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
         </div>
 
-        {/* Tab Bar */}
+        {/* Hairline Tab Bar */}
         <div
-          className="flex flex-wrap gap-2 border-b border-gray-800 pb-3"
+          className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
           role="tablist"
           aria-label="Suggestion Box views"
         >
@@ -385,23 +455,30 @@ export default function SuggestionBox({ user }) {
                   )
                 }
                 onClick={() => setTab(t.id)}
-                className={`px-4 py-2 rounded-lg text-sm font-medium transition inline-flex items-center gap-2 ${
+                className={`px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors inline-flex items-center gap-2 ${
                   selected
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                    ? 'border-accent text-accent-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
                 }`}
               >
                 {t.id === 'pending' && (
                   <>
-                    Pending Review
+                    <span>Pending Review</span>
                     {(counts?.pending ?? 0) > 0 && (
-                      <span className="px-2 py-0.5 text-xs rounded-full bg-amber-500/25 text-amber-200 border border-amber-400/40">
-                        {counts.pending}
+                      <span className="font-mono px-1.5 py-0.5 text-[11px] rounded bg-ochre-bg text-ochre-ink border border-ochre-border tabular-nums">
+                        {formatNumber(counts.pending)}
                       </span>
                     )}
                   </>
                 )}
-                {t.id === 'all' && `All Suggestions (${counts?.total ?? 0})`}
+                {t.id === 'all' && (
+                  <>
+                    <span>All Suggestions</span>
+                    <span className="font-mono px-1.5 py-0.5 text-[11px] rounded bg-inset text-ink-muted tabular-nums">
+                      {formatNumber(counts?.total ?? 0)}
+                    </span>
+                  </>
+                )}
                 {t.id === 'settings' && 'Settings & Panel'}
               </button>
             );
@@ -414,12 +491,12 @@ export default function SuggestionBox({ user }) {
             id={`${tabPrefix}-panel-pending`}
             role="tabpanel"
             aria-labelledby={`${tabPrefix}-tab-pending`}
-            className="space-y-3"
+            className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line"
           >
             {pendingItems.length === 0 ? (
-              <div className="rounded-xl bg-gray-800/50 border border-gray-700/80 p-8 text-center">
-                <p className="text-sm text-gray-300 font-medium">No suggestions awaiting approval!</p>
-                <p className="text-xs text-gray-400 mt-1">
+              <div className="bg-card p-8 text-center">
+                <p className="text-sm text-ink font-semibold">No suggestions awaiting approval!</p>
+                <p className="text-xs text-ink-muted mt-1">
                   New member submissions will appear here (and in your configured staff alert channel).
                 </p>
               </div>
@@ -432,33 +509,35 @@ export default function SuggestionBox({ user }) {
                 return (
                   <div
                     key={item.id}
-                    className="rounded-xl bg-gray-800/60 border border-amber-500/30 p-5 space-y-3"
+                    className="bg-card px-5 py-4 space-y-3 hover:bg-hover/50 transition-colors"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-mono text-gray-400">#{item.id}</span>
+                          <span className="text-xs font-mono text-ink-muted tabular-nums">
+                            #{item.id}
+                          </span>
                           <SuggestionStatusBadge status={item.status} />
-                          <span className="text-xs px-2 py-0.5 rounded-full bg-gray-900 border border-gray-700 text-gray-300">
+                          <span className="text-xs px-2 py-0.5 rounded-md bg-inset border border-line text-ink-secondary">
                             {categoryLabel(item.category)}
                           </span>
-                          <span className="text-xs text-gray-400">
+                          <span className="text-xs text-ink-muted">
                             {item.show_author_name ? 'Public name shown' : 'Anonymous publicly'}
                           </span>
                         </div>
-                        <h3 className="text-base font-semibold text-white">{item.title}</h3>
-                        <p className="text-xs text-gray-400">
+                        <h3 className="text-base font-semibold text-ink">{item.title}</h3>
+                        <p className="text-xs text-ink-muted">
                           Submitted by{' '}
                           {canModerate ? (
                             <button
                               type="button"
                               onClick={() => openDossier(item.author_id, item.author_name)}
-                              className="text-indigo-300 hover:underline font-medium"
+                              className="text-accent-ink hover:underline font-semibold"
                             >
                               {item.author_name}
                             </button>
                           ) : (
-                            <span className="text-gray-200 font-medium">{item.author_name}</span>
+                            <span className="text-ink font-medium">{item.author_name}</span>
                           )}{' '}
                           · <TimeDisplay value={item.created_at} />
                         </p>
@@ -468,7 +547,7 @@ export default function SuggestionBox({ user }) {
                         <button
                           type="button"
                           onClick={() => openDetail(item.id)}
-                          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-gray-100"
+                          className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line"
                         >
                           Inspect
                         </button>
@@ -478,23 +557,23 @@ export default function SuggestionBox({ user }) {
                               type="button"
                               disabled={busy}
                               onClick={() => handleModerate(item, true)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                              className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill text-on-accent disabled:opacity-50"
                             >
-                              <CheckCircleIcon className="h-4 w-4" /> Approve
+                              <CheckCircleIcon className="h-4 w-4" aria-hidden="true" /> Approve
                             </button>
                             <button
                               type="button"
                               disabled={busy}
                               onClick={() => setRejectTarget(item)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50"
+                              className="wlm-pressable inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-clay-fill text-on-accent disabled:opacity-50"
                             >
-                              <XCircleIcon className="h-4 w-4" /> Reject
+                              <XCircleIcon className="h-4 w-4" aria-hidden="true" /> Reject
                             </button>
                           </>
                         )}
                       </div>
                     </div>
-                    <p className="text-sm text-gray-200 whitespace-pre-wrap line-clamp-4">
+                    <p className="text-sm text-ink-secondary whitespace-pre-wrap line-clamp-4">
                       {item.body}
                     </p>
                   </div>
@@ -502,17 +581,17 @@ export default function SuggestionBox({ user }) {
               })
             )}
             {(pendingOffset > 0 || pendingTotal > PENDING_PAGE_SIZE) && (
-              <div className="flex items-center justify-between pt-2">
-                <span className="text-xs text-gray-400">
+              <div className="bg-inset/35 px-5 py-3 flex items-center justify-between text-xs text-ink-muted">
+                <span className="font-mono tabular-nums">
                   Page {Math.floor(pendingOffset / PENDING_PAGE_SIZE) + 1} of{' '}
-                  {Math.max(1, Math.ceil(pendingTotal / PENDING_PAGE_SIZE))} ({pendingTotal} pending)
+                  {Math.max(1, Math.ceil(pendingTotal / PENDING_PAGE_SIZE))} ({formatNumber(pendingTotal)} pending)
                 </span>
                 <div className="flex gap-2">
                   <button
                     type="button"
                     disabled={pendingOffset === 0}
                     onClick={() => setPendingOffset(Math.max(0, pendingOffset - PENDING_PAGE_SIZE))}
-                    className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
+                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-40"
                   >
                     Previous
                   </button>
@@ -520,7 +599,7 @@ export default function SuggestionBox({ user }) {
                     type="button"
                     disabled={pendingOffset + PENDING_PAGE_SIZE >= pendingTotal}
                     onClick={() => setPendingOffset(pendingOffset + PENDING_PAGE_SIZE)}
-                    className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
+                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-40"
                   >
                     Next
                   </button>
@@ -536,12 +615,15 @@ export default function SuggestionBox({ user }) {
             id={`${tabPrefix}-panel-all`}
             role="tabpanel"
             aria-labelledby={`${tabPrefix}-tab-all`}
-            className="space-y-4"
+            className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line"
           >
             {/* Filters */}
-            <div className="flex flex-wrap items-center gap-3 bg-gray-800/50 border border-gray-700/80 rounded-xl p-4">
+            <div className="flex flex-wrap items-center gap-3 bg-inset/40 px-4 sm:px-5 py-3.5">
               <div className="relative flex-1 min-w-[200px]">
-                <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                <MagnifyingGlassIcon
+                  className="h-4 w-4 text-ink-muted absolute left-3 top-1/2 -translate-y-1/2"
+                  aria-hidden="true"
+                />
                 <input
                   type="text"
                   aria-label="Search suggestions"
@@ -550,8 +632,8 @@ export default function SuggestionBox({ user }) {
                     setSearchText(e.target.value);
                     setOffset(0);
                   }}
-                  placeholder="Search title, body, or #ID…"
-                  className="w-full rounded-lg bg-gray-900 border border-gray-700 pl-9 pr-3 py-2 text-sm text-white placeholder-gray-500 focus-visible:ring-2 focus-visible:ring-accent"
+                  placeholder="Search title, body, or #ID..."
+                  className="w-full rounded-lg bg-card border border-line pl-9 pr-3 py-2 text-sm text-ink placeholder:text-ink-muted focus-visible:ring-2 focus-visible:ring-accent"
                 />
               </div>
 
@@ -562,7 +644,7 @@ export default function SuggestionBox({ user }) {
                   setStatusFilter(e.target.value);
                   setOffset(0);
                 }}
-                className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+                className="rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink"
               >
                 {STATUS_FILTER_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -578,7 +660,7 @@ export default function SuggestionBox({ user }) {
                   setCategoryFilter(e.target.value);
                   setOffset(0);
                 }}
-                className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+                className="rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink"
               >
                 <option value="">All Categories</option>
                 {SUGGESTION_CATEGORIES.map((c) => (
@@ -595,7 +677,7 @@ export default function SuggestionBox({ user }) {
                   setSortBy(e.target.value);
                   setOffset(0);
                 }}
-                className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-sm text-white"
+                className="rounded-lg bg-card border border-line px-3 py-2 text-sm text-ink"
               >
                 <option value="top">Top Voted</option>
                 <option value="newest">Newest First</option>
@@ -605,47 +687,49 @@ export default function SuggestionBox({ user }) {
 
             {/* Table / List */}
             {!listData ? (
-              <p className="text-sm text-gray-400 py-6">Loading suggestions…</p>
+              <p className="bg-card text-sm text-ink-muted p-6">Loading suggestions...</p>
             ) : (listData.suggestions || []).length === 0 ? (
-              <div className="rounded-xl bg-gray-800/50 border border-gray-700/80 p-8 text-center">
-                <p className="text-sm text-gray-300">No suggestions match your filters.</p>
+              <div className="bg-card p-8 text-center">
+                <p className="text-sm text-ink-muted">No suggestions match your filters.</p>
               </div>
             ) : (
-              <div className="space-y-3">
+              <div className="divide-y divide-line bg-card">
                 {listData.suggestions.map((item) => (
                   <div
                     key={item.id}
-                    className="rounded-xl bg-gray-800/60 hover:bg-gray-800 border border-gray-700/80 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition"
+                    className="px-4 sm:px-5 py-4 hover:bg-hover/60 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors"
                   >
                     <div className="min-w-0 space-y-1 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-xs font-mono text-gray-400">#{item.id}</span>
+                        <span className="text-xs font-mono text-ink-muted tabular-nums">
+                          #{item.id}
+                        </span>
                         <SuggestionStatusBadge status={item.status} />
-                        <span className="text-xs px-2 py-0.5 rounded-full bg-gray-900 border border-gray-700 text-gray-300">
+                        <span className="text-xs px-2 py-0.5 rounded-md bg-inset border border-line text-ink-secondary">
                           {categoryLabel(item.category)}
                         </span>
                       </div>
                       <button
                         type="button"
                         onClick={() => openDetail(item.id)}
-                        className="text-left text-base font-semibold text-white hover:text-indigo-300 transition block truncate max-w-full"
+                        className="text-left text-base font-semibold text-ink hover:text-accent-ink transition-colors block truncate max-w-full"
                       >
                         {item.title}
                       </button>
-                      <p className="text-xs text-gray-400 line-clamp-2">{item.body}</p>
-                      <div className="flex flex-wrap items-center gap-3 text-xs text-gray-400 pt-1">
+                      <p className="text-xs text-ink-secondary line-clamp-2">{item.body}</p>
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-ink-muted pt-1">
                         <span>
                           By{' '}
                           {canModerate ? (
                             <button
                               type="button"
                               onClick={() => openDossier(item.author_id, item.author_name)}
-                              className="text-indigo-300 hover:underline font-medium"
+                              className="text-accent-ink hover:underline font-semibold"
                             >
                               {item.author_name}
                             </button>
                           ) : (
-                            <span className="text-gray-200 font-medium">{item.author_name}</span>
+                            <span className="text-ink font-medium">{item.author_name}</span>
                           )}
                           {!item.show_author_name && ' (anon publicly)'}
                         </span>
@@ -654,51 +738,53 @@ export default function SuggestionBox({ user }) {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-4 shrink-0">
-                      <div className="flex items-center gap-3 text-xs bg-gray-900/70 border border-gray-700 rounded-lg px-3 py-2">
-                        <span className="inline-flex items-center gap-1 text-emerald-300 font-semibold">
-                          <HandThumbUpIcon className="h-3.5 w-3.5" /> {item.upvotes}
+                    <div className="flex items-center gap-3 shrink-0">
+                      <div className="flex items-center gap-3 font-mono text-xs bg-inset border border-line rounded-lg px-3 py-1.5 tabular-nums">
+                        <span className="inline-flex items-center gap-1 text-sage-ink font-semibold">
+                          <HandThumbUpIcon className="h-3.5 w-3.5" aria-hidden="true" />{' '}
+                          {item.upvotes}
                         </span>
-                        <span className="inline-flex items-center gap-1 text-rose-300 font-semibold">
-                          <HandThumbDownIcon className="h-3.5 w-3.5" /> {item.downvotes}
+                        <span className="inline-flex items-center gap-1 text-clay-ink font-semibold">
+                          <HandThumbDownIcon className="h-3.5 w-3.5" aria-hidden="true" />{' '}
+                          {item.downvotes}
                         </span>
                       </div>
                       <button
                         type="button"
                         onClick={() => openDetail(item.id)}
-                        className="px-3 py-2 rounded-lg text-xs font-medium bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-200 border border-indigo-500/40"
+                        className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent"
                       >
                         {canModerate ? 'Manage' : 'View'}
                       </button>
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
 
-                {totalPages > 1 && (
-                  <div className="flex items-center justify-between pt-2">
-                    <span className="text-xs text-gray-400">
-                      Page {currentPage} of {totalPages} ({totalItems} total)
-                    </span>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        disabled={offset === 0}
-                        onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
-                        className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
-                      >
-                        Previous
-                      </button>
-                      <button
-                        type="button"
-                        disabled={offset + PAGE_SIZE >= totalItems}
-                        onClick={() => setOffset(offset + PAGE_SIZE)}
-                        className="px-3 py-1.5 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 text-gray-200 disabled:opacity-40"
-                      >
-                        Next
-                      </button>
-                    </div>
-                  </div>
-                )}
+            {totalPages > 1 && (
+              <div className="bg-inset/35 px-4 sm:px-5 py-3 flex items-center justify-between text-xs text-ink-muted">
+                <span className="font-mono tabular-nums">
+                  Page {currentPage} of {totalPages} ({formatNumber(totalItems)} total)
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={offset === 0}
+                    onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={offset + PAGE_SIZE >= totalItems}
+                    onClick={() => setOffset(offset + PAGE_SIZE)}
+                    className="wlm-pressable px-3 py-1.5 rounded-lg text-xs font-semibold bg-card hover:bg-hover text-ink border border-line disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
               </div>
             )}
           </div>

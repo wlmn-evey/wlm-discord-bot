@@ -332,35 +332,40 @@ export default function MemberProfile() {
           onSelectGuild={handleSelectGuild}
         />
 
-        <div className="wlm-surface p-6 sm:p-8 space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5">
-              <div className="p-3 rounded-xl bg-accent-soft border border-accent-border text-accent-ink">
-                <IdentificationIcon className="h-7 w-7" aria-hidden="true" />
-              </div>
-              <div>
-                <h1 className="font-display text-2xl font-bold text-ink">My Community Profile</h1>
-                <p className="text-sm text-ink-muted">
-                  Customize how you want to be known and optionally add your birthday (month &amp; day
-                  only).
-                </p>
-              </div>
+        <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+          <header className="wlm-band-lagoon px-6 py-7 sm:px-8 sm:py-8 flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-2 max-w-xl">
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-band-lagoon-accent flex items-center gap-1.5">
+                <IdentificationIcon className="h-4 w-4" aria-hidden="true" />
+                WLMN / COMMUNITY PROFILE
+              </p>
+              <h1 className="font-atlas text-2xl sm:text-3xl font-extrabold tracking-tight text-band-lagoon-ink">
+                My Community Profile
+              </h1>
+              <p className="text-sm text-band-lagoon-muted leading-relaxed">
+                Customize how you want to be known and optionally add your birthday (month &amp; day only).
+              </p>
             </div>
             {member && (
-              <div className="flex items-center gap-3">
-                <span className="text-sm text-ink-secondary">
-                  Signed in as <strong className="text-ink">{member.display_name || member.username}</strong>
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="text-xs text-band-lagoon-muted">
+                  Signed in as{' '}
+                  <strong className="text-band-lagoon-ink">
+                    {member.display_name || member.username}
+                  </strong>
                 </span>
                 <button
                   type="button"
                   onClick={handleSignOut}
-                  className="wlm-pressable rounded-lg bg-inset hover:bg-hover border border-line px-3 py-1.5 text-xs font-semibold text-ink transition-colors"
+                  className="wlm-pressable rounded-lg bg-band-lagoon-surface hover:opacity-90 border border-band-lagoon-line px-3 py-1.5 text-xs font-semibold text-band-lagoon-ink transition-opacity"
                 >
                   Sign Out
                 </button>
               </div>
             )}
-          </div>
+          </header>
+
+          <div className="bg-card p-6 sm:p-8 space-y-6">
 
           {authErrorParam && !member && (
             <div
@@ -630,6 +635,7 @@ export default function MemberProfile() {
               </div>
             </form>
           )}
+          </div>
         </div>
       </div>
 
