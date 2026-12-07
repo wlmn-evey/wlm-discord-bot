@@ -316,6 +316,28 @@ export const PAGE_GUIDES = {
       { cmd: '/privacy consent | revoke-consent', desc: 'Lets members manage optional feature consents' },
     ],
   },
+  auditLog: {
+    title: 'How the Unified Admin Audit Log Works',
+    tagline:
+      'Review an append-only accountability ledger of administrative actions across server settings, roles, XP, privacy, donations, moderation, automod, onboarding, announcements, community, security, and bot owner controls.',
+    whatYouCanDo: [
+      'Filter events by category, exact action, source (Dashboard, Discord, System, or API), actor or target Discord user ID, keyword search, and UTC date range.',
+      'Click any row or its Details button to open the full event inspector with actor and target identity cards, sanitized structured metadata, and one-click filter pivots.',
+      'Click any resolved member name to jump straight into their Staff Dossier without losing your current filters.',
+      'Export the currently filtered audit trail as a formula-safe CSV spreadsheet (up to 5,000 rows per download) for reviews and compliance checks.',
+    ],
+    safetyNotes: [
+      'Audit log rows are append-only in PostgreSQL and cannot be edited or deleted by staff. Retention cleanup keeps at least 365 days of history.',
+      'Sensitive secrets, tokens, plaintext emails, and private staff note bodies are never recorded in this ledger.',
+      'This view is strictly limited to server administrators. Platform-global Bot Owner events only appear when a Bot Owner enables Include Global Owner Events.',
+      'Exporting a CSV is itself recorded in the Security category as security.audit_log_exported.',
+    ],
+    discordCommands: [
+      { cmd: '/modlogs', desc: 'Browse moderation cases directly inside Discord' },
+      { cmd: '/dossier @member', desc: 'Open a member profile and moderation history in Discord' },
+      { cmd: '/xp ledger @member', desc: 'Inspect a member XP ledger right inside Discord (Admins)' },
+    ],
+  },
   configuration: {
     title: 'Guided Setup Configurator',
     tagline: 'Configure WLMNOP per server — customize the bot nickname, roles, channels, and modules with live Discord previews.',

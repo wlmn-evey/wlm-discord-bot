@@ -239,6 +239,7 @@ export async function apiFetch(path, options = {}) {
 
 /**
  * Download a binary/CSV file over authenticated fetch without navigating away from the SPA.
+ * Pass `returnMeta: true` to receive `{ filename, headers, truncated }` instead of just `filename`.
  */
 export async function apiDownload(path, options = {}) {
   const {
@@ -249,6 +250,7 @@ export async function apiDownload(path, options = {}) {
     guildId,
     skipGuildScope = false,
     signal,
+    returnMeta = false,
   } = options;
 
   const { resolvedPath, headerGuildId } = resolveApiPath(path, { guildId, skipGuildScope });
@@ -275,6 +277,8 @@ export async function apiDownload(path, options = {}) {
   const disposition = response.headers.get('Content-Disposition') || '';
   const match = disposition.match(/filename="?([^";\n]+)"?/i);
   const filename = match?.[1] || filenameFallback;
+  const truncated =
+    (response.headers?.get?.('X-WLM-Truncated') || '').trim().toLowerCase() === 'true';
 
   const blob = await response.blob();
   const objectUrl = URL.createObjectURL(blob);
@@ -285,5 +289,13 @@ export async function apiDownload(path, options = {}) {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+
+  if (returnMeta) {
+    return {
+      filename,
+      headers: response.headers,
+      truncated,
+    };
+  }
   return filename;
 }
