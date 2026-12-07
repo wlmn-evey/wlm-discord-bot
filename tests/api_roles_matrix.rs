@@ -472,6 +472,19 @@ fn make_test_role(
         is_position_tied: false,
         viewable_channels_count: 0,
         writable_channels_count: 0,
+        permission_count: perms.bits().count_ones() as usize,
+        permission_groups: vec![],
+        dangerous_perms: vec![],
+        channel_overwrite_count: 0,
+        bot_usages: vec![],
+        managed_source: None,
+        editable_by_bot: false,
+        editable_by_actor: false,
+        edit_blocked_reason: None,
+        deletable: false,
+        delete_blocked_reason: None,
+        cloneable: false,
+        clone_blocked_reason: None,
     }
 }
 

@@ -15,12 +15,17 @@ use crate::api::routes::roles_audit::{
     AuditContext, PermissionConflictDto, RoleComboDto, audit_roles_and_permissions,
     summarize_member_role_combos,
 };
+use crate::api::routes::roles_studio::{
+    MAX_DISCORD_GUILD_ROLES, RoleBotUsageDto, RolePermGroupSummaryDto, classify_managed_source,
+    collect_guild_role_usage_snapshot, evaluate_actor_role_access, extract_dangerous_perms,
+    summarize_permission_groups,
+};
 use crate::bot::moderation::role_order::{
     RoleOrderInfo, analyze_role_order_capacity, compute_recommended_manageable_order,
 };
 use crate::bot::tomato_game::{GuildRoleRankInfo, compute_target_splatted_role_position};
 use crate::db;
-use crate::serde_snowflake::{from_db_id, parse_snowflake};
+use crate::serde_snowflake::parse_snowflake;
 use crate::state::AppState;
 
 /// Guild-level permissions that are invalid in per-channel permission overwrites.
@@ -224,6 +229,19 @@ pub struct MatrixRoleDto {
     pub is_position_tied: bool,
     pub viewable_channels_count: usize,
     pub writable_channels_count: usize,
+    pub permission_count: usize,
+    pub permission_groups: Vec<RolePermGroupSummaryDto>,
+    pub dangerous_perms: Vec<String>,
+    pub channel_overwrite_count: usize,
+    pub bot_usages: Vec<RoleBotUsageDto>,
+    pub managed_source: Option<String>,
+    pub editable_by_bot: bool,
+    pub editable_by_actor: bool,
+    pub edit_blocked_reason: Option<String>,
+    pub deletable: bool,
+    pub delete_blocked_reason: Option<String>,
+    pub cloneable: bool,
+    pub clone_blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,6 +271,13 @@ pub struct RoleMatrixResponse {
     pub bot_can_manage_channels: bool,
     pub actor_can_edit: bool,
     pub actor_top_position: Option<i16>,
+    pub actor_can_manage_roles: bool,
+    pub actor_is_discord_admin: bool,
+    pub actor_is_guild_owner: bool,
+    pub actor_effective_permissions: String,
+    pub bot_effective_permissions: String,
+    pub grantable_permissions: String,
+    pub role_limit_max: usize,
     pub splatted_role_id: Option<String>,
     pub recommended_splatted_position: Option<i16>,
     pub has_tied_positions: bool,
@@ -404,7 +429,7 @@ fn audit_actor_uid(actor: &StaffSession) -> u64 {
     actor.user_id.parse::<u64>().unwrap_or(0)
 }
 
-fn compute_live_member_channel_permissions(
+pub(super) fn compute_live_member_channel_permissions(
     guild_owner_id: UserId,
     everyone_role_id: RoleId,
     everyone_perms: Permissions,
@@ -477,50 +502,33 @@ pub async fn get_roles_matrix(
 
     let gcfg = state.guild_config(gid).await;
     let splatted_role_id_u64 = gcfg.tomato_splatted_role_id;
-    let fallback_supporter = gcfg
-        .is_primary
-        .then_some(state.config.supporter_role_id)
-        .flatten();
-    let supporter_role_id_u64 = db::donations::get_settings(
-        &state.pool,
-        gid,
-        &state.config.givebutter_donation_url,
-        fallback_supporter,
-    )
-    .await
-    .ok()
-    .and_then(|s| s.supporter_role_id)
-    .and_then(from_db_id)
-    .map(|nz| nz.get())
-    .or(fallback_supporter);
-
-    let level_rewards = db::levels::list_level_role_rewards(&state.pool, gid)
-        .await
-        .unwrap_or_default();
-    let mut reward_levels_by_role: HashMap<u64, Vec<i64>> = HashMap::new();
-    for reward in level_rewards {
-        if let Some(rid) = from_db_id(reward.role_id) {
-            reward_levels_by_role
-                .entry(rid.get())
-                .or_default()
-                .push(reward.level);
-        }
-    }
 
     let bot_uid = handle.cache.current_user().id;
     let is_local_bypass =
         staff.session_id.is_none() && state.config.local_unauthenticated_bypass_enabled();
     let actor_uid = parse_actor_uid(&staff);
-    let actor_is_bot_owner =
-        is_local_bypass || actor_uid.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
+    let actor_is_bot_owner = actor_uid.is_some_and(|uid| state.config.bot_owner_ids.contains(&uid));
 
-    // Fetch live roles and bot member from Discord REST API (falling back to cache on error)
-    // so recent role position drags or newly granted bot/Admin roles are never stale.
+    // Fetch live roles, bot member, actor member (when non-owner/non-bypass), and all 15
+    // bot-config role-usage sources concurrently so capability flags and badges are never stale.
     let guild_id = GuildId::new(gid);
-    let (live_roles_res, live_bot_member_res) = tokio::join!(
+    let (usage_snapshot, live_roles_res, live_bot_member_res, live_actor_member) = tokio::join!(
+        collect_guild_role_usage_snapshot(&state.pool, &gcfg, &state.config, gid),
         guild_id.roles(&handle.http),
         guild_id.member(&handle.http, bot_uid),
+        async {
+            if is_local_bypass || actor_is_bot_owner {
+                return None;
+            }
+            match actor_uid {
+                Some(uid) => guild_id.member(&handle.http, UserId::new(uid)).await.ok(),
+                None => None,
+            }
+        },
     );
+    let supporter_role_id_u64 = usage_snapshot.supporter_role_id;
+    let reward_levels_by_role = usage_snapshot.reward_levels_by_role;
+    let bot_usages_by_role = usage_snapshot.usages;
     let live_roles_map: Option<HashMap<RoleId, serenity::model::guild::Role>> = live_roles_res
         .ok()
         .map(|roles| roles.into_iter().map(|r| (r.id, r)).collect());
@@ -653,15 +661,38 @@ pub async fn get_roles_matrix(
     let bot_top_rank = bot_top.map(|(pos, rev, _)| (pos, rev));
     let bot_role_set: HashSet<RoleId> = bot_role_ids.iter().copied().collect();
 
-    let actor_unrestricted =
-        actor_is_bot_owner || actor_uid.is_some_and(|uid| UserId::new(uid) == guild_owner_id);
-    let actor_top_rank = if actor_unrestricted {
-        None
+    let actor_role_ids_effective: Option<Vec<RoleId>> = match &live_actor_member {
+        Some(am) => Some(am.roles.iter().copied().collect()),
+        None => actor_role_ids,
+    };
+    let actor_is_guild_owner = actor_uid.is_some_and(|uid| UserId::new(uid) == guild_owner_id);
+    let (actor_raw_perms, raw_actor_top_rank) = match actor_role_ids_effective.as_deref() {
+        Some(ids) => {
+            let mut perms = everyone_perms;
+            for rid in ids {
+                if let Some(r) = roles_map.get(rid) {
+                    perms |= r.permissions;
+                }
+            }
+            let top = top_rank_of(ids).map(|(pos, rev, _)| (pos, rev));
+            (Some(perms), top)
+        }
+        None => (None, None),
+    };
+    let actor_access = evaluate_actor_role_access(
+        is_local_bypass,
+        actor_is_bot_owner,
+        actor_is_guild_owner,
+        actor_raw_perms,
+        raw_actor_top_rank,
+    );
+    let actor_unrestricted = actor_access.actor_unrestricted;
+    let actor_top_rank = actor_access.actor_top_rank;
+    let actor_can_manage_roles = actor_can_edit && actor_access.actor_can_manage_roles;
+    let grantable_perms = if actor_can_manage_roles && bot_can_manage_roles {
+        actor_access.actor_effective_permissions & bot_perms
     } else {
-        actor_role_ids
-            .as_deref()
-            .and_then(top_rank_of)
-            .map(|(pos, rev, _)| (pos, rev))
+        Permissions::empty()
     };
 
     // Count cached members per role, pairwise overlaps (using u64 keys first to avoid O(M*R^2)
@@ -742,6 +773,7 @@ pub async fn get_roles_matrix(
 
     let mut viewable_counts: HashMap<RoleId, usize> = HashMap::new();
     let mut writable_counts: HashMap<RoleId, usize> = HashMap::new();
+    let mut channel_overwrite_counts: HashMap<RoleId, usize> = HashMap::new();
 
     let mut channels_out = Vec::with_capacity(sorted_channels.len());
     for ch in &sorted_channels {
@@ -775,6 +807,9 @@ pub async fn get_roles_matrix(
             match ow.kind {
                 PermissionOverwriteType::Role(rid) => {
                     role_overwrites.insert(rid, (ow.allow, ow.deny));
+                    if !(ow.allow.is_empty() && ow.deny.is_empty()) {
+                        *channel_overwrite_counts.entry(rid).or_insert(0) += 1;
+                    }
                 }
                 PermissionOverwriteType::Member(_) => {
                     member_overwrite_count += 1;
@@ -955,6 +990,58 @@ pub async fn get_roles_matrix(
             }
 
             let role_rank = (role.position, Reverse(rid));
+            let editable_by_bot =
+                bot_can_manage_roles && (is_everyone || bot_top_rank.is_some_and(|b| b > role_rank));
+            let editable_by_actor = actor_can_manage_roles
+                && (is_everyone
+                    || actor_unrestricted
+                    || actor_top_rank.is_some_and(|a| a > role_rank));
+            let edit_blocked_reason = if !actor_can_edit {
+                Some("Admin permissions required to edit roles.".to_string())
+            } else if !actor_access.actor_can_manage_roles {
+                Some("Your Discord account needs Manage Roles or Administrator in this server.".to_string())
+            } else if !bot_can_manage_roles {
+                Some("Grant Manage Roles to the bot in Discord first.".to_string())
+            } else if !is_everyone && bot_top_rank.is_none_or(|b| b <= role_rank) {
+                Some("At or above the bot's highest role.".to_string())
+            } else if !is_everyone && !actor_unrestricted && actor_top_rank.is_none_or(|a| a <= role_rank) {
+                Some("At or above your highest Discord role.".to_string())
+            } else {
+                None
+            };
+            let deletable = !is_everyone && !role.managed() && editable_by_bot && editable_by_actor;
+            let delete_blocked_reason = if is_everyone {
+                Some("@everyone cannot be deleted.".to_string())
+            } else if role.managed() {
+                Some("Managed integration or booster roles are controlled by Discord.".to_string())
+            } else {
+                edit_blocked_reason.clone()
+            };
+            let cloneable = !is_everyone
+                && actor_can_manage_roles
+                && bot_can_manage_roles
+                && bot_perms.contains(role.permissions)
+                && actor_access
+                    .actor_effective_permissions
+                    .contains(role.permissions);
+            let clone_blocked_reason = if is_everyone {
+                Some("@everyone cannot be cloned.".to_string())
+            } else if !actor_can_edit {
+                Some("Admin permissions required to clone roles.".to_string())
+            } else if !actor_access.actor_can_manage_roles {
+                Some("Your Discord account needs Manage Roles or Administrator in this server.".to_string())
+            } else if !bot_can_manage_roles {
+                Some("Grant Manage Roles to the bot in Discord first.".to_string())
+            } else if !bot_perms.contains(role.permissions) {
+                Some("Role holds permissions outside the bot's permission ceiling.".to_string())
+            } else if !actor_access
+                .actor_effective_permissions
+                .contains(role.permissions)
+            {
+                Some("Role holds permissions your Discord account does not have.".to_string())
+            } else {
+                None
+            };
             let reorder_blocked_reason = if is_everyone {
                 Some("@everyone always stays at the bottom".to_string())
             } else if !actor_can_edit {
@@ -997,6 +1084,22 @@ pub async fn get_roles_matrix(
                 is_position_tied: bot_capacity.tied_role_ids.contains(&rid),
                 viewable_channels_count: viewable_counts.get(&role.id).copied().unwrap_or(0),
                 writable_channels_count: writable_counts.get(&role.id).copied().unwrap_or(0),
+                permission_count: role.permissions.bits().count_ones() as usize,
+                permission_groups: summarize_permission_groups(role.permissions),
+                dangerous_perms: extract_dangerous_perms(role.permissions),
+                channel_overwrite_count: channel_overwrite_counts
+                    .get(&role.id)
+                    .copied()
+                    .unwrap_or(0),
+                bot_usages: bot_usages_by_role.get(&rid).cloned().unwrap_or_default(),
+                managed_source: classify_managed_source(role),
+                editable_by_bot,
+                editable_by_actor,
+                edit_blocked_reason,
+                deletable,
+                delete_blocked_reason,
+                cloneable,
+                clone_blocked_reason,
             }
         })
         .collect();
@@ -1050,6 +1153,13 @@ pub async fn get_roles_matrix(
         bot_can_manage_channels,
         actor_can_edit,
         actor_top_position: actor_top_rank.map(|(pos, _)| pos),
+        actor_can_manage_roles,
+        actor_is_discord_admin: actor_access.actor_is_discord_admin,
+        actor_is_guild_owner: actor_access.actor_is_guild_owner,
+        actor_effective_permissions: actor_access.actor_effective_permissions.bits().to_string(),
+        bot_effective_permissions: bot_perms.bits().to_string(),
+        grantable_permissions: grantable_perms.bits().to_string(),
+        role_limit_max: MAX_DISCORD_GUILD_ROLES,
         splatted_role_id: splatted_role_id_str,
         recommended_splatted_position,
         has_tied_positions: !bot_capacity.tied_position_groups.is_empty(),
@@ -1077,6 +1187,13 @@ fn offline_matrix_response(guild_id: Option<u64>, actor_can_edit: bool) -> RoleM
         bot_can_manage_channels: false,
         actor_can_edit,
         actor_top_position: None,
+        actor_can_manage_roles: false,
+        actor_is_discord_admin: false,
+        actor_is_guild_owner: false,
+        actor_effective_permissions: "0".to_string(),
+        bot_effective_permissions: "0".to_string(),
+        grantable_permissions: "0".to_string(),
+        role_limit_max: MAX_DISCORD_GUILD_ROLES,
         splatted_role_id: None,
         recommended_splatted_position: None,
         has_tied_positions: false,

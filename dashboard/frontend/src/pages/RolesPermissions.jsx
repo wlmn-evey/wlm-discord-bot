@@ -3,9 +3,10 @@ import { useSearchParams } from 'react-router-dom';
 import {
   ArrowPathIcon,
   ArrowsRightLeftIcon,
-  BarsArrowUpIcon,
   ExclamationTriangleIcon,
+  PlusIcon,
   ShieldExclamationIcon,
+  Squares2X2Icon,
   TableCellsIcon,
   UserCircleIcon,
 } from '@heroicons/react/24/outline';
@@ -15,7 +16,9 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import ChannelAccessMatrix from '../components/roles/ChannelAccessMatrix';
 import ChannelOverwriteModal from '../components/roles/ChannelOverwriteModal';
 import PermissionConflictChecker from '../components/roles/PermissionConflictChecker';
-import RolePriorityManager from '../components/roles/RolePriorityManager';
+import RoleCloneModal from '../components/roles/RoleCloneModal';
+import RoleEditorDrawer from '../components/roles/RoleEditorDrawer';
+import RoleStudioTab from '../components/roles/RoleStudioTab';
 import RulesCascadeVisualizer from '../components/roles/RulesCascadeVisualizer';
 import UserPermissionsVisualizer from '../components/roles/UserPermissionsVisualizer';
 import { TEXT_OVERWRITE_PERMS, VOICE_OVERWRITE_PERMS } from '../components/roles/permissionDefs';
@@ -31,12 +34,24 @@ const PERM_LABEL_TO_KEY = new Map(
   [...TEXT_OVERWRITE_PERMS, ...VOICE_OVERWRITE_PERMS].map((p) => [p.label.toLowerCase(), p.key])
 );
 
+const VALID_TABS = new Set(['studio', 'matrix', 'conflicts', 'cascade', 'user']);
+
+function resolveInitialTab(urlTab, urlUserId, urlChannelId) {
+  if (urlTab === 'priorities') return 'studio';
+  if (urlTab && VALID_TABS.has(urlTab)) return urlTab;
+  if (urlUserId) return 'user';
+  if (urlChannelId) return 'matrix';
+  return 'studio';
+}
+
 export default function RolesPermissions({ user, onDirtyChange }) {
   const toast = useToast();
   const { refreshMetadata } = useGuildMetadata();
   const { openDossier } = useDossier();
   const [searchParams, setSearchParams] = useSearchParams();
+  const urlTab = searchParams.get('tab');
   const urlUserId = searchParams.get('user');
+  const urlChannelId = searchParams.get('channel');
 
   const canOpenDossier = Boolean(
     user?.capabilities && (user.capabilities.is_admin || user.capabilities.is_moderator)
@@ -47,10 +62,17 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
-  const [activeTab, setActiveTab] = useState(() => (urlUserId ? 'user' : 'matrix'));
+  const [activeTab, setActiveTab] = useState(() =>
+    resolveInitialTab(urlTab, urlUserId, urlChannelId)
+  );
+  const [studioMode, setStudioMode] = useState(() =>
+    urlTab === 'priorities' ? 'reorder' : 'inventory'
+  );
+  const [studioFilterRequest, setStudioFilterRequest] = useState(null);
   const [rolesDirty, setRolesDirty] = useState(false);
   const [pendingTabAction, setPendingTabAction] = useState(null);
   const [focusedRoleId, setFocusedRoleId] = useState(null);
+  const [focusedChannelId, setFocusedChannelId] = useState(urlChannelId || null);
   const [selectedCell, setSelectedCell] = useState(null);
   const [debugUserId, setDebugUserId] = useState(urlUserId || null);
   const [cascadeSeed, setCascadeSeed] = useState({
@@ -58,6 +80,12 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     roleIds: null,
     permKey: null,
   });
+  const [editorState, setEditorState] = useState({
+    open: false,
+    mode: 'create',
+    role: null,
+  });
+  const [cloneRoleTarget, setCloneRoleTarget] = useState(null);
 
   const handleDirtyChange = useCallback(
     (dirty) => {
@@ -68,27 +96,49 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   );
 
   const applyTabSwitch = useCallback(
-    (tab) => {
+    (tab, { keepUrlParams = false } = {}) => {
       setActiveTab(tab);
-      if (tab !== 'user' && searchParams.has('user')) {
-        const next = new URLSearchParams(searchParams);
+      if (tab !== 'matrix') {
+        setFocusedChannelId(null);
+      }
+      if (keepUrlParams) return;
+      const next = new URLSearchParams(searchParams);
+      let mutated = false;
+      if (tab !== 'user' && next.has('user')) {
         next.delete('user');
+        mutated = true;
+      }
+      if (tab !== 'matrix' && next.has('channel')) {
+        next.delete('channel');
+        mutated = true;
+      }
+      if (next.has('tab') && next.get('tab') !== tab) {
+        next.delete('tab');
+        mutated = true;
+      }
+      if (mutated) {
         setSearchParams(next, { replace: true });
       }
     },
     [searchParams, setSearchParams]
   );
 
+  const isReorderDirty = activeTab === 'studio' && studioMode === 'reorder' && rolesDirty;
+
   const guardTabAction = useCallback(
     (targetTab, afterSwitch, meta = null) => {
-      if (activeTab === 'priorities' && targetTab !== 'priorities' && rolesDirty) {
+      const targetMode = meta?.targetStudioMode || null;
+      const leavesReorder =
+        isReorderDirty &&
+        (targetTab !== 'studio' || (targetMode && targetMode !== 'reorder'));
+      if (leavesReorder) {
         setPendingTabAction({ targetTab, afterSwitch, ...meta });
         return;
       }
       afterSwitch?.();
-      applyTabSwitch(targetTab);
+      applyTabSwitch(targetTab, { keepUrlParams: Boolean(meta?.keepUrlParams) });
     },
-    [activeTab, rolesDirty, applyTabSwitch]
+    [isReorderDirty, applyTabSwitch]
   );
 
   const guardTabActionRef = useRef(guardTabAction);
@@ -100,15 +150,47 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     if (urlUserId) {
       guardTabActionRef.current('user', () => setDebugUserId(urlUserId), {
         clearUserParamOnCancel: true,
+        clearTabParamOnCancel: Boolean(urlTab),
+        keepUrlParams: true,
+      });
+      return;
+    }
+    if (urlChannelId) {
+      const targetTab = urlTab && VALID_TABS.has(urlTab) ? urlTab : 'matrix';
+      guardTabActionRef.current(
+        targetTab,
+        () => {
+          setFocusedChannelId(urlChannelId);
+        },
+        {
+          clearChannelParamOnCancel: true,
+          clearTabParamOnCancel: Boolean(urlTab),
+          keepUrlParams: true,
+        }
+      );
+      return;
+    }
+    if (urlTab === 'priorities') {
+      guardTabActionRef.current('studio', () => setStudioMode('reorder'), {
+        targetStudioMode: 'reorder',
+        clearTabParamOnCancel: true,
+        keepUrlParams: true,
+      });
+      return;
+    }
+    if (urlTab && VALID_TABS.has(urlTab)) {
+      guardTabActionRef.current(urlTab, undefined, {
+        clearTabParamOnCancel: true,
+        keepUrlParams: true,
       });
     }
-  }, [urlUserId]);
+  }, [urlTab, urlUserId, urlChannelId]);
 
   const matrixGuard = useAbortableRequest();
   const tabPrefix = useId();
   const tabRefs = useRef([]);
   const roleTabIds = useMemo(
-    () => ['matrix', 'conflicts', 'cascade', 'user', 'priorities'],
+    () => ['studio', 'matrix', 'conflicts', 'cascade', 'user'],
     []
   );
 
@@ -158,9 +240,9 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     const contentChannels = channels.filter((c) => c.kind !== 'category');
     const categories = channels.filter((c) => c.kind === 'category');
     const staffRoles = roles.filter((r) => r.role_kind === 'staff').length;
-    const cosmeticRoles = roles.filter((r) =>
-      ['cosmetic', 'splatted', 'reward', 'booster'].includes(r.role_kind)
-    ).length;
+    const customRoles = roles.filter((r) => !r.managed && !r.is_everyone).length;
+    const botLinkedRoles = roles.filter((r) => (r.bot_usages?.length || 0) > 0).length;
+    const highPrivRoles = roles.filter((r) => (r.dangerous_perms?.length || 0) > 0).length;
     const customOverwrites = channels.reduce((acc, ch) => {
       const count = Object.values(ch.access || {}).filter((a) => a.has_explicit_overwrite).length;
       return acc + count;
@@ -176,7 +258,9 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     return {
       totalRoles: roles.length,
       staffRoles,
-      cosmeticRoles,
+      customRoles,
+      botLinkedRoles,
+      highPrivRoles,
       contentChannels: contentChannels.length,
       categories: categories.length,
       customOverwrites,
@@ -186,6 +270,11 @@ export default function RolesPermissions({ user, onDirtyChange }) {
       actionableConflicts: conflictErrors + conflictWarnings,
     };
   }, [roles, channels, conflicts]);
+
+  const refreshAfterMutation = useCallback(async () => {
+    await new Promise((resolve) => window.setTimeout(resolve, 350));
+    await Promise.all([loadMatrix({ silent: true }), refreshMetadata()]);
+  }, [loadMatrix, refreshMetadata]);
 
   const handleSavePositions = async (positions) => {
     try {
@@ -197,11 +286,77 @@ export default function RolesPermissions({ user, onDirtyChange }) {
         `Saved ${res.updated_count} role ${res.updated_count === 1 ? 'priority' : 'priorities'} in Discord.`
       );
       handleDirtyChange(false);
-      // Give Discord gateway a brief moment to update the bot's live role cache
-      await new Promise((resolve) => window.setTimeout(resolve, 400));
-      await Promise.all([loadMatrix({ silent: true }), refreshMetadata()]);
+      await refreshAfterMutation();
     } catch (e) {
       toast.error(e.message || 'Could not update role priorities.');
+      throw e;
+    }
+  };
+
+  const handleSubmitRoleEditor = async ({ mode, role, payload }) => {
+    try {
+      if (mode === 'edit' && role) {
+        const res = await apiFetch(`/api/roles/${role.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+        toast.success(`Updated @${res.role?.name || role.name} in Discord.`);
+      } else {
+        const res = await apiFetch('/api/roles', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        if (res.position_warning) {
+          toast.warning(res.position_warning);
+        } else {
+          toast.success(`Created role @${res.role?.name || payload.name} in Discord.`);
+        }
+      }
+      await refreshAfterMutation();
+    } catch (e) {
+      toast.error(e.message || 'Could not save role changes.');
+      throw e;
+    }
+  };
+
+  const handleCloneRole = async (sourceRoleId, payload) => {
+    try {
+      const res = await apiFetch(`/api/roles/${sourceRoleId}/clone`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (res.position_warning || (res.overwrite_failures && res.overwrite_failures.length > 0)) {
+        toast.warning(`Cloned @${res.role?.name || payload.name} with partial warnings.`);
+      } else {
+        toast.success(`Cloned role as @${res.role?.name || payload.name}.`);
+      }
+      await refreshAfterMutation();
+      return res;
+    } catch (e) {
+      toast.error(e.message || 'Could not clone role.');
+      throw e;
+    }
+  };
+
+  const handleDeleteRole = async (role, { acknowledgeBotUsage = false } = {}) => {
+    try {
+      const qs = new URLSearchParams({
+        confirm: 'true',
+        acknowledge_bot_usage: acknowledgeBotUsage ? 'true' : 'false',
+      });
+      const res = await apiFetch(`/api/roles/${role.id}?${qs.toString()}`, {
+        method: 'DELETE',
+      });
+      toast.success(`Deleted role @${res.name || role.name} from Discord.`);
+      if (focusedRoleId === role.id) {
+        setFocusedRoleId(null);
+      }
+      await refreshAfterMutation();
+      return res;
+    } catch (e) {
+      if (!(e?.status === 409 && e?.code === 'role_in_bot_use')) {
+        toast.error(e.message || 'Could not delete role.');
+      }
       throw e;
     }
   };
@@ -243,12 +398,52 @@ export default function RolesPermissions({ user, onDirtyChange }) {
     guardTabAction(tab);
   };
 
+  const handleChangeStudioMode = (nextMode) => {
+    guardTabAction(
+      'studio',
+      () => {
+        setStudioMode(nextMode);
+      },
+      { targetStudioMode: nextMode }
+    );
+  };
+
+  const handleOpenPriorities = () => {
+    guardTabAction(
+      'studio',
+      () => {
+        setStudioMode('reorder');
+      },
+      { targetStudioMode: 'reorder' }
+    );
+  };
+
+  const handleOpenStudioWithFilter = (filterId) => {
+    guardTabAction(
+      'studio',
+      () => {
+        setStudioMode('inventory');
+        setStudioFilterRequest((prev) => ({ id: filterId, seq: (prev?.seq || 0) + 1 }));
+      },
+      { targetStudioMode: 'inventory' }
+    );
+  };
+
   const handleInspectRoleInMatrix = (roleId) => {
     guardTabAction('matrix', () => setFocusedRoleId(roleId));
   };
 
   const handleToggleRoleHeader = (roleId) => {
     setFocusedRoleId((prev) => (prev === roleId ? null : roleId));
+  };
+
+  const handleClearFocusedChannel = () => {
+    setFocusedChannelId(null);
+    if (searchParams.has('channel')) {
+      const next = new URLSearchParams(searchParams);
+      next.delete('channel');
+      setSearchParams(next, { replace: true });
+    }
   };
 
   const handleInspectInCascade = ({ channelId, roleIds, permName, permKey }) => {
@@ -265,7 +460,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   const handleApplyFixAction = (fix) => {
     if (!fix) return;
     if (fix.action_kind === 'open_priorities') {
-      handleSwitchTab('priorities');
+      handleOpenPriorities();
       return;
     }
     if (fix.action_kind === 'open_cascade') {
@@ -298,6 +493,15 @@ export default function RolesPermissions({ user, onDirtyChange }) {
   };
 
   const botTopRole = roles.find((r) => r.id === data?.bot_top_role_id) || null;
+  const roleLimitMax = data?.role_limit_max || 250;
+  const atRoleLimit = roles.length >= roleLimitMax;
+  const canCreateRole = Boolean(
+    data?.bot_connected && data?.actor_can_manage_roles && data?.bot_can_manage_roles
+  );
+  const actorUnrestricted = Boolean(
+    data?.actor_is_guild_owner ||
+      (data?.actor_is_discord_admin && data?.actor_top_position == null)
+  );
 
   const ribbonMetrics = useMemo(() => {
     if (!data?.bot_connected) return [];
@@ -309,16 +513,16 @@ export default function RolesPermissions({ user, onDirtyChange }) {
         tone: 'neutral',
       },
       {
-        id: 'channels',
-        label: 'Channels',
-        value: formatNumber(stats.contentChannels),
-        tone: 'neutral',
+        id: 'bot_linked',
+        label: 'Bot-Linked',
+        value: formatNumber(stats.botLinkedRoles),
+        tone: 'accent',
       },
       {
-        id: 'overwrites',
-        label: 'Overwrites',
-        value: formatNumber(stats.customOverwrites),
-        tone: 'accent',
+        id: 'high_priv',
+        label: 'High-Priv',
+        value: formatNumber(stats.highPrivRoles),
+        tone: stats.highPrivRoles > 0 ? 'warning' : 'neutral',
       },
       {
         id: 'conflicts',
@@ -354,6 +558,22 @@ export default function RolesPermissions({ user, onDirtyChange }) {
           scrollContainerId="main-content"
           actions={
             <div className="flex flex-wrap items-center gap-2">
+              {canCreateRole && (
+                <button
+                  type="button"
+                  disabled={atRoleLimit}
+                  title={
+                    atRoleLimit
+                      ? `Discord server role limit reached (${roleLimitMax} roles).`
+                      : 'Create a new Discord role'
+                  }
+                  onClick={() => setEditorState({ open: true, mode: 'create', role: null })}
+                  className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                  New Role
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => loadMatrix({ silent: true })}
@@ -410,13 +630,14 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               <div className="xl:col-span-4 p-5 sm:p-6 flex flex-col justify-between gap-2">
                 <div>
                   <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
-                    STAFF OPERATIONS / PERMISSION ARCHITECTURE
+                    STAFF OPERATIONS / ROLE STUDIO
                   </p>
                   <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
                     Roles &amp; Permissions
                   </h1>
                   <p className="text-sm text-ink-secondary mt-1 leading-relaxed">
-                    Bird&apos;s-eye view of role priorities, channel access, automated conflict checks, and Discord&apos;s permission cascade.
+                    Create, edit, clone, reorder, and audit Discord roles, channel access matrices,
+                    and member permission cascades from one studio.
                   </p>
                 </div>
               </div>
@@ -424,9 +645,9 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               <div className="xl:col-span-8 grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
                 <button
                   type="button"
-                  onClick={() => handleSwitchTab('priorities')}
+                  onClick={() => handleOpenStudioWithFilter('all')}
                   className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1 ${
-                    activeTab === 'priorities' ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
+                    activeTab === 'studio' ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
                   }`}
                 >
                   <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
@@ -436,43 +657,42 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                     {formatNumber(stats.totalRoles)}
                   </span>
                   <span className="text-[11px] text-ink-muted">
-                    {stats.staffRoles} staff · {stats.cosmeticRoles} cosmetic
+                    {stats.customRoles} custom · {roleLimitMax} max
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => handleSwitchTab('matrix')}
-                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1 ${
-                    activeTab === 'matrix' ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
-                  }`}
-                >
-                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
-                    Visible Channels
-                  </span>
-                  <span className="font-mono text-2xl font-bold text-ink tabular-nums">
-                    {formatNumber(stats.contentChannels)}
-                  </span>
-                  <span className="text-[11px] text-ink-muted">
-                    {stats.categories} {stats.categories === 1 ? 'category' : 'categories'}
-                    {data.hidden_channel_count > 0
-                      ? ` · ${data.hidden_channel_count} hidden`
-                      : ''}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => handleSwitchTab('matrix')}
+                  onClick={() => handleOpenStudioWithFilter('bot_used')}
                   className="text-left px-4 py-4 hover:bg-hover/70 transition-colors flex flex-col justify-between gap-1"
                 >
                   <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
-                    Overwrites
+                    Bot-Linked
                   </span>
                   <span className="font-mono text-2xl font-bold text-accent-ink tabular-nums">
-                    {formatNumber(stats.customOverwrites)}
+                    {formatNumber(stats.botLinkedRoles)}
                   </span>
-                  <span className="text-[11px] text-ink-muted">Explicit role overrides</span>
+                  <span className="text-[11px] text-ink-muted">Used across bot modules</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleOpenStudioWithFilter('high_priv')}
+                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1 ${
+                    stats.highPrivRoles > 0 ? 'bg-clay-bg/35 hover:bg-clay-bg/60' : 'hover:bg-hover/70'
+                  }`}
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    High-Privilege
+                  </span>
+                  <span
+                    className={`font-mono text-2xl font-bold tabular-nums ${
+                      stats.highPrivRoles > 0 ? 'text-clay-ink' : 'text-ink'
+                    }`}
+                  >
+                    {formatNumber(stats.highPrivRoles)}
+                  </span>
+                  <span className="text-[11px] text-ink-muted">Admin or danger flags</span>
                 </button>
 
                 <button
@@ -553,16 +773,55 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             )}
           </div>
 
-          {/* Architectural Hairline Tab Switcher */}
+          {/* Architectural Hairline Tab Switcher (5 tabs total) */}
           <div
             className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
             role="tablist"
             aria-label="Roles and permissions views"
           >
             <button
-              id={`${tabPrefix}-tab-matrix`}
+              id={`${tabPrefix}-tab-studio`}
               ref={(el) => {
                 tabRefs.current[0] = el;
+              }}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'studio'}
+              aria-controls={`${tabPrefix}-panel-studio`}
+              tabIndex={activeTab === 'studio' ? 0 : -1}
+              onKeyDown={(e) =>
+                handleRovingKeyDown(e, roleTabIds, 0, handleSwitchTab, tabRefs)
+              }
+              onClick={() => handleSwitchTab('studio')}
+              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
+                activeTab === 'studio'
+                  ? 'border-accent text-accent-ink'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
+              }`}
+            >
+              <Squares2X2Icon className="h-4 w-4" aria-hidden="true" />
+              Role Studio
+              {data.bot_ceiling_compressed ? (
+                <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
+                  FIX
+                </span>
+              ) : data.has_tied_positions ? (
+                <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-ochre-bg text-ochre-ink border border-ochre-border font-bold">
+                  TIES
+                </span>
+              ) : (
+                data.recommended_splatted_position != null && (
+                  <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
+                    TIP
+                  </span>
+                )
+              )}
+            </button>
+
+            <button
+              id={`${tabPrefix}-tab-matrix`}
+              ref={(el) => {
+                tabRefs.current[1] = el;
               }}
               type="button"
               role="tab"
@@ -570,7 +829,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               aria-controls={`${tabPrefix}-panel-matrix`}
               tabIndex={activeTab === 'matrix' ? 0 : -1}
               onKeyDown={(e) =>
-                handleRovingKeyDown(e, roleTabIds, 0, handleSwitchTab, tabRefs)
+                handleRovingKeyDown(e, roleTabIds, 1, handleSwitchTab, tabRefs)
               }
               onClick={() => handleSwitchTab('matrix')}
               className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
@@ -582,10 +841,11 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               <TableCellsIcon className="h-4 w-4" aria-hidden="true" />
               Channel Access Matrix
             </button>
+
             <button
               id={`${tabPrefix}-tab-conflicts`}
               ref={(el) => {
-                tabRefs.current[1] = el;
+                tabRefs.current[2] = el;
               }}
               type="button"
               role="tab"
@@ -593,7 +853,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               aria-controls={`${tabPrefix}-panel-conflicts`}
               tabIndex={activeTab === 'conflicts' ? 0 : -1}
               onKeyDown={(e) =>
-                handleRovingKeyDown(e, roleTabIds, 1, handleSwitchTab, tabRefs)
+                handleRovingKeyDown(e, roleTabIds, 2, handleSwitchTab, tabRefs)
               }
               onClick={() => handleSwitchTab('conflicts')}
               className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
@@ -620,10 +880,11 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                 </span>
               )}
             </button>
+
             <button
               id={`${tabPrefix}-tab-cascade`}
               ref={(el) => {
-                tabRefs.current[2] = el;
+                tabRefs.current[3] = el;
               }}
               type="button"
               role="tab"
@@ -631,7 +892,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               aria-controls={`${tabPrefix}-panel-cascade`}
               tabIndex={activeTab === 'cascade' ? 0 : -1}
               onKeyDown={(e) =>
-                handleRovingKeyDown(e, roleTabIds, 2, handleSwitchTab, tabRefs)
+                handleRovingKeyDown(e, roleTabIds, 3, handleSwitchTab, tabRefs)
               }
               onClick={() => handleSwitchTab('cascade')}
               className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
@@ -643,10 +904,11 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               <ArrowsRightLeftIcon className="h-4 w-4" aria-hidden="true" />
               Rules Cascade Visualizer
             </button>
+
             <button
               id={`${tabPrefix}-tab-user`}
               ref={(el) => {
-                tabRefs.current[3] = el;
+                tabRefs.current[4] = el;
               }}
               type="button"
               role="tab"
@@ -654,7 +916,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               aria-controls={`${tabPrefix}-panel-user`}
               tabIndex={activeTab === 'user' ? 0 : -1}
               onKeyDown={(e) =>
-                handleRovingKeyDown(e, roleTabIds, 3, handleSwitchTab, tabRefs)
+                handleRovingKeyDown(e, roleTabIds, 4, handleSwitchTab, tabRefs)
               }
               onClick={() => handleSwitchTab('user')}
               className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
@@ -666,44 +928,6 @@ export default function RolesPermissions({ user, onDirtyChange }) {
               <UserCircleIcon className="h-4 w-4" aria-hidden="true" />
               User Debugger
             </button>
-            <button
-              id={`${tabPrefix}-tab-priorities`}
-              ref={(el) => {
-                tabRefs.current[4] = el;
-              }}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'priorities'}
-              aria-controls={`${tabPrefix}-panel-priorities`}
-              tabIndex={activeTab === 'priorities' ? 0 : -1}
-              onKeyDown={(e) =>
-                handleRovingKeyDown(e, roleTabIds, 4, handleSwitchTab, tabRefs)
-              }
-              onClick={() => handleSwitchTab('priorities')}
-              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
-                activeTab === 'priorities'
-                  ? 'border-accent text-accent-ink'
-                  : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
-              }`}
-            >
-              <BarsArrowUpIcon className="h-4 w-4" aria-hidden="true" />
-              Role Priority &amp; Hierarchy
-              {data.bot_ceiling_compressed ? (
-                <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
-                  FIX
-                </span>
-              ) : data.has_tied_positions ? (
-                <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-ochre-bg text-ochre-ink border border-ochre-border font-bold">
-                  TIES
-                </span>
-              ) : (
-                data.recommended_splatted_position != null && (
-                  <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
-                    TIP
-                  </span>
-                )
-              )}
-            </button>
           </div>
 
           <div
@@ -711,88 +935,121 @@ export default function RolesPermissions({ user, onDirtyChange }) {
             role="tabpanel"
             aria-labelledby={`${tabPrefix}-tab-${activeTab}`}
           >
-          {activeTab === 'matrix' && (
-            <ChannelAccessMatrix
-              roles={roles}
-              channels={channels}
-              conflicts={conflicts}
-              focusedRoleId={focusedRoleId}
-              onClearFocusedRole={() => setFocusedRoleId(null)}
-              onSelectRoleHeader={handleToggleRoleHeader}
-              onSelectCell={(channel, role, access) =>
-                setSelectedCell({ channel, role, access, suggestedFix: null })
-              }
-            />
-          )}
+            {activeTab === 'studio' && (
+              <RoleStudioTab
+                roles={roles}
+                totalContentChannels={stats.contentChannels}
+                botTopRoleId={data.bot_top_role_id}
+                botTopPosition={data.bot_top_position}
+                actorTopPosition={data.actor_top_position}
+                botCanManageRoles={Boolean(data.bot_can_manage_roles)}
+                actorCanEdit={Boolean(data.actor_can_edit)}
+                actorCanManageRoles={Boolean(data.actor_can_manage_roles)}
+                splattedRoleId={data.splatted_role_id}
+                recommendedSplattedPosition={data.recommended_splatted_position}
+                hasTiedPositions={Boolean(data.has_tied_positions)}
+                botCeilingCompressed={Boolean(data.bot_ceiling_compressed)}
+                availableManageableSlots={data.available_manageable_slots ?? 0}
+                manageableRoleCount={data.manageable_role_count ?? 0}
+                recommendedRoleOrder={data.recommended_role_order || []}
+                studioMode={studioMode}
+                initialFilter={studioFilterRequest}
+                onChangeStudioMode={handleChangeStudioMode}
+                onEditRole={(role) => setEditorState({ open: true, mode: 'edit', role })}
+                onCloneRole={(role) => setCloneRoleTarget(role)}
+                onDeleteRole={handleDeleteRole}
+                onInspectRoleInMatrix={handleInspectRoleInMatrix}
+                onSavePositions={handleSavePositions}
+                onDirtyChange={handleDirtyChange}
+              />
+            )}
 
-          {activeTab === 'conflicts' && (
-            <PermissionConflictChecker
-              conflicts={conflicts}
-              roles={roles}
-              actorCanEdit={Boolean(data.actor_can_edit)}
-              onApplyFixAction={handleApplyFixAction}
-              onInspectInCascade={handleInspectInCascade}
-              onOpenPriorities={() => handleSwitchTab('priorities')}
-            />
-          )}
+            {activeTab === 'matrix' && (
+              <ChannelAccessMatrix
+                roles={roles}
+                channels={channels}
+                conflicts={conflicts}
+                focusedRoleId={focusedRoleId}
+                onClearFocusedRole={() => setFocusedRoleId(null)}
+                focusedChannelId={focusedChannelId}
+                onClearFocusedChannel={handleClearFocusedChannel}
+                onSelectRoleHeader={handleToggleRoleHeader}
+                onSelectCell={(channel, role, access) =>
+                  setSelectedCell({ channel, role, access, suggestedFix: null })
+                }
+              />
+            )}
 
-          {activeTab === 'cascade' && (
-            <RulesCascadeVisualizer
-              roles={roles}
-              channels={channels}
-              roleCombos={roleCombos}
-              botTopPosition={data.bot_top_position}
-              botTopRoleId={data.bot_top_role_id}
-              botCanManageRoles={data.bot_can_manage_roles}
-              initialChannelId={cascadeSeed.channelId}
-              initialRoleIds={cascadeSeed.roleIds}
-              initialPermKey={cascadeSeed.permKey}
-              onApplyFixAction={handleApplyFixAction}
-              onOpenPriorities={() => handleSwitchTab('priorities')}
-            />
-          )}
+            {activeTab === 'conflicts' && (
+              <PermissionConflictChecker
+                conflicts={conflicts}
+                roles={roles}
+                actorCanEdit={Boolean(data.actor_can_edit)}
+                onApplyFixAction={handleApplyFixAction}
+                onInspectInCascade={handleInspectInCascade}
+                onOpenPriorities={handleOpenPriorities}
+              />
+            )}
 
-          {activeTab === 'user' && (
-            <UserPermissionsVisualizer
-              roles={roles}
-              channels={channels}
-              botTopPosition={data.bot_top_position}
-              botTopRoleId={data.bot_top_role_id}
-              botCanManageRoles={data.bot_can_manage_roles}
-              actorCanEdit={Boolean(data.actor_can_edit)}
-              canOpenDossier={canOpenDossier}
-              initialUserId={debugUserId}
-              onOpenDossier={(uid, name) => openDossier(uid, name)}
-              onApplyFixAction={handleApplyFixAction}
-              onInspectInCascade={handleInspectInCascade}
-              onOpenPriorities={() => handleSwitchTab('priorities')}
-            />
-          )}
+            {activeTab === 'cascade' && (
+              <RulesCascadeVisualizer
+                roles={roles}
+                channels={channels}
+                roleCombos={roleCombos}
+                botTopPosition={data.bot_top_position}
+                botTopRoleId={data.bot_top_role_id}
+                botCanManageRoles={data.bot_can_manage_roles}
+                initialChannelId={cascadeSeed.channelId}
+                initialRoleIds={cascadeSeed.roleIds}
+                initialPermKey={cascadeSeed.permKey}
+                onApplyFixAction={handleApplyFixAction}
+                onOpenPriorities={handleOpenPriorities}
+              />
+            )}
 
-          {activeTab === 'priorities' && (
-            <RolePriorityManager
-              roles={roles}
-              totalContentChannels={stats.contentChannels}
-              botTopRoleId={data.bot_top_role_id}
-              botTopPosition={data.bot_top_position}
-              actorTopPosition={data.actor_top_position}
-              botCanManageRoles={data.bot_can_manage_roles}
-              actorCanEdit={data.actor_can_edit}
-              splattedRoleId={data.splatted_role_id}
-              recommendedSplattedPosition={data.recommended_splatted_position}
-              hasTiedPositions={Boolean(data.has_tied_positions)}
-              botCeilingCompressed={Boolean(data.bot_ceiling_compressed)}
-              availableManageableSlots={data.available_manageable_slots ?? 0}
-              manageableRoleCount={data.manageable_role_count ?? 0}
-              recommendedRoleOrder={data.recommended_role_order || []}
-              onSavePositions={handleSavePositions}
-              onInspectRoleInMatrix={handleInspectRoleInMatrix}
-              onDirtyChange={handleDirtyChange}
-            />
-          )}
+            {activeTab === 'user' && (
+              <UserPermissionsVisualizer
+                roles={roles}
+                channels={channels}
+                botTopPosition={data.bot_top_position}
+                botTopRoleId={data.bot_top_role_id}
+                botCanManageRoles={data.bot_can_manage_roles}
+                actorCanEdit={Boolean(data.actor_can_edit)}
+                canOpenDossier={canOpenDossier}
+                initialUserId={debugUserId}
+                onOpenDossier={(uid, name) => openDossier(uid, name)}
+                onApplyFixAction={handleApplyFixAction}
+                onInspectInCascade={handleInspectInCascade}
+                onOpenPriorities={handleOpenPriorities}
+              />
+            )}
           </div>
         </div>
       )}
+
+      <RoleEditorDrawer
+        open={editorState.open}
+        mode={editorState.mode}
+        role={editorState.role}
+        roles={roles}
+        grantablePermissions={data?.grantable_permissions || '0'}
+        botTopPosition={data?.bot_top_position ?? null}
+        actorTopPosition={data?.actor_top_position ?? null}
+        actorUnrestricted={actorUnrestricted}
+        onClose={() => setEditorState((prev) => ({ ...prev, open: false }))}
+        onSubmit={handleSubmitRoleEditor}
+      />
+
+      <RoleCloneModal
+        open={Boolean(cloneRoleTarget)}
+        sourceRole={cloneRoleTarget}
+        roles={roles}
+        botTopPosition={data?.bot_top_position ?? null}
+        actorTopPosition={data?.actor_top_position ?? null}
+        actorUnrestricted={actorUnrestricted}
+        onClose={() => setCloneRoleTarget(null)}
+        onClone={handleCloneRole}
+      />
 
       <ChannelOverwriteModal
         open={Boolean(selectedCell)}
@@ -812,7 +1069,7 @@ export default function RolesPermissions({ user, onDirtyChange }) {
         open={Boolean(pendingTabAction)}
         variant="warning"
         title="Discard unsaved role priority edits?"
-        description="You have unsaved changes in Role Priority & Hierarchy. Switching tabs now will discard those edits."
+        description="You have unsaved changes in Reorder & Priority. Switching views now will discard those edits."
         confirmLabel="Discard Changes"
         cancelLabel="Stay Here"
         onConfirm={() => {
@@ -820,14 +1077,28 @@ export default function RolesPermissions({ user, onDirtyChange }) {
           setPendingTabAction(null);
           handleDirtyChange(false);
           next?.afterSwitch?.();
-          if (next?.targetTab) applyTabSwitch(next.targetTab);
+          if (next?.targetTab) {
+            applyTabSwitch(next.targetTab, { keepUrlParams: Boolean(next.keepUrlParams) });
+          }
         }}
         onCancel={() => {
           const cancelled = pendingTabAction;
           setPendingTabAction(null);
-          if (cancelled?.clearUserParamOnCancel && searchParams.has('user')) {
-            const next = new URLSearchParams(searchParams);
+          const next = new URLSearchParams(searchParams);
+          let mutated = false;
+          if (cancelled?.clearUserParamOnCancel && next.has('user')) {
             next.delete('user');
+            mutated = true;
+          }
+          if (cancelled?.clearChannelParamOnCancel && next.has('channel')) {
+            next.delete('channel');
+            mutated = true;
+          }
+          if (cancelled?.clearTabParamOnCancel && next.has('tab')) {
+            next.delete('tab');
+            mutated = true;
+          }
+          if (mutated) {
             setSearchParams(next, { replace: true });
           }
         }}
