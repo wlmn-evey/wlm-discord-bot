@@ -1,18 +1,18 @@
 export function xpSourceBadge(source) {
   switch (source) {
     case 'message':
-      return { label: 'Message', classes: 'bg-indigo-900/50 text-indigo-200 border-indigo-700/70' };
+      return { label: 'Message', classes: 'bg-accent-soft text-accent-ink border-accent-border' };
     case 'voice':
-      return { label: 'Voice', classes: 'bg-emerald-900/50 text-emerald-200 border-emerald-700/70' };
+      return { label: 'Voice', classes: 'bg-sage-bg text-sage-ink border-sage-border' };
     case 'reaction':
-      return { label: 'Reaction', classes: 'bg-amber-900/50 text-amber-200 border-amber-700/70' };
+      return { label: 'Reaction', classes: 'bg-ochre-bg text-ochre-ink border-ochre-border' };
     case 'admin_award':
-      return { label: 'Admin', classes: 'bg-purple-900/50 text-purple-200 border-purple-700/70' };
+      return { label: 'Admin', classes: 'bg-sunbeam-bg text-sunbeam-ink border-ochre-border' };
     case 'system':
-      return { label: 'System', classes: 'bg-sky-900/50 text-sky-200 border-sky-700/70' };
+      return { label: 'System', classes: 'bg-sky-bg text-sky-ink border-sky-border' };
     case 'reset':
-      return { label: 'Reset', classes: 'bg-rose-900/50 text-rose-200 border-rose-700/70' };
+      return { label: 'Reset', classes: 'bg-clay-bg text-clay-ink border-clay-border' };
     default:
-      return { label: source || 'Unknown', classes: 'bg-gray-800 text-gray-300 border-gray-700' };
+      return { label: source || 'Unknown', classes: 'bg-inset text-ink-secondary border-line' };
   }
 }
