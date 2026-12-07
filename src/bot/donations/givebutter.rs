@@ -426,6 +426,7 @@ pub struct GivebutterTransactionFetchResult {
     pub transactions: Vec<ParsedGivebutterTransaction>,
     pub pages_fetched: usize,
     pub truncated: bool,
+    pub stopped_on_duplicate_page: bool,
     pub last_page: Option<usize>,
     pub total_transactions: Option<u64>,
 }
@@ -477,6 +478,7 @@ pub async fn fetch_givebutter_transactions_with_meta(
     let page_cap = clamp_max_pages(max_pages);
     let mut pages_fetched = 0usize;
     let mut truncated = false;
+    let mut stopped_on_duplicate_page = false;
     let mut last_page: Option<usize> = None;
     let mut total_transactions: Option<u64> = None;
 
@@ -564,16 +566,6 @@ pub async fn fetch_givebutter_transactions_with_meta(
             }
         }
 
-        // Guard against misbehaving/looping pagination that keeps returning already-seen pages.
-        if parsed_on_page == items.len() && unseen_on_page == 0 {
-            tracing::warn!(
-                page,
-                item_count = items.len(),
-                "Givebutter transaction pagination returned zero unseen transaction IDs; stopping early to guard against an infinite loop"
-            );
-            break;
-        }
-
         let has_next_link = body
             .get("links")
             .and_then(|l| l.get("next"))
@@ -586,6 +578,29 @@ pub async fn fetch_givebutter_transactions_with_meta(
             Some(lp) => page < lp,
             None => has_next_link,
         };
+
+        // Guard against misbehaving/looping pagination that keeps returning already-seen pages.
+        if parsed_on_page == items.len() && unseen_on_page == 0 {
+            if has_more_pages {
+                truncated = true;
+                stopped_on_duplicate_page = true;
+                tracing::warn!(
+                    page,
+                    item_count = items.len(),
+                    last_page = ?last_page,
+                    total_transactions = ?total_transactions,
+                    "Givebutter transaction pagination returned zero unseen transaction IDs while more pages remained; aborting loop as truncated"
+                );
+            } else {
+                tracing::info!(
+                    page,
+                    item_count = items.len(),
+                    "Givebutter transaction pagination returned zero unseen transaction IDs on final page; finishing cleanly"
+                );
+            }
+            break;
+        }
+
         if !has_more_pages {
             break;
         }
@@ -609,6 +624,7 @@ pub async fn fetch_givebutter_transactions_with_meta(
         transactions: all,
         pages_fetched,
         truncated,
+        stopped_on_duplicate_page,
         last_page,
         total_transactions,
     })
@@ -832,6 +848,7 @@ mod tests {
         assert_eq!(result.pages_fetched, TOTAL_PAGES);
         assert_eq!(result.transactions.len(), TOTAL_PAGES);
         assert!(!result.truncated);
+        assert!(!result.stopped_on_duplicate_page);
         assert_eq!(result.last_page, Some(TOTAL_PAGES));
         assert_eq!(result.total_transactions, Some(TOTAL_PAGES as u64));
     }
@@ -880,6 +897,7 @@ mod tests {
                 .expect("truncated fetch should succeed");
 
         assert!(result.truncated);
+        assert!(!result.stopped_on_duplicate_page);
         assert_eq!(result.pages_fetched, 2);
         assert_eq!(result.transactions.len(), 2);
         assert_eq!(result.last_page, Some(42));
@@ -942,6 +960,7 @@ mod tests {
         assert_eq!(result.pages_fetched, 2);
         assert_eq!(result.transactions.len(), 2);
         assert!(!result.truncated);
+        assert!(!result.stopped_on_duplicate_page);
     }
 
     #[tokio::test]
@@ -999,12 +1018,83 @@ mod tests {
 
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert_eq!(result.pages_fetched, 3);
-        assert!(!result.truncated);
+        assert!(
+            result.truncated,
+            "aborting a duplicate-page loop while links.next indicates more pages must flag truncated=true"
+        );
+        assert!(result.stopped_on_duplicate_page);
         let ids: Vec<&str> = result
             .transactions
             .iter()
             .map(|t| t.external_transaction_id.as_str())
             .collect();
         assert_eq!(ids, vec!["tx_loop_1", "tx_loop_2", "tx_loop_3"]);
+    }
+
+    #[tokio::test]
+    async fn duplicate_final_page_without_more_pages_is_not_truncated() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let mock = Router::new().route(
+            "/transactions",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let page: usize = params.get("page").and_then(|s| s.parse().ok()).unwrap_or(1);
+                    if page == 1 {
+                        Json(json!({
+                            "data": [
+                                { "id": "tx_fin_1", "amount": 10.0, "status": "succeeded" },
+                                { "id": "tx_fin_2", "amount": 20.0, "status": "succeeded" }
+                            ],
+                            "links": { "next": "http://mock/transactions?page=2" },
+                            "meta": { "current_page": 1, "last_page": 2, "total": 2 }
+                        }))
+                    } else {
+                        // Final page (`last_page == 2`, `next == null`) only repeats tx_fin_2 due
+                        // to a mid-scan insertion shift: no more pages remain, so NOT truncated.
+                        Json(json!({
+                            "data": [
+                                { "id": "tx_fin_2", "amount": 20.0, "status": "succeeded" }
+                            ],
+                            "links": { "next": null },
+                            "meta": { "current_page": 2, "last_page": 2, "total": 2 }
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        }));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result =
+            fetch_givebutter_transactions_with_meta(&client, &format!("http://{addr}"), "key", 10)
+                .await
+                .expect("duplicate final page should complete cleanly");
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(result.pages_fetched, 2);
+        assert!(!result.truncated);
+        assert!(!result.stopped_on_duplicate_page);
+        let ids: Vec<&str> = result
+            .transactions
+            .iter()
+            .map(|t| t.external_transaction_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["tx_fin_1", "tx_fin_2"]);
     }
 }

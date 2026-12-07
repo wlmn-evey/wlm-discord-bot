@@ -20,14 +20,16 @@ const RECONCILE_STARTUP_DELAY_SECS: u64 = 45;
 pub const RECONCILE_MAX_PAGES: usize = 250;
 pub const TRUNCATION_ALERT_COOLDOWN_HOURS: i64 = 24;
 
-/// Format a structured warning when Givebutter transaction pagination hits the configured page
-/// ceiling, including total pages / total transactions whenever reported by Givebutter's `meta`.
+/// Format a structured warning when Givebutter transaction pagination stops early (either because
+/// it hit the configured page ceiling or aborted on a repeated duplicate page while more pages
+/// remained), including total pages / total transactions whenever reported by Givebutter's `meta`.
 pub fn format_truncation_warning(
     pages_fetched: usize,
     max_pages: usize,
     provider_count: i64,
     last_page: Option<usize>,
     total_transactions: Option<u64>,
+    stopped_on_duplicate_page: bool,
 ) -> String {
     let scope = match (last_page, total_transactions) {
         (Some(lp), Some(total)) => {
@@ -45,9 +47,15 @@ pub fn format_truncation_warning(
             format!("{provider_count} transactions fetched")
         }
     };
-    format!(
-        "Pagination reached the {max_pages}-page ceiling ({scope}); older Givebutter transactions or refunds may not have been scanned."
-    )
+    if stopped_on_duplicate_page {
+        format!(
+            "Pagination stopped early on page {pages_fetched} after receiving a repeated page with zero unseen transactions ({scope}); older Givebutter transactions or refunds may not have been scanned."
+        )
+    } else {
+        format!(
+            "Pagination reached the {max_pages}-page ceiling ({scope}); older Givebutter transactions or refunds may not have been scanned."
+        )
+    }
 }
 
 /// Decide whether a completed reconciliation run should post a Discord alert card to `#mod-log`.
@@ -221,13 +229,15 @@ pub async fn run_donation_reconciliation(
                 finalize_failed_reconciliation_run(&state.pool, run.id, initial_ledger_count, &err)
                     .await?;
             if should_notify_reconciliation_alert(trigger, &completed.status, false, 0, 0, false) {
-                notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
+                let _ =
+                    notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
             }
             return Ok(completed);
         }
     };
 
     let truncated = fetch_result.truncated;
+    let stopped_on_duplicate_page = fetch_result.stopped_on_duplicate_page;
     let pages_fetched = fetch_result.pages_fetched;
     let last_page = fetch_result.last_page;
     let total_transactions = fetch_result.total_transactions;
@@ -392,6 +402,7 @@ pub async fn run_donation_reconciliation(
             provider_count,
             last_page,
             total_transactions,
+            stopped_on_duplicate_page,
         ))
     } else {
         None
@@ -438,15 +449,15 @@ pub async fn run_donation_reconciliation(
         refunds_processed,
         roles_revoked,
         truncated,
+        stopped_on_duplicate_page,
         "Givebutter donation reconciliation finished"
     );
 
     let recent_truncation_alert =
         if truncated && trigger == "scheduler" && roles_revoked == 0 && refunds_processed == 0 {
-            db::donations::has_recent_truncation_alert_run(
+            db::donations::has_recent_truncation_alert(
                 &state.pool,
                 guild_id,
-                completed.id,
                 TRUNCATION_ALERT_COOLDOWN_HOURS,
             )
             .await
@@ -455,7 +466,7 @@ pub async fn run_donation_reconciliation(
                     guild_id,
                     run_id = completed.id,
                     error = %err,
-                    "Failed to check recent truncation alert runs; defaulting to sending alert"
+                    "Failed to check recent truncation alert watermark; defaulting to sending alert"
                 );
                 false
             })
@@ -471,7 +482,19 @@ pub async fn run_donation_reconciliation(
         roles_revoked,
         recent_truncation_alert,
     ) {
-        notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
+        let sent = notify_reconciliation_alert(state, settings.alert_channel_id, &completed).await;
+        if sent
+            && truncated
+            && let Err(err) =
+                db::donations::record_truncation_alert_sent(&state.pool, guild_id).await
+        {
+            warn!(
+                guild_id,
+                run_id = completed.id,
+                error = %err,
+                "Failed to record Givebutter truncation alert watermark"
+            );
+        }
     } else if truncated && trigger == "scheduler" {
         info!(
             guild_id,
@@ -484,16 +507,18 @@ pub async fn run_donation_reconciliation(
     Ok(completed)
 }
 
+/// Post a reconciliation alert card to `#mod-log`. Returns `true` only when Discord actually
+/// accepted the message.
 async fn notify_reconciliation_alert(
     state: &AppState,
     alert_channel_id: Option<i64>,
     run: &DonationReconciliationRunRow,
-) {
+) -> bool {
     let Some(cid_nz) = alert_channel_id.and_then(from_db_id) else {
-        return;
+        return false;
     };
     let Some(handle) = state.discord_handle().await else {
-        return;
+        return false;
     };
     let run_guild_id = run.guild_id as u64;
     if !crate::bot::verify_channel_belongs_to_guild(
@@ -509,7 +534,7 @@ async fn notify_reconciliation_alert(
             channel_id = cid_nz.get(),
             "Refusing to post Givebutter reconciliation alert to channel outside guild"
         );
-        return;
+        return false;
     }
 
     let (accent, heading) = if run.status == "failed" {
@@ -555,18 +580,22 @@ async fn notify_reconciliation_alert(
         ],
     );
     let ch = ChannelId::new(cid_nz.get()).widen();
-    if let Err(err) = ch
+    match ch
         .send_message(
             &handle.http,
             v2_channel_message(vec![card], CreateAllowedMentions::new()),
         )
         .await
     {
-        warn!(
-            channel_id = cid_nz.get(),
-            error = %err,
-            "Failed to post Givebutter reconciliation alert card"
-        );
+        Ok(_) => true,
+        Err(err) => {
+            warn!(
+                channel_id = cid_nz.get(),
+                error = %err,
+                "Failed to post Givebutter reconciliation alert card"
+            );
+            false
+        }
     }
 }
 
@@ -604,22 +633,28 @@ mod tests {
 
     #[test]
     fn truncation_warning_formats_known_and_unknown_scope() {
-        let both = format_truncation_warning(250, 250, 25_000, Some(312), Some(31_140));
+        let both = format_truncation_warning(250, 250, 25_000, Some(312), Some(31_140), false);
         assert!(both.starts_with("Pagination reached the 250-page ceiling ("));
         assert!(both.contains("250 of 312 pages"));
         assert!(both.contains("25000 of 31140 transactions fetched"));
 
-        let pages_only = format_truncation_warning(250, 250, 25_000, Some(312), None);
+        let pages_only = format_truncation_warning(250, 250, 25_000, Some(312), None, false);
         assert!(pages_only.starts_with("Pagination reached the 250-page ceiling ("));
         assert!(pages_only.contains("250 of 312 pages, 25000 transactions fetched"));
 
-        let total_only = format_truncation_warning(250, 250, 25_000, None, Some(31_140));
+        let total_only = format_truncation_warning(250, 250, 25_000, None, Some(31_140), false);
         assert!(total_only.starts_with("Pagination reached the 250-page ceiling ("));
         assert!(total_only.contains("25000 of 31140 transactions fetched"));
 
-        let neither = format_truncation_warning(250, 250, 25_000, None, None);
+        let neither = format_truncation_warning(250, 250, 25_000, None, None, false);
         assert!(neither.starts_with("Pagination reached the 250-page ceiling ("));
         assert!(neither.contains("(25000 transactions fetched)"));
+
+        let dup_loop = format_truncation_warning(3, 250, 200, Some(10), Some(1_000), true);
+        assert!(dup_loop.contains("Pagination stopped early on page 3"));
+        assert!(dup_loop.contains("repeated page with zero unseen transactions"));
+        assert!(dup_loop.contains("3 of 10 pages, 200 of 1000 transactions fetched"));
+        assert!(!dup_loop.contains("250-page ceiling"));
     }
 
     #[test]

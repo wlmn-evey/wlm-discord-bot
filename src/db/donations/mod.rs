@@ -41,10 +41,11 @@ pub use links::{
 };
 pub use records::{
     DonationOverviewStats, DonationReconciliationRunRow, DonationRecordRow,
-    DonationWebhookEventRow, UpsertDonationRecordInput, UpsertDonationRecordOutcome,
-    complete_reconciliation_run, count_ledger_records, create_reconciliation_run,
-    email_hash_has_qualifying_donation, get_overview_stats, has_recent_truncation_alert_run,
-    list_recent_donation_records, list_reconciliation_runs, list_webhook_events,
-    record_webhook_event_if_new, update_webhook_event_status, upsert_donation_record,
+    DonationWebhookEventRow, JOB_DONATION_TRUNCATION_ALERT, UpsertDonationRecordInput,
+    UpsertDonationRecordOutcome, complete_reconciliation_run, count_ledger_records,
+    create_reconciliation_run, email_hash_has_qualifying_donation, get_overview_stats,
+    has_recent_truncation_alert, list_recent_donation_records, list_reconciliation_runs,
+    list_webhook_events, record_truncation_alert_sent, record_webhook_event_if_new,
+    update_webhook_event_status, upsert_donation_record,
 };
 pub use settings::{DonationSettingsRow, DonationSettingsUpdate, get_settings, upsert_settings};
