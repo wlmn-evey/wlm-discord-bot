@@ -10,6 +10,7 @@ import {
   UserCircleIcon,
 } from '@heroicons/react/24/outline';
 import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import ConfirmDialog from '../components/ConfirmDialog';
 import ChannelAccessMatrix from '../components/roles/ChannelAccessMatrix';
 import ChannelOverwriteModal from '../components/roles/ChannelOverwriteModal';
@@ -23,6 +24,7 @@ import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import { apiFetch, isAbortError } from '../api';
 import { useAbortableRequest } from '../hooks/useAbortableRequest';
+import { formatNumber } from '../utils/format';
 import { handleRovingKeyDown } from '../utils/a11y';
 
 const PERM_LABEL_TO_KEY = new Map(
@@ -297,148 +299,263 @@ export default function RolesPermissions({ user, onDirtyChange }) {
 
   const botTopRole = roles.find((r) => r.id === data?.bot_top_role_id) || null;
 
+  const ribbonMetrics = useMemo(() => {
+    if (!data?.bot_connected) return [];
+    const items = [
+      {
+        id: 'roles',
+        label: 'Roles',
+        value: formatNumber(stats.totalRoles),
+        tone: 'neutral',
+      },
+      {
+        id: 'channels',
+        label: 'Channels',
+        value: formatNumber(stats.contentChannels),
+        tone: 'neutral',
+      },
+      {
+        id: 'overwrites',
+        label: 'Overwrites',
+        value: formatNumber(stats.customOverwrites),
+        tone: 'accent',
+      },
+      {
+        id: 'conflicts',
+        label: 'Conflicts',
+        value:
+          stats.actionableConflicts === 0 ? 'Clear' : formatNumber(stats.actionableConflicts),
+        tone:
+          stats.conflictErrors > 0
+            ? 'danger'
+            : stats.conflictWarnings > 0
+              ? 'warning'
+              : 'success',
+      },
+    ];
+    if (rolesDirty) {
+      items.push({
+        id: 'dirty',
+        label: 'Priorities',
+        value: 'Unsaved',
+        tone: 'warning',
+      });
+    }
+    return items;
+  }, [data?.bot_connected, stats, rolesDirty]);
+
   return (
     <PageGuideLayout
       pageKey="roles-permissions"
-      title="Roles & Permissions"
-      subtitle="Bird's-eye view of role priorities, channel access, automated conflict checks, and Discord's permission cascade."
-      actions={
-        <button
-          type="button"
-          onClick={() => loadMatrix({ silent: true })}
-          disabled={loading || refreshing}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 border border-gray-700 text-gray-200 hover:bg-gray-700 disabled:opacity-50"
-        >
-          <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      }
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Roles & Permissions"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => loadMatrix({ silent: true })}
+                disabled={loading || refreshing}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+              {guideButton}
+            </div>
+          }
+        />
+      )}
     >
       {loading ? (
-        <div className="bg-gray-800/70 border border-gray-700 rounded-xl p-10 text-center text-sm text-gray-400">
+        <div className="wlm-ledger rounded-xl p-10 text-center text-sm text-ink-muted">
           Loading live Discord roles and channel permissions...
         </div>
       ) : error ? (
-        <div className="bg-red-950/50 border border-red-700/60 rounded-xl p-6 text-sm text-red-200 space-y-3">
+        <div className="rounded-xl bg-clay-bg border border-clay-border p-6 text-sm text-clay-ink space-y-3">
           <p className="font-semibold">Couldn&apos;t load the permissions chart</p>
-          <p className="text-red-200/80">{error}</p>
+          <p className="opacity-90">{error}</p>
           <button
             type="button"
             onClick={() => loadMatrix()}
-            className="px-3.5 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold"
+            className="wlm-pressable px-3.5 py-2 rounded-lg bg-clay-fill hover:opacity-90 text-on-accent text-xs font-semibold"
           >
             Try Again
           </button>
         </div>
       ) : !data?.bot_connected ? (
-        <div className="bg-amber-950/40 border border-amber-700/60 rounded-xl p-8 text-center space-y-2">
-          <ExclamationTriangleIcon className="h-8 w-8 text-amber-400 mx-auto" />
-          <p className="text-base font-semibold text-amber-200">Bot is offline or still syncing</p>
-          <p className="text-xs text-amber-200/80 max-w-md mx-auto">
+        <div className="rounded-xl bg-ochre-bg border border-ochre-border p-8 text-center space-y-2">
+          <ExclamationTriangleIcon className="h-8 w-8 text-ochre-ink mx-auto" aria-hidden="true" />
+          <p className="font-display text-base font-bold text-ochre-ink">
+            Bot is offline or still syncing
+          </p>
+          <p className="text-xs text-ochre-ink/85 max-w-md mx-auto">
             Live roles and channel permission overwrites will appear as soon as the bot reconnects
             to Discord.
           </p>
         </div>
       ) : (
         <div className="space-y-5">
-          {/* Summary KPI Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-            <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4">
-              <div className="text-xs text-gray-400">Server Roles</div>
-              <div className="text-2xl font-bold text-white mt-1">{stats.totalRoles}</div>
-              <div className="text-[11px] text-gray-400 mt-1">
-                {stats.staffRoles} staff · {stats.cosmeticRoles} cosmetic/reward
-              </div>
-            </div>
-            <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4">
-              <div className="text-xs text-gray-400">Visible Channels</div>
-              <div className="text-2xl font-bold text-white mt-1">{stats.contentChannels}</div>
-              <div className="text-[11px] text-gray-400 mt-1">
-                Across {stats.categories} {stats.categories === 1 ? 'category' : 'categories'}
-                {data.hidden_channel_count > 0
-                  ? ` · ${data.hidden_channel_count} hidden from bot`
-                  : ''}
-              </div>
-            </div>
-            <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4">
-              <div className="text-xs text-gray-400">Channel Overwrites</div>
-              <div className="text-2xl font-bold text-indigo-300 mt-1">
-                {stats.customOverwrites}
-              </div>
-              <div className="text-[11px] text-gray-400 mt-1">
-                Explicit role overrides active
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => handleSwitchTab('conflicts')}
-              className={`text-left rounded-xl p-4 border transition ${
-                stats.conflictErrors > 0
-                  ? 'bg-red-950/35 border-red-600/50 hover:border-red-500'
-                  : stats.conflictWarnings > 0
-                  ? 'bg-amber-950/30 border-amber-600/50 hover:border-amber-500'
-                  : 'bg-gray-800/80 border-gray-700 hover:border-emerald-500/50'
-              }`}
+          {/* Departure Board Telemetry Ledger */}
+          <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+            <section
+              aria-label="Roles and permissions overview"
+              className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-line bg-card"
             >
-              <div className="text-xs text-gray-400">Conflict Check</div>
-              <div
-                className={`text-2xl font-bold mt-1 ${
-                  stats.conflictErrors > 0
-                    ? 'text-red-300'
-                    : stats.conflictWarnings > 0
-                    ? 'text-amber-300'
-                    : 'text-emerald-300'
-                }`}
-              >
-                {stats.actionableConflicts === 0 ? 'Clear' : stats.actionableConflicts}
+              <div className="xl:col-span-4 p-5 sm:p-6 flex flex-col justify-between gap-2">
+                <div>
+                  <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
+                    STAFF OPERATIONS / PERMISSION ARCHITECTURE
+                  </p>
+                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                    Roles &amp; Permissions
+                  </h1>
+                  <p className="text-sm text-ink-secondary mt-1 leading-relaxed">
+                    Bird&apos;s-eye view of role priorities, channel access, automated conflict checks, and Discord&apos;s permission cascade.
+                  </p>
+                </div>
               </div>
-              <div className="text-[11px] text-gray-300 mt-1">
-                {stats.conflictErrors} {stats.conflictErrors === 1 ? 'error' : 'errors'} ·{' '}
-                {stats.conflictWarnings} {stats.conflictWarnings === 1 ? 'warning' : 'warnings'}
-                {stats.conflictInfo > 0 ? ` · ${stats.conflictInfo} hygiene` : ''}
+
+              <div className="xl:col-span-8 grid grid-cols-2 sm:grid-cols-5 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchTab('priorities')}
+                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1 ${
+                    activeTab === 'priorities' ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
+                  }`}
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Server Roles
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                    {formatNumber(stats.totalRoles)}
+                  </span>
+                  <span className="text-[11px] text-ink-muted">
+                    {stats.staffRoles} staff · {stats.cosmeticRoles} cosmetic
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSwitchTab('matrix')}
+                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1 ${
+                    activeTab === 'matrix' ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
+                  }`}
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Visible Channels
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                    {formatNumber(stats.contentChannels)}
+                  </span>
+                  <span className="text-[11px] text-ink-muted">
+                    {stats.categories} {stats.categories === 1 ? 'category' : 'categories'}
+                    {data.hidden_channel_count > 0
+                      ? ` · ${data.hidden_channel_count} hidden`
+                      : ''}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSwitchTab('matrix')}
+                  className="text-left px-4 py-4 hover:bg-hover/70 transition-colors flex flex-col justify-between gap-1"
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Overwrites
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-accent-ink tabular-nums">
+                    {formatNumber(stats.customOverwrites)}
+                  </span>
+                  <span className="text-[11px] text-ink-muted">Explicit role overrides</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSwitchTab('conflicts')}
+                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1 ${
+                    activeTab === 'conflicts'
+                      ? 'bg-accent-soft/75'
+                      : stats.conflictErrors > 0
+                        ? 'bg-clay-bg/55 hover:bg-clay-bg/80'
+                        : stats.conflictWarnings > 0
+                          ? 'bg-ochre-bg/55 hover:bg-ochre-bg/80'
+                          : 'hover:bg-hover/70'
+                  }`}
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Conflict Check
+                  </span>
+                  <span
+                    className={`font-mono text-2xl font-bold tabular-nums ${
+                      stats.conflictErrors > 0
+                        ? 'text-clay-ink'
+                        : stats.conflictWarnings > 0
+                          ? 'text-ochre-ink'
+                          : 'text-sage-ink'
+                    }`}
+                  >
+                    {stats.actionableConflicts === 0
+                      ? 'Clear'
+                      : formatNumber(stats.actionableConflicts)}
+                  </span>
+                  <span className="text-[11px] text-ink-secondary">
+                    {stats.conflictErrors} {stats.conflictErrors === 1 ? 'error' : 'errors'} ·{' '}
+                    {stats.conflictWarnings} {stats.conflictWarnings === 1 ? 'warn' : 'warns'}
+                    {stats.conflictInfo > 0 ? ` · ${stats.conflictInfo} info` : ''}
+                  </span>
+                </button>
+
+                <div className="px-4 py-4 col-span-2 sm:col-span-1 flex flex-col justify-between gap-1">
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    Bot Ceiling
+                  </span>
+                  <div className="text-sm font-bold text-ink truncate">
+                    {botTopRole ? (
+                      <>
+                        @{botTopRole.name}{' '}
+                        <span className="text-xs font-mono font-normal text-ink-muted">
+                          (#{data.bot_top_position})
+                        </span>
+                      </>
+                    ) : (
+                      'Unknown'
+                    )}
+                  </div>
+                  <div className="text-[11px] font-medium">
+                    {data.bot_is_admin ? (
+                      <span className="text-accent-ink">Administrator (pos applies)</span>
+                    ) : data.bot_can_manage_roles ? (
+                      <span className="text-sage-ink">Manage Roles enabled</span>
+                    ) : (
+                      <span className="text-ochre-ink">Missing Manage Roles</span>
+                    )}
+                  </div>
+                </div>
               </div>
-            </button>
-            <div className="bg-gray-800/80 border border-gray-700 rounded-xl p-4 col-span-2 lg:col-span-1">
-              <div className="text-xs text-gray-400">Bot Hierarchy Ceiling</div>
-              <div className="text-sm font-bold text-white mt-1.5 truncate">
-                {botTopRole ? (
-                  <>
-                    @{botTopRole.name}{' '}
-                    <span className="text-xs font-mono font-normal text-gray-400">
-                      (pos #{data.bot_top_position})
-                    </span>
-                  </>
-                ) : (
-                  'Unknown'
-                )}
+            </section>
+
+            {data.hidden_channel_count > 0 && (
+              <div className="bg-ochre-bg px-5 py-3 text-xs text-ochre-ink flex items-center gap-2">
+                <ExclamationTriangleIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>
+                  <strong>{data.hidden_channel_count}</strong> private{' '}
+                  {data.hidden_channel_count === 1 ? 'channel is' : 'channels are'} currently hidden
+                  from the bot and cannot be inspected here until the bot is granted{' '}
+                  <strong>View Channel</strong>.
+                </span>
               </div>
-              <div className="text-[11px] mt-1">
-                {data.bot_is_admin ? (
-                  <span className="text-purple-300">✓ Administrator (position still applies)</span>
-                ) : data.bot_can_manage_roles ? (
-                  <span className="text-emerald-400">✓ Manage Roles enabled</span>
-                ) : (
-                  <span className="text-amber-400">⚠ Missing Manage Roles</span>
-                )}
-              </div>
-            </div>
+            )}
           </div>
 
-          {data.hidden_channel_count > 0 && (
-            <div className="rounded-xl bg-amber-950/35 border border-amber-700/50 px-4 py-2.5 text-xs text-amber-200 flex items-center gap-2">
-              <ExclamationTriangleIcon className="h-4 w-4 text-amber-400 shrink-0" />
-              <span>
-                <strong>{data.hidden_channel_count}</strong> private{' '}
-                {data.hidden_channel_count === 1 ? 'channel is' : 'channels are'} currently hidden
-                from the bot and cannot be inspected here until the bot is granted{' '}
-                <strong>View Channel</strong>.
-              </span>
-            </div>
-          )}
-
-          {/* View Tab Switcher */}
+          {/* Architectural Hairline Tab Switcher */}
           <div
-            className="flex flex-wrap items-center gap-2 border-b border-gray-800 pb-3"
+            className="flex items-center gap-1 border-b border-line overflow-x-auto wlm-no-scrollbar"
             role="tablist"
             aria-label="Roles and permissions views"
           >
@@ -456,10 +573,10 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                 handleRovingKeyDown(e, roleTabIds, 0, handleSwitchTab, tabRefs)
               }
               onClick={() => handleSwitchTab('matrix')}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
+              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
                 activeTab === 'matrix'
-                  ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
-                  : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
+                  ? 'border-accent text-accent-ink'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
               }`}
             >
               <TableCellsIcon className="h-4 w-4" aria-hidden="true" />
@@ -479,27 +596,27 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                 handleRovingKeyDown(e, roleTabIds, 1, handleSwitchTab, tabRefs)
               }
               onClick={() => handleSwitchTab('conflicts')}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
+              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
                 activeTab === 'conflicts'
-                  ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
-                  : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
+                  ? 'border-accent text-accent-ink'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
               }`}
             >
               <ShieldExclamationIcon className="h-4 w-4" aria-hidden="true" />
               Conflict Check
               {stats.actionableConflicts > 0 ? (
                 <span
-                  className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                  className={`font-mono px-1.5 py-0.5 rounded text-[11px] font-bold border tabular-nums ${
                     stats.conflictErrors > 0
-                      ? 'bg-red-500/25 text-red-200 border-red-500/45'
-                      : 'bg-amber-500/25 text-amber-200 border-amber-500/45'
+                      ? 'bg-clay-bg text-clay-ink border-clay-border'
+                      : 'bg-ochre-bg text-ochre-ink border-ochre-border'
                   }`}
                 >
-                  {stats.actionableConflicts}
+                  {formatNumber(stats.actionableConflicts)}
                 </span>
               ) : (
-                <span className="ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-500/40">
-                  ✓
+                <span className="font-mono px-1.5 py-0.5 rounded text-[11px] font-semibold bg-sage-bg text-sage-ink border border-sage-border">
+                  OK
                 </span>
               )}
             </button>
@@ -517,10 +634,10 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                 handleRovingKeyDown(e, roleTabIds, 2, handleSwitchTab, tabRefs)
               }
               onClick={() => handleSwitchTab('cascade')}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
+              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
                 activeTab === 'cascade'
-                  ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
-                  : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
+                  ? 'border-accent text-accent-ink'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
               }`}
             >
               <ArrowsRightLeftIcon className="h-4 w-4" aria-hidden="true" />
@@ -540,10 +657,10 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                 handleRovingKeyDown(e, roleTabIds, 3, handleSwitchTab, tabRefs)
               }
               onClick={() => handleSwitchTab('user')}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
+              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
                 activeTab === 'user'
-                  ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
-                  : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
+                  ? 'border-accent text-accent-ink'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
               }`}
             >
               <UserCircleIcon className="h-4 w-4" aria-hidden="true" />
@@ -563,26 +680,26 @@ export default function RolesPermissions({ user, onDirtyChange }) {
                 handleRovingKeyDown(e, roleTabIds, 4, handleSwitchTab, tabRefs)
               }
               onClick={() => handleSwitchTab('priorities')}
-              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition ${
+              className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
                 activeTab === 'priorities'
-                  ? 'bg-indigo-600/25 text-indigo-100 border-indigo-500/50'
-                  : 'bg-gray-800/80 text-gray-400 border-gray-700 hover:text-white'
+                  ? 'border-accent text-accent-ink'
+                  : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
               }`}
             >
               <BarsArrowUpIcon className="h-4 w-4" aria-hidden="true" />
               Role Priority &amp; Hierarchy
               {data.bot_ceiling_compressed ? (
-                <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] bg-red-500/25 text-red-200 border border-red-500/45 font-bold">
-                  Fix
+                <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
+                  FIX
                 </span>
               ) : data.has_tied_positions ? (
-                <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] bg-amber-500/25 text-amber-200 border border-amber-500/45">
-                  Ties
+                <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-ochre-bg text-ochre-ink border border-ochre-border font-bold">
+                  TIES
                 </span>
               ) : (
                 data.recommended_splatted_position != null && (
-                  <span className="ml-1 px-1.5 py-0.5 rounded-full text-[10px] bg-red-500/25 text-red-200 border border-red-500/40">
-                    Tip
+                  <span className="font-mono px-1.5 py-0.5 rounded text-[10px] bg-clay-bg text-clay-ink border border-clay-border font-bold">
+                    TIP
                   </span>
                 )
               )}

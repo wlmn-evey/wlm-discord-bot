@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowPathIcon,
   CheckIcon,
@@ -12,6 +12,7 @@ import { useGuildMetadata } from '../context/GuildMetadataContext';
 import { useToast } from '../context/ToastContext';
 import { formatNumber } from '../utils/format';
 import PageGuideLayout from '../components/PageGuideLayout';
+import TelescopingRibbon from '../components/synthesis/TelescopingRibbon';
 import TimeDisplay from '../components/TimeDisplay';
 import ConfirmDialog from '../components/ConfirmDialog';
 import {
@@ -439,73 +440,211 @@ function Moderation({ user }) {
 
   const activeLocksCount = locksData?.locks?.length || 0;
   const pendingAppealsCount = pendingAppealsTotal;
+  const openFlagsCount = flagData?.active_count ?? 0;
+
+  const ribbonMetrics = useMemo(
+    () => [
+      {
+        id: 'flags',
+        label: 'Open Flags',
+        value: formatNumber(openFlagsCount),
+        tone: openFlagsCount > 0 ? 'warning' : 'success',
+      },
+      {
+        id: 'appeals',
+        label: 'Appeals',
+        value: formatNumber(pendingAppealsCount),
+        tone: pendingAppealsCount > 0 ? 'danger' : 'neutral',
+      },
+      {
+        id: 'tempbans',
+        label: 'Temp Bans',
+        value: formatNumber(tempBans.length),
+        tone: tempBans.length > 0 ? 'warning' : 'neutral',
+      },
+      {
+        id: 'locks',
+        label: 'Locks',
+        value: formatNumber(activeLocksCount),
+        tone: activeLocksCount > 0 ? 'danger' : 'neutral',
+      },
+    ],
+    [openFlagsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
+  );
+
+  const tabItems = useMemo(
+    () => [
+      { id: 'flags', label: 'Flags & Warnings', count: openFlagsCount, urgent: openFlagsCount > 0 },
+      { id: 'appeals', label: 'Appeals', count: pendingAppealsCount, urgent: pendingAppealsCount > 0 },
+      { id: 'tempbans', label: 'Temp Bans', count: tempBans.length, urgent: false },
+      { id: 'locks', label: 'Channel Locks', count: activeLocksCount, urgent: activeLocksCount > 0 },
+      { id: 'logs', label: 'Moderation Log', count: null, urgent: false },
+      { id: 'members', label: 'Member Lookup', count: null, urgent: false },
+      { id: 'bans', label: 'Bans', count: null, urgent: false },
+      { id: 'templates', label: 'Templates', count: null, urgent: false },
+    ],
+    [openFlagsCount, pendingAppealsCount, tempBans.length, activeLocksCount]
+  );
 
   return (
     <PageGuideLayout
       pageKey="moderation"
-      title="Flags & Moderation"
-      subtitle="Review flags, member appeals, temporary bans, case history, channel locks, and reason templates."
-      actions={
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setIssueOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white"
-          >
-            <PlusIcon className="h-4 w-4" />
-            Issue Warning
-          </button>
-          <button
-            type="button"
-            disabled={refreshing}
-            onClick={refreshActiveTab}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700"
-          >
-            <ArrowPathIcon className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
-            Refresh
-          </button>
-        </div>
-      }
+      topSlot={({ guideButton }) => (
+        <TelescopingRibbon
+          title="Flags & Moderation"
+          metrics={ribbonMetrics}
+          scrollContainerId="main-content"
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIssueOpen(true)}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-ochre-fill text-on-accent"
+              >
+                <PlusIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                Issue Warning
+              </button>
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={refreshActiveTab}
+                className="wlm-pressable inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink-secondary hover:text-ink border border-line disabled:opacity-50"
+              >
+                <ArrowPathIcon
+                  className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+              {guideButton}
+            </div>
+          }
+        />
+      )}
     >
-      <div className="space-y-5">
-        {/* Tab Bar */}
-        <div className="flex flex-wrap gap-2 border-b border-gray-700 pb-3" role="tablist" aria-label="Moderation sections">
-          {[
-            { id: 'flags', label: `Flags & Warnings (${flagData?.active_count ?? 0} open)` },
-            { id: 'appeals', label: `Appeals (${pendingAppealsCount} pending)` },
-            { id: 'tempbans', label: `Temp Bans (${tempBans.length})` },
-            { id: 'members', label: 'Member Lookup' },
-            { id: 'bans', label: 'Bans' },
-            { id: 'logs', label: 'Moderation Log' },
-            { id: 'locks', label: `Channel Locks (${activeLocksCount})` },
-            { id: 'templates', label: 'Templates' },
-          ].map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === t.id}
-              onClick={() => setTab(t.id)}
-              className={`px-3.5 py-2 rounded-lg text-sm font-medium transition ${
-                tab === t.id
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-gray-800 text-gray-300 hover:bg-gray-700 border border-gray-700'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
+      <div className="wlm-ledger rounded-xl overflow-hidden divide-y divide-line">
+        {/* Asymmetric Dispatch Telemetry Strip */}
+        <section
+          aria-label="Moderation queue summary"
+          className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line bg-card"
+        >
+          <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-between gap-2">
+            <div>
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-accent-ink">
+                STAFF OPERATIONS / MODERATION DESK
+              </p>
+              <h1 className="font-display text-2xl sm:text-[1.75rem] font-extrabold tracking-tight text-ink mt-1">
+                Flags &amp; Moderation
+              </h1>
+              <p className="text-sm text-ink-secondary mt-1 max-w-md leading-relaxed">
+                Triage active warnings, member appeals, temporary bans, channel locks, case history, and canned response templates.
+              </p>
+            </div>
+          </div>
+
+          <div className="lg:col-span-7 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 divide-x divide-line bg-inset/25">
+            {[
+              {
+                id: 'flags',
+                label: 'Open Flags',
+                value: formatNumber(openFlagsCount),
+                hint: openFlagsCount > 0 ? 'Needs review' : 'Queue clear',
+                toneClass: openFlagsCount > 0 ? 'text-ochre-ink' : 'text-sage-ink',
+              },
+              {
+                id: 'appeals',
+                label: 'Pending Appeals',
+                value: formatNumber(pendingAppealsCount),
+                hint: pendingAppealsCount > 0 ? 'Awaiting panel' : 'None pending',
+                toneClass: pendingAppealsCount > 0 ? 'text-clay-ink' : 'text-ink-muted',
+              },
+              {
+                id: 'tempbans',
+                label: 'Temp Bans',
+                value: formatNumber(tempBans.length),
+                hint: 'Auto-expiring',
+                toneClass: tempBans.length > 0 ? 'text-ochre-ink' : 'text-ink-muted',
+              },
+              {
+                id: 'locks',
+                label: 'Locked Channels',
+                value: formatNumber(activeLocksCount),
+                hint: activeLocksCount > 0 ? 'Permissions held' : 'All open',
+                toneClass: activeLocksCount > 0 ? 'text-clay-ink' : 'text-sage-ink',
+              },
+            ].map((cell) => {
+              const active = tab === cell.id;
+              return (
+                <button
+                  key={cell.id}
+                  type="button"
+                  onClick={() => setTab(cell.id)}
+                  className={`text-left px-4 py-4 transition-colors flex flex-col justify-between gap-1.5 ${
+                    active ? 'bg-accent-soft/75' : 'hover:bg-hover/70'
+                  }`}
+                >
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-muted">
+                    {cell.label}
+                  </span>
+                  <span className="font-mono text-2xl font-bold text-ink tabular-nums">
+                    {cell.value}
+                  </span>
+                  <span className={`text-xs font-medium ${cell.toneClass}`}>{cell.hint}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Architectural Hairline Tab Strip */}
+        <div
+          className="bg-card px-4 sm:px-5 flex items-center gap-1 overflow-x-auto wlm-no-scrollbar"
+          role="tablist"
+          aria-label="Moderation sections"
+        >
+          {tabItems.map((t) => {
+            const active = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setTab(t.id)}
+                className={`inline-flex items-center gap-2 px-3 py-3 text-xs font-semibold uppercase tracking-[0.06em] whitespace-nowrap border-b-2 transition-colors ${
+                  active
+                    ? 'border-accent text-accent-ink'
+                    : 'border-transparent text-ink-muted hover:text-ink hover:border-line-strong'
+                }`}
+              >
+                <span>{t.label}</span>
+                {t.count !== null && (
+                  <span
+                    className={`font-mono text-[11px] px-1.5 py-0.5 rounded tabular-nums ${
+                      t.urgent
+                        ? 'bg-ochre-bg text-ochre-ink border border-ochre-border'
+                        : active
+                          ? 'bg-accent-soft text-accent-ink'
+                          : 'bg-inset text-ink-muted'
+                    }`}
+                  >
+                    {formatNumber(t.count)}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {/* Tab 1: Flags & Warnings */}
         {tab === 'flags' && (
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 bg-gray-800 border border-gray-700 rounded-xl p-3.5">
+          <div className="divide-y divide-line">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 bg-inset/40 px-4 sm:px-5 py-3.5">
               <select
                 value={flagStatus}
                 onChange={(e) => { setFlagStatus(e.target.value); setFlagOffset(0); }}
                 aria-label="Filter by status"
-                className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
+                className="rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
               >
                 <option value="active">Open Only</option>
                 <option value="resolved">Resolved Only</option>
@@ -515,7 +654,7 @@ function Moderation({ user }) {
                 value={flagSeverity}
                 onChange={(e) => { setFlagSeverity(e.target.value); setFlagOffset(0); }}
                 aria-label="Filter by severity"
-                className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
+                className="rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
               >
                 <option value="">All Severities</option>
                 <option value="yellow">Yellow Only</option>
@@ -525,7 +664,7 @@ function Moderation({ user }) {
                 value={flagScope}
                 onChange={(e) => { setFlagScope(e.target.value); setFlagOffset(0); }}
                 aria-label="Filter by scope"
-                className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
+                className="rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
               >
                 <option value="">Members &amp; Channels</option>
                 <option value="user">Member Warnings Only</option>
@@ -535,7 +674,7 @@ function Moderation({ user }) {
                 value={flagChannel}
                 onChange={(e) => { setFlagChannel(e.target.value); setFlagOffset(0); }}
                 aria-label="Filter by channel"
-                className="rounded-lg bg-gray-900 border border-gray-700 px-3 py-2 text-xs text-white"
+                className="rounded-lg bg-card border border-line px-3 py-2 text-xs text-ink"
               >
                 <option value="">All Channels</option>
                 {textChannels.map((ch) => (
@@ -543,36 +682,42 @@ function Moderation({ user }) {
                 ))}
               </select>
               <div className="relative">
-                <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-2.5 top-2.5" />
+                <MagnifyingGlassIcon
+                  className="h-4 w-4 text-ink-muted absolute left-2.5 top-2.5"
+                  aria-hidden="true"
+                />
                 <input
                   type="text"
                   value={flagSearch}
                   onChange={(e) => { setFlagSearch(e.target.value); setFlagOffset(0); }}
                   aria-label="Search flag reasons"
                   placeholder="Search reasons..."
-                  className="w-full pl-8 pr-3 py-2 rounded-lg bg-gray-900 border border-gray-700 text-xs text-white placeholder-gray-500"
+                  className="w-full pl-8 pr-3 py-2 rounded-lg bg-card border border-line text-xs text-ink placeholder:text-ink-muted"
                 />
               </div>
             </div>
 
-            <div className="rounded-xl bg-gray-800 border border-gray-700 overflow-hidden">
+            <div className="bg-card">
               {!flagData ? (
-                <p className="p-6 text-sm text-gray-400">Loading flags...</p>
+                <p className="p-6 text-sm text-ink-muted">Loading flags...</p>
               ) : flagData.warnings.length === 0 ? (
-                <p className="p-8 text-center text-sm text-gray-400">
+                <p className="p-8 text-center text-sm text-ink-muted">
                   No flags or warnings match these filters.
                 </p>
               ) : (
-                <div className="divide-y divide-gray-700/70">
+                <div className="divide-y divide-line">
                   {flagData.warnings.map((w) => (
-                    <div key={w.id} className="p-4 flex flex-wrap items-start justify-between gap-4 hover:bg-gray-700/40">
+                    <div
+                      key={w.id}
+                      className="px-4 sm:px-5 py-4 flex flex-wrap items-start justify-between gap-4 hover:bg-hover/60 transition-colors"
+                    >
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span
-                            className={`px-2 py-0.5 rounded-full font-semibold ${
+                            className={`px-2 py-0.5 rounded-md font-mono font-bold text-[11px] border uppercase tracking-wide ${
                               w.warning_type === 'red'
-                                ? 'bg-red-900/70 text-red-200 border border-red-700'
-                                : 'bg-amber-900/70 text-amber-200 border border-amber-700'
+                                ? 'bg-clay-bg text-clay-ink border-clay-border'
+                                : 'bg-ochre-bg text-ochre-ink border-ochre-border'
                             }`}
                           >
                             {w.warning_type === 'red' ? 'Red' : 'Yellow'} #{w.id}
@@ -581,30 +726,34 @@ function Moderation({ user }) {
                             <button
                               type="button"
                               onClick={() => openDossier(w.user_id, w.user_name)}
-                              className="font-semibold text-indigo-300 hover:underline"
+                              className="font-semibold text-accent-ink hover:underline"
                             >
                               {w.user_name || 'Member'}
                             </button>
                           ) : (
-                            <span className="font-semibold text-white">
+                            <span className="font-semibold text-ink">
                               {w.channel_name || 'Channel'}
                             </span>
                           )}
                           {w.user_id && w.channel_name && (
-                            <span className="text-gray-400">in {w.channel_name}</span>
+                            <span className="text-ink-muted">in {w.channel_name}</span>
                           )}
-                          <span className={w.is_active ? 'text-amber-300' : 'text-emerald-300'}>
+                          <span
+                            className={`font-medium ${
+                              w.is_active ? 'text-ochre-ink' : 'text-sage-ink'
+                            }`}
+                          >
                             · {w.is_active ? 'Open' : 'Resolved'}
                           </span>
                         </div>
-                        <p className="text-sm text-gray-200 break-words">{w.reason}</p>
-                        <p className="text-xs text-gray-400">
+                        <p className="text-sm text-ink break-words">{w.reason}</p>
+                        <p className="text-xs text-ink-muted">
                           By {w.moderator_name} · <TimeDisplay value={w.created_at} />
                           {!w.is_active && w.resolved_by_name && (
                             <> · Resolved by {w.resolved_by_name}</>
                           )}
                           {w.resolution_note && (
-                            <span className="text-emerald-300/90"> · Note: {w.resolution_note}</span>
+                            <span className="text-sage-ink"> · Note: {w.resolution_note}</span>
                           )}
                         </p>
                       </div>
@@ -613,9 +762,9 @@ function Moderation({ user }) {
                           <button
                             type="button"
                             onClick={() => setResolveTarget(w)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white"
+                            className="wlm-pressable inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-sage-fill text-on-accent"
                           >
-                            <CheckIcon className="h-3.5 w-3.5" />
+                            <CheckIcon className="h-3.5 w-3.5" aria-hidden="true" />
                             Resolve
                           </button>
                         ) : (
@@ -623,7 +772,7 @@ function Moderation({ user }) {
                             type="button"
                             disabled={reopeningId !== null}
                             onClick={() => handleReopenFlag(w.id)}
-                            className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-gray-200 disabled:opacity-50"
+                            className="wlm-pressable px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-canvas hover:bg-hover text-ink border border-line disabled:opacity-50"
                           >
                             {reopeningId === w.id ? 'Reopening...' : 'Reopen'}
                           </button>
@@ -631,10 +780,10 @@ function Moderation({ user }) {
                         <button
                           type="button"
                           onClick={() => setDeleteTarget(w)}
-                          className="p-1.5 rounded-lg text-gray-400 hover:text-red-300 hover:bg-red-950/50"
+                          className="p-1.5 rounded-lg text-ink-muted hover:text-clay-ink hover:bg-clay-bg transition-colors"
                           aria-label={`Delete flag #${w.id}`}
                         >
-                          <TrashIcon className="h-4 w-4" />
+                          <TrashIcon className="h-4 w-4" aria-hidden="true" />
                         </button>
                       </div>
                     </div>
@@ -644,8 +793,8 @@ function Moderation({ user }) {
             </div>
 
             {flagData && (flagOffset > 0 || flagData.total_count > PAGE_SIZE) && (
-              <div className="flex items-center justify-between text-xs text-gray-400">
-                <span>
+              <div className="bg-inset/35 px-4 sm:px-5 py-3 flex items-center justify-between text-xs text-ink-muted">
+                <span className="font-mono tabular-nums">
                   {flagData.total_count === 0
                     ? 'No matching items'
                     : `Showing ${Math.min(flagOffset + 1, flagData.total_count)} to ${Math.min(
@@ -658,7 +807,7 @@ function Moderation({ user }) {
                     type="button"
                     disabled={flagOffset === 0}
                     onClick={() => setFlagOffset((o) => Math.max(0, o - PAGE_SIZE))}
-                    className="px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-white disabled:opacity-40"
+                    className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
                   >
                     Previous
                   </button>
@@ -666,7 +815,7 @@ function Moderation({ user }) {
                     type="button"
                     disabled={flagOffset + PAGE_SIZE >= flagData.total_count}
                     onClick={() => setFlagOffset((o) => o + PAGE_SIZE)}
-                    className="px-3 py-1.5 rounded bg-gray-800 border border-gray-700 text-white disabled:opacity-40"
+                    className="wlm-pressable px-3 py-1.5 rounded-lg bg-card hover:bg-hover border border-line text-ink font-semibold disabled:opacity-40"
                   >
                     Next
                   </button>
