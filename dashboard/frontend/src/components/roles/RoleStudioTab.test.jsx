@@ -590,7 +590,7 @@ describe('RoleStudioTab, RoleEditorDrawer, RoleCloneModal, and RolesPermissions 
 
     // Verify pageGuides roles-permissions entry contains zero em/en dashes
     const guideText = JSON.stringify(PAGE_GUIDES['roles-permissions']);
-    expect(guideText).not.toMatch(/[—–]/);
+    expect(guideText).not.toMatch(/[\u2014\u2013]/);
   });
 
   it('re-applies KPI telemetry filters on repeat clicks and clears ?tab & ?channel cleanly on dirty-reorder cancel', async () => {

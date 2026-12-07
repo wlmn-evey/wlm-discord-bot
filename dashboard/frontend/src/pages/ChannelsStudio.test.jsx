@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { render, screen, waitFor, within } from '@testing-library/react';
@@ -801,7 +802,7 @@ describe('ChannelsStudio', { timeout: 15000 }, () => {
   });
 
   it('contains zero legacy Tailwind numeric palette classes and zero em or en dashes in Channels Studio files', () => {
-    const srcRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const filesToCheck = [
       path.join(srcRoot, 'pages/ChannelsStudio.jsx'),
       path.join(srcRoot, 'components/channels/channelConstants.js'),
