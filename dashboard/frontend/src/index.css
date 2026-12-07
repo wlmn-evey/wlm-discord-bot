@@ -1,17 +1,41 @@
 @import "tailwindcss";
 
 /*
- * Sunlit Atelier Design System (2026)
- * Luminous Alabaster Daylight (default) & Twilight Observatory Dark Mode.
- * Calibrated OKLCH tokens, expressive Plus Jakarta Sans headlines paired with
- * Atkinson Hyperlegible Next body clarity, circular View-Transition reveals,
- * and complete Calm Motion / reduced-motion support.
+ * WLMN Synthesis Design System (2026)
+ * Living Printshop Atlas + Kinetic Departure Board + Field-Guide Observatory.
+ * Recursive variable display (CASL 0 linear for Staff Ops, CASL 0.72 warm for Member Portals),
+ * Atkinson Hyperlegible Next (16px body floor, 3-axis dark-mode compensation),
+ * Atkinson Hyperlegible Mono (unified Braille Institute homoglyph clarity),
+ * calibrated OKLCH rag-paper & art-directed color bands, and complete Calm Motion support.
  */
 
 @theme inline {
-  --font-display: "Plus Jakarta Sans", "Atkinson Hyperlegible Next", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-  --font-sans: "Atkinson Hyperlegible Next", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-display: "Recursive", "Atkinson Hyperlegible Next", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-sans: "Atkinson Hyperlegible Next", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Atkinson Hyperlegible Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-band-lagoon: var(--band-lagoon-bg);
+  --color-band-lagoon-surface: var(--band-lagoon-surface);
+  --color-band-lagoon-line: var(--band-lagoon-border);
+  --color-band-lagoon-ink: var(--band-lagoon-ink);
+  --color-band-lagoon-muted: var(--band-lagoon-muted);
+  --color-band-lagoon-accent: var(--band-lagoon-accent);
+  --color-band-lagoon-warm: var(--band-lagoon-warm);
+
+  --color-band-apricot: var(--band-apricot-bg);
+  --color-band-apricot-surface: var(--band-apricot-surface);
+  --color-band-apricot-line: var(--band-apricot-border);
+  --color-band-apricot-ink: var(--band-apricot-ink);
+  --color-band-apricot-muted: var(--band-apricot-muted);
+  --color-band-apricot-accent: var(--band-apricot-accent);
+  --color-band-apricot-fill: var(--band-apricot-fill);
+
+  --color-band-sage: var(--band-sage-bg);
+  --color-band-sage-surface: var(--band-sage-surface);
+  --color-band-sage-line: var(--band-sage-border);
+  --color-band-sage-ink: var(--band-sage-ink);
+  --color-band-sage-muted: var(--band-sage-muted);
+  --color-band-sage-accent: var(--band-sage-accent);
 
   --color-canvas: var(--surface-canvas);
   --color-rail: var(--surface-rail);
@@ -100,16 +124,40 @@
  * ============================================================================ */
 :root,
 [data-theme="light"] {
-  --surface-rail: oklch(0.974 0.005 186);
-  --surface-canvas: oklch(0.986 0.003 105);
-  --surface-inset: oklch(0.956 0.006 188);
-  --surface-card: oklch(0.997 0.002 105);
-  --surface-elevated: oklch(0.998 0.002 105);
-  --surface-hover: oklch(0.940 0.008 190);
+  --surface-rail: oklch(0.964 0.006 96);
+  --surface-canvas: oklch(0.980 0.006 95);
+  --surface-inset: oklch(0.952 0.007 100);
+  --surface-card: oklch(0.994 0.003 95);
+  --surface-elevated: oklch(0.996 0.003 95);
+  --surface-hover: oklch(0.938 0.008 186);
 
-  --border-subtle: oklch(0.902 0.007 192);
-  --border-strong: oklch(0.822 0.010 192);
-  --border-focus: oklch(0.49 0.112 192);
+  --border-subtle: oklch(0.890 0.008 108);
+  --border-strong: oklch(0.805 0.011 112);
+  --border-focus: oklch(0.47 0.115 192);
+
+  /* Synthesis Art-Directed Color Territories (Daylight) */
+  --band-lagoon-bg: oklch(0.285 0.066 196);
+  --band-lagoon-surface: oklch(0.345 0.066 196);
+  --band-lagoon-border: oklch(0.455 0.060 196);
+  --band-lagoon-ink: oklch(0.968 0.006 95);
+  --band-lagoon-muted: oklch(0.845 0.022 190);
+  --band-lagoon-accent: oklch(0.835 0.088 192);
+  --band-lagoon-warm: oklch(0.845 0.110 78);
+
+  --band-apricot-bg: oklch(0.962 0.025 64);
+  --band-apricot-surface: oklch(0.985 0.013 68);
+  --band-apricot-border: oklch(0.855 0.040 58);
+  --band-apricot-ink: oklch(0.205 0.018 42);
+  --band-apricot-muted: oklch(0.435 0.024 45);
+  --band-apricot-accent: oklch(0.44 0.148 25);
+  --band-apricot-fill: oklch(0.475 0.155 25);
+
+  --band-sage-bg: oklch(0.956 0.020 156);
+  --band-sage-surface: oklch(0.985 0.009 156);
+  --band-sage-border: oklch(0.842 0.036 156);
+  --band-sage-ink: oklch(0.205 0.020 165);
+  --band-sage-muted: oklch(0.425 0.024 162);
+  --band-sage-accent: oklch(0.365 0.095 156);
 
   --ink-primary: oklch(0.205 0.016 205);
   --ink-secondary: oklch(0.365 0.014 205);
@@ -346,6 +394,30 @@
   --border-subtle: oklch(0.295 0.015 204);
   --border-strong: oklch(0.380 0.016 202);
   --border-focus: oklch(0.76 0.105 192);
+
+  /* Synthesis Art-Directed Color Territories (Twilight Dark) */
+  --band-lagoon-bg: oklch(0.215 0.044 198);
+  --band-lagoon-surface: oklch(0.268 0.046 196);
+  --band-lagoon-border: oklch(0.375 0.050 195);
+  --band-lagoon-ink: oklch(0.955 0.006 95);
+  --band-lagoon-muted: oklch(0.80 0.024 192);
+  --band-lagoon-accent: oklch(0.825 0.092 192);
+  --band-lagoon-warm: oklch(0.855 0.105 80);
+
+  --band-apricot-bg: oklch(0.205 0.024 38);
+  --band-apricot-surface: oklch(0.248 0.026 38);
+  --band-apricot-border: oklch(0.355 0.036 38);
+  --band-apricot-ink: oklch(0.948 0.009 75);
+  --band-apricot-muted: oklch(0.78 0.022 65);
+  --band-apricot-accent: oklch(0.815 0.112 28);
+  --band-apricot-fill: oklch(0.51 0.145 25);
+
+  --band-sage-bg: oklch(0.195 0.022 162);
+  --band-sage-surface: oklch(0.238 0.024 162);
+  --band-sage-border: oklch(0.345 0.034 160);
+  --band-sage-ink: oklch(0.948 0.008 150);
+  --band-sage-muted: oklch(0.78 0.020 158);
+  --band-sage-accent: oklch(0.825 0.090 156);
 
   --ink-primary: oklch(0.945 0.006 95);
   --ink-secondary: oklch(0.80 0.008 95);
@@ -595,25 +667,31 @@
 @layer base {
   html {
     font-family: var(--font-sans);
+    font-size: 16px;
     background-color: var(--surface-canvas);
     color: var(--ink-primary);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     font-kerning: normal;
+    font-optical-sizing: auto;
   }
 
+  /* Full 3-axis dark-mode typography compensation: looser leading, subtle tracking, lighter weight */
   [data-theme="dark"] body {
-    letter-spacing: 0.008em;
-    line-height: 1.55;
+    letter-spacing: 0.012em;
+    line-height: 1.62;
+    font-weight: 370;
   }
 
   [data-theme="light"] body {
     letter-spacing: 0;
-    line-height: 1.55;
+    line-height: 1.56;
+    font-weight: 400;
   }
 
   body {
     margin: 0;
+    font-size: 1rem;
     background-color: var(--surface-canvas);
     color: var(--ink-primary);
   }
@@ -622,7 +700,12 @@
   h2,
   h3 {
     font-family: var(--font-display);
+    font-variation-settings: "CASL" 0;
     text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
   }
 
   table,
@@ -664,12 +747,91 @@
  * ============================================================================ */
 .font-display {
   font-family: var(--font-display);
+  font-variation-settings: "CASL" 0;
+}
+
+.font-atlas {
+  font-family: var(--font-display);
+  font-variation-settings: "CASL" 0.72;
 }
 
 .wlm-atelier-bg {
   background-color: var(--surface-canvas);
   background-image: var(--atelier-aura);
   background-attachment: fixed;
+}
+
+/* Open hairline architectural ledger surface (zero drop-shadow, zero nested box clutter) */
+.wlm-ledger {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+}
+
+/* Synthesis Art-Directed Band Primitives */
+.wlm-band-lagoon {
+  background-color: var(--band-lagoon-bg);
+  color: var(--band-lagoon-ink);
+  border-color: var(--band-lagoon-border);
+}
+
+.wlm-band-apricot {
+  background-color: var(--band-apricot-bg);
+  color: var(--band-apricot-ink);
+  border-color: var(--band-apricot-border);
+}
+
+.wlm-band-sage {
+  background-color: var(--band-sage-bg);
+  color: var(--band-sage-ink);
+  border-color: var(--band-sage-border);
+}
+
+/* Tactile timeline scrubber on Deep Lagoon bands */
+.wlm-scrubber {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--band-lagoon-surface);
+  border: 1px solid var(--band-lagoon-border);
+  cursor: pointer;
+}
+
+.wlm-scrubber::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: var(--band-lagoon-ink);
+  border: 2.5px solid var(--band-lagoon-bg);
+  box-shadow: 0 0 0 2px var(--band-lagoon-accent);
+  cursor: pointer;
+}
+
+.wlm-scrubber::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: var(--band-lagoon-ink);
+  border: 2.5px solid var(--band-lagoon-bg);
+  box-shadow: 0 0 0 2px var(--band-lagoon-accent);
+  cursor: pointer;
+}
+
+.wlm-scrubber:focus-visible {
+  outline: 2.5px solid var(--band-lagoon-accent);
+  outline-offset: 4px;
+}
+
+.wlm-no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.wlm-no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 .wlm-surface {

@@ -1,12 +1,11 @@
 ---
-name: Wanna Learn More Network Console
-description: Luminous, autistic-friendly 2026 Sunlit Atelier multi-server Discord staff console and member self-service portals with spring physics and View-Transition theme reveals.
+name: Wanna Learn More Network Synthesis Console
+description: High-velocity, autistic-friendly 2026 WLMN Synthesis multi-server Discord staff console and Printshop Atlas member portals with Recursive + Atkinson Hyperlegible typography, art-directed OKLCH bands, and View-Transition theme reveals.
 colors:
-  alabaster-canvas: "#fafaf7"
-  alabaster-rail: "#f3f7f6"
-  pearl-card: "#fefefd"
-  mist-inset: "#eef3f3"
-  gossamer-border: "#d9e2e3"
+  rag-paper-canvas: "#f8f7f2"
+  stone-rail: "#f1efe9"
+  pearl-ledger: "#fdfcf9"
+  hairline-border: "#d9dad3"
   atelier-ink: "#162024"
   atelier-ink-muted: "#58686e"
   twilight-canvas: "#12181b"
@@ -15,49 +14,53 @@ colors:
   twilight-border: "#2d3a40"
   twilight-ink: "#efede7"
   lagoon-teal: "#0f7681"
-  lagoon-teal-hover: "#0a616b"
-  lagoon-teal-dark: "#2d8e99"
-  lagoon-teal-ink-dark: "#7ad3dc"
-  sunbeam-apricot: "#faf0db"
+  lagoon-band-light: "#153f46"
+  lagoon-band-dark: "#13292e"
+  apricot-band-light: "#fbf2e4"
+  apricot-band-dark: "#261c17"
+  sage-band-light: "#eef5f0"
+  sage-band-dark: "#17231e"
   sage-success: "#1c6b4b"
   ochre-warning: "#8e580a"
   terracotta-danger: "#a12f27"
   slate-info: "#255885"
 typography:
-  headline:
-    fontFamily: "Plus Jakarta Sans, Atkinson Hyperlegible Next, -apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif"
-    fontSize: "1.75rem"
-    fontWeight: 700
-    lineHeight: 1.18
+  display-staff:
+    fontFamily: "Recursive, Atkinson Hyperlegible Next, -apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif"
+    fontVariationSettings: "'CASL' 0"
+    fontSize: "2rem"
+    fontWeight: 800
+    lineHeight: 1.12
     letterSpacing: "-0.025em"
-  title:
-    fontFamily: "Plus Jakarta Sans, Atkinson Hyperlegible Next, -apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif"
-    fontSize: "1.0625rem"
-    fontWeight: 700
-    lineHeight: 1.3
-    letterSpacing: "-0.015em"
+  display-atlas:
+    fontFamily: "Recursive, Atkinson Hyperlegible Next, -apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif"
+    fontVariationSettings: "'CASL' 0.72"
+    fontSize: "1.875rem"
+    fontWeight: 800
+    lineHeight: 1.15
+    letterSpacing: "-0.02em"
   body:
-    fontFamily: "Atkinson Hyperlegible Next, Inter, -apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif"
-    fontSize: "0.9375rem"
+    fontFamily: "Atkinson Hyperlegible Next, -apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif"
+    fontSize: "1rem"
     fontWeight: 400
-    lineHeight: 1.55
+    lineHeight: 1.56
     letterSpacing: "0em"
   label:
-    fontFamily: "Atkinson Hyperlegible Next, Inter, -apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif"
+    fontFamily: "Atkinson Hyperlegible Next, -apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif"
     fontSize: "0.8125rem"
     fontWeight: 600
     lineHeight: 1.35
     letterSpacing: "0.01em"
   mono:
-    fontFamily: "JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+    fontFamily: "Atkinson Hyperlegible Mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
     fontSize: "0.8125rem"
     fontWeight: 500
     lineHeight: 1.45
 rounded:
   sm: "8px"
   md: "12px"
-  lg: "18px"
-  xl: "22px"
+  lg: "16px"
+  xl: "20px"
   full: "9999px"
 spacing:
   xs: "4px"
@@ -68,98 +71,74 @@ spacing:
 components:
   button-primary:
     backgroundColor: "{colors.lagoon-teal}"
-    textColor: "{colors.pearl-card}"
+    textColor: "{colors.pearl-ledger}"
     rounded: "{rounded.md}"
     padding: "10px 18px"
-  button-primary-hover:
-    backgroundColor: "{colors.lagoon-teal-hover}"
-  surface-card-light:
-    backgroundColor: "{colors.pearl-card}"
+  ledger-surface:
+    backgroundColor: "{colors.pearl-ledger}"
     textColor: "{colors.atelier-ink}"
-    rounded: "{rounded.lg}"
-    padding: "22px"
-  surface-card-dark:
-    backgroundColor: "{colors.twilight-card}"
-    textColor: "{colors.twilight-ink}"
-    rounded: "{rounded.lg}"
-    padding: "22px"
+    borderColor: "{colors.hairline-border}"
+  observatory-band:
+    backgroundColor: "{colors.lagoon-band-light}"
+    textColor: "{colors.rag-paper-canvas}"
 ---
 
-# Design System: Wanna Learn More Network Console
+# Design System: Wanna Learn More Network Synthesis Architecture
 
 ## 1. Overview
 
-**Creative North Star: "The Sunlit Atelier"**
+**Creative North Star: "WLMN Synthesis"**
 
-The Wanna Learn More Network Console feels like stepping into a bright, sunlit architectural studio where every surface is airy alabaster and pearl, light moves softly across edges, and every control responds with calm physical poise. First-time visitors open directly into **Sunlit Daylight** (never harsh `#ffffff` glare, never heavy tan beige), and a single click radiates a circular View-Transition wipe into **Twilight Observatory** dark mode.
+The Wanna Learn More Network web app combines three high-velocity scrollytelling topologies under one calm, autistic-friendly typography and OKLCH color system:
 
-Kinetic choreography makes the interface clearer, never louder: Framer Motion (`motion`) damped springs glide active indicators seamlessly across sidebar groups and tabs (`layoutId`), an interactive WLMN connected-node molecular canvas breathes softly behind welcome surfaces, counts smoothly roll into place, and Channel Health draws as a luminous radial gauge. Every kinetic detail honors the top-bar **Calm Motion** switch and OS `prefers-reduced-motion` immediately via `<MotionConfig>`.
+1. **Kinetic Departure Board (Wide Staff Operations):** Visible `1px` architectural hairline grids (zero nested cards, zero drop-shadow mud) paired with a scroll-linked **Telescoping Telemetry Ribbon** (`TelescopingRibbon.jsx`) so vital server counters stay pinned while scrolling dense queues and tables.
+2. **Field-Guide Observatory (Analytical Inspection):** A 60/40 split pairing an open rag-paper hairline channel ledger with a full-bleed drenched **Deep Lagoon Slate Sticky Observatory** (`ObservatoryStage.jsx`) that narrates whichever Discord category is in view or locks onto a clicked channel with its live historical trajectory.
+3. **Living Printshop Atlas (Member Portals & Sign-In Landing):** A persistent **Chapter Spine** (`ChapterSpine.jsx`) paired with art-directed color territories (Deep Lagoon Slate for Standing & 14-Day XP Scrubber, Sunlit Apricot Paper for Tomato Game 2.0 & bespoke monochrome botanical pouch tokens, Botanical Sage Mist for Community Q&A & Privacy).
 
-**Key Characteristics:**
-- **Airy Sunlit Daylight default:** Luminous alabaster canvas, whisper-lifted pearl cards with diffused ambient shadows, Botanical Lagoon Teal primary, and delicate Morning Sunbeam atmospheric wash.
-- **Spring-driven shared-element choreography:** `layoutId` gliding sidebar & tab pills, `AnimatePresence` dialogs/drawers/toasts, and staggered card cascades with damped zero-bounce physics.
-- **Circular View-Transition theme reveal:** Native `document.startViewTransition()` iris wipe radiating from the clicked Light/Dark control.
-- **WLMN molecular light art:** Lightweight pointer-reactive connected-node canvas inspired directly by the W-L-M-N brand mark on Sign-In, Overview header, and Member Portal hero bands.
+First-time visitors open into **Daylight Rag-Paper** (never sterile `#ffffff` glare), and a single click radiates a circular `document.startViewTransition()` wipe into **Twilight Dark Mode**. Every motion primitive honors the top-bar **Calm Motion** toggle and OS `prefers-reduced-motion` immediately via `<MotionConfig>`.
 
-## 2. Colors: The Sunlit Atelier Palette
+## 2. Colors: Calibrated OKLCH Neutrals & Art-Directed Bands
 
-A Restrained OKLCH dual-theme system pairing luminous alabaster daylight with deep twilight observatory surfaces, unified by a crisp Botanical Lagoon Teal accent and a whisper of Morning Sunbeam warmth.
+### Core Neutrals
+* **Daylight Ground:** Warm unbleached rag-paper (`oklch(0.980 0.006 95)`), stone navigation rail (`oklch(0.964 0.006 96)`), hairline border (`oklch(0.890 0.008 108)`), and deep ink (`oklch(0.205 0.016 205)`).
+* **Twilight Dark Ground:** Deep obsidian-lagoon (`oklch(0.160 0.013 208)`), stepped rail (`oklch(0.140 0.012 208)`), and chalk ink (`oklch(0.945 0.006 95)`).
 
-### Primary
-- **Lagoon Teal** (`#0f7681` / `oklch(0.485 0.112 192)` in daylight; `#2d8e99` / `oklch(0.56 0.105 192)` fill and `#7ad3dc` / `oklch(0.83 0.088 192)` ink in dark): Reserved for primary CTAs, gliding active indicators, radial gauges, and unmistakable focus rings.
+### Art-Directed Band Territories
+* **Deep Lagoon Slate (`--band-lagoon-*`):** `oklch(0.285 0.066 196)` in Daylight and `oklch(0.215 0.044 198)` in Twilight Dark with chalk ink (`>= 11:1` contrast) and seafoam data lines (`oklch(0.835 0.088 192)`). Used on Sticky Observatory panels, Member Standing & XP, and the Sign-In primary panel.
+* **Sunlit Apricot Paper (`--band-apricot-*`):** `oklch(0.962 0.025 64)` in Daylight and Smoked Terracotta-Umber (`oklch(0.205 0.024 38)`) in Twilight Dark, accented with terracotta-crimson (`oklch(0.475 0.155 25)`). Used for Tomato Game 2.0 & Goose Arsenal.
+* **Botanical Sage Mist (`--band-sage-*`):** `oklch(0.956 0.020 156)` in Daylight and Deep Pine-Slate (`oklch(0.195 0.022 162)`) in Twilight Dark. Used for Community Q&A and public Privacy/Trust bands.
 
-### Semantic Accents
-- **Botanical Sage (Success)** (`oklch(0.37 0.095 156)` light ink / `oklch(0.83 0.090 156)` dark ink): Online status, completed setup, ready graduations, drawn checkmark confirmations.
-- **Morning Sunbeam / Ochre (Warning)** (`oklch(0.44 0.112 64)` light ink / `oklch(0.86 0.102 80)` dark ink): Open flags, setup prompts, owner network controls, gentle daylight wash.
-- **Terracotta Crimson (Danger)** (`oklch(0.44 0.135 24)` light ink / `oklch(0.82 0.102 22)` dark ink): Red flags, destructive confirmations, connection errors.
-- **Slate Sky (Info)** (`oklch(0.39 0.092 232)` light ink / `oklch(0.83 0.086 232)` dark ink): Active Ask a Mod threads, informational notices.
-
-### Neutral (Sunlit Daylight)
-- **Alabaster Canvas** (`#fafaf7` / `oklch(0.986 0.003 105)`): Airy daylight page backdrop.
-- **Sunlit Mist Rail** (`#f3f7f6` / `oklch(0.974 0.005 186)`): Softly tinted navigation rail.
-- **Pearl Card** (`#fefefd` / `oklch(0.997 0.002 105)`): Lifted content cards with soft ambient daylight shadow.
-- **Frosted Mist Inset** (`#eef3f3` / `oklch(0.956 0.006 188)`): Inputs, subtle wells, and pill controls.
-- **Gossamer Border** (`#d9e2e3` / `oklch(0.902 0.007 192)`): Hairline structural dividers.
-- **Atelier Ink** (`#162024` / `oklch(0.205 0.016 205)`): Crisp primary text without pure `#000` harshness.
-
-### Neutral (Twilight Observatory Dark)
-- **Twilight Rail** (`#0e1316` / `oklch(0.140 0.012 208)`): Recessed navigation rail.
-- **Twilight Canvas** (`#12181b` / `oklch(0.160 0.013 208)`): Deep obsidian-lagoon backdrop with soft skylight aura.
-- **Twilight Card** (`#192226` / `oklch(0.205 0.014 206)`): Stepped elevation with whisper specular top rim (`inset 0 1px 0 oklch(1 0 0 / 0.055)`).
-- **Chalk Ink** (`#efede7` / `oklch(0.945 0.006 95)`): Restful high-contrast reading text.
+### Semantic Status Accents
+* **Botanical Sage (Success):** Online status, completed setup, ready graduations.
+* **Saffron Ochre (Warning):** Open yellow flags, pending review, setup prompts.
+* **Terracotta Crimson (Danger):** Red flags, locked channels, destructive confirmations.
+* **Slate Sky (Info):** Active Ask a Mod threads and informational notices.
 
 ## 3. Typography
 
-**Plus Jakarta Sans** (600–800) gives headlines, server titles, and primary figures crisp 2026 editorial poise, while **Atkinson Hyperlegible Next** carries every body sentence, label, form input, and table cell for unmistakable character clarity (`I/l/1`, `O/0`), paired with **JetBrains Mono** for slash commands and Discord IDs.
+Zero reflex-reject fonts (`Plus Jakarta Sans`, `Inter`, `JetBrains Mono` removed). Every font earns its role:
 
-- **Fixed rem product scale:** `0.75rem` (eyebrows/captions), `0.8125rem` (controls/metadata), `0.9375rem` (body), `1.125rem` (section titles), `1.75rem` (display page titles).
-- **Optical polish:** `text-wrap: balance` on headings, `tabular-nums` on every metric and table, `65ch` max prose measure, and dark-mode tracking compensation.
+* **Display (`Recursive` variable `wght` 500 to 900, `CASL` 0 to 1):** Linear precision (`font-display`, `CASL: 0`) on Staff Console headers and metrics; warm printshop personality (`font-atlas`, `CASL: 0.72`) on Member Hub, Games, and Sign-In Landing.
+* **Body & Controls (`Atkinson Hyperlegible Next` variable 300 to 700):** `1rem` (16px) body floor with Braille Institute character distinction (`I/l/1`, `O/0`). Twilight Dark applies 3-axis optical compensation (`line-height: 1.62`, `letter-spacing: 0.012em`, `font-weight: 370`).
+* **Telemetry, IDs & Commands (`Atkinson Hyperlegible Mono` variable 400 to 700):** Unified homoglyph-safe monospace with `tabular-nums` across scores, timestamps, and slash commands.
 
-## 4. Elevation
+## 4. Core Synthesis Components
 
-- **Sunlit Daylight:** Whisper-soft multi-layered ambient shadows paired with gossamer borders and delicate pointer-following daylight sheen on interactive rows.
-- **Twilight Observatory:** Stepped tonal lightness elevation plus a crisp `1px` specular top highlight (`--surface-rim`) so surfaces feel gently lit from above.
-- **Z-index scale:** Sticky bars (`20`) -> Popovers (`40`) -> Drawers & Mobile Nav (`50`) -> Modals & Quick Jump (`60–65`) -> Toasts (`70`) -> View-Transition root reveal (`9999`).
+* **`TelescopingRibbon.jsx`:** Sticky `48px` staff telemetry ribbon with live status counters, chapter jumps, and a `2px` Lagoon Teal scroll-progress hairline.
+* **`ObservatoryStage.jsx`:** Sticky Deep Lagoon diagnostic stage with Lagoon-variant `RadialHealthGauge`, live SVG trajectory sparkline, and actionable rubric checklist; collapses to a compact sticky summary bar below `lg`.
+* **`ChapterSpine.jsx`:** Sticky left `WLMN / ATLAS` chapter index rail with continuous progress track; collapses to a sticky horizontal pill bar below `lg`.
+* **`BotanicalPouchIcons.jsx`:** 7 bespoke monochrome woodcut/botanical inline SVG illustrations for the real Tomato Game 2.0 pouch items.
+* **`useScrollSpy.js`:** Scroll-position chapter tracker supporting both `window` and `#main-content` containers with Calm Motion instant-scroll support.
 
-## 5. Components
-
-**Component Philosophy: Weightless, tactile, and physically continuous.**
-
-- **MolecularField Canvas (`MolecularField.jsx`):** Lightweight 60fps connected-node ambient light art inspired by the W-L-M-N bubble mark, gently breathing and responding to pointer proximity; renders as a still constellation under Calm Motion.
-- **Spring Navigation Rail (`Sidebar.jsx`):** 4 collapsible sections with shared-element `layoutId` gliding active pill, spring-animated Server Switcher popover, and Quick Jump trigger.
-- **Top Bar & Comfort Controls (`Header.jsx`, `ComfortControls.jsx`):** Breadcrumbs, breathing online status dot, circular View-Transition Light/Dark button, and spring popover for Appearance, Calm Motion, and Spacing Density.
-- **Living Overview (`Dashboard.jsx`):** Atmospheric MolecularField hero banner, pointer-sheen **Needs Attention Now** triage rows with staggered spring entry, `AnimatedNumber` counts, animated SVG `RadialHealthGauge`, and drawn checkmark "All caught up" reassurance state.
-- **Unified Member Portals (`MemberPortalHeader.jsx`):** Shared luminous header band with gliding `layoutId` portal tabs across all 6 member portals — **My Hub** (`/portal`), **Leaderboards** (`/leaderboard`), **Profile** (`/profile`), **Privacy** (`/privacy`), **Appeals** (`/appeals`), and **Supporter** (`/donate`) — alongside quick links to the public **Privacy Policy** (`/legal/privacy`) and **No-Login Data Request** form (`/privacy/request`).
-
-## 6. Do's and Don'ts
+## 5. Do's and Don'ts
 
 ### Do
-- **Do** use damped springs (`stiffness: 380–440, damping: 32–36`, zero bounce) and exponential curves for all state transitions.
-- **Do** verify every animated component collapses smoothly under `<MotionConfig reducedMotion="always">` and `[data-motion="calm"]`.
-- **Do** preserve high-legibility `Atkinson Hyperlegible Next` for all body copy, forms, and tables.
-- **Do** use icons + text labels together for status indicators and controls.
+* **Do** structure dense data with `1px` hairlines, open rag-paper ground, and committed color bands instead of nesting boxes inside boxes.
+* **Do** mount Staff Console task views immediately with zero decorative entrance stagger delays.
+* **Do** verify every animated transition collapses smoothly under `<MotionConfig reducedMotion="always">` and `[data-motion="calm"]`.
+* **Do** pair semantic color tints with clear text labels and icons.
 
 ### Don't
-- **Don't** use pure `#000000` or `#ffffff`, side-stripe accent borders, gradient text, neon glows, or tacky bounce/elastic springs.
-- **Don't** run heavy continuous animations inside dense tables or forms where staff are reading or editing.
-- **Don't** auto-open Page Guides or interruptive modals without user intent.
+* **Don't** use pure `#000000` or `#ffffff`, side-stripe accent borders (`border-left > 1px`), gradient text, neon glows, glassmorphism cards, or bounce/elastic springs.
+* **Don't** repeat identical KPI card grids or decorative rounded icon boxes above every section heading.
+* **Don't** use em dashes in UI copy.

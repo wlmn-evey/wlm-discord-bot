@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
@@ -1365,6 +1365,82 @@ pub async fn get_user_rank_window(
             Ok(Some((higher + 1, my_period_xp)))
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UserDailyXpBucket {
+    pub date: String,
+    pub total_xp: i64,
+    pub message_xp: i64,
+    pub voice_xp: i64,
+    pub reaction_xp: i64,
+    pub bonus_xp: i64,
+}
+
+/// Return `days` consecutive UTC calendar-day XP buckets ending on `now` for a guild member,
+/// grouped by source (`message`, `voice`, `reaction`, and `admin_award`/`system` as `bonus_xp`).
+/// Respects guild-wide reset markers in `xp_ledger`.
+pub async fn list_user_daily_xp_buckets(
+    pool: &PgPool,
+    user_id: u64,
+    guild_id: u64,
+    days: i64,
+    now: DateTime<Utc>,
+) -> XpResult<Vec<UserDailyXpBucket>> {
+    let clamped_days = days.clamp(1, 90);
+    let end_date = now.date_naive();
+    let start_date = end_date - Duration::days(clamped_days - 1);
+    let cutoff = format!("{}T00:00:00Z", start_date.format("%Y-%m-%d"));
+
+    let rows: Vec<(String, i64, i64, i64, i64, i64)> = sqlx::query_as(
+        r#"
+        SELECT
+            SUBSTRING(created_at FROM 1 FOR 10) AS day_key,
+            COALESCE(SUM(CASE WHEN source = 'message' THEN amount ELSE 0 END), 0)::BIGINT AS message_xp,
+            COALESCE(SUM(CASE WHEN source = 'voice' THEN amount ELSE 0 END), 0)::BIGINT AS voice_xp,
+            COALESCE(SUM(CASE WHEN source = 'reaction' THEN amount ELSE 0 END), 0)::BIGINT AS reaction_xp,
+            COALESCE(SUM(CASE WHEN source IN ('admin_award', 'system') THEN amount ELSE 0 END), 0)::BIGINT AS bonus_xp,
+            COALESCE(SUM(amount), 0)::BIGINT AS total_xp
+        FROM xp_ledger
+        WHERE guild_id = $1
+          AND user_id = $2
+          AND source <> 'reset'
+          AND created_at >= $3
+          AND id > COALESCE(
+              (SELECT MAX(r.id) FROM xp_ledger r WHERE r.guild_id = $1 AND r.source = 'reset'),
+              0
+          )
+        GROUP BY day_key
+        "#,
+    )
+    .bind(guild_id as i64)
+    .bind(user_id as i64)
+    .bind(&cutoff)
+    .fetch_all(pool)
+    .await?;
+
+    let mut by_day: HashMap<String, (i64, i64, i64, i64, i64)> = HashMap::with_capacity(rows.len());
+    for (day_key, msg, voice, react, bonus, total) in rows {
+        by_day.insert(day_key, (msg, voice, react, bonus, total));
+    }
+
+    let mut out = Vec::with_capacity(clamped_days as usize);
+    for offset in 0..clamped_days {
+        let day = start_date + Duration::days(offset);
+        let date = day.format("%Y-%m-%d").to_string();
+        let (message_xp, voice_xp, reaction_xp, bonus_xp, total_xp) =
+            by_day.get(&date).copied().unwrap_or((0, 0, 0, 0, 0));
+        out.push(UserDailyXpBucket {
+            date,
+            total_xp,
+            message_xp,
+            voice_xp,
+            reaction_xp,
+            bonus_xp,
+        });
+    }
+
+    Ok(out)
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize)]
